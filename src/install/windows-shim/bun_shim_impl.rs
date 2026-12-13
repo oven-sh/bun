@@ -85,8 +85,7 @@ mod nt {
     pub(super) use w::ntdll::NtCreateFile;
     pub(super) use w::ntdll::{NtReadFile, NtWriteFile, RtlExitUserProcess};
 
-    // SAFETY: ntdll syscalls; signatures match WDK headers. Declared locally as
-    // `safe fn` (vs. re-exporting the `unsafe fn` from `w::ntdll`) because
+    // SAFETY: ntdll syscalls; signatures match WDK headers. `safe fn` because
     // `HANDLE` is an opaque kernel token validated kernel-side (bad handle →
     // `STATUS_INVALID_HANDLE`, not UB), and this file owns every handle it closes.
     #[link(name = "ntdll")]

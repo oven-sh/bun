@@ -1,9 +1,14 @@
+import { dlopen, read } from "bun:ffi";
+import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, libcPathForDlopen, tempDir, tls as tlsCert } from "harness";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import tls from "node:tls";
 
 // Aborting a fetch whose request body stream is still uploading must also
 // settle the response side. The failure callback used to return right after
@@ -76,7 +81,7 @@ test
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect(stderr).not.toContain("AddressSanitizer");
-    expect(stdout).toBe("done 100\n");
+    expect(stdout).toBe("done 100 rejected=100\n");
     expect(exitCode).toBe(0);
   });
 
@@ -124,6 +129,70 @@ test.concurrent(
     expect(pulls).toBe(iterations);
   },
 );
+
+test.concurrent("aborting from inside a direct request body's pull() rejects with an AbortError", async () => {
+  await using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      await req.text().catch(() => {});
+      return new Response("ok");
+    },
+  });
+
+  const iterations = 100;
+  let pulls = 0;
+
+  for (let i = 0; i < iterations; i++) {
+    const controller = new AbortController();
+    const body = new ReadableStream({
+      type: "direct",
+      async pull(sink) {
+        pulls++;
+        controller.abort();
+        sink.close();
+      },
+    });
+    const request = new Request(server.url.href, { method: "POST", body, signal: controller.signal });
+    await expect(fetch(request)).rejects.toHaveProperty("name", "AbortError");
+  }
+
+  expect(pulls).toBe(iterations);
+});
+
+// The rejection is the same whether the upstream error reaches the body before or after the upload starts.
+test.concurrent("piping a truncated upstream body into fetch rejects with the upstream error", async () => {
+  const closed = Promise.withResolvers<void>();
+  using upstream = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open() {},
+      data(sock) {
+        // Closes before sending content-length bytes, so the client errors the response body.
+        sock.write("HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\npartial-body");
+        sock.end();
+        closed.resolve();
+      },
+    },
+  });
+  await using postServer = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      await req.arrayBuffer().catch(() => {});
+      return new Response("ok");
+    },
+  });
+
+  const upRes = await fetch(`http://127.0.0.1:${upstream.port}/`);
+  await closed.promise;
+
+  const err = await fetch(postServer.url, { method: "POST", body: upRes.body }).then(
+    () => null,
+    e => e,
+  );
+  expect(err).toBeInstanceOf(TypeError);
+  expect(err).toMatchObject({ code: "ECONNRESET" });
+});
 
 test("aborting fetch with a ReadableStream request body does not double-cancel the sink", async () => {
   await using proc = Bun.spawn({
@@ -202,6 +271,8 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
       e => ({ rejected: true, name: (e as Error).name }),
     );
     expect(second).toEqual({ rejected: true, name: "AbortError" });
+    // Held up to here, see the next test.
+    expect(res.status).toBe(200);
   }
 
   // abort() before a body consumer: arrayBuffer() rejects.
@@ -226,7 +297,23 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
     const reason = new Error("boom");
     ac.abort(reason);
     await expect(reader.read()).rejects.toBe(reason);
+    expect(res.status).toBe(200);
   }
+});
+
+// The listener belongs to the Response and is collected with it.
+test.failing("abort() errors a fully-buffered fetch response body whose Response nothing holds", async () => {
+  await using server = Bun.serve({ port: 0, fetch: () => new Response("hello") });
+  const controller = new AbortController();
+  const streams: ReadableStream[] = [];
+  for (let i = 0; i < 20; i++) streams.push((await fetch(server.url, { signal: controller.signal })).body!);
+  for (let i = 0; i < 2; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    Bun.gc(true);
+  }
+  controller.abort();
+  const reads = await Promise.allSettled(streams.map(stream => stream.getReader().read()));
+  expect(reads.map(read => read.status)).toEqual(Array(20).fill("rejected"));
 });
 
 // Fetch spec "abort a fetch" step 4 errors the body with the signal's abort reason, so every
@@ -624,4 +711,257 @@ test.skipIf(!isMacOS)("server socket sees 'end' when a fetch upload is aborted m
     for (const s of sockets) s.destroy();
     server.close();
   }
+});
+
+// A proxy that has paused reading notices a FIN at once, but an RST only at its next write.
+describe.skipIf(!isLinux)("how a fetch that gives up closes its connection", () => {
+  const body = Buffer.concat([Buffer.alloc(2 * 1024 * 1024, "x"), Buffer.from("END")]);
+  const post = { method: "POST", body, tls: { ca: tlsCert.cert } };
+  const TIME_WAIT = "06";
+  const ZERO_WINDOW_PROBE = "04";
+
+  // Takes one connection and never answers.
+  async function silentServer(protocol = "http") {
+    const accepted = Promise.withResolvers<net.Socket>();
+    const closedBy = Promise.withResolvers<string | undefined>();
+    let socket: net.Socket | undefined;
+    let clientRow: RegExp;
+    const onConnection = (s: net.Socket) => {
+      const address = (port?: number) => "0100007F:" + port!.toString(16).padStart(4, "0");
+      clientRow = new RegExp(`${address(s.remotePort)} ${address(s.localPort)} (?<state>..) \\S+ (?<timer>..):`, "i");
+      s.on("end", () => closedBy.resolve("end"));
+      s.on("error", (error: NodeJS.ErrnoException) => closedBy.resolve(error.code));
+      s.on("close", () => closedBy.resolve("close"));
+      accepted.resolve((socket = s));
+    };
+    // allowHalfOpen: a close_notify in answer to the FIN would free the client's port without TCP_LINGER2.
+    const server =
+      protocol === "https"
+        ? tls.createServer({ ...tlsCert, allowHalfOpen: true }, onConnection).on("tlsClientError", accepted.reject)
+        : net.createServer({ pauseOnConnect: true }, onConnection);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as net.AddressInfo;
+    const url = `${protocol}://127.0.0.1:${port}/`;
+    return {
+      port,
+      url,
+      accepted: accepted.promise,
+      closedBy: closedBy.promise,
+      request(init: BunFetchRequestInit) {
+        const controller = new AbortController();
+        const result = fetch(url, { ...init, signal: controller.signal }).catch(error => error);
+        result.then(accepted.reject);
+        return {
+          result,
+          controller,
+          async abort() {
+            controller.abort();
+            expect(await result).toBe(controller.signal.reason);
+          },
+        };
+      },
+      spawnClient(script: string) {
+        const proc = Bun.spawn({ cmd: [bunExe(), "-e", script, url], env: bunEnv, stdin: "pipe", stderr: "pipe" });
+        const result = Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]).then(
+          ([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode }),
+        );
+        result.then(({ stderr }) => accepted.reject(new Error(`the client never connected: ${stderr}`)));
+        return { result, stdin: proc.stdin, [Symbol.asyncDispose]: () => proc[Symbol.asyncDispose]() };
+      },
+      async readUntil(suffix: string) {
+        const socket = await accepted.promise;
+        const { promise, resolve, reject } = Promise.withResolvers<net.Socket>();
+        let tail = "";
+        const onData = (chunk: Buffer) => {
+          tail = (tail + chunk.subarray(-suffix.length).toString("latin1")).slice(-suffix.length);
+          if (tail === suffix) resolve(socket.off("data", onData));
+        };
+        socket.on("data", onData).resume();
+        closedBy.promise.then(event => reject(new Error(`${event} before ${JSON.stringify(suffix)}`)));
+        return promise;
+      },
+      // Polls the kernel's entry for the client's end of the connection, which is undefined once its port is free.
+      async waitForClient(condition: (entry?: Record<string, string>) => boolean) {
+        await accepted.promise;
+        const deadline = performance.now() + 4000;
+        while (true) {
+          const expired = performance.now() > deadline;
+          const entry = clientRow.exec(await readFile("/proc/net/tcp", "latin1"))?.groups;
+          if (condition(entry)) return;
+          if (expired) throw new Error(`the client's socket is still ${JSON.stringify(entry)}`);
+          await Bun.sleep(5);
+        }
+      },
+      [Symbol.dispose]() {
+        socket?.destroy();
+        server.close();
+      },
+    };
+  }
+
+  describe.each(["http", "https"])("%s", protocol => {
+    test.concurrent.each(["whole", "streamed", "file"])("FIN and no TIME_WAIT after a %s body was sent", async kind => {
+      using server = await silentServer(protocol);
+      using dir = tempDir("fetch-abort-fin", { body });
+      const stream = new ReadableStream({
+        pull(controller) {
+          controller.enqueue(body);
+          controller.close();
+        },
+      });
+      const bodies = { whole: body, streamed: stream, file: Bun.file(join(String(dir), "body")) };
+      const { abort } = server.request({ ...post, body: bodies[kind] });
+      await server.readUntil(kind === "streamed" ? "END\r\n0\r\n\r\n" : "END");
+      await server.waitForClient(entry => entry !== undefined);
+      await abort();
+      expect(await server.closedBy).toBe("end");
+      await server.waitForClient(entry => entry === undefined);
+    });
+
+    test("FIN while the ACK of the body is delayed", async () => {
+      using server = await silentServer(protocol);
+      // Linux delays its ACKs once a connection has answered a request promptly.
+      const first = server.request({ ...post, body: "first" });
+      const socket = await server.readUntil("first");
+      socket.write("HTTP/1.1 204 No Content\r\n\r\n");
+      expect((await first.result).status).toBe(204);
+      const { abort } = server.request({ ...post, body: "second" });
+      await server.readUntil("second");
+      await abort();
+      expect(await server.closedBy).toBe("end");
+    });
+
+    test("FIN after the response has started", async () => {
+      using server = await silentServer(protocol);
+      const { result, controller } = server.request(post);
+      const socket = await server.readUntil("END");
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx");
+      const reader = (await result).body.getReader();
+      expect((await reader.read()).value).toEqual(new TextEncoder().encode("x"));
+      controller.abort();
+      expect(await server.closedBy).toBe("end");
+    });
+
+    test("RST while a streamed body is still open", async () => {
+      using server = await silentServer(protocol);
+      const stream = new ReadableStream({ start: controller => controller.enqueue(body) });
+      const { abort } = server.request({ ...post, body: stream });
+      await server.readUntil("END\r\n");
+      await abort();
+      expect(await server.closedBy).toBe("ECONNRESET");
+    });
+
+    test("RST without a body", async () => {
+      using server = await silentServer(protocol);
+      const { abort } = server.request({ tls: post.tls });
+      await server.readUntil("\r\n\r\n");
+      await abort();
+      expect(await server.closedBy).toBe("ECONNRESET");
+    });
+
+    test("RST for a malformed response", async () => {
+      using server = await silentServer(protocol);
+      const { result } = server.request(post);
+      const socket = await server.readUntil("END");
+      socket.write("this is not an HTTP response\r\n\r\n");
+      expect((await result).code).toBe("Malformed_HTTP_Response");
+      expect(await server.closedBy).toBe("ECONNRESET");
+    });
+  });
+
+  // By default more than the receive buffer of a loopback socket takes, and less than its send buffer.
+  const stalledBody = body.subarray(0, 1024 * 1024);
+  const receiveBufferTakesIt =
+    isLinux && Number(readFileSync("/proc/sys/net/ipv4/tcp_rmem", "latin1").split(/\s+/)[1]) >= stalledBody.length;
+
+  test.skipIf(receiveBufferTakesIt)("RST while the kernel holds unsent bytes of the body", async () => {
+    using server = await silentServer();
+    const { abort } = server.request({ ...post, body: stalledBody });
+    await server.waitForClient(entry => entry?.timer === ZERO_WINDOW_PROBE);
+    await abort();
+    await server.waitForClient(entry => entry === undefined);
+    (await server.accepted).resume();
+    expect(await server.closedBy).toBe("ECONNRESET");
+  });
+
+  test("RST for a CONNECT tunnel", async () => {
+    using origin = await silentServer("https");
+    using proxy = await silentServer();
+    const { abort } = origin.request({ ...post, proxy: { url: proxy.url, respectNoProxy: false } });
+    // `origin.accepted` rejects if the request fails first.
+    await Promise.race([proxy.accepted, origin.accepted]);
+    const socket = await proxy.readUntil("\r\n\r\n");
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    const upstream = net.connect(origin.port, "127.0.0.1").on("error", () => socket.destroy());
+    socket.on("close", () => upstream.destroy());
+    socket.pipe(upstream).pipe(socket);
+    await origin.readUntil("END");
+    await abort();
+    expect(await proxy.closedBy).toBe("ECONNRESET");
+  });
+
+  const noFaultInjection = !socketFaultInjection.available();
+
+  test.concurrent.skipIf(noFaultInjection)("RST while the kernel refuses the last TLS record", async () => {
+    using server = await silentServer("https");
+    await using client = server.spawnClient(`
+      import { socketFaultInjection } from "bun:internal-for-testing";
+      const controller = new AbortController();
+      let upload;
+      const body = new ReadableStream({ start: c => (upload = c).enqueue(Buffer.from("END")) });
+      const init = { method: "POST", body, signal: controller.signal, tls: { rejectUnauthorized: false } };
+      const result = fetch(process.argv[1], init).catch(error => error.name);
+      await Bun.stdin.text();
+      socketFaultInjection.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: -1 });
+      upload.close();
+      // A round trip to the HTTP thread, which takes the end of the body first.
+      await new Promise(setImmediate);
+      await fetch("http://localhost/", { unix: "/dev/null" }).catch(() => {});
+      controller.abort();
+      console.log(await result);
+    `);
+    await server.readUntil("END\r\n");
+    client.stdin.end();
+    expect(await client.result).toEqual({ stdout: "AbortError\n", stderr: "", exitCode: 0 });
+    expect(await server.closedBy).toBe("ECONNRESET");
+  });
+
+  // Only a host that allows seccomp filters gets as far as reading the null one.
+  function hasSeccomp() {
+    if (!isLinux) return false;
+    const [PR_SET_SECCOMP, SECCOMP_MODE_FILTER, EFAULT] = [22, 2, 14];
+    const libc = dlopen(libcPathForDlopen(), {
+      prctl: { args: ["i32", "u64", "ptr"], returns: "i32" },
+      __errno_location: { returns: "ptr" },
+    });
+    const errno = libc.symbols.__errno_location()!;
+    const allowed = libc.symbols.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, null) === -1 && read.i32(errno) === EFAULT;
+    libc.close();
+    return allowed;
+  }
+
+  test.concurrent.skipIf(!hasSeccomp())("FIN when a sandbox refuses SIOCOUTQNSD and TCP_LINGER2", async () => {
+    using server = await silentServer();
+    await using client = server.spawnClient(`
+      import { cc } from "bun:ffi";
+      const source = ${JSON.stringify(join(import.meta.dir, "fetch-abort-sandboxed-fixture.c"))};
+      const library = cc({ source, symbols: { enter_sandbox: { returns: "i32" } } });
+      if (library.symbols.enter_sandbox() !== 0) throw new Error("the seccomp filter was refused");
+      library.close();
+      const controller = new AbortController();
+      const init = { method: "POST", body: "END", signal: controller.signal };
+      const result = fetch(process.argv[1], init).catch(error => error.name);
+      // Exiting sends a FIN too, so stay until the end of stdin.
+      for await (const _ of Bun.stdin.stream()) controller.abort();
+      console.log(await result);
+    `);
+    await server.readUntil("END");
+    client.stdin.write("abort");
+    await client.stdin.flush();
+    expect(await server.closedBy).toBe("end");
+    // Shows that the filter reached the HTTP thread.
+    await server.waitForClient(entry => entry?.state === TIME_WAIT);
+    client.stdin.end();
+    expect(await client.result).toEqual({ stdout: "AbortError\n", stderr: "", exitCode: 0 });
+  });
 });

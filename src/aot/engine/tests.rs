@@ -503,7 +503,7 @@ fn sections_are_read_as_typed_elements() {
 #[test]
 fn callbacks_return_function_source() {
     let types = bun_sema::erasure::PackedTypeRanges::default();
-    let texts = SourceTexts::new(vec![
+    let mut texts = SourceTexts::new(vec![
         Some(ModuleSource::new(b"/p/a.js", TEXT).with_function_source(Some(types))),
         None,
         Some(ModuleSource::new(b"/p/b.js", TEXT)),
@@ -511,7 +511,7 @@ fn callbacks_return_function_source() {
     let mut owner = ProgramOwner {
         program: None,
         frees_on_pool_thread: false,
-        texts: &texts,
+        texts: &mut texts,
     };
     let owner = (&raw mut owner).cast::<c_void>();
     // SAFETY: `owner` is a `ProgramOwner` that outlives the calls, and nothing changes its `texts`.

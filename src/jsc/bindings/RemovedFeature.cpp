@@ -152,16 +152,11 @@ extern "C" JSC::EncodedJSValue Bun__throwForRemovedFunction(JSC::JSGlobalObject*
 
 extern "C" JSC::EncodedJSValue Bun__throwForRemovedBuiltin(JSC::JSGlobalObject* globalObject, uint16_t feature, uint32_t builtin)
 {
-#if ENABLE(AOT)
     const auto& table = JSC::AOT::BuiltinTable::singleton();
     JSC::AOT::BuiltinID id { builtin };
     if (!Bun::hasPublicPath(table, id))
         return Bun__throwForRemovedFeature(globalObject, feature);
     return Bun::throwFeatureRemovedError(globalObject, table.textOf(id), feature);
-#else
-    UNUSED_PARAM(builtin);
-    return Bun__throwForRemovedFeature(globalObject, feature);
-#endif
 }
 
 extern "C" [[noreturn]] void Bun__abortForRemovedFeature(uint16_t feature)

@@ -405,6 +405,13 @@ fn account_for_names_of_meta_property(nodes: &mut SurroundingNodes<'_>) {
     }
 }
 
+/// Where a node is, seen from the comment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Following,
+    Preceding,
+}
+
 impl<'a, 'c> AttachContext<'a, 'c> {
     pub(super) fn new(file: &'a File<'a>, cast_parens: &'c [u32], options: Options) -> Self {
         AttachContext {
@@ -505,12 +512,12 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         }
     }
 
-    fn owner_of_node_or_name(&self, node: NodeOrName<'a>, is_preceding_node: bool) -> Owner<'a> {
+    fn owner_of_node_or_name(&self, node: NodeOrName<'a>, side: Side) -> Owner<'a> {
         match node {
             NodeOrName::Name(start) => Owner::Name(start),
             // `a, b, c` is one flat `SequenceExpression` in ESTree, but `(a, b), c` in the HIR. For a comment after
             // `a, b`, the preceding node is `b`.
-            NodeOrName::Node(Node::Expr(mut e)) if is_preceding_node => {
+            NodeOrName::Node(Node::Expr(mut e)) if side == Side::Preceding => {
                 while is_inner_comma(e)
                     && let ExprKind::Binary { right, .. } = e.kind()
                 {
@@ -820,11 +827,11 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         };
         // Each is a pair of the node and its parent, which contains the comment.
         let preceding = preceding_node.map(|node| {
-            let owner = self.owner_of_node_or_name(node, true);
+            let owner = self.owner_of_node_or_name(node, Side::Preceding);
             self.climb_while(owner, name_parent, |span| span.end <= comment.start)
         });
         let following = following_node.map(|node| {
-            let owner = self.owner_of_node_or_name(node, false);
+            let owner = self.owner_of_node_or_name(node, Side::Following);
             self.climb_while(owner, name_parent, |span| span.start >= comment.end)
         });
         let span_len =

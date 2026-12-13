@@ -5,7 +5,7 @@ use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_glob as glob;
 use bun_paths as path;
-use bun_paths::{MAX_PATH_BYTES, Path};
+use bun_paths::Path;
 
 use super::DependencyGroup;
 use crate::lockfile_real::{Lockfile, pruned_workspaces};
@@ -47,7 +47,7 @@ impl WorkspaceMap {
         }
     }
 
-    pub(crate) fn warn_skipped(&self, log: &mut bun_ast::Log) {
+    pub(crate) fn warn_skipped(&self, log: &bun_ast::Log) {
         for dir in &self.skipped_with_dependencies {
             log.add_warning_fmt(
                 None,
@@ -170,7 +170,7 @@ fn process_workspace_name(
     json_cache: &mut WorkspacePackageJSONCache,
     abs_package_json_path: &[u8],
     dir: &[u8],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     missing_workspace: MissingWorkspace<'_>,
 ) -> crate::Result<Option<Entry>> {
     let workspace_json = json_cache
@@ -271,7 +271,7 @@ pub(crate) fn package_json_dir<'a>(source: &bun_ast::Source<'a>) -> &'a [u8] {
 /// `err.path` is relative to `root_dir`, or absolute when the pattern is.
 #[cold]
 fn add_glob_error(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     loc: bun_ast::Loc,
     user_pattern: &[u8],
@@ -283,7 +283,7 @@ fn add_glob_error(
         log,
         Some(source),
         loc,
-        "Failed to run workspace pattern <b>{}<r> due to error <b>{}<r> ({} \"{}\")",
+        "Failed to run workspace pattern <b>{}<r>: <b>{}<r> ({} \"{}\")",
         bun_core::fmt::escape_control_chars(user_pattern),
         BStr::new(err.name()),
         <&'static str>::from(err.syscall),
@@ -298,7 +298,7 @@ impl WorkspaceMap {
     pub(crate) fn process_manifest(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         manifest: &js_ast::Expr,
         source: &bun_ast::Source,
         missing_workspace: MissingWorkspace<'_>,
@@ -320,7 +320,7 @@ impl WorkspaceMap {
     pub(crate) fn process_names_array(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         arr: NamesArray<'_>,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
@@ -414,8 +414,6 @@ impl WorkspaceMap {
                             ),
                         );
                     } else {
-                        let mut cwd_buf = vec![0u8; MAX_PATH_BYTES];
-                        let cwd_len = bun_sys::getcwd(&mut cwd_buf).expect("unreachable");
                         let _ = log.add_error_fmt(
                             Some(source),
                             arr.item_loc(source, i),
@@ -423,7 +421,7 @@ impl WorkspaceMap {
                                 "{} reading package.json for workspace package \"{}\" from \"{}\"",
                                 err.name(),
                                 bun_core::fmt::escape_control_chars(input_path),
-                                BStr::new(&cwd_buf[..cwd_len]),
+                                BStr::new(root_dir),
                             ),
                         );
                     }
@@ -444,11 +442,10 @@ impl WorkspaceMap {
                 let mut walker = match GlobWalker::init_with_cwd(
                     glob_pattern,
                     root_dir,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
+                    glob::walk::Options {
+                        only_files: true,
+                        ..Default::default()
+                    },
                     Some(ignored_workspace_paths),
                 )? {
                     Ok(mut w) => {

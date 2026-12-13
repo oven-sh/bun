@@ -1,10 +1,10 @@
-//! Route patterns: the encoded byte form, static patterns, parts, and parsing errors.
+//! Route patterns: the encoded byte form, parts, and parsing errors.
 
 use bun_core::strings;
 use core::fmt;
 use core::mem::size_of;
+use core::ops::Range;
 
-use bun_alloc::{AllocError, Arena};
 use bun_collections::array_hash_map::ArrayHashContext;
 use bun_core::Output;
 use bun_paths::{MAX_PATH_BYTES, PathBuffer};
@@ -13,21 +13,12 @@ use super::*;
 
 /// Route patterns are serialized in a stable byte format so it can be treated
 /// as a string, while easily decodable as []Part.
-// Copy: bitwise OK — `data` borrows from `pattern_string_arena`; the arena owns it.
-#[derive(Copy, Clone)]
 pub(crate) struct EncodedPattern {
-    // ARENA: backed by `pattern_string_arena` (arena owns the bytes; outlives
-    // every `EncodedPattern` — see `RawSlice` invariant in `bun_ptr`).
-    pub(crate) data: bun_ptr::RawSlice<u8>,
+    data: Box<[u8]>,
 }
 
 impl EncodedPattern {
-    #[inline]
-    fn data(&self) -> &[u8] {
-        self.data.slice()
-    }
-
-    pub(crate) fn pattern_serialized_length(parts: &[Part]) -> usize {
+    fn pattern_serialized_length(parts: &[Part]) -> usize {
         let mut size: usize = 0;
         for part in parts {
             size += size_of::<u32>() + part.payload().len();
@@ -35,28 +26,19 @@ impl EncodedPattern {
         size
     }
 
-    pub(crate) fn init_from_parts(
-        parts: &[Part],
-        arena: &Arena,
-    ) -> Result<EncodedPattern, AllocError> {
+    pub(super) fn init_from_parts(parts: &[Part]) -> EncodedPattern {
         let len = Self::pattern_serialized_length(parts);
-        let slice = arena.alloc_slice_fill_default::<u8>(len);
-        {
-            let mut fbs = bun_io::FixedBufferStream::new(&mut slice[..]);
-            for part in parts {
-                part.write_as_serialized(&mut fbs)
-                    .expect("unreachable: enough space");
-            }
-            debug_assert!(fbs.pos == len);
+        let mut data = Vec::with_capacity(len);
+        for part in parts {
+            part.write_as_serialized(&mut data);
         }
-        Ok(EncodedPattern {
-            data: bun_ptr::RawSlice::new(slice),
-        })
+        debug_assert!(data.len() == len);
+        EncodedPattern { data: data.into() }
     }
 
-    pub(crate) fn iterate(&self) -> EncodedPatternIterator<'_> {
+    fn iterate(&self) -> EncodedPatternIterator<'_> {
         EncodedPatternIterator {
-            pattern: self.data(),
+            pattern: &self.data,
             offset: 0,
         }
     }
@@ -89,7 +71,7 @@ impl EncodedPattern {
         bun_wyhash::hash(&stack_space[..pos]) as usize
     }
 
-    pub(super) fn matches(&self, path: &[u8], params: &mut MatchedParams) -> bool {
+    pub(super) fn matches<'a>(&'a self, path: &'a [u8], params: &mut MatchedParams<'a>) -> bool {
         let mut param_num: usize = 0;
         let mut it = self.iterate();
         let mut i: usize = 1;
@@ -120,11 +102,11 @@ impl EncodedPattern {
                             bstr::BStr::new(path)
                         ));
                     }
-                    params.params.resize(param_num + 1).unwrap();
-                    params.params.slice()[param_num] = MatchedParamEntry {
-                        key: bun_ptr::RawSlice::new(name),
-                        value: bun_ptr::RawSlice::new(&path[i..end]),
-                    };
+                    params.params.resize(param_num).unwrap();
+                    params.params.append_assume_capacity(MatchedParamEntry {
+                        key: name,
+                        value: &path[i..end],
+                    });
                     param_num += 1;
                     i = if end == path.len() { end } else { end + 1 };
                 }
@@ -140,13 +122,11 @@ impl EncodedPattern {
                                 if param_num >= MatchedParams::MAX_COUNT {
                                     return false;
                                 }
-                                params.params.resize(param_num + 1).unwrap();
-                                params.params.slice()[param_num] = MatchedParamEntry {
-                                    key: bun_ptr::RawSlice::new(name),
-                                    value: bun_ptr::RawSlice::new(
-                                        &path[segment_start..segment_end],
-                                    ),
-                                };
+                                params.params.resize(param_num).unwrap();
+                                params.params.append_assume_capacity(MatchedParamEntry {
+                                    key: name,
+                                    value: &path[segment_start..segment_end],
+                                });
                                 param_num += 1;
                             }
                             segment_start = if segment_end == path.len() {
@@ -165,7 +145,7 @@ impl EncodedPattern {
     }
 }
 
-pub(crate) struct EncodedPatternIterator<'a> {
+struct EncodedPatternIterator<'a> {
     pattern: &'a [u8],
     offset: usize,
 }
@@ -179,14 +159,7 @@ impl<'a> EncodedPatternIterator<'a> {
         ));
         let payload = &self.pattern
             [self.offset + size_of::<u32>()..self.offset + size_of::<u32>() + header.len()];
-        let part = match header.tag() {
-            PartTag::Text => Part::Text(payload),
-            PartTag::Param => Part::Param(payload),
-            PartTag::CatchAllOptional => Part::CatchAllOptional(payload),
-            PartTag::CatchAll => Part::CatchAll(payload),
-            PartTag::Group => Part::Group(payload),
-        };
-        (part, size_of::<u32>() + header.len())
+        (header.tag().part(payload), size_of::<u32>() + header.len())
     }
 }
 
@@ -214,53 +187,24 @@ impl ArrayHashContext<EncodedPattern> for EffectiveUrlContext {
     }
 }
 
-/// Wrapper around a slice to provide same interface to be used in `insert`
-/// but with the allocation being backed by a plain string, which each
-/// part separated by slashes.
-pub(crate) struct StaticPattern {
-    // ARENA: backed by `pattern_string_arena` (arena owns the bytes; outlives
-    // every `StaticPattern` — see `RawSlice` invariant in `bun_ptr`).
-    pub route_path: bun_ptr::RawSlice<u8>,
-}
-
-impl StaticPattern {
-    #[inline]
-    pub(super) fn route_path(&self) -> &[u8] {
-        self.route_path.slice()
+/// The URL of a pattern without parameters. `len` is the URL length, or 0 for the root.
+pub(super) fn static_route_path(parts: &[Part], len: usize) -> Box<[u8]> {
+    if len == 0 {
+        return Box::from(*b"/");
     }
-
-    pub(super) fn iterate(&self) -> StaticPatternIterator<'_> {
-        StaticPatternIterator {
-            pattern: self.route_path(),
-            offset: 0,
+    let mut path = Vec::with_capacity(len);
+    for part in parts {
+        match part {
+            Part::Text(text) => {
+                path.push(b'/');
+                path.extend_from_slice(text);
+            }
+            Part::Group(_) => {}
+            Part::Param(_) | Part::CatchAll(_) | Part::CatchAllOptional(_) => unreachable!(),
         }
     }
-}
-
-pub(crate) struct StaticPatternIterator<'a> {
-    pattern: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> StaticPatternIterator<'a> {
-    fn read_with_size(&self) -> (Part<'a>, usize) {
-        let next_i = strings::index_of_char_pos(self.pattern, b'/', self.offset + 1)
-            .unwrap_or(self.pattern.len());
-        let text = &self.pattern[self.offset + 1..next_i];
-        (Part::Text(text), text.len() + 1)
-    }
-}
-
-impl<'a> Iterator for StaticPatternIterator<'a> {
-    type Item = Part<'a>;
-    fn next(&mut self) -> Option<Part<'a>> {
-        if self.offset >= self.pattern.len() {
-            return None;
-        }
-        let (part, len) = self.read_with_size();
-        self.offset += len;
-        Some(part)
-    }
+    debug_assert!(path.len() == len);
+    path.into()
 }
 
 /// A part of a URL pattern
@@ -317,6 +261,44 @@ impl SerializedHeader {
     }
 }
 
+impl PartTag {
+    fn part(self, payload: &[u8]) -> Part<'_> {
+        match self {
+            PartTag::Text => Part::Text(payload),
+            PartTag::Param => Part::Param(payload),
+            PartTag::CatchAllOptional => Part::CatchAllOptional(payload),
+            PartTag::CatchAll => Part::CatchAll(payload),
+            PartTag::Group => Part::Group(payload),
+        }
+    }
+}
+
+/// A `Part` whose payload is a range into `FrameworkRouter::part_payloads`.
+pub(super) struct StoredPart {
+    tag: PartTag,
+    payload: Range<usize>,
+}
+
+impl StoredPart {
+    pub(super) const ROOT: StoredPart = StoredPart {
+        tag: PartTag::Text,
+        payload: 0..0,
+    };
+
+    pub(super) fn append(part: Part, payloads: &mut Vec<u8>) -> StoredPart {
+        let start = payloads.len();
+        payloads.extend_from_slice(part.payload());
+        StoredPart {
+            tag: part.tag(),
+            payload: start..payloads.len(),
+        }
+    }
+
+    pub(super) fn get<'a>(&self, payloads: &'a [u8]) -> Part<'a> {
+        self.tag.part(&payloads[self.payload.clone()])
+    }
+}
+
 impl<'a> Part<'a> {
     #[inline]
     fn payload(&self) -> &'a [u8] {
@@ -329,7 +311,7 @@ impl<'a> Part<'a> {
         }
     }
 
-    pub(crate) fn write_as_serialized(&self, writer: &mut impl bun_io::Write) -> crate::Result<()> {
+    fn write_as_serialized(&self, out: &mut Vec<u8>) {
         if let Part::Text(text) = self {
             debug_assert!(!text.is_empty());
             debug_assert!(strings::index_of_char(text, b'/').is_none());
@@ -337,9 +319,8 @@ impl<'a> Part<'a> {
         let payload = self.payload();
         let header =
             SerializedHeader::new(self.tag(), u32::try_from(payload.len()).expect("int cast"));
-        writer.write_all(&header.0.to_le_bytes())?;
-        writer.write_all(payload)?;
-        Ok(())
+        out.extend_from_slice(&header.0.to_le_bytes());
+        out.extend_from_slice(payload);
     }
 
     pub(crate) fn eql(&self, b: &Part<'_>) -> bool {
@@ -383,39 +364,6 @@ pub(crate) enum ParsedPatternKind {
     Layout,
     /// Another file related to a route
     Extra,
-}
-
-// `Part` stored in `Route` borrows from the router's own `pattern_string_arena`.
-// Rust cannot express that self-referential borrow, so `to_owned_part` detaches
-// the lifetime when storing into `Route`.
-impl<'a> Part<'a> {
-    /// Detach the borrow lifetime so this `Part` can be stored in `Route`.
-    ///
-    /// # Safety
-    /// Every payload slice must point into `FrameworkRouter::pattern_string_arena`
-    /// (or other storage that outlives the owning `FrameworkRouter`).
-    #[allow(unsafe_op_in_unsafe_fn)]
-    pub(super) unsafe fn to_owned_part(self) -> Part<'static> {
-        // Variant-by-variant detach (no bitcast). `d` stays `unsafe fn` so a
-        // safe-signature wrapper does not hide the lifetime-widen.
-        #[inline(always)]
-        unsafe fn d(s: &[u8]) -> &'static [u8] {
-            // SAFETY: (`Interned::assume` — Population B, holder-backed) every
-            // payload slice points into `FrameworkRouter::pattern_string_arena`,
-            // which is owned by the `FrameworkRouter` and freed only on
-            // router drop/reset — strictly after every `Route` holding a
-            // `Part<'static>` is gone. NOT process-lifetime; a `'bump`
-            // parameter on `Part` would model this more precisely.
-            unsafe { bun_ptr::Interned::assume(s) }.as_bytes()
-        }
-        match self {
-            Part::Text(s) => Part::Text(d(s)),
-            Part::Param(s) => Part::Param(d(s)),
-            Part::CatchAllOptional(s) => Part::CatchAllOptional(d(s)),
-            Part::CatchAll(s) => Part::CatchAll(d(s)),
-            Part::Group(s) => Part::Group(d(s)),
-        }
-    }
 }
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]

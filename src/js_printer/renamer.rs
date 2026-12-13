@@ -1,4 +1,5 @@
-use core::cmp::Ordering;
+use bun_sort::SortByNumber;
+use core::cmp::Reverse;
 
 use bun_alloc::Arena as Bump;
 
@@ -76,7 +77,7 @@ impl core::borrow::Borrow<[u8]> for NameKey {
 /// The names are assigned before printing starts, so the printer only reads them.
 #[derive(Clone, Copy)]
 pub struct Renamer<'a> {
-    pub(crate) symbols: &'a symbol::Map,
+    pub(crate) symbols: &'a symbol::Map<'a>,
     kind: RenamerKind<'a>,
 }
 
@@ -88,7 +89,7 @@ enum RenamerKind<'a> {
 }
 
 impl<'a> Renamer<'a> {
-    pub(crate) fn no_op(symbols: &'a symbol::Map, source: &'a bun_ast::Source<'a>) -> Self {
+    pub(crate) fn no_op(symbols: &'a symbol::Map<'a>, source: &'a bun_ast::Source<'a>) -> Self {
         let kind = RenamerKind::NoOp(source);
         Renamer { symbols, kind }
     }
@@ -105,7 +106,7 @@ impl<'a> Renamer<'a> {
 }
 
 fn original_name_for_symbol<'a>(
-    symbols: &'a symbol::Map,
+    symbols: &'a symbol::Map<'a>,
     source: &'a bun_ast::Source<'a>,
     ref_: Ref,
 ) -> &'a [u8] {
@@ -117,7 +118,7 @@ fn original_name_for_symbol<'a>(
     let resolved = symbols.follow(ref_);
 
     if let Some(symbol) = symbols.get_const(resolved) {
-        symbol.original_name.slice()
+        symbol.original_name
     } else {
         Output::panic(format_args!(
             "Invalid symbol {} in {}",
@@ -246,19 +247,18 @@ impl MinifyRenamer {
         }))
     }
 
-    pub fn as_renamer<'a>(&'a self, symbols: &'a symbol::Map) -> Renamer<'a> {
+    pub fn as_renamer<'a>(&'a self, symbols: &'a symbol::Map<'a>) -> Renamer<'a> {
         let kind = RenamerKind::Minify(self);
         Renamer { symbols, kind }
     }
 
-    fn name_for_symbol<'a>(&'a self, symbols: &'a symbol::Map, ref_: Ref) -> &'a [u8] {
+    fn name_for_symbol<'a>(&'a self, symbols: &'a symbol::Map<'a>, ref_: Ref) -> &'a [u8] {
         let ref_ = symbols.follow(ref_);
         let symbol: &Symbol = symbols.get_const(ref_).unwrap();
 
         let ns = symbol.slot_namespace();
         if ns == SlotNamespace::MustNotBeRenamed {
-            // SAFETY: `original_name` is an AST-arena slice that outlives the renamer.
-            return symbol.original_name.slice();
+            return symbol.original_name;
         }
 
         let i = match symbol
@@ -267,8 +267,7 @@ impl MinifyRenamer {
             .or_else(|| self.top_level_symbol_to_slot.get(&ref_).copied())
         {
             Some(i) => i,
-            // SAFETY: as above.
-            None => return symbol.original_name.slice(),
+            None => return symbol.original_name,
         };
 
         // This has to be a pointer because the string might be stored inline
@@ -431,7 +430,7 @@ impl MinifyRenamer {
                         count: slot.count,
                     }),
             );
-            sorted.sort_unstable_by(|a, b| SlotAndCount::less_than(*a, *b));
+            sorted.sort_by_number(|it| (Reverse(it.count), it.slot));
 
             let mut next_name: isize = 0;
 
@@ -488,21 +487,13 @@ pub struct StableSymbolCount {
 pub(crate) type StableSymbolCountArray = Vec<StableSymbolCount>;
 
 impl StableSymbolCount {
-    pub fn less_than(i: &StableSymbolCount, j: &StableSymbolCount) -> Ordering {
-        if i.count > j.count {
-            return Ordering::Less;
-        }
-        if i.count < j.count {
-            return Ordering::Greater;
-        }
-        if i.stable_source_index < j.stable_source_index {
-            return Ordering::Less;
-        }
-        if i.stable_source_index > j.stable_source_index {
-            return Ordering::Greater;
-        }
-
-        i.ref_.inner_index().cmp(&j.ref_.inner_index())
+    /// What is used the most comes first.
+    pub fn order(&self) -> (Reverse<u32>, u32, u32) {
+        (
+            Reverse(self.count),
+            self.stable_source_index,
+            self.ref_.inner_index(),
+        )
     }
 }
 
@@ -511,13 +502,6 @@ impl StableSymbolCount {
 struct SlotAndCount {
     slot: u32,
     count: u32,
-}
-
-impl SlotAndCount {
-    fn less_than(a: SlotAndCount, b: SlotAndCount) -> Ordering {
-        // Sort by descending count, then ascending slot.
-        b.count.cmp(&a.count).then_with(|| a.slot.cmp(&b.slot))
-    }
 }
 
 /// The linker's one name for each binding that crosses chunks.
@@ -856,7 +840,7 @@ impl<'a> NumberRenamer<'a> {
     /// `cross_chunk_names`: this renamer reserves the names of other chunks' symbols and stores no copy.
     pub fn as_renamer<'r>(
         &'r self,
-        symbols: &'r symbol::Map,
+        symbols: &'r symbol::Map<'r>,
         cross_chunk_names: &'r CrossChunkNames<'r>,
     ) -> Renamer<'r> {
         let kind = RenamerKind::Number(self, cross_chunk_names);
@@ -900,7 +884,7 @@ impl<'a> NumberRenamer<'a> {
             return;
         }
 
-        let original_name = symbol.original_name;
+        let original_name = NameStr::new(symbol.original_name);
         let name = self
             .find_unused_name(original_name, ref_)
             .unwrap_or(original_name);
@@ -946,7 +930,7 @@ impl<'a> NumberRenamer<'a> {
 
     fn name_for_symbol<'r>(
         &'r self,
-        symbols: &'r symbol::Map,
+        symbols: &'r symbol::Map<'r>,
         cross_chunk_names: &CrossChunkNames<'r>,
         ref_: Ref,
     ) -> &'r [u8] {
@@ -966,7 +950,7 @@ impl<'a> NumberRenamer<'a> {
                     return name;
                 }
             }
-            return symbol.original_name.slice();
+            return symbol.original_name;
         };
         let renamed_list = &self.names[row];
 
@@ -980,10 +964,7 @@ impl<'a> NumberRenamer<'a> {
             }
         }
 
-        // SAFETY: `original_name` is an AST-arena slice that outlives the renamer.
-        symbols.symbols_for_source[source_index as usize][inner_index as usize]
-            .original_name
-            .slice()
+        symbols.symbols_for_source[source_index as usize][inner_index as usize].original_name
     }
 }
 
@@ -992,7 +973,7 @@ impl<'a> NumberRenamer<'a> {
 /// parallel. `into_names` hands the result back for `NumberRenamer::absorb`.
 pub struct NestedRenamer<'r> {
     root: &'r NumberRenamer<'r>,
-    symbols: &'r symbol::Map,
+    symbols: &'r symbol::Map<'r>,
     cross_chunk_names: &'r CrossChunkNames<'r>,
     uses: &'r ScopeUses<'r>,
     source_index: u32,
@@ -1014,7 +995,8 @@ pub struct NestedRenamer<'r> {
     /// The AST scope being named and its serial number (from `ROOT_SCOPE + 1`).
     scope: u32,
     next_scope: u32,
-    ast_scope: &'r js_ast::Scope,
+    /// What a binding of `scope` can shadow.
+    span: Option<(u32, u32)>,
     arena: &'r bun_alloc::Arena,
 }
 
@@ -1077,7 +1059,7 @@ impl<'r> NameScopes for NestedRenamer<'r> {
         }
     }
     fn sees(&self, owner: Ref) -> bool {
-        self.uses.sees(owner, self.ast_scope)
+        self.uses.sees(owner, self.span)
     }
 }
 
@@ -1111,17 +1093,17 @@ impl<'r> NestedRenamer<'r> {
             undo: Vec::new(),
             scope: ROOT_SCOPE,
             next_scope: ROOT_SCOPE + 1,
-            ast_scope: const { &js_ast::Scope::EMPTY },
+            span: None,
             arena,
         }
     }
 
     /// Reserves `name` for this file. Call it before `assign_names_recursive`.
-    pub fn reserve(&mut self, name: NameStr) {
+    pub fn reserve(&mut self, name: &'r [u8]) {
         debug_assert_eq!(self.scope, ROOT_SCOPE);
-        let id = match self.id_of(name.slice()) {
+        let id = match self.id_of(name) {
             Some(id) => id,
-            None => self.intern(name),
+            None => self.intern(NameStr::new(name)),
         };
         if self.slot(id).scope != NO_SCOPE {
             return;
@@ -1165,7 +1147,7 @@ impl<'r> NestedRenamer<'r> {
         if symbol.slot_namespace() != SlotNamespace::Default {
             return;
         }
-        let original_name = symbol.original_name;
+        let original_name = NameStr::new(symbol.original_name);
         let name = self
             .find_unused_name(original_name, ref_)
             .unwrap_or(original_name);
@@ -1173,13 +1155,18 @@ impl<'r> NestedRenamer<'r> {
     }
 
     /// Names `scope` and everything below it.
-    pub fn assign_names_recursive(&mut self, scope: &'r js_ast::Scope, sorted: &mut Vec<u32>) {
-        let parent = (self.scope, self.ast_scope);
+    pub fn assign_names_recursive(
+        &mut self,
+        scope: &js_ast::Scope,
+        span: Option<(u32, u32)>,
+        sorted: &mut Vec<u32>,
+    ) {
+        let parent = (self.scope, self.span);
         let undo_mark = self.undo.len();
         let slots_mark = self.slots.len();
         self.scope = self.next_scope;
         self.next_scope += 1;
-        self.ast_scope = scope;
+        self.span = span;
 
         sorted.clear();
         sorted.extend(scope.members.values().map(|value_ref| {
@@ -1187,7 +1174,7 @@ impl<'r> NestedRenamer<'r> {
             value_ref.ref_.inner_index()
         }));
         debug_assert_eq!(sorted.len(), scope.members.count());
-        sorted.sort_unstable();
+        sorted.sort_numbers();
         for i in 0..sorted.len() {
             self.assign_name(Ref::new(
                 sorted[i],
@@ -1199,8 +1186,14 @@ impl<'r> NestedRenamer<'r> {
             self.assign_name(*ref_);
         }
 
-        for child in scope.children.slice() {
-            self.assign_names_recursive(child, sorted);
+        for child in scope.children() {
+            use js_ast::scope::Kind::{Block, CatchBinding, FunctionBody};
+            // A function body or catch block also sees its parameter scope, which it cannot redeclare.
+            let spanning = match (child.kind, scope.kind) {
+                (FunctionBody, _) | (Block, CatchBinding) => scope,
+                _ => child,
+            };
+            self.assign_names_recursive(child, spanning.visit_span(), sorted);
         }
 
         for &(id, prev) in self.undo[undo_mark..].iter().rev() {
@@ -1215,7 +1208,7 @@ impl<'r> NestedRenamer<'r> {
         }
         self.undo.truncate(undo_mark);
         self.slots.truncate(slots_mark);
-        (self.scope, self.ast_scope) = parent;
+        (self.scope, self.span) = parent;
     }
 }
 
@@ -1247,7 +1240,7 @@ pub struct ScopeUses<'a> {
     list: &'a js_ast::ast_result::ScopeUseList,
     parts: &'a [js_ast::Part],
     parts_live: &'a bun_collections::AutoBitSet,
-    symbols: &'a symbol::Map,
+    symbols: &'a symbol::Map<'a>,
     index: core::cell::OnceCell<ScopeUseIndex>,
 }
 
@@ -1274,7 +1267,7 @@ impl<'a> ScopeUses<'a> {
         list: &'a js_ast::ast_result::ScopeUseList,
         parts: &'a [js_ast::Part],
         parts_live: &'a bun_collections::AutoBitSet,
-        symbols: &'a symbol::Map,
+        symbols: &'a symbol::Map<'a>,
     ) -> Self {
         ScopeUses {
             source_index,
@@ -1286,21 +1279,9 @@ impl<'a> ScopeUses<'a> {
         }
     }
 
-    /// Whether a binding in `scope` would capture a reference to `symbol`,
-    /// i.e. whether `symbol` is referenced in `scope` or anywhere inside it.
-    /// A function body or catch block also sees its parameter scope, which it
-    /// cannot redeclare.
-    pub fn sees(&self, symbol: Ref, scope: &js_ast::Scope) -> bool {
-        let scope = match (scope.kind, scope.parent.as_deref()) {
-            (js_ast::scope::Kind::FunctionBody, Some(parent)) => parent,
-            (js_ast::scope::Kind::Block, Some(parent))
-                if parent.kind == js_ast::scope::Kind::CatchBinding =>
-            {
-                parent
-            }
-            _ => scope,
-        };
-        let Some(span) = scope.visit_span() else {
+    /// Whether `symbol` is referenced in `span`, where a binding would capture the reference.
+    pub fn sees(&self, symbol: Ref, span: Option<(u32, u32)>) -> bool {
+        let Some(span) = span else {
             return true;
         };
         if !self.list.tracked {
@@ -1376,7 +1357,7 @@ impl ScopeUseIndex {
                 index.aliases.push((printed.to_raw_bits(), inner as u32));
             }
         }
-        index.aliases.sort_unstable();
+        index.aliases.sort_numbers();
 
         // Bucket the points by symbol (counting sort), then order each
         // symbol's scopes.
@@ -1397,7 +1378,7 @@ impl ScopeUseIndex {
             scope_indices[*slot as usize] = point.scope;
         }
         for symbol in 0..file_symbols.len() {
-            scope_indices[offsets[symbol] as usize..offsets[symbol + 1] as usize].sort_unstable();
+            scope_indices[offsets[symbol] as usize..offsets[symbol + 1] as usize].sort_numbers();
         }
         index.offsets = offsets;
         index.scope_indices = scope_indices;
@@ -1468,20 +1449,19 @@ pub fn compute_reserved_names_for_scope(
     names: &mut StringHashMap<u32>,
 ) {
     for_each_reserved_name_in_scope(scope, symbols, &mut |name| {
-        names.put(name.slice(), 1).expect("unreachable");
+        names.put(name, 1).expect("unreachable");
     });
 }
 
 /// Calls `f` with every name that `scope` must keep.
-pub fn for_each_reserved_name_in_scope(
+pub fn for_each_reserved_name_in_scope<'a>(
     scope: &js_ast::Scope,
-    symbols: &symbol::Map,
-    f: &mut impl FnMut(NameStr),
+    symbols: &symbol::Map<'a>,
+    f: &mut impl FnMut(&'a [u8]),
 ) {
     for member in scope.members.values() {
         let symbol: &Symbol = symbols.get_const(member.ref_).unwrap();
         if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
-            // SAFETY: `original_name` is an AST-arena slice.
             f(symbol.original_name);
         }
     }
@@ -1489,15 +1469,13 @@ pub fn for_each_reserved_name_in_scope(
     for ref_ in scope.generated.slice() {
         let symbol: &Symbol = symbols.get_const(*ref_).unwrap();
         if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
-            // SAFETY: `original_name` is an AST-arena slice.
             f(symbol.original_name);
         }
     }
 
     // Keep traversing down the scope tree toward a direct "eval" or a "with" to get all reserved names
     if scope.contains_direct_eval || scope.contains_with {
-        for child in scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in scope.children() {
             if child.contains_direct_eval || child.contains_with {
                 for_each_reserved_name_in_scope(child, symbols, f);
             }

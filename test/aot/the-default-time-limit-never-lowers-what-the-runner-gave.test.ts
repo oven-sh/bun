@@ -9,6 +9,7 @@ import {
   givenToABunWithAssertions,
   isGivenThatMuchByTheRunner,
   noLongerThan,
+  raiseDefaultTimeout,
   raisingLimits,
 } from "./harness/default-timeout";
 import { test } from "./supported";
@@ -230,10 +231,35 @@ test("no test file here hands a limit of its own to what it took straight from b
   expect(direct).toEqual([]);
 });
 
+// A default of any length, set by any way, goes before the flag.
+test("the files that raise the default set none where the runner gave more, and set one anywhere else", async () => {
+  const path = (file: string) => JSON.stringify(join(import.meta.dir, file));
+  using dir = tempDir("aot-no-default", {
+    "flag.test.ts": `
+import { test } from "bun:test";
+import ${path("harness/commands")};
+import ${path("harness/shared-builds")};
+import ${path("supported")};
+test("no limit of its own", async () => { await Bun.sleep(1_500); });
+`,
+  });
+  await using child = Bun.spawn({
+    cmd: [bunExe(), "test", "--timeout=700", "./flag.test.ts"],
+    cwd: String(dir),
+    env: { ...bunEnv, NO_COLOR: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+  const flagHolds = isGivenThatMuchByTheRunner(process.env.TEST_TMPDIR, bunExe());
+  expect(stdout + stderr).toContain(flagHolds ? "timed out after 700ms" : " 1 pass");
+});
+
+if (isASAN || isDebug) raiseDefaultTimeout(1_000);
 test.skipIf(!isASAN && !isDebug)(
-  "a case of a Bun with assertions outlasts the 120 seconds of the other lanes",
+  "a case of a Bun with assertions outlasts a default that is under the runner's, and the five seconds of bun:test",
   async () => {
-    await Bun.sleep(125_000);
+    await Bun.sleep(6_000);
   },
 );
 

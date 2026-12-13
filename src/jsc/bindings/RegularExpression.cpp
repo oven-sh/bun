@@ -1,8 +1,11 @@
 #include "root.h"
+#include "BunString.h"
 #include "headers-handwritten.h"
 #include "helpers.h"
 #include <JavaScriptCore/Options.h>
 #include <JavaScriptCore/RegExp.h>
+#include <JavaScriptCore/RegExpObject.h>
+#include <JavaScriptCore/YarrFlags.h>
 #include <JavaScriptCore/YarrInterpreter.h>
 #include <wtf/BumpPointerAllocator.h>
 
@@ -89,7 +92,7 @@ extern "C" int Yarr__RegularExpression__matches(Bun::RegularExpression* re, cons
     return static_cast<int>(re->exec(input, 0, offsets.mutableSpan().data()));
 }
 
-// The two below are for src/yarr/lib.rs. `characters` is Latin-1 if `is8Bit`, otherwise UTF-16.
+// `characters` is Latin-1 if `is8Bit`, otherwise UTF-16.
 
 // Null if Yarr refuses the pattern: then `refusal` is set, otherwise `offsetsSize`.
 extern "C" Bun::RegularExpression* Yarr__RegularExpression__compile(const void* characters, uint32_t length, bool is8Bit, uint16_t flags, uint32_t* offsetsSize, uint8_t* refusal)
@@ -134,4 +137,28 @@ extern "C" const int* JSC__RegExp__exec(JSC::EncodedJSValue cell, JSC::JSGlobalO
         return nullptr;
     *count = regExp->numSubpatterns();
     return offsets.subspan(2).data();
+}
+
+extern "C" BunString JSC__RegExpObject__pattern(JSC::RegExpObject* object) { return Bun::toStringRef(object->regExp()->pattern()).leak(); }
+
+extern "C" size_t JSC__RegExpObject__flags(JSC::RegExpObject* object, std::array<Latin1Character, 16>& flags)
+{
+    auto letters = JSC::Yarr::flagsString(object->regExp()->flags());
+    memcpySpan(std::span { flags }, letters.span());
+    return letters.span().size();
+}
+
+extern "C" JSC::RegExpObject* JSC__RegExpObject__copy(JSC::RegExpObject* object, JSC::JSGlobalObject* globalObject)
+{
+    return JSC::RegExpObject::create(JSC::getVM(globalObject), globalObject->regExpStructure(), object->regExp());
+}
+
+extern "C" JSC::RegExpObject* JSC__RegExpObject__tryCreate(JSC::JSGlobalObject* globalObject, JSC::JSString* pattern, JSC::JSString* flags)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto parsedFlags = JSC::Yarr::parseFlags(flags->tryGetValue().data);
+    if (!parsedFlags)
+        return nullptr;
+    auto* regExp = JSC::RegExp::create(vm, pattern->tryGetValue().data, *parsedFlags);
+    return regExp->isValid() ? JSC::RegExpObject::create(vm, globalObject->regExpStructure(), regExp) : nullptr;
 }

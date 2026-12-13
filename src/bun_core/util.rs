@@ -130,7 +130,7 @@ impl ZBox {
         ZBox(v.into_boxed_slice())
     }
     /// Copy `bytes` into a new NUL-terminated allocation.
-    #[inline]
+    #[inline(never)]
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> ZBox {
         let bytes = bytes.as_ref();
         let mut v = Vec::with_capacity(bytes.len() + 1);
@@ -855,13 +855,6 @@ impl Fd {
         if self.is_valid() { Some(self) } else { None }
     }
 
-    /// Deprecated: renamed to `native` because it is unclear what `cast` would cast to.
-    #[deprecated = "use native()"]
-    #[inline]
-    pub fn cast(self) -> FdNative {
-        self.native()
-    }
-
     pub fn stdio_tag(self) -> Option<Stdio> {
         #[cfg(not(windows))]
         {
@@ -1221,7 +1214,6 @@ pub mod io {
     use core::cell::Cell;
 
     use crate::Fd;
-    use crate::output::output_sink;
 
     /// Best-effort writer. Takes `&self` because a `Display` impl can print re-entrantly.
     pub struct Writer<Buf: ?Sized = [Cell<u8>]> {
@@ -1260,7 +1252,7 @@ pub mod io {
                 self.flush()?;
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
-                    let _ = output_sink().write_all_quiet(self.fd.get(), bytes);
+                    let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
                     return Ok(());
                 }
                 spare = &self.buf;
@@ -1274,11 +1266,11 @@ pub mod io {
         pub fn flush(&self) -> crate::CrateResult<()> {
             let pos = self.pos.get();
             if pos > 0 {
-                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the sink
+                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
                 // does not print, so nothing writes to `buf` while this is live.
                 let buffered =
                     unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), pos) };
-                let _ = output_sink().write_all_quiet(self.fd.get(), buffered);
+                let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
             Ok(())
@@ -1462,7 +1454,7 @@ pub mod io {
         }
     }
 
-    impl<'a> Write for bun_alloc::BabyVec<'a, u8> {
+    impl<'a> Write for bun_alloc::ArenaVec<'a, u8> {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
             self.extend_from_slice(buf);
@@ -1780,13 +1772,6 @@ unsafe extern "C" {
     safe fn Bun__StackCheck__initialize();
     /// No preconditions; returns the cached stack-bound pointer for this thread.
     safe fn Bun__StackCheck__getMaxStack() -> *mut core::ffi::c_void;
-    /// `&mut libc::timespec` is ABI-identical to libc's `struct timespec *`
-    /// (thin non-null pointer to a `#[repr(C)]` struct); the type encodes the
-    /// only pointer-validity precondition, so `safe fn` discharges the
-    /// link-time proof and `nano_timestamp`/`Timespec::now_real` call it
-    /// directly.
-    #[cfg(unix)]
-    safe fn clock_gettime(clk_id: libc::clockid_t, tp: &mut libc::timespec) -> core::ffi::c_int;
     /// Bun C++ shim over `QueryPerformanceCounter` (c-bindings.cpp). Infallible
     /// on Windows XP+; out-params are `&mut i64` so pointer validity is typed.
     #[cfg(windows)]
@@ -2486,6 +2471,20 @@ pub mod time {
     // s
     pub const S_PER_DAY: u32 = 86_400;
 
+    /// Howard Hinnant's `civil_from_days`: (year, month from 1, day from 1) of a number of days since 1970-01-01.
+    pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
+        let z = z + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u32; // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+        let mp = (5 * doy + 2) / 153; // [0, 11]
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u8; // [1, 31]
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8; // [1, 12]
+        ((y + (m <= 2) as i64) as i32, m, d)
+    }
+
     /// Wall-clock nanoseconds since the Unix epoch.
     #[inline]
     pub fn nano_timestamp() -> i128 {
@@ -2495,7 +2494,7 @@ pub mod time {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            super::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
             (ts.tv_sec as i128) * NS_PER_S as i128 + (ts.tv_nsec as i128)
         }
         #[cfg(not(unix))]
@@ -2642,8 +2641,7 @@ macro_rules! __runtime_embed_impl {
 /// `bun.schema.api.StringPointer` — `(offset, length)` span into an external
 /// buffer. Canonical definition; re-exported by `bun_string`, `bun_http_types`,
 /// and `bun_url` (formerly each had a structurally-identical copy). Layout MUST
-/// match `extern struct { offset: u32, length: u32 }` — C++ (`WebCore::FetchHeaders`)
-/// and on-disk formats (lockfile, npm manifest cache) read it directly.
+/// match `extern struct { offset: u32, length: u32 }` — on-disk formats (lockfile, npm manifest cache) read it directly.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StringPointer {
@@ -3039,8 +3037,10 @@ pub fn fast_random() -> u64 {
             .take()
             .or_else(|| random_seed().map(rand::DefaultPrng::init));
         let Some(mut prng) = prng else {
-            let now = crate::time::nano_timestamp() as u64;
-            return rand::DefaultPrng::init(now ^ (u64::from(std::process::id()) << 32)).next_u64();
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::time::nano_timestamp() as u64 ^ (u64::from(std::process::id()) << 32);
+            let first = rand::DefaultPrng::init(now).next_u64();
+            return first.wrapping_add(CALLS.fetch_add(1, O::Relaxed));
         };
         let v = prng.next_u64();
         p.set(Some(prng));
@@ -3066,6 +3066,7 @@ pub mod hash {
 pub mod base64 {
     use crate::vec::BorrowedBuf;
     use bun_simdutf_sys::simdutf;
+    use bun_simdutf_sys::simdutf::base64::Alphabet;
 
     /// Max encoded length for `source.len()` input bytes (standard alphabet,
     /// padded). Port of `bun.base64.encodeLen`.
@@ -3078,7 +3079,7 @@ pub mod base64 {
     /// `bun.base64.encode` — standard alphabet, padded. Returns bytes written.
     pub fn encode(dest: &mut [u8], source: &[u8]) -> usize {
         let mut dest = BorrowedBuf::from(dest);
-        simdutf::base64::encode(source, dest.unfilled(), false);
+        simdutf::base64::encode(source, dest.unfilled(), Alphabet::Standard);
         dest.len()
     }
 
@@ -3251,7 +3252,7 @@ static ARGV: core::sync::atomic::AtomicPtr<&'static [&'static ZStr]> =
 /// the kernel-provided block ourselves from a clang-linked
 /// `extern "C" fn main`.
 static OS_ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
+static OS_ARGV: core::sync::atomic::AtomicPtr<crate::CStrRef<'static>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Capture the raw `argc`/`argv` passed to `main` by the C runtime. Must be
@@ -3263,7 +3264,7 @@ static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
 /// the entire process (the kernel/crt argv block does). Calling this after
 /// [`argv()`] has been observed is a logic error — the `Once` slot will
 /// already have been populated from the fallback path.
-pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c_char) {
+pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const crate::CStrRef<'static>) {
     OS_ARGC.store(argc.max(0) as usize, core::sync::atomic::Ordering::Relaxed);
     OS_ARGV.store(argv.cast_mut(), core::sync::atomic::Ordering::Relaxed);
 }
@@ -3271,7 +3272,7 @@ pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c
 /// Kernel-provided argv slice if [`init_argv`] was called, else `None`.
 #[inline]
 #[cfg(not(windows))]
-fn raw_os_argv() -> Option<&'static [*const core::ffi::c_char]> {
+fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
     let p = OS_ARGV.load(core::sync::atomic::Ordering::Relaxed);
     if p.is_null() {
         return None;
@@ -3307,12 +3308,7 @@ fn argv_storage() -> &'static [ZBox] {
         let args = match raw_os_argv() {
             Some(raw) => raw
                 .iter()
-                .map(|&p| {
-                    // SAFETY: kernel argv entries are NUL-terminated and live
-                    // for the process; `init_argv` guarantees `p` is valid.
-                    let s = unsafe { core::ffi::CStr::from_ptr(p) };
-                    ZBox::from_bytes(s.to_bytes())
-                })
+                .map(|arg| ZBox::from_bytes(arg.to_cstr().to_bytes()))
                 .collect(),
             // Entry points that don't go through `extern "C" fn main` (the
             // `cargo test` harness, Rust `fn main()` via `lang_start`). On
@@ -3409,6 +3405,14 @@ impl Iterator for ArgvIter {
 #[inline]
 pub fn argv() -> Argv {
     Argv(argv_view())
+}
+
+/// Empty until the first `argv()` has returned. For the crash handler, which may have interrupted that call.
+pub fn argv_if_initialized() -> Argv {
+    match ARGV.load(core::sync::atomic::Ordering::Acquire).is_null() {
+        true => Argv(&[]),
+        false => argv(),
+    }
 }
 
 // ─── BUN_OPTIONS argv injection ──────────────────────────────────────────────
@@ -3704,8 +3708,7 @@ pub(crate) fn which<'a>(
         buf.0[n..n + bin.len()].copy_from_slice(bin);
         n += bin.len();
         let path = ZStr::nul_terminate(buf, n);
-        // SAFETY: `path` is NUL-terminated (`ZStr`).
-        (unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0).then_some(path)
+        (crate::ffi::access(path.into(), libc::X_OK) == 0).then_some(path)
     }
     // Absolute `bin` → probe it directly without joining `cwd`.
     if bin.starts_with(b"/") {
@@ -3775,7 +3778,7 @@ pub fn maybe_handle_panic_during_process_reload() {
     if is_process_reload_in_progress_on_another_thread() {
         crate::output::flush();
         #[cfg(debug_assertions)]
-        crate::output::debug_warn("panic() called during process reload, ignoring\n");
+        crate::debug_warn!("panic() called during process reload, ignoring");
         park_until_reloaded();
     }
 }
@@ -3792,16 +3795,24 @@ pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]
     });
 }
 
-/// Port of `bun.reloadProcess`. `may_return == true` → returns on failure; `false` → exits with 1.
+/// What `reload_process` does when its call does not replace the process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnReloadFailure {
+    Return,
+    /// Exits with 1, panics on Windows, and parks when another thread is reloading.
+    Exit,
+}
+
+/// Port of `bun.reloadProcess`.
 /// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
 /// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
-pub fn reload_process(clear_terminal: bool, may_return: bool) {
+pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
     // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
     // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
     let owns_reload = RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get());
     if !owns_reload && RELOAD_IN_PROGRESS.swap(true, AOrdering::SeqCst) {
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         park_until_reloaded();
@@ -3825,13 +3836,13 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         let rc = TerminateProcess(GetCurrentProcess(), WATCHER_RELOAD_EXIT);
         if rc == 0 {
             let err = GetLastError();
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process: {}", (err,));
                 return;
             }
             panic!("Error while reloading process: {}", err);
         } else {
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process", ());
                 return;
             }
@@ -3887,11 +3898,9 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         crate::err_generic!(
             "Failed to reload \"<b>{}<r>\": {} <d>(execve)<r>",
             bstr::BStr::new(exec_path.as_bytes()),
-            crate::ErrnoNames::SYS
-                .name(errno)
-                .unwrap_or("unknown error"),
+            crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         crate::Global::exit(1);
@@ -3901,7 +3910,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
     {
         // Bun only targets POSIX + Windows; any other target
         // is a build-time error, not a runtime panic.
-        let _ = (clear_terminal, may_return);
+        let _ = (clear_terminal, on_failure);
         compile_error!("unsupported platform for reload_process");
     }
 }
@@ -4506,7 +4515,7 @@ impl Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
             Timespec {
                 sec: ts.tv_sec,
                 nsec: ts.tv_nsec,
@@ -4520,6 +4529,24 @@ impl Timespec {
             clock_gettime_monotonic(&mut sec, &mut nsec);
             Timespec { sec, nsec }
         }
+    }
+
+    /// The monotonic clock as of the kernel's last timer tick on Linux, so 1 to 10 ms behind [`Timespec::now`] at a fifth of the cost.
+    pub fn now_coarse() -> Timespec {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) == 0 {
+                return Timespec {
+                    sec: ts.tv_sec,
+                    nsec: ts.tv_nsec,
+                };
+            }
+        }
+        Self::now_real()
     }
 
     #[inline]
@@ -4536,14 +4563,6 @@ impl Timespec {
 pub enum TimespecMockMode {
     AllowMockedTime,
     ForceRealTime,
-}
-
-/// `bun_core::timespec_mode::Mode` namespace shim —
-/// Rust can't do inherent associated types stably, so expose a module
-/// instead. Callers write `bun_core::timespec_mode::AllowMockedTime` or use
-/// the `Timespec::now_allow_mocked_time()` helper.
-pub mod timespec_mode {
-    pub use super::TimespecMockMode::*;
 }
 
 /// Mocked-time storage. The data lives at T0 so `Timespec::now` reads it
@@ -4816,7 +4835,7 @@ pub mod perf {
 }
 
 // ── form_data ─────────────────────────────────────────────────────────────
-// `bun.FormData.{Encoding, AsyncFormData, getBoundary}`.
+// `bun.FormData.{Encoding, getBoundary}`.
 // The JSC-touching parts (`toJS`, the field map,
 // multipart parser) stay in `bun_runtime::webcore::form_data`; T0 owns only
 // the encoding-detection types so `Request`/`Response`/`Body` can name them
@@ -4908,22 +4927,6 @@ pub mod form_data {
             i += 1;
         }
         None
-    }
-
-    /// `FormData.AsyncFormData` — heap-allocated, owns its `Encoding`.
-    /// Cleanup is `Drop` on the
-    /// `Box`/`Box<[u8]>` fields — no explicit impl needed.
-    #[derive(Debug)]
-    pub struct AsyncFormData {
-        pub encoding: Encoding,
-    }
-
-    impl AsyncFormData {
-        #[inline]
-        pub fn init(encoding: Encoding) -> Box<AsyncFormData> {
-            // With `Box<[u8]>`, boundary ownership has already transferred.
-            Box::new(AsyncFormData { encoding })
-        }
     }
 }
 /// `bun.FormData` — capitalized namespace alias.

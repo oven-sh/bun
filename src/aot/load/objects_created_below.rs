@@ -2,11 +2,12 @@ use bun_sema::atom::{Interner, known};
 use bun_sema::bind::{Binding, Bound, Decl, Parent, SymbolId};
 use bun_sema::hir::{
     BinOp, Call, CallId, Chain, ExportSpecId, ExprId, ExprKind, File, FileBuilder, Flags, FnBody,
-    FnKind, Func, ListAt, ParamId, PatKind, PropKey, PropKind, Span, StmtId, StmtKind, TypeNodeId,
-    VarDecl, VarDeclId, VarKind,
+    FnKind, Func, ListAt, ParamId, PatKind, PropKey, PropKind, Span, StmtId, StmtKind, Strictness,
+    TypeNodeId, VarDecl, VarDeclId, VarKind,
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use crate::load::react_compiler::module_items::finish_file;
@@ -225,7 +226,7 @@ impl Finder<'_, '_> {
                 prototypes.remove(&symbol);
             }
         }
-        parents.sort_unstable_by_key(|parent| parent.0);
+        parents.sort_by_number(|parent| parent.0);
         prototypes.retain(|_, prototype| {
             let mentions = &mut prototype.mentions;
             mentions.retain(|mention| {
@@ -274,7 +275,7 @@ pub(crate) fn construct_objects_created_below<'s>(
     hir: &mut File<'s>,
     bound: &Bound<'s>,
 ) -> TreeChange {
-    if !hir.is_js
+    if !hir.is_js()
         || hir.has_errors
         || hir.ran_out_of_stack
         || !hir.with_bodies.is_empty()
@@ -289,7 +290,7 @@ pub(crate) fn construct_objects_created_below<'s>(
     if prototypes.is_empty() {
         return TreeChange::Unchanged;
     }
-    prototypes.sort_unstable_by_key(|it| it.declaration.0);
+    prototypes.sort_by_number(|it| it.declaration.0);
     let body: Vec<StmtId> = hir.ids(hir.body).collect();
     let mut file = FileBuilder::from_file(hir);
     let mut statements = Vec::with_capacity(body.len() + prototypes.len());
@@ -327,8 +328,7 @@ pub(crate) fn construct_objects_created_below<'s>(
                 anchor: at,
                 start: at,
                 text_start: at,
-                is_strict: true,
-                is_strict_by_syntax: false,
+                strictness: Strictness::ByModuleFormat,
             });
             let function = file.expr(ExprKind::Fn(function), at, at);
             if let Some(declared) = written.last_mut() {

@@ -227,7 +227,7 @@ fn write_constructor_keyword<'a>(keyword: Ident<'a>, f: &mut Formatter<'a>) {
             true => write!(f, source_text(span.shrink(1, 1))),
             false => write!(
                 f,
-                FormatLiteralStringToken::new(source, false, StringLiteralParentKind::Expression)
+                FormatLiteralStringToken::new(source, StringLiteralParentKind::Expression)
             ),
         });
     } else if f.context().is_quote_needed() {

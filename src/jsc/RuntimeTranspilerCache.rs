@@ -68,7 +68,7 @@ bun_core::declare_scope!(cache, visible);
 /// Version 35: `bun test` hoists `vi.mock` / `jest.mock` / `vi.hoisted` above imports (#10428).
 /// Version 36: `import.meta.glob()` is expanded (#6060).
 /// Version 37: Primitive literal declarations are hoisted with mocks. An `import.meta.glob()` that can't be expanded throws.
-/// Version 38: `inject_jest_globals` participates in the features hash, but only for files that use the `bun test` API.
+/// Version 38: `TestRunRole::injects_globals` participates in the features hash, but only for files that use the `bun test` API.
 /// Version 39: Looking up any `bun test` global, or having a statement hoisted, counts as using that API.
 /// Version 40: Vitest globals leave out `jest`, `xit`, `xtest`, `xdescribe`. Files importing "vitest" get their own features hash.
 /// Version 41: Long hexadecimal, octal and binary literals are rounded to the nearest double.
@@ -364,7 +364,7 @@ impl Entry {
             debug_assert!(file_len == vecs.iter().map(sys::IoVec::size).sum());
 
             let end_position = i64::try_from(file_len).expect("int cast");
-            let _ = sys::preallocate_file(tmpfile.file.fd().cast(), 0, end_position);
+            let _ = sys::preallocate_file(tmpfile.file.fd().native(), 0, end_position);
             while position < end_position {
                 let written = sys::pwritev(tmpfile.file.fd(), vecs, position)?;
                 if written == 0 {

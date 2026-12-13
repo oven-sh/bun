@@ -48,9 +48,9 @@ pub(crate) fn init_for_link(
     }
 
     // Print the messages from loading the config files, because nothing below does.
-    if manager.log_mut().has_any() {
-        let _ = manager.log_mut().print(Output::error_writer());
-        manager.log_mut().reset();
+    if manager.log.has_any() {
+        let _ = manager.log.print(Output::error_writer());
+        manager.log.reset();
     }
 
     Ok((manager, original_cwd))
@@ -82,7 +82,7 @@ pub(crate) fn load_package_for_link(
     };
     lockfile.init_empty();
 
-    let log = manager.log_mut();
+    let log = manager.log;
     package.parse::<()>(
         &mut lockfile,
         manager,
@@ -151,7 +151,7 @@ pub(crate) fn open_global_node_modules(
         Err(e) => {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create node_modules in global dir due to error {}",
+                    "<r><red>error:<r> failed to create node_modules in the global directory: {}",
                     BStr::new(e.name()),
                 );
             }
@@ -228,7 +228,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
         {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create scope in global dir due to error {}",
+                    "<r><red>error:<r> failed to create the scope folder in the global directory: {}",
                     e,
                 );
             }
@@ -242,7 +242,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
                 &bun_paths::Path::resolve(&[pm::global_link_dir_path(manager), name]),
             ) {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create junction to node_modules in global dir due to error {}",
+                    "<r><red>error:<r> failed to create a junction in the global node_modules: {}",
                     e,
                 );
                 Global::crash();
@@ -258,7 +258,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
             ) {
                 if manager.options.log_level != LogLevel::Silent {
                     bun_core::pretty_errorln!(
-                        "<r><red>error:<r> failed to create symlink to node_modules in global dir due to error {}",
+                        "<r><red>error:<r> failed to create a symlink in the global node_modules: {}",
                         BStr::new(e.name()),
                     );
                 }
@@ -269,7 +269,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
         if let Some(e) = link_global_bins(manager, &node_modules, &lockfile, &package, false) {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to link bin due to error {}",
+                    "<r><red>error:<r> failed to link the package's bin: {}",
                     e.name(),
                 );
             }

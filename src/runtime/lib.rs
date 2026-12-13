@@ -14,7 +14,7 @@
 // this crate's `pub(crate)` items alive, so in a test build most of the crate
 // reads as dead code. `dead_code` is checked by the crate's own build.
 #![cfg_attr(test, allow(dead_code))]
-// `#[optimize(size)]` is for what runs once per process or per test file, or only words a message.
+// `#[optimize(size)]` is for what runs once per process, test file or archive, or only words a message.
 
 pub(crate) mod error;
 pub(crate) use error::{Error, Result};
@@ -90,7 +90,7 @@ pub(crate) mod valkey_jsc;
 // so `*_command.rs` and `test/parallel/*.rs` files resolve their
 // `use crate::…` lines without per-file edits.
 pub(crate) use cli::{
-    Cli, Command, build_command, command, filter_arg, package_manager_command, run_command,
+    Command, build_command, command, filter_arg, package_manager_command, run_command,
     shell_completions, test_command,
 };
 

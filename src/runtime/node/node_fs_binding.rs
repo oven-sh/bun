@@ -166,13 +166,16 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let Some(err) = slice.deferred_error.take() {
+    if let bun_jsc::CallKind::Async {
+        deferred_error: Some(err),
+    } = slice.call
+    {
         return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
     }
     Ok(ParsedAsyncArgs::Args(args))
 }
 
-/// An error found before scheduling. The callback goes to nextTick bare: it asserts against an `AsyncContextFrame`.
+/// An error found before scheduling.
 fn reject_before_schedule(
     global: &JSGlobalObject,
     callback: Option<JSValue>,
@@ -223,7 +226,7 @@ impl Binding {
             ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, None, error),
         };
         let vm: &VirtualMachine = global.bun_vm();
-        Ok(AsyncCpTask::create(&cx, self, cp_args, vm))
+        Ok(AsyncCpTask::create(&cx, cp_args, vm))
     }
 
     /// `callSync(.cp)`.

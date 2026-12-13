@@ -1,6 +1,7 @@
 use bun_lint::code_path::{Event, Step};
 use bun_lint::prelude::*;
 use bun_lint::types::IdMap;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -176,7 +177,7 @@ impl<'a> State<'a> {
                 .exprs_of_kind(ExprTag::Await)
                 .chain(file.exprs_of_kind(ExprTag::Yield));
             let mut starts: Vec<u32> = pauses.map(|it| it.span().start).collect();
-            starts.sort_unstable();
+            starts.sort_numbers();
             starts
         });
         let first = pauses.get(pauses.partition_point(|&start| start < span.start));

@@ -63,46 +63,25 @@ it("async setInterval", async () => {
 });
 
 it("refreshed setInterval should not reschedule again", async () => {
-  let relative = performance.now();
+  const { promise, resolve } = Promise.withResolvers();
+  const order = [];
   let runCount = 0;
-  let timer = setInterval(() => {
-    let end = performance.now();
-
-    // loop for 100
-    const spinloop = end;
-    while (performance.now() - spinloop < 100) {
-      end = performance.now();
-    }
-
-    timer.refresh();
-
-    const elapsed = Math.round(end - relative);
-    console.log("Time since last run", elapsed);
-
-    runCount++;
-
-    switch (runCount) {
-      case 1: {
-        if (elapsed < 180) {
-          throw new Error("Expected elapsed time to be greater than 180");
-        }
-        break;
-      }
-      case 3:
-      case 2: {
-        if (elapsed > 180) {
-          throw new Error("Expected elapsed time to be less than 180");
-        }
-        break;
-      }
-    }
-
-    relative = end;
-
-    if (runCount === 3) {
+  const timer = setInterval(() => {
+    order.push("interval");
+    if (++runCount === 3) {
       clearInterval(timer);
+      setTimeout(resolve, 10);
+      return;
     }
-  }, 100);
+
+    // The next run is due after this, so it comes before the timeout unless refresh() puts it off.
+    Bun.sleepSync(25);
+    setTimeout(() => order.push("timeout"), 10);
+    timer.refresh();
+  }, 20);
+
+  await promise;
+  expect(order).toEqual(["interval", "interval", "timeout", "interval", "timeout"]);
 });
 
 it.concurrent("setInterval runs with at least the delay time", async () => {

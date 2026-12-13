@@ -27,7 +27,7 @@ const mostInstructionsMore = 3_000_000;
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))(`compile/aot/perf/${name}`, () => {
+describe.skipIf(isSlowBuild || !!without("instruction counter"))(`compile/aot/perf/${name}`, () => {
   const folder = String(tempDir("aot-first-question-to-a-generator", {}));
   const executable = join(folder, "main");
   const env = { ...bunEnv, ...withSteadyCollections };

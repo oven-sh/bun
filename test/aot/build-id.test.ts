@@ -120,7 +120,7 @@ describe.concurrent.skipIf(isASAN)("the link of a crash report", () => {
 
     expect(await decoded(two.app, two.folder, one.link)).toEqual({
       stdout: "",
-      stderr: `error: --aot-decode-crash-report: that report is from the build whose ID starts with ${one.id.slice(0, 16)}. The ID of this executable starts with ${two.id.slice(0, 16)}. Only the build that crashed can read its report\n`,
+      stderr: `error: --aot-decode-crash-report: the report is from the build whose ID starts with ${one.id.slice(0, 16)}, but this executable's build ID starts with ${two.id.slice(0, 16)}. Only the build that crashed can decode its report\n`,
       exitCode: 1,
     });
   });
@@ -130,7 +130,7 @@ describe.concurrent.skipIf(isASAN)("the link of a crash report", () => {
     expect(unnamed).not.toBe(link);
     expect(await decoded(app, folder, unnamed)).toEqual({
       stdout: "",
-      stderr: `error: --aot-decode-crash-report: that report names no build, so it is not from this executable, whose build ID starts with ${id.slice(0, 16)}\n`,
+      stderr: `error: --aot-decode-crash-report: the report has no build ID, so it isn't from this executable, whose build ID starts with ${id.slice(0, 16)}\n`,
       exitCode: 1,
     });
   });
@@ -173,7 +173,7 @@ describe.concurrent("what it follows", () => {
 describe.concurrent("who has none", () => {
   const refusal = {
     stdout: "",
-    stderr: "error: --aot-build-id: this executable holds no compiled program\n",
+    stderr: "error: --aot-build-id: this executable contains no compiled program\n",
     exitCode: 1,
   };
   test("Bun itself", async () => {

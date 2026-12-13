@@ -38,9 +38,7 @@ use bun_output::{declare_scope, scoped_log};
 use bun_paths::{self, Path};
 use bun_ptr::{AliasableBox, CellExt as _};
 use bun_spawn::SpawnResultExt as _;
-use bun_spawn::{
-    self, EventLoopHandle, ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, Status, Stdio,
-};
+use bun_spawn::{self, EventLoopHandle, ProcessExit, ProcessHandle, SpawnOptions, Status, Stdio};
 use bun_sys::{self, Fd, File};
 use bun_which::which;
 
@@ -174,7 +172,9 @@ unsafe extern "C" fn Bun__Chrome__ensure(
 
 bun_spawn::link_impl_ProcessExit! {
     ChromeProcess for ChromeProcess => |this| {
-        on_process_exit(status, _rusage) => ChromeProcess::on_exit(this, &status),
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(WebView, {
+            ChromeProcess::on_exit(this, &status)
+        }),
     }
 }
 
@@ -378,7 +378,7 @@ fn find_playwright_shell() -> Option<ZBox> {
             Ok(None) => break,
             Err(_) => return None,
         };
-        if entry.kind != bun_sys::EntryKind::Directory {
+        if entry.kind() != bun_sys::EntryKind::Directory {
             continue;
         }
         // The iterator requests UTF-8 names
@@ -475,7 +475,7 @@ fn spawn(
         );
 
         let event_loop = EventLoopHandle::init(vm.event_loop_ptr());
-        let mut endpoints = Endpoints::create(event_loop)?;
+        let (endpoints, child_ends) = Endpoints::create(event_loop)?;
 
         // Minimal flags. --remote-debugging-pipe is the one that matters;
         // --headless works on both full Chrome (switches to headless mode) and
@@ -559,7 +559,7 @@ fn spawn(
             } else {
                 Stdio::Ignore
             },
-            extra_fds: endpoints.child_fds(), // dup2'd to child fd 3 and 4, in order
+            extra_fds: child_ends.fds(), // dup2'd to child fd 3 and 4, in order
             argv0: argv.first(),
             ..SpawnOptions::default()
         };
@@ -567,7 +567,7 @@ fn spawn(
         let spawned = bun_spawn::spawn_process(&opts, argv, Some(env.as_list()))??;
 
         // Keeping our copies of the child's ends would mask Chrome's death (no EOF).
-        endpoints.close_child_ends();
+        drop(child_ends);
 
         endpoints.attach(spawned.to_process_handle(event_loop))
     }
@@ -583,13 +583,23 @@ unsafe extern "C" {
 #[cfg(not(windows))]
 struct Endpoints {
     parent: File,
-    /// `None` once closed.
-    child: Option<File>,
+}
+
+#[cfg(not(windows))]
+struct ChildEnds(File);
+
+#[cfg(not(windows))]
+impl ChildEnds {
+    fn fds(&self) -> Box<[Stdio]> {
+        let child = self.0.fd();
+        // The one socket at both fd 3 (Chrome reads) and fd 4 (Chrome writes).
+        vec![Stdio::Pipe(child), Stdio::Pipe(child)].into_boxed_slice()
+    }
 }
 
 #[cfg(not(windows))]
 impl Endpoints {
-    fn create(_event_loop: EventLoopHandle) -> crate::Result<Endpoints> {
+    fn create(_event_loop: EventLoopHandle) -> crate::Result<(Endpoints, ChildEnds)> {
         // Only our end goes nonblocking (for usockets); Chrome's reader thread wants its end blocking.
         let [parent, child] = bun_sys::socketpair(
             libc::AF_UNIX as i32,
@@ -599,20 +609,10 @@ impl Endpoints {
         )?;
         let endpoints = Endpoints {
             parent: File::from_fd(parent),
-            child: Some(File::from_fd(child)),
         };
+        let child_ends = ChildEnds(File::from_fd(child));
         bun_sys::set_nonblocking(parent)?;
-        Ok(endpoints)
-    }
-
-    fn child_fds(&self) -> Box<[Stdio]> {
-        let child = self.child.as_ref().expect("endpoints live").fd();
-        // The one socket at both fd 3 (Chrome reads) and fd 4 (Chrome writes).
-        vec![Stdio::Pipe(child), Stdio::Pipe(child)].into_boxed_slice()
-    }
-
-    fn close_child_ends(&mut self) {
-        self.child = None;
+        Ok((endpoints, child_ends))
     }
 
     /// Publishes the singleton and returns our fd for C++ to adopt.
@@ -623,7 +623,7 @@ impl Endpoints {
         });
         let process = &chrome.process;
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
-        let handler = unsafe { ProcessExit::new(ProcessExitKind::ChromeProcess, chrome.as_ptr()) };
+        let handler = unsafe { ProcessExit::of(chrome.as_ptr()) };
         process.set_exit_handler(handler);
         if let Err(e) = process.watch() {
             scoped_log!(Chrome, "watch failed: {}", e);
@@ -636,7 +636,6 @@ impl Endpoints {
         PID.store(process.pid, Ordering::Relaxed);
         unreaped().with_taken(|unreaped| unreaped.push(chrome));
 
-        debug_assert!(self.child.is_none());
         // usockets owns the fd from here on; this module only owns the process.
         Ok(self.parent.into_raw().native())
     }
@@ -646,15 +645,24 @@ impl Endpoints {
 
 #[cfg(windows)]
 struct Endpoints {
-    /// The child's fds 3 and 4; `None` once closed.
-    child: Option<[File; 2]>,
     cmd: Pipe,
     reply: Pipe,
 }
 
+/// The child's fds 3 and 4.
+#[cfg(windows)]
+struct ChildEnds([File; 2]);
+
+#[cfg(windows)]
+impl ChildEnds {
+    fn fds(&self) -> Box<[Stdio]> {
+        self.0.iter().map(|file| Stdio::Pipe(file.fd())).collect()
+    }
+}
+
 #[cfg(windows)]
 impl Endpoints {
-    fn create(event_loop: EventLoopHandle) -> crate::Result<Endpoints> {
+    fn create(event_loop: EventLoopHandle) -> crate::Result<(Endpoints, ChildEnds)> {
         use bun_sys::windows::{PipeDirection, PipeMode, create_pipe_pair};
         let create_pipe = |direction| {
             let pair = create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
@@ -666,20 +674,10 @@ impl Endpoints {
         };
         let (cmd, cmd_child) = create_pipe(PipeDirection::Outbound)?;
         let (reply, reply_child) = create_pipe(PipeDirection::Inbound)?;
-        Ok(Endpoints {
-            child: Some([cmd_child, reply_child]),
-            cmd,
-            reply,
-        })
-    }
-
-    fn child_fds(&self) -> Box<[Stdio]> {
-        let child = self.child.as_ref().expect("endpoints live");
-        child.iter().map(|file| Stdio::Pipe(file.fd())).collect()
-    }
-
-    fn close_child_ends(&mut self) {
-        self.child = None;
+        Ok((
+            Endpoints { cmd, reply },
+            ChildEnds([cmd_child, reply_child]),
+        ))
     }
 
     /// Moves our ends into a [`ChromeProcess`], starts reading replies, and publishes it.
@@ -718,7 +716,7 @@ impl Endpoints {
         }
 
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
-        let handler = unsafe { ProcessExit::new(ProcessExitKind::ChromeProcess, self_ptr) };
+        let handler = unsafe { ProcessExit::of(self_ptr) };
         process.set_exit_handler(handler);
         process.disable_keeping_event_loop_alive();
         PID.store(process.pid, Ordering::Relaxed);
@@ -962,7 +960,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// The file can be stale — Chrome crashed without cleaning up, or was
 /// restarted with a different browser-id. The subsequent WS connect
 /// fails with a close code; C++ falls back to spawn in that case
-/// (m_wasAutoDetected gate in wsOnClose). We don't pre-validate here
+/// (m_wasAutoDetected gate in onWebSocketClose). We don't pre-validate here
 /// because that'd need a network round-trip which defeats the file.
 ///
 /// # Safety

@@ -113,15 +113,13 @@ impl PackageManager {
                     else {
                         break 'brk None;
                     };
-                    // `*out_name_and_version_hash` is set on every exit path after this point.
-                    if patched_dep.patchfile_hash_is_null {
-                        *out_name_and_version_hash = Some(name_and_version_hash);
+                    *out_name_and_version_hash = Some(name_and_version_hash);
+                    let Some(patchfile_hash) = patched_dep.patchfile_hash() else {
                         self.set_preinstall_state(pkg.meta.id, PreinstallState::CalcPatchHash);
                         return PreinstallState::CalcPatchHash;
-                    }
-                    *out_patchfile_hash = Some(patched_dep.patchfile_hash().unwrap());
-                    *out_name_and_version_hash = Some(name_and_version_hash);
-                    break 'brk Some(patched_dep.patchfile_hash().unwrap());
+                    };
+                    *out_patchfile_hash = Some(patchfile_hash);
+                    break 'brk Some(patchfile_hash);
                 };
 
                 let mut buf = bun_paths::path_buffer_pool::get();
@@ -448,11 +446,11 @@ fn put_npm_package_env(
     };
     let json_src =
         bun_ast::Source::init_path_string(package_json_path.as_bytes(), json_buf.as_slice());
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
 
     initialize_store();
 
-    let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &mut log) else {
+    let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &log) else {
         return Ok(());
     };
     let own: [(&[u8], &[u8]); 2] = [

@@ -377,7 +377,8 @@ console.log(Component);
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
   expect(stdout).toBe("");
-  expect(normalizeBunSnapshot(stderr, String(dir))).toMatchInlineSnapshot(`
+  // The progress is shown once half a second has passed.
+  expect(normalizeBunSnapshot(stderr.replace(/^Analyzing .*\n/gm, ""), String(dir))).toMatchInlineSnapshot(`
     "error: No component export found in "<dir>/Component.tsx"
 
     Please add an export to your file. For example:

@@ -558,7 +558,7 @@ describe.concurrent("css module exports", () => {
     });
     const { stdout, stderr, exitCode } = await run(String(dir), "e.ts");
     expect({ stdout: normalizeBunSnapshot(stdout, dir), stderr, exitCode }).toEqual({
-      stdout: `BuildMessage: ENOENT reading "<dir>/a.module.css"\n{"b":"b_Kd7Gww"}`,
+      stdout: `BuildMessage: Could not read "<dir>/a.module.css": No such file or directory (ENOENT)\n{"b":"b_Kd7Gww"}`,
       stderr: "",
       exitCode: 0,
     });

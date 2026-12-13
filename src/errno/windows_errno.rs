@@ -8,7 +8,7 @@ use core::ffi::c_int;
 
 // `Win32Error` / `NTSTATUS` / the NTSTATUS→errno mapper live locally in this
 // module (their only external use is via `SystemErrno::init`, defined here).
-pub use self::windows::{NTSTATUS, Win32Error, Win32ErrorExt};
+pub use self::windows::{Win32Error, Win32ErrorExt};
 use crate::uv;
 
 /// Mirrors `bun_errno::posix` on POSIX targets so callers can `use
@@ -261,7 +261,8 @@ impl SystemErrnoInit for u32 {
 }
 
 impl SystemErrno {
-    pub(crate) const MAX: usize = 138;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 138;
 
     /// Windows' libuv-mapped errno set spells this `ENOTSUP`; alias the POSIX
     /// `EOPNOTSUPP` name so cross-platform `match` arms compile unchanged.

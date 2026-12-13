@@ -6,6 +6,7 @@ import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
 import { sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation as executablePath } from "../aot/harness/without-debug-information";
+import { expectFunctionTableWithout, isCutOrFilled, readPe } from "../internal/trim/pe-file";
 import { canTrim, featureNamed, followedRequirements, probeTrim, textOf, trimFeatures } from "./compile-trim-features";
 
 type Compile = Exclude<Bun.BuildConfig["compile"], boolean | string | undefined>;
@@ -274,6 +275,20 @@ test("--trim-without suggests a name that it takes", async () => {
         expect(endOfBun).toBeGreaterThanOrEqual(0);
         expect(segments.slice(endOfBun + 1).length).toBeGreaterThan(0);
         expect(await run([hello.executable], folder)).toEqual(saysHello);
+      },
+    );
+
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: the table by which Windows unwinds the stack lists the functions that are left`,
+      async () => {
+        const bun = readPe(executablePath ?? bunExe());
+        for (const more of isAot ? [[], ["--trim"]] : [["--trim"]]) {
+          const hello = readPe((await build("hello.ts", ...flags, ...more)).file);
+          const { before, after } = expectFunctionTableWithout(hello, bun, (address, isCode) =>
+            isCutOrFilled(hello, bun, address, isCode),
+          );
+          expect(after).toBeLessThan(before * 0.9);
+        }
       },
     );
 

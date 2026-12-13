@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use core::fmt;
 use std::borrow::Cow;
 
@@ -24,6 +25,8 @@ use crate::lockfile::tree;
 use crate::resolution;
 #[cfg(windows)]
 use crate::windows_shim::BinLinkingShim as WinBinLinkingShim;
+#[cfg(windows)]
+use crate::windows_shim::BinPathKind;
 #[cfg(windows)]
 use crate::windows_shim::Shebang as WinShimShebang;
 
@@ -229,7 +232,8 @@ impl Bin {
         Ok(Bin::default())
     }
 
-    pub(crate) fn to_json<W: fmt::Write, const STYLE: ToJsonStyle>(
+    /// On a single line if there is no `indent`.
+    pub(crate) fn to_json<W: fmt::Write>(
         &self,
         indent: Option<&mut u32>,
         buf: &[u8],
@@ -238,7 +242,7 @@ impl Bin {
         write_indent: fn(&mut W, &mut u32) -> fmt::Result,
     ) -> fmt::Result {
         debug_assert!(self.tag != Tag::None);
-        if STYLE == ToJsonStyle::SingleLine {
+        let Some(indent) = indent else {
             match self.tag {
                 Tag::None => {}
                 Tag::File => {
@@ -280,9 +284,7 @@ impl Bin {
             }
 
             return Ok(());
-        }
-
-        let indent = indent.unwrap();
+        };
 
         match self.tag {
             Tag::None => {}
@@ -376,12 +378,6 @@ impl Bin {
         debug_assert!(self.tag == Tag::Map);
         &bun_core::cast_slice(core::slice::from_ref(&self.value))[0]
     }
-}
-
-#[derive(core::marker::ConstParamTy, PartialEq, Eq)]
-pub enum ToJsonStyle {
-    SingleLine,
-    MultiLine,
 }
 
 // The canonical
@@ -480,17 +476,18 @@ impl<'a> NamesIterator<'a> {
         if self.done {
             return Ok(None);
         }
-        if self.dir_iterator.is_none() {
-            let package_name = self.package_name.slice(self.string_buffer);
-            let target = path::from_portable(self.bin.dir().slice(self.string_buffer));
-            let bin_dir = Path::join(&[package_name, &target]);
-            let child_dir = sys::Dir::borrow(&self.destination_node_modules)
-                .open_at(&bin_dir)
-                .map_err(Error::from)?;
-            self.dir_iterator = Some(sys::dir_iterator::iterate_owned(child_dir));
-        }
-
-        let iter = self.dir_iterator.as_mut().unwrap();
+        let iter = match &mut self.dir_iterator {
+            Some(iter) => iter,
+            unopened @ None => {
+                let package_name = self.package_name.slice(self.string_buffer);
+                let target = path::from_portable(self.bin.dir().slice(self.string_buffer));
+                let bin_dir = Path::join(&[package_name, &target]);
+                let child_dir = sys::Dir::borrow(&self.destination_node_modules)
+                    .open_at(&bin_dir)
+                    .map_err(Error::from)?;
+                unopened.insert(sys::dir_iterator::iterate_owned(child_dir))
+            }
+        };
         while let Some(entry) = iter.next().unwrap_or(None) {
             if !is_bin_entry(&entry) {
                 continue;
@@ -714,7 +711,7 @@ fn bin_dir_path(node_modules: &[u8]) -> Path {
 
 /// For the entries of `directories.bin`. A bin name never has a `\`, see `normalized_bin_name`.
 fn is_bin_entry(entry: &sys::dir_iterator::IteratorResult<'_>) -> bool {
-    matches!(entry.kind, sys::EntryKind::SymLink | sys::EntryKind::File)
+    matches!(entry.kind(), sys::EntryKind::SymLink | sys::EntryKind::File)
         && !strings::contains_char(entry.name.slice_u8(), b'\\')
 }
 
@@ -1105,10 +1102,10 @@ impl<'a> Linker<'a> {
 
         // The shim resolves `bin_path` relative to the parent of its directory. Other targets are
         // absolute.
-        let (bin_path, is_absolute_target): (&[u8], bool) =
+        let (bin_path, bin_path_kind) =
             match strings::without_prefix_if_possible_comptime(rel_target.as_bytes(), b"..\\") {
-                Some(rel_to_parent) => (rel_to_parent, false),
-                None => (abs_target.as_bytes(), true),
+                Some(rel_to_parent) => (rel_to_parent, BinPathKind::Relative),
+                None => (abs_target.as_bytes(), BinPathKind::Absolute),
             };
 
         let bin_path_w: &[u16] = &OSPath::from(bin_path);
@@ -1122,7 +1119,7 @@ impl<'a> Linker<'a> {
 
         let shim = WinBinLinkingShim {
             bin_path: bin_path_w,
-            is_absolute_target,
+            bin_path_kind,
             shebang,
         };
 
@@ -1770,7 +1767,7 @@ fn bin_owners(
         (bin.tag != Tag::None && package_id != excluded).then_some((order, package_id, alias))
     })
     .collect();
-    packages.sort_by_key(|&(order, ..)| order);
+    packages.shared_sort_by_key(|&(order, ..)| order);
     for (_, package_id, alias) in packages {
         for_each_bin_name(lockfile, package_id, *alias, &node_modules, |name| {
             let entry = bun_core::handle_oom(owners.get_or_put(name));

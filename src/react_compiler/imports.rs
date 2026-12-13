@@ -87,7 +87,7 @@ impl ProgramContext {
         // avoids name conflicts with any binding in the file. This matches
         // Babel's generateUid() which checks all scopes.
         for binding in symbols {
-            if let Ok(name) = core::str::from_utf8(binding.original_name.slice()) {
+            if let Ok(name) = core::str::from_utf8(binding.original_name) {
                 self.known_referenced_names.insert(name.to_string());
             }
         }

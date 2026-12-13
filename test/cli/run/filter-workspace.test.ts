@@ -711,7 +711,7 @@ describe("bun", () => {
   test("respects --elide-lines argument", () => {
     runElideLinesTest({
       elideLines: 15,
-      target_pattern: [/\[5 lines elided\]/, /(?:log_line[\s\S]*?){20}/],
+      target_pattern: [/\[5 lines elided\](?:[^\n]*\n[^\n]*log_line){15}/],
     });
   });
 

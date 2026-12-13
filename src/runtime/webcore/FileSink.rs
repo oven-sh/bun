@@ -36,10 +36,9 @@ pub(crate) struct FileSink {
     inflight_write_ref: Cell<Option<RefPtr<FileSink>>>,
     pub(crate) event_loop_handle: EventLoopHandle,
     pub(crate) written: Cell<usize>,
-    pub(crate) pending: JsCell<streams::WritablePending>,
+    pub(crate) pending: streams::WritablePending,
     pub(crate) source: Cell<streams::SourceHandle>,
     pub(crate) done: Cell<bool>,
-    pub(crate) started: Cell<bool>,
     /// From a write that is pending, or a native source that is piped in, until the writer closes.
     keep_alive_ref: Cell<Option<RefPtr<FileSink>>>,
     /// `to_result` returned `Backpressure` to a ByteStream; drain callbacks resume it.
@@ -47,11 +46,7 @@ pub(crate) struct FileSink {
 
     // TODO: these fields are duplicated on writer()
     // we should not duplicate these fields...
-    pub(crate) pollable: Cell<bool>,
-    pub(crate) nonblocking: Cell<bool>,
     pub(crate) force_sync: Cell<bool>,
-
-    pub(crate) is_socket: Cell<bool>,
     pub(crate) fd: Cell<Fd>,
 
     pub(crate) auto_flusher: AutoFlusher,
@@ -73,7 +68,7 @@ pub(crate) struct FileSink {
     pub(crate) js_sink_ref: JsCell<bun_jsc::strong::Optional>,
     /// Armed while a file this sink opened for a `Bun.ModuleGraph`'s script is open, and under
     /// `bun test --isolate` while its copy of a descriptor is.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
 }
@@ -198,10 +193,8 @@ impl FileSink {
 
         self.writer.close(self);
 
-        self.pending.with_mut(|p| {
-            p.result =
-                streams::Writable::Err(sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write));
-        });
+        let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
+        self.pending.set_result(Err(err));
         self.run_pending();
 
         // `on_close` isn't reached if the writer was closed already.
@@ -228,9 +221,7 @@ impl FileSink {
         self.run_pending_armed.set(false);
 
         let _entered = self.event_loop().entered();
-        if self.pending.get().state == streams::PendingState::Pending {
-            self.pending.take().run();
-        }
+        self.pending.run();
 
         // See `protect_js_wrapper`.
         self.js_sink_ref.set(Default::default());
@@ -260,7 +251,7 @@ impl WriteHandler for FileSink {
             return;
         }
 
-        let was_pending = self.pending.get().state == streams::PendingState::Pending;
+        let was_pending = self.pending.is_pending();
         let resumes = was_pending || (status == WriteStatus::Drained && !has_pending_data);
         // Opened before `run_pending` so the settle and the resume share one checkpoint.
         let _entered = if resumes && self.source_pending_pull.get() {
@@ -270,15 +261,7 @@ impl WriteHandler for FileSink {
         };
         if was_pending {
             // What the pending operation accepted. `amount` is only what this drain wrote.
-            let consumed = self.pending.get().consumed;
-            // when "done" is true, we will never receive more data.
-            if self.done.get() || status == WriteStatus::EndOfFile {
-                self.pending
-                    .with_mut(|p| p.result = streams::Writable::OwnedAndDone(consumed));
-            } else {
-                self.pending
-                    .with_mut(|p| p.result = streams::Writable::Owned(consumed));
-            }
+            self.pending.set_result(Ok(self.pending.consumed.get()));
 
             // The caller may close its descriptor as soon as `end()` settles.
             #[cfg(windows)]
@@ -311,9 +294,8 @@ impl WriteHandler for FileSink {
     fn on_error(&self, err: sys::Error) {
         bun_core::scoped_log!(FileSink, "onError({:?})", err);
         self.record_stream_error(streams::StreamError::Error(err.clone()));
-        if self.pending.get().state == streams::PendingState::Pending {
-            self.pending
-                .with_mut(|p| p.result = streams::Writable::Err(err));
+        if self.pending.is_pending() {
+            self.pending.set_result(Err(err));
             if let Some(vm) = self.js_vm() {
                 if vm.is_inside_deferred_task_queue.get() {
                     self.run_pending_later();
@@ -530,11 +512,11 @@ impl FileSink {
     /// A restarted writer never reports the in-flight write. Promise reactions run after `start()` returns.
     #[cfg(windows)]
     fn settle_inflight_file_write(&self) {
-        if self.pending.get().state == streams::PendingState::Pending
+        if self.pending.is_pending()
             && !self.writer.is_backed_up()
             && self.writer.is_writing_to_file()
         {
-            self.pending.take().run();
+            self.pending.run();
             self.js_sink_ref.set(Default::default());
         }
     }
@@ -549,12 +531,6 @@ impl FileSink {
             return sys::Result::Ok(());
         }
 
-        // reshaped for borrowck — split into a local capture and apply after.
-        // R-2: out-params for `bun_io::open_for_writing` are local then `Cell::set`.
-        let mut is_tty_out = false;
-        let mut pollable_out = self.pollable.get();
-        let mut is_socket_out = self.is_socket.get();
-        let mut nonblocking_out = self.nonblocking.get();
         // `OpenForWritingInput` is impl'd for
         // `bun_io::PathOrFileDescriptor`, not `webcore::PathOrFileDescriptor`;
         // bridge by-value here. The borrowed slice is valid for the duration of
@@ -563,26 +539,13 @@ impl FileSink {
             PathOrFileDescriptor::Fd(fd) => bun_io::PathOrFileDescriptor::Fd(*fd),
             PathOrFileDescriptor::Path(slice) => bun_io::PathOrFileDescriptor::Path(slice.slice()),
         };
-        let open = |pollable_out: &mut bool,
-                    is_socket_out: &mut bool,
-                    nonblocking_out: &mut bool,
-                    is_tty_out: &mut bool| {
+        let open = || {
             bun_io::open_for_writing(
                 Fd::cwd(),
                 &io_path,
                 options.flags(),
                 options.mode,
-                pollable_out,
-                is_socket_out,
                 self.force_sync.get(),
-                nonblocking_out,
-                is_tty_out,
-                |_tty: &mut bool| {
-                    #[cfg(unix)]
-                    {
-                        *_tty = true;
-                    }
-                },
                 is_pollable,
             )
         };
@@ -592,34 +555,21 @@ impl FileSink {
         {
             return sys::Result::Err(error);
         }
-        let mut result = open(
-            &mut pollable_out,
-            &mut is_socket_out,
-            &mut nonblocking_out,
-            &mut is_tty_out,
-        );
+        let mut result = open();
         if options.mkdirp {
             if let (sys::Result::Err(err), bun_io::PathOrFileDescriptor::Path(path)) =
                 (&result, &io_path)
             {
                 if err.get_errno() == sys::E::ENOENT {
                     result = match webcore::blob::mkdirp_parent(path) {
-                        Ok(()) => open(
-                            &mut pollable_out,
-                            &mut is_socket_out,
-                            &mut nonblocking_out,
-                            &mut is_tty_out,
-                        ),
+                        Ok(()) => open(),
                         Err(err) => Err(err),
                     };
                 }
             }
         }
-        self.pollable.set(pollable_out);
-        self.is_socket.set(is_socket_out);
-        self.nonblocking.set(nonblocking_out);
 
-        let file = result?;
+        let opened = result?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
             let is_whole = options.flags() & sys::O::TRUNC != 0;
@@ -638,7 +588,7 @@ impl FileSink {
         {
             self.settle_inflight_file_write();
             if self.force_sync.get() {
-                self.writer.start_sync(self, file.into())?;
+                self.writer.start_sync(self, opened.file.into())?;
                 self.writer.update_ref(false);
                 return sys::Result::Ok(());
             }
@@ -646,7 +596,7 @@ impl FileSink {
 
         match self
             .writer
-            .start(self, event_loop, file, self.pollable.get())
+            .start(self, event_loop, opened.file, opened.target.is_pollable())
         {
             sys::Result::Err(err) => return sys::Result::Err(err),
             sys::Result::Ok(()) => {
@@ -655,20 +605,22 @@ impl FileSink {
                 self.writer.update_ref(false);
                 #[cfg(unix)]
                 {
+                    use bun_io::WriteTarget;
                     // TTY writes are synchronous, as in Node.
-                    let force_sync = self.force_sync.get() || is_tty_out;
+                    let force_sync = self.force_sync.get() || opened.target == WriteTarget::Tty;
                     self.writer.set_force_sync(force_sync);
 
-                    if self.nonblocking.get() {
+                    if opened.nonblocking {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Nonblocking);
                     }
 
-                    if self.is_socket.get() {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Socket);
-                    } else if is_tty_out {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Tty);
-                    } else if self.pollable.get() {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo);
+                    match opened.target {
+                        WriteTarget::Socket => {
+                            self.writer.set_poll_flag(bun_io::FilePollFlag::Socket)
+                        }
+                        WriteTarget::Tty => self.writer.set_poll_flag(bun_io::FilePollFlag::Tty),
+                        WriteTarget::Pipe => self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo),
+                        WriteTarget::File => {}
                     }
                 }
             }
@@ -726,7 +678,6 @@ impl FileSink {
         }
 
         self.done.set(false);
-        self.started.set(true);
         self.source.get().start();
         sys::Result::Ok(())
     }
@@ -762,12 +713,11 @@ impl FileSink {
         match self.writer.flush(self) {
             WriteResult::Err(err) => {
                 self.update_ref(false);
-                // On POSIX `flush()` does not call `on_error`, and the pending slot still holds `Owned(consumed)`.
+                // On POSIX and for a disk file, `flush()` does not call `on_error`, and `pending` still has `Ok(consumed)`.
                 self.record_stream_error(streams::StreamError::Error(err.clone()));
                 self.done.set(true);
-                if self.pending.get().state == streams::PendingState::Pending {
-                    self.pending
-                        .with_mut(|p| p.result = streams::Writable::Err(err));
+                if self.pending.is_pending() {
+                    self.pending.set_result(Err(err));
                 }
                 self.writer.end(self);
                 self.run_pending_later();
@@ -803,10 +753,8 @@ impl FileSink {
     ) -> sys::Result<JSValue> {
         let _ = wait;
 
-        if self.pending.get().state == streams::PendingState::Pending {
-            if let streams::WritableFuture::Promise { strong, .. } = &self.pending.get().future {
-                return sys::Result::Ok(strong.value());
-            }
+        if self.pending.is_pending() {
+            return sys::Result::Ok(self.pending.promise(cx));
         }
 
         if self.done.get() {
@@ -895,7 +843,7 @@ impl FileSink {
         this
     }
 
-    pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable {
+    pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
         }
@@ -938,7 +886,7 @@ impl FileSink {
         }
     }
 
-    pub(crate) fn write_latin1(&self, data: &streams::Result<'_>) -> streams::Writable {
+    pub(crate) fn write_latin1(&self, data: &streams::Result<'_>) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
         }
@@ -954,7 +902,7 @@ impl FileSink {
         self.to_result(rc, accepted)
     }
 
-    pub(crate) fn write_utf16(&self, text: &[u16]) -> streams::Writable {
+    pub(crate) fn write_utf16(&self, text: &[u16]) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
         }
@@ -1014,13 +962,13 @@ impl FileSink {
         // every synchronous arm that tears the writer down here must settle it
         // (mirrors `on_auto_flush`). `close()` can't hand the promise back, so
         // the outcome is delivered via `run_pending` and the call returns `Ok`.
-        let has_pending = self.pending.get().state == streams::PendingState::Pending;
+        let has_pending = self.pending.is_pending();
 
         match self.writer.flush(self) {
             WriteResult::Done(written) | WriteResult::Wrote(written) => {
                 self.written.set(self.written.get() + written as usize); // @truncate
                 if has_pending {
-                    // `to_result` already seeded `Owned(consumed)`; just deliver it.
+                    // `to_result` already called `set_result`; just deliver it.
                     self.run_pending_later();
                 }
                 self.end_writer();
@@ -1030,8 +978,7 @@ impl FileSink {
                 self.record_stream_error(streams::StreamError::Error(e.clone()));
                 self.done.set(true);
                 if has_pending {
-                    self.pending
-                        .with_mut(|p| p.result = streams::Writable::Err(e));
+                    self.pending.set_result(Err(e));
                     self.run_pending_later();
                     self.end_writer();
                     return sys::Result::Ok(());
@@ -1063,11 +1010,8 @@ impl FileSink {
 
     pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
         if self.done.get() {
-            if self.pending.get().state == streams::PendingState::Pending {
-                if let streams::WritableFuture::Promise { strong, .. } = &self.pending.get().future
-                {
-                    return sys::Result::Ok(strong.value());
-                }
+            if self.pending.is_pending() {
+                return sys::Result::Ok(self.pending.promise(cx));
             }
             return sys::Result::Ok(JSValue::js_number(self.written.get() as f64));
         }
@@ -1078,17 +1022,15 @@ impl FileSink {
         // `self.pending`; every arm that tears the writer down here with a
         // backpressured `write()` outstanding must hand that promise back and
         // schedule `run_pending` to settle it.
-        let has_pending = self.pending.get().state == streams::PendingState::Pending;
+        let has_pending = self.pending.is_pending();
 
         match flush_result {
             WriteResult::Done(written) => {
                 self.update_ref(false);
                 self.writer.end(self);
                 if has_pending {
-                    // `to_result` already seeded `Owned(consumed)`.
-                    // SAFETY: JsCell — `WritablePending::promise` allocates a
-                    // JSPromise (may GC) but invokes no FileSink host-fn.
-                    let promise = unsafe { self.pending.get_mut() }.promise(cx);
+                    // `to_result` already called `set_result`.
+                    let promise = self.pending.promise(cx);
                     self.run_pending_later();
                     return sys::Result::Ok(promise);
                 }
@@ -1112,12 +1054,8 @@ impl FileSink {
                     // teardown can re-enter `on_error`/`run_pending`
                     // synchronously, and the slot must already hold the error
                     // and this caller's promise when that runs.
-                    self.pending
-                        .with_mut(|p| p.result = streams::Writable::Err(err));
-                    // SAFETY: JsCell — `WritablePending::promise` allocates a
-                    // JSPromise (may GC) but does not invoke any FileSink
-                    // host-fn synchronously.
-                    let promise_result = unsafe { self.pending.get_mut() }.promise(cx);
+                    self.pending.set_result(Err(err));
+                    let promise_result = self.pending.promise(cx);
                     self.writer.end(self);
                     self.run_pending_later();
                     return sys::Result::Ok(promise_result);
@@ -1130,24 +1068,19 @@ impl FileSink {
                     .set(self.written.get() + pending_written as usize); // @truncate
                 self.keep_alive_until_eof();
                 self.done.set(true);
-                self.pending.with_mut(|p| {
-                    // A write already pending on this slot owns `consumed`; seed it
-                    // only when `end()` is the call that opens the slot.
-                    if p.state != streams::PendingState::Pending {
-                        p.consumed += pending_written as u64; // @truncate
-                    }
-                    p.result = streams::Writable::Owned(p.consumed);
-                });
+                let p = &self.pending;
+                // A pending write owns `consumed`: add to it only when no write is pending.
+                if !p.is_pending() {
+                    p.consumed.update(|n| n + pending_written as u64); // @truncate
+                }
+                p.set_result(Ok(p.consumed.get()));
 
-                // SAFETY: JsCell — `WritablePending::promise` allocates a JSPromise
-                // (may GC) but does not invoke any FileSink host-fn synchronously.
-                sys::Result::Ok(unsafe { self.pending.get_mut() }.promise(cx))
+                sys::Result::Ok(self.pending.promise(cx))
             }
             WriteResult::Wrote(written) => {
                 self.writer.end(self);
                 if has_pending {
-                    // SAFETY: JsCell — see the `Done` arm above.
-                    let promise = unsafe { self.pending.get_mut() }.promise(cx);
+                    let promise = self.pending.promise(cx);
                     self.run_pending_later();
                     return sys::Result::Ok(promise);
                 }
@@ -1205,8 +1138,8 @@ impl crate::webcore::sink::JsSinkType for FileSink {
     ) -> sys::Result<JSValue> {
         Self::end_from_js(this, cx)
     }
-    fn pending_state_is_pending(&self) -> bool {
-        self.pending.get().state == streams::PendingState::Pending
+    fn has_pending_write(&self) -> bool {
+        self.pending.is_pending()
     }
     fn protect_js_wrapper(&self, global: &JSGlobalObject, this_value: JSValue) {
         Self::protect_js_wrapper(self, global, this_value)
@@ -1275,7 +1208,7 @@ impl FileSink {
     /// `accepted` is what the pending slot is credited with when `write_result`
     /// is `Pending`: a write's full chunk, or the bytes a flush pushed out. It
     /// is ignored for every other result.
-    fn to_result(&self, write_result: WriteResult, accepted: u64) -> streams::Writable {
+    fn to_result(&self, write_result: WriteResult, accepted: u64) -> streams::Writable<'_> {
         match write_result {
             WriteResult::Done(amt) => {
                 if amt > 0 {
@@ -1294,11 +1227,10 @@ impl FileSink {
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
                 // the outstanding promise gets the error and the caller gets that promise.
-                if self.pending.get().state == streams::PendingState::Pending {
-                    self.pending
-                        .with_mut(|p| p.result = streams::Writable::Err(err));
+                if self.pending.is_pending() {
+                    self.pending.set_result(Err(err));
                     self.run_pending_later();
-                    return streams::Writable::Pending(self.pending.as_ptr());
+                    return streams::Writable::Pending(&self.pending);
                 }
                 streams::Writable::Err(err)
             }
@@ -1323,12 +1255,11 @@ impl FileSink {
         }
     }
 
-    fn to_pending_result(&self, accepted: u64) -> streams::Writable {
-        self.pending.with_mut(|p| {
-            p.consumed += accepted;
-            p.result = streams::Writable::Owned(p.consumed);
-        });
-        streams::Writable::Pending(self.pending.as_ptr())
+    fn to_pending_result(&self, accepted: u64) -> streams::Writable<'_> {
+        let p = &self.pending;
+        p.consumed.update(|n| n + accepted);
+        p.set_result(Ok(p.consumed.get()));
+        streams::Writable::Pending(&self.pending)
     }
 
     // Helper for struct-init defaults. `EventLoopHandle` has
@@ -1345,19 +1276,12 @@ impl FileSink {
             inflight_write_ref: Cell::new(None),
             event_loop_handle,
             written: Cell::new(0),
-            pending: JsCell::new(streams::WritablePending {
-                result: streams::Writable::Done,
-                ..Default::default()
-            }),
+            pending: streams::WritablePending::default(),
             source: Cell::default(),
             done: Cell::new(false),
-            started: Cell::new(false),
             keep_alive_ref: Cell::new(None),
             source_pending_pull: Cell::new(false),
-            pollable: Cell::new(false),
-            nonblocking: Cell::new(false),
             force_sync: Cell::new(false),
-            is_socket: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
             run_pending_armed: Cell::new(false),
@@ -1484,7 +1408,7 @@ impl FileSink {
         let controller = ReadableSinkController::create(global_this, self.as_non_null());
         self.pipe.set(streams::PipeCell::create(
             controller,
-            stream.value,
+            stream.value(),
             promise,
             global_this,
         ));
@@ -1536,7 +1460,7 @@ impl FileSink {
         let controller = ReadableSinkController::create(global_this, self.as_non_null());
         self.pipe.set(streams::PipeCell::create(
             controller,
-            stream.value,
+            stream.value(),
             JSValue::UNDEFINED,
             global_this,
         ));
@@ -1584,7 +1508,7 @@ impl FileSink {
         // No +1 for the controller: `release_pipe` detaches it before this sink is freed.
         let promise_result = ReadableSinkController::assign_controller_to_stream(
             global_this,
-            stream.value,
+            stream.value(),
             controller,
             self.as_non_null(),
         );

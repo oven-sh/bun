@@ -125,6 +125,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         b.options.install = install_ptr;
         b.resolver.opts.install = install_ptr;
         b.resolver.opts.global_cache = ctx.debug.global_cache;
+        b.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
             .debug
             .offline_mode_setting
@@ -171,9 +172,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
         fail_with_build_error(vm);
     }
-    // `vm.log` was set from `ctx.log` above (non-null, process-lifetime);
-    // `log_mut()` is the safe accessor encapsulating the NonNull deref.
-    bun_http::async_http::load_env(vm.log_mut().unwrap(), vm.env_loader());
+    bun_http::async_http::load_env(vm.log, vm.env_loader());
     vm.load_extra_env();
     vm.is_main_thread.set(true);
     jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -183,12 +182,10 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     // releases the lock.
     let _api_lock = vm.jsc_vm().get_api_lock();
 
-    // Note: `PerThread` owns its data. Start with an empty placeholder so Drop
-    // (which detaches the C++-side per-thread pointer) runs in this frame's
-    // LIFO order — under the API lock.
-    let mut pt = PerThread::placeholder(vm);
+    // Lives in this frame so that it is still attached while an error is printed.
+    let mut pt = None;
 
-    match build_with_vm(ctx, &cwd, &mut pt) {
+    match build_with_vm(ctx, &cwd, vm, &mut pt) {
         Err(crate::Error::JSError) => {
             let err_value = vm.global().take_exception(jsc::JsError::Thrown);
             vm.print_error_like_object_to_console(err_value.to_error().unwrap_or(err_value));
@@ -208,11 +205,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
 #[cold]
 #[inline(never)]
 fn fail_with_build_error(vm: &VirtualMachine) -> ! {
-    // `vm.log` is the process-lifetime ctx.log set in build_command;
-    // `log_ref()` is the safe accessor encapsulating the NonNull deref.
-    if let Some(log) = vm.log_ref() {
-        let _ = log.print(Output::error_writer());
-    }
+    let _ = vm.log.print(Output::error_writer());
     Global::exit(1);
 }
 
@@ -236,8 +229,12 @@ fn write_sourcemap_to_disk(
     Ok(())
 }
 
-fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<()> {
-    let vm = pt.vm;
+fn build_with_vm(
+    ctx: Context,
+    cwd: &[u8],
+    vm: &'static VirtualMachine,
+    pt: &mut Option<PerThread>,
+) -> crate::Result<()> {
     let global = vm.global();
     // allocator = bun.default_allocator — dropped per §Allocators
 
@@ -271,9 +268,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                         err,
                         "'bun build --app' cannot find your application's config file\n\
                          \n\
-                         The default location for this is `bun.app.ts`\n\
-                         \n\
-                         TODO: insert a link to `bun.com/docs`",
+                         The default location for this is `bun.app.ts`",
                         (),
                     );
                     Global::crash();
@@ -350,6 +345,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     };
 
+    if let Some(setup) = options.bundler_options.plugin_setup.get() {
+        let setup = setup.as_promise().unwrap();
+        setup.set_handled();
+        vm.wait_for_promise(AnyPromise(setup))
+            .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
+        if let Unwrapped::Rejected(err) = setup.unwrap(jsc_vm, UnwrapMode::MarkHandled) {
+            return Err(js_err(global.throw_value(err)));
+        }
+    }
+
     let framework = &mut options.framework;
 
     let separate_ssr_graph = framework
@@ -370,18 +375,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     loader.map.put(b"NODE_ENV", b"production")?;
     dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
 
-    // `vm.log` is set from `ctx.log` (non-null, process-lifetime);
-    // `log_mut()` is the safe accessor encapsulating the NonNull deref.
-    let vm_log = vm.log_mut().unwrap();
     let unresolved_view = framework.as_bundler_view();
-    let mut init_transpiler = |renderer, bundler_options| {
+    let init_transpiler = |renderer, bundler_options| {
         framework.init_transpiler(
             &options.arena,
-            vm_log,
+            vm.log,
             bake::Mode::ProductionStatic,
             renderer,
             &unresolved_view,
             bundler_options,
+            vm.transpiler.get().options.cli_args(),
         )
     };
     let mut server_transpiler =
@@ -425,8 +428,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         .is_err()
     {
         if framework.is_built_in_react {
-            // SAFETY: `server_transpiler.log` is the process-lifetime ctx.log.
-            bake::Framework::add_react_install_command_note(unsafe { &mut *server_transpiler.log });
+            bake::Framework::add_react_install_command_note(vm.log);
         }
         bun_core::err_generic!("Failed to resolve all imports required by the framework");
         Output::flush();
@@ -672,7 +674,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
                             )?;
                         }
-                        OutputKind::Asset => {}
+                        OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
                         OutputKind::Sourcemap => {}
                         OutputKind::ModuleInfo
@@ -712,14 +714,14 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     }
 
-    *pt = PerThread::init(
-        pt.vm,
+    let pt = pt.insert(PerThread::init(
+        vm,
         entry_points,
         bundled_outputs_list,
         module_keys,
         &output_module_map,
         source_maps,
-    )?;
+    )?);
     pt.attach();
 
     // Static site generator
@@ -874,8 +876,9 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         let mut next: Option<router::RouteIndex> = Some(route_index);
         while let Some(current_index) = next {
             let current = router.route_ptr(current_index);
-            pattern.prepend_part(current.part);
-            match current.part {
+            let part = router.part_of(current);
+            pattern.prepend_part(part);
+            match part {
                 router::Part::Param(name) | router::Part::CatchAll(name) => {
                     params_buf.push(name);
                 }
@@ -1045,7 +1048,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     let render_promise = BakeRenderRoutesForProdStatic(
         global,
         &StringView::from_bytes(&root_dir_path),
-        pt.all_server_files.as_ref().unwrap().get(),
+        pt.all_server_files.get(),
         server_render_funcs,
         server_param_funcs,
         client_entry_urls,

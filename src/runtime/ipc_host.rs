@@ -1,6 +1,6 @@
 //! Child-side IPC channel state and JS host entry points for `crate::ipc`.
 //!
-//! The VM records only a `PendingIpc { fd, advanced }` at env load; the
+//! The VM records only a `PendingIpc { fd, mode }` at env load; the
 //! channel itself (one per JS thread) lives here.
 
 use crate::ipc::{
@@ -31,6 +31,10 @@ pub(crate) enum FromEnum {
 
 pub(crate) fn emit_process_error_event<'a>(cx: &mut JsScope<'a>, error: JsLocal<'a>) {
     Process__emitErrorEvent(cx.global(), error.to_js());
+}
+
+pub(crate) fn emit_process_disconnect_event(cx: &mut JsScope<'_>) {
+    Process__emitDisconnectEvent(cx.global());
 }
 
 fn do_send_err(
@@ -156,7 +160,7 @@ pub(crate) fn do_send(
                     }
                 }
                 #[cfg(windows)]
-                crate::socket::listener::ListenerType::NamedPipe(_named_pipe) => {}
+                crate::socket::listener::ListenerType::NamedPipe { .. } => {}
                 crate::socket::listener::ListenerType::None => {}
             }
         } else if let Some(socket) = crate::socket::TCPSocket::from_js(&handle) {
@@ -349,7 +353,7 @@ pub(crate) struct IPCInstance {
     pub data: Attached<SendQueue>,
 }
 
-/// One channel per JS thread; a `Worker`'s VM records no `PendingIpc`, so its thread's stays `None`.
+/// One channel per JS thread; the VMs of Workers and macros record no `PendingIpc`, so theirs stay `None`.
 #[thread_local]
 static CHANNEL: core::cell::Cell<Option<&'static IPCInstance>> = core::cell::Cell::new(None);
 
@@ -393,7 +397,17 @@ impl IPCInstance {
         crate::jsc_hooks::ipc_child_singleton_deinit();
         {
             let _entered = vm.enter_event_loop_scope();
-            Process__emitDisconnectEvent(vm.global());
+            // On the next tick, so that it comes after the callbacks of the messages that never went out.
+            let emit = bun_jsc::JSFunction::create(
+                vm.global(),
+                "",
+                crate::generated_bindgen::ipc_host::Bun__IPC__emitProcessDisconnectEvent,
+                0,
+                Default::default(),
+            );
+            if let Err(err) = JSValue::call_next_tick_1(emit, vm.global(), JSValue::UNDEFINED) {
+                let _ = bun_jsc::task::report_error_or_terminate(vm.global(), err);
+            }
         }
         // Group is embedded in RareData and shared with subprocess IPC; nothing
         // to free here.
@@ -415,19 +429,14 @@ pub(crate) fn get_ipc_instance(
         return None;
     }
     let pending = vm.pending_ipc.take()?;
-    let fd = pending.fd;
-    let mode = if pending.advanced {
-        IPC::Mode::Advanced
-    } else {
-        IPC::Mode::Json
-    };
+    let (fd, mode) = (pending.fd, pending.mode);
     bun_core::scoped_log!(IPC, "getIPCInstance {:?}", fd);
 
     vm.event_loop().ensure_waker();
 
     #[cfg(not(windows))]
     let data = {
-        let Some(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {
+        let Ok(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {
             bun_core::warn!("Unable to start IPC socket");
             return None;
         };
@@ -442,7 +451,7 @@ pub(crate) fn get_ipc_instance(
     let data = {
         let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
         if data.windows_configure_client(fd).is_err() {
-            bun_core::output::warn(&format_args!("Unable to start IPC pipe '{:?}'", fd));
+            bun_core::warn!("Unable to start IPC pipe '{:?}'", fd);
             return None;
         }
 
@@ -477,4 +486,13 @@ pub(crate) fn global_object_has_ipc(global: &JSGlobalObject) -> bool {
 // HOST_EXPORT(Bun__ensureProcessIPCInitialized, c)
 pub(crate) fn ensure_process_ipc_initialized(global: &JSGlobalObject) {
     let _ = get_ipc_instance(global.bun_vm());
+}
+
+// HOST_EXPORT(Bun__deliverHeldIPCMessage, c)
+pub(crate) fn deliver_held_ipc_message(global: &JSGlobalObject, message: JSValue, fd: JSValue) {
+    crate::dispatch::fold(if fd.is_undefined() {
+        IPCInstance::handle_ipc_message(&DecodedIPCMessage::Data(message), fd)
+    } else {
+        IPC::deliver_held_handle(global, message, fd)
+    });
 }

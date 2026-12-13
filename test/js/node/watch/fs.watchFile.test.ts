@@ -1,5 +1,6 @@
 import { pathToFileURL } from "bun";
 import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "path";
 
@@ -241,6 +242,37 @@ describe("fs.watchFile", () => {
       expect(watcher.listenerCount("change")).toBe(0);
     } finally {
       fs.unwatchFile(file);
+    }
+  });
+
+  test("the passes of a short interval poll the other watchers only when they are due", async () => {
+    const intervals = { fast: 5, slow: 150, stopped: 150, idle: 600_000 };
+    const names = Object.keys(intervals) as (keyof typeof intervals)[];
+    using dir = tempDir("watch-intervals", Object.fromEntries(names.map(name => [name, "a"])));
+    const file = (name: string) => path.join(String(dir), name);
+    const times = { fast: [], slow: [], stopped: [], idle: [] } as Record<string, number[]>;
+    const slowTwice = Promise.withResolvers<void>();
+    const writer = repeat(() => names.forEach(name => fs.appendFileSync(file(name), "a")));
+    try {
+      const watchers = Object.fromEntries(
+        names.map(name => [
+          name,
+          fs.watchFile(file(name), { interval: intervals[name] }, () => {
+            if (times[name].push(performance.now()) === 2 && name === "slow") slowTwice.resolve();
+          }),
+        ]),
+      );
+      await once(watchers.stopped, "change");
+      fs.unwatchFile(file("stopped"));
+      watchers.stopped.on("change", () => times.stopped.push(performance.now()));
+      await slowTwice.promise;
+      await once(watchers.slow, "change");
+      expect({ stopped: times.stopped.length, idle: times.idle.length }).toEqual({ stopped: 1, idle: 0 });
+      expect(times.fast.length).toBeGreaterThan(times.slow.length);
+      expect(times.slow.at(-1)! - times.slow[0]).toBeGreaterThan(intervals.slow);
+    } finally {
+      clearInterval(writer);
+      for (const name of names) fs.unwatchFile(file(name));
     }
   });
 

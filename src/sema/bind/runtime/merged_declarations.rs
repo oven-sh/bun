@@ -138,7 +138,7 @@ impl Declarations<'_, '_> {
             (Some(Decl::ImportDefault(default)), Decl::ImportNamespace(star)) if default == star
         );
         let is_import = |first: &Declaration| first.kind == DeclarationKind::Import;
-        !self.hir.is_js
+        !self.hir.is_js()
             && matches!(
                 later.kind,
                 DeclarationKind::Import | DeclarationKind::ImportEquals
@@ -393,7 +393,7 @@ impl Declarations<'_, '_> {
             | (_, Kind::NoBinding | Kind::ImplicitBlockFunction | Kind::BlockScopedRequire) => {
                 Conflict::No
             }
-            (Kind::Import, _) | (_, Kind::Import) if !self.hir.is_js => Conflict::No,
+            (Kind::Import, _) | (_, Kind::Import) if !self.hir.is_js() => Conflict::No,
             (Kind::Enum | Kind::Namespace, Kind::Enum | Kind::Namespace) => Conflict::No,
             (_, Kind::Namespace) if self.is_written_above_namespace(earlier.decl, later.decl) => {
                 Conflict::No
@@ -417,7 +417,7 @@ impl Declarations<'_, '_> {
                 // The rest of the file is printed anew, without its directives.
                 Decl::Fn(f)
                     if self.hir.is_in_known_evaluation(self.hir[f].start)
-                        && self.hir[f].is_strict =>
+                        && self.hir[f].is_strict() =>
                 {
                     Conflict::Always
                 }

@@ -196,7 +196,7 @@ fn buffer_option(global: &JSGlobalObject, object: JSValue) -> JsResult<Option<bo
         let key = key.to_bun_string(global)?;
         if !key.eq_ascii(b"buffer") {
             return Err(global.throw_invalid_arguments(format_args!(
-                "Unknown option \"{key}\" beside \"buffer\""
+                "Unknown option \"{key}\": only \"buffer\" is supported here"
             )));
         }
     }

@@ -1,6 +1,6 @@
 //! JS-side parsing of `fetch({ compress })`. The actual compression runs on
 //! the HTTP thread (`bun_http::compress_body`) so it can reuse
-//! `LibdeflateState`'s shared scratch buffer.
+//! `CompressorState`'s shared scratch buffer.
 
 use crate::webcore::jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_jsc::ComptimeStringMapExt as _;
@@ -67,9 +67,11 @@ pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Optio
         let level = match value.get(global, "level")? {
             Some(lvl) if !lvl.is_undefined_or_null() => {
                 let (min, max, default) = match encoding {
-                    CompressEncoding::Gzip | CompressEncoding::Deflate => {
-                        (0, bun_deflate::Level::MAX.into(), DEFAULT_DEFLATE_LEVEL)
-                    }
+                    CompressEncoding::Gzip | CompressEncoding::Deflate => (
+                        0,
+                        bun_zlib::one_shot::Level::MAX.into(),
+                        DEFAULT_DEFLATE_LEVEL,
+                    ),
                     CompressEncoding::Brotli => (
                         bun_brotli::MIN_QUALITY,
                         bun_brotli::MAX_QUALITY,

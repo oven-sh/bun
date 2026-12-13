@@ -864,7 +864,7 @@ fn sorted_spellings_in<'h>(
 fn compare_candidates(a: &ComputedCandidate<'_>, b: &ComputedCandidate<'_>) -> Ordering {
     match (a, b) {
         (ComputedCandidate::File(a), ComputedCandidate::File(b)) => {
-            (a.path, a.host_module).cmp(&(b.path, b.host_module))
+            (a.path, a.host_module, a.required).cmp(&(b.path, b.host_module, b.required))
         }
         (ComputedCandidate::File(_), ComputedCandidate::HostModule(_)) => Ordering::Less,
         (ComputedCandidate::HostModule(_), ComputedCandidate::File(_)) => Ordering::Greater,

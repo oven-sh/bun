@@ -1,11 +1,12 @@
-#include "uv-polyfills.h"
+#include "root.h"
+
+// On Windows src/symbols.def exports the functions.
+#if !OS(WINDOWS)
+#define UV_EXTERN __attribute__((visibility("default"))) __attribute__((used))
+#endif
 
 #include <string.h>
-
-void __bun_throw_not_implemented(const char* symbol_name)
-{
-    CrashHandler__unsupportedUVFunction(symbol_name);
-}
+#include <uv.h>
 
 // The Windows versions of these functions are in src/runtime/napi/uv_windows.rs.
 #if !OS(WINDOWS)
@@ -14,39 +15,19 @@ void __bun_throw_not_implemented(const char* symbol_name)
 #include <unistd.h>
 #include <stdlib.h>
 #include <limits.h>
-
-// libuv does the annoying thing of #undef'ing these
 #include <errno.h>
-#if EDOM > 0
+#include <time.h>
+#if OS(DARWIN)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#endif
+
 #define UV__ERR(x) (-(x))
-#else
-#define UV__ERR(x) (x)
-#endif
-
-#if defined(PATH_MAX)
-#define UV__PATH_MAX PATH_MAX
-#else
-#define UV__PATH_MAX 8192
-#endif
-
-// Internals
-
-uint64_t uv__hrtime(uv_clocktype_t type);
-
-#if defined(__linux__)
-#include "uv-polyfills-linux.c"
-#elif defined(__APPLE__)
-#include "uv-polyfills-darwin.c"
-#elif defined(__FreeBSD__)
-#include "uv-polyfills-posix.c"
-#elif defined(__CYGWIN__) || defined(__MSYS__) || defined(__HAIKU__) || defined(__QNX__) || defined(__GNU__)
-#include "uv-polyfills-posix.c"
-#endif
 
 // Copy-pasted from libuv
 UV_EXTERN int uv_cwd(char* buffer, size_t* size)
 {
-    char scratch[1 + UV__PATH_MAX];
+    char scratch[1 + PATH_MAX];
 
     if (buffer == NULL || size == NULL || *size == 0)
         return UV_EINVAL;
@@ -99,10 +80,32 @@ UV_EXTERN void uv_once(uv_once_t* guard, void (*callback)(void))
         abort();
 }
 
+#if OS(DARWIN)
+static mach_timebase_info_data_t timebase;
+
+static void uv__hrtime_init_once(void)
+{
+    if (KERN_SUCCESS != mach_timebase_info(&timebase))
+        abort();
+}
+
 UV_EXTERN uint64_t uv_hrtime(void)
 {
-    return uv__hrtime(UV_CLOCK_PRECISE);
+    static uv_once_t once = UV_ONCE_INIT;
+    uv_once(&once, uv__hrtime_init_once);
+    return mach_continuous_time() * timebase.numer / timebase.denom;
 }
+#else
+UV_EXTERN uint64_t uv_hrtime(void)
+{
+    struct timespec t;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        return 0; /* Not really possible. */
+
+    return t.tv_sec * (uint64_t)1e9 + t.tv_nsec;
+}
+#endif
 
 // Copy-pasted from libuv
 UV_EXTERN void uv_mutex_destroy(uv_mutex_t* mutex)

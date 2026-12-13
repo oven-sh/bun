@@ -17,6 +17,7 @@ import {
 } from "./engine";
 import { input, kinds } from "./inputs";
 import { fewerIfSlow } from "./observe";
+import { inflateSlowly } from "./read";
 import { adler32, Bits, crc32, fixed, inGzip, inZlib, stored, type Token } from "./write";
 
 const levels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -162,13 +163,13 @@ describe("flushes", () => {
 describe("params()", () => {
   const written = (from: number[], to: number[], flush: number) => {
     const stream: any = zlib.createDeflateRaw({ level: from[0], strategy: from[1] });
-    const [data, out] = [input("markup", 2000), Buffer.alloc(4000)];
+    const [data, out] = [input("echoes", 60000), Buffer.alloc(70000)];
     let error: string | undefined;
     stream._handle.onerror = (message: string) => (error = message);
     stream._handle.writeSync(flush, data, 0, 1000, out, 0, out.length);
     const used = out.length - stream._writeState[0];
     stream._handle.params(...to);
-    if (!error) stream._handle.writeSync(Z_FINISH, data, 1000, 1000, out, used, out.length - used);
+    if (!error) stream._handle.writeSync(Z_FINISH, data, 1000, 59000, out, used, out.length - used);
     stream.close();
     return error ?? hex(out.subarray(0, out.length - stream._writeState[0]));
   };
@@ -230,12 +231,15 @@ test.each([
   ...levels.map(level => [level, DEFAULT]),
   ...[1, 6, 9].flatMap(level => [FILTERED, HUFFMAN_ONLY, RLE, FIXED].map(strategy => [level, strategy])),
 ])("another inflater reads what level %d writes with strategy %d", (level, strategy) => {
-  kinds.forEach((kind, i) => {
-    const [data, library] = [input(kind, i % 4 === level % 4 ? 70000 : 9000), "libdeflate" as const];
-    const options = { level, strategy, memLevel: 1 + ((level + i) % 9) };
-    expect(data.equals(Bun.inflateSync(zlib.deflateRawSync(data, options), { library }))).toBe(true);
-    expect(data.equals(Bun.gunzipSync(zlib.gzipSync(data, options), { library }))).toBe(true);
-  });
+  for (const [i, kind] of fewerIfSlow([...kinds.entries()], 4)) {
+    const data = input(kind, i % 4 === level % 4 ? 70000 : 9000);
+    const file = zlib.gzipSync(data, { level, strategy, memLevel: 1 + ((level + i) % 9) });
+    expect(data.equals(inflateSlowly(file.subarray(10, -8), data.length))).toBe(true);
+    expect([file.readUInt32LE(file.length - 8), file.readUInt32LE(file.length - 4)]).toEqual([
+      crc32(data),
+      data.length,
+    ]);
+  }
 });
 
 test("there is no flush value above Z_BLOCK", () => {

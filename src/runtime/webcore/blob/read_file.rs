@@ -5,12 +5,10 @@ use core::mem::MaybeUninit;
 use scopeguard::ScopeGuard;
 
 #[cfg(not(windows))]
-use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step, Target};
+use crate::webcore::blob::MAX_SIZE;
 #[cfg(not(windows))]
-use crate::webcore::blob::store::Data;
-use crate::webcore::blob::{Blob, SizeType};
-#[cfg(not(windows))]
-use crate::webcore::blob::{MAX_SIZE, Store};
+use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step};
+use crate::webcore::blob::{Blob, SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -20,7 +18,6 @@ use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
 use bun_jsc as jsc;
 use bun_jsc::{AnyPromise, JSGlobalObject, JSPromiseStrong, JSValue, JsResult, SystemError};
-#[cfg(not(windows))]
 use bun_ptr::RefPtr;
 #[cfg(not(windows))]
 use bun_sys::Fd;
@@ -36,8 +33,8 @@ pub(crate) use super::windows::ReadFile;
 /// Modelled as a trait so each instantiation monomorphizes.
 pub(crate) trait ReadFileToJs {
     fn from_owned(b: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue>;
-    /// SAFETY: `by` is a view of the store backing `b`.
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue>;
+    /// `b` has no store attached, and `store` owns the bytes downloaded from S3.
+    fn from_store(b: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue>;
 }
 
 pub(crate) struct NewReadFileHandler<F: ReadFileToJs> {
@@ -129,7 +126,6 @@ pub(crate) type ReadFileResult = Result<Box<[u8]>, Box<SystemError>>;
 #[cfg(not(windows))]
 pub(crate) struct ReadFile {
     store: RefPtr<Store>,
-    file: Target,
     /// What the store knew when the read was asked for.
     cached_mode: bun_sys::Mode,
     offset: SizeType,
@@ -147,8 +143,7 @@ impl ReadFile {
     ) {
         let store = blob.store().expect("infallible: store present").clone();
         let read = ReadFile {
-            file: Target::of(&store),
-            cached_mode: store.data.as_file().mode,
+            cached_mode: store.data.as_file().mode(),
             store,
             offset: blob.offset.get(),
             max_length: blob.size.get(),
@@ -201,16 +196,15 @@ impl FdOp for ReadFile {
     type Js = PendingReadFileCompletion;
 
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
-        let fd = fd_job::open(&self.file.get(), bun_sys::O::RDONLY, false)?;
+        let file = self.store.data.as_file();
+        let fd = fd_job::open(&file.pathlike, bun_sys::O::RDONLY, false)?;
         let stat = bun_sys::fstat(fd.get())?;
 
-        if let Data::File(file) = Store::data_mut(&self.store) {
-            let mtime = bun_sys::PosixStat::init(&stat).mtime();
-            file.last_modified = jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize);
-        }
+        let mtime = bun_sys::PosixStat::init(&stat).mtime();
+        file.set_last_modified(jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize));
 
         if bun_sys::S::ISDIR(stat.st_mode as _) {
-            return Err(directory_error(&self.file.get()));
+            return Err(directory_error(&file.pathlike));
         }
 
         self.could_block = !bun_sys::is_regular_file(stat.st_mode as _);
@@ -265,7 +259,7 @@ impl FdOp for ReadFile {
                 Err(err) if err.get_errno() != bun_sys::E::EAGAIN => {
                     self.buffer = Vec::new();
                     let mut err = Box::<SystemError>::from(err);
-                    err.path = path_for_error(&self.file.get());
+                    err.path = path_for_error(&self.store.data.as_file().pathlike);
                     return Err(err);
                 }
                 Err(_) => {

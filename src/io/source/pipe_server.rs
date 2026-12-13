@@ -142,8 +142,12 @@ impl Server {
 
 /// Dropping it cancels the attempt without running the callback.
 pub struct PipeConnect {
-    _deferred_result: Option<Request>,
-    _waiter: Option<Rc<ConnectWaiter>>,
+    _attempt: ConnectAttempt,
+}
+
+enum ConnectAttempt {
+    Queued { _waiter: Rc<ConnectWaiter> },
+    Decided { _deferred_result: Request },
 }
 
 struct ConnectWaiter {
@@ -193,25 +197,24 @@ impl PipeConnect {
             let pipe = result.map(|handle| Pipe::new_client(&pipe_port, handle));
             on_connect(pipe.map_err(|err| sys::Error::from_win32(err, Tag::connect)));
         };
-        let queue = match queues.find(&path) {
-            Some(queue) => Ok(queue),
-            None => match named_pipe::connect(WStr::from_slice_with_nul(&path)) {
-                Err(Win32Error::PIPE_BUSY) => ConnectQueue::new(port, path)
+        let queue = match named_pipe::connect(WStr::from_slice_with_nul(&path)) {
+            Err(Win32Error::PIPE_BUSY) => match queues.find(&path) {
+                Some(queue) => Ok(queue),
+                None => ConnectQueue::new(port, path)
                     .map(|queue| queues.add(queue))
                     .map_err(Err),
-                result => Err(result),
+            },
+            result => Err(result),
+        };
+        let attempt = match queue {
+            Ok(queue) => ConnectAttempt::Queued {
+                _waiter: queue.enqueue(Box::new(on_connect)),
+            },
+            Err(result) => ConnectAttempt::Decided {
+                _deferred_result: Request::defer(port, move || on_connect(result)),
             },
         };
-        Ok(match queue {
-            Ok(queue) => PipeConnect {
-                _deferred_result: None,
-                _waiter: Some(queue.enqueue(Box::new(on_connect))),
-            },
-            Err(result) => PipeConnect {
-                _deferred_result: Some(Request::defer(port, move || on_connect(result))),
-                _waiter: None,
-            },
-        })
+        Ok(PipeConnect { _attempt: attempt })
     }
 }
 
@@ -224,7 +227,7 @@ impl ConnectQueue {
         let npfs_root = w::open_pipe_file_system(w::PipeMode::Overlapped)?;
         let queue = Rc::new(ConnectQueue {
             path,
-            npfs_root: OverlappedFile::new_exclusive(port, Handle::from_owned(npfs_root)),
+            npfs_root: OverlappedFile::new_serial(port, Handle::from_owned(npfs_root)),
             waiters: RefCell::default(),
             inflight_wait: Cell::new(None),
             last_progress: Cell::new(Instant::now()),

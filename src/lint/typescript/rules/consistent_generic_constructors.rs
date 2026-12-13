@@ -41,7 +41,7 @@ enum Owner<'a> {
 
 impl<'a> Owner<'a> {
     fn of(mut rhs: Expr<'a>) -> Option<Owner<'a>> {
-        let is_oxlint = rhs.file().language().is_oxlint;
+        let is_oxlint = rhs.file().language().is_oxlint();
         // oxlint looks through `as`, `satisfies` and `!`.
         while is_oxlint
             && let Node::Expr(parent) = rhs.parent()
@@ -130,7 +130,7 @@ impl Rule for ConsistentGenericConstructors {
             return;
         };
         // For oxlint `(A)` isn't a name.
-        if callee.is_parenthesized() && cx.language().is_oxlint {
+        if callee.is_parenthesized() && cx.language().is_oxlint() {
             return;
         }
         if call.type_args().is_empty() == self.prefers_type_annotation {
@@ -145,7 +145,7 @@ impl Rule for ConsistentGenericConstructors {
                 return;
             }
             // oxlint points at the type arguments.
-            let report_span = if cx.language().is_oxlint { type_args } else { owner.span(rhs) };
+            let report_span = if cx.language().is_oxlint() { type_args } else { owner.span(rhs) };
             cx.report(report_span, PREFER_TYPE_ANNOTATION).fix(|fixer| {
                 let file = fixer.file();
                 let mut annotation = b": ".to_vec();
@@ -166,7 +166,7 @@ impl Rule for ConsistentGenericConstructors {
             return;
         };
         // For oxlint `(A<B>)` isn't a reference.
-        if lhs.is_parenthesized() && cx.language().is_oxlint {
+        if lhs.is_parenthesized() && cx.language().is_oxlint() {
             return;
         }
         let Some(type_name) = name.as_ident().map(Ident::name) else {
@@ -183,7 +183,7 @@ impl Rule for ConsistentGenericConstructors {
             return;
         };
         // oxlint points at the annotation.
-        let report_span = if cx.language().is_oxlint { lhs.annotation_span() } else { owner.span(rhs) };
+        let report_span = if cx.language().is_oxlint() { lhs.annotation_span() } else { owner.span(rhs) };
         cx.report(report_span, PREFER_CONSTRUCTOR).fix(|fixer| {
             let file = fixer.file();
             let annotation = lhs.annotation_span();

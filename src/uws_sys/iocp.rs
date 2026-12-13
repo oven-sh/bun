@@ -36,12 +36,6 @@ struct Poll {
 
 const _: () = assert!(size_of::<Poll>() == 32);
 
-/// `us_internal_async`
-struct Async {
-    waker: Waker,
-    callback: Cell<Option<LoopCb>>,
-}
-
 /// `struct timespec`
 #[repr(C)]
 struct CTimespec {
@@ -52,7 +46,6 @@ struct CTimespec {
 unsafe extern "C" {
     fn us_internal_loop_data_init(
         loop_: *mut Loop,
-        wakeup_cb: Option<LoopCb>,
         pre_cb: Option<LoopCb>,
         post_cb: Option<LoopCb>,
     ) -> c_int;
@@ -78,7 +71,6 @@ impl Loop {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn us_create_loop(
-    wakeup_cb: Option<LoopCb>,
     pre_cb: Option<LoopCb>,
     post_cb: Option<LoopCb>,
     ext_size: c_uint,
@@ -96,7 +88,7 @@ unsafe extern "C" fn us_create_loop(
         (*loop_)
             .port
             .set(bun_core::heap::into_raw(Box::new(port)).cast());
-        us_internal_loop_data_init(loop_, wakeup_cb, pre_cb, post_cb);
+        us_internal_loop_data_init(loop_, pre_cb, post_cb);
     }
     loop_
 }
@@ -149,19 +141,9 @@ extern "C" fn us_internal_loop_wait(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn us_internal_loop_dispatch(loop_: *mut Loop) {
-    // SAFETY: the loop and its wakeup async outlive the tick that calls this.
-    let (port, wakeup_async) = unsafe {
-        let wakeup_async = (*loop_).internal_loop_data.wakeup_async.get();
-        ((*loop_).port(), &*wakeup_async.cast::<Async>())
-    };
-    port.dispatch(|event| match event {
-        Event::Wake => {
-            if let Some(callback) = wakeup_async.callback.get() {
-                // SAFETY: `callback` is the `wakeup_cb` of this loop.
-                unsafe { callback(loop_) };
-            }
-        }
+extern "C" fn us_internal_loop_dispatch(loop_: &Loop) {
+    loop_.port().dispatch(|event| match event {
+        Event::Wake => {}
         Event::Socket(user_data, ready) => {
             // SAFETY: the registration is dropped before the poll it points to is freed.
             let poll = unsafe { user_data.cast::<Poll>().as_ref() };
@@ -173,32 +155,19 @@ unsafe extern "C" fn us_internal_loop_dispatch(loop_: *mut Loop) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn us_internal_create_async(
-    loop_: &Loop,
-    _fallthrough: c_int,
-    _ext_size: c_uint,
-) -> *mut Async {
-    bun_core::heap::into_raw(Box::new(Async {
-        waker: loop_.port().waker(),
-        callback: Cell::new(None),
-    }))
+extern "C" fn us_internal_create_async(loop_: &Loop) -> *mut Waker {
+    bun_core::heap::into_raw(Box::new(loop_.port().waker()))
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn us_internal_async_close(a: *mut Async) {
+unsafe extern "C" fn us_internal_async_close(a: *mut Waker) {
     // SAFETY: `a` came from `us_internal_create_async` and is not used again.
     unsafe { bun_core::heap::destroy(a) };
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn us_internal_async_set(a: &Async, callback: Option<LoopCb>) {
-    a.callback.set(callback);
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn us_internal_async_wakeup(a: *const Async) {
-    // SAFETY: the loop is live. This runs on any thread, so it borrows only `waker`, which is `Sync`.
-    unsafe { &(*a).waker }.wake();
+extern "C" fn us_internal_async_wakeup(a: &Waker) {
+    a.wake();
 }
 
 impl Poll {
@@ -289,10 +258,8 @@ impl Poll {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn us_create_poll(loop_: &Loop, fallthrough: c_int, ext_size: c_uint) -> *mut Poll {
-    if fallthrough == 0 {
-        loop_.num_polls.update(|count| count + 1);
-    }
+extern "C" fn us_create_poll(loop_: &Loop, ext_size: c_uint) -> *mut Poll {
+    loop_.num_polls.update(|count| count + 1);
     let p = allocate::<Poll>(ext_size);
     // SAFETY: `p` is a new block large enough for a `Poll`.
     unsafe {

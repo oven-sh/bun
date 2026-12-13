@@ -10,7 +10,7 @@
 //!     `bun_str` items the shared source reaches for, so this crate's only
 //!     workspace dep is `bun_windows_sys` (leaf Win32 externs — no native C,
 //!     no `#[no_mangle]` exports). Depending on the real crates would make
-//!     their `#[no_mangle]` C-ABI surface (`Bun__*`, `__bun_dispatch__*`) a
+//!     their `#[no_mangle]` C-ABI surface (`Bun__*`) a
 //!     link root referencing simdutf/highway/ICU; the shim can't
 //!     satisfy those and shouldn't carry them.
 //!
@@ -202,15 +202,6 @@ pub mod bun_core {
 #[cfg(windows)]
 pub mod compat {
     pub use bun_windows_sys::*;
-    // Distinct sub-module so `w::ntdll::NtClose` etc. resolve.
-    pub use bun_windows_sys::ntdll;
 
     pub(crate) const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
-
-    // ── kernel32 surface (bun_sys::windows::kernel32 layers extras on top
-    //    of bun_windows_sys::kernel32; mirror just what the shim calls) ──
-    pub mod kernel32 {
-        pub use bun_windows_sys::externs::{GetConsoleMode, GetExitCodeProcess};
-        pub use bun_windows_sys::kernel32::*;
-    }
 }

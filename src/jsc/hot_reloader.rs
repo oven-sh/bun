@@ -35,7 +35,7 @@ pub fn enable_hot_module_reloading(
     }
     let reloader = HotReloader {
         reload_immediately: vm.hot_reload.get() == HotReload::Watch,
-        verbose: (vm.log_ref()).is_some_and(|l| l.level.at_least(bun_ast::Level::Info)),
+        verbose: vm.log.level.get().at_least(bun_ast::Level::Info),
         main: MainFile::init(entry_path.unwrap_or(b"")),
         reload_handle: Some(vm.handle()),
         changed_paths: ChangedPaths {
@@ -207,7 +207,7 @@ impl HotReloader {
             Output::flush();
             self.changed_paths.write_trigger_file();
             bun_removable_features::removable_body!(HotReload, Abort, {
-                bun_core::reload_process(self.clear_screen, false);
+                bun_core::reload_process(self.clear_screen, bun_core::OnReloadFailure::Exit);
             });
             unreachable!();
         }
@@ -216,7 +216,7 @@ impl HotReloader {
         PENDING_RELOADS.fetch_add(1, Ordering::Relaxed);
 
         BunDebugger__willHotReload();
-        let _ = handle.post::<HotReloadTask>(crate::LoopKind::Regular, Box::new(HotReloadTask));
+        let _ = handle.post::<HotReloadTask>(Box::new(HotReloadTask));
 
         // The JS thread emits kill-signal listeners then execve; if it's stuck in sync code it
         // never drains the posted task. Arm a one-shot timer that forces the reload after a
@@ -243,7 +243,7 @@ fn arm_watch_reload_grace_timer(clear_screen: bool) {
         crate::node_compile_cache::persist_now();
         Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(clear_screen, false);
+            bun_core::reload_process(clear_screen, bun_core::OnReloadFailure::Exit);
         });
         unreachable!();
     };

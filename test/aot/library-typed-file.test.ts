@@ -56,7 +56,7 @@ const USED = { said: [], typedFiles: 3, exitCode: 0, signal: null, stdout: "7 1.
 
 async function install(root: string) {
   const built = await spawned(
-    [bunExe(), "compile", "--library", "src/index.ts", "src/version.ts"],
+    [bunExe(), "build", "--library", "src/index.ts", "src/version.ts"],
     join(root, "library"),
     env,
   );
@@ -73,7 +73,7 @@ async function compile(root: string) {
   return { said, typedFiles, exitCode: build.exitCode, signal: build.signal, stdout: ran?.stdout };
 }
 
-describe.concurrent("a program compiled against a package that bun compile --library wrote", () => {
+describe.concurrent("a program compiled against a package that bun build --library wrote", () => {
   test("compiles the .aot.ts file of every entry point, without any setup", async () => {
     using dir = tempDir("aot-library-typed-file", library);
     await install(String(dir));

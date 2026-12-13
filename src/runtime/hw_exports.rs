@@ -160,7 +160,7 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 
 // ─── sql_jsc bridge — `bun_sql_jsc::jsc::SqlRuntimeHooks` vtable ─────────────
 //
-// `bun_sql_jsc` cannot name `RuntimeState` / `socket::SSLConfigFromJs`
+// `bun_sql_jsc` cannot name `RuntimeState` / `socket::ssl_config::ParsedTls`
 // (this crate depends on it). Instead of Rust→Rust
 // `extern "C"` re-decls (which let the two sides silently disagree on pointee
 // layout), the low tier defines [`bun_sql_jsc::jsc::SqlRuntimeHooks`] and this
@@ -171,20 +171,17 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 mod sql_hooks {
     use super::*;
     use bun_sql_jsc::jsc::SqlRuntimeHooks;
+    use bun_uws::TlsRole;
 
-    fn ssl_ctx_get_or_create(
-        opts: &bun_uws::us_bun_socket_context_options_t,
-        err: &mut bun_uws::create_bun_socket_error_t,
-    ) -> Option<bun_boringssl_sys::OwnedSslCtx> {
-        crate::jsc_hooks::ssl_ctx_cache().get_or_create_opts(opts, err)
-    }
     fn ssl_config_from_js(
         global: &JSGlobalObject,
         value: JSValue,
     ) -> Option<Box<crate::socket::SSLConfig>> {
-        use crate::socket::SSLConfigFromJs;
-        match crate::socket::SSLConfig::from_js(global.bun_vm_ref(), global, value, false) {
-            Ok(config) => config.map(Box::new),
+        use crate::socket::ssl_config::ParsedTls;
+        let vm = global.bun_vm_ref();
+        match ParsedTls::from_js(vm, global, value, TlsRole::Client) {
+            // `sslmode` already asked for TLS, so `tls: {}` is `tls: true`.
+            Ok(parsed) => Some(Box::new(parsed.or_defaults(vm))),
             Err(bun_jsc::JsError::OutOfMemory) => {
                 let _ = global.throw_out_of_memory();
                 None
@@ -193,11 +190,9 @@ mod sql_hooks {
         }
     }
 
-    /// Declared `extern "Rust"` in `bun_sql_jsc::jsc`; link-time resolved.
-    #[unsafe(no_mangle)]
+    #[bun_core::define_linked(bun_sql_jsc)]
     static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks = SqlRuntimeHooks {
         sql_rare: crate::jsc_hooks::sql_rare,
-        ssl_ctx_get_or_create,
         ssl_config_from_js,
     };
 }
@@ -216,16 +211,8 @@ pub(crate) fn on_resolve_entry_point_result(cx: &mut JsScope<'_>, result: JsLoca
     bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
 }
 
-pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, result: JsLocal<'_>) {
-    let global = cx.global();
-    let result = result.to_js();
-    bun_jsc::ConsoleObject::message_with_type_and_level(
-        bun_jsc::ConsoleObject::MessageType::Log,
-        bun_jsc::ConsoleObject::MessageLevel::Log,
-        global,
-        &[result],
-    );
-    bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
+pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, reason: JsLocal<'_>) {
+    on_resolve_entry_point_result(cx, reason);
 }
 
 // `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure` — exported from

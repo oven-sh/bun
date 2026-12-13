@@ -443,7 +443,7 @@ impl<'a> YarnLock<'a> {
 fn append_package_json(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     workspace_path: Option<SemverString>,
 ) -> Result<LockfilePackage, Error> {
     let mut path = Path::from_top_level_dir();
@@ -461,7 +461,11 @@ fn append_package_json(
             log.add_error_fmt(
                 None,
                 loc,
-                format_args!("{} reading \"{}\"", err.name(), path),
+                format_args!(
+                    "Could not read \"{}\": {}",
+                    path,
+                    bun_core::coreutils_error_map::Described(err.name()),
+                ),
             );
             return Err(err);
         }
@@ -586,7 +590,7 @@ fn bind_importer_dependencies(
 pub(crate) fn migrate_yarn_lockfile(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
 ) -> Result<LoadResult, Error> {
     // Yarn reads a file as v1 only when the marker is in the comment lines at its top.
@@ -723,7 +727,7 @@ pub(crate) fn migrate_yarn_lockfile(
                 let version = sbuf!(this).append(entry.version)?;
                 let result =
                     Semver::Version::parse(version.sliced(this.buffers.string_bytes.as_slice()));
-                if !result.valid {
+                if !result.is_valid() {
                     // An off-registry tarball (codeload and the like) installs from its URL.
                     if let Some(resolved) = resolved_url
                         && Entry::is_remote_tarball(resolved)
@@ -760,7 +764,7 @@ pub(crate) fn migrate_yarn_lockfile(
             if verbose {
                 let reason: Cow<str> = if entry.version.is_empty() {
                     "missing \"version\" field".into()
-                } else if !Semver::Version::parse_utf8(entry.version).valid {
+                } else if !Semver::Version::parse_utf8(entry.version).is_valid() {
                     format!(
                         "invalid version \"{}\"",
                         bun_core::fmt::escape_control_chars(entry.version)
@@ -871,7 +875,7 @@ pub(crate) fn migrate_yarn_lockfile(
                     Some(name_hash),
                     sliced_string.slice,
                     &sliced_string,
-                    Some(&mut *log),
+                    Some(log),
                     None,
                 )
                 .unwrap_or_default();

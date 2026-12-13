@@ -547,9 +547,9 @@ impl CreateCommand {
                         progress.refresh();
 
                         pretty_errorln!(
-                            "<r><red>{}<r>: opening dir {}",
-                            bstr::BStr::new(err.name()),
+                            "<r><red>error<r><d>:<r> could not open the template folder {}: {}",
                             bstr::BStr::new(template),
+                            bstr::BStr::new(err.name()),
                         );
                         Global::exit(1);
                     }
@@ -585,9 +585,9 @@ impl CreateCommand {
                         progress.refresh();
 
                         pretty_errorln!(
-                            "<r><red>{}<r>: creating dir {}",
-                            bstr::BStr::new(err.name()),
+                            "<r><red>error<r><d>:<r> could not create the folder {}: {}",
                             bstr::BStr::new(destination),
+                            bstr::BStr::new(err.name()),
                         );
                         Global::exit(1);
                     }
@@ -634,7 +634,7 @@ impl CreateCommand {
 
                                         package_json_file = None;
                                         pretty_errorln!(
-                                            "Error reading package.json: <r><red>{}",
+                                            "<r><red>error<r><d>:<r> could not read package.json: {}",
                                             bstr::BStr::new(err.name()),
                                         );
                                         break 'read_package_json;
@@ -672,7 +672,7 @@ impl CreateCommand {
                             progress.refresh();
 
                             pretty_errorln!(
-                                "Error reading package.json: <r><red>{}",
+                                "<r><red>error<r><d>:<r> could not read package.json: {}",
                                 bstr::BStr::new(err.name()),
                             );
                             break 'read_package_json;
@@ -719,7 +719,7 @@ impl CreateCommand {
                 ) && err.get_errno() != bun_sys::E::ENOENT
                 {
                     pretty_errorln!(
-                        "<r><red>{}<r>: renaming gitignore to .gitignore",
+                        "<r><red>error<r><d>:<r> could not rename gitignore to .gitignore: {}",
                         bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
@@ -745,8 +745,7 @@ impl CreateCommand {
                     package_json_contents.list.as_slice(),
                 );
 
-                // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-                let log: &mut bun_ast::Log = unsafe { ctx.log_mut() };
+                let log = ctx.log;
                 let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
                 let parsed = match JSON::parse_package_json_utf8_with_opts(
                     JSON::JSONOptions {
@@ -759,20 +758,20 @@ impl CreateCommand {
                 ) {
                     Ok(r) => r,
                     Err(_) => {
-                        if log.errors > 0 {
+                        if log.has_errors() {
                             let _ = log.print(Output::error_writer());
                         }
                         break 'process_package_json;
                     }
                 };
                 let indentation = parsed.indentation;
-                let mut package_json_expr = parsed.root;
+                let package_json_expr = parsed.root;
 
-                if package_json_expr.data.e_object().is_none() {
+                let Some(mut root_object) = package_json_expr.data.e_object() else {
                     break 'process_package_json;
-                }
+                };
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
 
                     break 'process_package_json;
@@ -794,21 +793,13 @@ impl CreateCommand {
                     }
                 }
 
-                package_json_expr
-                    .data
-                    .e_object_mut()
-                    .expect("infallible: variant checked")
-                    .is_single_line = false;
+                root_object.is_single_line = false;
 
                 {
                     use bun_ast::ExprData as LExprData;
                     let mut i: usize = 0;
                     let mut property_i: usize = 0;
-                    let props = &mut package_json_expr
-                        .data
-                        .e_object_mut()
-                        .expect("infallible: variant checked")
-                        .properties;
+                    let props = &mut root_object.properties;
                     while i < props.len_u32() as usize {
                         let key_expr = props.slice()[i].key.unwrap();
                         let key = key_expr
@@ -930,7 +921,10 @@ impl CreateCommand {
                         ..Default::default()
                     },
                 ) {
-                    bun_core::pretty_errorln!("package.json failed to write due to error {}", err,);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
+                        err,
+                    );
                     break 'process_package_json;
                 }
                 let written = package_json_writer.ctx.get_written();
@@ -938,7 +932,7 @@ impl CreateCommand {
                     bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
                 }) {
                     bun_core::pretty_errorln!(
-                        "package.json failed to write due to error {}",
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
                         bstr::BStr::new(err.name()),
                     );
                 }
@@ -1458,7 +1452,7 @@ impl Example {
             let mut iter = bun_sys::dir_iterator::iterate(folder.fd());
 
             while let Ok(Some(entry)) = iter.next() {
-                if entry.kind != bun_sys::FileKind::Directory
+                if entry.kind() != bun_sys::FileKind::Directory
                     || SKIP_DIRS.contains(&entry.name.slice())
                 {
                     continue;
@@ -1492,18 +1486,15 @@ impl Example {
             repository = &repository[0..i];
         }
 
-        let name = format_args!(
+        let mut name = Vec::new();
+        let _ = bun_core::write_pretty!(
+            name,
+            Output::enable_ansi_colors_stderr(),
             "<d>[github] <b>GET<r> <blue>{}/{}<r>",
             bstr::BStr::new(owner),
-            bstr::BStr::new(repository),
+            bstr::BStr::new(repository)
         );
-        refresher
-            .root()
-            .set_name(&if Output::enable_ansi_colors_stdout() {
-                Output::pretty_fmt::<true>(name)
-            } else {
-                Output::pretty_fmt::<false>(name)
-            });
+        refresher.root().set_name(&name);
         refresher.refresh();
 
         let mut github_api_domain: &[u8] = b"api.github.com";
@@ -1557,7 +1548,6 @@ impl Example {
             })?;
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
         let mut mutable = MutableString::default();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1566,7 +1556,6 @@ impl Example {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1639,17 +1628,12 @@ impl Example {
             &url_buf[..written]
         });
 
-        let mut http_proxy: Option<URL<'static>> = env_loader
-            .get_http_proxy_for(&api_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         let mut async_http = HTTP::AsyncHTTP::init_sync(
             HTTP::Method::GET,
             api_url,
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1671,8 +1655,7 @@ impl Example {
         refresher.refresh();
         bun_ast::initialize_store();
         let source = bun_ast::Source::init_path_string(b"package.json", mutable.list.as_slice());
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
         let expr = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
@@ -1680,16 +1663,19 @@ impl Example {
                 refresher.end();
                 refresher.refresh();
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
-                    bun_core::pretty_errorln!("Error parsing package: <r><red>{}<r>", err.name(),);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the package manifest: {}",
+                        err.name(),
+                    );
                 }
                 Global::exit(1);
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             refresher.end();
             refresher.refresh();
 
@@ -1707,7 +1693,7 @@ impl Example {
             refresher.refresh();
 
             bun_core::pretty_errorln!(
-                "package.json is missing tarball url. This is an internal error!",
+                "<r><red>error<r><d>:<r> the package manifest has no tarball URL. This is a bug in Bun",
             );
             Global::exit(1);
         };
@@ -1720,10 +1706,6 @@ impl Example {
 
         let parsed_tarball_url = URL::parse(tarball_url);
 
-        http_proxy = env_loader
-            .get_http_proxy_for(&parsed_tarball_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         refresher.maybe_refresh();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1732,7 +1714,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1747,7 +1728,7 @@ impl Example {
             refresher.end();
             refresher.refresh();
             bun_core::pretty_errorln!(
-                "Error fetching tarball: <r><red>{}<r>",
+                "<r><red>error<r><d>:<r> could not download the template: {}",
                 response.status_code(),
             );
             Global::exit(1);
@@ -1764,8 +1745,6 @@ impl Example {
         progress: Option<&mut Progress>,
     ) -> crate::Result<Vec<Example>> {
         let url = URL::parse(Self::EXAMPLES_URL);
-        let http_proxy = env_loader.get_http_proxy_for(&url);
-
         // Never freed because the returned `Example` names borrow from the body.
         let mutable: &'static mut MutableString =
             crate::cli::cli_arena().alloc(MutableString::default());
@@ -1780,7 +1759,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1795,21 +1773,22 @@ impl Example {
             Err(err) => {
                 if err.name() == "EAGAIN" {
                     bun_core::pretty_errorln!(
-                        "Request timed out while trying to fetch examples list. Please try again",
+                        "<r><red>error<r><d>:<r> the request for the list of templates timed out",
                     );
                 } else {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> while trying to fetch examples list. Please try again",
+                        "<r><red>error<r><d>:<r> could not fetch the list of templates: {}",
                         err.name(),
                     );
                 }
+                bun_core::note!("Try again");
                 Global::exit(1);
             }
         };
 
         if response.status_code() != 200 {
             bun_core::pretty_errorln!(
-                "<r><red>{} {}<r> fetching examples :( ",
+                "<r><red>error<r><d>:<r> could not fetch the list of templates: the server answered with status {}: {}",
                 response.status_code(),
                 bun_core::fmt::escape_control_chars_multiline(mutable.list.as_slice()),
             );
@@ -1820,21 +1799,23 @@ impl Example {
         let source = bun_ast::Source::init_path_string(b"examples.json", mutable.list.as_slice());
         // Process-lifetime: the examples borrow from it.
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let examples_object = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
             Err(err) => {
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
-                    bun_core::pretty_errorln!("Error parsing examples: <r><red>{}<r>", err.name(),);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the list of templates: {}",
+                        err.name(),
+                    );
                 }
                 Global::exit(1);
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             let _ = log.print(Output::error_writer());
             Global::exit(1);
         }
@@ -1866,7 +1847,7 @@ impl Example {
         }
 
         bun_core::pretty_errorln!(
-            "Corrupt examples data: expected object but received {}",
+            "<r><red>error<r><d>:<r> the list of templates is malformed: expected an object but received {}",
             examples_object.data.tag_name(),
         );
         Global::exit(1);

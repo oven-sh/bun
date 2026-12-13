@@ -14,6 +14,8 @@ use bun_core::CStrList;
 use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+#[cfg(windows)]
+use bun_sys::windows::process::InheritedHandles;
 use bun_sys::{self, Fd, File};
 
 #[cfg(not(windows))]
@@ -294,7 +296,7 @@ pub struct SpawnOptions<'a> {
     /// PDEATHSIG). Not exposed to JS yet.
     pub linux_pdeathsig: Option<u8>,
     /// Linux only. Directory fd of a cgroup the child starts inside
-    /// (`CLONE_INTO_CGROUP`, else a pre-exec `cgroup.procs` write). Caller owns the fd.
+    /// (`CLONE_INTO_CGROUP`, else a pre-exec write to `tasks` or `cgroup.procs`). Caller owns the fd.
     pub cgroup_fd: Option<Fd>,
     #[cfg(windows)]
     pub verbatim_arguments: bool,
@@ -305,12 +307,9 @@ pub struct SpawnOptions<'a> {
     pub pseudoconsole: Option<&'a bun_sys::windows::PseudoConsole>,
     #[cfg(windows)]
     pub job: Option<BorrowedHandle<'a>>,
-    /// An inheritable handle. The caller tells the child its value.
+    /// `All` is for commands that only run other commands, one spawn at a time.
     #[cfg(windows)]
-    pub inherited_handle: Option<bun_sys::windows::HANDLE>,
-    /// For commands that only run other commands, one spawn at a time.
-    #[cfg(windows)]
-    pub inherits_all_handles: bool,
+    pub inherited_handles: InheritedHandles,
 }
 
 impl Default for SpawnOptions<'_> {
@@ -344,9 +343,7 @@ impl Default for SpawnOptions<'_> {
             #[cfg(windows)]
             job: None,
             #[cfg(windows)]
-            inherited_handle: None,
-            #[cfg(windows)]
-            inherits_all_handles: false,
+            inherited_handles: InheritedHandles::Explicit(None),
         }
     }
 }
@@ -355,11 +352,10 @@ impl Default for SpawnOptions<'_> {
 /// the spawn-sys layer leaf. Re-exported up through `bun_spawn::process` →
 /// `bun_runtime::api::{bun_process, JscSubprocess}` → `shell::subproc`.
 ///
-/// `EnumSetType` is load-bearing for `closed: EnumSet<StdioKind>` on both
-/// `Subprocess` and `ShellSubprocess`; `IntoStaticStr` for close-IO logging.
+/// `EnumSetType` is load-bearing for `Subprocess::closed`.
 /// (`EnumSetType` auto-supplies `Copy + Clone + Eq + PartialEq`; do not add
 /// `#[repr(u8)]` — the derive forbids it, and no caller casts `as u8`.)
-#[derive(enumset::EnumSetType, Debug, strum::IntoStaticStr)]
+#[derive(enumset::EnumSetType, Debug)]
 #[enumset(repr = "u8")]
 pub enum StdioKind {
     Stdin,
@@ -882,6 +878,14 @@ pub fn spawn_process_posix(
                         Ok(p) => p,
                         Err(e) => return Ok(Err(e)),
                     };
+
+                // As for stdin, stdout and stderr, but both ends read and write.
+                #[cfg(target_os = "macos")]
+                for fd in fds {
+                    use bun_sys::net::setsockopt_int;
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 1024 * 512);
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 1024 * 512);
+                }
 
                 cleanup.to_close_at_end.push(File::from_fd(fds[1]));
                 extra_fds.push(ExtraPipe::OwnedFd(File::from_fd(fds[0])));

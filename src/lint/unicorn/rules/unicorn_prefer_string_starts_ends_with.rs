@@ -46,17 +46,20 @@ impl Rule for PreferStringStartsEndsWith {
         if !name.name().is("test") {
             return;
         }
-        let Some((is_start, characters)) = check_regex(literal.pattern(), literal.flags()) else {
+        let Some((anchor, characters)) = check_regex(literal.pattern(), literal.flags()) else {
             return;
+        };
+        let (message, method): (_, &[u8]) = match anchor {
+            Anchor::Start => (STARTS_WITH, b".startsWith("),
+            Anchor::End => (ENDS_WITH, b".endsWith("),
         };
         // `test` converts `undefined`, a number or a `URL` to a string, but those values have no `startsWith` method. A
         // call whose result is unused is only there for its side effect on `RegExp.$_`.
         let is_unused = || matches!(e.parent(), Node::Stmt(it) if it.tag() == StmtTag::Expr);
         let is_safe = || can_replace(call).is_some_and(is_visibly_string) && !is_unused();
-        cx.report(member, if is_start { STARTS_WITH } else { ENDS_WITH }).unless_claimed(e).fix_where_safe(is_safe, |fixer| {
+        cx.report(member, message).unless_claimed(e).fix_where_safe(is_safe, |fixer| {
             let target = can_replace(call)?;
             let argument: String = characters.iter().map(|it| char::from_u32(*it)).collect::<Option<_>>()?;
-            let method: &[u8] = if is_start { b".startsWith(" } else { b".endsWith(" };
             let mut content = [target.text(), method].concat();
             print_string(&mut content, argument.as_bytes(), b'\'');
             content.push(b')');
@@ -76,8 +79,15 @@ fn can_replace(call: Call<'_>) -> Option<Expr<'_>> {
     can.then_some(argument)
 }
 
-/// Returns `true` for a `^` followed by characters and `false` for characters followed by a `$`, plus the characters.
-fn check_regex(pattern: &[u8], flags: &[u8]) -> Option<(bool, Vec<u32>)> {
+enum Anchor {
+    /// A `^` followed by characters.
+    Start,
+    /// Characters followed by a `$`.
+    End,
+}
+
+/// Returns the anchor and the characters.
+fn check_regex(pattern: &[u8], flags: &[u8]) -> Option<(Anchor, Vec<u32>)> {
     if !pattern.starts_with(b"^") && !pattern.ends_with(b"$")
         || strings::contains_char(flags, b'm')
         || strings::contains_char(flags, b'i') && pattern.iter().any(u8::is_ascii_alphabetic)
@@ -92,11 +102,11 @@ fn check_regex(pattern: &[u8], flags: &[u8]) -> Option<(bool, Vec<u32>)> {
         return None;
     };
     let mut terms = elements.iter();
-    let is_start = if matches!(elements.first()?.kind(), RegexKind::Assertion(Assertion::Start)) {
+    let anchor = if matches!(elements.first()?.kind(), RegexKind::Assertion(Assertion::Start)) {
         terms.next();
-        true
+        Anchor::Start
     } else if matches!(terms.next_back()?.kind(), RegexKind::Assertion(Assertion::End)) {
-        false
+        Anchor::End
     } else {
         return None;
     };
@@ -104,5 +114,5 @@ fn check_regex(pattern: &[u8], flags: &[u8]) -> Option<(bool, Vec<u32>)> {
         RegexKind::Character { value } => Some(value),
         _ => None,
     });
-    Some((is_start, characters.collect::<Option<_>>()?))
+    Some((anchor, characters.collect::<Option<_>>()?))
 }

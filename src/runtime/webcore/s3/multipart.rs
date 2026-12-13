@@ -37,13 +37,13 @@ pub(crate) struct NetworkSink {
     target: Target,
     poll_ref: JsKeepAlive,
     /// Fails the upload when the context of its script stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     context: bun_jsc::ContextId,
     /// Not a root: read it only in a host call, or with a promise of this realm in hand.
     global: GlobalRef,
     pub(crate) source: Cell<SourceHandle>,
     /// What `write()` returns to a JS controller under backpressure.
-    pending: JsCell<WritablePending>,
+    pending: WritablePending,
     flush_promise: JsCell<JSPromiseStrong>,
     end_promise: JsCell<JSPromiseStrong>,
     owed: JsCell<Owed>,
@@ -120,7 +120,7 @@ impl NetworkSink {
             context: cx.context().id(),
             global: GlobalRef::from(cx.global()),
             source: Cell::default(),
-            pending: JsCell::default(),
+            pending: WritablePending::default(),
             flush_promise: JsCell::default(),
             end_promise: JsCell::default(),
             owed: JsCell::new(owed),
@@ -246,14 +246,8 @@ impl NetworkSink {
             let flushed = JSValue::js_number(flushed as f64);
             crate::dispatch::fold(self.flush_promise.take().resolve(&self.global, flushed));
         }
-        self.pending.take().run();
+        self.pending.run();
         self.source.get().ready(None, None);
-    }
-
-    fn end_pending_write(&self) {
-        let mut pending = self.pending.take();
-        pending.result = Writable::Done;
-        pending.run();
     }
 
     /// After an `Err` nothing else is settled, and everything is still released.
@@ -286,7 +280,7 @@ impl NetworkSink {
             None => promise.resolve(global, JSValue::js_number(bytes as f64)),
         };
         let accepted = self.upload.get().accepted();
-        self.end_pending_write();
+        self.pending.end();
         let mut settled = settle(flush, 0).and_then(|()| settle(end, accepted));
         self.source.get().close(None);
         self.source.take().detach(global);
@@ -309,7 +303,7 @@ impl NetworkSink {
     /// From here only the promise of `upload_stream` settles.
     pub(crate) fn on_pump_done(&self) {
         drop((self.flush_promise.take(), self.end_promise.take()));
-        drop(self.pending.take());
+        self.pending.discard();
         self.source.take().detach(&self.global);
     }
 
@@ -331,7 +325,7 @@ impl NetworkSink {
 
     /// Script was terminated inside `upload_stream`: nobody gets its promise, and no error can be made.
     pub(crate) fn on_pump_terminated(self: &RefPtr<Self>) {
-        self.end_pending_write();
+        self.pending.end();
         self.on_pump_done();
         if !self.is_ended() {
             drop(self.owed.take());
@@ -366,13 +360,13 @@ impl NetworkSink {
     pub(crate) fn finish_input(&self) {
         if !self.is_ended() {
             self.upload.with_mut(Upload::end);
-            self.end_pending_write();
+            self.pending.end();
             self.send_ready();
         }
     }
 
     #[inline]
-    fn write_chunk(&self, chunk: EncodedChunk<'_>, len: usize) -> Writable {
+    fn write_chunk(&self, chunk: EncodedChunk<'_>, len: usize) -> Writable<'_> {
         let len = len as BlobSizeType;
         if self.is_ended() {
             let unreported = matches!(self.owed.get(), Owed::Unreported);
@@ -397,13 +391,13 @@ impl NetworkSink {
             SourceHandle::None => Writable::Owned(len),
             SourceHandle::ByteStream(_) => Writable::Backpressure(len),
             _ => {
-                self.pending.with_mut(|p| p.result = Writable::Owned(len));
-                Writable::Pending(self.pending.as_ptr())
+                self.pending.set_result(Ok(len));
+                Writable::Pending(&self.pending)
             }
         }
     }
 
-    pub(crate) fn write(&self, data: &StreamResult<'_>) -> Writable {
+    pub(crate) fn write(&self, data: &StreamResult<'_>) -> Writable<'_> {
         self.write_chunk(EncodedChunk::Bytes(data.slice()), data.slice().len())
     }
 }
@@ -444,15 +438,15 @@ impl JsSinkType for NetworkSink {
         self.upload.get().memory_cost()
     }
 
-    fn write_bytes(this: &mut &Self, data: &StreamResult<'_>) -> Writable {
+    fn write_bytes<'a>(this: &'a mut &Self, data: &StreamResult<'_>) -> Writable<'a> {
         this.write(data)
     }
 
-    fn write_latin1(this: &mut &Self, data: &StreamResult<'_>) -> Writable {
+    fn write_latin1<'a>(this: &'a mut &Self, data: &StreamResult<'_>) -> Writable<'a> {
         this.write_chunk(EncodedChunk::Latin1(data.slice()), data.slice().len())
     }
 
-    fn write_utf16(this: &mut &Self, text: &[u16]) -> Writable {
+    fn write_utf16<'a>(this: &'a mut &Self, text: &[u16]) -> Writable<'a> {
         this.write_chunk(EncodedChunk::Utf16(text), size_of_val(text))
     }
 

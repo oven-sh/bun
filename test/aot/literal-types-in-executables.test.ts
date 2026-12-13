@@ -72,7 +72,6 @@ describe.skipIf(!!unsupported)("compile/aot/literal-types-in-executables", () =>
           "build",
           "--compile",
           ...withoutDebugInformation,
-          "--no-compile-function-source",
           "--define",
           'process.env.BUILD_KIND="external"',
           ...flags,
@@ -102,7 +101,7 @@ describe.skipIf(!!unsupported)("compile/aot/literal-types-in-executables", () =>
     async (_, flags) => {
       await slot(async () => {
         const plain = await build("plain", flags);
-        const compiled = await build("compiled", ["--aot", ...flags]);
+        const compiled = await build("compiled", ["--aot", "--no-compile-function-source", ...flags]);
         expect(compiled.printed).toBe(plain.printed);
         expect(hidden.filter(plain.holds)).toEqual([]);
         expect(hidden.filter(compiled.holds)).toEqual([]);

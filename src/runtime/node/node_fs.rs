@@ -18,6 +18,7 @@ use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
 use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
+use bun_standalone_graph::compiled_program::SourcePathKind;
 use bun_sys::FdExt as _;
 use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
 use bun_threading::UnboundedQueue;
@@ -79,7 +80,7 @@ use bun_jsc::PendingAbortSignal;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
-use super::stat::Stats;
+use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
@@ -165,11 +166,6 @@ pub(crate) use super::node_fs_constant as constants;
 // bodies below expect.
 pub(crate) use super::node_fs_stat_watcher as StatWatcher;
 pub(crate) use super::node_fs_watcher as Watcher;
-
-/// `Binding` is the JSC-class instance that owns the per-thread `NodeFS`
-/// (`super::node_fs_binding::Binding`). Re-exported so the async `create()`
-/// entry points keep their `&mut Binding` signature.
-pub(crate) use super::node_fs_binding::Binding;
 
 /// `jsc.JSPromise.Strong` — re-exported under its Rust crate name:
 /// `bun_jsc::js_promise::Strong` / the `JSPromiseStrong` alias.
@@ -527,6 +523,11 @@ fn is_source_path_in_executable(path: &[u8]) -> bool {
     })
 }
 
+/// The executable holds `path`, which is absolute, as a file or a folder.
+pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
+    is_in_executable(path) || is_source_path_in_executable(path)
+}
+
 /// What the executable holds lies on the file system that holds the executable.
 fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
     let path = &args.path;
@@ -594,7 +595,7 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
     if bun_standalone_graph::has_descriptors() {
         return fstat_with_descriptors(args);
     }
-    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
+    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind))
 }
 
 #[cfg(not(windows))]
@@ -602,15 +603,14 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
 #[inline(never)]
 fn fstat_with_descriptors(args: &args::Fstat) -> Maybe<ret::Fstat> {
     match compiled_program_graph() {
-        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.big_int)),
-        None => {
-            sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
-        }
+        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.stats_kind)),
+        None => sys::fstat(args.fd)
+            .map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind)),
     }
 }
 
-fn stats_of(result: &sys::Stat, big_int: bool) -> StatOrNotFound {
-    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), big_int)))
+fn stats_of(result: &sys::Stat, kind: StatsKind) -> StatOrNotFound {
+    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), kind)))
 }
 
 /// `Graph::may_answer_for`: asked once in front of the lookups behind the disk, each of which normalizes the path again.
@@ -624,10 +624,10 @@ fn stat_failure(err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOr
     let written = args.path.slice();
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
-            return Ok(stats_of(&result, args.big_int));
+            return Ok(stats_of(&result, args.stats_kind));
         }
         if err.get_errno() == E::ENOENT
-            && let Some(stats) = source_path_stats(written, args.big_int)
+            && let Some(stats) = source_path_stats(written, args.stats_kind)
         {
             return Ok(stats);
         }
@@ -712,9 +712,9 @@ fn is_source_path(path: &[u8]) -> bool {
     standalone_module_graph().is_some_and(|graph| graph.source_path_kind(path).is_some())
 }
 
-fn source_path_stats(path: &[u8], big_int: bool) -> Option<StatOrNotFound> {
+fn source_path_stats(path: &[u8], kind: StatsKind) -> Option<StatOrNotFound> {
     let result = standalone_module_graph()?.source_path_stat(path)?;
-    Some(stats_of(&result, big_int))
+    Some(stats_of(&result, kind))
 }
 
 /// A read-only descriptor of an unnamed file that holds `contents`.
@@ -1111,7 +1111,9 @@ mod _async_tasks {
             ctx: &JSGlobalObject,
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<ThreadIsolated<Self>> {
-            arguments.will_be_async = true;
+            arguments.call = bun_jsc::CallKind::Async {
+                deferred_error: None,
+            };
             let args = Self::from_js(ctx, arguments)?;
             // SAFETY: parsed with `will_be_async`.
             Ok(unsafe { ThreadIsolated::new(args) })
@@ -1234,7 +1236,7 @@ mod _async_tasks {
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
     // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
     // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
-    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe.
+    // SAFETY: as for `impl_fs_argument!`; the pool only asks the `AbortSignal` for `aborted()`, and the job is dropped on the JS thread.
     unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
@@ -1510,6 +1512,11 @@ mod _async_tasks {
         }
     }
 
+    thread_local! {
+        /// Were it freed, mimalloc would give its page back when the thread sleeps and set up another at the next call.
+        static POOL_PATH_BUF: core::cell::Cell<Path> = core::cell::Cell::default();
+    }
+
     /// The JS-thread half of an async fs operation.
     #[derive(bun_jsc::JsAffine)]
     pub(crate) struct AsyncFSJs {
@@ -1532,8 +1539,15 @@ mod _async_tasks {
 
         fn run(mut job: Running<Self>) {
             let this = job.off();
-            let mut node_fs = NodeFS::default();
+            let mut node_fs = NodeFS {
+                sync_error_buf: POOL_PATH_BUF.take(),
+                vm: None,
+            };
             this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            // The buffer never shrinks, so one that grew for a path too long to open is not kept.
+            if let Ok(path) = node_fs.sync_error_buf.check_len() {
+                POOL_PATH_BUF.set(path);
+            }
             job.finish();
         }
 
@@ -1638,6 +1652,8 @@ mod _async_tasks {
     // (cp.rs), called directly below — no trait indirection.
     pub(crate) type ShellCpTask = crate::shell::builtins::cp::ShellCpTask;
 
+    #[derive(bun_ptr::ThreadSafeRefCounted)]
+    #[ref_count(destroy_box = Self::post_completion)]
     pub(crate) struct NewAsyncCpTask<const IS_SHELL: bool> {
         pub(crate) promise: JSPromiseStrong,
         pub args: ThreadIsolated<args::Cp<'static>>,
@@ -1645,13 +1661,13 @@ mod _async_tasks {
         /// by it: the loop may free `self` once the completion is queued). For
         /// a JS loop this is the ticket its VM waits for — the arguments may
         /// point into JS buffers and the promise lives on the JS heap.
-        pub(crate) poster: core::cell::Cell<Option<bun_jsc::ConcurrentPoster>>,
+        poster: Option<bun_jsc::ConcurrentPoster>,
         pub task: WorkPoolTask,
         /// Written from any workpool thread (first `finish_concurrently` caller wins via
         /// `has_result` CAS); read in `run_from_js_thread` or `report_to_shell`. Wrapped in
         /// `Cell` so concurrent subtasks can hold `&Self` and `.set()` without aliased
         /// `&mut`. Cross-thread soundness is provided by the `has_result` CAS (single
-        /// writer) + `subtask_count` AcqRel fence (happens-before for the JS-thread
+        /// writer) + the `ref_count` decrement (happens-before for the JS-thread
         /// read), not by `Cell` itself — `Cell` is `repr(transparent)` over
         /// `UnsafeCell` and `set()` is exactly the prior `*ptr = val` open-coded.
         pub(crate) result: core::cell::Cell<Maybe<ret::Cp>>,
@@ -1664,13 +1680,8 @@ mod _async_tasks {
         /// What this has written where the executable holds something, for the
         /// completion to note. A copy that fails has written some of it.
         written: bun_threading::Guarded<Vec<Box<[u8]>>>,
-        /// Number of in-flight references to `this`. Starts at 1 for the main
-        /// directory-scan task; incremented for each `SingleTask` spawned. Every
-        /// holder calls `onSubtaskDone` exactly once when finished (regardless of
-        /// success or error). The completion — which destroys `this` — is only
-        /// enqueued once the count reaches zero, so subtasks still running on the
-        /// thread pool never dereference a freed parent.
-        pub(crate) subtask_count: AtomicUsize,
+        /// One ref for the directory scan and one per `CpSingleTask`. Dropping the last ref posts the completion.
+        ref_count: bun_ptr::ThreadSafeRefCount<Self>,
         /// `Some` iff `IS_SHELL`, until the copy is reported to it.
         pub(crate) shelltask: Option<Box<ShellCpTask>>,
     }
@@ -1680,18 +1691,14 @@ mod _async_tasks {
     /// This task is used by `AsyncCpTask/fs.promises.cp` to copy a single file.
     /// When clonefile cannot be used, this task is started once per file.
     pub(crate) struct CpSingleTask<const IS_SHELL: bool> {
-        /// BACKREF — the parent `NewAsyncCpTask` is `Box::leak`'d and outlives every
-        /// subtask via the `subtask_count` refcount (see `on_subtask_done`). Stored
-        /// as `ParentRef` (constructed from the `*mut` with `Box::leak` provenance)
-        /// so shared reads are safe-projected and `as_mut_ptr()` round-trips the
-        /// original write provenance for the `Box` that `on_subtask_done` reclaims.
-        pub(crate) cp_task: bun_ptr::ParentRef<NewAsyncCpTask<IS_SHELL>, bun_ptr::Mut>,
         /// Single owned allocation laid out as `<src>\0<dest>\0`. Ownership is
         /// encoded directly as `Box<[OSPathChar]>` and
         /// the two NUL-terminated views are reconstructed via `src()` / `dest()`.
         path_buf: Box<[OSPathChar]>,
         src_len: usize,
         dest_len: usize,
+        /// Declared after `path_buf`, so the paths are freed before the refcount is decremented.
+        cp_task: bun_ptr::RefPtr<NewAsyncCpTask<IS_SHELL>>,
         pub task: WorkPoolTask,
     }
 
@@ -1706,18 +1713,14 @@ mod _async_tasks {
     impl<const IS_SHELL: bool> CpSingleTask<IS_SHELL> {
         /// `path_buf` layout: `[src @ ..src_len][0][dest @ ..dest_len][0]`.
         pub(crate) fn create(
-            parent: *mut NewAsyncCpTask<IS_SHELL>,
+            cp_task: bun_ptr::RefPtr<NewAsyncCpTask<IS_SHELL>>,
             path_buf: Box<[OSPathChar]>,
             src_len: usize,
             dest_len: usize,
         ) {
             debug_assert!(are_paths_of_copy(&path_buf, src_len, dest_len));
             WorkPool::schedule_new(CpSingleTask {
-                // `parent` is the `Box::leak`'d task — never null; `NonNull → ParentRef`
-                // preserves the mutable provenance for `on_subtask_done`.
-                // SAFETY: `parent` is the live `Box::leak`'d task (write provenance), never null.
-                cp_task: unsafe { bun_ptr::ParentRef::from_nullable_mut(parent) }
-                    .expect("cp parent"),
+                cp_task,
                 path_buf,
                 src_len,
                 dest_len,
@@ -1737,14 +1740,7 @@ mod _async_tasks {
         }
 
         fn run_owned(self: Box<Self>) {
-            // `ParentRef` preserves the `Box::leak` mutable provenance so
-            // `on_subtask_done` can reclaim the `Box` from `as_mut_ptr()`
-            // once the refcount reaches zero.
-            let cp_task = self.cp_task;
-            // Shared borrow only — other workpool threads (and the directory-scan
-            // thread) may hold `&Self` to the same parent concurrently; `ParentRef`
-            // invariant: the parent outlives all subtasks (subtask_count refcount).
-            let parent = cp_task.get();
+            let parent = &self.cp_task;
 
             // TODO: error strings on node_fs will die
             let mut node_fs = NodeFS::default();
@@ -1776,12 +1772,7 @@ mod _async_tasks {
                     }
                 }
             }
-
-            // `self: Box<Self>` drops here (frees the owned `path_buf`).
             drop(self);
-            // Must be the very last use of the parent: when the count reaches
-            // zero, the completion is enqueued and may destroy the parent.
-            NewAsyncCpTask::on_subtask_done(cp_task.as_mut_ptr());
         }
     }
 
@@ -1844,7 +1835,6 @@ mod _async_tasks {
         /// tracker, and a ticket for this VM's loop.
         pub(crate) fn create(
             cx: &bun_jsc::JsThread<'_>,
-            _binding: &Binding,
             cp_args: ThreadIsolated<args::Cp<'static>>,
             vm: &VirtualMachine,
         ) -> JSValue {
@@ -1890,7 +1880,7 @@ mod _async_tasks {
             context: bun_event_loop::ContextId,
             shelltask: Option<Box<ShellCpTask>>,
         ) {
-            let task = Box::new(Self {
+            let task = bun_ptr::RefPtr::new(Self {
                 promise,
                 context,
                 args: cp_args,
@@ -1899,7 +1889,7 @@ mod _async_tasks {
                 // Sentinel — overwritten by `finish_concurrently` (gated by the
                 // `has_result` CAS) before any read on the JS thread.
                 result: core::cell::Cell::new(Ok(())),
-                poster: core::cell::Cell::new(Some(poster)),
+                poster: Some(poster),
                 task: work_pool_task(Self::work_pool_callback),
                 _keep_alive: if IS_SHELL {
                     JsKeepAlive::default()
@@ -1907,28 +1897,22 @@ mod _async_tasks {
                     JsKeepAlive::active()
                 },
                 tracker,
-                subtask_count: AtomicUsize::new(1),
+                ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 shelltask,
             });
 
-            // SAFETY: a field of the box, which `on_subtask_done` takes back.
-            unsafe { WorkPool::schedule(&raw mut (*bun_core::heap::into_raw(task)).task) };
+            // SAFETY: the ref leaked by `into_raw` keeps `task` alive until `work_pool_callback` adopts that ref.
+            unsafe { WorkPool::schedule(&raw mut (*task.into_raw()).task) };
         }
 
-        fn work_pool_callback(task: *mut WorkPoolTask) {
-            // SAFETY: task points to Self.task. Kept as a raw pointer — `cp_async`
-            // may spawn subtasks that hold `&Self` to the same allocation while
-            // this call is still on the stack, so we must not form `&mut Self` here.
-            let this = unsafe { Self::from_task_ptr(task) };
-            let mut node_fs = NodeFS::default();
-            Self::cp_async(&mut node_fs, this);
+        unsafe fn work_pool_callback(task: *mut WorkPoolTask) {
+            // SAFETY: `schedule_new` scheduled this `task` field and leaked a ref, which is adopted here.
+            let this = unsafe { bun_ptr::RefPtr::from_raw(Self::from_task_ptr(task)) };
+            Self::cp_async(&mut NodeFS::default(), &this);
         }
 
         /// May be called from any thread (the subtasks).
-        /// Records the result (first caller wins). Does NOT schedule destruction —
-        /// the completion is only enqueued from `onSubtaskDone` once every
-        /// in-flight subtask has dropped its reference, so that subtasks still
-        /// running on the thread pool don't dereference a freed parent.
+        /// Records the result (first caller wins).
         fn finish_concurrently(&self, result: Maybe<ret::Cp>) {
             if self
                 .has_result
@@ -1938,32 +1922,14 @@ mod _async_tasks {
                 return;
             }
             // The CAS above guarantees exactly one thread reaches this write; the
-            // `subtask_count` AcqRel fence in `on_subtask_done` publishes it to the
+            // `ref_count` decrement publishes it to the
             // JS-thread reader. (`sys::Error::path` is already `Box<[u8]>`, so
             // move-assign suffices.)
             self.result.set(result);
         }
 
-        /// Called exactly once by the main directory-scan task and once by each
-        /// `SingleTask` when it is done touching `this`. The last caller (count
-        /// drops to zero) enqueues the completion, which reports the result
-        /// and destroys `this`.
-        ///
-        /// Takes the pointer that `schedule_new` leaked, because the last caller reclaims the `Box`.
-        fn on_subtask_done(this: *mut Self) {
-            // SAFETY: `this` is a live Box-leaked task; shared access only here —
-            // other workpool threads may concurrently hold `&Self` until the
-            // refcount reaches zero below.
-            let this_ref = unsafe { &*this };
-            let old_count = this_ref.subtask_count.fetch_sub(1, Ordering::AcqRel);
-            debug_assert!(old_count > 0);
-            if old_count != 1 {
-                return;
-            }
-
-            // SAFETY: the count reached zero, so nothing else uses the box that `schedule_new` leaked.
-            let this = unsafe { bun_core::heap::take(this) };
-
+        fn post_completion(this: bun_ptr::AliasableBox<Self>) {
+            let mut this = this.into_box();
             // All subtasks have finished. If none reported an error, the copy succeeded.
             if !this.has_result.load(Ordering::Relaxed) {
                 this.has_result.store(true, Ordering::Relaxed);
@@ -2034,19 +2000,7 @@ mod _async_tasks {
 
         /// Directory scanning + clonefile will block this thread, then each individual file copy (what the sync version
         /// calls "copy_single_file_sync") will be dispatched as a separate task.
-        pub(crate) fn cp_async(nodefs: &mut NodeFS, this: *mut Self) {
-            // The directory-scan task holds one reference in `subtask_count`
-            // (initialized to 1 in create*). Drop it on return. The completion
-            // (which destroys `this`) is only enqueued once this reference and
-            // every spawned SingleTask's reference have been dropped.
-            // `this` is the live Box-leaked task; on_subtask_done only enqueues destruction
-            // once every reference (including this one) has been dropped.
-            let _done = scopeguard::guard(this, Self::on_subtask_done);
-            // SAFETY: same pointer as above; valid for the duration of this fn.
-            // Shared borrow only — once `cp_async_directory` spawns `CpSingleTask`s,
-            // other workpool threads concurrently hold `&Self` to this same allocation.
-            let this = unsafe { &**_done };
-
+        fn cp_async(nodefs: &mut NodeFS, this: &bun_ptr::RefPtr<Self>) {
             let args = &this.args;
             if let Some(error) =
                 creation_in_executable(args.dest.slice(), sys::Tag::copyfile, E::EROFS)
@@ -2162,14 +2116,8 @@ mod _async_tasks {
                 return;
             }
 
-            if let Err(err) = Self::cp_async_directory(
-                nodefs,
-                // Pass the raw `*mut Self` (Box::leak provenance) so spawned
-                // `CpSingleTask`s store a pointer that `on_subtask_done` can reclaim the `Box` from.
-                *_done,
-                &mut src_path,
-                &mut dest_path,
-            ) {
+            if let Err(err) = Self::cp_async_directory(nodefs, this, &mut src_path, &mut dest_path)
+            {
                 this.finish_concurrently(Err(err));
             }
         }
@@ -2178,7 +2126,7 @@ mod _async_tasks {
         /// overflows the pool thread's stack on a deep tree.
         fn cp_async_directory(
             nodefs: &mut NodeFS,
-            this: *mut Self,
+            this: &bun_ptr::RefPtr<Self>,
             src: &mut OSPath,
             dest: &mut OSPath,
         ) -> Maybe<()> {
@@ -2195,17 +2143,11 @@ mod _async_tasks {
         /// in `src`, and queues its subdirectories on `pending`.
         fn cp_async_one_directory(
             nodefs: &mut NodeFS,
-            this: *mut Self,
+            this: &bun_ptr::RefPtr<Self>,
             src_path: &mut OSPath,
             dest_path: &mut OSPath,
             pending: &mut CpPendingDirs,
         ) -> Maybe<()> {
-            // SAFETY: `this` is the live Box-leaked task. Shared borrow only — spawned
-            // `CpSingleTask`s on other workpool threads may concurrently hold `&Self`.
-            // The raw `*mut` is threaded through (instead of `&Self`) so that the
-            // `cp_task` pointers stored in subtasks retain mutable provenance for
-            // the `Box` that `on_subtask_done` reclaims.
-            let this_ref = unsafe { &*this };
             let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (src_path, dest_path);
 
             #[cfg(target_os = "macos")]
@@ -2228,7 +2170,7 @@ mod _async_tasks {
                         _ => {}
                     }
                 } else {
-                    this_ref.record_written_folder(dest);
+                    this.record_written_folder(dest);
                     return Ok(());
                 }
             }
@@ -2254,7 +2196,7 @@ mod _async_tasks {
             let normdest: &OSPathSliceZ = dest;
 
             nodefs.mkdir_recursive_os_path(normdest, args::Mkdir::DEFAULT_MODE, false)?;
-            this_ref.on_copy(src, normdest);
+            this.on_copy(src, normdest);
 
             let mut iterator = DirIterator::iterate(fd);
             loop {
@@ -2264,14 +2206,13 @@ mod _async_tasks {
                     Ok(None) => break,
                 };
                 let cname = current.name.slice();
-                if current.kind == crate::node::dirent::Kind::Directory {
+                if current.kind() == crate::node::dirent::Kind::Directory {
                     pending.push(src_path, dest_path, cname);
                     continue;
                 }
                 let (src, dest) = (src_path.push_scoped(cname), dest_path.push_scoped(cname));
                 let paths = [&src[..], &[0], &dest[..], &[0]].concat();
-                this_ref.subtask_count.fetch_add(1, Ordering::Relaxed);
-                CpSingleTask::<IS_SHELL>::create(this, paths.into(), src.len(), dest.len());
+                CpSingleTask::create(this.clone(), paths.into(), src.len(), dest.len());
             }
 
             Ok(())
@@ -2323,11 +2264,6 @@ mod _async_tasks {
         result_list: ResultListEntryValue,
     }
 
-    // SAFETY: shared by the pool subtasks through atomics / the lock-free
-    // queue / the mutex; results are owned buffers and WTF strings built
-    // off-thread for hand-off.
-    unsafe impl Send for AsyncReaddirRecursiveTask {}
-
     impl bun_jsc::JobContext for AsyncReaddirRecursiveTask {
         type OffThread = Self;
         type Js = AsyncFSJs;
@@ -2347,7 +2283,7 @@ mod _async_tasks {
             let state = this.state.get_mut();
             state.done = Some(done);
             state.root_dir = Some(sys::File::from_fd(this.root_fd));
-            this.perform_work(&this.root_path, true);
+            this.perform_work(None);
             (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
         }
 
@@ -2384,7 +2320,7 @@ mod _async_tasks {
 
     pub(crate) enum ResultListEntryValue {
         WithFileTypes(Vec<Dirent>),
-        Buffers(Vec<Buffer>),
+        Buffers(Vec<Box<[u8]>>),
         Files(Vec<BunString>),
     }
 
@@ -2409,7 +2345,7 @@ mod _async_tasks {
         #[allow(clippy::boxed_local)]
         fn run_owned(self: Box<Self>) {
             let scan = self.readdir_task;
-            scan.perform_work(&self.basename, false);
+            scan.perform_work(Some(&self.basename));
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
             if scan.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1 {
                 scan.finish_scan().finish();
@@ -2479,7 +2415,7 @@ mod _async_tasks {
             value
         }
 
-        fn perform_work(&self, basename: &ZStr, is_root: bool) {
+        fn perform_work(&self, subdir: Option<&ZStr>) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -2496,9 +2432,8 @@ mod _async_tasks {
                         Vec::with_capacity(8192usize / core::mem::size_of::<$T>());
                     let res = NodeFS::readdir_with_entries_recursive_async::<$T>(
                         self,
-                        basename,
+                        subdir,
                         &mut entries,
-                        is_root,
                     );
                     match res {
                         Err(err) => {
@@ -2524,7 +2459,7 @@ mod _async_tasks {
             match self.tag {
                 ret::ReaddirTag::Files => impl_tag!(BunString, Files),
                 ret::ReaddirTag::WithFileTypes => impl_tag!(Dirent, WithFileTypes),
-                ret::ReaddirTag::Buffers => impl_tag!(Buffer, Buffers),
+                ret::ReaddirTag::Buffers => impl_tag!(Box<[u8]>, Buffers),
             }
         }
 
@@ -2575,7 +2510,7 @@ mod _async_tasks {
             ResultListEntryValue::WithFileTypes(v)
         }
     }
-    impl IntoResultListEntry for Buffer {
+    impl IntoResultListEntry for Box<[u8]> {
         fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
             ResultListEntryValue::Buffers(v)
         }
@@ -2669,7 +2604,13 @@ pub(crate) mod args {
             let len: u64 = if len_value.is_undefined() {
                 0
             } else {
-                validators::validate_integer(ctx, len_value, "len", None, None)?.max(0) as u64
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    bun_jsc::MIN_SAFE_INTEGER..=bun_jsc::MAX_SAFE_INTEGER,
+                )?
+                .max(0) as u64
             };
             Ok(Truncate {
                 path,
@@ -2698,7 +2639,7 @@ pub(crate) mod args {
                 })?,
                 // The iovec pointers outlive this call on the async path; root
                 // each element and pin its backing store until completion.
-                arguments.will_be_async,
+                arguments.will_be_async(),
                 READ,
             )?;
             let position: Option<u64> = arguments
@@ -2735,8 +2676,7 @@ pub(crate) mod args {
                         ctx,
                         len_value,
                         "len",
-                        Some(i52::MIN),
-                        Some(BLOB_SIZE_MAX as i64),
+                        i52::MIN..=BLOB_SIZE_MAX as i64,
                     )?
                     .max(0),
                 )
@@ -2768,8 +2708,7 @@ pub(crate) mod args {
                     ctx,
                     uid_value,
                     "uid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             let gid: u32 = 'brk: {
@@ -2781,8 +2720,7 @@ pub(crate) mod args {
                     ctx,
                     gid_value,
                     "gid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             Ok(Chown { path, uid, gid })
@@ -2809,8 +2747,7 @@ pub(crate) mod args {
                     ctx,
                     uid_value,
                     "uid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             let gid: u32 = 'brk: {
@@ -2822,8 +2759,7 @@ pub(crate) mod args {
                     ctx,
                     gid_value,
                     "gid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             Ok(Fchown { fd, uid, gid })
@@ -2927,7 +2863,7 @@ pub(crate) mod args {
     /// `\a` names the drive that is current at the call.
     fn add_current_drive(path: &PathLike<'_>, arguments: &ArgumentsSlice) -> Option<Path> {
         let is_rooted = bun_paths::has_leading_sep(path.slice());
-        (cfg!(windows) && arguments.will_be_async && is_rooted).then(|| {
+        (cfg!(windows) && arguments.will_be_async() && is_rooted).then(|| {
             let mut path = Path::from(path.slice());
             path.add_current_drive();
             path
@@ -2937,7 +2873,7 @@ pub(crate) mod args {
     pub(crate) struct StatFS<'a> {
         pub path: PathLike<'a>,
         pub(crate) path_with_drive: Option<Path>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl StatFS<'static> {
         pub(crate) fn from_js(
@@ -2945,33 +2881,31 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Self> {
             // `Drop for PathLike` covers the
-            // `get_boolean_strict` throw below.
+            // error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(StatFS {
                 path_with_drive: add_current_drive(&path, arguments),
                 path,
-                big_int,
+                stats_kind,
             })
         }
     }
 
     pub(crate) struct Stat<'a> {
         pub path: PathLike<'a>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
         pub(crate) throw_if_no_entry: bool,
     }
     impl Stat<'static> {
@@ -2982,26 +2916,24 @@ pub(crate) mod args {
             // `Drop for PathLike` covers the error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
             let mut throw_if_no_entry = true;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
                         if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
                             throw_if_no_entry = v;
                         }
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(Stat {
                 path,
-                big_int,
+                stats_kind,
                 throw_if_no_entry,
             })
         }
@@ -3016,7 +2948,7 @@ pub(crate) mod args {
             unsafe {
                 ThreadIsolated::new(Stat {
                     path: path.owned_copy(),
-                    big_int: false,
+                    stats_kind: StatsKind::Small,
                     throw_if_no_entry: true,
                 })
             }
@@ -3025,7 +2957,7 @@ pub(crate) mod args {
 
     pub(crate) struct Fstat {
         pub(crate) fd: FD,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl Fstat {
         pub(crate) fn from_js(
@@ -3033,27 +2965,26 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Fstat> {
             let fd = FD::from_js_required(ctx, arguments)?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
-            Ok(Fstat { fd, big_int })
+            Ok(Fstat { fd, stats_kind })
         }
 
         /// `fs.fstat(fd)`, for a work-pool job.
         pub(crate) fn for_fd(fd: FD) -> ThreadIsolated<Self> {
+            let stats_kind = StatsKind::Small;
             // SAFETY: no JS-backed fields.
-            unsafe { ThreadIsolated::new(Fstat { fd, big_int: false }) }
+            unsafe { ThreadIsolated::new(Fstat { fd, stats_kind }) }
         }
     }
 
@@ -3324,8 +3255,7 @@ pub(crate) mod args {
                             ctx,
                             delay,
                             "options.retryDelay",
-                            Some(0),
-                            Some(c_uint::MAX as i64),
+                            0..=c_uint::MAX as i64,
                         )?)
                         .expect("infallible: validated range");
                     }
@@ -3334,8 +3264,7 @@ pub(crate) mod args {
                             ctx,
                             retries,
                             "options.maxRetries",
-                            Some(0),
-                            Some(u32::MAX as i64),
+                            0..=u32::MAX as i64,
                         )?)
                         .expect("infallible: validated range");
                     }
@@ -3640,7 +3569,7 @@ pub(crate) mod args {
             let buffer_value = arguments.next();
             let bv = buffer_value
                 .ok_or_else(|| ctx.throw_invalid_arguments(format_args!("data is required")))?;
-            let flavor = if arguments.will_be_async {
+            let flavor = if arguments.will_be_async() {
                 Flavor::Async
             } else {
                 Flavor::Sync
@@ -3694,8 +3623,7 @@ pub(crate) mod args {
                             ctx,
                             current,
                             "offset",
-                            Some(0),
-                            Some(9007199254740991),
+                            0..=9007199254740991,
                         )?)
                         .expect("infallible: validated range");
                         arguments.eat();
@@ -3853,8 +3781,7 @@ pub(crate) mod args {
                     ctx,
                     offset_value,
                     "offset",
-                    Some(0),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                    0..=bun_jsc::MAX_SAFE_INTEGER,
                 )?)
                 .expect("infallible: validated range")
             };
@@ -3866,7 +3793,7 @@ pub(crate) mod args {
                 0.0
             };
             // `to_number` can run JS that detaches the buffer, so the view is read after it.
-            let mut buffer = if arguments.will_be_async {
+            let mut buffer = if arguments.will_be_async() {
                 ReadBuffer::PinnedBuffer(
                     PinnedArrayBuffer::root(ctx, buffer_value)
                         .ok_or_else(|| ctx.throw_out_of_memory())?,
@@ -3966,8 +3893,7 @@ pub(crate) mod args {
                     ctx,
                     position_value,
                     "position",
-                    Some(-1),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                    -1..=bun_jsc::MAX_SAFE_INTEGER,
                 )?
             } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
                 // const maxPosition = 2n ** 63n - 1n - BigInt(length)
@@ -4175,7 +4101,7 @@ pub(crate) mod args {
                     }
                 }
             }
-            let flavor = if arguments.will_be_async {
+            let flavor = if arguments.will_be_async() {
                 Flavor::Async
             } else {
                 Flavor::Sync
@@ -4454,7 +4380,7 @@ pub(crate) mod ret {
 
     pub(crate) enum Readdir {
         WithFileTypes(Box<[Dirent]>),
-        Buffers(Box<[Buffer]>),
+        Buffers(Box<[Box<[u8]>]>),
         Files(Box<[BunString]>),
     }
     impl Readdir {
@@ -4469,14 +4395,12 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Buffers(mut items) => {
-                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not
-                    // `Uint8Array[]`. Ownership of every `Buffer`'s bytes
-                    // transfers to JSC via `to_node_buffer`; the boxed slice
-                    // itself is freed when `items` drops.
+                Readdir::Buffers(items) => {
+                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not `Uint8Array[]`.
                     let array = JSValue::create_empty_array(global_object, items.len())?;
-                    for (i, item) in items.iter_mut().enumerate() {
-                        let res = item.to_node_buffer(global_object)?;
+                    for (i, item) in items.into_iter().enumerate() {
+                        let res = Buffer::from_bytes(item, bun_jsc::JSType::Uint8Array)
+                            .to_node_buffer(global_object)?;
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)
@@ -5117,8 +5041,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -5138,9 +5061,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -5170,9 +5092,8 @@ impl NodeFS {
                 while size > 0 {
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -5280,7 +5201,7 @@ impl NodeFS {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if sys::IS_FSTATX_DIRECT.load(Ordering::Relaxed) {
             return match sys::fstatx(args.fd, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(Stats::init(&result, args.big_int)),
+                Ok(result) => Ok(Stats::init(&result, args.stats_kind)),
                 Err(err) => Err(err),
             };
         }
@@ -5370,7 +5291,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -5379,7 +5300,7 @@ impl NodeFS {
             return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -5387,7 +5308,7 @@ impl NodeFS {
         match sys::lstat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -5663,7 +5584,7 @@ impl NodeFS {
         }
     }
 
-    fn pread_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
+    fn pread_inner(&mut self, args: &args::Read, position: i64) -> Maybe<ret::Read> {
         // See `read_inner` — copy the `ArrayBuffer` descriptor and use its safe accessor.
         let mut view = *args.buffer;
         let mut buf = view.byte_slice_mut();
@@ -5671,7 +5592,7 @@ impl NodeFS {
         buf = &mut buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &mut buf[..l];
-        match sys::pread(args.fd, buf, args.position.unwrap()) {
+        match sys::pread(args.fd, buf, position) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -5690,8 +5611,8 @@ impl NodeFS {
         if len1 == 0 || len2 == 0 {
             return Ok(ret::Read { bytes_read: 0 });
         }
-        if args.position.is_some() {
-            self.pread_inner(args)
+        if let Some(position) = args.position {
+            self.pread_inner(args, position)
         } else {
             self.read_inner(args)
         }
@@ -5701,8 +5622,8 @@ impl NodeFS {
         if args.buffers.writable().is_empty() {
             return Ok(ret::Readv { bytes_read: 0 });
         }
-        if args.position.is_some() {
-            self.preadv_inner(args)
+        if let Some(position) = args.position {
+            self.preadv_inner(args, position)
         } else {
             self.readv_inner(args)
         }
@@ -5712,16 +5633,16 @@ impl NodeFS {
         if args.buffers.readable().is_empty() {
             return Ok(ret::Writev { bytes_written: 0 });
         }
-        if args.position.is_some() {
-            self.pwritev_inner(args)
+        if let Some(position) = args.position {
+            self.pwritev_inner(args, position)
         } else {
             self.writev_inner(args)
         }
     }
 
     pub(crate) fn write(&mut self, args: &args::Write, _: Flavor) -> Maybe<ret::Write> {
-        if args.position.is_some() {
-            self.pwrite_inner(args)
+        if let Some(position) = args.position {
+            self.pwrite_inner(args, position)
         } else {
             self.write_inner(args)
         }
@@ -5741,8 +5662,7 @@ impl NodeFS {
         }
     }
 
-    fn pwrite_inner(&mut self, args: &args::Write) -> Maybe<ret::Write> {
-        let position = args.position.unwrap();
+    fn pwrite_inner(&mut self, args: &args::Write, position: i64) -> Maybe<ret::Write> {
         let mut buf = args.buffer.slice();
         let off = (args.offset as usize).min(buf.len());
         buf = &buf[off..];
@@ -5761,8 +5681,7 @@ impl NodeFS {
         }
     }
 
-    fn preadv_inner(&mut self, args: &args::Readv) -> Maybe<ret::Readv> {
-        let position = args.position.unwrap();
+    fn preadv_inner(&mut self, args: &args::Readv, position: u64) -> Maybe<ret::Readv> {
         let bufs = args.buffers.writable();
         // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
         let bufs = &bufs[..bufs.len().min(IOV_MAX)];
@@ -5790,8 +5709,8 @@ impl NodeFS {
         }
     }
 
-    fn pwritev_inner(&mut self, args: &args::Writev) -> Maybe<ret::Write> {
-        let mut position = args.position.unwrap() as i64;
+    fn pwritev_inner(&mut self, args: &args::Writev, position: u64) -> Maybe<ret::Write> {
+        let mut position = position as i64;
         // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
         // buffer is written; an error after the first batch returns the
         // accumulated total instead of the error.
@@ -5857,7 +5776,7 @@ impl NodeFS {
             );
         }
         let maybe = match args.tag() {
-            ret::ReaddirTag::Buffers => Self::readdir_inner::<Buffer>(
+            ret::ReaddirTag::Buffers => Self::readdir_inner::<Box<[u8]>>(
                 &mut self.sync_error_buf,
                 args,
                 args.recursive,
@@ -5922,13 +5841,13 @@ impl NodeFS {
             let utf8_name = current.name.slice_u8();
             // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
             // fall back to lstat to determine the real file kind.
-            let kind = if T::IS_DIRENT && current.kind == sys::FileKind::Unknown {
+            let kind = if T::IS_DIRENT && current.kind() == sys::FileKind::Unknown {
                 match sys::lstatat(fd, current.name.as_zstr()) {
                     Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
-                    Err(_) => current.kind,
+                    Err(_) => current.kind(),
                 }
             } else {
-                current.kind
+                current.kind()
             };
             T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
         }
@@ -5964,13 +5883,13 @@ impl NodeFS {
             }
 
             let utf16_name = current.name.slice();
-            // The u16 Dirent arm uses `current.kind`
+            // The u16 Dirent arm uses `current.kind()`
             // directly — no lstatat fallback (NTFS never returns DT_UNKNOWN).
             T::append_entry_w(
                 entries,
                 utf16_name,
                 &dirent_path,
-                current.kind,
+                current.kind(),
                 args.encoding,
             );
         }
@@ -5983,11 +5902,11 @@ impl NodeFS {
         matches!(errno, E::ENOENT | E::ENOTDIR | E::EPERM)
     }
 
-    /// `basename` is the path below the root of the directory that failed, unless that is the root itself.
-    fn readdir_error(root: &[u8], basename: &ZStr, is_root: bool, err: &sys::Error) -> sys::Error {
-        match is_root {
-            true => err.with_path(root),
-            false => err.with_path(&Path::join(&[root, basename])),
+    /// `subdir` is the path below the root of the directory that failed, unless that is the root itself.
+    fn readdir_error(root: &[u8], subdir: Option<&ZStr>, err: &sys::Error) -> sys::Error {
+        match subdir {
+            None => err.with_path(root),
+            Some(subdir) => err.with_path(&Path::join(&[root, subdir])),
         }
     }
 
@@ -6009,29 +5928,25 @@ impl NodeFS {
 
     pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
         async_task: &AsyncReaddirRecursiveTask,
-        basename: &ZStr,
+        subdir: Option<&ZStr>,
         entries: &mut Vec<T>,
-        is_root: bool,
     ) -> Maybe<()> {
         let root_basename = async_task.root_path.as_bytes();
-        let subdir;
-        let dir: &sys::File = if is_root {
-            sys::File::borrow(&async_task.root_fd)
-        } else {
-            match Self::readdir_open(async_task.root_fd, basename) {
+        let opened;
+        let dir: &sys::File = match subdir {
+            None => sys::File::borrow(&async_task.root_fd),
+            Some(basename) => match Self::readdir_open(async_task.root_fd, basename) {
                 Err(err) if Self::readdir_skips_subdir(err.get_errno()) => return Ok(()),
-                Err(err) => {
-                    return Err(Self::readdir_error(root_basename, basename, false, &err));
-                }
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
                 Ok(fd) => {
-                    subdir = sys::File::from_fd(fd);
-                    &subdir
+                    opened = sys::File::from_fd(fd);
+                    &opened
                 }
-            }
+            },
         };
 
         let mut iterator = DirIterator::iterate(dir.fd());
-        let below_root = if is_root { b"" } else { basename.as_bytes() };
+        let below_root = subdir.map_or(&b""[..], ZStr::as_bytes);
         let mut dirent_path = BunString::EMPTY;
         let mut entry_path = Path::from(below_root);
 
@@ -6039,10 +5954,10 @@ impl NodeFS {
             let current = match iterator.next() {
                 Ok(Some(ent)) => ent,
                 Ok(None) => break,
-                Err(err) if !is_root && Self::readdir_skips_subdir(err.get_errno()) => break,
-                Err(err) => {
-                    return Err(Self::readdir_error(root_basename, basename, is_root, &err));
+                Err(err) if subdir.is_some() && Self::readdir_skips_subdir(err.get_errno()) => {
+                    break;
                 }
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
             };
             let utf8_name = current.name.slice_u8();
 
@@ -6050,10 +5965,10 @@ impl NodeFS {
             let name_to_copy = name_to_copy_z.as_bytes();
 
             // Track effective kind - may be resolved from .unknown via stat
-            let mut effective_kind = current.kind;
+            let mut effective_kind = current.kind();
 
             'enqueue: {
-                match current.kind {
+                match current.kind() {
                     // a symlink might be a directory or might not be
                     // if it's not a directory, the task will fail at that point.
                     sys::FileKind::SymLink |
@@ -6164,10 +6079,10 @@ impl NodeFS {
                 let name_to_copy: &[u8] = &entry_path.push_scoped(utf8_name);
 
                 // Track effective kind - may be resolved from .unknown via stat
-                let mut effective_kind = current.kind;
+                let mut effective_kind = current.kind();
 
                 'enqueue: {
-                    match current.kind {
+                    match current.kind() {
                         // a symlink might be a directory or might not be
                         // if it's not a directory, the task will fail at that point.
                         sys::FileKind::SymLink |
@@ -6322,7 +6237,7 @@ impl NodeFS {
     }
 
     fn append_embedded_entries<T: ReaddirEntry>(
-        list: Vec<(Box<[u8]>, bool)>,
+        list: Vec<(Box<[u8]>, SourcePathKind)>,
         args: &args::Readdir,
         recursive: bool,
         flavor: Flavor,
@@ -6335,12 +6250,8 @@ impl NodeFS {
             BunString::EMPTY
         };
         let mut joined = Path::from(input_path);
-        for (mut name, is_dir) in list {
-            let kind = if is_dir {
-                sys::FileKind::Directory
-            } else {
-                sys::FileKind::File
-            };
+        for (mut name, kind) in list {
+            let kind = sys::FileKind::from(kind);
             if recursive {
                 paths::to_native_in_place(&mut name);
                 let (base, parent) = (paths::basename(&name), paths::dirname_or_root(&name));
@@ -6469,10 +6380,12 @@ impl NodeFS {
         // The sync case claims the per-VM pipe-read scratch when it is free;
         // otherwise (async, no VM, or a read further up the stack holds it)
         // a heap buffer stands in.
-        let mut scratch = match self.vm {
-            Some(vm) if flavor == Flavor::Sync => vm.rare_data().pipe_read_scratch.claim(),
+        let shared_scratch = match self.vm {
+            Some(vm) if flavor == Flavor::Sync => Some(&*vm.rare_data().pipe_read_scratch),
             _ => None,
         };
+        let mut scratch = shared_scratch.and_then(|shared| shared.claim());
+        let shared_scratch = shared_scratch.filter(|_| scratch.is_some());
         let mut heap_buffer: Vec<u8> = Vec::new();
         let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
         let pre_stat_buf = match &mut scratch {
@@ -6486,7 +6399,11 @@ impl NodeFS {
         let len = spare.len().min(pre_stat_max);
         let mut pre_stat_buf = BorrowedBuf::from(&mut spare[..len]);
         while pre_stat_buf.len() < pre_stat_buf.capacity() {
-            if read_descriptor(file.fd(), pre_stat_buf.unfilled())? == 0 {
+            let read = read_descriptor(file.fd(), pre_stat_buf.unfilled());
+            if let Some(shared) = shared_scratch {
+                shared.note_filled(pre_stat_buf.len());
+            }
+            if read? == 0 {
                 did_succeed = true;
                 break;
             }
@@ -6518,8 +6435,7 @@ impl NodeFS {
                                 Some(buffer) => Ok(ret::ReadFileWithOptions::Buffer(
                                     bun_jsc::MarkedArrayBuffer {
                                         buffer,
-                                        owns_buffer: false,
-                                        is_private_copy: false,
+                                        backing: bun_jsc::array_buffer::Backing::Borrowed,
                                     },
                                 )),
                                 // This case shouldn't really happen.
@@ -6566,7 +6482,11 @@ impl NodeFS {
         // For certain files, the size might be 0 but the file might still have contents.
         // https://github.com/oven-sh/bun/issues/1220
         let max_size: u64 = args.max_size.map(|v| v as u64).unwrap_or(BLOB_SIZE_MAX);
-        let has_max_size = args.max_size.is_some();
+        // `st_size` says nothing about a pipe, a device or a procfs file. Read those to EOF or to the end of the caller's slice.
+        let size_unknown = !sys::S::ISREG(stat_.st_mode as u32) || stat_.st_size == 0;
+        let has_max_size = max_size != BLOB_SIZE_MAX && !size_unknown;
+        let limit_size_for_javascript =
+            args.limit_size_for_javascript || (args.max_size.is_some() && size_unknown);
 
         let size: u64 = (stat_.st_size as i64)
             .min(max_size as i64) // Only used in DOMFormData
@@ -6623,7 +6543,7 @@ impl NodeFS {
             let amt = append_with(&mut buf, max, |spare| read_descriptor(file.fd(), spare))?;
             let total = buf.len();
 
-            if args.limit_size_for_javascript {
+            if limit_size_for_javascript {
                 if let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
                     args.encoding,
                     total,
@@ -6906,7 +6826,7 @@ impl NodeFS {
                 RealpathVariant::Native => args.path.slice_z(inbuf),
                 RealpathVariant::Emulated => {
                     let parts = [args.path.slice()];
-                    let len = bun_node_path::resolve_buf_len(false, &parts);
+                    let len = bun_node_path::resolve_buf_len(bun_node_path::Style::Posix, &parts);
                     let mut bufs = vec![0u8; 2 * len];
                     let (buf, buf2) = bufs.split_at_mut(len);
                     let resolved = bun_node_path::resolve_posix_t(&parts, buf, buf2);
@@ -7100,7 +7020,7 @@ impl NodeFS {
 
     pub(crate) fn statfs(&mut self, args: &args::StatFS, _: Flavor) -> Maybe<ret::StatFS> {
         match sys::statfs(path_for_statfs(args, &mut self.sync_error_buf)) {
-            Ok(result) => Ok(ret::StatFS::init(&result, args.big_int)),
+            Ok(result) => Ok(ret::StatFS::init(&result, args.stats_kind)),
             Err(err) => Err(err.with_path(args.path.slice())),
         }
     }
@@ -7111,7 +7031,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -7120,7 +7040,7 @@ impl NodeFS {
             return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -7128,7 +7048,7 @@ impl NodeFS {
         match sys::stat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -7531,7 +7451,7 @@ impl NodeFS {
                 Ok(Some(ent)) => ent,
             };
             let name_slice = current.name.slice();
-            if current.kind == sys::FileKind::Directory {
+            if current.kind() == sys::FileKind::Directory {
                 pending.push(src_path, dest_path, name_slice);
                 continue;
             }
@@ -7796,8 +7716,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -7817,9 +7736,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -7854,9 +7772,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -8382,7 +8299,7 @@ impl ReaddirEntry for Dirent {
         });
     }
 }
-impl ReaddirEntry for Buffer {
+impl ReaddirEntry for Box<[u8]> {
     const IS_DIRENT: bool = false;
     #[cfg(windows)]
     const IS_U16: bool = false;
@@ -8396,7 +8313,7 @@ impl ReaddirEntry for Buffer {
         _kind: sys::FileKind,
         _encoding: Encoding,
     ) {
-        entries.push(Buffer::from_string(utf8_name).expect("oom"));
+        entries.push(utf8_name.into());
     }
     #[cfg(windows)]
     fn append_entry_w(_: &mut Vec<Self>, _: &[u16], _: &BunString, _: sys::FileKind, _: Encoding) {
@@ -8412,7 +8329,7 @@ impl ReaddirEntry for Buffer {
         _encoding: Encoding,
         _apply_encoding: bool,
     ) {
-        entries.push(Buffer::from_string(name_to_copy).expect("oom"));
+        entries.push(name_to_copy.into());
     }
 }
 
@@ -8661,7 +8578,7 @@ pub(crate) fn zig_delete_tree(
                 Err(err) => return Err(dt_err(err.get_errno())),
             };
             let entry_name = entry.name.as_zstr();
-            let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
             // Windows refuses to open a directory whose deletion is pending.
             let is_deleted = || {
                 cfg!(windows)
@@ -8714,7 +8631,7 @@ pub(crate) fn zig_delete_tree(
                         match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
-                            entry.kind,
+                            entry.kind(),
                         ) {
                             Ok(()) => break 'handle_entry false,
                             Err(crate::Error::FileNotFound) => break 'handle_entry true,
@@ -8910,7 +8827,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                     Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
                 };
                 let entry_name = entry.name.as_zstr();
-                let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
                 'handle_entry: loop {
                     if treat_as_dir {
                         match dt_open_dir(&dir, entry_name) {

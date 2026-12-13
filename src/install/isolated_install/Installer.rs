@@ -20,7 +20,7 @@ use super::file_copier::FileCopier;
 use super::hardlinker::Hardlinker;
 use super::store::{self, Store};
 use super::store::{EntryColumns as _, NodeColumns as _};
-use super::symlinker::{self, Symlinker};
+use super::symlinker::{self, LinkForm, Symlinker};
 use crate::bin_real;
 use crate::bun_fs;
 use crate::bun_progress::NodeId;
@@ -309,7 +309,7 @@ impl<'a> Installer<'a> {
             // No waiting entry — still surface the error so it isn't lost.
             let string_buf = self.lockfile().buffers.string_bytes.as_slice();
             Output::err_generic(
-                "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>",
+                bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>"),
                 (
                     bun_core::fmt::escape_control_chars(name),
                     bun_core::fmt::for_terminal(
@@ -395,9 +395,9 @@ impl<'a> Installer<'a> {
 
         if let crate::patch_install::Callback::Apply(apply) = &mut patch_task.callback {
             if apply.logger.has_errors() {
-                let mut log = Log::init();
-                apply.logger.append_to(&mut log);
-                return Err(TaskError::Patching(log));
+                let log = Log::init();
+                apply.logger.append_to(&log);
+                return Err(TaskError::Patching(Box::new(log)));
             }
             let _ = apply.logger.print(Output::error_writer());
         }
@@ -452,7 +452,7 @@ impl<'a> Installer<'a> {
             }
             TaskError::Download { err, url } => {
                 Output::err_generic(
-                    "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>",
+                    bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>"),
                     (
                         &pkg_name,
                         &pkg_res_fmt,
@@ -486,7 +486,7 @@ impl<'a> Installer<'a> {
         {
             // A staged link that failed only wrote to the staging directory.
             let _ = self
-                .local_staging_path(entry_id, lock.mode)
+                .local_staging_path(entry_id, lock.mode())
                 .and_then(|staging| Fd::cwd().delete_tree(&staging));
         }
 
@@ -704,7 +704,7 @@ impl<'a> Installer<'a> {
                 // Nothing cleans up a staging path next to a folder, so delete it in place.
                 self.delete_local_store_package_in_place(entry_id);
             } else {
-                let staging = self.staging_lock.get_or_init(StagingLock::acquire).mode;
+                let staging = self.staging_lock.get_or_init(StagingLock::acquire).mode();
                 // Don't wait, because a running script keeps its package open on Windows. Whatever
                 // the error, nothing is left installed.
                 let _ = self.clear_local_store_package(entry_id, staging, false);
@@ -718,7 +718,7 @@ impl<'a> Installer<'a> {
         let Ok(mut path) = self.abs_store_path(entry_id) else {
             return;
         };
-        if is_link(&path) == Some(false)
+        if occupant(&path) == Occupant::Real
             && let Ok(patch_info) = self.package_patch_info(self.store.ids(entry_id).pkg_id)
         {
             let mut hash_buf = install::BuntagHashBuf::default();
@@ -985,7 +985,7 @@ pub enum TaskError {
     Binaries(crate::Error),
     /// (dependency entry, error)
     DependencyBinaries(Box<[(StoreEntryId, crate::Error)]>),
-    Patching(Log),
+    Patching(Box<Log>),
     Download {
         err: crate::Error,
         url: Box<[u8]>,
@@ -1282,9 +1282,9 @@ impl Task {
         let cwd = installer
             .abs_store_path(self.entry_id)
             .map_err(|err| TaskError::RunScripts(err.into()))?;
-        let mut log = Log::init();
+        let log = Log::init();
         let Some(list) = pkg_scripts
-            .get_list(&mut log, &cwd, dep_name, pkg_res, is_trusted)
+            .get_list(&log, &cwd, dep_name, pkg_res, is_trusted)
             .map_err(TaskError::RunScripts)?
         else {
             return Ok(false);
@@ -1312,12 +1312,12 @@ impl Task {
         let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
         let pkg_res = installer.resolution(entry_id);
 
-        let mut log = Log::init();
+        let log = Log::init();
         let list = installer
             .abs_real_store_path(entry_id, which)
             .map_err(crate::Error::from)
             // `true` counts the scripts that would run, like the hoisted installer does.
-            .and_then(|dir| pkg_scripts.get_list(&mut log, &dir, dep_name, pkg_res, true));
+            .and_then(|dir| pkg_scripts.get_list(&log, &dir, dep_name, pkg_res, true));
         match list {
             Ok(Some(list)) => {
                 if manager.options.log_level.is_verbose() {
@@ -1339,7 +1339,10 @@ impl Task {
             Err(err) => {
                 if !manager.options.log_level.is_silent() {
                     Output::err_generic(
-                        "failed to fill lifecycle scripts for <b>{}<r>: {}",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "failed to fill lifecycle scripts for <b>{}<r>: {}"
+                        ),
                         (bstr::BStr::new(dep_name), err.name()),
                     );
                     Output::flush();
@@ -1455,7 +1458,7 @@ impl<'a> Installer<'a> {
 
         if let Some(patch) = lockfile.patched_dependencies.get(&name_and_version_hash) {
             let Some(contents_hash) = patch.patchfile_hash() else {
-                let mut log = Log::init();
+                let log = Log::init();
                 log.add_error_fmt_opts(
                     format_args!(
                         "the hash of patch file {} was not calculated before install, this is a bug in Bun",
@@ -1463,7 +1466,7 @@ impl<'a> Installer<'a> {
                     ),
                     Default::default(),
                 );
-                return Err(TaskError::Patching(log));
+                return Err(TaskError::Patching(Box::new(log)));
             };
             return Ok(PatchInfo::Patch(PatchInfoPatch {
                 name_and_version_hash,
@@ -1527,20 +1530,22 @@ impl<'a> Installer<'a> {
         let path: &[u8] = self.lockfile().str(self.resolution(entry_id).folder());
         // The folder isn't in the cache, so whether it's on another device is checked for each
         // folder dependency.
-        let folder_dir = sys::Dir::open(path)?;
+        let abs_path = Path::resolve(&[bun_fs::FileSystem::get().top_level_dir(), path]);
+        // Windows lists the folder through a handle and reads its files by `abs_path`.
+        let open_folder = || sys::Dir::open(if cfg!(windows) { &abs_path } else { path });
+        let folder_dir = open_folder()?;
 
         self.remove_planted_links_in(entry_id, Self::store_path_len())?;
 
         // The hardlink and copy walks below only visit what the folder contains now. First remove
         // what it no longer has from the old copy, and any symlink that they would write through.
         let copy = self.store_path(entry_id)?;
-        if let (Ok(src), Ok(dest)) = (sys::Dir::open(path), sys::Dir::open(&copy)) {
+        if let (Ok(src), Ok(dest)) = (open_folder(), sys::Dir::open(&copy)) {
             crate::prune::remove_entries_missing_from(&src, &dest);
         }
 
         let hardlinked = {
-            let top_level_dir = bun_fs::FileSystem::get().top_level_dir();
-            let src = long_os_path(&Path::resolve(&[top_level_dir, path]));
+            let src = long_os_path(&abs_path);
             let dest = OSPath::from(&copy);
 
             let mut hardlinker =
@@ -1565,23 +1570,9 @@ impl<'a> Installer<'a> {
             #[cfg(not(windows))]
             sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            #[cfg(not(windows))]
-            let src_path = OSPath::new();
-            #[cfg(windows)]
-            let src_path = {
-                let mut buf = paths::w_path_buffer_pool::get();
-                let len = bun_sys::windows::GetFinalPathNameByHandleW(
-                    folder_dir.fd().native(),
-                    &mut buf[..],
-                    0,
-                )
-                .map_err(|err| sys::Error::from_win32(err, sys::Tag::copyfile))?;
-                OSPath::from(&buf[..len])
-            };
-
             let mut file_copier = bun_core::handle_oom(FileCopier::init(
                 folder_dir.fd(),
-                src_path,
+                long_os_path(&abs_path),
                 OSPath::from(&copy),
                 skip_dirnames,
             ));
@@ -1635,7 +1626,7 @@ impl<'a> Installer<'a> {
             let _ = Fd::cwd().delete_tree(&staging);
             Staging::Off
         } else {
-            self.staging_lock.get_or_init(StagingLock::acquire).mode
+            self.staging_lock.get_or_init(StagingLock::acquire).mode()
         };
 
         let mut link_in_place = false;
@@ -1647,22 +1638,24 @@ impl<'a> Installer<'a> {
                 let local = self
                     .abs_local_store_entry_path(entry_id)
                     .map_err(TaskError::LinkPackage)?;
-                let is_stale_link = is_link(&local);
-                if is_stale_link == Some(true)
-                    && let Err(err) = remove_link(&local)
-                    && err.get_errno() != sys::Errno::ENOENT
-                {
-                    // Do NOT proceed: the backend below would write *through* the live symlink.
-                    return Err(TaskError::LinkPackage(err));
-                }
-
-                made_entry |= is_stale_link != Some(false);
-                if is_stale_link == Some(false) {
-                    self.remove_planted_links_in(entry_id, local.len())
-                        .map_err(TaskError::LinkPackage)?;
-                    link_in_place |= self
-                        .clear_local_store_package(entry_id, staging, true)
-                        .is_err();
+                match occupant(&local) {
+                    Occupant::Link => {
+                        if let Err(err) = remove_link(&local)
+                            && err.get_errno() != sys::Errno::ENOENT
+                        {
+                            // Do NOT proceed: the backend below would write *through* the live symlink.
+                            return Err(TaskError::LinkPackage(err));
+                        }
+                        made_entry = true;
+                    }
+                    Occupant::Missing => made_entry = true,
+                    Occupant::Real => {
+                        self.remove_planted_links_in(entry_id, local.len())
+                            .map_err(TaskError::LinkPackage)?;
+                        link_in_place |= self
+                            .clear_local_store_package(entry_id, staging, true)
+                            .is_err();
+                    }
                 }
             }
 
@@ -1830,8 +1823,13 @@ impl<'a> Installer<'a> {
     pub(crate) fn link_to_hidden_node_modules(&self, entry_id: StoreEntryId) {
         for name in self.hidden_hoist_names(entry_id) {
             let (store, lockfile) = (self.store, self.lockfile());
-            let _ =
-                Self::link_hidden_name(store, lockfile, entry_id, name, self.is_new_bun_modules);
+            // symlinks won't exist if node_modules/.bun is new
+            let strategy = if self.is_new_bun_modules {
+                symlinker::Strategy::ExpectMissing
+            } else {
+                symlinker::Strategy::ExpectExisting
+            };
+            let _ = Self::link_hidden_name(store, lockfile, entry_id, name, strategy);
         }
     }
 
@@ -1841,7 +1839,7 @@ impl<'a> Installer<'a> {
         lockfile: &Lockfile,
         entry_id: StoreEntryId,
         name: &[u8],
-        is_new_bun_modules: bool,
+        strategy: symlinker::Strategy,
     ) -> sys::Result<bool> {
         let pkg_id = store.ids(entry_id).pkg_id;
         let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
@@ -1869,26 +1867,18 @@ impl<'a> Installer<'a> {
             dest: &dest,
             target: &target,
             // `install_isolated_packages` already removed planted links up to here.
-            real_len: if is_new_bun_modules {
-                dest.len()
-            } else {
-                HIDDEN_NODE_MODULES.len()
+            real_len: match strategy {
+                symlinker::Strategy::ExpectMissing => dest.len(),
+                symlinker::Strategy::ExpectExisting => HIDDEN_NODE_MODULES.len(),
             },
             node_modules_len: 0,
             is_behind_link: false,
-            is_absolute: false,
+            form: LinkForm::Relative,
             #[cfg(windows)]
             fallback_junction_target: &full_target,
         };
 
-        // symlinks won't exist if node_modules/.bun is new
-        let link_strategy: symlinker::Strategy = if is_new_bun_modules {
-            symlinker::Strategy::ExpectMissing
-        } else {
-            symlinker::Strategy::ExpectExisting
-        };
-
-        symlinker.ensure_symlink(link_strategy)
+        symlinker.ensure_symlink(strategy)
     }
 
     fn maybe_replace_node_modules_path(&self, pkg_id: PackageID) -> Option<StoreEntryId> {
@@ -2021,7 +2011,11 @@ impl<'a> Installer<'a> {
                 real_len: if all_real { dest.len() } else { real_len },
                 node_modules_len,
                 is_behind_link,
-                is_absolute: all_absolute || (cfg!(windows) && is_linked && !stays_behind_link),
+                form: if all_absolute || (cfg!(windows) && is_linked && !stays_behind_link) {
+                    LinkForm::Absolute
+                } else {
+                    LinkForm::Relative
+                },
                 #[cfg(windows)]
                 fallback_junction_target: &to,
             };
@@ -2132,7 +2126,7 @@ impl<'a> Installer<'a> {
                     continue;
                 }
                 if let Ok(dest) = self.abs_dependency_link_path(entry_id, dep.dep_id)
-                    && is_link(&dest) == Some(true)
+                    && occupant(&dest) == Occupant::Link
                 {
                     let _ = remove_link(&dest);
                 }
@@ -2154,7 +2148,7 @@ impl<'a> Installer<'a> {
     /// the output does not depend on which task finished first.
     pub(crate) fn warn_left_out_links(&self) {
         for text in self.tasks.iter().flat_map(|task| &task.left_out_links) {
-            self.manager().log_mut().add_warning_fmt(
+            self.manager().log.add_warning_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!("{}", bun_core::fmt::escape_control_chars(text)),
@@ -2773,7 +2767,7 @@ fn check_len(path: Path) -> sys::Result<Path> {
         .map_err(|_| sys::Error::from_code(sys::E::ENAMETOOLONG, sys::Tag::symlink))
 }
 
-/// Checks the length, because `is_link` reports a path that is too long as missing.
+/// Checks the length, because `occupant` reports a path that is too long as missing.
 fn build_path(append: impl FnOnce(&mut Path)) -> sys::Result<Path> {
     let mut path = Path::new();
     append(&mut path);
@@ -2841,18 +2835,24 @@ pub(crate) fn installed_marker<'b>(
     }
 }
 
-/// Returns whether `path` itself is a symlink (or a junction on Windows), or `None` if nothing
-/// exists there.
-pub(crate) fn is_link(path: &ZStr) -> Option<bool> {
+/// What is at a path, without following it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Occupant {
+    Missing,
+    /// A symlink, or a junction on Windows.
+    Link,
+    Real,
+}
+
+pub(crate) fn occupant(path: &ZStr) -> Occupant {
     #[cfg(windows)]
-    {
-        sys::get_file_attributes(path).map(|a| a.is_reparse_point)
-    }
+    let is_link = sys::get_file_attributes(path).map(|a| a.is_reparse_point);
     #[cfg(not(windows))]
-    {
-        sys::lstat(path)
-            .ok()
-            .map(|st| sys::posix::s_islnk(st.st_mode as u32))
+    let is_link = (sys::lstat(path).ok()).map(|st| sys::posix::s_islnk(st.st_mode as u32));
+    match is_link {
+        None => Occupant::Missing,
+        Some(true) => Occupant::Link,
+        Some(false) => Occupant::Real,
     }
 }
 

@@ -92,7 +92,7 @@ impl TreeWriter<'_, '_> {
         can_be_optional: bool,
         position: u32,
     ) -> (TypeNodeId, Flags) {
-        let is_typescript = !self.file.is_js;
+        let is_typescript = !self.file.is_js();
         let Some((parameter, is_before_required)) = replaced else {
             return match (is_typescript, can_be_optional) {
                 (true, true) => (self.any_type(position), Flags::OPTIONAL),

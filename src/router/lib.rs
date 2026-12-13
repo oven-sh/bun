@@ -13,7 +13,7 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use bun_collections::{ArrayHashMap, StringHashMap};
-use bun_core::strings;
+use bun_core::{StringPointer, strings};
 use bun_paths::{self, MAX_PATH_BYTES, Path, SEP, SEP_STR};
 
 use bun_http_types::URLPath::URLPath;
@@ -39,7 +39,6 @@ use bun_resolver::fs::FileSystem;
 type CoreError = crate::Error;
 
 use bun_collections::index_sort;
-use bun_core::HashedString;
 use bun_ptr::Interned;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -65,13 +64,6 @@ pub struct RouteConfig {
 const INDEX_ROUTE_HASH: u32 =
     bun_wyhash::hash_const(0, b"$$/index-route$$-!(@*@#&*%-901823098123") as u32;
 
-// Param/List are lifetime-parameterized: `name` borrows the route name
-// (DirnameStore-backed) and `value` borrows the *request URL buffer*, so the
-// correct representation is a borrowed `&'a [u8]`, not a forged `'static`.
-//
-// `bun_url::route_param::Param<'a>` is now lifetime-generic (TYPE_ONLY
-// move-down landed); collapse the local copy to a re-export so the param list
-// type matches `PathnameScanner::init`.
 pub use bun_url::route_param;
 pub use route_param::Param;
 
@@ -105,7 +97,7 @@ impl Router {
     // it does not currently handle duplicate exact route matches. that's undefined behavior, for now.
     pub fn load_routes<R: ResolverLike>(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         root_dir_info: &DirInfo,
         resolver: &mut R,
         base_dir: &[u8],
@@ -193,8 +185,8 @@ impl Default for Routes {
 impl Routes {
     pub fn match_page_with_allocator<'p>(
         &self,
-        url_path: &URLPath,
-        params: &mut route_param::List<'p>,
+        url_path: &URLPath<'p>,
+        params: &mut route_param::List,
     ) -> Option<Match<'p>> {
         // Trim trailing slash
         let mut path = url_path.path;
@@ -257,11 +249,7 @@ impl Routes {
         None
     }
 
-    fn match_dynamic<'p>(
-        &self,
-        path: &'p [u8],
-        params: &mut route_param::List<'p>,
-    ) -> Option<&Route> {
+    fn match_dynamic(&self, path: &[u8], params: &mut route_param::List) -> Option<&Route> {
         // its cleaned, so now we search the big list of strings
         let start = self.dynamic_start?;
         let end = start + self.dynamic_len;
@@ -276,11 +264,7 @@ impl Routes {
         None
     }
 
-    fn match_<'p>(
-        &self,
-        pathname_: &'p [u8],
-        params: &mut route_param::List<'p>,
-    ) -> Option<&Route> {
+    fn match_(&self, pathname_: &[u8], params: &mut route_param::List) -> Option<&Route> {
         let pathname = strings::trim_left(pathname_, b"/");
 
         if pathname.is_empty() {
@@ -300,7 +284,7 @@ struct RouteLoader<'a> {
     route_dirname_len: u16,
 
     dedupe_dynamic: ArrayHashMap<u32, &'static [u8]>,
-    log: &'a mut bun_ast::Log,
+    log: &'a bun_ast::Log,
     index: Option<Route>,
     static_list: StringHashMap<Route>,
     all_routes: Vec<Route>,
@@ -393,7 +377,7 @@ impl<'a> RouteLoader<'a> {
 
     fn load_all<R: ResolverLike>(
         config: RouteConfig,
-        log: &'a mut bun_ast::Log,
+        log: &'a bun_ast::Log,
         resolver: &mut R,
         root_dir_info: &DirInfo,
         base_dir: &[u8],
@@ -505,7 +489,7 @@ impl<'a> RouteLoader<'a> {
                         .build_abs_path()
                         .and_then(|path| resolver.read_dir_info_ignore_error(&path));
                     if let Some(dir_info) = dir_info {
-                        self.load(resolver, &dir_info, base_dir);
+                        self.load(resolver, dir_info, base_dir);
                     }
                 }
 
@@ -559,6 +543,12 @@ impl<'a> RouteLoader<'a> {
 pub struct TinyPtr(u32);
 
 impl TinyPtr {
+    fn between(start: u16, end: u16) -> Self {
+        let mut ptr = Self::default();
+        ptr.set_offset(start);
+        ptr.set_len(end - start);
+        ptr
+    }
     #[inline]
     pub(crate) const fn offset(self) -> u16 {
         self.0 as u16
@@ -575,13 +565,13 @@ impl TinyPtr {
     pub(crate) fn set_len(&mut self, len: u16) {
         self.0 = (self.0 & 0x0000_FFFF) | ((len as u32) << 16);
     }
+}
 
-    #[inline]
-    pub(crate) fn str<'s>(self, slice: &'s [u8]) -> &'s [u8] {
-        if self.len() > 0 {
-            &slice[self.offset() as usize..(self.offset() as usize + self.len() as usize)]
-        } else {
-            b""
+impl From<TinyPtr> for StringPointer {
+    fn from(ptr: TinyPtr) -> Self {
+        StringPointer {
+            offset: ptr.offset().into(),
+            length: ptr.len().into(),
         }
     }
 }
@@ -625,7 +615,7 @@ impl Route {
         base_: &[u8],
         extname: &[u8],
         entry: &Fs::Entry,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         public_dir_: &[u8],
         routes_dirname_len: u16,
     ) -> Option<Route> {
@@ -637,7 +627,7 @@ impl Route {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "ENAMETOOLONG opening route: {}{}{}",
+                    "Could not open the route {}{}{}: the path is too long (ENAMETOOLONG)",
                     bstr::BStr::new(dir),
                     SEP_STR,
                     bstr::BStr::new(base_)
@@ -722,9 +712,9 @@ impl Route {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} opening route: {}",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(abs_path.as_bytes())
+                                "Could not open the route {}: {}",
+                                bstr::BStr::new(abs_path.as_bytes()),
+                                bun_core::coreutils_error_map::Described(err.name()),
                             ),
                         );
                         return Err(());
@@ -742,9 +732,9 @@ impl Route {
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} resolving route: {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(abs_path.as_bytes())
+                            "Could not resolve the route {}: {}",
+                            bstr::BStr::new(abs_path.as_bytes()),
+                            bun_core::coreutils_error_map::Described(err.name()),
                         ),
                     );
                     return Err(());
@@ -866,9 +856,9 @@ pub struct Match<'a> {
     /// raw url path from the request
     pub pathname: &'a [u8],
     /// absolute filesystem path to the entry point
-    pub file_path: &'a [u8],
+    pub file_path: &'static [u8],
     /// route name, like `"posts/[id]"`
-    pub name: &'a [u8],
+    pub name: &'static [u8],
     pub query_string: &'a [u8],
 }
 
@@ -883,8 +873,6 @@ pub trait ResolverLike {
     // `bun_resolver::fs::FileSystem` is a process-global singleton, so `'static`
     // here is faithful and avoids threading the resolver borrow into RouteLoader<'a>.
     fn fs(&self) -> &'static FileSystem;
-    /// Returns an arena handle (not a borrow) so the resolver's `&mut self`
-    /// borrow ends before the recursive `load()` re-borrows it.
     fn read_dir_info_ignore_error(&mut self, path: &[u8]) -> Option<DirInfoRef>;
 }
 
@@ -898,22 +886,30 @@ pub mod pattern {
     type RoutePathInt = u16;
 
     #[derive(Clone, Copy)]
-    pub struct Pattern<'a> {
-        pub(crate) value: Value<'a>,
+    pub struct Pattern {
+        pub(crate) value: Value,
         pub(crate) len: RoutePathInt,
     }
 
-    impl Pattern<'_> {
+    impl Pattern {
         /// Match a filesystem route pattern to a URL path.
-        pub(crate) fn match_<'a, const ALLOW_OPTIONAL_CATCH_ALL: bool>(
+        pub(crate) fn match_<const ALLOW_OPTIONAL_CATCH_ALL: bool>(
             // `path` must be lowercased and have no leading slash
-            path: &'a [u8],
+            path: &[u8],
             // case-sensitive, must not have a leading slash
-            name: &'a [u8],
+            name: &[u8],
             // case-insensitive, must not have a leading slash
             match_name: &[u8],
-            params: &mut route_param::List<'a>,
+            params: &mut route_param::List,
         ) -> bool {
+            // `rest` is a suffix of `path`. The value is the first `len` bytes of `rest`.
+            let param = |ptr: TinyPtr, rest: &[u8], len: usize| Param {
+                name: ptr.into(),
+                value: StringPointer {
+                    offset: (path.len() - rest.len()) as u32,
+                    length: len as u32,
+                },
+            };
             let mut offset: RoutePathInt = 0;
             let mut path_ = path;
             while (offset as usize) < name.len() {
@@ -921,10 +917,12 @@ pub mod pattern {
                 offset = pattern.len;
 
                 match pattern.value {
-                    Value::Static(str_) => {
+                    Value::Static(text) => {
+                        let text = &match_name[text.offset().into()..][..text.len().into()];
                         let segment = &path_
                             [0..strings::index_of_char_usize(path_, b'/').unwrap_or(path_.len())];
-                        if !str_.eql_bytes(segment) {
+                        // An empty pattern matches no segment.
+                        if text.is_empty() || text != segment {
                             params.clear(); // shrinkRetainingCapacity(0)
                             return false;
                         }
@@ -941,10 +939,7 @@ pub mod pattern {
                     }
                     Value::Dynamic(dynamic) => {
                         if let Some(i) = strings::index_of_char_usize(path_, b'/') {
-                            params.push(Param {
-                                name: dynamic.str(name),
-                                value: &path_[0..i],
-                            });
+                            params.push(param(dynamic, path_, i));
                             path_ = &path_[i + 1..];
 
                             if pattern.is_end(name) {
@@ -954,19 +949,13 @@ pub mod pattern {
 
                             continue;
                         } else if pattern.is_end(name) {
-                            params.push(Param {
-                                name: dynamic.str(name),
-                                value: path_,
-                            });
+                            params.push(param(dynamic, path_, path_.len()));
                             return true;
                         } else if ALLOW_OPTIONAL_CATCH_ALL {
                             pattern = Pattern::init(match_name, offset).expect("unreachable");
 
                             if matches!(pattern.value, Value::OptionalCatchAll(_)) {
-                                params.push(Param {
-                                    name: dynamic.str(name),
-                                    value: path_,
-                                });
+                                params.push(param(dynamic, path_, path_.len()));
                                 path_ = b"";
                                 let _ = path_;
                                 return true;
@@ -982,10 +971,7 @@ pub mod pattern {
                     }
                     Value::CatchAll(dynamic) => {
                         if !path_.is_empty() {
-                            params.push(Param {
-                                name: dynamic.str(name),
-                                value: path_,
-                            });
+                            params.push(param(dynamic, path_, path_.len()));
                             return true;
                         }
 
@@ -994,10 +980,7 @@ pub mod pattern {
                     Value::OptionalCatchAll(dynamic) => {
                         if ALLOW_OPTIONAL_CATCH_ALL {
                             if !path_.is_empty() {
-                                params.push(Param {
-                                    name: dynamic.str(name),
-                                    value: path_,
-                                });
+                                params.push(param(dynamic, path_, path_.len()));
                             }
 
                             return true;
@@ -1014,7 +997,7 @@ pub mod pattern {
         /// Validate a Route pattern, returning the number of route parameters.
         /// `None` means invalid. Error messages are logged.
         /// That way, we can provide a list of all invalid routes rather than failing the first time.
-        pub(crate) fn validate(input: &[u8], log: &mut bun_ast::Log) -> Option<ValidationResult> {
+        pub(crate) fn validate(input: &[u8], log: &bun_ast::Log) -> Option<ValidationResult> {
             if strings::CodepointIterator::needs_utf8_decoding(input) {
                 let source = bun_ast::Source::init_empty_file(input);
                 log.add_error_fmt(
@@ -1031,7 +1014,7 @@ pub mod pattern {
             let mut kind = Tag::Static;
             let end = (input.len() - 1) as u32;
             while (offset as u32) < end {
-                let pattern = match Pattern::init_unhashed(input, offset) {
+                let pattern = match Pattern::init(input, offset) {
                     Ok(p) => p,
                     Err(err) => {
                         let source = bun_ast::Source::init_empty_file(input);
@@ -1079,7 +1062,7 @@ pub mod pattern {
                                 log.add_error_fmt(
                                     Some(&source),
                                     bun_ast::Loc::EMPTY,
-                                    format_args!("Route is missing a closing bracket]"),
+                                    format_args!("Route is missing a closing bracket \"]\""),
                                 );
                             }
                         }
@@ -1100,35 +1083,14 @@ pub mod pattern {
             })
         }
 
-        pub(crate) fn init(
-            input: &[u8],
-            offset_: RoutePathInt,
-        ) -> Result<Pattern<'_>, PatternParseError> {
-            Self::init_maybe_hash::<true>(input, offset_)
-        }
-
         pub(crate) fn is_end(self, input: &[u8]) -> bool {
             self.len as usize >= input.len() - 1
         }
 
-        pub(crate) fn init_unhashed(
+        pub(crate) fn init(
             input: &[u8],
             offset_: RoutePathInt,
-        ) -> Result<Pattern<'_>, PatternParseError> {
-            Self::init_maybe_hash::<false>(input, offset_)
-        }
-
-        #[inline]
-        fn init_maybe_hash<const DO_HASH: bool>(
-            input: &[u8],
-            offset_: RoutePathInt,
-        ) -> Result<Pattern<'_>, PatternParseError> {
-            let init_hashed_string = if DO_HASH {
-                HashedString::init
-            } else {
-                HashedString::init_no_hash
-            };
-
+        ) -> Result<Pattern, PatternParseError> {
             let mut offset: RoutePathInt = offset_;
 
             while input.len() > offset as usize && input[offset as usize] == b'/' {
@@ -1137,7 +1099,7 @@ pub mod pattern {
 
             if input.is_empty() || input.len() <= offset as usize {
                 return Ok(Pattern {
-                    value: Value::Static(HashedString::EMPTY),
+                    value: Value::Static(TinyPtr::default()),
                     len: input.len().min(offset as usize) as RoutePathInt,
                 });
             }
@@ -1149,7 +1111,7 @@ pub mod pattern {
             if offset == end {
                 return Ok(Pattern {
                     len: offset,
-                    value: Value::Static(HashedString::EMPTY),
+                    value: Value::Static(TinyPtr::default()),
                 });
             }
 
@@ -1158,18 +1120,14 @@ pub mod pattern {
                     b'/' => {
                         return Ok(Pattern {
                             len: (i + 1).min(end),
-                            value: Value::Static(init_hashed_string(
-                                &input[offset as usize..i as usize],
-                            )),
+                            value: Value::Static(TinyPtr::between(offset, i)),
                         });
                     }
                     b'[' => {
                         if i > offset {
                             return Ok(Pattern {
                                 len: i,
-                                value: Value::Static(init_hashed_string(
-                                    &input[offset as usize..i as usize],
-                                )),
+                                value: Value::Static(TinyPtr::between(offset, i)),
                             });
                         }
 
@@ -1263,7 +1221,7 @@ pub mod pattern {
             }
             Ok(Pattern {
                 len: i,
-                value: Value::Static(HashedString::init(&input[offset as usize..i as usize])),
+                value: Value::Static(TinyPtr::between(offset, i)),
             })
         }
     }
@@ -1297,8 +1255,8 @@ pub mod pattern {
 
     #[derive(Clone, Copy, bun_core::EnumTag)]
     #[enum_tag(existing = Tag)]
-    pub enum Value<'a> {
-        Static(HashedString<'a>),
+    pub enum Value {
+        Static(TinyPtr),
         Dynamic(TinyPtr),
         CatchAll(TinyPtr),
         OptionalCatchAll(TinyPtr),
@@ -1315,9 +1273,16 @@ pub(crate) use pattern::Pattern;
 mod tests {
     use super::*;
 
+    fn at(ptr: StringPointer, bytes: &[u8]) -> &[u8] {
+        &bytes[ptr.offset as usize..][..ptr.length as usize]
+    }
+
     #[test]
     fn pattern_match() {
-        type Entry = Param<'static>;
+        struct Entry {
+            name: &'static [u8],
+            value: &'static [u8],
+        }
 
         let regular_list: &[(&[u8], &[u8], &[Entry])] = &[
             (b"404", b"404", &[]),
@@ -1486,24 +1451,25 @@ mod tests {
 
                     if !entries.is_empty() {
                         for (i, p) in parameters.iter().enumerate() {
-                            if p.name != entries[i].name {
+                            let (name, value) = (at(p.name, pattern), at(p.value, pathname));
+                            if name != entries[i].name {
                                 failures += 1;
                                 eprintln!(
                                     "{} -- Expected name \"{}\" but received \"{}\" for path {}",
                                     bstr::BStr::new(pattern),
                                     bstr::BStr::new(entries[i].name),
-                                    bstr::BStr::new(parameters[i].name),
+                                    bstr::BStr::new(name),
                                     bstr::BStr::new(pathname)
                                 );
                                 break 'fail;
                             }
-                            if parameters[i].value != entries[i].value {
+                            if value != entries[i].value {
                                 failures += 1;
                                 eprintln!(
                                     "{} -- Expected value \"{}\" but received \"{}\" for path {}",
                                     bstr::BStr::new(pattern),
                                     bstr::BStr::new(entries[i].value),
-                                    bstr::BStr::new(parameters[i].value),
+                                    bstr::BStr::new(value),
                                     bstr::BStr::new(pathname)
                                 );
                                 break 'fail;
@@ -1552,23 +1518,23 @@ mod tests {
         assert_eq!(<&str>::from(catch_all.value.tag()), "CatchAll");
 
         match dynamic.value {
-            pattern::Value::Dynamic(p) => assert_eq!(p.str(pattern), b"dynamic"),
+            pattern::Value::Dynamic(p) => assert_eq!(at(p.into(), pattern), b"dynamic"),
             _ => panic!(),
         }
         match static_.value {
-            pattern::Value::Static(s) => assert_eq!(s.str(), b"static"),
+            pattern::Value::Static(s) => assert_eq!(at(s.into(), pattern), b"static"),
             _ => panic!(),
         }
         match dynamic2.value {
-            pattern::Value::Dynamic(p) => assert_eq!(p.str(pattern), b"dynamic2"),
+            pattern::Value::Dynamic(p) => assert_eq!(at(p.into(), pattern), b"dynamic2"),
             _ => panic!(),
         }
         match static2.value {
-            pattern::Value::Static(s) => assert_eq!(s.str(), b"static2"),
+            pattern::Value::Static(s) => assert_eq!(at(s.into(), pattern), b"static2"),
             _ => panic!(),
         }
         match catch_all.value {
-            pattern::Value::CatchAll(p) => assert_eq!(p.str(pattern), b"catch_all"),
+            pattern::Value::CatchAll(p) => assert_eq!(at(p.into(), pattern), b"catch_all"),
             _ => panic!(),
         }
     }

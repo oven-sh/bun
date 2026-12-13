@@ -74,7 +74,7 @@ pub trait DependencyExt {
         dependency: &[u8],
         tag: Option<version::Tag>,
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
         package_manager: impl Into<Option<&'b mut PackageManager>>,
     ) -> Option<Version>;
     fn clone_in<SB: StringBuilderLike, PM: NpmAliasRegistry>(
@@ -98,7 +98,7 @@ pub trait DependencyExt {
         alias_hash: impl Into<Option<PackageNameHash>>,
         dependency: &[u8],
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
         manager: impl Into<Option<&'b mut PackageManager>>,
     ) -> Option<Version>;
 }
@@ -131,7 +131,7 @@ impl DependencyExt for Dependency {
     /// Forwards to the module-level `parse_with_optional_tag`.
     ///
     /// `alias_hash`, `log`, and `package_manager` accept either the bare value
-    /// (`u64` / `&mut Log` / `&mut PackageManager`) or `Option<_>` via
+    /// (`u64` / `&Log` / `&mut PackageManager`) or `Option<_>` via
     /// `impl Into<Option<_>>`.
     #[inline]
     fn parse_with_optional_tag<'a, 'b>(
@@ -140,7 +140,7 @@ impl DependencyExt for Dependency {
         dependency: &[u8],
         tag: Option<version::Tag>,
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
         package_manager: impl Into<Option<&'b mut PackageManager>>,
     ) -> Option<Version> {
         parse_with_optional_tag(
@@ -242,7 +242,7 @@ impl DependencyExt for Dependency {
         alias_hash: impl Into<Option<PackageNameHash>>,
         dependency: &[u8],
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
         manager: impl Into<Option<&'b mut PackageManager>>,
     ) -> Option<Version> {
         parse(alias, alias_hash, dependency, sliced, log, manager)
@@ -282,7 +282,7 @@ const SIZE: usize = core::mem::size_of::<VersionExternal>()
 
 pub struct Context<'a> {
     // allocator dropped (global mimalloc)
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     pub(crate) buffer: &'a [u8],
 }
 
@@ -434,7 +434,7 @@ fn is_dist_tag_with_leading_digit(dependency: &[u8]) -> bool {
         return false;
     }
     let parsed = Semver::Version::parse_utf8(dependency);
-    !parsed.valid && parsed.wildcard != Semver::query::Wildcard::None
+    !parsed.is_valid() && parsed.wildcard != Semver::query::Wildcard::None
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1127,7 +1127,7 @@ pub fn parse<'a, 'b>(
     alias_hash: impl Into<Option<PackageNameHash>>,
     dependency: &[u8],
     sliced: &SlicedString,
-    log: impl Into<Option<&'a mut bun_ast::Log>>,
+    log: impl Into<Option<&'a bun_ast::Log>>,
     manager: impl Into<Option<&'b mut PackageManager>>,
 ) -> Option<Version> {
     let dep = trim_literal(dependency);
@@ -1148,7 +1148,7 @@ pub(crate) fn parse_with_optional_tag<'a, 'b>(
     dependency: &[u8],
     tag: Option<Tag>,
     sliced: &SlicedString,
-    log: impl Into<Option<&'a mut bun_ast::Log>>,
+    log: impl Into<Option<&'a bun_ast::Log>>,
     package_manager: impl Into<Option<&'b mut PackageManager>>,
 ) -> Option<Version> {
     let dep = trim_literal(dependency);
@@ -1209,7 +1209,7 @@ pub(crate) fn parse_with_tag(
     dependency: &[u8],
     tag: Tag,
     sliced: &SlicedString,
-    log_: Option<&mut bun_ast::Log>,
+    log_: Option<&bun_ast::Log>,
     package_manager: Option<&mut dyn NpmAliasRegistry>,
 ) -> Option<Version> {
     // `to_version` (bun.lockb) and `clone_with_different_buffers` pass the literal untrimmed.
@@ -1233,7 +1233,7 @@ pub(crate) fn parse_with_tag(
                 alias
             };
 
-            is_alias = is_alias && alias_hash.is_some();
+            let alias_hash = alias_hash.filter(|_| is_alias);
 
             // Strip single leading v
             // v1.0.0 -> 1.0.0
@@ -1253,16 +1253,17 @@ pub(crate) fn parse_with_tag(
             let result = Version {
                 literal: sliced.value(),
                 value: Value::Npm(NpmInfo {
-                    is_alias,
+                    is_alias: alias_hash.is_some(),
                     name,
                     version,
                 }),
             };
 
-            if is_alias && nameless_npm_alias(dependency).is_none() {
-                if let Some(pm) = package_manager {
-                    pm.record_npm_alias(alias_hash.unwrap(), dependency);
-                }
+            if let Some(alias_hash) = alias_hash
+                && nameless_npm_alias(dependency).is_none()
+                && let Some(pm) = package_manager
+            {
+                pm.record_npm_alias(alias_hash, dependency);
             }
 
             Some(result)

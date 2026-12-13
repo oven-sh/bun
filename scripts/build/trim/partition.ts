@@ -284,7 +284,8 @@ function joinSmallSets(
   );
   const joinedSet = Uint32Array.from(sets.keys());
   for (let set = 1; set < sets.length; set++) {
-    if (bytes[set]! >= smallestGroupBytes) continue;
+    // A host function is refused by its address, so what one feature alone has leaves with that feature.
+    if (bytes[set]! >= smallestGroupBytes || sets[set]!.length === 1) continue;
     const superset = largeSets.find(({ members }) => sets[set]!.every(member => members.has(member)));
     if (superset !== undefined) joinedSet[set] = superset.set;
   }

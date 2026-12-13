@@ -227,8 +227,7 @@ impl PmVersionCommand {
                 ..JSON::PACKAGE_JSON_OPTS
             },
             &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
+            ctx.log,
             &json_bump,
         ) {
             Ok(r) => r,
@@ -238,12 +237,12 @@ impl PmVersionCommand {
             }
         };
 
-        let mut json = json_result.root;
+        let json = json_result.root;
 
-        if !matches!(json.data, ExprData::EObject(_)) {
+        let Some(mut root_object) = json.data.e_object() else {
             Output::err_generic("Failed to parse package.json: root must be an object", ());
             Global::exit(1);
-        }
+        };
 
         let dry_run = pm.options.dry_run;
         let scripts_obj = (pm.options.do_.run_scripts() && !dry_run)
@@ -284,7 +283,10 @@ impl PmVersionCommand {
 
         if let Some(version) = current_version {
             if !pm.options.allow_same_version && version == new_version_str.as_slice() {
-                Output::err_generic("Version not changed", ());
+                Output::err_generic(
+                    "version not changed: package.json is already at {}. Pass --allow-same-version to allow this",
+                    (bstr::BStr::new(version),),
+                );
                 Global::exit(1);
             }
         }
@@ -318,10 +320,7 @@ impl PmVersionCommand {
 
         run_script(b"preversion")?;
 
-        json.data
-            .e_object_mut()
-            .expect("checked e_object above")
-            .put_string(&json_bump, b"version", &new_version_str)?;
+        root_object.put_string(&json_bump, b"version", &new_version_str)?;
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -413,13 +412,7 @@ impl PmVersionCommand {
             &*package_json_contents,
         );
         let json_bump = Arena::new();
-        let json = JSON::parse_package_json_utf8(
-            &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
-            &json_bump,
-        )
-        .ok()?;
+        let json = JSON::parse_package_json_utf8(&package_json_source, ctx.log, &json_bump).ok()?;
 
         match json.get(b"version")?.data {
             ExprData::EString(s) => Some(s.data.to_vec()),
@@ -498,8 +491,8 @@ impl PmVersionCommand {
         preid: &[u8],
         cwd: &[u8],
     ) -> Vec<u8> {
-        if version_type == VersionType::Specific {
-            return specific_version.unwrap().to_vec();
+        if let Some(version) = specific_version {
+            return version.to_vec();
         }
 
         if version_type == VersionType::FromGit {

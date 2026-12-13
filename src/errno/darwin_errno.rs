@@ -128,7 +128,8 @@ pub enum SystemErrno {
 }
 
 impl SystemErrno {
-    pub const MAX: u16 = 108;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 108;
 }
 
 pub mod uv_e {

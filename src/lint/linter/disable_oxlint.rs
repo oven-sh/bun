@@ -17,6 +17,7 @@ use crate::context::Severity;
 use crate::fix::{Fix, SuggestionKind};
 use crate::span::Span;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -437,7 +438,7 @@ pub(crate) fn apply<'a>(
             RuleId::Unknown(_) => {}
         }
         if for_all_rules > 0 && overlapping.len() > for_all_rules {
-            overlapping.sort_unstable();
+            overlapping.sort_numbers();
         }
         for &number in &overlapping {
             let (range, (from, to)) = (&mut ranges[number as usize], positions[number as usize]);

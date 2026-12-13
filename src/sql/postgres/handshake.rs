@@ -409,7 +409,7 @@ impl Gs2 {
                     Some(len) => Ok(Gs2::TlsServerEndPoint(hash[..len].to_vec())),
                     None => refuse(
                         ChannelBindingFailed,
-                        "could not get the hash of the server's certificate for channel binding: its signature algorithm names no digest. channelBinding: \"disable\" connects without channel binding",
+                        "could not get the hash of the server's certificate for channel binding: its signature algorithm doesn't specify a digest. Pass channelBinding: \"disable\" to connect without channel binding",
                     ),
                 }
             }

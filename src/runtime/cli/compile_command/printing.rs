@@ -5,6 +5,7 @@ use bun_aot::report;
 use bun_aot::report::build_rows::{
     BuildRows, ExecutableSize, format_executable_size, write_build_rows,
 };
+use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output, strings};
 use bun_options_types::compile_target::CompileTarget;
 use bun_standalone_graph::StandaloneModuleGraph::ExecutableDetails;
@@ -18,7 +19,7 @@ pub(crate) fn print_log(log: &bun_ast::Log) {
 }
 
 /// A report names a file of the program as the lines around it do: from the working directory.
-pub(crate) fn print_report_log(mut log: bun_ast::Log) {
+pub(crate) fn print_report_messages(mut messages: Vec<report::ReportMessage>) {
     let mut buffer = bun_paths::path_buffer_pool::get();
     if let Ok(directory) = bun_core::getcwd(&mut buffer) {
         let directory = directory.as_bytes();
@@ -30,12 +31,14 @@ pub(crate) fn print_report_log(mut log: bun_ast::Log) {
                 location.file = shown.as_bytes().into();
             }
         };
-        for message in log.msgs.iter_mut() {
+        for report::ReportMessage { message, .. } in &mut messages {
             shorten(&mut message.data);
             message.notes.iter_mut().for_each(shorten);
         }
     }
-    print_log(&log);
+    let mut text = Vec::new();
+    report::write_messages(&messages, Output::enable_ansi_colors_stderr(), &mut text);
+    let _ = Output::error_writer().write_all(&text);
 }
 
 pub(crate) fn print_error_and_notes(message: &[u8]) {
@@ -94,7 +97,7 @@ pub(crate) fn time_since_start(timestamp: i128) -> Duration {
 }
 
 pub(super) fn print_outcome(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     outcome: CompileOutcome,
     outfile: &[u8],
     finished: i128,
@@ -129,15 +132,17 @@ pub(super) fn print_outcome(
     Output::flush();
 
     let mut json_reports = Vec::new();
-    report::write_lines(&outcome.report_messages, true, &mut json_reports);
+    report::write_lines(
+        &outcome.report_messages,
+        LineFormat::Json,
+        &mut json_reports,
+    );
     let _ = Output::writer().write_all(&json_reports);
     Output::flush();
 
     let mut lines = Vec::new();
-    report::write_lines(&outcome.report_messages, false, &mut lines);
-    let mut reports_log = bun_ast::Log::init();
-    report::add_messages_to_log(outcome.report_messages, &mut reports_log);
-    print_report_log(reports_log);
+    report::write_lines(&outcome.report_messages, LineFormat::Text, &mut lines);
+    print_report_messages(outcome.report_messages);
 
     for line in &outcome.trim_log_lines {
         lines.extend_from_slice(line);

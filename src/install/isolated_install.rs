@@ -1547,13 +1547,13 @@ fn move_entries_aside(from: &mut Path, to: &mut Path, keep_links: bool, log_leve
         if !is_a_linkers(name) || name == to.basename() {
             continue;
         }
-        if keep_links && entry.kind == sys::EntryKind::SymLink {
+        if keep_links && entry.kind() == sys::EntryKind::SymLink {
             continue;
         }
 
         let mut from = from.push_scoped(name);
         let mut to = to.push_scoped(name);
-        let is_scope = entry.kind == sys::EntryKind::Directory && name[0] == b'@';
+        let is_scope = entry.kind() == sys::EntryKind::Directory && name[0] == b'@';
         // A scope that is too long to open falls through, so that the failure is reported.
         if is_scope && from.len() < paths::MAX_PATH_BYTES {
             move_entries_aside(&mut from, &mut to, keep_links, log_level);
@@ -1636,7 +1636,7 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
             crate::package_manager_real::directories::global_link_dir_path(manager).len() + 1
         } else if !lockfile.is_trusted_folder_package(pkg_id) {
             Output::err_generic(
-                "refusing to link dependency <b>{}<r> to \"{}\": {}",
+                bun_core::pretty_str!(stderr, "refusing to link dependency <b>{}<r> to \"{}\": {}"),
                 (
                     name,
                     bun_core::fmt::escape_control_chars(target),
@@ -1653,7 +1653,7 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
         if base_len + target.len() >= bun_paths::MAX_PATH_BYTES {
             Output::err(
                 "ENAMETOOLONG",
-                "link path for package <b>{}<r> is too long",
+                bun_core::pretty_str!(stderr, "link path for package <b>{}<r> is too long"),
                 (name,),
             );
             Output::flush();
@@ -2271,7 +2271,10 @@ pub(crate) fn install_isolated_packages(
                     if nested || refused {
                         let state = if refused {
                             Output::err_generic(
-                                "refusing to install dependency <b>{}<r> with unsafe folder path \"{}\"",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "refusing to install dependency <b>{}<r> with unsafe folder path \"{}\""
+                                ),
                                 (
                                     BStr::new(pkg_name.slice(string_buf)),
                                     bun_core::fmt::escape_control_chars(folder),
@@ -2369,7 +2372,8 @@ pub(crate) fn install_isolated_packages(
                                 // The `..` check below does not work on Windows, which removes `..`
                                 // from a path before it follows links.
                                 store_path.truncate(local_entry_len);
-                                break 'needs_install installer::is_link(&store_path) == Some(true);
+                                break 'needs_install installer::occupant(&store_path)
+                                    == installer::Occupant::Link;
                             }
                             // `..` goes up from a symlink's target. If part of this path is a link
                             // out of the store, going back up does not reach `node_modules/.bun`.

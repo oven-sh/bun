@@ -1,7 +1,7 @@
 // `bun build --compile --aot` takes --aot-harden=<names>, and Bun.build takes the same names as compile.aotHarden. None is on unless it is requested.
 // proof-checks: what the compiler has proven about a value is tested where the value arrives, and no cell lives in a frame or is given back for reuse.
 // How an element is reached is such a proof too: each access reads where the storage is, how long it is and what its indexing type is, and crashes if the compiler expected otherwise.
-// ignore-told-ranges: the compiler tells no access that its index is in bounds. Each access tests its index in place, against the length that it reads there.
+// bounds-checks: the compiler tells no access that its index is in bounds. Each access tests its index in place, against the length that it reads there.
 // Each name is tested against a fault that an --aot-testing switch injects into the compiler. With the name, the process crashes at the fault and says so.
 // Without the name nothing crashes, except at what every build checks: no build trusts unchecked what comes out of code that the compiler does not see.
 import { expect } from "bun:test";
@@ -65,8 +65,10 @@ const stopAtWhatIsVouchedFor = (place: string) =>
   new RegExp(`^bun: internal AOT error: redundancy elimination check failed at \\S+:${place}:\\d+`, "m");
 // A helper of the compiler has no file, so the report names the helper alone.
 const stopInSpreadHelper = /^bun: internal AOT error: redundancy elimination check failed in (max|min)OfList$/m;
-const stopInSortAt = (words: string) =>
-  stopAtWhatIsVouchedFor(String(linesOfSort.findIndex(line => line.includes(words)) + 1));
+const stopInSortAt = (words: string) => {
+  const places = linesOfSort.flatMap((line, index) => (line.includes(words) ? [index + 1] : []));
+  return stopAtWhatIsVouchedFor(`(?:${places.join("|")})`);
+};
 const underAComparator = (list: string) => `let calls = 0;
 const list: (number | undefined)[] = ${list};
 list.sort((a, b) => (calls++, (a as number) - (b as number)));
@@ -607,10 +609,16 @@ describe.concurrent("--aot-harden=proof-checks", () => {
 
   test("the build names it as the flag does, and not as a developer option", async () => {
     using folder = tempDir("aot-harden", { "program.ts": program });
-    const said = await build(String(folder), ["--aot-harden=proof-checks,ignore-told-ranges"]);
-    expect(said).toMatch(/^ +harden  proof-checks, ignore-told-ranges$/m);
+    const said = await build(String(folder), ["--aot-harden=proof-checks,bounds-checks"]);
+    expect(said).toMatch(/^ +harden  proof-checks, bounds-checks$/m);
     expect(said).not.toContain("developer options");
     expect(said).not.toContain("--aot-testing");
+  }, 120_000);
+
+  test("ignore-told-ranges, as canary builds called it, is bounds-checks", async () => {
+    using folder = tempDir("aot-harden", { "program.ts": program });
+    const said = await build(String(folder), ["--aot-harden=ignore-told-ranges,bounds-checks"]);
+    expect(said).toMatch(/^ +harden  bounds-checks$/m);
   }, 120_000);
 
   test("a developer option beside it is still listed", async () => {
@@ -631,7 +639,7 @@ const storesByAnotherListsLength = [
   "a-store-by-another-lists-length-into-fractions.cjs",
   "a-store-by-another-lists-length-into-whole-numbers.cjs",
 ].flatMap(name =>
-  [runTimeProofChecks, "--aot-harden=ignore-told-ranges", "--aot-testing=CheckBoundsInEmittersOnly"].map(
+  [runTimeProofChecks, "--aot-harden=bounds-checks", "--aot-testing=CheckBoundsInEmittersOnly"].map(
     word => [name, word] as const,
   ),
 );
@@ -667,10 +675,10 @@ describe.concurrent("a ground that is handed over unproven", () => {
   );
 });
 
-describe.concurrent("--aot-harden=ignore-told-ranges", () => {
+describe.concurrent("--aot-harden=bounds-checks", () => {
   test("stops the program at a bound that is false", async () => {
     using folder = tempDir("aot-harden", { "program.ts": storeBehindTheEnd });
-    await build(String(folder), ["--aot-harden=ignore-told-ranges", falseBound]);
+    await build(String(folder), ["--aot-harden=bounds-checks", falseBound]);
     const { stdout, stderr, exitCode } = await runBuilt(String(folder));
     expect(stderr).toMatch(stopAtBound);
     expect(stdout).toBe("");
@@ -679,7 +687,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
 
   test("stops the program at a position that the library vouches for and that is false", async () => {
     using folder = tempDir("aot-harden", { "program.ts": sortedInPlace });
-    await build(String(folder), ["--aot-harden=ignore-told-ranges", oneFurther]);
+    await build(String(folder), ["--aot-harden=bounds-checks", oneFurther]);
     const { stdout, stderr, exitCode } = await runBuilt(String(folder));
     expect(stderr).toMatch(stopInSortAt("const value: number = $getOwnInt32Index(array, index);"));
     expect(stdout).toBe("");
@@ -690,9 +698,9 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
     "stops the program at %s that is vouched for falsely, and leaves the honest program alone",
     async (_, lie, source, honest, stop) => {
       using folder = tempDir("aot-harden", { "program.ts": source });
-      await build(String(folder), ["--aot-harden=ignore-told-ranges"]);
+      await build(String(folder), ["--aot-harden=bounds-checks"]);
       expect(await runBuilt(String(folder))).toEqual({ stdout: honest, stderr: "", exitCode: 0 });
-      await build(String(folder), ["--aot-harden=ignore-told-ranges", lie]);
+      await build(String(folder), ["--aot-harden=bounds-checks", lie]);
       const { stdout, stderr, exitCode } = await runBuilt(String(folder));
       expect(stderr).toMatch(stop);
       expect(stdout).toBe("");
@@ -703,7 +711,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
 
   test("leaves alone a program whose vouched positions hold", async () => {
     using folder = tempDir("aot-harden", { "program.ts": sortedInPlace });
-    await build(String(folder), ["--aot-harden=ignore-told-ranges"]);
+    await build(String(folder), ["--aot-harden=bounds-checks"]);
     const { stdout, stderr, exitCode } = await runBuilt(String(folder));
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1,2,3,4,5 5\n", stderr: "", exitCode: 0 });
   }, 120_000);
@@ -719,7 +727,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
 
   test("leaves alone a program whose bounds hold", async () => {
     using folder = tempDir("aot-harden", { "program.ts": storeBehindTheEnd });
-    await build(String(folder), ["--aot-harden=ignore-told-ranges"]);
+    await build(String(folder), ["--aot-harden=bounds-checks"]);
     const { stdout, stderr, exitCode } = await runBuilt(String(folder));
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "5\n", stderr: "", exitCode: 0 });
   }, 120_000);
@@ -735,7 +743,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
     "stops the program at %s, taken to be as in front of the loop",
     async (_, source) => {
       using folder = tempDir("aot-harden", { "program.ts": source });
-      await build(String(folder), ["--aot-harden=ignore-told-ranges", asInFront]);
+      await build(String(folder), ["--aot-harden=bounds-checks", asInFront]);
       const { stdout, stderr, exitCode } = await runBuilt(String(folder));
       expect(stderr).toMatch(stopAtWhatWasReadInFront);
       expect(stdout).toBe("");
@@ -759,21 +767,19 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
     const { KnownInductionsUsed } = await countsOf(countedLoops, []);
     expect(KnownInductionsUsed).toBeGreaterThan(0);
     const hardened = { AllocateInFramesChanges: 0, ClosuresInFrames: 0, RangeChecksRemoved: 0, KnownInductionsUsed };
-    expect(await countsOf(countedLoops, ["--aot-harden=proof-checks,ignore-told-ranges"])).toEqual(hardened);
-    expect(await countsOf(countedLoops, ["--aot-harden=ignore-told-ranges", "--aot-harden=proof-checks"])).toEqual(
-      hardened,
-    );
+    expect(await countsOf(countedLoops, ["--aot-harden=proof-checks,bounds-checks"])).toEqual(hardened);
+    expect(await countsOf(countedLoops, ["--aot-harden=bounds-checks", "--aot-harden=proof-checks"])).toEqual(hardened);
   }, 120_000);
 
   test("gives the same answers", async () => {
     using hardened = tempDir("aot-harden", { "program.ts": countedLoops });
-    await build(String(hardened), ["--aot-harden=proof-checks,ignore-told-ranges"]);
+    await build(String(hardened), ["--aot-harden=proof-checks,bounds-checks"]);
     const expected = await runPlain(String(hardened));
     expect(expected.exitCode).toBe(0);
     expect(await runBuilt(String(hardened))).toEqual(expected);
   }, 120_000);
 
-  test.each([["ignore-told-ranges"], ["proof-checks"], ["proof-checks,ignore-told-ranges"]])(
+  test.each([["bounds-checks"], ["proof-checks"], ["proof-checks,bounds-checks"]])(
     "tests an offset into a DataView or a Buffer from below too: %s",
     async names => {
       expect((await countsOf(offsetsIntoViews, [])).RangeChecksRemoved).toBeGreaterThan(0);
@@ -791,7 +797,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
     "stops the program where %s is read at a position whose range is false",
     async (_, source) => {
       using folder = tempDir("aot-harden", { "program.ts": source });
-      await build(String(folder), ["--aot-harden=ignore-told-ranges", falseRange]);
+      await build(String(folder), ["--aot-harden=bounds-checks", falseRange]);
       const { stdout, stderr, exitCode } = await runBuilt(String(folder));
       expect(stderr).toMatch(stopAtBound);
       expect(stdout).toBe("");
@@ -849,7 +855,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
     120_000,
   );
 
-  test.each([["ignore-told-ranges"], ["proof-checks"], ["proof-checks,ignore-told-ranges"]])(
+  test.each([["bounds-checks"], ["proof-checks"], ["proof-checks,bounds-checks"]])(
     "stops at no piece of a text that is read in place: %s",
     async names => {
       using hardened = tempDir("aot-harden", { "program.ts": piecesOfTexts });
@@ -863,7 +869,7 @@ describe.concurrent("--aot-harden=ignore-told-ranges", () => {
 
   test("stops at no position that the library's sort hands over", async () => {
     using hardened = tempDir("aot-harden", { "program.ts": sorts });
-    await build(String(hardened), ["--aot-harden=proof-checks,ignore-told-ranges"]);
+    await build(String(hardened), ["--aot-harden=proof-checks,bounds-checks"]);
     expect(await runBuilt(String(hardened))).toEqual({
       stdout: "1,3,5,9 9.5,5.5,3.5,1.5 0 310 310.5 0.5 w0 w99\n5 false 1,2,3,, 310 0 1\n",
       stderr: "",
@@ -911,8 +917,8 @@ describe.concurrent("compile.aotHarden", () => {
   test("takes the two names as the command line does", async () => {
     using byCommand = tempDir("aot-harden", { "program.ts": program });
     using byCall = tempDir("aot-harden", { "program.ts": program });
-    await build(String(byCommand), ["--aot-harden=proof-checks,ignore-told-ranges"]);
-    const { stdout, exitCode } = await buildByCall(String(byCall), `aotHarden: ["proof-checks", "ignore-told-ranges"]`);
+    await build(String(byCommand), ["--aot-harden=proof-checks,bounds-checks"]);
+    const { stdout, exitCode } = await buildByCall(String(byCall), `aotHarden: ["proof-checks", "bounds-checks"]`);
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
     expect(hashOf(join(String(byCall), built))).toBe(hashOf(join(String(byCommand), built)));
   }, 120_000);
@@ -927,7 +933,7 @@ describe.concurrent("compile.aotHarden", () => {
       using folder = tempDir("aot-harden", { "program.ts": program });
       const { stdout } = await buildByCall(String(folder), `aotHarden: ${value}`);
       expect(stdout).toContain(
-        `Invalid value for compile.aotHarden: "${name}". Must be a list of these names: proof-checks, ignore-told-ranges`,
+        `Invalid value for compile.aotHarden: "${name}". Must be a list of these names: proof-checks, bounds-checks`,
       );
     },
     120_000,
@@ -968,7 +974,7 @@ describe.concurrent("compile.aotHarden", () => {
       using folder = tempDir("aot-harden", { "program.ts": program });
       writeFileSync(
         join(String(folder), "build.ts"),
-        `const result = await Bun.build({ entrypoints: ["./program.ts"], compile: { outfile: "./built", aot: true, aotExplain: "statistics", ${members} } as any });
+        `const result = await Bun.build({ entrypoints: ["./program.ts"], compile: { outfile: "./built", aot: true, explain: "statistics", ${members} } as any });
 for (const log of result.logs) if (/developer option|^Hardened/.test(log.message)) console.log(log.level + ": " + log.message);
 `,
       );
@@ -985,7 +991,7 @@ for (const log of result.logs) if (/developer option|^Hardened/.test(log.message
     using folder = tempDir("aot-harden", { "program.ts": program });
     writeFileSync(
       join(String(folder), "build.ts"),
-      `const result = await Bun.build({ entrypoints: ["./program.ts"], compile: { outfile: "./built", aot: true, aotExplain: "statistics" } as any });
+      `const result = await Bun.build({ entrypoints: ["./program.ts"], compile: { outfile: "./built", aot: true, explain: "statistics" } as any });
 console.log(result.logs.filter(log => /developer option/.test(log.message)).length);
 `,
     );
@@ -1015,7 +1021,7 @@ test.concurrent(
     using folder = tempDir("aot-harden", { "program.ts": program });
     const { stderr, exitCode } = await spawned(commandLine(["--aot-harden=nonsense"]), String(folder));
     expect(stderr).toContain(
-      `Invalid value for --aot-harden: "nonsense". Must be a list of these names: proof-checks, ignore-told-ranges`,
+      `Invalid value for --aot-harden: "nonsense". Must be a list of these names: proof-checks, bounds-checks`,
     );
     expect(exitCode).not.toBe(0);
   },

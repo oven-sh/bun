@@ -108,9 +108,18 @@ fn print_source_map_contents_json<const ASCII_ONLY: bool>(
 // `NewBuilder`'s hot methods are concretized on it
 // (see the `impl NewBuilder<VLQSourceMap>` block below).
 
+/// What a chunk's buffer holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MappingsFormat {
+    /// The standard `mappings` text.
+    Vlq,
+    /// An `InternalSourceMap` blob.
+    Internal,
+}
+
 /// Trait capturing the methods `SourceMapFormat<T>` forwards to its `ctx`.
 pub trait SourceMapFormatCtx: Sized {
-    fn init(is_internal: bool) -> Self;
+    fn init(format: MappingsFormat) -> Self;
     fn append_line_separator(&mut self) -> Result<(), crate::Error>;
     fn append(
         &mut self,
@@ -126,9 +135,9 @@ pub struct SourceMapFormat<T: SourceMapFormatCtx> {
 }
 
 impl<T: SourceMapFormatCtx> SourceMapFormat<T> {
-    pub fn init(is_internal: bool) -> Self {
+    pub fn init(format: MappingsFormat) -> Self {
         Self {
-            ctx: T::init(is_internal),
+            ctx: T::init(format),
         }
     }
 
@@ -176,8 +185,8 @@ impl Default for VLQSourceMap {
 }
 
 impl SourceMapFormatCtx for VLQSourceMap {
-    fn init(is_internal: bool) -> VLQSourceMap {
-        if is_internal {
+    fn init(format: MappingsFormat) -> VLQSourceMap {
+        if format == MappingsFormat::Internal {
             return VLQSourceMap {
                 data: MutableString::init_empty(),
                 internal: Some(internal_source_map::Builder::init()),
@@ -428,17 +437,7 @@ impl NewBuilder<'_, VLQSourceMap> {
     #[inline]
     pub(crate) fn update_generated_line_and_column(&mut self, output: &[u8]) {
         let slice = &output[self.last_generated_update as usize..];
-        // The window between consecutive mappings is usually a handful of bytes
-        // (one token, often less under --minify). Below the narrowest highway
-        // lane width the SIMD body never runs and the FFI dispatch is pure
-        // overhead, so scan inline. Predicate matches
-        // `IndexOfNewlineOrNonASCIIImpl`'s scalar tail (`> 127 || < 0x20`).
-        let pure_ascii = if slice.len() < 16 {
-            !slice.iter().any(|&b| b > 127 || b < 0x20)
-        } else {
-            strings::index_of_newline_or_non_ascii(slice, 0).is_none()
-        };
-        if pure_ascii {
+        if index_of_newline_or_non_ascii(slice, 0).is_none() {
             debug_assert!(slice.len() <= i32::MAX as usize);
             self.generated_column += slice.len() as i32;
             self.last_generated_update = output.len() as u32;
@@ -478,7 +477,7 @@ impl NewBuilder<'_, VLQSourceMap> {
                     // column deltas are bounded by that same length, so these casts
                     // cannot truncate in practice. Keep the bound check in debug only.
                     debug_assert!(i <= u32::MAX as usize);
-                    if let Some(j) = strings::index_of_newline_or_non_ascii(slice, i as u32) {
+                    if let Some(j) = index_of_newline_or_non_ascii(slice, i) {
                         let advance = (j as usize - i) + 1;
                         debug_assert!(advance <= i32::MAX as usize);
                         self.generated_column += advance as i32;
@@ -667,3 +666,17 @@ impl NewBuilder<'_, VLQSourceMap> {
 }
 
 pub type Builder<'a> = NewBuilder<'a, VLQSourceMap>;
+
+/// The window between consecutive mappings is usually a handful of bytes
+/// (one token, often less under --minify). Below the narrowest highway
+/// lane width the SIMD body never runs and the FFI dispatch is pure
+/// overhead, so scan inline. Predicate matches
+/// `IndexOfNewlineOrNonASCIIImpl`'s scalar tail (`> 127 || < 0x20`).
+#[inline]
+fn index_of_newline_or_non_ascii(slice: &[u8], offset: usize) -> Option<u32> {
+    if slice.len() - offset < 16 {
+        let found = slice[offset..].iter().position(|&b| b > 127 || b < 0x20);
+        return found.map(|i| (offset + i) as u32);
+    }
+    strings::index_of_newline_or_non_ascii(slice, offset as u32)
+}

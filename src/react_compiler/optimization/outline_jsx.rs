@@ -9,6 +9,7 @@
 //! This pass is conditional on `env.config.enable_jsx_outlining` (defaults to false).
 
 use crate::collections::{FxHashMap as HashMap, FxHashSet as HashSet};
+use bun_sort::SortByNumber;
 
 use crate::collections::IndexMap;
 use crate::hir::environment::Environment;
@@ -221,7 +222,7 @@ fn process_and_outline_jsx(
         return;
     }
     // Sort by eval order ascending (TS: sort by a.id - b.id)
-    jsx_group.sort_unstable_by_key(|j| j.eval_order);
+    jsx_group.sort_by_number(|j| j.eval_order);
 
     let result = process_jsx_group(func, env, jsx_group, globals);
     if let Some(result) = result {

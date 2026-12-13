@@ -121,6 +121,12 @@ pub(crate) mod node_http_binding;
 #[path = "node/node_http_parser.rs"]
 pub(crate) mod node_http_parser;
 
+#[path = "node/MIMEType.rs"]
+pub(crate) mod mime_type;
+
+#[path = "node/node_url_binding.rs"]
+pub(crate) mod node_url_binding;
+
 #[path = "node/node_util_binding.rs"]
 pub(crate) mod node_util_binding;
 
@@ -129,6 +135,9 @@ pub(crate) mod node_assert;
 
 #[path = "node/node_assert_binding.rs"]
 pub(crate) mod node_assert_binding;
+
+#[path = "node/node_zip_binding.rs"]
+pub(crate) mod node_zip_binding;
 
 #[path = "node/node_zlib_binding.rs"]
 pub(crate) mod node_zlib_binding;

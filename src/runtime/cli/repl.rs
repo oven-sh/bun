@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::{MacroJSCtx, Transpiler};
+use bun_bundler::transpiler::Transpiler;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -1967,17 +1967,11 @@ impl<'a> Repl<'a> {
         // Check if code looks like an object literal that would be misinterpreted as a block
         // If code starts with { (after whitespace) and doesn't end with ;
         let is_object_literal = is_likely_object_literal(code);
-        let processed_buf: Option<Vec<u8>>;
+        let processed_buf: Vec<u8>;
         let processed_code: &[u8] = if is_object_literal {
-            let mut v = Vec::with_capacity(code.len() + 2);
-            v.push(b'(');
-            v.extend_from_slice(code);
-            v.push(b')');
-            processed_buf = Some(v);
-            processed_buf.as_deref().unwrap()
+            processed_buf = [b"(".as_slice(), code, b")"].concat();
+            &processed_buf
         } else {
-            processed_buf = None;
-            let _ = &processed_buf;
             code
         };
 
@@ -2002,24 +1996,18 @@ impl<'a> Repl<'a> {
 
         let define = &vm.transpiler.get().options.define;
         opts.macro_remap = Some(&vm.transpiler.get().options.macro_remap);
-        // SAFETY: JS thread; the VM outlives the parse. Does not hold for a macro: `enable_macro_mode`
-        // borrows the transpiler mutably while the parser holds `define` and `macro_remap`.
-        opts.macro_context = Some(unsafe {
-            Transpiler::macro_context(
-                vm.transpiler.as_ptr(),
-                &vm.module_loader.macro_load_states,
-                MacroJSCtx::ZERO,
-            )
-        });
+        // SAFETY: JS thread; the VM outlives the parse.
+        opts.macro_context =
+            Some(unsafe { Transpiler::macro_context(vm.transpiler.as_ptr(), vm.log, None) });
 
         // Create log for errors
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         // Create source
         let source = bun_ast::Source::init_path_string(b"[repl]", processed_code);
 
         // Parse with REPL transforms
-        let parser = match bun_js_parser::Parser::init(opts, &mut log, &source, define, &arena) {
+        let parser = match bun_js_parser::Parser::init(opts, &log, &source, define, &arena) {
             Ok(p) => p,
             Err(_) => return None,
         };
@@ -2034,7 +2022,7 @@ impl<'a> Repl<'a> {
         // Don't call ast.deinit() - the arena handles cleanup
 
         // Check for parse errors
-        if log.errors > 0 {
+        if log.has_errors() {
             return None;
         }
         // Print the transformed AST back to JavaScript
@@ -2051,10 +2039,7 @@ impl<'a> Repl<'a> {
                 .collect(),
         );
 
-        if bun_js_printer::print_ast::<
-            /* ASCII_ONLY */ true,
-            /* GENERATE_SOURCE_MAP */ false,
-        >(
+        if bun_js_printer::print_ast(
             &mut buffer_printer,
             arena,
             &ast,
@@ -2064,6 +2049,8 @@ impl<'a> Repl<'a> {
                 mangled_props: None,
                 ..Default::default()
             },
+            /* is_bun_platform */ true,
+            /* generate_source_map */ false,
         )
         .is_err()
         {
@@ -2699,14 +2686,8 @@ impl Drop for SignalsEnabled<'_, '_> {
                 .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
 
             // Restore default SIGINT handling
-            // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; SIG_DFL
-            // restores the default disposition. `act` is valid for the duration of the call.
-            unsafe {
-                let mut act: bun_sys::posix::Sigaction = bun_core::ffi::zeroed();
-                act.sa_sigaction = libc::SIG_DFL;
-                act.sa_flags = 0;
-                bun_sys::posix::sigaction(libc::SIGINT, &raw const act, core::ptr::null_mut());
-            }
+            let act = bun_core::signal::DefaultAction::default();
+            bun_core::signal::sigaction(libc::SIGINT, Some(&act), None);
         }
     }
 }

@@ -222,8 +222,8 @@ it("Bun.sleep works with a Date object", async () => {
 
 it("Bun.sleep(Date) fulfills after Date", async () => {
   const offset = isWindows ? 100 : 50;
-  let ten_ms = new Date();
   const init = performance.now();
+  let ten_ms = new Date();
   ten_ms.setMilliseconds(ten_ms.getMilliseconds() + offset);
   await Bun.sleep(ten_ms);
   expect(Math.ceil(performance.now() - init + tolerance)).toBeGreaterThanOrEqual(offset);
@@ -356,20 +356,22 @@ it("setImmediate -> fire -> unref -> ref does not keep the event loop alive", as
 });
 
 it("setTimeout should refresh N times", done => {
-  let count = 0;
+  const rounds = [];
   let timer = setTimeout(() => {
-    count++;
+    rounds.at(-1)?.push("refreshed");
+    if (rounds.length === 5) return;
+    // Timers run in the order of their deadlines, however late that is.
+    const round = [];
+    rounds.push(round);
+    setTimeout(() => round.push("sooner"), 9);
     expect(timer.refresh()).toBe(timer);
-  }, 50);
-
-  setTimeout(() => {
-    clearTimeout(timer);
-    try {
-      expect(count).toBeGreaterThanOrEqual(isWindows ? 4 : 5);
-    } finally {
+    setTimeout(() => {
+      round.push("later");
+      if (rounds[4]?.length !== 3) return;
+      expect(rounds).toEqual(Array(5).fill(["sooner", "refreshed", "later"]));
       done();
-    }
-  }, 300);
+    }, 11);
+  }, 10);
 });
 
 it("setTimeout if refreshed before run, should reschedule to run later", done => {
@@ -393,12 +395,12 @@ it("setTimeout should refresh after already been run", done => {
 
   setTimeout(() => {
     timer.refresh();
+    // Long enough for a third run to show.
+    setTimeout(() => {
+      expect(count).toBe(2);
+      done();
+    }, 200);
   }, 100);
-
-  setTimeout(() => {
-    expect(count).toBe(2);
-    done();
-  }, 300);
 });
 
 it("setTimeout should not refresh after clearTimeout", done => {

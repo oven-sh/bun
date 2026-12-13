@@ -103,7 +103,7 @@ pub struct Subprocess<'a> {
     /// Follows the `signal` option until `clear_abort_signal`; armed only in a
     /// `Bun.ModuleGraph` context, which kills it when disposed (children
     /// of the realm's own script are the process auto-killer's).
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Subprocess<'static>>,
     /// The context of the script that spawned the child: its exit is reported there.
     pub(crate) context: bun_jsc::ContextId,
 
@@ -388,9 +388,8 @@ impl Subprocess<'_> {
         }
         self.observable_getters
             .set(self.observable_getters.get() | ObservableGetter::Stderr);
-        let exited = self.has_exited();
         // The stream is the script's that reads the property.
-        self.stderr.with_mut(|s| s.to_js(&cx.js_thread(), exited))
+        self.stderr.with_mut(|s| s.to_js(&cx.js_thread()))
     }
 
     pub(crate) fn get_stdin(self: &RefPtr<Self>, cx: &mut JsScope<'_>) -> JSValue {
@@ -415,9 +414,8 @@ impl Subprocess<'_> {
         // NOTE: ownership of internal buffers is transferred to the JSValue, which
         // gets cached on JSSubprocess (created via bindgen). This makes it
         // re-accessable to JS code but not via `self.stdout`, which is now `.closed`.
-        let exited = self.has_exited();
         // The stream is the script's that reads the property.
-        self.stdout.with_mut(|s| s.to_js(&cx.js_thread(), exited))
+        self.stdout.with_mut(|s| s.to_js(&cx.js_thread()))
     }
 
     pub(crate) fn async_dispose(
@@ -651,10 +649,12 @@ impl Subprocess<'_> {
                 // borrowed from a JS wrapper kept live by) this subprocess and
                 // outlives this scope; single JS thread.
                 let term = bun_ptr::BackRef::from(terminal);
-                #[cfg(unix)]
-                term.drain_and_close_slave_fd();
-                #[cfg(windows)]
-                term.unref_after_inline_child_exit();
+                bun_removable_features::removable_body_behind_value!(Terminal, {
+                    #[cfg(unix)]
+                    term.drain_and_close_slave_fd();
+                    #[cfg(windows)]
+                    term.unref_after_inline_child_exit();
+                });
             }
         }
 
@@ -736,6 +736,31 @@ impl Subprocess<'_> {
 
         let event_loop = jsc_vm.event_loop();
 
+        // What the child wrote comes before its exit. Its stdin is closed by now, so a listener that answers cannot fail.
+        #[cfg(unix)]
+        let mut did_read = false;
+        #[cfg(unix)]
+        if !this_jsvalue.is_empty() {
+            for get_cached in [js::stdout_get_cached, js::stderr_get_cached] {
+                let _entered = event_loop.enter_scope_without_checkpoint();
+                if let Some(stream) = get_cached(this_jsvalue)
+                    .and_then(crate::webcore::ReadableStream::from_js_direct)
+                    && let crate::webcore::readable_stream::Source::File(reader) =
+                        stream.source().get()
+                    && reader.read_before_exit()
+                {
+                    did_read = true;
+                    // The stream pulls again from a microtask. No test step may run before the exit is reported.
+                    let _ = jsc_vm.global().drain_microtasks_and_next_ticks();
+                }
+            }
+        }
+
+        // A channel that ended before this exit was seen reports its end first, in no context, as its task does.
+        if !is_sync && let Some(ipc_data) = self.ipc() {
+            ipc_data.run_pending();
+        }
+
         // The exit is reported to the script that spawned the child.
         let _context = jsc_vm.enter_context(self.context);
         if !is_sync {
@@ -748,24 +773,20 @@ impl Subprocess<'_> {
                         did_update_has_pending_activity = true;
                     }
 
+                    let promise = promise.as_any_promise().unwrap();
                     match status {
                         Status::Exited(exited) => {
                             let _ = promise
-                                .as_any_promise()
-                                .unwrap()
                                 .resolve(global_this, JSValue::js_number(exited.code as f64));
                             // TODO: properly propagate exception upwards
                         }
                         Status::Err(err) => {
                             let js_err = err.to_js(global_this);
-                            let _ = promise
-                                .as_any_promise()
-                                .unwrap()
-                                .reject_with_async_stack(global_this, js_err);
+                            let _ = promise.reject_with_async_stack(global_this, js_err);
                             // TODO: properly propagate exception upwards
                         }
                         Status::Signaled(signaled) => {
-                            let _ = promise.as_any_promise().unwrap().resolve(
+                            let _ = promise.resolve(
                                 global_this,
                                 JSValue::js_number(
                                     bun_sys::SignalCode(*signaled).to_exit_code() as f64
@@ -818,6 +839,12 @@ impl Subprocess<'_> {
         }
         if let Some(ipc_data) = self.ipc() {
             ipc_data.close_after_exit();
+        }
+
+        // The test step that a read above made due runs now, before any timer.
+        #[cfg(unix)]
+        if did_read {
+            let _ = event_loop.maybe_drain_microtasks();
         }
     }
 

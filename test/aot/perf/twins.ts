@@ -35,7 +35,7 @@ export function describeTwins(
   programOf: (file: string) => string,
   counted: CountedRow[] = [],
 ) {
-  describe.skipIf(isSlowBuild || !!without("a counter of instructions"))(`compile/aot/perf/${title}`, () => {
+  describe.skipIf(isSlowBuild || !!without("instruction counter"))(`compile/aot/perf/${title}`, () => {
     const executables = String(tempDir(`aot-${title}`, {}));
     const executableOf = (program: string) => join(executables, program.replaceAll(".", "-"));
     const env = { ...bunEnv, ...withSteadyCollections };
@@ -75,7 +75,7 @@ export function describeTwins(
       const less = await measureCommand(folder, [...command, String(few)], 60_000, env);
       const more = await measureCommand(folder, [...command, String(many)], 60_000, env);
       if (less.instructions === undefined || more.instructions === undefined)
-        throw new Error("instructions are not counted here, and the lane says they are");
+        throw new Error("instruction counts are unavailable here, but what-this-lane-can.json says this lane has an instruction counter");
       return Math.max(1, (more.instructions - less.instructions) / (many - few));
     }
     const costs = new Map<string, number>();

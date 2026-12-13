@@ -11,8 +11,8 @@ use crate::lower::hoist_test_mocks::drop_namespace_of_lowered_callee;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    FnOrArrowDataVisit, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature, ThenCatchChain,
-    TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
+    Consumer, FnOrArrowDataVisit, Form, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
+    ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -28,16 +28,16 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
     // `Expr -> Expr` shape moved 24B in + 24B out per frame; the in-place form moves 8B
     // and only writes back when the visitor produces a *different* node.
     #[inline]
     pub(crate) fn visit_expr(&mut self, e: &mut Expr) {
-        // SCAN_ONLY monomorphizations must never reach the visit pass.
+        // A scan must never reach the visit pass.
         debug_assert!(
-            !SCAN_ONLY,
+            !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run visit_expr",
         );
         self.visit_expr_as(e, UsedAs::Value)
@@ -158,6 +158,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 return;
             }
         }
+        p.note_import_meta(expr.loc);
     }
 
     fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
@@ -265,7 +266,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.commonjs_module_exports_assigned_deoptimized = true;
             }
 
-            p.record_assignment(result.r#ref);
+            Self::record_assignment(&mut p.symbols, result.r#ref);
         }
 
         let mut original_name: Option<&[u8]> = None;
@@ -648,9 +649,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Visit the interpolation values before the macro dispatch below: its
         // early-return paths (dead code, macros disabled, node_modules, macro
         // failure) replace the whole expression without visiting the parts,
-        // which would leave the scopes recorded during the parse pass for any
-        // arrows/functions inside them unconsumed and trip "Scope mismatch
-        // while visiting" on the next scope push. Mirrors e_call, which visits
+        // whose scopes have to be entered. Mirrors e_call, which visits
         // its arguments before macro handling.
         // `Template.parts` is arena-owned.
         for part in e_.parts_mut().iter_mut() {
@@ -827,7 +826,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     #[inline(always)] // Not one more stack frame for each link of "a()()()"
     fn visit_callee(&mut self, callee: &mut Expr, used_as: UsedAs) {
         self.visit_expr_as(callee, used_as);
-        if self.options.features.inject_jest_globals
+        if self.options.features.test_role.injects_globals()
             && drop_namespace_of_lowered_callee(&self.symbols, callee)
         {
             self.did_apply_test_feature = true;
@@ -918,7 +917,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // "a['b']" => "a.b"
         if p.options.features.minify_syntax && !p.options.features.is_library {
             if let Some(mut s) = e_.index.data.e_string() {
-                if !s.is_utf16 && s.is_identifier(p.arena) {
+                if !s.is_utf16() && s.is_identifier(p.arena) {
                     let dot = p.new_expr(
                         E::Dot {
                             name: s.data,
@@ -1029,7 +1028,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                 let unwrapped = e_.index.unwrap_inlined();
                 if let Some(mut s) = unwrapped.data.e_string() {
-                    if !s.is_utf16 {
+                    if !s.is_utf16() {
                         // A folded `"a" + "b"` is a rope whose `data` is only "a".
                         s.resolve_rope_if_needed(p.arena);
 
@@ -1090,7 +1089,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 {
                     // "foo"[2] -> "o"
                     if let Some(str_) = target.data.as_e_string() {
-                        if !str_.is_utf16 {
+                        if !str_.is_utf16() {
                             let literal = str_.data;
                             let num: usize = index
                                 .data
@@ -1169,9 +1168,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 r,
                 format_args!(
                     "Cannot assign to property on import \"{}\"",
-                    // `original_name: StoreStr` has a safe `Deref<Target=[u8]>`.
                     BStr::new(
-                        &*p.symbols[e_
+                        p.symbols[e_
                             .target
                             .data
                             .e_identifier()
@@ -1632,7 +1630,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 .original_name;
                             e2.right = p.maybe_keep_expr_symbol_name(
                                 e2.right,
-                                name.slice(),
+                                name,
                                 was_anonymous_named_expr,
                             );
                         }
@@ -1732,7 +1730,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let key_str = key.data.e_string().expect("infallible: variant checked");
                     // While E.rs has duplicate impls (E0034), reach the bytes directly
                     // — class-name keys are parser-produced (UTF-8, no rope).
-                    p.decorator_class_name = if !key_str.is_utf16 {
+                    p.decorator_class_name = if !key_str.is_utf16() {
                         Some(key_str.data.slice())
                     } else {
                         None
@@ -1781,7 +1779,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             .original_name;
                         property.initializer = Some(p.maybe_keep_expr_symbol_name(
                             property.initializer.expect("unreachable"),
-                            name.slice(),
+                            name,
                             was_anonymous_named_expr,
                         ));
                     }
@@ -1824,20 +1822,23 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // TODO: make this more like esbuild by emitting warnings that explain
         // why this import was not analyzed. (see esbuild 'unsupported-dynamic-import')
         if p.expr_can_be_removed_if_unused(&e_.options) {
+            let consumer = match (p.then_catch_chain.next_target, p.await_target) {
+                (Data::EImport(nt), _)
+                    if p.then_catch_chain.has_catch
+                        && core::ptr::eq(&raw const *e_, &raw const *nt) =>
+                {
+                    Consumer::CatchChain
+                }
+                (_, Some(Data::EImport(at))) if core::ptr::eq(&raw const *e_, &raw const *at) => {
+                    Consumer::Await
+                }
+                _ => Consumer::Other,
+            };
             let state = TransposeState {
-                is_await_target: matches!(
-                    p.await_target,
-                    Some(Data::EImport(at)) if core::ptr::eq(&raw const *e_, &raw const *at)
-                ),
-                is_then_catch_target: p.then_catch_chain.has_catch
-                    && matches!(
-                        p.then_catch_chain.next_target,
-                        Data::EImport(nt) if core::ptr::eq(&raw const *e_, &raw const *nt)
-                    ),
+                consumer,
                 import_options: e_.options,
                 loc: e.loc,
                 import_loader: e_.import_record_loader(),
-                ..Default::default()
             };
 
             p.should_fold_typescript_constant_expressions =
@@ -1894,10 +1895,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // https://github.com/tc39/ecma262/issues/2062.
                 if e_.optional_chain.is_none()
                     && target_was_identifier_before_visit
-                    && p.symbols[ident.ref_.inner_index() as usize]
-                        .original_name
-                        .slice()
-                        == b"eval"
+                    && p.symbols[ident.ref_.inner_index() as usize].original_name == b"eval"
                 {
                     e_.kind = E::CallKind::DirectEval;
 
@@ -1909,13 +1907,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         p.record_usage(p.exports_ref);
                     }
 
-                    // Walk `Scope.parent` (`Option<StoreRef<Scope>>`) via the safe
-                    // arena back-pointer.
-                    let mut scope_iter: Option<js_ast::StoreRef<js_ast::Scope>> =
-                        Some(p.current_scope);
-                    while let Some(mut scope) = scope_iter {
+                    if p.options.bundle {
+                        p.scope_contains_direct_eval
+                            .resize(p.visit_scope_count as usize, false);
+                    }
+                    for scope in p.outer_scopes.iter_mut().chain([&mut p.current_scope]) {
                         scope.contains_direct_eval = true;
-                        scope_iter = scope.parent;
+                        let index = scope.visit_span[0] as usize;
+                        if let Some(flag) = p.scope_contains_direct_eval.get_mut(index) {
+                            *flag = true;
+                        }
                     }
 
                     // TODO: Log a build note for this like esbuild does
@@ -2113,7 +2114,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             let visited_args = usize::from(
-                p.options.features.inject_jest_globals && p.visit_import_in_mock_path(&mut e_),
+                p.options.features.test_role.injects_globals()
+                    && p.visit_import_in_mock_path(&mut e_),
             );
             let mut arg_used_as = if p.has_import_meta && is_object_keys_call(&p.symbols, &e_) {
                 UsedAs::ObjectKeysArgument
@@ -2170,8 +2172,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if e_.args.len_u32() == 1 {
                 let first = e_.args.slice()[0];
                 let state = TransposeState {
-                    is_require_immediately_assigned_to_decl: used_as.is_initializer()
-                        && matches!(first.data, Data::EString(..)),
+                    consumer: match first.data {
+                        Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
+                        _ => Consumer::Other,
+                    },
                     loc: expr.loc,
                     ..Default::default()
                 };
@@ -2331,8 +2335,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let Ok(macro_result) = p.call_macro(macro_ref_data.import_record_id, expr, name)
                 else {
                     if p.log().msgs.len() == start_error_count {
-                        p.log()
-                            .add_error(Some(p.source), expr.loc, b"macro threw exception");
+                        p.log().add_error(
+                            Some(p.source),
+                            expr.loc,
+                            b"This macro threw an exception",
+                        );
                     }
                     return;
                 };
@@ -2357,16 +2364,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         {
             'try_record_hook: {
                 let original_name: &[u8] = match &e_.target.data {
-                    Data::EIdentifier(id) => p.symbols[id.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
-                    Data::EImportIdentifier(id) => p.symbols[id.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
-                    Data::ECommonjsExportIdentifier(id) => p.symbols
-                        [id.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
+                    Data::EIdentifier(id) => {
+                        p.symbols[id.ref_.inner_index() as usize].original_name
+                    }
+                    Data::EImportIdentifier(id) => {
+                        p.symbols[id.ref_.inner_index() as usize].original_name
+                    }
+                    Data::ECommonjsExportIdentifier(id) => {
+                        p.symbols[id.ref_.inner_index() as usize].original_name
+                    }
                     Data::EDot(dot) => dot.name.slice(),
                     _ => break 'try_record_hook,
                 };
@@ -2393,9 +2399,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     // Also check for `React.useState(...)`
                     if let Data::EDot(dot) = &e_.target.data {
                         if let Data::EImportIdentifier(id) = &dot.target.data {
-                            let name = p.symbols[id.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
+                            let name = p.symbols[id.ref_.inner_index() as usize].original_name;
                             break 'check_for_usestate name == b"React";
                         }
                     }
@@ -2420,7 +2424,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if e_.args.len_u32() == 1 {
             if let Some(dot) = e_.target.data.e_dot() {
                 if let Some(target_str) = dot.target.data.e_string() {
-                    if !target_str.is_utf16 && dot.name == b"charCodeAt" {
+                    if !target_str.is_utf16() && dot.name == b"charCodeAt" {
                         let str_ = target_str.data;
                         let arg1 = e_.args.at(0).unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
@@ -2512,7 +2516,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Use the underlying string data directly without allocation.
         // Feature flag names should be ASCII identifiers, so UTF-16 is unexpected.
         let flag_string = arg.data.e_string().expect("infallible: variant checked");
-        if flag_string.is_utf16 {
+        if flag_string.is_utf16() {
             p.log().add_error(
                 Some(p.source),
                 arg.loc,
@@ -2563,7 +2567,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let dupe: &'a mut [Stmt] = p.arena.alloc_slice_copy(e_.body.stmts.slice());
         let rc_candidate = p.enter_react_compiler_candidate(
             false,
-            p.current_scope().parent == Some(p.module_scope),
+            p.outer_scopes.len() == 1,
             e_.has_react_hooks_suppression,
             e_.args.slice(),
             e_.has_rest_arg,
@@ -2595,7 +2599,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             kind: crate::parser::StmtsKind::FnBody,
             ..Default::default()
         };
-        if rc_candidate.is_taken {
+        if let Some(taken) = rc_candidate.taken {
             let mut flags = bun_ast::flags::FUNCTION_NONE;
             if e_.is_async {
                 flags |= bun_ast::flags::Function::IsAsync;
@@ -2611,10 +2615,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 flags,
                 body_loc: e_.body.loc,
                 args_loc: e_.body.loc,
-                binding: rc_candidate.binding,
+                binding: taken.binding,
                 own_name: None,
-                in_react_hoc: rc_candidate.in_react_hoc,
-                is_top_level: rc_candidate.is_top_level,
+                in_react_hoc: taken.in_react_hoc,
+                is_top_level: taken.is_top_level,
             });
         }
         p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
@@ -2625,7 +2629,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             e_.is_async = result.flags.contains(bun_ast::flags::Function::IsAsync);
             e_.has_rest_arg = result.flags.contains(bun_ast::flags::Function::HasRestArg);
             e_.prefer_expr = false;
-            if let Some(b) = rc_candidate.binding {
+            if let Some(b) = rc_candidate.taken.and_then(|it| it.binding) {
                 p.record_usage(b);
             }
         }
@@ -2704,7 +2708,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // For function *expressions* the .function_args scope is pushed at the
         // `function` keyword loc, not at open_parens_loc. (s_function correctly
         // uses open_parens_loc.)
-        e_.func = p.visit_func(core::mem::take(&mut e_.func), expr.loc, true);
+        e_.func = p.visit_func(core::mem::take(&mut e_.func), expr.loc, Form::Expression);
 
         // Restore now so the stack-local pointer never escapes this frame.
         p.react_refresh.hook_ctx_storage = prev_hook_ctx;
@@ -2714,13 +2718,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.options.features.minify_syntax
             && p.options.bundle
             && !p.options.features.minify_keep_names
-            // SAFETY: current_scope is a live arena ptr while the parser exists.
-            && !p.current_scope().contains_direct_eval
+            && !p.current_scope.contains_direct_eval
             && e_.func.name.is_some()
             && !e_.func.name.unwrap().ref_.is_empty()
-            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize]
-                .use_count_estimate
-                == 0
+            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.func.name = None;
         }
@@ -2743,10 +2744,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if let Some(name) = e_.func.name {
             final_expr = p.keep_expr_symbol_name(
                 final_expr,
-                // SAFETY: original_name is arena-owned, valid for 'a.
-                p.symbols[name.ref_.inner_index() as usize]
-                    .original_name
-                    .slice(),
+                p.symbols[name.ref_.inner_index() as usize].original_name,
             );
             replaced = true;
         }
@@ -2769,7 +2767,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let decorator_name_from_context = p.decorator_class_name;
         p.decorator_class_name = None;
 
-        let _ = p.visit_class(expr.loc, &mut e_, Ref::NONE, true);
+        let _ = p.visit_class(expr.loc, &mut e_, Ref::NONE, Form::Expression);
 
         // Lower standard decorators for class expressions
         if e_.should_lower_standard_decorators {
@@ -2800,13 +2798,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.options.features.minify_syntax
             && p.options.bundle
             && !p.options.features.minify_keep_names
-            // SAFETY: current_scope is a live arena ptr while the parser exists.
-            && !p.current_scope().contains_direct_eval
+            && !p.current_scope.contains_direct_eval
             && e_.class_name.is_some()
             && !e_.class_name.unwrap().ref_.is_empty()
-            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize]
-                .use_count_estimate
-                == 0
+            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.class_name = None;
         }

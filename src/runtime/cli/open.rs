@@ -146,7 +146,7 @@ impl Editor {
 
         push_arg!(binary);
 
-        if self == Editor::Vscode && line.is_some() && !line.unwrap().is_empty() {
+        if self == Editor::Vscode && line.is_some_and(|line| !line.is_empty()) {
             push_arg!(b"--goto");
         }
 

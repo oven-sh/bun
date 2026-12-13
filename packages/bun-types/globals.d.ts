@@ -1555,6 +1555,54 @@ interface PromiseConstructor {
    * @returns A promise that resolves with the function's result
    */
   try<T, A extends any[] = []>(fn: (...args: A) => T | PromiseLike<T>, ...args: A): Promise<T>;
+
+  /**
+   * Wait for every value of an object, like `Promise.all` does for the elements of a list.
+   *
+   * The returned promise fulfills with a new object without a prototype. It holds each
+   * fulfilled value under the key of its promise, in the order of the keys. If a promise
+   * rejects, the returned promise rejects with that reason.
+   *
+   * Only own enumerable properties are read. Their keys can be strings or symbols.
+   *
+   * @example
+   * ```ts
+   * const { user, posts } = await Promise.allKeyed({
+   *   user: fetchUser(id),
+   *   posts: fetchPosts(id),
+   * });
+   * ```
+   *
+   * @param promises - An object whose values are promises or plain values
+   * @returns A promise of an object with the same keys and the fulfilled values
+   */
+  allKeyed<T extends object>(promises: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }>;
+
+  /**
+   * Wait until every value of an object has settled, like `Promise.allSettled` does for
+   * the elements of a list.
+   *
+   * The returned promise fulfills with a new object without a prototype. Under the key of
+   * each promise it holds `{ status: "fulfilled", value }` or `{ status: "rejected", reason }`.
+   * A rejection of one of the promises does not reject the returned promise.
+   *
+   * Only own enumerable properties are read. Their keys can be strings or symbols.
+   *
+   * @example
+   * ```ts
+   * const results = await Promise.allSettledKeyed({
+   *   user: fetchUser(id),
+   *   posts: fetchPosts(id),
+   * });
+   * if (results.posts.status === "rejected") console.error(results.posts.reason);
+   * ```
+   *
+   * @param promises - An object whose values are promises or plain values
+   * @returns A promise of an object with the same keys and the outcome of each value
+   */
+  allSettledKeyed<T extends object>(
+    promises: T,
+  ): Promise<{ -readonly [K in keyof T]: PromiseSettledResult<Awaited<T[K]>> }>;
 }
 
 interface Navigator {
@@ -2019,6 +2067,7 @@ declare var Response: Bun.__internal.UseLibDomIfAvailable<
      *
      * @param body Value to serialize with `JSON.stringify`
      * @param init Options for the response
+     * @throws {TypeError} If `JSON.stringify(body)` returns `undefined`, as it does for `undefined`, a symbol or a function
      * @link https://github.com/whatwg/fetch/issues/1389
      */
     json(body?: any, init?: ResponseInit | number): Response;
@@ -2173,6 +2222,10 @@ interface BunFetchRequestInit extends RequestInit {
    * `BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CLIENT` if set. Omit to use the
    * default (h2 is offered iff the flag is on). `"h2"`, `"h3"` and `"h1"`
    * are aliases.
+   *
+   * Without this option, a request the server refuses over HTTP/2 with
+   * `HTTP_1_1_REQUIRED` before sending a response is sent again over
+   * HTTP/1.1, unless its body is a stream.
    *
    * Requires `https`. Not part of the Fetch API specification.
    * @experimental

@@ -24,7 +24,7 @@ pub(crate) fn generate(
         find_react_component_export(result.bundle_v2, result.linker_graph)
     else {
         Output::err_generic(
-            "No component export found in <b>{}<r>",
+            bun_core::pretty_str!(stderr, "No component export found in <b>{}<r>"),
             (bun_core::fmt::quote(entry_point),),
         );
         Output::flush();

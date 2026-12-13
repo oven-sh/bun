@@ -14,12 +14,12 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_core::strings;
 use bun_ptr::RefPtr;
 
-use super::bun_test::{self};
+use super::bun_test::{self, Flavor};
 use super::diff_format::DiffFormatter;
 use super::execution::ExpectAssertions;
 use super::jest::Jest;
 use super::pretty_format::JestPrettyFormat;
-use super::snapshot::{Format as SnapshotFormat, Outcome as SnapshotOutcome};
+use super::snapshot::{Format as SnapshotFormat, InlineIndent, Outcome as SnapshotOutcome};
 use self::expect_deferred::{Asked, ExpectDeferred, MatcherCall, Pass, Question, Settled};
 use self::matcher::{EXPECTED, Matcher, NO_PARAMS, Verdict, fail, params};
 use self::snapshots::fail_outside_of_a_test;
@@ -66,7 +66,6 @@ pub(crate) fn make_formatter(global: &JSGlobalObject) -> ConsoleObject::Formatte
     let mut formatter = ConsoleObject::Formatter::new(global);
     formatter.quote_strings = true;
     formatter.dom_printer = Some(super::dom_format::print_in_message);
-    formatter.call_own_getters = true;
     formatter
 }
 
@@ -562,8 +561,7 @@ impl Drop for EarlierRejections<'_> {
 
 pub(crate) struct TrimResult<'a> {
     pub(crate) trimmed: &'a [u8],
-    pub(crate) start_indent: Option<&'a [u8]>,
-    pub(crate) end_indent: Option<&'a [u8]>,
+    pub(crate) indent: Option<InlineIndent<&'a [u8]>>,
 }
 
 impl Expect {
@@ -682,7 +680,7 @@ impl Expect {
         let mut src = str_in;
         let trimmed_buf_len = trimmed_buf.len();
         let mut dst_idx: usize = 0;
-        let give_up_1 = TrimResult { trimmed: str_in, start_indent: None, end_indent: None };
+        let give_up_1 = TrimResult { trimmed: str_in, indent: None };
         // if the line is all whitespace, trim fully
         // the first line containing a character determines the max trim count
 
@@ -701,7 +699,7 @@ impl Expect {
         let indent_str = &src[..indent_len];
         macro_rules! give_up_2 {
             () => {
-                TrimResult { trimmed: str_in, start_indent: Some(indent_str), end_indent: Some(indent_str) }
+                TrimResult { trimmed: str_in, indent: Some(InlineIndent { start: indent_str, end: indent_str }) }
             };
         }
         if indent_len == 0 { return give_up_2!(); } // no indent to trim; save time
@@ -765,8 +763,7 @@ impl Expect {
         TrimResult {
             trimmed: &trimmed_buf[..trimmed_buf_len - (trimmed_buf_len - dst_idx)],
             // equivalent to trimmed_buf[0 .. trimmed_buf.len - dst.len]; with index tracking dst.len == trimmed_buf_len - dst_idx
-            start_indent: Some(indent_str),
-            end_indent: Some(&str_in[end_indent..]),
+            indent: Some(InlineIndent { start: indent_str, end: &str_in[end_indent..] }),
         }
     }
 
@@ -778,8 +775,8 @@ impl Expect {
         let update = runner.with_snapshots(|snapshots| snapshots.update_snapshots);
 
         // An inline snapshot has no file header naming its format, so go by the module the test was registered through.
-        let is_vitest = this.is_vitest();
-        let format = if is_vitest { SnapshotFormat::Vitest } else { SnapshotFormat::Bun };
+        let flavor = if this.is_vitest() { Flavor::Vitest } else { Flavor::Jest };
+        let format = if flavor == Flavor::Vitest { SnapshotFormat::Vitest } else { SnapshotFormat::Bun };
         let mut pretty_value: Vec<u8> = Vec::new();
         let value = Self::value_to_snapshot(global_this, received, format)?;
         let (shown, same_as_older_bun) = Self::match_and_fmt_snapshot(m, value, property_matchers, &mut pretty_value, format)?;
@@ -793,8 +790,7 @@ impl Expect {
             }
         }
 
-        let mut start_indent: Option<Box<[u8]>> = None;
-        let mut end_indent: Option<Box<[u8]>> = None;
+        let mut indent: Option<InlineIndent<Box<[u8]>>> = None;
         if let Some(saved_value) = result {
             let mut buf = vec![0u8; saved_value.len()];
             let trim_res = Self::trim_leading_whitespace_for_inline_snapshot(saved_value, &mut buf);
@@ -804,16 +800,17 @@ impl Expect {
                 return m.pass();
             } else if update {
                 runner.with_snapshots(|snapshots| snapshots.passed += 1);
-                start_indent = trim_res.start_indent.map(Box::<[u8]>::from);
-                end_indent = trim_res.end_indent.map(Box::<[u8]>::from);
+                indent = trim_res.indent.map(|InlineIndent { start, end }| InlineIndent { start: start.into(), end: end.into() });
             } else if Self::was_written_by_another(
                 // Jest and Vitest print a plain value identically, so trying one covers both.
-                match (received, is_vitest) {
-                    (Received::Value(_), true) => &[],
-                    (Received::Value(_), false) | (Received::Thrown(_), true) => &[SnapshotFormat::Jest],
-                    (Received::Thrown(_), false) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
+                match (received, flavor) {
+                    (Received::Value(_), Flavor::Vitest) => &[],
+                    (Received::Value(_), Flavor::Jest) | (Received::Thrown(_), Flavor::Vitest) => {
+                        &[SnapshotFormat::Jest]
+                    }
+                    (Received::Thrown(_), Flavor::Jest) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
                 },
-                !same_as_older_bun || property_matchers.is_some(),
+                same_as_older_bun,
                 global_this,
                 received,
                 shown,
@@ -858,9 +855,8 @@ impl Expect {
             has_matchers: property_matchers.is_some(),
             is_added: result.is_none(),
             kind: m.name.as_bytes(),
-            start_indent,
-            end_indent,
-            is_in_vitest_test: is_vitest,
+            indent,
+            flavor,
         };
         runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write))?;
         m.pass()
@@ -870,13 +866,14 @@ impl Expect {
     #[optimize(size)]
     fn was_written_by_another(
         formats: &[SnapshotFormat],
-        or_older_bun: bool,
+        same_as_older_bun: bool,
         global_this: &JSGlobalObject,
         received: Received,
         with_matchers: JSValue,
         property_matchers: Option<JSValue>,
         saved: &[u8],
     ) -> JsResult<bool> {
+        let or_older_bun = !same_as_older_bun || property_matchers.is_some();
         for format in or_older_bun.then_some(None).into_iter().chain(formats.iter().copied().map(Some)) {
             let is_it = (|| {
                 let value = Self::value_to_snapshot(global_this, received, format.unwrap_or(SnapshotFormat::Bun))?;
@@ -949,7 +946,7 @@ impl Expect {
                 if runner.with_snapshots(|snapshots| snapshots.may_hold_entries_of_bun())
                     && Self::was_written_by_another(
                         &[],
-                        !same_as_older_bun || property_matchers.is_some(),
+                        same_as_older_bun,
                         global_this,
                         received,
                         shown,
@@ -2128,7 +2125,7 @@ impl ExpectMatcherUtils {
 
         if let Some(color) = color_or_null {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(Output::pretty_fmt::<true>(color).as_ref());
+                let _ = mutable_string.write_all(color.as_bytes());
             }
         }
 
@@ -2143,7 +2140,7 @@ impl ExpectMatcherUtils {
 
         if color_or_null.is_some() {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(Output::pretty_fmt::<true>("<r>").as_ref());
+                let _ = mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             }
         }
 
@@ -2157,12 +2154,12 @@ impl ExpectMatcherUtils {
 
     #[optimize(size)]
     pub(crate) fn print_expected(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::print_value(cx.global(), value.to_js(), Some("<green>"))
+        Self::print_value(cx.global(), value.to_js(), Some(bun_core::pretty_fmt!("<green>", true)))
     }
 
     #[optimize(size)]
     pub(crate) fn print_received(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::print_value(cx.global(), value.to_js(), Some("<red>"))
+        Self::print_value(cx.global(), value.to_js(), Some(bun_core::pretty_fmt!("<red>", true)))
     }
 
     #[optimize(size)]

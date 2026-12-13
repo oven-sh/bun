@@ -583,18 +583,21 @@ impl Lockfile {
     pub fn load_from_cwd<const ATTEMPT_LOADING_FROM_OTHER_LOCKFILE: bool>(
         &mut self,
         manager: Option<&mut PackageManager>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> LoadResult {
-        self.load_from_dir::<ATTEMPT_LOADING_FROM_OTHER_LOCKFILE>(Fd::cwd(), manager, log)
+        let cwd = FileSystem::get().top_level_dir();
+        self.load_from_dir::<ATTEMPT_LOADING_FROM_OTHER_LOCKFILE>(Fd::cwd(), cwd, manager, log)
     }
 
     pub fn load_from_dir<const ATTEMPT_LOADING_FROM_OTHER_LOCKFILE: bool>(
         &mut self,
         dir: Fd,
+        dir_path: &[u8],
         manager: Option<&mut PackageManager>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> LoadResult {
-        let result = self.read_from_dir(ATTEMPT_LOADING_FROM_OTHER_LOCKFILE, dir, manager, log);
+        let attempt_other = ATTEMPT_LOADING_FROM_OTHER_LOCKFILE;
+        let result = self.read_from_dir(attempt_other, dir, dir_path, manager, log);
         if matches!(result, LoadResult::Ok(_)) {
             self.convert_windows_paths(dir).unwrap_or_oom();
             self.rebase_folder_dependencies().unwrap_or_oom();
@@ -608,8 +611,9 @@ impl Lockfile {
         &mut self,
         attempt_loading_from_other_lockfile: bool,
         dir: Fd,
+        dir_path: &[u8],
         manager: Option<&mut PackageManager>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> LoadResult {
         debug_assert!(Fs::INSTANCE_LOADED.load(core::sync::atomic::Ordering::Relaxed));
 
@@ -628,7 +632,7 @@ impl Lockfile {
         }
         let Some((file, lockfile_format)) = opened else {
             if attempt_loading_from_other_lockfile && let Some(pm) = manager {
-                return migration::detect_and_load_other_lockfile(self, dir, pm, log);
+                return migration::detect_and_load_other_lockfile(self, dir, dir_path, pm, log);
             }
             return LoadResult::NotFound;
         };
@@ -675,7 +679,7 @@ impl Lockfile {
         &mut self,
         pm: Option<&PackageManager>,
         buf: Vec<u8>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> LoadResult {
         let mut stream = Stream::new(buf);
 
@@ -907,12 +911,12 @@ impl Lockfile {
         if pkg_id == invalid_package_id {
             return false;
         }
-        let is_root =
-            self.packages.items_resolution()[pkg_id as usize].tag == crate::resolution::Tag::Root;
-        let hash = self.packages.items_name_hash()[pkg_id as usize];
-        let name =
-            self.packages.items_name()[pkg_id as usize].slice(self.buffers.string_bytes.as_slice());
-        targets.iter().any(|t| t.matches(is_root, hash, name))
+        let importer = crate::package_manager::Importer::new(
+            self.packages.items_resolution()[pkg_id as usize].tag,
+            self.packages.items_name_hash()[pkg_id as usize],
+            self.packages.items_name()[pkg_id as usize].slice(self.buffers.string_bytes.as_slice()),
+        );
+        targets.iter().any(|t| t.matches(importer))
     }
 
     /// Is this a direct dependency of any workspace (including workspace root)?
@@ -1316,7 +1320,7 @@ impl Lockfile {
         &mut self,
         manager: &mut PackageManager,
         updates: &mut [UpdateRequest],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         log_level: LogLevel,
     ) -> Result<Box<Lockfile>, BunError> {
         let old: &mut Lockfile = self;
@@ -1370,7 +1374,7 @@ impl Lockfile {
             mapping: &mut package_id_mapping,
             clone_queue: PendingResolutions::new(),
             weak_peers: PendingResolutions::new(),
-            log: &mut *log,
+            log,
             old_preinstall_state,
             manager: &mut *manager,
         };
@@ -1462,8 +1466,8 @@ impl Lockfile {
             );
         }
 
-        if log_level.is_verbose() {
-            clean_verbose_report_cold(old, &new, timer.as_ref());
+        if let Some(timer) = &timer {
+            clean_verbose_report_cold(old, &new, timer);
         }
 
         Ok(new)
@@ -1485,13 +1489,12 @@ fn clean_verbose_timer_start() -> Result<Timer, BunError> {
 
 #[cold]
 #[inline(never)]
-fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: Option<&Timer>) {
+fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: &Timer) {
     bun_core::pretty_errorln!(
         "Clean lockfile: {} packages -> {} packages in {}\n",
         old.packages.len(),
         new.packages.len(),
-        // SAFETY: only entered when `log_level.is_verbose()`, which set `timer = Some(..)`.
-        bun_core::fmt::fmt_duration_one_decimal(timer.unwrap().read()),
+        bun_core::fmt::fmt_duration_one_decimal(timer.read()),
     );
 }
 
@@ -1562,7 +1565,7 @@ pub struct Cloner<'a> {
     pub lockfile: &'a mut Lockfile,
     pub(crate) old: &'a mut Lockfile,
     pub(crate) mapping: &'a mut [PackageID],
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     pub(crate) old_preinstall_state: Vec<Install::PreinstallState>,
     pub(crate) manager: &'a mut PackageManager,
 }
@@ -1646,18 +1649,16 @@ impl<'a> Cloner<'a> {
 impl Lockfile {
     /// Hoists again for as long as a pass binds or rebinds a peer. The result is then the same as
     /// after a reload of the lockfile, where those peers are bound before the first pass.
-    pub(crate) fn resolve(&mut self, log: &mut bun_ast::Log) -> Result<(), tree::SubtreeError> {
+    pub(crate) fn resolve(&mut self, log: &bun_ast::Log) -> Result<(), tree::SubtreeError> {
         const METHOD: tree::BuilderMethod = tree::BuilderMethod::Resolvable;
-        while (self.hoist::<METHOD>(log, None, true, &[], None, tree::Layout::Locked)?)
-            .late_bound_peer
-        {}
+        while (self.hoist::<METHOD>(log, None, tree::Layout::Locked)?).late_bound_peer {}
         TextLockfile::rebind_peers_to_printed_packages(self)?;
         Ok(())
     }
 
     pub(crate) fn filter(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         manager: &mut PackageManager,
         install_root_dependencies: bool,
         workspace_filters: &[WorkspaceFilter],
@@ -1665,24 +1666,23 @@ impl Lockfile {
     ) -> Result<tree::Hoisted, tree::SubtreeError> {
         self.hoist::<{ tree::BuilderMethod::Filter }>(
             log,
-            Some(manager),
-            install_root_dependencies,
-            workspace_filters,
-            packages_to_install,
+            Some(tree::InstallFilter {
+                manager,
+                workspace_filters,
+                install_root_dependencies,
+                packages_to_install,
+            }),
             tree::Layout::Locked,
         )
     }
 
     /// Sets `buffers.trees`/`hoisted_dependencies`.
-    /// `Filter` without a `manager` gives the install tree for every dependency type, workspace and
+    /// `Filter` without a `filter` gives the install tree for every dependency type, workspace and
     /// platform.
     pub(crate) fn hoist<const METHOD: tree::BuilderMethod>(
         &mut self,
-        log: &mut bun_ast::Log,
-        manager: Option<&PackageManager>,
-        install_root_dependencies: bool,
-        workspace_filters: &[WorkspaceFilter],
-        packages_to_install: Option<&[PackageID]>,
+        log: &bun_ast::Log,
+        filter: Option<tree::InstallFilter<'_>>,
         layout: tree::Layout,
     ) -> Result<tree::Hoisted, tree::SubtreeError> {
         // Only the install applies the barrier, so the saved tree does not depend on it.
@@ -1702,10 +1702,7 @@ impl Lockfile {
             dependencies: self.buffers.dependencies.as_slice(),
             log,
             lockfile: lockfile_ref,
-            manager,
-            install_root_dependencies,
-            workspace_filters,
-            packages_to_install,
+            filter,
             pending_peers: Default::default(),
             late_bound_peer: false,
             bundle_placed: false,
@@ -1722,7 +1719,7 @@ impl Lockfile {
             contested: Default::default(),
             contested_rows: Default::default(),
             kept: None,
-            older_layout: layout == tree::Layout::Older,
+            layout,
             places: Vec::new(),
             linked: Default::default(),
         };
@@ -1820,7 +1817,8 @@ impl Lockfile {
         let options = &manager.options;
         let manifests = &mut manager.manifests;
         let len = self.packages.len();
-        let mut added_by_extensions: Vec<(PackageID, PackageNameHash, bool)> = Vec::new();
+        let mut added_by_extensions: Vec<(PackageID, PackageNameHash, package_extensions::Kind)> =
+            Vec::new();
 
         let self::package::PackageColumnsMut {
             name: pkg_names,
@@ -1844,12 +1842,11 @@ impl Lockfile {
             }
             let pkg_name_str = pkg_name.slice(self.buffers.string_bytes.as_slice());
             let scope = options.scope_for_package_name(pkg_name_str);
-            let Some(manifest) = manifests.by_name_hash_allow_expired(
+            let Some((manifest, _)) = manifests.by_name_hash_allow_expired(
                 cache_ctx,
                 scope,
                 pkg_name_str,
                 pkg_name_hash,
-                Some(&mut false),
                 false,
             ) else {
                 continue;
@@ -1888,20 +1885,18 @@ impl Lockfile {
             // pnpm-lock.yaml mixes the dependencies that `packageExtensions` added in with the
             // package's own. Anything the manifest doesn't declare came from an extension.
             let extensions = &self.package_extensions;
-            for (name_hash, is_peer) in
-                extensions.dependencies_added_to(pkg_name_hash, npm_ver, buf)
-            {
-                let groups = if is_peer {
-                    [pkg.package.peer_dependencies; 2]
-                } else {
+            for (name_hash, kind) in extensions.dependencies_added_to(pkg_name_hash, npm_ver, buf) {
+                let groups = if kind == package_extensions::Kind::Dependency {
                     [pkg.package.dependencies, pkg.package.optional_dependencies]
+                } else {
+                    [pkg.package.peer_dependencies; 2]
                 };
                 let declares = groups.iter().any(|group| {
                     (group.name.get(&manifest.external_strings).iter())
                         .any(|name| name.hash == name_hash)
                 });
                 if !declares {
-                    added_by_extensions.push((i as PackageID, name_hash, is_peer));
+                    added_by_extensions.push((i as PackageID, name_hash, kind));
                 }
             }
 
@@ -1937,7 +1932,7 @@ impl Lockfile {
                 pkg_meta.integrity = pkg.package.integrity;
             }
         }
-        self.record_migrated_package_extensions(manager.log_mut(), &added_by_extensions)
+        self.record_migrated_package_extensions(manager.log, &added_by_extensions)
     }
 }
 
@@ -1959,7 +1954,7 @@ pub mod printer {
 
 impl<'a> Printer<'a> {
     #[cold]
-    pub fn print(log: &mut bun_ast::Log, input_lockfile_path: &[u8]) -> Result<(), BunError> {
+    pub fn print(log: &bun_ast::Log, input_lockfile_path: &[u8]) -> Result<(), BunError> {
         let lockfile_path = if bun_paths::is_absolute(input_lockfile_path) {
             Path::from(input_lockfile_path)
         } else {
@@ -2002,7 +1997,7 @@ impl<'a> Printer<'a> {
             }
             crate::lockfile::LoadResult::NotFound => {
                 bun_core::pretty_errorln!(
-                    "<r><red>lockfile not found:<r> {}",
+                    "<r><red>error<r>: lockfile not found: {}",
                     bun_core::fmt::QuotedFormatter {
                         text: &lockfile_path
                     },
@@ -3616,7 +3611,7 @@ impl Lockfile {
     pub fn read_trusted_dependencies_from_manifests(
         &mut self,
         manifests: &mut crate::package_manager::WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Result<Option<TrustedDependenciesSet>, BunError> {
         let bump = bun_alloc::Arena::new();
         let mut trusted: Option<TrustedDependenciesSet> = None;

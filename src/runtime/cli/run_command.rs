@@ -14,7 +14,9 @@ use bun_core::{self as core, Global, Output, ZStr};
 use bun_core::{pretty, pretty_errorln, prettyln};
 use bun_dotenv as DotEnv;
 use bun_jsc::js_promise::Status as PromiseStatus;
-use bun_jsc::virtual_machine::{InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine};
+use bun_jsc::virtual_machine::{
+    ErrorOrigin, InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine, VmThread,
+};
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
 use bun_options_types::schema::api;
@@ -49,13 +51,20 @@ impl NpmArgs {
 /// behavior.
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCfg {
-    pub(crate) bin_dirs_only: bool,
+    pub(crate) invocation: Invocation,
     pub(crate) log_errors: bool,
-    pub(crate) allow_fast_run_for_extensions: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    /// `bun <target>`: a file with a known extension comes before a script, and `$PATH` is not searched.
+    Bare,
+    /// `bun run <target>`
+    Run,
 }
 
 /// Per-caller knobs for [`RunCommand::configure_env_for_run`] and
-/// [`RunCommand::configure_env_for_run_without_linker`].
+/// [`RunCommand::configure_env_for_run_without_tsconfig`].
 #[derive(Clone, Copy)]
 pub(crate) struct ConfigureEnvOptions {
     /// Report a current directory that cannot be read on stderr. When `false`
@@ -342,7 +351,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 Err(err) => {
                     if !silent {
                         pretty_errorln!(
-                            "<r><red>error<r>: Failed to run script <b>{}<r> due to error <b>{}<r>",
+                            "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
                             bstr::BStr::new(name),
                             bstr::BStr::new(err.name()),
                         );
@@ -419,7 +428,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Err(err) => {
                 if !silent {
                     pretty_errorln!(
-                        "<r><red>error<r>: Failed to run script <b>{}<r> due to error <b>{}<r>",
+                        "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
                         bstr::BStr::new(name),
                         bstr::BStr::new(err.name()),
                     );
@@ -430,7 +439,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Ok(Err(err)) => {
                 if !silent {
                     pretty_errorln!(
-                        "<r><red>error<r>: Failed to run script <b>{}<r> due to error:\n{}",
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
                         bstr::BStr::new(name),
                         err,
                     );
@@ -510,7 +519,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             SpawnStatus::Err(ref err) => {
                 if !silent {
                     pretty_errorln!(
-                        "<r><red>error<r>: Failed to run script <b>{}<r> due to error:\n{}",
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
                         bstr::BStr::new(name),
                         err,
                     );
@@ -527,7 +536,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     }
 
     /// Puts a `Transpiler` in `this_transpiler`, primes its resolver/env, reads the
-    /// top-level `DirInfo`, configures the bundler linker / JSX runtime, and
+    /// top-level `DirInfo`, configures the JSX runtime, and
     /// seeds the `npm_*` env vars.
     ///
     /// Returns the initialized `Transpiler` and a `DirInfo` borrowed from the
@@ -536,9 +545,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     /// Hot-path note: the common `bun run <package.json script>` case never
     /// transpiles anything through this `Transpiler` (it shells out / boots a
     /// fresh VM with its own transpiler), so it should call
-    /// [`Self::configure_env_for_run_without_linker`] instead — that skips the
-    /// `configure_linker()` + `load_tsconfig_json` work, which is the single
-    /// largest block of bundler/linker code otherwise faulted in by `bun run`.
+    /// [`Self::configure_env_for_run_without_tsconfig`] instead.
     pub(crate) fn configure_env_for_run<'t>(
         ctx: &mut ContextData,
         this_transpiler: &'t mut Option<Transpiler<'static>>,
@@ -549,10 +556,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     }
 
     /// Like [`Self::configure_env_for_run`] but does **not** construct the
-    /// bundler linker or enable `load_tsconfig_json` — for callers that only
+    /// JSX options or enable `load_tsconfig_json` — for callers that only
     /// use the returned `Transpiler` for module resolution / env / `$PATH`
     /// lookup (the `bun run <script>` dispatch path), never for transpiling.
-    pub(crate) fn configure_env_for_run_without_linker<'t>(
+    pub(crate) fn configure_env_for_run_without_tsconfig<'t>(
         ctx: &mut ContextData,
         this_transpiler: &'t mut Option<Transpiler<'static>>,
         env: Option<*mut DotEnv::Loader>,
@@ -561,19 +568,18 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         Self::configure_env_for_run_impl(ctx, this_transpiler, env, opts, false)
     }
 
-    /// `configure_linker()` + `load_tsconfig_json` setup, factored into a
-    /// `#[cold]` callee so the bundler-linker/JSX-runtime code it pulls in does
+    /// A `#[cold]` callee so the JSX-runtime code it pulls in does
     /// not share `.text` pages with the hot `bun run <script>` dispatch path.
     #[cold]
     #[inline(never)]
     #[cfg_attr(
         any(target_os = "linux", target_os = "android"),
-        unsafe(link_section = ".text.unlikely.configure_run_transpiler_linker")
+        unsafe(link_section = ".text.unlikely.configure_run_transpiler_tsconfig")
     )]
-    fn configure_run_transpiler_linker(this_transpiler: &mut Transpiler<'static>) {
+    fn configure_run_transpiler_tsconfig(this_transpiler: &mut Transpiler<'static>) {
         this_transpiler.resolver.opts.load_tsconfig_json = true;
         this_transpiler.options.load_tsconfig_json = true;
-        this_transpiler.configure_linker();
+        this_transpiler.configure_from_tsconfig();
     }
 
     fn configure_env_for_run_impl<'t>(
@@ -581,7 +587,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         this_transpiler: &'t mut Option<Transpiler<'static>>,
         env: Option<*mut DotEnv::Loader>,
         opts: ConfigureEnvOptions,
-        with_linker: bool,
+        with_tsconfig: bool,
     ) -> crate::Result<(&'t mut Transpiler<'static>, bun_resolver::DirInfoRef)> {
         let args = ctx.args.clone();
         let env_is_none = env.is_none();
@@ -601,13 +607,12 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         this_transpiler.options.global_cache = ctx.debug.global_cache;
         this_transpiler.resolver.opts.global_cache = ctx.debug.global_cache;
 
-        // Bundler-linker + JSX-runtime config: only callers that actually
-        // transpile through this `Transpiler` need it. `configure_linker`'s
+        // Only callers that transpile through this `Transpiler` need it. The
         // auto-JSX step reads the cwd `DirInfo` (and, with `load_tsconfig_json`
         // on, its `tsconfig.json`) — keep it ahead of the `read_dir_info` below
         // so that read populates/uses the same cache entry.
-        if with_linker {
-            Self::configure_run_transpiler_linker(this_transpiler);
+        if with_tsconfig {
+            Self::configure_run_transpiler_tsconfig(this_transpiler);
         }
 
         let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
@@ -617,23 +622,20 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                     if !opts.log_errors {
                         return Err(crate::Error::CouldntReadCurrentDirectory);
                     }
-                    // SAFETY: `ctx.log` set in `create_context_data` (single-
-                    // threaded CLI startup), process-lifetime.
-                    let _ = unsafe { ctx.log() }.print(Output::error_writer());
+                    let _ = ctx.log.print(Output::error_writer());
                     pretty_errorln!(
-                        "<r><red>error<r><d>:<r> <b>{}<r> loading directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not read the directory {}: <b>{}<r>",
                         bun_core::fmt::QuotedFormatter {
                             text: top_level_dir
                         },
+                        bstr::BStr::new(err.name()),
                     );
                     Output::flush();
                     return Err(err.into());
                 }
                 Ok(None) => {
-                    // SAFETY: see `Err` arm above.
-                    let _ = unsafe { ctx.log() }.print(Output::error_writer());
-                    pretty_errorln!("error loading current directory");
+                    let _ = ctx.log.print(Output::error_writer());
+                    pretty_errorln!("<r><red>error<r><d>:<r> could not read the current directory");
                     Output::flush();
                     return Err(crate::Error::CouldntReadCurrentDirectory);
                 }
@@ -742,7 +744,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let more = arguments.iter().map(|it| &it[..]).filter(is_page);
         let more = more.filter(|_| is_page(&path)).map(EntryPoint::file);
         let entry_points: Vec<EntryPoint> = std::iter::once(main).chain(more).collect();
-        check_before(&entry_points, before_read)
+        check_before(&ctx.args, &entry_points, before_read)
     }
 
     /// What the module loader loads the main module at `path` with, where `boot` is given `loader`.
@@ -856,7 +858,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 {
                     continue;
                 }
-                bun_http::async_http::preconnect(url_str.into());
+                bun_http::async_http::preconnect(url_str.into(), None);
             }
         })
     }
@@ -876,7 +878,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     ) -> crate::Result<crate::shell::ExitCode> {
         // Dummy transpiler so we can load .env.
         let mut args = ctx.args.clone();
-        args.write = Some(false);
         args.target = Some(api::Target::Bun);
         let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
         bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
@@ -930,7 +931,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 crate::cli::run_compiled::NonFileTarget::ShellScript(entry_path),
             );
             // It has no entry point to start from, like a script of a package.json.
-            if ctx.runtime_options.check && !crate::cli::check_command::check_project_before(None) {
+            if ctx.runtime_options.check
+                && !crate::cli::check_command::check_project_before(&ctx.args, None)
+            {
                 Global::exit(1);
             }
             let exit_code = Self::boot_bun_shell(ctx, entry_path)?;
@@ -994,7 +997,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             smol: ctx.runtime_options.smol,
             mini_mode: ctx.runtime_options.smol,
             eval_mode: ctx.runtime_options.eval.eval_and_print,
-            is_main_thread: true,
+            thread: VmThread::Main,
             graph: crate::cli::run_compiled::graph(),
             ..Default::default()
         };
@@ -1042,10 +1045,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let escaped_period = escape_for_js_string(&ctx.runtime_options.cron_period);
             let cron_script = format!(
                 "const mod = await import(\"{path}\");\n\
-                 const scheduled = (mod.default || mod).scheduled;\n\
-                 if (typeof scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
+                 const handler = mod.default || mod;\n\
+                 if (typeof handler.scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
                  const controller = {{ cron: \"{period}\", type: \"scheduled\", scheduledTime: Date.now() }};\n\
-                 await scheduled(controller);\n",
+                 await handler.scheduled(controller);\n",
                 path = bstr::BStr::new(&escaped_path),
                 period = bstr::BStr::new(&escaped_period),
             );
@@ -1078,10 +1081,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
         Self::set_time_zone_from_env(vm);
 
-        // SAFETY: `vm.log` set in `init`; `b.env` is the long-lived
-        // `DotEnv::Loader` allocated/retained for the VM (never null after
-        // `Transpiler::init`).
-        bun_http::async_http::load_env(unsafe { vm.log.get().unwrap().as_mut() }, vm.env_loader());
+        bun_http::async_http::load_env(vm.log, vm.env_loader());
 
         vm.load_extra_env();
         bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -1181,7 +1181,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
             graph: Some(graph),
-            is_main_thread: true,
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is
@@ -1213,7 +1212,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
             b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
 
-            crate::run_main::apply_standalone_runtime_flags(b, graph);
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
 
             b.configure_defines().is_ok()
         });
@@ -1225,10 +1224,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             Self::set_time_zone_from_env(vm);
         }
 
-        // SAFETY: `vm.log` set in `init`; `b.env` is the long-lived
-        // `DotEnv::Loader` allocated/retained for the VM (never null after
-        // `Transpiler::init`).
-        bun_http::async_http::load_env(unsafe { vm.log.get().unwrap().as_mut() }, vm.env_loader());
+        bun_http::async_http::load_env(vm.log, vm.env_loader());
 
         vm.load_extra_env();
         bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -1477,7 +1473,9 @@ impl Run<'_> {
         let has_type_errors = match unchecked {
             None => false,
             Some(Unchecked::Main(loader)) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 let main = (vm.main()).expect("a file entry point has a path");
                 let has_type_errors = !RunCommand::check_main(ctx, main, loader, vm.argv, watching);
                 if has_type_errors {
@@ -1487,8 +1485,10 @@ impl Run<'_> {
                 has_type_errors
             }
             Some(Unchecked::Project) => {
-                let watching = crate::cli::check_command::watching(vm);
-                !crate::cli::check_command::check_project_before(watching)
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
+                !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
         let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
@@ -1500,8 +1500,12 @@ impl Run<'_> {
                     // A CJS entry runs synchronously in Node, so its top-level
                     // throw is an uncaughtException; only an ESM entry
                     // rejection reports origin "unhandledRejection".
-                    let is_rejection = !vm.entry_point_is_commonjs();
-                    let handled = vm.uncaught_exception(global, result, is_rejection);
+                    let origin = if vm.entry_point_is_commonjs() {
+                        ErrorOrigin::UncaughtException
+                    } else {
+                        ErrorOrigin::UnhandledRejection
+                    };
+                    let handled = vm.uncaught_exception(global, result, origin);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -1520,9 +1524,9 @@ impl Run<'_> {
 
                 let _ = promise.result(vm.jsc_vm());
 
-                if log_has_msgs(vm) {
+                if !vm.log.msgs.is_empty() {
                     dump_build_error(vm);
-                    log_clear_msgs(vm);
+                    vm.log.msgs.clear();
                 }
             }
             Some(Err(err)) => entry_point_load_failed(vm, &err.into()),
@@ -1614,7 +1618,7 @@ impl Run<'_> {
             vm.on_before_exit();
         }
 
-        if log_has_msgs(vm) {
+        if !vm.log.msgs.is_empty() {
             dump_build_error(vm);
             Output::flush();
         }
@@ -1633,7 +1637,7 @@ impl Run<'_> {
         }
 
         // These create undefined references to externally-defined C symbols
-        // (uv_* stubs, v8:: shims) so the linker pulls those archive
+        // (uv_* polyfills, v8:: shims) so the linker pulls those archive
         // members from libbun.a in CI's split link-only mode and keeps them
         // through `--gc-sections`. Without them, dlopen'd NAPI modules see
         // `undefined symbol: uv_*` instead of the friendly crash message.
@@ -1644,26 +1648,7 @@ impl Run<'_> {
             ReturnDefault,
             crate::napi::fix_dead_code_elimination
         );
-        bun_crash_handler::fix_dead_code_elimination();
         vm.global_exit();
-    }
-}
-
-#[inline]
-fn log_has_msgs(vm: &VirtualMachine) -> bool {
-    match vm.log.get() {
-        // SAFETY: `vm.log` is a process-lifetime `&mut Log` written once in
-        // `VirtualMachine::init`; never freed, single-threaded CLI.
-        Some(p) => unsafe { !(*p.as_ptr()).msgs.is_empty() },
-        None => false,
-    }
-}
-
-#[inline]
-fn log_clear_msgs(vm: &VirtualMachine) {
-    if let Some(p) = vm.log.get() {
-        // SAFETY: see `log_has_msgs`.
-        unsafe { (*p.as_ptr()).msgs.clear() };
     }
 }
 
@@ -1675,11 +1660,7 @@ fn log_clear_msgs(vm: &VirtualMachine) {
 )]
 fn dump_build_error(vm: &VirtualMachine) {
     Output::flush();
-    if let Some(log) = vm.log.get() {
-        // SAFETY: `vm.log` set in `init`; single-threaded CLI.
-        let log = unsafe { &mut *log.as_ptr() };
-        let _ = log.print(Output::error_writer_buffered());
-    }
+    let _ = vm.log.print(Output::error_writer_buffered());
     Output::flush();
 }
 
@@ -1713,12 +1694,12 @@ fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
     unsafe(link_section = ".text.unlikely.entry_point_load_failed")
 )]
 fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
-    if log_has_msgs(vm) {
+    if !vm.log.msgs.is_empty() {
         dump_build_error(vm);
-        log_clear_msgs(vm);
+        vm.log.msgs.clear();
     } else {
         pretty_errorln!(
-            "Error occurred loading entry point: {}",
+            "<r><red>error<r><d>:<r> could not load the entry point: {}",
             bstr::BStr::new(err.name()),
         );
         Output::flush();
@@ -1778,12 +1759,10 @@ impl RunCommand {
         unsafe(link_section = ".text.unlikely.boot_failed_exit")
     )]
     fn boot_failed_exit(ctx: &mut ContextData, display_name: &[u8], err: &crate::Error) -> ! {
-        // SAFETY: `ctx.log` was set in `create_context_data` (single-threaded
-        // CLI startup) and is process-lifetime.
-        let _ = unsafe { ctx.log() }.print(Output::error_writer());
+        let _ = ctx.log.print(Output::error_writer());
 
         pretty_errorln!(
-            "<r><red>error<r>: Failed to run <b>{}<r> due to error <b>{}<r>",
+            "<r><red>error<r>: Failed to run <b>{}<r>: <b>{}<r>",
             bstr::BStr::new(display_name),
             bstr::BStr::new(err.name()),
         );
@@ -2025,7 +2004,7 @@ impl RunCommand {
     fn run_binary_generic_error(executable: &[u8], silent: bool, err: &sys::Error) -> ! {
         if !silent {
             pretty_errorln!(
-                "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to:\n{}",
+                "<r><red>error<r>: Failed to run \"<b>{}<r>\":\n{}",
                 bstr::BStr::new(Self::basename_or_bun(executable)),
                 err.with_path(executable),
             );
@@ -2050,7 +2029,7 @@ impl RunCommand {
             && let Some(arg) =
                 (passthrough.iter()).find(|arg| bun_which::batch_arg_has_cmd_metachars(arg))
         {
-            if !ctx.debug.silent {
+            if !ctx.args.silent {
                 pretty_errorln!(
                     "<r><red>error<r>: Failed to run \"<b>{}<r>\": argument {} contains a cmd.exe special character and cannot be passed to a .bat/.cmd file",
                     bstr::BStr::new(Self::basename_or_bun(executable)),
@@ -2066,7 +2045,7 @@ impl RunCommand {
             argv.push(p.clone());
         }
 
-        let silent = ctx.debug.silent;
+        let silent = ctx.args.silent;
 
         // TODO: remember to free this when we add --filter or --concurrent
         // in the meantime we don't need to free it.
@@ -2110,7 +2089,7 @@ impl RunCommand {
                                 Err(err2) => match err2.get_errno() {
                                     sys::E::ENOENT | sys::E::EPERM | sys::E::ENOTDIR => {
                                         pretty_errorln!(
-                                            "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to error:\n{}",
+                                            "<r><red>error<r>: Failed to run \"<b>{}<r>\":\n{}",
                                             bstr::BStr::new(Self::basename_or_bun(executable)),
                                             err2,
                                         );
@@ -2122,7 +2101,7 @@ impl RunCommand {
                         }
 
                         pretty_errorln!(
-                            "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to <r><red>{}<r>",
+                            "<r><red>error<r>: Failed to run \"<b>{}<r>\": <r><red>{}<r>",
                             bstr::BStr::new(Self::basename_or_bun(executable)),
                             bstr::BStr::new(err.name()),
                         );
@@ -2148,7 +2127,7 @@ impl RunCommand {
                         let signal = bun_sys::SignalCode(raw_signal);
                         if signal != bun_sys::SignalCode::SIGINT && !silent {
                             pretty_errorln!(
-                                "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to signal <b>{}<r>",
+                                "<r><red>error<r>: \"<b>{}<r>\" was terminated by signal <b>{}<r>",
                                 bstr::BStr::new(Self::basename_or_bun(executable)),
                                 signal.fmt(Output::enable_ansi_colors_stderr()),
                             );
@@ -2197,18 +2176,18 @@ impl RunCommand {
                         let code = exit_code.code;
                         if code != 0 {
                             if !silent {
-                                let is_probably_trying_to_run_a_pkg_script =
-                                    original_script_for_bun_run.is_some()
-                                        && ((code == 1
-                                            && original_script_for_bun_run.unwrap() == b"test")
+                                let probably_a_pkg_script =
+                                    original_script_for_bun_run.filter(|&script| {
+                                        (code == 1 && script == b"test")
                                             || (code == 2
                                                 && strings::eql_any_comptime(
-                                                    original_script_for_bun_run.unwrap(),
+                                                    script,
                                                     &[b"install", b"kill", b"link"],
                                                 )
-                                                && ctx.positionals.len() == 1));
+                                                && ctx.positionals.len() == 1)
+                                    });
 
-                                if is_probably_trying_to_run_a_pkg_script {
+                                if let Some(script) = probably_a_pkg_script {
                                     // if you run something like `bun run test`,
                                     // you get a confusing message because you
                                     // don't usually think about your global
@@ -2220,24 +2199,30 @@ impl RunCommand {
                                     // so for these script names, print the
                                     // entire exe name.
                                     Output::err_generic(
-                                        "\"<b>{}<r>\" exited with code {}",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
                                         (bstr::BStr::new(executable), code),
                                     );
                                     bun_core::note!(
                                         "a package.json script \"{}\" was not found",
-                                        bstr::BStr::new(original_script_for_bun_run.unwrap()),
+                                        bstr::BStr::new(script),
                                     );
                                 }
                                 // 128 + 2 is the exit code of a process killed
                                 // by SIGINT, which is caused by CTRL + C
                                 else if code > 0 && code != 130 {
                                     Output::err_generic(
-                                        "\"<b>{}<r>\" exited with code {}",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
                                         (bstr::BStr::new(Self::basename_or_bun(executable)), code),
                                     );
                                 } else {
                                     pretty_errorln!(
-                                        "<r><red>error<r>: Failed to run \"<b>{}<r>\" due to exit code <b>{}<r>",
+                                        "<r><red>error<r>: \"<b>{}<r>\" exited with code <b>{}<r>",
                                         bstr::BStr::new(Self::basename_or_bun(executable)),
                                         code,
                                     );
@@ -2256,7 +2241,6 @@ impl RunCommand {
     /// Dispatch `bun run <target>`: classify as file path vs. package.json
     pub(crate) fn exec_with_cfg(ctx: &mut ContextData, cfg: ExecCfg) -> crate::Result<bool> {
         crate::cli::run_compiled::read_no_environment_file_again(ctx);
-        let bin_dirs_only = cfg.bin_dirs_only;
         let log_errors = cfg.log_errors;
 
         // ── find what to run ────────────────────────────────────────────────
@@ -2282,7 +2266,7 @@ impl RunCommand {
         if (!target_name.is_empty() && target_name[0] == b'.') || paths::is_absolute(target_name) {
             try_fast_run = true;
             skip_script_check = true;
-        } else if cfg.allow_fast_run_for_extensions {
+        } else if cfg.invocation == Invocation::Bare {
             if let Some(l) = Self::default_loader_for(target_name) {
                 if l.can_be_run_by_bun() || l == Loader::Md {
                     try_fast_run = true;
@@ -2307,13 +2291,13 @@ impl RunCommand {
         }
 
         // ── setup (unconditional) ────────────────────────────────────────────
-        // Use the `_without_linker` variant: nothing reached from here
+        // Use the `_without_tsconfig` variant: nothing reached from here
         // transpiles through `this_transpiler` — the script-string path shells
         // out, and the file-entry-point path boots a fresh VM with its own
-        // transpiler — so the bundler-linker / `tsconfig.json` / JSX-runtime
+        // transpiler — so the `tsconfig.json` / JSX-runtime
         // setup would be dead weight (and the largest block of bundler code
         // otherwise faulted in for a plain `bun run <script>`).
-        let (this_transpiler, root_dir_info) = Self::configure_env_for_run_without_linker(
+        let (this_transpiler, root_dir_info) = Self::configure_env_for_run_without_tsconfig(
             ctx,
             cli_arena().alloc(None),
             None,
@@ -2401,7 +2385,7 @@ impl RunCommand {
                         // field of `ctx` but `run_package_script_foreground`
                         // takes `&mut ContextData`; clone the slice up-front.
                         let passthrough: Vec<Box<[u8]>> = ctx.passthrough.clone();
-                        let silent = ctx.debug.silent;
+                        let silent = ctx.args.silent;
                         let use_system_shell = ctx.debug.use_system_shell;
 
                         crate::cli::run_compiled::reject(
@@ -2410,7 +2394,7 @@ impl RunCommand {
                         );
                         // A script has no entry point to start from: the project is checked, as by `bun check`.
                         if ctx.runtime_options.check
-                            && !crate::cli::check_command::check_project_before(None)
+                            && !crate::cli::check_command::check_project_before(&ctx.args, None)
                         {
                             Global::exit(1);
                         }
@@ -2583,7 +2567,7 @@ impl RunCommand {
             let top_level_dir = fs.top_level_dir();
             let path = env_loader.get(b"PATH").unwrap_or(b"");
             let mut path_for_which = path;
-            if bin_dirs_only {
+            if cfg.invocation == Invocation::Bare {
                 if original_path.len() < path.len() {
                     path_for_which = &path[..path.len() - (original_path.len() + 1)];
                 } else {
@@ -2599,7 +2583,7 @@ impl RunCommand {
                     );
                     // It has no entry point to start from, like a script of a package.json.
                     if ctx.runtime_options.check
-                        && !crate::cli::check_command::check_project_before(None)
+                        && !crate::cli::check_command::check_project_before(&ctx.args, None)
                     {
                         Global::exit(1);
                     }
@@ -2637,8 +2621,16 @@ impl RunCommand {
                     None => false,
                 };
             let (check, no_clear_screen) = (take_flag(b"--check"), take_flag(b"--no-clear-screen"));
+            let runs_external_code = take_flag(b"--runExternalCode");
             if check {
                 ctx.runtime_options.check = true;
+            }
+            if runs_external_code {
+                ctx.runs_external_code = crate::cli::check_command::is_allowed_to_run_code(
+                    bun_core::argv().as_slice().get(1..).unwrap_or_default(),
+                    0,
+                );
+                crate::cli::check_command::set_command_runs_external_code(ctx.runs_external_code);
             }
             if no_clear_screen {
                 ctx.debug.no_clear_screen = true;
@@ -2949,13 +2941,11 @@ impl RunCommand {
         unsafe(link_section = ".text.unlikely.exec_as_if_node_boot_failed")
     )]
     fn exec_as_if_node_boot_failed(ctx: &mut ContextData, basename: &[u8], err: crate::Error) -> ! {
-        // SAFETY: `ctx.log` set in `create_context_data` (single-threaded
-        // CLI startup), process-lifetime.
-        let _ = unsafe { ctx.log() }.print(Output::error_writer());
+        let _ = ctx.log.print(Output::error_writer());
 
         Output::err(
             err,
-            "Failed to run script \"<b>{}<r>\"",
+            bun_core::pretty_str!(stderr, "Failed to run script \"<b>{}<r>\""),
             (bstr::BStr::new(basename),),
         );
         Global::exit(1);
@@ -3051,7 +3041,6 @@ impl RunCommand {
                 Default::default(),
                 b"",
                 b"",
-                None,
                 None,
                 bun_http::FetchRedirect::Follow,
             )
@@ -3238,7 +3227,7 @@ impl RunCommand {
         this_transpiler.resolver.care_about_bin_folder = true;
         this_transpiler.resolver.care_about_scripts = true;
         this_transpiler.resolver.store_fd = true;
-        this_transpiler.configure_linker();
+        this_transpiler.configure_from_tsconfig();
 
         let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
         let Some(root_dir_info) = this_transpiler
@@ -3378,11 +3367,8 @@ impl RunCommand {
                         }
                     }
 
-                    let keys = scripts.keys();
-                    let mut key_i: usize = 0;
-                    'loop_: while key_i < keys.len() {
-                        let key: &[u8] = &keys[key_i];
-                        key_i += 1;
+                    'loop_: for (key, &command) in scripts.keys().iter().zip(scripts.values()) {
+                        let key: &[u8] = key;
 
                         if FILTER == Filter::ScriptExclude {
                             for default in reject_list {
@@ -3412,7 +3398,7 @@ impl RunCommand {
                         let entry_item = results.get_or_put_assume_capacity(Box::from(key));
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
-                            let mut description: &[u8] = *scripts.get(key).unwrap();
+                            let mut description: &[u8] = command;
 
                             // When the command starts with something like
                             // NODE_OPTIONS='--max-heap-size foo' bar
@@ -3571,11 +3557,10 @@ impl BunXFastPath {
     fn direct_launch_callback(wpath: &mut [u16], ctx: bun_options_types::context::Context<'_>) {
         let utf8 = strings::to_utf8_alloc(wpath).into_boxed_slice();
         if let Err(err) = RunCommand::boot(ctx, utf8, None) {
-            // SAFETY: `ctx.log` was set in `create_context_data`.
-            let _ = unsafe { &mut *ctx.log }.print(Output::error_writer());
+            let _ = ctx.log.print(Output::error_writer());
             Output::err(
                 err,
-                "Failed to run bin \"<b>{}<r>\"",
+                bun_core::pretty_str!(stderr, "Failed to run bin \"<b>{}<r>\""),
                 (bun_core::fmt::utf16(paths::basename(wpath)),),
             );
             Global::exit(1);

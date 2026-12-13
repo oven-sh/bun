@@ -578,7 +578,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 }
                 continue;
             };
-            if !has_body || (binding.is_none() && is_anonymous_definition(&value)) {
+            if !has_body || (binding.is_none() && value.is_anonymous_named()) {
                 // An anonymous default export takes the name "default" from the object.
                 placeholders.push(at);
             } else if let Some(binding) = binding {
@@ -699,7 +699,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             continue;
                         };
                         let ref_ = root(&p.symbols, id.r#ref);
-                        if is_anonymous_definition(&value) {
+                        if value.is_anonymous_named() {
                             // `x = namespace.x = class {}` would not name the class `x`.
                             found.push(ref_);
                         } else if let Some(exports) = locals.get(&ref_) {
@@ -975,16 +975,6 @@ fn assigns(stmt: &Stmt, name: Ref) -> bool {
         if matches!(st.value.data, js_ast::ExprData::EBinary(bin)
             if bin.op == js_ast::OpCode::BinAssign
                 && matches!(bin.left.data, js_ast::ExprData::EIdentifier(id) if id.ref_.eql(name))))
-}
-
-/// A class, function or arrow that takes its name from the binding it initializes.
-fn is_anonymous_definition(value: &Expr) -> bool {
-    match value.data {
-        js_ast::ExprData::EArrow(_) => true,
-        js_ast::ExprData::EFunction(function) => function.func.name.is_none(),
-        js_ast::ExprData::EClass(class) => class.class_name.is_none(),
-        _ => false,
-    }
 }
 
 /// `get key() { return value }`: a live binding.

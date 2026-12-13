@@ -4198,7 +4198,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents.as_bytes();
+    let file_contents: &[u8] = file.contents();
 
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
@@ -4295,11 +4295,11 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents.as_bytes());
+    let mut hash = bun_wyhash::hash(addon.contents());
     for (path, contents) in &files {
         hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
     }
-    files.push((addon.name, addon.contents.as_bytes()));
+    files.push((addon.name, addon.contents()));
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");

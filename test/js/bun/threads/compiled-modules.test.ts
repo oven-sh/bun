@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
@@ -728,6 +728,280 @@ test.concurrent(
   },
   120_000,
 );
+
+describe.concurrent("when a top-level await ends on a Thread", () => {
+  const common = {
+    "log.mjs": `
+      const main = Thread.current;
+      export const log = name => console.log(name + (Thread.current === main ? "" : " on a Thread"));
+      export const gates = [Promise.withResolvers(), Promise.withResolvers()];
+      export const onThread = fn => setImmediate(() => new Thread(fn));`,
+    "first.mjs": `await gates[0].promise;`,
+    "second.mjs": `await gates[1].promise;`,
+    "a.mjs": `import "./first.mjs"; log("a"); signal("a");`,
+    "b.mjs": `import "./first.mjs"; log("b"); signal("b");`,
+    "c.mjs": `import "./second.mjs"; log("c");`,
+    "above-a.mjs": `import "./a.mjs"; log("above a");`,
+    "joins.mjs": `new Thread(() => (gates[0].resolve(), new Promise(setImmediate))).join(); log("joined");`,
+  };
+  const importAndOpen = (name: string) => `onThread(() => (setImmediate(gates[0].resolve), import("./${name}.mjs")));`;
+  const whileJoined = (body: string) => `
+    const open = index => (gates[index].resolve(), new Promise(setImmediate));
+    setImmediate(() => new Thread(async () => { ${body} }).join());`;
+
+  /** The entry point imports start.mjs and the given modules, and logs "entry". */
+  const cases: [name: string, imports: string[], files: Record<string, string>, lines: string[], error?: string][] = [
+    [
+      "that began it, the entry point and its imports run on the main thread",
+      ["importer"],
+      {
+        "start.mjs": `new Thread(() => import("./begun.mjs")); until("begun"); setImmediate(() => ran("idle"));`,
+        "begun.mjs": `signal("begun"); do await Bun.sleep(1); while (!Object.hasOwn(runs, "idle")); log("begun");`,
+        "importer.mjs": `import "./begun.mjs"; log("importer");`,
+      },
+      ["begun on a Thread", "importer", "entry"],
+    ],
+    [
+      "that resolves its promise, they run on the main thread, in order",
+      ["a", "b", "above-a"],
+      { "start.mjs": `onThread(() => gates[0].resolve());` },
+      ["a", "b", "above a", "entry"],
+    ],
+    [
+      "while the main thread is in another import, they run before the later imports",
+      ["a", "joins", "b"],
+      {},
+      ["joined", "a", "b", "entry"],
+    ],
+    [
+      "while the main thread is in another import, one that a later import needs keeps its place",
+      ["b", "a", "joins", "above-a"],
+      {},
+      ["joined", "b", "a", "above a", "entry"],
+    ],
+    [
+      "and then another on the main thread, they keep their order",
+      ["a", "both"],
+      {
+        "start.mjs": `setImmediate(() => (require("./joins.mjs"), gates[1].resolve()));`,
+        "both.mjs": `import "./first.mjs"; import "./second.mjs"; log("both");`,
+      },
+      ["joined", "a", "both", "entry"],
+    ],
+    [
+      "while the main thread is in another import, the later imports that do not wait for it come first",
+      ["a", "joins", "above-b", "plain", "last"],
+      {
+        "above-b.mjs": `import "./b.mjs"; log("above b");`,
+        "plain.mjs": `import "./main.mjs"; log("plain");`,
+        "last.mjs": `import "./first.mjs"; log("last");`,
+      },
+      ["joined", "plain", "a", "b", "above b", "last", "entry"],
+    ],
+    [
+      "a require() of one of them by the main thread runs only that one",
+      ["a", "b"],
+      { "start.mjs": `setImmediate(() => (require("./joins.mjs"), require("./b.mjs"), log("required")));` },
+      ["joined", "b", "required", "a", "entry"],
+    ],
+    [
+      "they do not run inside a require() of something else",
+      ["a"],
+      {
+        "start.mjs": `
+          setImmediate(() => {
+            new Thread(() => (gates[0].resolve(), new Promise(setImmediate))).join();
+            try { require("./brief.mjs"); } catch {}
+            log("required");
+          });`,
+        "brief.mjs": `if (runs.never) await 0;`,
+      },
+      ["required", "a", "entry"],
+    ],
+    [
+      "right after another, they keep their order",
+      ["a", "c", "both"],
+      {
+        "start.mjs": whileJoined(`await open(0); await open(1);`),
+        "both.mjs": `import "./a.mjs"; import "./second.mjs"; log("both");`,
+      },
+      ["a", "c", "both", "entry"],
+    ],
+    [
+      "right after another, the jobs of that one's importers come first",
+      ["a", "awaits"],
+      {
+        "start.mjs": whileJoined(`await open(1); await open(0);`),
+        "awaits.mjs": `import "./c.mjs"; await 0; log("awaits");`,
+      },
+      ["c", "awaits", "a", "entry"],
+    ],
+    [
+      "that imports one of them just afterwards, the main thread's event loop goes on while that runs",
+      ["shared", "a"],
+      {
+        "start.mjs": `
+          setImmediate(() => {
+            new Thread(() => (gates[0].resolve(), new Promise(setImmediate).then(() => import("./shared.mjs"))));
+            until("shared");
+            setImmediate(() => setImmediate(() => ran("loop")));
+          });`,
+        "shared.mjs": `
+          import "./first.mjs";
+          signal("shared");
+          while (!Object.hasOwn(runs, "loop")) Bun.sleepSync(1);
+          log("shared");
+          await 0;`,
+      },
+      ["shared on a Thread", "a", "entry"],
+    ],
+    [
+      "that is held up in one of them, the importers of a later await do not wait for it",
+      ["a", "shared", "both"],
+      {
+        "start.mjs": `${importAndOpen("shared")} setImmediate(() => (until("shared"), gates[1].resolve()));`,
+        "shared.mjs": `import "./first.mjs"; signal("shared"); until("both"); log("shared");`,
+        "both.mjs": `import "./a.mjs"; import "./second.mjs"; log("both"); signal("both");`,
+      },
+      ["a", "both", "shared on a Thread", "entry"],
+    ],
+    [
+      "that the main thread has joined, it can require() one of them",
+      ["above-a", "b"],
+      { "start.mjs": whileJoined(`await open(0); require("./above-a.mjs");`) },
+      ["a on a Thread", "above a on a Thread", "b", "entry"],
+    ],
+    [
+      "that the main thread has joined, it can use a deferred module that imports them",
+      ["a", "b"],
+      {
+        "start.mjs": whileJoined(`setImmediate(open, 0); await import("./own.mjs");`),
+        "own.mjs": `import defer * as deferred from "./deferred.mjs"; log(deferred.name);`,
+        "deferred.mjs": `import "./a.mjs"; import "./b.mjs"; export const name = "deferred";`,
+      },
+      ["a on a Thread", "b on a Thread", "deferred on a Thread", "entry"],
+    ],
+    [
+      "that imports one of them, the earlier ones run beside it and the later ones after it",
+      ["a", "shared", "b", "above-a"],
+      {
+        "start.mjs": importAndOpen("shared"),
+        "shared.mjs": `import "./first.mjs"; until("a"); letOthersBlock(); log("shared");`,
+      },
+      ["a", "shared on a Thread", "b", "above a", "entry"],
+    ],
+    [
+      "that goes on with a module of its own, the main thread does not wait for that",
+      ["a"],
+      {
+        "start.mjs": importAndOpen("own"),
+        "own.mjs": `import "./first.mjs"; until("after entry"); log("own");`,
+      },
+      ["a", "entry", "own on a Thread"],
+    ],
+    [
+      "that the main thread has joined, it runs what it has imported",
+      ["above-a", "b"],
+      {
+        "start.mjs": whileJoined(`setImmediate(open, 0); await import("./above-a.mjs");`),
+      },
+      ["a on a Thread", "above a on a Thread", "b", "entry"],
+    ],
+    [
+      "that the main thread has joined, it runs what it imports afterwards",
+      ["defers"],
+      {
+        "start.mjs": whileJoined(`await open(0); await import("./defers.mjs");`),
+        "defers.mjs": `import defer * as deferred from "./deferred.mjs"; export { deferred }; log("defers");`,
+        "deferred.mjs": `import "./awaits.mjs"; log("deferred");`,
+        "awaits.mjs": `import "./a.mjs"; import "./b.mjs"; import "./above-a.mjs"; await 0; log("awaits");`,
+      },
+      ["a on a Thread", "b on a Thread", "above a on a Thread", "awaits on a Thread", "defers on a Thread", "entry"],
+    ],
+    [
+      "that has imported the entry point as a cycle, the entry point runs on the main thread",
+      ["a"],
+      {
+        "start.mjs": `
+          new Thread(() => (until("idle"), import("./main.mjs").then(() => gates[0].resolve())));
+          setImmediate(() => signal("idle"));`,
+      },
+      ["a", "entry"],
+    ],
+    [
+      "the modules of an import() by the main thread run there",
+      [],
+      {
+        "start.mjs": `await import("./importer.mjs");`,
+        "opens.mjs": `onThread(() => gates[0].resolve());`,
+        "importer.mjs": `import "./opens.mjs"; import "./a.mjs"; log("importer");`,
+      },
+      ["a", "importer", "entry"],
+    ],
+    [
+      "that stays alive, the main thread reports an importer's error",
+      ["throws"],
+      {
+        "start.mjs": `
+          onThread(() => (setInterval(() => {}, 1e6), gates[0].resolve()));
+          process.on("exit", () => log("exit"));`,
+        "throws.mjs": `import "./first.mjs"; log("throws"); throw new Error("thrown");`,
+      },
+      ["throws", "exit"],
+      "error: thrown",
+    ],
+    [
+      "that then rejects another, the main thread runs them before it reports that",
+      ["a", "c"],
+      {
+        "start.mjs": `
+          ${whileJoined(`await open(0); gates[1].reject(new Error("rejected")); await new Promise(setImmediate);`)}
+          process.on("exit", () => log("exit"));`,
+      },
+      ["a", "exit"],
+      "error: rejected",
+    ],
+  ];
+
+  describe.each(["from source", "compiled"])("%s", mode => {
+    for (const [name, imports, own, lines, error] of cases) {
+      test(
+        name,
+        async () => {
+          const files = {
+            ...common,
+            "main.mjs": `
+            ${["start", ...imports].map(name => `import "./${name}.mjs";`).join(" ")}
+            log("entry");
+            setImmediate(() => signal("after entry"));`,
+            "start.mjs": "",
+            ...own,
+          };
+          const head = `
+          import { runs, ran, signal, until, letOthersBlock } from "./helpers.cjs";
+          import { log, gates, onThread } from "./log.mjs";`;
+          using dir = tempDir("threads-importers", {
+            ...Object.fromEntries(Object.entries(files).map(([name, text]) => [name, head + text])),
+            "helpers.cjs": helpers,
+            "log.mjs": common["log.mjs"],
+          });
+          const main = join(String(dir), "main.mjs");
+          const program = join(String(dir), isWindows ? "program.exe" : "program");
+          if (mode === "compiled") {
+            const flags = ["--aot-testing=CheckSharingAtRunTime", "--outfile", program];
+            expect(await run(bunExe(), "compile", main, ...flags)).toMatchObject({ exitCode: 0 });
+          }
+          expect(await (mode === "compiled" ? run(program) : run(bunExe(), "--useJSThreads", main))).toEqual({
+            stdout: lines.join("\n"),
+            stderr: error ? expect.stringContaining(error) : "",
+            exitCode: error ? 1 : 0,
+          });
+        },
+        mode === "compiled" ? 120_000 : undefined,
+      );
+    }
+  });
+});
 
 test("Threads of a node:vm context share a VM and end their loads in the order in which they began", async () => {
   const withSteps = (text: string) => `import { reach, until } from "./steps.cjs"; ${text}`;

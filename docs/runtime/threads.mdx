@@ -272,6 +272,10 @@ Any thread can `import()` and `require()`. A module is evaluated once, and other
 
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
+An `import()` settles on the thread that called it, so it can't settle while that thread is blocked. If the main thread calls `join()` or `Atomics.wait()` for a thread that needs one of its pending imports, neither can continue, and the program can hang without an error. `await` the import before you block, or use `asyncJoin()`.
+
+In a compiled program, two things about `import()` change on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. And an import of a CommonJS file that threw can reject with the same error instead of running the file again.
+
 ### Async module mocks
 
 Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.

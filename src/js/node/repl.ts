@@ -234,7 +234,8 @@ function loadImpl(): Loaded {
   if (_loaded) return _loaded;
   // Populated at the bottom; internal references (inside REPLServer methods)
   // run only after loadImpl completes.
-  _loaded = { REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable } as Loaded;
+  const loaded = { REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable } as Loaded;
+  if (!USES_THREADS) _loaded = loaded;
 
   const { makeRequireFunction, addBuiltinLibsToObject } = require("internal/repl/node-shims");
   // Lazy: acorn's ~122 KB source parses on first property access, not on
@@ -1602,14 +1603,14 @@ function loadImpl(): Loaded {
     }
   }
 
-  ObjectAssign(_loaded, {
+  ObjectAssign(loaded, {
     start,
     writer,
     REPLServer,
     isValidSyntax,
   });
 
-  ObjectDefineProperty(_loaded, "builtinModules", {
+  ObjectDefineProperty(loaded, "builtinModules", {
     __proto__: null,
     get: pendingDeprecation
       ? deprecate(
@@ -1629,7 +1630,7 @@ function loadImpl(): Loaded {
     configurable: true,
   });
 
-  ObjectDefineProperty(_loaded, "_builtinLibs", {
+  ObjectDefineProperty(loaded, "_builtinLibs", {
     __proto__: null,
     get: pendingDeprecation
       ? deprecate(
@@ -1648,7 +1649,7 @@ function loadImpl(): Loaded {
     enumerable: false,
     configurable: true,
   });
-  return _loaded;
+  return USES_THREADS ? require("internal/threads").exclusively(() => (_loaded ??= loaded)) : loaded;
 }
 
 // Data properties: reading these does not run loadImpl; `start()` and

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 09259fd5c8a3f6c96f52f7c47fa8898f5cf28fdb21180644b243e719328e0e0e.
+// Written against that file with the SHA-256 9e089a3de7e4913e685358ef8771de0b43cc18f82a03f726fc460268259be795.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1547,6 +1547,10 @@ function convertALPNProtocols(protocols, out) {
 
 let bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
+  if (USES_THREADS && !bundledRootCertificates) {
+    const made = getBundledRootCertificates() as string[];
+    require("internal/threads").exclusively(() => (bundledRootCertificates ??= made));
+  }
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }
@@ -1574,18 +1578,27 @@ function cacheDefaultCACertificates() {
   }
 
   ObjectFreeze(certificates);
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (defaultCACertificates ??= certificates));
   defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 
 let systemCACertificates: string[] | undefined;
 function cacheSystemCACertificates(): string[] {
+  if (USES_THREADS && !systemCACertificates) {
+    const made = getSystemCACertificates() as string[];
+    require("internal/threads").exclusively(() => (systemCACertificates ??= made));
+  }
   systemCACertificates ||= getSystemCACertificates() as string[];
   return systemCACertificates;
 }
 
 let extraCACertificates: string[] | undefined;
 function cacheExtraCACertificates(): string[] {
+  if (USES_THREADS && !extraCACertificates) {
+    const made = getExtraCACertificates() as string[];
+    require("internal/threads").exclusively(() => (extraCACertificates ??= made));
+  }
   extraCACertificates ||= getExtraCACertificates() as string[];
   return extraCACertificates;
 }

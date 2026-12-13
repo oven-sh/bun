@@ -1402,7 +1402,7 @@ fn print_spaces(count: usize) {
 
 fn min_of_valid(version: &[u8]) -> Option<semver::Version> {
     let parsed = semver::Version::parse(SlicedString::init(version, version));
-    parsed.valid.then(|| parsed.version.min())
+    parsed.is_valid().then(|| parsed.version.min())
 }
 
 fn dep_type_priority(dep_type: &[u8]) -> u8 {

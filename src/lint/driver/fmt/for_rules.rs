@@ -103,7 +103,7 @@ impl<'e> Set<'e> {
             let configs = Configs::owning(options.clone(), environment);
             // Prettier doesn't read oxfmt's config files.
             let is_oxfmt_config = request.formatter_kind == FormatterKind::InstalledPrettier
-                && configs.flavor == Flavor::Oxfmt;
+                && configs.flavor() == Flavor::Oxfmt;
             if is_oxfmt_config || configs.check().is_err() {
                 return Err(Reason::Configuration);
             }

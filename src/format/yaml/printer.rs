@@ -14,7 +14,7 @@ pub(crate) struct Printer<'t, 'a> {
     /// `options.originalText`
     pub(crate) text: &'a [u8],
     pub(crate) prose_wrap: ProseWrap,
-    pub(crate) single_quote: bool,
+    pub(crate) quote_style: QuoteStyle,
     pub(crate) bracket_spacing: bool,
     /// `trailingComma` isn't `"none"`.
     pub(crate) trailing_comma: bool,
@@ -756,10 +756,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             };
             (b"\"", content)
         } else {
-            (
-                if self.single_quote { b"'" } else { b"\"" },
-                Cow::Borrowed(raw),
-            )
+            (self.quote_style.as_str().as_bytes(), Cow::Borrowed(raw))
         };
         self.out.text(quote);
         self.print_flow_scalar_content(node, &content);

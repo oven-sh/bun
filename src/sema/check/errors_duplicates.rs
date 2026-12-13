@@ -501,6 +501,8 @@ impl Checker<'_, '_> {
                 let module = self.hir(of)[m];
                 if !is_own
                     || of != file
+                    // `checkGrammarModuleElementContext`
+                    || !self.is_module_element(of, m)
                     || is_ambient(self, of, module.flags)
                     || !self
                         .bound(of)
@@ -515,6 +517,15 @@ impl Checker<'_, '_> {
                 }
             }
         }
+    }
+
+    /// True if the module is declared in a file or in another module, not in a block.
+    fn is_module_element(&self, file: FileId, m: ModuleId) -> bool {
+        let hir = self.hir(file);
+        matches!(
+            hir.kind(hir.parent(hir.node(m))),
+            Kind::SourceFile | Kind::ModuleBlock | Kind::ModuleDeclaration
+        )
     }
 
     /// `checkExternalModuleExports`: 2309, 2323. tsgo reports at every declaration, in any file. Here a file checks

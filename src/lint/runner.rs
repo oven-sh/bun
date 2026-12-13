@@ -1104,7 +1104,7 @@ pub trait Starts: Send + Sync {
 #[inline(never)]
 pub fn start<'r, 'a: 'r, R: Rule>(rule: &'r R, start: Start<'a>) -> Option<Box<Later<'r, 'a, R>>> {
     let file = start.file;
-    if R::META.requires_types && file.types.is_none() {
+    if R::META.needs_types() && file.types.is_none() {
         return None;
     }
     let on = R::ON.and(&rule.narrow(file));

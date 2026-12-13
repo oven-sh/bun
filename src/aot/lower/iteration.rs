@@ -4,9 +4,9 @@ use smallvec::SmallVec;
 use super::FunctionLowering;
 use super::control::{BreakTargetKind, CleanupLanding, CleanupPath};
 use crate::ir::generated::{
-    BlockRole, ForInStepResult, IteratorCompletion, IteratorKind, IteratorResumeResult, ResumeMode,
+    ForInStepResult, IteratorCompletion, IteratorKind, IteratorResumeResult, ResumeMode,
 };
-use crate::ir::{Edge, ValueId};
+use crate::ir::{Edge, HandlerRole, ValueId};
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct IteratorStep {
@@ -164,7 +164,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.continue_in(body_block);
 
         self.push_break_target(statement, BreakTargetKind::Loop, after);
-        self.begin_cleanup(BlockRole::IterationCleanup, Some(iterator));
+        self.begin_cleanup(HandlerRole::IterationCleanup(iterator));
         self.push_continue_target(statement, header);
         let stepped = self.expect_type_of_declared_head(left, step.value);
         self.lower_iteration_body(statement, left, stepped, body);

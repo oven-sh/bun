@@ -2706,12 +2706,7 @@ impl<'p, 's> Checker<'p, 's> {
                     },
                 );
             }
-            let created = match c.provenance_of_node(file, node, mapper) {
-                Some(provenance) => c
-                    .types()
-                    .intern_key_with(TypeKey::Data(&created), &provenance),
-                None => c.intern(created),
-            };
+            let created = c.intern_type_of_node(file, node, Origin::Mapped(file, node), mapper);
             // `instantiateAnonymousType`
             match alias {
                 NewAlias::Given(alias, type_arguments) => {

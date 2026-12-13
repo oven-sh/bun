@@ -924,9 +924,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if no mapper changes `ty`.
+    /// True if no mapper changes `ty`, and `instantiateType` has nothing to do in it. False for a type without type
+    /// variables that has `ObjectFlags::HAS_OTHER_INSTANTIATION`.
     #[inline]
-    fn is_closed_type(&self, ty: TypeId) -> bool {
+    pub(super) fn is_closed_type(&self, ty: TypeId) -> bool {
         self.types().instantiation_class(ty) == InstantiationClass::Unchanged
     }
 
@@ -1881,7 +1882,7 @@ impl<'p, 's> Checker<'p, 's> {
                                 let new = self.instantiate_below_import_type_arguments(
                                     file, node, *own, mapper,
                                 );
-                                // Its key alone isn't the declared type (`provenance_of_node`).
+                                // Its key alone isn't the declared type (`intern_type_of_node`).
                                 if *own == MapperId::IDENTITY && new == *own {
                                     return ty;
                                 }
@@ -2549,7 +2550,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // is mapped, which is never if the signature has no reference to it.
                 None => {
                     if let Some(mut actual) = self.types().map(own, declared) {
-                        if self.has_type_variables(actual)
+                        if !self.is_closed_type(actual)
                             && self.is_own_type_parameter_possibly_referenced(file, func, tp)
                         {
                             actual = self.instantiate(actual, second);

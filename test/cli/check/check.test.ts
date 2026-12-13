@@ -24701,6 +24701,47 @@ export declare function whole<U>(x: { z: 1 } & import("./box").Alias<{ a: Unused
             "use.ts(23,11): error TS2322: Type '{ a: number; }' is not assignable to type 'number'.",
           ],
         },
+        "a type argument of a signature is instantiated when the signature is": {
+          options: { noUnusedLocals: true },
+          files: {
+            "lib.ts": `export declare function two<A, B>(a: A, b: B): [A, B];
+`,
+            "use.ts": `const local = 1;
+type UsedA = string;
+type UsedB = string;
+type UsedC = string;
+declare function literal<R>(r: R): typeof import("./lib").two<{ a: MissingA; b: UsedA; c: typeof local }, R>;
+export const a = literal(1);
+declare class Generic<T> { m: typeof import("./lib").two<() => MissingB | UsedB, T> }
+export const b = new Generic<number>().m;
+declare function mapped<R>(r: R): typeof import("./lib").two<{ [K in "a"]: UsedC }, R>;
+export const c = mapped(1);
+`,
+          },
+          errors: [
+            "use.ts(5,68): error TS2304: Cannot find name 'MissingA'.",
+            "use.ts(7,64): error TS2304: Cannot find name 'MissingB'.",
+          ],
+        },
+        "a call that takes the default of a type parameter instantiates the default": {
+          options: { noUnusedLocals: true },
+          files: {
+            "use.ts": `const a = 1;
+const b = 1;
+const c = 1;
+const unused = 1;
+declare function callback<R, S = import("./box").Box<(s: typeof a) => void>>(handler: (ctx: S) => R): R;
+export const x = callback(_ctx => 1);
+declare function optional<S = import("./box").Box<{ a: typeof b }>>(s?: S): S;
+export const y = optional();
+declare class Defaulted<T = import("./box").Box<{ [K in "a"]: typeof c }>> { t: T }
+export const z = new Defaulted();
+declare function explicit<S = import("./box").Box<{ a: typeof unused }>>(s?: S): S;
+export const w = explicit<number>();
+`,
+          },
+          errors: ["use.ts(4,7): error TS6133: 'unused' is declared but its value is never read."],
+        },
       };
       for (const [title, { options: more, order, files, errors }] of Object.entries(programs)) {
         test(title, async () => {

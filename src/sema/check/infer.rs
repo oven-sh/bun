@@ -3137,7 +3137,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // A default may mention the preceding parameters. This parameter and the ones after
                 // it have no type yet.
                 let mut default = self.instantiate(default, outer);
-                if self.has_type_variables(default) {
+                if !self.is_closed_type(default) {
                     let unknowns: SmallVec<[TypeId; 4]> =
                         smallvec![TypeId::UNKNOWN; n.params.len() - index];
                     let backreference = self.mapper_from(&n.params[index..], &unknowns);

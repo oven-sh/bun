@@ -3471,12 +3471,12 @@ impl<'p, 's> Checker<'p, 's> {
             && enclosing_mapper != MapperId::IDENTITY
         {
             // A clone has one if the declared type parameter does. No instantiation is requested
-            // for a default that doesn't reference a type parameter or is itself a type parameter.
+            // for a default that no mapper changes or that is itself a type parameter.
             let declared = self.type_param(file, tp);
             match self.default_of_type_param(declared) {
                 None => return false,
                 Some(default)
-                    if !self.has_type_variables(default)
+                    if self.is_closed_type(default)
                         || matches!(
                             self.data(default),
                             TypeData::TypeParam(..) | TypeData::ThisParam(_)

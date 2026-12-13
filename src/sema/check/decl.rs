@@ -1210,7 +1210,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getObjectTypeInstantiation` of a type for which `resolves_names_at_first_instantiation`, which resolves names
     /// if a type parameter is in scope. So that type gets `ObjectFlags::HAS_OTHER_INSTANTIATION`.
     #[inline]
-    pub(super) fn provenance_of_node(
+    fn provenance_of_node(
         &mut self,
         file: FileId,
         node: TypeNodeId,
@@ -1229,6 +1229,24 @@ impl<'p, 's> Checker<'p, 's> {
             array_clone: ArrayClone::No,
             has_other_instantiation: true,
         })
+    }
+
+    /// Interns the type of `node`, a type literal or a mapped type whose mapper is `mapper`, with `provenance_of_node`.
+    #[inline]
+    pub(super) fn intern_type_of_node(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        origin: Origin,
+        mapper: MapperId,
+    ) -> TypeId {
+        let created = TypeData::Anon { origin, mapper };
+        match self.provenance_of_node(file, node, mapper) {
+            Some(provenance) => self
+                .types()
+                .intern_key_with(TypeKey::Data(&created), &provenance),
+            None => self.intern(created),
+        }
     }
 
     fn mapper_of_pairs(&self, pairs: Vec<(TypeId, TypeId)>) -> MapperId {
@@ -2349,7 +2367,7 @@ impl<'p, 's> Checker<'p, 's> {
         theirs: (FileId, Span<TypeParamId>),
         own: (FileId, Span<TypeParamId>),
     ) -> TypeId {
-        if !self.has_type_variables(ty) {
+        if self.is_closed_type(ty) {
             return ty;
         }
         let mut pairs = Vec::with_capacity(theirs.1.len());
@@ -2496,7 +2514,7 @@ impl<'p, 's> Checker<'p, 's> {
                     };
                     // `newDeferredTypeMapper`: the type arguments aren't resolved unless the
                     // constraint references a type parameter.
-                    let constraint = if self.has_type_variables(declared) {
+                    let constraint = if !self.is_closed_type(declared) {
                         let actual = self.types_from_nodes(file, args);
                         let filled = self.fill_type_args(&params, &actual);
                         let mapper = self.mapper_from(&params, &filled);
@@ -3794,14 +3812,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 self.get_members_of_type_literal(file, members);
                 let mapper = self.possibly_referenced_type_params(file, scope, node);
-                let origin = Origin::TypeLiteral(file, node);
-                let created = TypeData::Anon { origin, mapper };
-                match self.provenance_of_node(file, node, mapper) {
-                    Some(provenance) => {
-                        (self.types()).intern_key_with(TypeKey::Data(&created), &provenance)
-                    }
-                    None => self.intern(created),
-                }
+                self.intern_type_of_node(file, node, Origin::TypeLiteral(file, node), mapper)
             }
             TypeNodeKind::Mapped(m) => {
                 // `getTypeFromMappedTypeNode` sets `links.resolvedType` before it resolves the
@@ -3809,13 +3820,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if (self.mapped_type_nodes_in_progress.iter()).any(|it| it.1 == (file, node)) {
                     let mapper = self.possibly_referenced_type_params(file, scope, node);
                     let origin = Origin::Mapped(file, node);
-                    let created = TypeData::Anon { origin, mapper };
-                    return match self.provenance_of_node(file, node, mapper) {
-                        Some(provenance) => {
-                            (self.types()).intern_key_with(TypeKey::Data(&created), &provenance)
-                        }
-                        None => self.intern(created),
-                    };
+                    return self.intern_type_of_node(file, node, origin, mapper);
                 }
                 // The constraint is resolved eagerly, through the key's base constraint
                 // (`hasNonCircularBaseConstraint`), which detects a cycle through a type alias.

@@ -518,6 +518,21 @@ test("a var in the compiled text of an eval keeps what another thread assigns", 
   expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
+test("a thread applies a function to a view whose shape has transitions of another thread", async () => {
+  const text = `
+    function make(key) {
+      const view = new Int32Array(2);
+      view.toString = 1;
+      if (key) view[key] = 1;
+      return view;
+    }
+    globalThis.kept = [make("x"), make("y")];
+    const lengths = () => [make(), [1], { length: 0 }].map(list => Array.of.apply(Array, list).length);
+    console.log(new Thread(lengths).join().join());
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "2,1,0\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 test("a built-in that another thread is making refuses changes", async () => {
   const views = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float16 Float32 Float64 BigInt64 BigUint64";
   const classes = [...views.split(" ").map(name => name + "Array"), "WeakSet", "Boolean", "Number"];

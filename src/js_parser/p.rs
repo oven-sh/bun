@@ -4525,7 +4525,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &[u8],
         is_export: bool,
         is_enum_scope: bool,
-    ) -> js_ast::StoreRef<js_ast::TSNamespaceScope> {
+    ) -> &'a mut js_ast::TSNamespaceScope {
         let map: Option<js_ast::StoreRef<js_ast::TSNamespaceMemberMap>> = 'brk: {
             // Merge with a sibling namespace from the same scope
             if let Some(existing_member) = self.current_scope.members.get(name) {
@@ -4540,7 +4540,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Merge with a sibling namespace from a different scope
             if is_export {
-                if let Some(ns) = self.current_scope.ts_namespace {
+                if let Some(ns) = &self.current_scope.ts_namespace {
                     let exported: &js_ast::TSNamespaceMemberMap = &ns.exported_members;
                     if let Some(member) = exported.get(name) {
                         if let js_ast::ts::Data::Namespace(m) = member.data {
@@ -4555,12 +4555,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let exported_members = map
             .unwrap_or_else(|| js_ast::StoreRef::from_bump(self.arena.alloc(Default::default())));
-        js_ast::StoreRef::from_bump(self.arena.alloc(js_ast::TSNamespaceScope {
+        self.arena.alloc(js_ast::TSNamespaceScope {
             exported_members,
             is_enum_scope,
             arg_ref: Ref::NONE,
             property_accesses: Default::default(),
-        }))
+        })
     }
 
     // TODO:

@@ -219,8 +219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
 
         // Generate the namespace object
-        // Arena-owned `StoreRef<TSNamespaceScope>`.
-        let mut ts_namespace: js_ast::StoreRef<js_ast::TSNamespaceScope> =
+        let ts_namespace =
             p.get_or_create_exported_namespace_members(name_text, opts.is_export(), false);
         let mut exported_members: js_ast::StoreRef<TSNamespaceMemberMap> =
             ts_namespace.exported_members;
@@ -454,7 +453,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             // Named in this scope so that no binding inside shadows it.
             VecExt::append(&mut p.current_scope.generated, arg_ref);
-            ts_namespace.arg_ref = arg_ref;
+            p.current_scope.ts_namespace.as_mut().unwrap().arg_ref = arg_ref;
         }
         p.pop_scope();
 
@@ -589,7 +588,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Generate the namespace object
         let mut arg_ref: Ref = Ref::NONE;
-        let mut ts_namespace: js_ast::StoreRef<js_ast::TSNamespaceScope> =
+        let ts_namespace =
             p.get_or_create_exported_namespace_members(name_text, opts.is_export(), true);
         let mut exported_members: js_ast::StoreRef<TSNamespaceMemberMap> =
             ts_namespace.exported_members;
@@ -717,7 +716,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             p.ref_to_ts_namespace_member
                 .insert(arg_ref, TSNamespaceMemberData::Namespace(exported_members));
-            ts_namespace.arg_ref = arg_ref;
+            p.current_scope.ts_namespace.as_mut().unwrap().arg_ref = arg_ref;
 
             p.pop_scope();
         }

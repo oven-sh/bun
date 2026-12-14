@@ -162,7 +162,7 @@ impl<'a> Transpiler<'a> {
         // `E::Object`) — same lifetime as the block-store. Only the bundler
         // resets it; install/`--define` (which also use the block-store) hold
         // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's early-return gate (`memory_allocator() != null`,
+        // the block-store's early-return gate (`has_node_arena()`,
         // Stmt.rs `Store::reset`):
         // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
         // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
@@ -172,7 +172,7 @@ impl<'a> Transpiler<'a> {
         // transpiles left while `--define`/install still hold `StoreRef`s
         // into them (and the side module's debug assert that *its* state is
         // the installed one would fire).
-        if bun_ast::stmt::data::Store::memory_allocator().is_null() {
+        if !bun_ast::ast_memory_allocator::has_node_arena() {
             bun_ast::store_ast_alloc_heap::reset();
         }
     }
@@ -847,13 +847,13 @@ impl<'a> Transpiler<'a> {
         // `from_api` → `defines_from_transform_options` always materialises at
         // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
         // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which `expect()`s the store exists). So there is no
+        // resets it — which asserts that the store exists). So there is no
         // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `Store::init()` only allocates the small `Store` header — the first
+        // `create()` only marks the store — the first
         // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
         // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
         // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) costs nothing beyond that header.
+        // `E::String` expression nodes) allocates nothing.
         // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
         // object-literal JSON is parsed below (during option setup) and the
         // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
@@ -1425,8 +1425,7 @@ fn parse_data_loader<'a>(
                 Err(_) => return None,
             }
         }
-        // SAFETY: outer match arm guarantees one of the six.
-        _ => unsafe { core::hint::unreachable_unchecked() },
+        _ => unreachable!(),
     };
     let mut expr = value_expr;
 

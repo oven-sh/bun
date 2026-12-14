@@ -1138,6 +1138,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
     options.features.dead_code_elimination = false;
     options.features.no_macros = true;
     options.features.top_level_await = true;
+    // The lines are the lines of the file as it runs.
+    options.features.bun_pragma = bun_js_parser::Runtime::BunPragma::Ignore;
     let define = bun_js_parser::Define::default();
     let log = bun_ast::Log::init();
     let parser = bun_js_parser::Parser::init(options, &log, &source, &define, &arena).ok()?;

@@ -1386,6 +1386,17 @@ fn query_string_import_in_test_run_is_left_to_run_time() {
 }
 
 #[test]
+fn bundled_commonjs_is_parsed_as_bun_run_reads_it() {
+    // `bun run` calls any function below the pragma. A build reads only the one that `bun build` writes.
+    let head = "// @bun @bun-cjs\n(function(a, b, module, d, e) {";
+    let bundled = format!("{head}const h = 3;\nmodule.exports = h << (h > (1) ? h : 4);}})\n");
+    with_test_run_host(&[("bundled.ts", &*bundled)], |fixture| {
+        assert_eq!(fixture.parse_failure_of(b"/project/bundled.ts"), None);
+        fixture.take_refusal(Code::UnsupportedOption);
+    });
+}
+
+#[test]
 fn test_file_only_typescript_rejects_is_still_parsed() {
     let refused = "export const h = 3;\nexport const k = h << (h > (1) ? h : 4);";
     let files = [("main.ts", refused), ("both.ts", "export const h = ;")];

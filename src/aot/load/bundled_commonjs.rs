@@ -1,22 +1,8 @@
 use std::ops::Range;
 
 use bun_core::strings;
+use bun_js_parser::bun_cjs_wrapper;
 use bun_sema::hir::{find_transpiled_mark, is_marked_as_commonjs};
-
-const HEAD: [&[u8]; 12] = [
-    b"(",
-    b"function",
-    b"(",
-    b"exports",
-    b",",
-    b"require",
-    b",",
-    b"module",
-    b",",
-    b"__filename",
-    b",",
-    b"__dirname",
-];
 
 pub(crate) fn is_bundled_commonjs(text: &[u8]) -> bool {
     find_transpiled_mark(text).is_some_and(|mark| is_marked_as_commonjs(&text[mark]))
@@ -46,9 +32,15 @@ fn take(text: &[u8], at: usize, token: &[u8]) -> Option<usize> {
 }
 
 fn find_body_start(text: &[u8], start: usize) -> Option<usize> {
-    let names_end = HEAD
+    let mut names_end = [&b"("[..], b"function", b"("]
         .iter()
         .try_fold(start, |at, token| take(text, at, token))?;
+    for (index, name) in bun_cjs_wrapper::PARAMS.iter().enumerate() {
+        if index > 0 {
+            names_end = take(text, names_end, b",")?;
+        }
+        names_end = take(text, names_end, name.as_bytes())?;
+    }
     let list_end = take(text, names_end, b",").unwrap_or(names_end);
     take(text, take(text, list_end, b")")?, b"{")
 }

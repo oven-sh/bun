@@ -243,8 +243,10 @@ test/js/bun/resolve/import-meta-glob.test.ts: import.meta.glob > feature detecti
 # test/bundler. Nearly all of it is what an executable does otherwise on purpose:
 #   a fixture in TypeScript with a type error . what asks about bytecode, the JIT, the engine's loader log, chunks or the bundle's own text . the files and names of source maps . cross-compiling .
 #   --banner and --footer with code . code or a package that is loaded from disk at run time . "preload" in bunfig.toml . Loader.registry . a file's own name under /$bunfs/root, where a bundle has one name .
-#   const, let and class across an import cycle, where `bun run` answers as the executable does and the bundle doesn't.
-# The faults among them: a sqlite file that is absent at the build . two --asset paths that collide.
+#   const, let and class across an import cycle, where `bun run` answers as the executable does and the bundle doesn't .
+#   a `// @bun @bun-cjs` file that does not go on with the function of five parameters that `bun build --format=cjs --target=bun` writes: `bun run` calls whatever function stands there.
+# The faults among them: a sqlite file that is absent at the build . two --asset paths that collide .
+#   an `import` statement or `import.meta` in the function of a `// @bun @bun-cjs` file, which runs compiled and is a SyntaxError in `bun run`.
 # bundler_bytecode_portable.test.ts and compile-elf-segment-layout.test.ts are not held: they ask about bytecode files and about the layout of a bundle's executable alone.
 test/bundler/bun-build-api.test.ts: Bun.build > an entry point that resolves to a builtin or to a non-code data: URL is a build error
 test/bundler/bun-build-api.test.ts: Bun.build > an entry point too long for a path buffer is reported like any other missing one
@@ -298,6 +300,18 @@ test/bundler/bun-build-compile.test.ts: Bun.build compile > the sources of an ex
 test/bundler/bun-build-compile.test.ts: Bun.build compile > the sources of an executable know where their lines start (esm, bytecode: true, minify: false, utf16: true)
 test/bundler/bun-build-compile.test.ts: Bun.build compile > the sources of an executable know where their lines start (esm, bytecode: true, minify: true, utf16: false)
 test/bundler/bun-build-compile.test.ts: ELF section > compiled binary preserves PT_GNU_STACK and no late PT_LOAD for .bun (#29963)
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > `import.meta` in the wrapper
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a `var` with the name of the sixth parameter
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a directive before the wrapper
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a function with the name of the sixth parameter
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a named function
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a seventh parameter
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a sixth parameter
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > a statement before the wrapper
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > an arrow function
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > an import statement in the wrapper
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > other parameter names
+test/bundler/bundler_bun.test.ts: bundler > bun/BunCjsFile shapes > written with a declaration --footer
 test/bundler/bundler_bun.test.ts: bundler > bun/TargetBunNoSourcemapMessage
 test/bundler/bundler_bun.test.ts: bundler > bun/TargetBunSourcemapInline
 test/bundler/bundler_bun.test.ts: bundler > bun/UnknownBunSpecifierDoesNotLoadThePackageNamedLikeItsSuffix-esm

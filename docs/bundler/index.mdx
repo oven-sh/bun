@@ -373,6 +373,8 @@ If any entrypoint contains a Bun shebang (`#!/usr/bin/env bun`), the bundler def
 
 When you use `target: "bun"` and `format: "cjs"` together, the bundler adds the `// @bun @bun-cjs` pragma, and the CommonJS wrapper function is not compatible with Node.js.
 
+`bun build` and `Bun.Transpiler` read a `// @bun @bun-cjs` file as the CommonJS module inside the wrapper function. It is an error when that pragma is not followed by the wrapper function that the bundler writes.
+
 </Card>
 
 <Card title="node" icon="node">

@@ -985,7 +985,6 @@ impl SendQueueOwner {
             // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
             SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }
                 .this_value
-                .get()
                 .try_get()
                 .unwrap_or_default(),
             SendQueueOwner::Instance => JSValue::ZERO,
@@ -2045,8 +2044,8 @@ fn handle_ipc_message(
     'handle_message: {
         if let DecodedIPCMessage::Data(msg_data) = &message {
             let msg_data = *msg_data;
-            if msg_data.is_object() {
-                let Some(cmd) = msg_data.fast_get(global_this, jsc::BuiltinName::cmd)? else {
+            if let Some(object) = msg_data.get_object() {
+                let Some(cmd) = object.fast_get(global_this, jsc::BuiltinName::cmd)? else {
                     break 'handle_message;
                 };
                 if cmd.is_string() {

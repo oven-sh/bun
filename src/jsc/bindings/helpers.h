@@ -233,7 +233,7 @@ static const unsigned char* taggedUTF16Ptr(const char16_t* ptr)
 // Overload for `StringImpl*` so callers like `toEncodedSlice(string.impl())` resolve here
 // instead of implicitly constructing a temporary `WTF::StringView` (which, in debug builds
 // with CHECK_STRINGVIEW_LIFETIME, takes a lock and heap-allocates an UnderlyingString entry).
-static EncodedSlice toEncodedSlice(const WTF::StringImpl* str)
+static EncodedSlice toEncodedSlice(const WTF::StringImpl* str LIFETIME_BOUND)
 {
     return (!str || str->isEmpty())
         ? EncodedSliceEmpty

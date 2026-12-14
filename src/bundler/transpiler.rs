@@ -22,7 +22,95 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 // is structurally equivalent (growable ring buffer); swap once the re-export lands.
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
-use js_ast::Macro::MacroContext;
+/// The parts of a transpiler that the parser calls into.
+pub struct ParserHost<'host, 'a> {
+    pub resolver: &'host mut Resolver<'a>,
+    /// Replaces `resolver` for globs.
+    glob_resolver: Option<&'host mut Resolver<'a>>,
+    /// Receives the messages of the resolvers.
+    pub resolver_log: &'host bun_ast::Log,
+    /// [`Transpiler::env`] of a transpiler that is borrowed for `'host`.
+    env: *const dot_env::Loader,
+    /// Also for the caller of `new`, whose transpiler stays borrowed.
+    pub options: &'host options::BundleOptions<'a>,
+    /// A structured clone, for every macro call.
+    pub macro_last_argument: Option<&'host [u8]>,
+}
+
+impl<'host, 'a> ParserHost<'host, 'a> {
+    pub fn new(
+        transpiler: &'host mut Transpiler<'a>,
+        glob_resolver: Option<&'host mut Resolver<'a>>,
+        resolver_log: &'host bun_ast::Log,
+        macro_last_argument: Option<&'host [u8]>,
+    ) -> Self {
+        Self {
+            resolver: &mut transpiler.resolver,
+            glob_resolver,
+            resolver_log,
+            env: transpiler.env,
+            options: &transpiler.options,
+            macro_last_argument,
+        }
+    }
+
+    pub fn env(&self) -> &dot_env::Loader {
+        // SAFETY: as for `Transpiler::env`.
+        unsafe { &*self.env }
+    }
+}
+
+// Defined in `bun_js_parser_jsc::Macro`.
+bun_core::declare_linked! {
+    fn __bun_call_macro(
+        host: &mut ParserHost<'_, '_>,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error>;
+}
+
+impl js_ast::Host for ParserHost<'_, '_> {
+    fn call_macro(
+        &mut self,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error> {
+        __bun_call_macro(
+            self,
+            arena,
+            import_record_path,
+            source_dir,
+            log,
+            source,
+            import_range,
+            caller,
+            function_name,
+        )
+    }
+
+    fn resolve_glob_alias(
+        &mut self,
+        importer_dir: &[u8],
+        glob: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let resolver = self.glob_resolver.as_deref_mut().unwrap_or(self.resolver);
+        resolver.log.redirect_to(self.resolver_log, || {
+            resolver.import_meta_glob_alias(importer_dir, glob)
+        })
+    }
+}
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
 /// now acts mostly as a configuration object, but it also contains stateful
@@ -131,17 +219,6 @@ impl<'a> Transpiler<'a> {
         let env = self.env_mut();
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env))
-    }
-
-    /// # Safety
-    /// The contract of [`MacroContext::new`].
-    pub unsafe fn macro_context<'p>(
-        this: *mut Self,
-        resolver_log: &'p bun_ast::Log,
-        last_argument: Option<&'p [u8]>,
-    ) -> MacroContext<'p> {
-        // SAFETY: the caller's contract.
-        unsafe { MacroContext::new(this.cast(), resolver_log, last_argument) }
     }
 
     /// Returns the resolver's auto-install package-manager handle. Errs when
@@ -661,7 +738,7 @@ pub struct ParseOptions<'a, 'b> {
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
     /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
     pub data_url_body: Option<&'a mut Vec<u8>>,
-    pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
+    pub replace_exports: Option<&'b bun_ast::runtime::ReplaceableExportMap>,
     pub test_role: bun_ast::runtime::TestRunRole,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
@@ -1092,7 +1169,7 @@ impl<'a> Transpiler<'a> {
                 let _ = &this_parse.macro_remappings;
 
                 use js_ast::parser::options as p_opts;
-                let mut opts = js_ast::ParserOptions::<'_> {
+                let mut opts = js_ast::ParserOptions {
                     ts: loader.is_typescript(),
                     jsx: to_parser_jsx_pragma(jsx),
                     keep_names: true,
@@ -1102,11 +1179,11 @@ impl<'a> Transpiler<'a> {
                     use_define_for_class_fields: this_parse.use_define_for_class_fields,
                     suppress_warnings_about_weird_code: true,
                     features: js_ast::RuntimeFeatures::default(),
+                    replace_exports: this_parse.replace_exports.filter(|it| !it.is_empty()),
                     tree_shaking: self.options.tree_shaking,
                     bundle: false,
                     code_splitting: false,
                     package_version: b"",
-                    macro_context: None,
                     macro_remap: None,
                     warn_about_unbundled_modules: !target.is_bun(),
                     allow_unresolved: &p_opts::AllowUnresolved::DEFAULT,
@@ -1114,7 +1191,12 @@ impl<'a> Transpiler<'a> {
                     jsc_builtin_syntax: false,
                     output_format: p_opts::Format::Esm,
                     transform_only: self.options.transform_only,
-                    import_meta_glob: None,
+                    // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
+                    import_meta_glob: if this_parse.allow_commonjs {
+                        js_ast::ImportMetaGlobMode::Expand
+                    } else {
+                        js_ast::ImportMetaGlobMode::LeaveAsWritten
+                    },
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1191,37 +1273,20 @@ impl<'a> Transpiler<'a> {
                 opts.features.top_level_await = true;
 
                 opts.features.is_macro_runtime = target == crate::options_impl::Target::BunMacro;
-                // `bun_ast::runtime::ReplaceableExport` IS
-                // `js_ast::Runtime::ReplaceableExport`, so the inner
-                // `StringArrayHashMap` moves directly into the newtype.
-                opts.features.replace_exports = bun_ast::runtime::ReplaceableExportMap {
-                    entries: this_parse.replace_exports,
-                };
 
+                let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.
-                let define: &'p js_ast::defines::Define;
-                let transpiler = core::ptr::from_mut(self);
-                // SAFETY: `self` is not used again until the parser returns, and neither table is
-                // replaced before the returned `Ast` is printed. Erased to `'p` so that `Ast<'p>`
-                // is not pinned to the `&mut self` borrow.
-                unsafe {
-                    define = &*(*transpiler).options.define;
-                    opts.macro_remap = Some(&(*transpiler).options.macro_remap);
-                    opts.macro_context = Some(Self::macro_context(
-                        transpiler,
-                        log,
-                        this_parse.macro_last_argument,
-                    ));
-                }
-                // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                if this_parse.allow_commonjs {
-                    // SAFETY: the resolver outlives the parse, which only calls it from this thread.
-                    opts.import_meta_glob = Some(unsafe {
-                        Resolver::import_meta_glob_host(&raw mut (*transpiler).resolver, log)
-                    });
-                }
+                // SAFETY: neither table is replaced while the returned `Ast<'p>`, which borrows names
+                // from them, is alive.
+                let (define, macro_remap) = unsafe {
+                    (
+                        bun_ptr::detach_lifetime_ref(&*host.options.define),
+                        bun_ptr::detach_lifetime_ref(&host.options.macro_remap),
+                    )
+                };
+                opts.macro_remap = Some(macro_remap);
 
                 // spec calls `transpiler.resolver.caches.js.parse`.
                 // The resolver-side `cache::JavaScript` is a fieldless
@@ -1235,6 +1300,7 @@ impl<'a> Transpiler<'a> {
                     define,
                     log,
                     source,
+                    &mut host,
                     this_parse.runtime_transpiler_cache,
                 ) {
                     Ok(Some(r)) => r,
@@ -2256,10 +2322,9 @@ impl<'a> Transpiler<'a> {
             return Ok(None);
         };
         let file_path_text: &'static [u8] = crate::linker::dupe(file_path_ref.text);
-        let file_path_ext: &'static [u8] = crate::linker::dupe(file_path_ref.name().ext);
 
         // Step 1. Parse & scan
-        let loader = self.options.loader(file_path_ext);
+        let loader = self.options.loader(file_path_ref.name().ext);
 
         let mut file_path = Fs::Path::init(file_path_text);
 
@@ -2328,7 +2393,7 @@ impl<'a> Transpiler<'a> {
                     use_define_for_class_fields,
                     virtual_source: None,
                     data_url_body: Some(&mut data_url_body),
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                     test_role: bun_ast::runtime::TestRunRole::None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
@@ -2425,15 +2490,31 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Wasm
             | options::Loader::File
             | options::Loader::Napi => {
-                output_file.value = self.build_copied_file_output(file_path_text, file_path_ext)?;
+                if let Err(err) = self.build_copied_file_output(&mut output_file) {
+                    self.log_read_error(file_path.pretty, err.name());
+                    return Ok(None);
+                }
             }
         }
 
         if let crate::output_file::Value::Buffer { bytes } = &output_file.value {
-            output_file.dest_path = self.transform_only_dest_path(file_path_text, loader, bytes);
+            output_file.dest_path = self.transform_only_dest_path(&output_file, bytes);
         }
 
         Ok(Some(output_file))
+    }
+
+    #[cold]
+    fn log_read_error(&self, file_path_pretty: &[u8], error_name: &[u8]) {
+        self.log().add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "Could not read \"{}\": {}",
+                bstr::BStr::new(file_path_pretty),
+                bun_core::coreutils_error_map::Described(error_name),
+            ),
+        );
     }
 
     fn entry_naming_template(&self) -> options::PathTemplate {
@@ -2447,20 +2528,25 @@ impl<'a> Transpiler<'a> {
     /// Mirrors the entry-point naming in `computeChunks`.
     fn transform_only_dest_path(
         &self,
-        file_path_text: &[u8],
-        loader: options::Loader,
+        output_file: &options::OutputFile,
         output: &[u8],
     ) -> Box<[u8]> {
-        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, file_path_text);
+        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, &output_file.src_path);
         let pathname = Fs::PathName::init(&rel_to_root);
+        let is_asset = output_file.output_kind == options::OutputKind::Asset;
 
-        let ext: &[u8] = if loader == options::Loader::Css {
+        let ext: &[u8] = if is_asset {
+            pathname.ext_without_leading_dot()
+        } else if output_file.loader == options::Loader::Css {
             b"css"
         } else {
             b"js"
         };
 
         let mut template = self.entry_naming_template();
+        if is_asset && pathname.ext.is_empty() {
+            template.data = strings::replace_owned(&template.data, b".[ext]", b"").into();
+        }
         template.placeholder.dir = pathname.dir.into();
         if bun_paths::is_absolute(&rel_to_root) {
             template.resolve_dir(&self.options.root_dir);
@@ -2502,15 +2588,7 @@ impl<'a> Transpiler<'a> {
         let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "Could not read \"{}\": {}",
-                        bstr::BStr::new(file_path_pretty),
-                        bun_core::coreutils_error_map::Described(err.name()),
-                    ),
-                );
+                self.log_read_error(file_path_pretty, err.name().as_bytes());
                 return None;
             }
         };
@@ -2599,19 +2677,22 @@ impl<'a> Transpiler<'a> {
     #[cold]
     #[inline(never)]
     fn build_copied_file_output(
-        &mut self,
-        file_path_text: &'static [u8],
-        file_path_ext: &[u8],
-    ) -> crate::Result<crate::output_file::Value> {
-        let hashed_name =
-            crate::Linker::get_hashed_filename(&bun_paths::fs::Path::init(file_path_text), None)?;
-        let mut pathname = Vec::with_capacity(hashed_name.len() + file_path_ext.len());
-        pathname.extend_from_slice(hashed_name);
-        pathname.extend_from_slice(file_path_ext);
-        Ok(crate::output_file::Value::Copy(
-            crate::output_file::FileOperation {
-                pathname: pathname.into_boxed_slice(),
-            },
-        ))
+        &self,
+        output_file: &mut options::OutputFile,
+    ) -> bun_sys::Result<()> {
+        let file = bun_sys::File::openat(FD::cwd(), &output_file.src_path, bun_sys::O::RDONLY, 0)?;
+        let stat = file.stat()?;
+        let template = self.entry_naming_template();
+        let bytes_to_hash = if template.needs(options::PlaceholderField::Hash) {
+            file.read_to_end()?
+        } else {
+            Vec::new()
+        };
+        output_file.output_kind = options::OutputKind::Asset;
+        output_file.size = stat.st_size as usize;
+        output_file.is_executable = stat.st_mode as bun_sys::Mode & bun_sys::S::IXUSR != 0;
+        output_file.value = crate::output_file::Value::Copy;
+        output_file.dest_path = self.transform_only_dest_path(output_file, &bytes_to_hash);
+        Ok(())
     }
 }

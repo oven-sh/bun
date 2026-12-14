@@ -802,8 +802,8 @@ fn context_has<'a>(heap: &JsHeap<'a>, context: JsLocal<'a>, part: &[u8]) -> bool
     let part = heap.create_atom_string(EncodedSlice::latin1(part));
     (context.downcast::<JSObject>())
         .and_then(|it| it.get_direct(heap, part))
-        .map(JsLocal::to_js)
-        .is_some_and(|it| it.is_number() && it.as_number() != f64::from(OMITTED))
+        .and_then(|it| it.to_js().get_number())
+        .is_some_and(|it| it != f64::from(OMITTED))
 }
 
 pub(crate) fn has_port<'a>(heap: &JsHeap<'a>, this: JsLocal<'a>) -> bool {

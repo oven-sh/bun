@@ -819,8 +819,10 @@ unsafe extern "C" fn napi_create_string_latin1(
         return env.ok();
     }
 
-    let (string, bytes) = bun_core::String::create_uninitialized_latin1(slice.len());
-    bytes.copy_from_slice(slice);
+    let string = bun_core::String::clone_latin1(slice);
+    if string.is_dead() {
+        return env.generic_failure();
+    }
 
     let js = match string.into_js(env.to_js()) {
         Ok(v) => v,
@@ -915,6 +917,9 @@ unsafe extern "C" fn napi_create_string_utf16(
     }
 
     let (string, chars) = bun_core::String::create_uninitialized_utf16(slice.len());
+    if string.is_dead() {
+        return env.generic_failure();
+    }
     bun_core::slice_as_bytes_mut(chars).copy_from_slice(bun_core::slice_as_bytes(slice));
 
     if cfg!(debug_assertions) {

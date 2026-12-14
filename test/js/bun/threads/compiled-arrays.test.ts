@@ -65,10 +65,10 @@ describe.each([
   });
 });
 
-async function compileAndRun(files: Record<string, string>, ...prefix: string[]) {
+async function compileAndRun(files: Record<string, string>, flags: string[] = [], ...prefix: string[]) {
   using dir = tempDir("threads-compiled-alone", files);
   const executable = join(String(dir), isWindows ? "program.exe" : "program");
-  const built = await run(bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable);
+  const built = await run(bunExe(), "compile", ...flags, join(String(dir), "main.mjs"), "--outfile", executable);
   expect(built).toMatchObject({ exitCode: 0 });
   return await run(...prefix, executable);
 }
@@ -112,8 +112,77 @@ test.concurrent.if(isLinux)(
     const source = `
       const fill = () => Array.from({ length: 2e6 }, (_, i) => ({ i }));
       console.log([new Thread(fill), new Thread(fill)].map(thread => thread.join().at(-1).i).join());`;
-    expect(await compileAndRun({ "main.mjs": source }, "env", "Malloc=1")).toEqual({
+    expect(await compileAndRun({ "main.mjs": source }, [], "env", "Malloc=1")).toEqual({
       stdout: "1999999,1999999\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
+describe.each([
+  ["constructor", "Object"],
+  ["push", "function (value) { this.unshift(-value); }"],
+])("another thread gives a new list its own %s", (name, value) => {
+  test.concurrent.each(["list.push(values[i] * 2);", "const sum = values[i] + values[i]; list.push(sum);"])(
+    "and proof checks hold in a loop of %s",
+    async turn => {
+      const source = `
+        let given = null;
+        const thread = new Thread(() => {
+          for (let i = 0; i < 2; i++) {
+            while (given === null);
+            try { given.${name} = ${value}; } catch (error) { console.error(error); }
+            given = null;
+          }
+        });
+        function doubled(values) {
+          const list = [];
+          // Atomics would make the compiler forget what it knows of the list.
+          given = list;
+          while (given !== null);
+          for (let i = 0; i < values.length; i++) { ${turn} }
+          return list;
+        }
+        const first = doubled([1, 2]), second = doubled([3.5]);
+        thread.join();
+        // A plain flag does not publish the change, so either push may have run.
+        console.log([...first, ...second].map(Math.abs).sort().join(), Object.hasOwn(first, "${name}"));`;
+      const flags = ["--aot-harden=proof-checks", "--aot-testing=ShareEverything"];
+      expect(await compileAndRun({ "main.mjs": source }, flags)).toEqual({
+        stdout: "2,4,7 true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    120_000,
+  );
+});
+
+test.concurrent(
+  "a function that is walked closed iterates and captures a static private field",
+  async () => {
+    const source = `
+      class Holder {
+        static #list = [3, 1, 2];
+        static copy() {
+          const view = new Int32Array(3);
+          let i = 0;
+          for (const value of Holder.#list) view[i++] = value;
+          const list = Holder.#list;
+          const count = () => list.length;
+          return view.subarray(0, count());
+        }
+        static replace() {
+          Holder.#list = [4, 5];
+        }
+      }
+      for (let i = 0; i < 9; i++) Holder.copy();
+      new Thread(Holder.replace).join();
+      console.log(Holder.copy().join());`;
+    expect(await compileAndRun({ "main.mjs": source }, ["--aot-testing=ForceWalkMode:Closed"])).toEqual({
+      stdout: "4,5\n",
       stderr: "",
       exitCode: 0,
     });

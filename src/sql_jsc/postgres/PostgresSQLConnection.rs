@@ -395,8 +395,7 @@ impl PostgresSQLConnection {
             )
         });
         debug!("flushData: wrote {}/{} bytes", wrote, chunk.len());
-        if wrote > 0 {
-            let wrote = usize::try_from(wrote).expect("int cast");
+        if let Ok(wrote @ 1..) = usize::try_from(wrote) {
             SocketMonitor::write(&chunk[..wrote]);
             self.write_buffer.with_mut(|b| b.consume(wrote));
         }

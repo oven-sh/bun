@@ -172,6 +172,7 @@ dependencies = [
  "bun_glob",
  "bun_hash",
  "bun_js_parser",
+ "bun_opaque",
  "bun_options_types",
  "bun_paths",
  "bun_react_compiler",
@@ -654,7 +655,6 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_dispatch",
- "bun_dotenv",
  "bun_io",
  "bun_ptr",
  "bun_threading",
@@ -742,6 +742,7 @@ name = "bun_hash"
 version = "0.0.0"
 dependencies = [
  "bun_highway",
+ "bun_pod",
  "rustc-hash",
 ]
 
@@ -1230,6 +1231,7 @@ name = "bun_lint_eslint"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_collections",
  "bun_core",
  "bun_glob",
  "bun_hash",

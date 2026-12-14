@@ -10,8 +10,8 @@ use super::wire::{self, result};
 use crate::context::Severity;
 use crate::fix::{Fix, SuggestionKind};
 use crate::linter::{
-    Data, LintMessage, NotNumbers, RuleId, Suggestion, Suppression, SuppressionKind, Utf16Offsets,
-    write_json,
+    Data, Extras, LintMessage, NotNumbers, RuleId, Suggestion, Suppression, SuppressionKind,
+    Utf16Offsets, write_json,
 };
 use crate::options::Json;
 use crate::span::Span;
@@ -157,18 +157,22 @@ fn message_of(json: &Json, offsets: &Utf16OffsetTable, find_rule: &FindRule) -> 
             .get(b"message")
             .and_then(Json::as_str)
             .unwrap_or_default()
-            .to_vec(),
+            .to_vec()
+            .into(),
         message_id: text_of(json.get(b"messageId")).map(Cow::Owned),
         line: number(json.get(b"line")).unwrap_or(0),
         column: number(json.get(b"column")).unwrap_or(0),
         end: number(json.get(b"endLine")).zip(number(json.get(b"endColumn"))),
         is_fatal: json.get(b"fatal").and_then(Json::as_bool) == Some(true),
         fix: fix_of(json.get(b"fix"), offsets),
-        suggestions: list(b"suggestions")
-            .iter()
-            .filter_map(|it| suggestion_of(it, offsets))
-            .collect(),
-        suppressions: list(b"suppressions").iter().map(suppression_of).collect(),
+        extras: Extras::boxed(Extras {
+            suggestions: list(b"suggestions")
+                .iter()
+                .filter_map(|it| suggestion_of(it, offsets))
+                .collect(),
+            suppressions: list(b"suppressions").iter().map(suppression_of).collect(),
+            ..Extras::default()
+        }),
         not_numbers: NotNumbers {
             line: matches!(json.get(b"line"), Some(Json::Null)),
             column: matches!(json.get(b"column"), Some(Json::Null)),
@@ -190,7 +194,7 @@ pub fn read_messages(
         .unwrap_or_default()
         .iter()
         .map(|it| message_of(it, &offsets, find_rule))
-        .partition(|it| it.suppressions.is_empty())
+        .partition(|it| it.suppressions().is_empty())
 }
 
 /// Appends what ESLint has before `_distinguishSuppressedMessages`: `shown` and `suppressed` merged into one array.

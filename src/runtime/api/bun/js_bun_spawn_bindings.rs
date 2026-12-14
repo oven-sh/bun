@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use core::ptr::NonNull;
 
 use crate::ipc as IPC;
 #[cfg(not(windows))]
@@ -53,11 +52,6 @@ impl JSValueSpawnExt for JSValue {
 #[inline]
 fn signal_code_from_js(val: JSValue, global: &JSGlobalObject) -> JsResult<SignalCode> {
     bun_sys_jsc::signal_code_jsc::from_js(val, global)
-}
-
-#[inline]
-fn subprocess_ipc_owner(ptr: *mut SubprocessT<'_>) -> Option<IPC::SendQueueOwner> {
-    core::ptr::NonNull::new(ptr.cast::<SubprocessT<'static>>()).map(IPC::SendQueueOwner::Subprocess)
 }
 
 bun_output::declare_scope!(Subprocess, hidden);
@@ -286,9 +280,9 @@ impl Drop for SpawnedTerminal<'_> {
 
 /// Reports the exit of a child that could not be watched, once the rest of its `Subprocess` is set up. That runs
 /// `onExit`, so not with an exception pending.
-struct ReportUnwatchedExit(bun_ptr::BackRef<SubprocessT<'static>>);
+struct ReportUnwatchedExit<'a>(&'a SubprocessT);
 
-impl Drop for ReportUnwatchedExit {
+impl Drop for ReportUnwatchedExit<'_> {
     fn drop(&mut self) {
         let process = &self.0.process;
         let mut rusage = bun_core::ffi::zeroed::<Rusage>();
@@ -307,7 +301,7 @@ impl Drop for ReportUnwatchedExit {
 }
 
 /// Stands in for the JS wrapper, which a sync `Subprocess` does not get.
-struct SyncWrapper(bun_ptr::RefPtr<SubprocessT<'static>>);
+struct SyncWrapper(bun_ptr::RefPtr<SubprocessT>);
 
 impl Drop for SyncWrapper {
     fn drop(&mut self) {
@@ -1127,17 +1121,12 @@ fn spawn_maybe_sync(
         process,
         pid_rusage: Cell::new(None),
         // stdin/stdout/stderr are assigned immediately after this literal.
-        // `Writable.init()` writes to `subprocess.weak_file_sink_stdin_ptr`,
-        // `subprocess.flags` and `subprocess.stdin_sink_ref` for `.pipe` /
-        // `.readable_stream` stdin; if called from inside this aggregate
-        // initializer those writes are clobbered by the `ref_count`, `flags`,
-        // and default `weak_file_sink_stdin_ptr` initializers below.
+        // `Writable::init` needs the finished `Subprocess`.
         // stdout/stderr are deferred
         // so that if `Writable.init()` fails the catch block doesn't have to
         // tear down unstarted `PipeReader`s (whose `deinit()` asserts
         // `isDone()`).
         stdin: JsCell::new(Writable::Ignore),
-        stdin_sink_ref: Cell::new(None),
         stdout: JsCell::new(Readable::Ignore),
         stderr: JsCell::new(Readable::Ignore),
         ref_count: bun_ptr::RefCount::init(),
@@ -1150,17 +1139,17 @@ fn spawn_maybe_sync(
         kill_signal,
         stderr_maxbuf: JsCell::new(None),
         stdout_maxbuf: JsCell::new(None),
-        terminal: Cell::new(
-            existing_terminal
-                .as_ref()
-                .or(terminal_info.0.as_ref())
-                .and_then(|t| NonNull::new(t.as_ptr())),
-        ),
+        terminal_kind: if terminal_info.0.is_some() {
+            Subprocess::TerminalKind::Inline
+        } else if existing_terminal.is_some() {
+            Subprocess::TerminalKind::Existing
+        } else {
+            Subprocess::TerminalKind::None
+        },
         observable_getters: Default::default(),
         closed: Default::default(),
         this_value: Default::default(),
-        weak_file_sink_stdin_ptr: Cell::new(None),
-        abort_handle: bun_jsc::AbortHandle::for_owner::<SubprocessT<'static>>(),
+        abort_handle: bun_jsc::AbortHandle::for_owner::<SubprocessT>(),
         context: cx.context().id(),
         event_loop_timer_refd: Cell::new(false),
         event_loop_timer: crate::timer::EventLoopTimer::init_paused(
@@ -1171,12 +1160,11 @@ fn spawn_maybe_sync(
     });
     let subprocess_ptr = subprocess_ref.as_ptr();
     let subprocess = &*subprocess_ref;
-    let subprocess_nn = subprocess_ref.as_non_null();
 
     // Address-dependent fields, filled now that `subprocess` has a stable address.
     if let Some(max_buffer) = max_buffer {
         let owner = max_buf::Owner {
-            ptr: subprocess_nn.cast::<()>(),
+            ptr: subprocess_ref.as_non_null().cast::<()>(),
             on_overflow: SubprocessT::on_max_buffer,
         };
         // SAFETY: both refs are fields of the owner.
@@ -1190,7 +1178,9 @@ fn spawn_maybe_sync(
         if let Some(ipc_mode) = maybe_ipc_mode {
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
-                subprocess_ipc_owner(subprocess_ptr),
+                Some(IPC::SendQueueOwner::Subprocess(
+                    subprocess_ref.as_non_null(),
+                )),
             )));
         }
     }
@@ -1232,14 +1222,14 @@ fn spawn_maybe_sync(
     subprocess.stdout.set(Readable::init(
         &stdout,
         event_loop,
-        subprocess_nn,
+        bun_ptr::ParentRef::new(subprocess),
         spawned_stdout,
         subprocess.stdout_maxbuf.get().as_ref(),
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
         event_loop,
-        subprocess_nn,
+        bun_ptr::ParentRef::new(subprocess),
         spawned_stderr,
         subprocess.stderr_maxbuf.get().as_ref(),
     ));
@@ -1261,19 +1251,12 @@ fn spawn_maybe_sync(
             // down from on_process_exit.
             terminal.release_pseudoconsole_reference();
         }
-        subprocess.update_flags(|f| f.insert(Subprocess::Flags::OWNS_TERMINAL));
     }
     // existing_terminal: don't close slave_fd - user manages lifecycle and can reuse
 
     subprocess.process.set_exit_owner(&subprocess_ref);
 
     promise_for_stream.ensure_still_alive();
-    subprocess.update_flags(|f| {
-        f.set(
-            Subprocess::Flags::IS_STDIN_A_READABLE_STREAM,
-            promise_for_stream != JSValue::ZERO,
-        )
-    });
 
     #[cfg(unix)]
     let mut posix_ipc_err: Option<sys::Error> = None;
@@ -1281,7 +1264,9 @@ fn spawn_maybe_sync(
     if flavor == Flavor::Async
         && let Some(mode) = maybe_ipc_mode
     {
-        let owner = subprocess_ipc_owner(subprocess_ptr);
+        let owner = Some(IPC::SendQueueOwner::Subprocess(
+            subprocess_ref.as_non_null(),
+        ));
         match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
             Ok(queue) => subprocess.ipc_data.set(Some(queue)),
             Err(err) => {
@@ -1331,18 +1316,13 @@ fn spawn_maybe_sync(
         }
     }
 
-    if matches!(subprocess.stdin.get(), Writable::Pipe(_)) && promise_for_stream == JSValue::ZERO {
-        // Store the whole-allocation `*mut Subprocess` so Writable::on_close can raw-project stdin.
-        // SAFETY: `subprocess_ptr` is the stable boxed Subprocess; stdin was just confirmed `Pipe`.
-        unsafe {
-            if let Writable::Pipe(pipe) = (*subprocess_ptr).stdin.get() {
-                (*pipe.as_ptr())
-                    .source
-                    .set(WebCore::streams::SourceHandle::Subprocess(
-                        bun_ptr::BackRef::from_raw(subprocess_ptr.cast::<SubprocessT<'static>>()),
-                    ));
-            }
-        }
+    if promise_for_stream == JSValue::ZERO
+        && let Writable::Pipe(pipe) = subprocess.stdin.get()
+    {
+        // SAFETY: before the subprocess is freed, `detach_stdin_source` clears `source` or `Writable::on_close` drops
+        // the pipe's last stored ref.
+        let source = unsafe { bun_ptr::BackRef::from_raw(subprocess_ptr) };
+        (pipe.source).set(WebCore::streams::SourceHandle::Subprocess(source));
     }
 
     let mut send_exit_notification = false;
@@ -1397,8 +1377,7 @@ fn spawn_maybe_sync(
         }
     }
 
-    let report_exit =
-        send_exit_notification.then(|| ReportUnwatchedExit(bun_ptr::BackRef::from(subprocess_nn)));
+    let report_exit = send_exit_notification.then(|| ReportUnwatchedExit(subprocess));
 
     // Start the readers before the Writable::Buffer stdin writer so that if
     // the writer's start() throws below, on_process_exit drains started readers.

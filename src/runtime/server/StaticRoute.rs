@@ -4,6 +4,7 @@
 use core::cell::Cell;
 use core::mem::size_of;
 
+use bun_core::LosslessFrom;
 use bun_http::headers::append_etag;
 use bun_http::{Headers, Method};
 use bun_ptr::RefPtr;
@@ -410,7 +411,7 @@ impl StaticRoute {
         let blob = &self.blob;
         let all_bytes = blob.slice();
 
-        let off = usize::try_from((all_bytes.len() as u64).min(write_offset)).unwrap();
+        let off = usize::lossless_from(write_offset).min(all_bytes.len());
         let bytes = &all_bytes[off..];
 
         resp.try_end(bytes, all_bytes.len(), resp.should_close_connection())

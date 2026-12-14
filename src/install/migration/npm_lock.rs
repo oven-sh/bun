@@ -171,7 +171,7 @@ fn unverified_packages(migrator: &Migrator<'_>) -> Vec<PackageID> {
     let (resolutions, metas) = (packages.items_resolution(), packages.items_meta());
     let without_url = (0..resolutions.len() as PackageID).filter(|&id| {
         let res = &resolutions[id as usize];
-        res.tag == resolution::Tag::Npm && res.npm().url.is_empty()
+        matches!(res.kind(), resolution::Kind::Npm(npm) if npm.url.is_empty())
     });
     let mut ids: Vec<PackageID> = (migrator.unverifiable.iter())
         .map(|&j| migrator.entry_package_ids[j as usize])
@@ -442,9 +442,9 @@ impl<'a> Migrator<'a> {
             res.fmt_for_debug(self.this.buffers.string_bytes.as_slice())
         );
 
-        if res.tag == resolution::Tag::Npm {
+        if let Some(npm) = res.try_npm_mut() {
             let buf = self.this.buffers.string_bytes.as_slice();
-            let url = res.npm().url.slice(buf);
+            let url = npm.url.slice(buf);
             let configured_registry = self.manager.scope_for_package_name(name).url.href();
             if !lockfile::bun_lock::url_is_under_registry(url, configured_registry)
                 && !lockfile::bun_lock::url_is_under_registry(
@@ -455,7 +455,7 @@ impl<'a> Migrator<'a> {
             {
                 // A tarball from that host could not be verified. With an empty URL, the package is
                 // downloaded from the configured registry instead.
-                res.npm_mut().url = SemverString::default();
+                npm.url = SemverString::default();
                 self.unverifiable.push(j);
             }
         }

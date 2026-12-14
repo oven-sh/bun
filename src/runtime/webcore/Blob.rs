@@ -19,7 +19,8 @@ use crate::webcore::jsc::{
 use bun_core as bun;
 use bun_core::Output;
 use bun_core::{
-    CStrRef, EncodedSlice, String as BunString, Utf8Bytes, WTFStringImplExt as _, strings,
+    CStrRef, EncodedSlice, LosslessFrom, String as BunString, Utf8Bytes, WTFStringImplExt as _,
+    strings,
 };
 use bun_http_types::MimeType::MimeType;
 use bun_jsc::{EncodedSliceJsc as _, StringJsc as _, bun_string_jsc};
@@ -1035,10 +1036,7 @@ impl BlobExt for Blob {
             .to_js());
         };
 
-        if self.is_s3() {
-            let store::Data::S3(s3) = &store.data else {
-                unreachable!()
-            };
+        if let store::Data::S3(s3) = &store.data {
             let aws_options = match s3.get_credentials_with_options(extra_options, cx.global()) {
                 Ok(o) => o,
                 Err(err) => {
@@ -1216,7 +1214,10 @@ impl BlobExt for Blob {
             .offset
             .get()
             .saturating_add(SizeType::try_from(relative_start).expect("int cast"));
-        let len = SizeType::try_from((relative_end.saturating_sub(relative_start)).max(0)).unwrap();
+        let len: SizeType = relative_end
+            .saturating_sub(relative_start)
+            .max(0)
+            .unsigned_abs();
 
         // This copies over the charset field
         // which is okay because this will only be a <= slice
@@ -2310,7 +2311,7 @@ impl BlobExt for Blob {
         if check_s3
             && !bun_removable_features::is_removed(bun_removable_features::Feature::S3Client)
         {
-            if let PathOrFileDescriptor::Path(p) = &*path_or_fd {
+            if let PathOrFileDescriptor::Path(p) = path_or_fd {
                 if p.slice().starts_with(b"s3://") {
                     let vm = global_this.bun_vm();
                     // `bun_dotenv::Loader` (T2) returns its local POD mirror by
@@ -2319,13 +2320,7 @@ impl BlobExt for Blob {
                     // (dotenv cannot name the s3_signing type — upward dep).
                     let env_creds = vm.transpiler.get().env_mut().get_s3_credentials();
                     let credentials = crate::webcore::fetch::s3_credentials_from_env(env_creds);
-                    let copy = core::mem::replace(
-                        path_or_fd,
-                        PathOrFileDescriptor::Path(PathLike::default()),
-                    );
-                    let PathOrFileDescriptor::Path(path) = copy else {
-                        unreachable!()
-                    };
+                    let path = core::mem::take(p);
                     return Blob::init_with_store(
                         bun_core::handle_oom(Store::init_s3(path, None, credentials)).into(),
                         global_this,
@@ -3475,7 +3470,6 @@ fn write_to_destination(
             use webcore::body::Value as BodyValue;
             enum BodyTag {
                 Use,
-                Error,
                 Locked,
             }
             // `body_value` is `&mut Body::Value` from a live JS heap
@@ -3497,9 +3491,17 @@ fn write_to_destination(
             // A body that is all here (also behind an untouched `.body` stream) is written as a blob.
             // SAFETY: scoped exclusive borrow; runs no JS.
             unsafe { (*body_value).to_blob_if_possible() };
-            // SAFETY: scoped shared read of the variant tag.
-            let tag = match unsafe { &*body_value } {
-                BodyValue::Error(_) => BodyTag::Error,
+            // SAFETY: scoped exclusive borrow; ends before `use_()` below.
+            let tag = match unsafe { &mut *body_value } {
+                BodyValue::Error(err_ref) => {
+                    let err_js = err_ref.to_js(cx.global());
+                    // SAFETY: exclusive borrow scoped to the call; no other
+                    // borrow of the body value is live.
+                    let _ = unsafe { (*body_value).use_() };
+                    return Ok(ControlFlow::Break(
+                        JSPromise::rejected_promise(cx.global(), err_js).to_js(),
+                    ));
+                }
                 BodyValue::Locked(locked) if !locked.has_consumer() => BodyTag::Locked,
                 BodyValue::Locked(_) | BodyValue::Used => {
                     return Ok(ControlFlow::Break(body_used_rejection(cx.global())));
@@ -3510,21 +3512,6 @@ fn write_to_destination(
                 BodyTag::Use => {
                     // SAFETY: exclusive borrow scoped to the call; `use_()` runs no JS.
                     Ok(ControlFlow::Continue(unsafe { (*body_value).use_() }))
-                }
-                BodyTag::Error => {
-                    let err_js = {
-                        // SAFETY: exclusive borrow; ends before `use_()` below.
-                        let BodyValue::Error(err_ref) = (unsafe { &mut *body_value }) else {
-                            unreachable!()
-                        };
-                        err_ref.to_js(cx.global())
-                    };
-                    // SAFETY: exclusive borrow scoped to the call; no other
-                    // borrow of the body value is live.
-                    let _ = unsafe { (*body_value).use_() };
-                    Ok(ControlFlow::Break(
-                        JSPromise::rejected_promise(cx.global(), err_js).to_js(),
-                    ))
                 }
                 BodyTag::Locked => {
                     if let Some(dest_store) = destination_blob.store()
@@ -4289,11 +4276,11 @@ impl S3BlobDownloadTask {
 
         if blob.offset.get() > 0 {
             let len: Option<usize> = if blob.size.get() != MAX_SIZE {
-                Some(usize::try_from(blob.size.get()).expect("int cast"))
+                Some(usize::lossless_from(blob.size.get()))
             } else {
                 None
             };
-            let offset: usize = usize::try_from(blob.offset.get()).expect("int cast");
+            let offset: usize = usize::lossless_from(blob.offset.get());
             crate::webcore::__s3_client::download_slice(
                 credentials,
                 cx.context(),
@@ -4312,8 +4299,8 @@ impl S3BlobDownloadTask {
                 s3_store.request_payer,
             )?;
         } else {
-            let len: usize = usize::try_from(blob.size.get()).expect("int cast");
-            let offset: usize = usize::try_from(blob.offset.get()).expect("int cast");
+            let len: usize = usize::lossless_from(blob.size.get());
+            let offset: usize = usize::lossless_from(blob.offset.get());
             crate::webcore::__s3_client::download_slice(
                 credentials,
                 cx.context(),
@@ -4874,23 +4861,20 @@ impl Any {
             return Blob::init_empty(global);
         }
 
-        if let Any::Blob(b) = self {
-            return b.dupe();
+        match self {
+            Any::Blob(b) => b.dupe(),
+            Any::WTFStringImpl(_) => {
+                let blob = Blob::create(self.slice(), global, true);
+                // `Blob::create(.., true)` copied the bytes, so release the string.
+                self.detach();
+                blob
+            }
+            Any::InternalBlob(ib) => {
+                let blob = ib.to_blob(global);
+                *self = Any::Blob(Blob::default());
+                blob
+            }
         }
-
-        if let Any::WTFStringImpl(_) = self {
-            let blob = Blob::create(self.slice(), global, true);
-            // `Blob::create(.., true)` copied the bytes, so release the string.
-            self.detach();
-            return blob;
-        }
-
-        let Any::InternalBlob(ib) = self else {
-            unreachable!()
-        };
-        let blob = ib.to_blob(global);
-        *self = Any::Blob(Blob::default());
-        blob
     }
 
     pub(crate) fn to_string(

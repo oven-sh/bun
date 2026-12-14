@@ -2694,16 +2694,14 @@ pub(crate) mod args {
             let len: BlobSizeType = if len_value.is_undefined() {
                 0
             } else {
-                BlobSizeType::try_from(
-                    validators::validate_integer(
-                        ctx,
-                        len_value,
-                        "len",
-                        i52::MIN..=BLOB_SIZE_MAX as i64,
-                    )?
-                    .max(0),
-                )
-                .expect("infallible: validated range")
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    i52::MIN..=BLOB_SIZE_MAX as i64,
+                )?
+                .max(0)
+                .unsigned_abs()
             };
             Ok(FTruncate { fd, len: Some(len) })
         }
@@ -3673,18 +3671,20 @@ pub(crate) mod args {
                         }
                         let length = current.to_int64();
                         let max_len = ((buf_len as u64 - args.offset) as i64).min(i32::MAX as i64);
-                        if length > max_len || length < 0 {
-                            return Err(ctx.throw_range_error(
-                                length as f64,
-                                bun_jsc::RangeErrorOptions {
-                                    field_name: b"length",
-                                    min: 0,
-                                    max: max_len,
-                                    ..Default::default()
-                                },
-                            ));
-                        }
-                        args.length = u64::try_from(length).expect("int cast");
+                        args.length = match u64::try_from(length) {
+                            Ok(valid) if length <= max_len => valid,
+                            _ => {
+                                return Err(ctx.throw_range_error(
+                                    length as f64,
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name: b"length",
+                                        min: 0,
+                                        max: max_len,
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        };
                         arguments.eat();
                         let Some(next) = arguments.next() else {
                             break 'parse;
@@ -3877,11 +3877,7 @@ pub(crate) mod args {
                     },
                 ));
             }
-            if i64::try_from(offset)
-                .expect("int cast")
-                .saturating_add(length_int)
-                > buf_len as i64
-            {
+            if offset.saturating_add_signed(length_int) > buf_len as u64 {
                 return Err(ctx.throw_range_error(
                     length_float,
                     bun_jsc::RangeErrorOptions {
@@ -4295,9 +4291,6 @@ pub(crate) mod args {
     }
 
     pub(crate) type Watch<'a> = super::Watcher::Arguments<'a>;
-    // `StatWatcher::Arguments` owns its `PathLike` (no borrowed slice), so it
-    // has no lifetime parameter — unlike `Watcher::Arguments<'a>` above.
-    pub(crate) type WatchFile = super::StatWatcher::Arguments;
 
     pub(crate) struct Fsync {
         pub(crate) fd: FD,
@@ -4465,7 +4458,6 @@ pub(crate) mod ret {
     pub(crate) type Truncate = ();
     pub(crate) type Unlink = ();
     pub(crate) type Watch = JSValue;
-    pub(crate) type WatchFile = JSValue;
     pub(crate) type Utimes = ();
     pub(crate) type Chown = ();
     pub(crate) type Lutimes = ();
@@ -5168,7 +5160,7 @@ impl NodeFS {
             target_os = "android",
             windows
         )))]
-        unreachable!()
+        compile_error!("unsupported platform for copy_file_inner");
     }
 
     pub(crate) fn exists(&mut self, args: &args::Exists, _: Flavor) -> Maybe<ret::Exists> {
@@ -7171,15 +7163,12 @@ impl NodeFS {
                 sys::O::WRONLY | flags,
                 0o644,
             );
-            let Ok(fd) = file else {
-                let Err(e) = file else { unreachable!() };
-                return Err(sys::Error {
-                    errno: e.errno,
-                    path: path.slice().into(),
-                    syscall: sys::Tag::truncate,
-                    ..Default::default()
-                });
-            };
+            let fd = file.map_err(|e| sys::Error {
+                errno: e.errno,
+                path: path.slice().into(),
+                syscall: sys::Tag::truncate,
+                ..Default::default()
+            })?;
             let file = sys::File::from_fd(fd);
             return match sys::ftruncate(file.fd(), len_i64) {
                 Ok(r) => Ok(r),
@@ -7224,41 +7213,6 @@ impl NodeFS {
         }
         sys::unlink(args.path.slice_z(&mut self.sync_error_buf))
             .map_err(|err| err.with_path(args.path.slice()))
-    }
-
-    pub(crate) fn watch_file(
-        &mut self,
-        args: args::WatchFile,
-        flavor: Flavor,
-    ) -> Maybe<ret::WatchFile> {
-        debug_assert!(flavor == Flavor::Sync);
-        // `create_stat_watcher` consumes `args` (the `PathLike` is moved into
-        // the new `StatWatcher`); capture what the error path needs first.
-        // `BackRef` is `Copy` — copy out so the borrow detaches from `args`.
-        let global_this = args.global_this;
-        let path: Vec<u8> = args.path.slice().to_vec();
-        match args.create_stat_watcher() {
-            Ok(watcher) => Ok(watcher),
-            Err(err) => {
-                let mut buf = Vec::new();
-                use std::io::Write as _;
-                let _ = write!(
-                    &mut buf,
-                    "Failed to watch file {}",
-                    bun_core::fmt::QuotedFormatter { text: &path }
-                );
-                let _ = global_this.throw_value(
-                    bun_jsc::SystemError {
-                        message: BunString::clone_utf8(&buf[..]),
-                        code: BunString::static_(err.name()),
-                        path: BunString::clone_utf8(path.as_slice()),
-                        ..Default::default()
-                    }
-                    .to_error_instance(&global_this),
-                );
-                Ok(JSValue::UNDEFINED)
-            }
-        }
     }
 
     pub(crate) fn utimes(&mut self, args: &args::Utimes, _: Flavor) -> Maybe<ret::Utimes> {

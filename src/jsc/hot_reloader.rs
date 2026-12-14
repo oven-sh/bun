@@ -10,9 +10,9 @@ use bun_paths::Path;
 #[cfg(not(windows))]
 use bun_ptr::BackRef;
 use bun_resolver::Resolver;
+use bun_resolver::fs::FileSystem;
 #[cfg(not(windows))]
-use bun_resolver::fs::PathName;
-use bun_resolver::fs::{self as Fs, FileSystem};
+use bun_resolver::fs::{self as Fs, PathName};
 use bun_sys::Fd;
 use bun_watcher::WatchItemColumns as _;
 use bun_watcher::{Op as WatchOp, OwnedWatcher, Watcher};
@@ -349,14 +349,13 @@ impl HotReloader {
     }
 
     /// Returns `key`'s cached listing, or `None` if it isn't cached or the cached result is a read error.
-    /// Resolver threads rewrite the cache under `entries_mutex`. The slot is never freed.
+    /// Resolver threads rewrite the cache under the `entries` lock. The slot is never freed.
     #[cfg(not(windows))]
     fn cached_dir_entry(
-        rfs: &mut Fs::file_system::RealFS,
+        rfs: &Fs::file_system::RealFS,
         key: &[u8],
     ) -> Option<BackRef<Fs::EntriesOption>> {
-        let _entries_lock = rfs.entries_mutex.lock_guard();
-        match rfs.entries.get(key) {
+        match rfs.entries.lock().get(key) {
             Some(existing @ Fs::EntriesOption::Entries(_)) => Some(BackRef::new(existing)),
             _ => None,
         }
@@ -385,9 +384,9 @@ impl bun_watcher::WatcherContext for HotReloader {
         let parents = watchlist.items_parent_hash();
         let files = watchlist.items_file();
         let mut changed = false;
-        let fs: &mut FileSystem = FileSystem::instance();
+        let fs = FileSystem::get();
         let top_level_dir = fs.top_level_dir();
-        let rfs: &mut Fs::file_system::RealFS = &mut fs.fs;
+        let rfs = &fs.fs;
         #[cfg(windows)]
         let _ = (changed_files, parents, files);
         #[cfg(not(windows))]
@@ -580,13 +579,13 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     let path_string: bun_ptr::Interned;
                                     let file_hash: bun_watcher::HashType;
                                     let abs_path: &[u8] = 'brk: {
-                                        // Probe `.data` under `entries_mutex`; a
+                                        // Probe `.data` under the `entries` lock; a
                                         // resolver at a newer generation rewrites
                                         // the map in place under that lock. The
                                         // entry stays valid after unlock
                                         // (EntryStore-owned).
                                         let looked_up = {
-                                            let _entries_lock = rfs.entries_mutex.lock_guard();
+                                            let _entries_lock = rfs.entries.lock();
                                             (dir_ent.try_entries().ok())
                                                 .and_then(|it| it.get(changed_name))
                                         };

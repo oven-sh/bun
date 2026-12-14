@@ -529,7 +529,6 @@ pub struct Options {
     pub suppressions_location: Option<Vec<u8>>,
     pub prune_suppressions: bool,
     pub pass_on_unpruned_suppressions: bool,
-    pub stats: bool,
     pub env_info: bool,
     pub version: bool,
     pub help: bool,
@@ -648,7 +647,6 @@ impl Default for Options {
             suppressions_location: None,
             prune_suppressions: false,
             pass_on_unpruned_suppressions: false,
-            stats: false,
             env_info: false,
             version: false,
             help: false,
@@ -915,7 +913,6 @@ impl Options {
             }
             b"prune-suppressions" => self.prune_suppressions = is_on,
             b"pass-on-unpruned-suppressions" => self.pass_on_unpruned_suppressions = is_on,
-            b"stats" => self.stats = is_on,
             b"env-info" => self.env_info = is_on,
             b"parser" => self.parser = owned(),
             b"plugin" => self.plugin.extend(list(text)),
@@ -980,7 +977,8 @@ impl Options {
                     b"' not one of metadata or content.",
                 ]);
             }
-            b"debug" | b"flag" | b"cache-file" | b"cache-location" | b"cache-strategy" => {}
+            b"stats" | b"debug" | b"flag" | b"cache-file" | b"cache-location"
+            | b"cache-strategy" => {}
             _ => {
                 if is_on && !self.ignored_flags.contains(&name) {
                     self.ignored_flags.push(name);

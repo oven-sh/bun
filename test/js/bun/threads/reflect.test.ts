@@ -57,6 +57,7 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
   test.concurrent.each([
     "eval declares a function while a script declares a let",
     "eval declares a function while it is deleted",
+    "Atomics refuse the globalThis of a contextified object",
   ])(
     "%s",
     async name => {

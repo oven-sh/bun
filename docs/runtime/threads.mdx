@@ -190,6 +190,8 @@ Most npm packages assume one thread. Hold a `Lock` while you use one that keeps 
 
 `Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange`, `compareExchange`, `wait`, `waitAsync` and `notify` accept an object and the name of one of its own data properties. `compareExchange` and `wait` compare like `Array.prototype.includes`, so `NaN` equals `NaN`.
 
+They throw a `TypeError` for a `Proxy`, and for the `globalThis` of a `node:vm` context unless the context was created with `vm.constants.DONT_CONTEXTIFY`. Use the object that you passed to `vm.createContext()` instead.
+
 ### Lock
 
 ```ts

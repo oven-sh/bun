@@ -944,6 +944,11 @@ NodeVMGlobalObject* NodeVMGlobalObject::create(JSC::VM& vm, NodeVMContextOptions
     cell->finishCreation(vm);
     // Must be set after finishCreation(), which reads and deletes the bare global's properties.
     cell->m_sandbox.setMayBeNull(vm, cell, contextifiedObject);
+#if ENABLE(AOT)
+    // For Atomics. Without threads this would make the interpreter bypass put() and getOwnPropertySlot().
+    if (threadsEnabled()) [[unlikely]]
+        cell->setContextifiedObject(contextifiedObject);
+#endif
     defaultGlobalObject(vm)->addDerivedRealm(cell);
     return cell;
 }

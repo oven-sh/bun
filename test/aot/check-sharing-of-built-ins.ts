@@ -331,7 +331,7 @@ await Promise.all(
         process.execPath,
         "compile",
         "main.mjs",
-        "--aot-testing=CheckSharingAtRunTime",
+        "--aot-testing=CheckSharingAtRunTime,AssumeNothingAdded",
         ...(options["tell-library-apart"] ? ["--aot-testing=TellLibraryApart"] : []),
         "--explain=sharing",
         "--aot-threads=1",

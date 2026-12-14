@@ -1,5 +1,5 @@
 import { Glob } from "bun";
-import { describe, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isBroken, isLinux, nodeExe, tempDir } from "harness";
 import { basename, join } from "path";
 
@@ -17,21 +17,11 @@ describe.concurrent("AsyncLocalStorage passes context to callbacks", () => {
     const file = basename(filepath).replaceAll("async-context-", "").replaceAll(".js", "");
     test(file, async () => {
       using dir = tempDir("async-context", {});
-      async function run(exe) {
-        const { exited } = Bun.spawn({
-          cmd: [exe, filepath],
-          cwd: String(dir),
-          stdout: "inherit",
-          stderr: "inherit",
-          env: bunEnv,
-        });
+      const run = (exe: string) =>
+        Bun.spawn({ cmd: [exe, filepath], cwd: String(dir), stdout: "inherit", stderr: "inherit", env: bunEnv }).exited;
 
-        if (await exited) {
-          throw new Error(`${basename(exe)} failed in ${filepath}`);
-        }
-      }
-
-      await Promise.all([run(bunExe()), run(nodeExe())]);
+      const [bun, node] = await Promise.all([run(bunExe()), run(nodeExe()!)]);
+      expect({ bun, node }).toEqual({ bun: 0, node: 0 });
     });
   }
 

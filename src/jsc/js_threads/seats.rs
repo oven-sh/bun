@@ -285,9 +285,7 @@ impl Seats {
             vm.event_loop().swap_queues(&seat.queues);
             vm.active_tasks.swap(&seat.active_tasks);
             (seat.child_workers).set(vm.child_workers.replace(seat.child_workers.take()));
-            if let Some(hooks) = runtime_hooks() {
-                (hooks.swap_seat)(&mut seat.of_runtime.borrow_mut());
-            }
+            (runtime_hooks().swap_seat)(&mut seat.of_runtime.borrow_mut());
         }
 
         let poller = match to.poller.get() {

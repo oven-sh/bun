@@ -464,9 +464,9 @@ extern "C" bool Bun__JSThreads__areTerminating(VM* vm)
     return vm->group()->scheduler().isTerminatingThreads();
 }
 
-extern "C" void Bun__JSThreads__waitUntilNoneRuns(VM* vm)
+extern "C" void Bun__JSThreads__terminateAndWait(VM* vm)
 {
-    vm->group()->scheduler().waitUntilNoThreadRuns();
+    vm->group()->scheduler().terminateThreadsAndWait();
 }
 
 extern "C" uint32_t Bun__JSThreads__countAwaitedImports(VM* vm)

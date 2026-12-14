@@ -7,7 +7,7 @@ use bun_core::String as BunString;
 use bun_http_types::Method::Method;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JsCell, JsClass as _, WrapperGuard};
-use bun_ptr::{AliasableBox, AnyRefCounted, RefPtr, VecCellExt as _};
+use bun_ptr::{AliasableBox, AnyRefCounted, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::{self as uws, WebSocketUpgradeContext};
 
 use crate::server::jsc::{self, JSGlobalObject, JSValue, JsResult};
@@ -61,20 +61,6 @@ pub(crate) enum UpgradeState {
     Upgraded,
 }
 
-/// The root on the Response being rendered. A plain Blob body is read in the frame that returned it, so it is left unrooted (see `response_weakref`); a file or streaming body is read after that frame, so [`set_rooted`](Self::set_rooted) roots it.
-#[derive(Default)]
-pub(crate) struct ResponseRoot(JsCell<bun_jsc::strong::Optional>);
-
-impl ResponseRoot {
-    pub(crate) fn set_rooted(&self, value: JSValue, global: &JSGlobalObject) {
-        self.0.set(bun_jsc::strong::Optional::create(value, global));
-    }
-
-    pub(crate) fn clear(&self) {
-        self.0.set(bun_jsc::strong::Optional::empty());
-    }
-}
-
 /// The response until it ends, aborts or upgrades, with the base ref: what keeps the context alive for uWS.
 pub(crate) struct AttachedResponse<T: AnyRefCounted>(
     JsCell<Option<(uws::StoredResponse, RefPtr<T>)>>,
@@ -104,15 +90,14 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     pub(crate) signal: JsCell<Option<jsc::PendingAbortSignal>>,
     pub method: Method,
     /// `request.cookies`, once the handler has read it.
-    pub(crate) cookies: JsCell<Option<CookieMapRef>>,
+    pub(crate) cookies: Cell<Option<CookieMapRef>>,
 
     pub(crate) flags: Flags,
 
     pub(crate) upgrade_context: Cell<UpgradeState>,
 
-    /// We can only safely free once the request body promise is finalized
-    /// and the response is rejected
-    pub(crate) response_root: ResponseRoot,
+    /// Roots the Response of `handle_resolve`, and any whose file or streaming body is sent after the handler returns.
+    pub(crate) response_root: bun_jsc::strong::Optional,
     root: Cell<*mut Self>,
     pub(crate) ref_count: Cell<u8>,
     pub(crate) pin_count: Cell<u8>,
@@ -145,7 +130,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     /// Kept alive by `response_body_readable_stream_ref`, which is only released while this field is `None`.
     byte_stream: Cell<Option<bun_ptr::BackRef<WebCore::byte_stream::Source>>>,
     /// This keeps the Response body's ReadableStream alive.
-    pub(crate) response_body_readable_stream_ref: JsCell<readable_stream::Strong>,
+    pub(crate) response_body_readable_stream_ref: Cell<readable_stream::Strong>,
 
     /// Used in errors
     pub(crate) pathname: JsCell<bun_core::String>,
@@ -158,7 +143,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     pub(crate) deferred_request: Cell<Option<crate::bake::dev_server::deferred_request::Handle>>,
 
     /// The error and default status that `error()` returned a pending promise for.
-    deferred_error: JsCell<Option<(bun_jsc::strong::Optional, u16)>>,
+    deferred_error: Cell<Option<(bun_jsc::strong::Optional, u16)>>,
 
     /// The `NativePromiseContext` cell whose claim (one ref on this context)
     /// is still outstanding, or `ZERO`. Not visited by GC: the promise
@@ -644,7 +629,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
-        if let Some((error, status)) = self.deferred_error.replace(None) {
+        if let Some((error, status)) = self.deferred_error.take() {
             let sendable = Response::from_js(&value)
                 .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
             if !sendable {
@@ -666,7 +651,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         if self.reject_unsendable_response(response.status_code()) {
             return;
         }
-        self.response_root.set_rooted(value, global_this);
+        self.response_root.set(global_this, value);
 
         if self.method == Method::HEAD {
             if let Some(resp) = self.resp.get() {
@@ -959,7 +944,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         if !resp.has_responded()
             && !self.flags.has_marked_pending()
-            && self.deferred_error.get().is_none()
+            && self.deferred_error.is_none()
         {
             self.render_missing();
             return;
@@ -1271,10 +1256,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             if_range,
             request_weakref: JsCell::new(request::WeakRef::EMPTY),
             signal: JsCell::new(None),
-            cookies: JsCell::new(None),
+            cookies: Cell::new(None),
             flags,
             upgrade_context: Cell::new(UpgradeState::None),
-            response_root: ResponseRoot::default(),
+            response_root: Default::default(),
             ref_count: Cell::new(1),
             pin_count: Cell::new(0),
             dispatch_count: Cell::new(1),
@@ -1287,11 +1272,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             request_body_content_len: Cell::new(0),
             sink: JsCell::new(None),
             byte_stream: Cell::new(None),
-            response_body_readable_stream_ref: JsCell::new(readable_stream::Strong::default()),
+            response_body_readable_stream_ref: Cell::new(readable_stream::Strong::default()),
             pathname: JsCell::new(BunString::EMPTY),
             response_buf_owned: JsCell::new(Vec::new()),
             deferred_request: Cell::new(None),
-            deferred_error: JsCell::new(None),
+            deferred_error: Cell::new(None),
             promise_cell: Cell::new(JSValue::ZERO),
         });
 
@@ -3647,7 +3632,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         };
         if sent_after_return {
             self.response_root
-                .set_rooted(response.to_js(), self.server().global_this());
+                .set(self.server().global_this(), response.to_js());
         }
         self.render(response);
     }

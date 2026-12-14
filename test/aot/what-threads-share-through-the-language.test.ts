@@ -1,6 +1,6 @@
 // Ways from one thread to another. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, inBothModes, passed, type Program } from "./harness/sharing";
+import { analyze, inBothModes, nothingAdded, passed, type Program } from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("it is found to be shared", flags => {
@@ -102,12 +102,19 @@ inBothModes("it is found to be shared", flags => {
     }).asyncJoin());
     for (const write of writes) write();`;
 
+  test("through lookups that reach a built-in, to which nothing is added", async () => {
+    const result = await analyze(through(pastBuiltIns), nothingAdded, ...flags);
+    expect(result).toMatchObject({ missed: [], untracked: [], run: passed });
+  });
+
   test("through the language and the built-ins", async () => {
     // The result of asyncHold() may be a function.
     const untracked = [" at main.mjs:235:58", " at main.mjs:236:9", ""].map(
       site => `aot: sharing: a thread may run untracked code${site}`,
     );
     expect(await analyze(through(tracked), ...flags)).toMatchObject({ missed: [], untracked, run: passed });
+    const exact = await analyze(through(tracked), nothingAdded, ...flags);
+    expect(exact).toMatchObject({ missed: [], untracked: [], run: passed });
   });
 
   // The same value, as untracked code hands it back.

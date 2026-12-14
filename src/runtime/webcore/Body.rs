@@ -6,7 +6,7 @@ use core::ptr::NonNull;
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::jsc::{
     self as jsc, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject, JSPromise, JSValue,
-    JsResult, SystemError, VirtualMachine, webcore::URLSearchParams,
+    JsResult, SystemError, webcore::URLSearchParams,
 };
 use crate::webcore::{
     self, AnyBlob, Blob, BlobExt as _, ByteStream, DrainResult, FetchHeaders, Lifetime,
@@ -636,7 +636,7 @@ impl Value {
             return;
         }
         if let Value::InternalBlob(internal) = self {
-            *self = Value::Blob(internal.to_blob(VirtualMachine::get().global()));
+            *self = Value::Blob(internal.to_blob());
         }
         if let Value::Blob(blob) = self {
             blob.content_type.set(content_type);
@@ -893,7 +893,7 @@ impl Value {
 
         if let Some(params) = value.as_class_ref::<URLSearchParams>() {
             let bytes = params.serialize_to_vec()?;
-            return Ok(Value::Blob(Blob::from_url_encoded_form(global_this, bytes)));
+            return Ok(Value::Blob(Blob::from_url_encoded_form(bytes)));
         }
 
         if js_type == jsc::JSType::DOMWrapper {
@@ -913,7 +913,7 @@ impl Value {
                 // with the right MIME type. The off-thread path is still
                 // available via `await image.blob()`.
                 let (encoded, mime) = image.encode_for_body(global_this, value)?;
-                let blob = Blob::init(encoded, global_this);
+                let blob = Blob::init(encoded);
                 blob.content_type
                     .set(blob::BlobContentType::Static(mime.as_bytes()));
                 blob.content_type_was_set.set(true);
@@ -1012,22 +1012,17 @@ impl Value {
                 new_blob
             }
             Value::InternalBlob(ib) => {
-                // SAFETY: VirtualMachine::get() returns the live per-thread VM.
-                let global = VirtualMachine::get().global();
-                let new_blob = ib.to_blob(global);
+                let new_blob = ib.to_blob();
                 *self = Value::Used;
                 new_blob
             }
             Value::WTFStringImpl(wtf) => {
-                let global = VirtualMachine::get().global();
-                let new_blob = Blob::init(wtf.to_utf8().into_vec(), global);
+                let new_blob = Blob::init(wtf.to_utf8().into_vec());
                 new_blob.body_facts.set(BodyFacts::STRING);
                 *self = Value::Used;
                 new_blob
             }
             // A zero-length body is spent by a read like any other (`use_as_any_blob` agrees).
-            // `Blob::default()` leaves `global_this` `None` which matches the
-            // don't-care contract here.
             Value::Empty => {
                 *self = Value::Used;
                 Blob::default()
@@ -1171,7 +1166,7 @@ impl Value {
         self.to_blob_if_possible();
 
         if let Value::InternalBlob(internal_blob) = self {
-            *self = Value::Blob(internal_blob.to_blob(cx.global()));
+            *self = Value::Blob(internal_blob.to_blob());
         }
 
         if self.yields_bytes_once() {
@@ -1192,7 +1187,7 @@ impl Value {
     pub(crate) fn snapshot(&mut self, global: &JSGlobalObject) -> Value {
         match self {
             Value::Used => return Value::Used,
-            Value::InternalBlob(bytes) => *self = Value::Blob(bytes.to_blob(global)),
+            Value::InternalBlob(bytes) => *self = Value::Blob(bytes.to_blob()),
             _ => {}
         }
         self.dupe(global)

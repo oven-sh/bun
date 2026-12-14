@@ -365,6 +365,45 @@ Loading has these other limits. To avoid them, load the modules before you start
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
 
+### A top-level `await` that ends on a thread
+
+The modules that are waiting for a top-level `await` run on the thread where it ends, like [any code after an `await`](#promises). That includes your entry point. An `await` can end on a `Thread` if that thread settles its promise, or if the thread is the first to import the module. With several, the last to end decides. A module that a thread also imports can run on that thread instead.
+
+An entry point that runs there gets a `ConcurrentAccessError` from `process.chdir()` and the other APIs of the main thread, and from a server or database that the main thread opened. It can't join the thread that it runs on, and it doesn't start until that thread returns to its event loop. In a test file, `test()` throws `Expected callee to be ScopeFunctions`. In a compiled program, the `fetch` handler of its default export still runs on the main thread, where it can't use a database that the entry point opened.
+
+To stay on the main thread, wait for a thread's result with `asyncJoin()`. That waits for the thread to end, so it never settles if the thread keeps a server or an interval running.
+
+```js config.mjs icon="/icons/javascript.svg"
+// Can continue on the new thread, and so can the importers:
+// export const config = await new Promise(resolve => new Thread(() => resolve(load())));
+
+// Continues on the thread that began this module:
+export const config = await new Thread(load).asyncJoin();
+```
+
+If the thread keeps running, or you can't change the module, or a thread may import it first, load it with `await import()` before anything that imports it. An `import()` settles on the thread that called it, except in [some runs of `bun test --aot`](#cycles-of-es-modules-and-commonjs). There, import the module before you start the threads.
+
+```js index.mjs icon="/icons/javascript.svg"
+await import("./config.mjs"); // can end on any thread
+await import("./app.mjs"); // runs on the main thread, unless a thread imports it too
+```
+
+A server or database that `config.mjs` opens while it's on another thread still belongs to that thread.
+
+### A thread that loads the entry point
+
+If a thread imports or requires the entry point before its code has started, the entry point can run on that thread. The same is true if the thread loads a module that imports it. A thread gets that chance:
+
+- When a preload or a CommonJS dependency starts it. Those run before an ES module entry point has begun.
+- Between the end of a [top-level `await`](#a-top-level-await-that-ends-on-a-thread) in one of its imports and the start of the entry point.
+- During a `--hot` reload.
+
+The entry point still runs once, unless it's a CommonJS file that throws. But it can run before that preload or CommonJS file has finished, and before the files that one requires. If the thread loads a module that is in a cycle with the entry point, the entry point can also run before that module and its other imports, as in any cycle that is entered there.
+
+The same goes for a test file, whose `test()` calls then throw, and for a thread that calls `Module.runMain(path)`.
+
+To avoid this, put what the thread needs in a module that doesn't import the entry point.
+
 ### Cycles of ES modules and CommonJS
 
 A CommonJS file that calls `require()` on an ES module that imports it forms a cycle. Node.js throws `ERR_REQUIRE_CYCLE_MODULE` for most of these. Bun loads them, and the result depends on which thread enters the cycle, and where:
@@ -565,5 +604,6 @@ Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThr
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
 - **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.
+- **Test isolation.** At the end of a file, `bun test --isolate` doesn't kill an unref'd child process of a thread that has already ended. Kill it before the thread ends.
 - **Code coverage.** `bun test --coverage` leaves out a file that only another thread loads. With `--aot` it counts only what the main thread runs.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

@@ -3,7 +3,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { slot, spawned } from "./harness/commands";
-import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import { analyze, analyzeAsIs, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -164,7 +164,7 @@ describe.concurrent("what is stored on a built-in", () => {
     const flags = isMacOS ? ["-undefined", "dynamic_lookup"] : [];
     const path = JSON.stringify(compileFixture(join(String(dir), "addon.c"), { flags }));
     const program = races(`const addon = { exports: {} }; process.dlopen(addon, ${path}); ${store}`, read);
-    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(program)).toMatchObject({ missed: [], run: passed });
   });
 
   test.each([
@@ -201,7 +201,7 @@ describe.concurrent("what is stored on a built-in", () => {
     ],
     [hooks, `(Object.getOwnPropertyNames(new Error("", { cause: list })), found)`],
   ])("or on a prototype by %s is found by %s", async (store, read) => {
-    expect(await analyze(races(head + store, read))).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(races(head + store, read))).toMatchObject({ missed: [], run: passed });
   });
 
   test("does not race with the length of an array", async () => {
@@ -396,7 +396,7 @@ describe.concurrent("a name that the prototype of a function or a number lacks",
       });
 
       test("is untracked code if the library stores it out of sight", async () => {
-        const result = await analyze(`import { _extend } from "node:util"; ${lose} ${head}
+        const result = await analyzeAsIs(`import { _extend } from "node:util"; ${lose} ${head}
         _extend(lose({}).__lookupGetter__("__proto__").call(${value}), { data: list });
         const same = Reflect.get(heir, "data");
         const thread = new Thread(() => void (same[1] = 1)); // shared
@@ -409,7 +409,7 @@ describe.concurrent("a name that the prototype of a function or a number lacks",
   );
 
   test.each(["d\\u00e9", "d\\ud800"])("is untracked code however it is spelled: %s", async name => {
-    const result = await analyze(`import { _extend } from "node:util"; ${lose} const list = [];
+    const result = await analyzeAsIs(`import { _extend } from "node:util"; ${lose} const list = [];
       _extend(lose({}).__lookupGetter__("__proto__").call(1), { "${name}": list });
       const same = Object(1)["${name}"];
       const thread = new Thread(() => void (same[1] = 1)); // shared

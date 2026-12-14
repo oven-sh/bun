@@ -1167,9 +1167,8 @@ pub fn save_lockfile(
     load_result: &LoadResult,
     save_format: LockfileFormat,
     had_any_diffs: bool,
-    // NOTE(dylan-conway): this and `packages_len_before_install` can most likely be deleted
+    // NOTE(dylan-conway): this can most likely be deleted
     // now that git dependnecies don't append to lockfile during installation.
-    lockfile_before_install: &Lockfile,
     packages_len_before_install: usize,
     log_level: LogLevel,
 ) -> Result<bool, AllocError> {
@@ -1247,11 +1246,8 @@ pub fn save_lockfile(
     if cfg!(debug_assertions) {
         if !matches!(load_result, LoadResult::NotFound) {
             if load_result.loaded_from_text_lockfile() {
-                if !Lockfile::eql(
-                    &this.lockfile,
-                    lockfile_before_install,
-                    packages_len_before_install,
-                )? {
+                // Against itself: fails only if a placement uses a package appended during the install.
+                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install)? {
                     Output::panic(format_args!("Lockfile non-deterministic after saving"));
                 }
             } else {

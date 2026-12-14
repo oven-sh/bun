@@ -2,10 +2,13 @@
 import { expect } from "bun:test";
 import {
   analyze,
+  analyzeAsIs,
   apart,
   besideMain,
   inBothModes,
+  isExact,
   needlessly,
+  nothingAdded,
   passed,
   withLog,
   type HeadsAndBodies,
@@ -98,10 +101,14 @@ inBothModes("the library on a thread", flags => {
           untracked: expect.arrayContaining([expect.stringContaining("may run untracked code")]),
           run: passed,
         };
+  async function check(name: string, program: string) {
+    expect(await analyzeAsIs(program, ...flags)).toMatchObject(expected(name));
+    expect(await analyzeAsIs(program, nothingAdded, ...flags)).toMatchObject(isApart ? isExact : expected(name));
+  }
   test.each(Object.keys(programs))(
     isApart ? "shares only what is listed: %s" : "is untracked code by default: %s",
     async name => {
-      expect(await analyze(besideMain(...programs[name]), ...flags)).toMatchObject(expected(name));
+      await check(name, besideMain(...programs[name]));
     },
   );
 
@@ -127,7 +134,7 @@ inBothModes("the library on a thread", flags => {
     ],
   };
   test.each(Object.keys(narrow))(`shares ${isApart ? "only" : "also"} what goes through %s`, async name => {
-    expect(await analyze(withLog(narrow[name]), ...flags)).toMatchObject(expected(name));
+    await check(name, withLog(narrow[name]));
   });
 
   // The next thread gets the VM of the one that has ended.

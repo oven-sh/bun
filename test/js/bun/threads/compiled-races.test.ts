@@ -319,9 +319,12 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
-  "an array that keeps its constructor runs untracked code only by way of its prototype",
-  async () => {
+test.concurrent.each([
+  [[], ["5", "6", "7"]],
+  [["--aot-testing=AssumeNothingAdded"], []],
+])(
+  "an array that keeps its constructor runs untracked code only by way of its prototype %j",
+  async (flags, lines) => {
     using dir = await dirForExecutable("threads-compiled-races", {
       "races.js": `${onFourThreads}
     class Chunks extends Array {}
@@ -337,13 +340,15 @@ test.concurrent(
     const { stdout, stderr, exitCode } = await run(
       bunExe(),
       "compile",
+      ...flags,
       "--explain=sharing",
       join(String(dir), "races.js"),
       "--outfile",
       join(String(dir), "races"),
     );
     expect(stdout + stderr).toContain("aot: sharing: ");
-    expect((stdout + stderr).match(/(?<=a thread may run untracked code.*races\.js:)\d+/g)).toEqual(["5", "6", "7"]);
+    expect((stdout + stderr).match(/(?<=a thread may run untracked code.*races\.js:)\d+/g) ?? []).toEqual(lines);
+    expect((stdout + stderr).includes("a thread may run untracked code")).toBe(lines.length > 0);
     expect(exitCode).toBe(0);
   },
   120_000,
@@ -1092,11 +1097,13 @@ describe.concurrent("what Link assumes of races", () => {
   }, 120_000);
 
   test("it does not if that may be an array, to whose prototype untracked code may have added", async () => {
-    const { links, count } = await build(
-      `${forIn.declare} const parsed = JSON.parse('{"constructor":1}'), thread = new Thread(valueIn, parsed); console.log(valueIn(parsed) === thread.join());`,
-    );
+    const program = `${forIn.declare} const parsed = JSON.parse('{"constructor":1}'), thread = new Thread(valueIn, parsed); console.log(valueIn(parsed) === thread.join());`;
+    const { links, count } = await build(program);
     expect(count("ImageFunctionsEmitted")).toBeGreaterThan(manyFunctions);
     expect(links).toBe(2);
+    const precise = await build(program, "--aot-testing=AssumeNothingAdded");
+    expect(precise.count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
+    expect(precise.links).toBe(1);
   }, 120_000);
 
   test("a loop that only Link takes to be reached stays small", async () => {

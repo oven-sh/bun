@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_keeps_the_module_loader_where_it_holds_a_data_file() {
+    fn test_run_keeps_the_module_loader_where_it_may_ask_for_it() {
         for (files, keeps) in [
             (
                 [
@@ -1431,6 +1431,16 @@ mod tests {
                     ("helper.cjs", "exports.mark = 1;"),
                 ],
                 false,
+            ),
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import { load } from './helper.cjs'; console.log(load('x'));",
+                    ),
+                    ("helper.cjs", "exports.load = name => require(name);"),
+                ],
+                true,
             ),
             (
                 [

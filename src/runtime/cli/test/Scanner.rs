@@ -39,8 +39,8 @@ pub(crate) struct Scanner<'a> {
     current_symlinked_dir: Option<Rc<ResolvedDir>>,
     /// Real paths of scanned directories that are part of a symlink cycle.
     dirs_in_cycles: StringSet,
-    /// Targets of the `SymlinkToAncestor` entries that were scanned.
-    scanned_ancestor_targets: StringSet,
+    /// Of the `SymlinkToAncestor` entries that were scanned.
+    scanned_target_keys: StringSet,
 }
 
 struct ResolvedDir {
@@ -82,7 +82,9 @@ enum SymlinkedScanEntryKind {
     Directory,
     Symlink,
     /// A `Symlink` whose target [`ResolvedDir::is_at_or_above_ancestor`].
-    SymlinkToAncestor,
+    SymlinkToAncestor {
+        target_key: Vec<u8>,
+    },
     /// A symlink inside a symlinked directory.
     NestedSymlink,
 }
@@ -136,7 +138,7 @@ impl<'a> Scanner<'a> {
             symlinked_dirs_to_scan: BTreeMap::new(),
             current_symlinked_dir: None,
             dirs_in_cycles: StringSet::new(),
-            scanned_ancestor_targets: StringSet::new(),
+            scanned_target_keys: StringSet::new(),
         })
     }
 
@@ -176,7 +178,7 @@ impl<'a> Scanner<'a> {
         self.root_path = Path::from(path);
         self.resolved_root = None;
         self.dirs_in_cycles = StringSet::new();
-        self.scanned_ancestor_targets = StringSet::new();
+        self.scanned_target_keys = StringSet::new();
 
         let root = self
             .read_dir_with_name(path, None)
@@ -248,8 +250,8 @@ impl<'a> Scanner<'a> {
             if self.reenters_cycle(&entry) {
                 continue;
             }
-            if let SymlinkedScanEntryKind::SymlinkToAncestor = entry.kind {
-                self.scanned_ancestor_targets.insert(&entry.dir.real_path)?;
+            if let SymlinkedScanEntryKind::SymlinkToAncestor { target_key } = &entry.kind {
+                self.scanned_target_keys.insert(target_key)?;
             }
             if let Ok(dir) = open_dir(Fd::cwd(), &dir_path) {
                 self.current_symlinked_dir = Some(entry.dir);
@@ -303,7 +305,9 @@ impl<'a> Scanner<'a> {
             let parent = self.resolve_from_root(dirname_or_root(dir_path));
             let dir = parent.child_at(symlink_target);
             let kind = if dir.is_at_or_above_ancestor() {
-                SymlinkedScanEntryKind::SymlinkToAncestor
+                SymlinkedScanEntryKind::SymlinkToAncestor {
+                    target_key: self.target_key(dir_path, symlink_target),
+                }
             } else {
                 SymlinkedScanEntryKind::Symlink
             };
@@ -329,14 +333,32 @@ impl<'a> Scanner<'a> {
             .fold(Rc::clone(root), |dir, name| dir.child_named(name))
     }
 
+    /// Equal for symlinks to one target below which every filter matches the same files.
+    fn target_key(&self, symlink_path: &[u8], symlink_target: &[u8]) -> Vec<u8> {
+        let mut rel_path = Path::relative(self.top_level_dir(), symlink_path);
+        rel_path.push_trailing_sep();
+        let mut key = symlink_target.to_vec();
+        for filter_name in self.filter_names {
+            let matched_len = if strings::index_of(&rel_path, filter_name).is_some() {
+                filter_name.len()
+            } else {
+                (1..filter_name.len())
+                    .rfind(|&len| strings::ends_with(&rel_path, &filter_name[..len]))
+                    .unwrap_or(0)
+            };
+            key.extend_from_slice(&matched_len.to_ne_bytes());
+        }
+        key
+    }
+
     /// The ancestor check alone leaves n! paths through n directories that symlink to each other.
     fn reenters_cycle(&self, entry: &SymlinkedScanEntry) -> bool {
         let is_in_cycle = |dir: &ResolvedDir| self.dirs_in_cycles.contains(&dir.real_path);
         is_in_cycle(&entry.dir)
-            && match entry.kind {
+            && match &entry.kind {
                 SymlinkedScanEntryKind::Directory | SymlinkedScanEntryKind::Symlink => false,
-                SymlinkedScanEntryKind::SymlinkToAncestor => {
-                    self.scanned_ancestor_targets.contains(&entry.dir.real_path)
+                SymlinkedScanEntryKind::SymlinkToAncestor { target_key } => {
+                    self.scanned_target_keys.contains(target_key)
                 }
                 SymlinkedScanEntryKind::NestedSymlink => {
                     entry.dir.parent.as_deref().is_some_and(is_in_cycle)

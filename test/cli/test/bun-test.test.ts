@@ -2688,13 +2688,19 @@ describe.concurrent("test file discovery (scanner)", () => {
       });
     });
 
-    test("a filter matches a path through a symlink to the root", async () => {
-      const files = { "project/a.test.ts": testThatPrints("a") };
-      expect(await runTests(files, { "project/x": "project" }, "x/a")).toEqual({
-        ran: ["a"],
-        fileCount: 1,
-        exitCode: 0,
-      });
+    test.each(["a/up/t", "b/up/t", "b/up", "p/t"])(
+      "filter %s matches through one of two symlinks to the root",
+      async filter => {
+        const files = { "project/t.test.ts": testThatPrints("t") };
+        const symlinks = { "project/a/up": "project", "project/b/up": "project" };
+        expect(await runTests(files, symlinks, filter)).toEqual({ ran: ["t"], fileCount: 1, exitCode: 0 });
+      },
+    );
+
+    test("a filter that starts with the end of a symlink's name does not cause another scan", async () => {
+      const files = { "project/t.test.ts": testThatPrints("t") };
+      const symlinks = { "project/x": "project", "project/xt": "project" };
+      expect(await runTests(files, symlinks, "t.test")).toEqual({ ran: ["t"], fileCount: 2, exitCode: 0 });
     });
 
     test("a filter matches a path through a symlink to its own directory that has another symlink to it", async () => {

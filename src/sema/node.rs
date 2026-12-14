@@ -3769,6 +3769,11 @@ impl File<'_> {
     /// `setContextFlags` had set where `node` was parsed.
     fn context_of(&self, node: Node, modifier: Flags) -> Result<bool, Node> {
         let is_await = modifier == Flags::ASYNC;
+        // What `parseClassDeclarationOrExpression` parses behind the type parameters.
+        let is_in_class_tail = |below: Node| {
+            matches!(self.data(below), NodeData::Member(_))
+                || matches!(below.part(), Some(Part::Extends | Part::Implements))
+        };
         let (mut below, mut above) = (node, self.parent(node));
         loop {
             if self.is_evaluated_text(below) {
@@ -3803,11 +3808,10 @@ impl File<'_> {
                     }
                 }
                 // The part of an exported class after its type parameters, unless the class is in a block.
-                Kind::ClassDeclaration | Kind::ClassExpression
+                Kind::ClassDeclaration
                     if is_await
                         && self.flags(above).contains(Flags::EXPORT)
-                        && (matches!(self.data(below), NodeData::Member(_))
-                            || matches!(below.part(), Some(Part::Extends | Part::Implements)))
+                        && is_in_class_tail(below)
                         && (self.find_ancestor(above, |n| {
                             matches!(
                                 self.kind(n),
@@ -3818,6 +3822,15 @@ impl File<'_> {
                             )
                         }))
                         .is_none() =>
+                {
+                    return Ok(true);
+                }
+                // An expression can be in the test of a `case`, which isn't in the clause's list of statements. The
+                // parser has recorded what it did.
+                Kind::ClassExpression
+                    if is_await
+                        && self.flags(above).contains(Flags::IN_AWAIT_CONTEXT)
+                        && is_in_class_tail(below) =>
                 {
                     return Ok(true);
                 }

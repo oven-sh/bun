@@ -527,14 +527,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let decorator_span = self.decorator_position(file, e);
             let at_sign = decorator_span.at_sign;
-            // `checkGrammarModifiers` reports a decorator in an invalid position, and then nothing else is reported
-            // between it and the declaration.
+            // `checkDecorators` returns before it visits a decorator in an invalid position, so nothing is reported
+            // inside it. What stands behind it is checked: `checkGrammarModifiers` reports a modifier there.
             if bound.rejected_decorators.contains(&e) {
-                let end = match owner {
-                    DecoratorOwner::Class(c) => hir[c].name_pos,
-                    DecoratorOwner::Member(m) => hir[m].name_pos,
-                    DecoratorOwner::Param(p) => hir[hir[p].pat].pos,
-                };
+                let end = decorator_span.end;
                 self.never_checked.borrow_mut().push((at_sign + 1, end));
                 self.reported.retain(|d| {
                     d.start <= at_sign || d.start >= end || is_binder_diagnostic(d.code)

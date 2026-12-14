@@ -31,7 +31,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn js_error(&mut self, at: (u32, u32), code: u32, what: &[u8]) {
-        if self.options.language.is_javascript() && !self.has_context(ctx::TYPE) && !self.is_flow()
+        if self.options.language.is_javascript_code()
+            && !self.has_context(ctx::TYPE)
+            && !self.is_flow()
         {
             let args: &[&[u8]] = if what.is_empty() { &[] } else { &[what] };
             self.flag(DiagnosticKind::Js, code, at, args);
@@ -129,7 +131,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if default_index.is_some_and(|default_index| decorator_index < default_index) {
                 self.js_error(first, 1206, b"");
             }
-        } else if let Some((_, trailing)) = trailing {
+        } else if let Some((_, trailing)) = trailing
+            && self.options.language.is_javascript_code()
+        {
             let mut diagnostic = Diagnostic::new(DiagnosticKind::Js, trailing, 8038, &[]);
             let related = Diagnostic::new(DiagnosticKind::Js, first, 1486, &[]);
             diagnostic.related.push(related);

@@ -21,6 +21,16 @@ struct Heritage {
     has_error: bool,
 }
 
+/// What `Parser::enter_class_tail` changed, for `Parser::leave_class_tail`.
+#[derive(Default)]
+struct ClassTail {
+    /// The `export` and the `declare` among the modifiers of the class.
+    keywords: Flags,
+    names_were_in_await_context: bool,
+    /// `Flags::IN_AWAIT_CONTEXT`, if the class is an expression that entered that context.
+    recorded: Flags,
+}
+
 /// Returns the flags a class member gets from its name. `name_token` is the name's first token.
 pub(crate) fn member_name_flags(name_token: T, name_kind: NameKind, key: PropKey) -> Flags {
     match name_kind {
@@ -141,11 +151,94 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return ExprId::NONE;
         }
         let keyword = self.pos();
+        let reads_modifiers = !flags.is_empty() && self.reads_classes_as_typescript_7_1();
+        // Only the parser that recovers runs the rules of `enter_class_tail` for `export` and `declare`.
+        if reads_modifiers && flags.intersects(Flags::EXPORT | Flags::AMBIENT) && !self.recovers() {
+            self.reject(Rejection::Unsupported);
+        }
         let class = self.class((start, keyword), base, flags & Flags::ABSTRACT);
+        // `checkJSSyntax`
+        if reads_modifiers && self.options.language.is_javascript_code() {
+            let modifiers = self.f.classes.get(class.idx()).map(|it| it.modifiers);
+            self.check_js_modifiers(modifiers.unwrap_or_default(), false);
+        }
         if self.reads_jsdoc() {
             self.class_jsdoc(class, start);
         }
         self.finish_expr(ExprKind::Class(class), keyword)
+    }
+
+    /// True if a class is read as in TypeScript 7.1's `parseClassDeclarationOrExpression` and `checkJSSyntax`: the
+    /// modifiers behind the decorator of a class expression count, and `export` depends on the lists that are open. For
+    /// every other reader the list of an expression only has `abstract`.
+    #[inline(always)]
+    pub(super) fn reads_classes_as_typescript_7_1(&self) -> bool {
+        self.follows_typescript_7() && !self.options.is_before_typescript_7_1
+    }
+
+    /// `parseClassDeclarationOrExpression`, behind the type parameters. The rest of an exported class that isn't in a
+    /// block is in the await context, even on the first parse. `flags` are those of `class`, and its modifiers are on
+    /// the stack from `base` on.
+    #[inline(always)]
+    fn enter_class_tail(&mut self, base: usize, flags: Flags) -> ClassTail {
+        if !self.recovers() {
+            // The rule below needs both parses of a statement. `leave_class_to_recovery` is for an `await` in here.
+            if flags.contains(Flags::EXPORT) {
+                self.context |= ctx::IN_EXPORTED_CLASS;
+            }
+            return ClassTail::default();
+        }
+        let reads_modifiers = self.reads_classes_as_typescript_7_1();
+        let mut keywords = flags & (Flags::EXPORT | Flags::AMBIENT);
+        if reads_modifiers {
+            for modifier in self.s.modifiers.get(base..).unwrap_or_default() {
+                if let ModifierKind::Keyword(keyword) = modifier.kind {
+                    keywords |= keyword & (Flags::EXPORT | Flags::AMBIENT);
+                }
+            }
+        }
+        // TypeScript keeps the lists around a JSDoc comment open, and tests that the list of the file's statements
+        // is among them.
+        let open = match reads_modifiers && self.jsdoc.is_in_comment {
+            true => self.jsdoc.lists_around,
+            false => self.lists,
+        };
+        let blocks =
+            1 << ListKind::BlockStatements as u32 | 1 << ListKind::SwitchClauseStatements as u32;
+        let is_exported = keywords.contains(Flags::EXPORT)
+            && open & blocks == 0
+            && (!reads_modifiers || open & 1 << ListKind::SourceElements as u32 != 0);
+        let mut tail = ClassTail {
+            keywords,
+            names_were_in_await_context: self.names_are_in_await_context,
+            recorded: Flags::empty(),
+        };
+        self.names_are_in_await_context |= is_exported && !self.options.dialect.is_oxc();
+        let enters = match reads_modifiers {
+            // `reparseTopLevelAwait` parses a statement after the list of the file's statements has ended.
+            true => !self.is_in_reparse,
+            false => !self.first_parse_is_off(),
+        };
+        if is_exported && enters {
+            self.context |= ctx::AWAIT;
+            if !flags.contains(Flags::EXPORT) {
+                tail.recorded = Flags::IN_AWAIT_CONTEXT;
+            }
+        }
+        tail
+    }
+
+    /// Call after the `}` of the class, before its context is restored. `saved_await_identifier` is
+    /// `has_await_identifier` from before the class.
+    #[inline(always)]
+    fn leave_class_tail(&mut self, tail: &ClassTail, saved_await_identifier: bool) {
+        if !self.recovers() {
+            return;
+        }
+        self.names_are_in_await_context = tail.names_were_in_await_context;
+        if !self.first_parse_is_off() && tail.keywords.contains(Flags::AMBIENT) {
+            self.has_await_identifier = saved_await_identifier;
+        }
     }
 
     /// The modifiers of `parseDecoratedExpression`, with recovery. They're on the stack from `base` on. `Err`: no
@@ -380,26 +473,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if own_type_params.is_some_and(|all| all.iter().any(|it| it.name == name)) {
             self.may_redeclare();
         }
-        let empty_list = less_than.filter(|_| type_params.is_empty());
-        let empty_list = empty_list.map(|less_than| (less_than, self.prev_end()));
-        // TypeScript parses the rest of an exported class that isn't in a block in the await context even on the first
-        // parse.
-        let saved_names_context = self.names_are_in_await_context;
-        let blocks =
-            1 << ListKind::BlockStatements as u32 | 1 << ListKind::SwitchClauseStatements as u32;
-        self.names_are_in_await_context |= flags.contains(Flags::EXPORT)
-            && self.lists & blocks == 0
-            && !self.options.dialect.is_oxc();
-        if !self.first_parse_is_off() && flags.contains(Flags::EXPORT) && self.lists & blocks == 0 {
-            self.context |= ctx::AWAIT;
-        }
+        let type_params_end = self.prev_end();
+        let tail = self.enter_class_tail(base, flags);
         let heritage = self.class_heritage();
         // `checkGrammarClassLikeDeclaration`, which checks the heritage clauses first. For every other kind of
         // declaration, the checker finds an empty type parameter list in the text.
-        if let Some(empty_list) = empty_list
+        if let Some(less_than) = less_than
+            && type_params.is_empty()
             && !heritage.has_error
         {
-            self.flag_early_error(1098, empty_list, &[]);
+            self.flag_early_error(1098, (less_than, type_params_end), &[]);
         }
         // Private names scanned from here to the `}` are inside the class. Those in its `extends` clause and decorators
         // aren't.
@@ -432,10 +515,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if has_members {
             self.expect(T::CloseBrace);
         }
-        self.names_are_in_await_context = saved_names_context;
-        if !self.first_parse_is_off() && flags.contains(Flags::AMBIENT) {
-            self.has_await_identifier = saved_await_identifier;
-        }
+        self.leave_class_tail(&tail, saved_await_identifier);
         self.context = outer;
         self.class_depth -= 1;
         if std::mem::replace(&mut self.has_odd_members, has_odd_members) {
@@ -468,7 +548,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.f.add_class(Class {
             name,
             name_pos,
-            flags,
+            flags: flags | tail.recorded,
             type_params,
             extends: heritage.extends,
             extends_args: heritage.extends_args,

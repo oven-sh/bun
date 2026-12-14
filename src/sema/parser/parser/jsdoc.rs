@@ -54,6 +54,9 @@ pub(crate) struct State {
     pub(super) reads: bool,
     /// True while the lexer is inside a comment, where nodes don't have comments.
     pub(super) is_in_comment: bool,
+    /// `Parser::lists` of the code around the comment that is being read. TypeScript keeps those lists open in a
+    /// comment (`PCJSDocComment` is one more bit).
+    pub(super) lists_around: u32,
     /// `reparseList` for all open statement lists. Each list owns the entries past the length it saw when it began.
     pub(crate) reparsed: Vec<StmtId>,
     /// The starts of the comments whose errors were added to the file, in the order they were read.
@@ -819,6 +822,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             false => ctx::YIELD | ctx::AMBIENT | ctx::AWAIT,
         };
         self.context = self.context & inherited | ctx::TYPE;
+        if !self.jsdoc.is_in_comment {
+            self.jsdoc.lists_around = self.lists;
+        }
         // `PCJSDocComment`: like `PCJsxChildren`, every token is an element of it, so no list skips a token.
         self.lists = 1 << ListKind::JsxChildren as u32;
         self.errors_at = (u32::MAX, 0);
@@ -1076,7 +1082,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[inline(never)]
     pub(crate) fn end_of_file_jsdoc(&mut self, reparsed: usize) {
         let (token, full_start) = (self.f.source_len, self.full_start());
+        // The list of the file's statements has ended.
+        let lists = std::mem::replace(&mut self.lists, 0);
         self.with_jsdoc(token, full_start, false, &mut Host::Other);
+        self.lists = lists;
         self.list_reparsed(reparsed);
     }
 

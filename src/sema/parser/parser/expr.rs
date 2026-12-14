@@ -298,14 +298,19 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
+    /// Call for an `await` whose reading depends on `enter_class_tail`: on the lists that are open, and on which
+    /// parse of the statement this is. Only the parser that recovers runs that rule.
+    #[cold]
+    pub(crate) fn leave_class_to_recovery(&mut self) {
+        if !self.recovers() && self.reads_classes_as_typescript_7_1() {
+            self.reject(Rejection::Unsupported);
+        }
+    }
+
     /// Call for an `await` that the parse of a module's text in the await context can read in another way.
     #[cold]
     pub(crate) fn leave_await_to_recovery(&mut self) {
-        if !self.recovers()
-            && !self.names_are_in_context_of_module()
-            && !self.options.dialect.is_oxc()
-            && !self.is_ecmascript
-        {
+        if !self.recovers() && self.follows_typescript_7() {
             self.reject(Rejection::Unsupported);
         }
     }
@@ -1245,6 +1250,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 {
                     self.has_await_identifier = true;
                     self.has_plain_top_level_await = had_plain;
+                    // Behind `declare`, a class restores `statementHasAwaitIdentifier`, and it stays a name.
+                    if self.has_context(ctx::AMBIENT) {
+                        self.leave_class_to_recovery();
+                    }
                 }
                 self.next();
                 let operand = match self.has_context(ctx::AWAIT) || !self.options.dialect.is_oxc() {
@@ -2818,6 +2827,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     fn names_are_in_context_of_module(&self) -> bool {
         self.options.dialect.is_typescript_5() || self.options.compiles
+    }
+
+    /// True if the text is read as TypeScript 7 reads it where the other parsers differ: an `await` that can be a
+    /// name, and the modifiers behind the decorator of a class expression.
+    #[inline(always)]
+    pub(crate) fn follows_typescript_7(&self) -> bool {
+        !self.names_are_in_context_of_module()
+            && !self.options.dialect.is_oxc()
+            && !self.is_ecmascript
     }
 
     /// Call after the computed name that starts at `open`, which was parsed outside that context. See

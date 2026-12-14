@@ -1045,6 +1045,9 @@ bitflags::bitflags! {
         const PARAMETER_PROPERTY = 1 << 20;
         /// A member whose name is a string or numeric literal: `"a": T`, `0: T`.
         const LITERAL_NAME = 1 << 21;
+        /// A class expression whose heritage clauses and members were parsed in the await context, because `export`
+        /// is among its modifiers and it isn't in a block: `@d export class {}`.
+        const IN_AWAIT_CONTEXT = 1 << 22;
         /// A member whose name is a string literal: `"0": T`, `["0"]: T`.
         const STRING_NAME = 1 << 23;
         /// A function whose `{` is missing. tsgo gives it a zero-width block (`NodeIsMissing(body)`, but `body !=

@@ -926,7 +926,7 @@ impl Checker<'_, '_> {
         let is_in_await_context = match hir.await_context(node) {
             Ok(is_in_it) => is_in_it,
             Err(statement) => {
-                if self.reparsed_for_await.is_none() {
+                if !matches!(&self.reparsed_for_await, Some(known) if known.0 == file) {
                     // `parseSourceFileWorker`: a declaration file isn't reparsed.
                     let is_parsed_again =
                         hir.has_module_syntax && hir.kind != FileKind::Declaration;
@@ -936,9 +936,12 @@ impl Checker<'_, '_> {
                     } else {
                         Vec::new()
                     };
-                    self.reparsed_for_await = Some(statements);
+                    self.reparsed_for_await = Some((file, statements));
                 }
-                let parsed_again = self.reparsed_for_await.as_deref().unwrap_or_default();
+                let parsed_again = match &self.reparsed_for_await {
+                    Some(known) => &known.1[..],
+                    None => &[],
+                };
                 matches!(hir.data(statement), NodeData::Stmt(s) if parsed_again.binary_search(&s).is_ok())
             }
         };
@@ -1169,7 +1172,10 @@ impl Checker<'_, '_> {
                 AfterAwait::Continues => false,
                 AfterAwait::Ends => true,
             };
-            if let Some(s) = self.statement_with_await_identifier(file, e) {
+            if let Some(s) = self.statement_with_await_identifier(file, e)
+                // The first parse read it in the await context too, so it was never an identifier.
+                && hir.await_context(hir.node(e)) != Ok(true)
+            {
                 flagged.push((s, ends));
             }
         }
@@ -1217,7 +1223,13 @@ impl Checker<'_, '_> {
                 | Kind::ExportAssignment => true,
                 // `parseFunctionBlock`
                 Kind::Block => above.part() == Some(Part::Body),
-                Kind::ClassDeclaration => hir.flags(above).contains(Flags::AMBIENT),
+                // `parseClassDeclarationOrExpression`: the decorators are parsed before the flag is saved.
+                Kind::ClassDeclaration | Kind::ClassExpression => {
+                    !matches!(hir.data(below), NodeData::Modifier(_))
+                        && (hir.classes.get(hir.class_of(above).idx())).is_some_and(|c| {
+                            hir.find_modifier(c.modifiers, Flags::AMBIENT).is_some()
+                        })
+                }
                 _ => {
                     kind.is_function_like()
                         && hir.flags(above).contains(Flags::ASYNC)

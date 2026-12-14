@@ -1,5 +1,6 @@
 //! JSC bridge for `bun.logger`. Keeps `src/logger/` free of JSC types.
 
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 
 use std::borrow::Cow;

@@ -504,6 +504,8 @@ for (let i = 0; i < 4; i++) {
 
 `Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
 
+When you run from source, only the thread that first imported an HTML file can pass it to `Bun.serve()`. Any other gets a `ConcurrentAccessError`. In a compiled program every thread can serve it.
+
 With `--hot`, `Bun.serve()` only reloads a server that the same thread started. Use `--watch` if each run starts new threads.
 
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`, but `reload()` and `stop()` throw a `ConcurrentAccessError`. `Bun.redis` opens one connection for each thread that uses it.
@@ -547,7 +549,7 @@ Any thread can call `controller.abort()`, and all threads see `signal.aborted` a
 
 Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`.
 
-A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too.
+A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too. But if code in such a context awaits a promise that another thread settles, it continues on that thread, outside of any evaluation and its `timeout`.
 
 Open one SQLite connection for each thread. Another thread that uses the connection or its statements gets a `ConcurrentAccessError`. Bun closes the connection when its thread ends.
 
@@ -606,6 +608,8 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
 
 Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks.
+
+Any thread can call `expect()`, but only the main thread knows which test is running. On another thread, `expect.assertions()`, `onTestFinished()` and snapshot matchers throw, `expect.getState()` has no `currentTestName`, and an `expect()` doesn't count toward `expect.assertions()` or `expect.hasAssertions()`. That includes the rest of a test after it awaits a promise that another thread settles. Get the result with `asyncJoin()`, and check it on the main thread.
 
 ## Limits
 

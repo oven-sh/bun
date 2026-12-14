@@ -6808,18 +6808,16 @@ pub mod bv2_impl {
                 .as_bytes(),
             );
 
-            // Extract raw pointers so the `&mut self` borrow from
-            // `transpiler_for_target` doesn't overlap `self.arena()` below.
             let transpiler = self.transpiler_for_target(target);
-            let (define_ptr, log) = (&raw mut *transpiler.options.define, transpiler.log());
+            // SAFETY: `define` lives for `'a` (owned by the Transpiler).
+            let define = unsafe { bun_ptr::detach_lifetime_ref(&*transpiler.options.define) };
 
             let ast_for_html_entrypoint = JSAst::init(
                 bun_js_parser::new_lazy_export_ast(
                     heap,
-                    // SAFETY: `define` lives for `'a` (owned by the Transpiler).
-                    unsafe { &mut *define_ptr },
+                    define,
                     js_parser_options,
-                    log,
+                    transpiler.log(),
                     Expr::init(
                         E::EString {
                             data: unique_key.into(),

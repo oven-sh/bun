@@ -1697,8 +1697,8 @@ impl Default for DeferredArrowArgErrors {
 
 pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1718,8 +1718,8 @@ pub fn new_lazy_export_ast<'bump>(
 
 pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,

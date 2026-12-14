@@ -373,9 +373,8 @@ impl hooks::AutoInstaller for PackageManager {
         sliced: &SlicedString,
         log: Option<&bun_ast::Log>,
     ) -> Option<hooks::DependencyVersion> {
-        // `pm` is threaded so `parse_with_tag` can record `npm:` aliases into
-        // `pm.known_npm_aliases`.
-        dependency::parse(name, name_hash, version, sliced, log, Some(self))
+        let aliases = &mut self.known_npm_aliases;
+        dependency::parse(name, name_hash, version, sliced, log, aliases)
     }
 
     fn parse_dependency_with_tag(
@@ -405,14 +404,7 @@ fn __bun_resolver_parse_dependency(
     sliced: &SlicedString,
     log: Option<&bun_ast::Log>,
 ) -> Option<hooks::DependencyVersion> {
-    dependency::parse(
-        name,
-        name_hash,
-        version,
-        sliced,
-        log,
-        None::<&mut PackageManager>,
-    )
+    dependency::parse(name, name_hash, version, sliced, log, None)
 }
 
 // ─── Lazy factory (resolver → install link-time hook) ─────────────────────

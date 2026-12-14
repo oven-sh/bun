@@ -22,7 +22,95 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 // is structurally equivalent (growable ring buffer); swap once the re-export lands.
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
-use js_ast::Macro::MacroContext;
+/// The parts of a transpiler that the parser calls into.
+pub struct ParserHost<'host, 'a> {
+    pub resolver: &'host mut Resolver<'a>,
+    /// Replaces `resolver` for globs.
+    glob_resolver: Option<&'host mut Resolver<'a>>,
+    /// Receives the messages of the resolvers.
+    pub resolver_log: &'host bun_ast::Log,
+    /// [`Transpiler::env`] of a transpiler that is borrowed for `'host`.
+    env: *const dot_env::Loader,
+    /// Also for the caller of `new`, whose transpiler stays borrowed.
+    pub options: &'host options::BundleOptions<'a>,
+    /// A structured clone, for every macro call.
+    pub macro_last_argument: Option<&'host [u8]>,
+}
+
+impl<'host, 'a> ParserHost<'host, 'a> {
+    pub fn new(
+        transpiler: &'host mut Transpiler<'a>,
+        glob_resolver: Option<&'host mut Resolver<'a>>,
+        resolver_log: &'host bun_ast::Log,
+        macro_last_argument: Option<&'host [u8]>,
+    ) -> Self {
+        Self {
+            resolver: &mut transpiler.resolver,
+            glob_resolver,
+            resolver_log,
+            env: transpiler.env,
+            options: &transpiler.options,
+            macro_last_argument,
+        }
+    }
+
+    pub fn env(&self) -> &dot_env::Loader {
+        // SAFETY: as for `Transpiler::env`.
+        unsafe { &*self.env }
+    }
+}
+
+// Defined in `bun_js_parser_jsc::Macro`.
+bun_core::declare_linked! {
+    fn __bun_call_macro(
+        host: &mut ParserHost<'_, '_>,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error>;
+}
+
+impl js_ast::Host for ParserHost<'_, '_> {
+    fn call_macro(
+        &mut self,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error> {
+        __bun_call_macro(
+            self,
+            arena,
+            import_record_path,
+            source_dir,
+            log,
+            source,
+            import_range,
+            caller,
+            function_name,
+        )
+    }
+
+    fn resolve_glob_alias(
+        &mut self,
+        importer_dir: &[u8],
+        glob: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let resolver = self.glob_resolver.as_deref_mut().unwrap_or(self.resolver);
+        resolver.log.redirect_to(self.resolver_log, || {
+            resolver.import_meta_glob_alias(importer_dir, glob)
+        })
+    }
+}
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
 /// now acts mostly as a configuration object, but it also contains stateful
@@ -131,17 +219,6 @@ impl<'a> Transpiler<'a> {
         let env = self.env_mut();
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env))
-    }
-
-    /// # Safety
-    /// The contract of [`MacroContext::new`].
-    pub unsafe fn macro_context<'p>(
-        this: *mut Self,
-        resolver_log: &'p bun_ast::Log,
-        last_argument: Option<&'p [u8]>,
-    ) -> MacroContext<'p> {
-        // SAFETY: the caller's contract.
-        unsafe { MacroContext::new(this.cast(), resolver_log, last_argument) }
     }
 
     /// Returns the resolver's auto-install package-manager handle. Errs when
@@ -1098,7 +1175,7 @@ impl<'a> Transpiler<'a> {
                 let _ = &this_parse.macro_remappings;
 
                 use js_ast::parser::options as p_opts;
-                let mut opts = js_ast::ParserOptions::<'_> {
+                let mut opts = js_ast::ParserOptions {
                     ts: loader.is_typescript(),
                     jsx: to_parser_jsx_pragma(jsx),
                     keep_names: true,
@@ -1112,7 +1189,6 @@ impl<'a> Transpiler<'a> {
                     bundle: false,
                     code_splitting: false,
                     package_version: b"",
-                    macro_context: None,
                     macro_remap: None,
                     warn_about_unbundled_modules: !target.is_bun(),
                     allow_unresolved: &p_opts::AllowUnresolved::DEFAULT,
@@ -1122,7 +1198,8 @@ impl<'a> Transpiler<'a> {
                     strict_output: false,
                     module_graph_scan: false,
                     transform_only: self.options.transform_only,
-                    import_meta_glob: None,
+                    // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
+                    expand_import_meta_glob: this_parse.allow_commonjs,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1206,30 +1283,19 @@ impl<'a> Transpiler<'a> {
                     entries: this_parse.replace_exports,
                 };
 
+                let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.
-                let define: &'p js_ast::defines::Define;
-                let transpiler = core::ptr::from_mut(self);
-                // SAFETY: `self` is not used again until the parser returns, and neither table is
-                // replaced before the returned `Ast` is printed. Erased to `'p` so that `Ast<'p>`
-                // is not pinned to the `&mut self` borrow.
-                unsafe {
-                    define = &*(*transpiler).options.define;
-                    opts.macro_remap = Some(&(*transpiler).options.macro_remap);
-                    opts.macro_context = Some(Self::macro_context(
-                        transpiler,
-                        log,
-                        this_parse.macro_last_argument,
-                    ));
-                }
-                // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                if this_parse.allow_commonjs {
-                    // SAFETY: the resolver outlives the parse, which only calls it from this thread.
-                    opts.import_meta_glob = Some(unsafe {
-                        Resolver::import_meta_glob_host(&raw mut (*transpiler).resolver, log)
-                    });
-                }
+                // SAFETY: neither table is replaced while the returned `Ast<'p>`, which borrows names
+                // from them, is alive.
+                let (define, macro_remap) = unsafe {
+                    (
+                        bun_ptr::detach_lifetime_ref(&*host.options.define),
+                        bun_ptr::detach_lifetime_ref(&host.options.macro_remap),
+                    )
+                };
+                opts.macro_remap = Some(macro_remap);
 
                 // spec calls `transpiler.resolver.caches.js.parse`.
                 // The resolver-side `cache::JavaScript` is a fieldless
@@ -1243,6 +1309,7 @@ impl<'a> Transpiler<'a> {
                     define,
                     log,
                     source,
+                    &mut host,
                     this_parse.runtime_transpiler_cache,
                 ) {
                     Ok(Some(r)) => r,

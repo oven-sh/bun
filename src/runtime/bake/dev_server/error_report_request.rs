@@ -240,12 +240,13 @@ impl ErrorReportRequest {
             });
         }
 
+        let mut source_lines = Default::default();
         let mut exception = ZigException {
             r#type: JSErrorCode::Error,
             runtime_type: JSRuntimeType::NOTHING,
             name: StringOrView::from_bytes(name),
             message: StringOrView::from_bytes(message),
-            stack: ZigStackTrace::from_frames(&mut frames),
+            stack: ZigStackTrace::from_frames(&mut frames, &mut source_lines),
             exception: core::ptr::null_mut(),
             remapped: false,
             browser_url: StringOrView::from_bytes(browser_url),
@@ -274,7 +275,7 @@ impl ErrorReportRequest {
 
         let mut out: Vec<u8> = Vec::new();
 
-        _ = out.write_int_le::<u32>(exception.stack.frames_len as u32);
+        _ = out.write_int_le::<u32>(exception.stack.frames().len() as u32);
         for frame in exception.stack.frames() {
             _ = out.write_int_le::<i32>(frame.position.line.one_based());
             _ = out.write_int_le::<i32>(frame.position.column.one_based());

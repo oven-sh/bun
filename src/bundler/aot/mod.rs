@@ -18,7 +18,7 @@ mod services;
 pub mod testing;
 
 use crate::bundle_v2::{BundleV2, FileMap, JSBundlerPlugin, dispatch};
-use crate::{EventLoop, OutputFile, Transpiler};
+use crate::{OutputFile, Transpiler};
 use bun_aot::BuildFailed;
 use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetImageForm};
 use bun_aot::module_list::ModuleList;
@@ -60,8 +60,8 @@ pub struct AotBuildRequest<'r, 'a> {
     /// The real path of the file that the executable replaces, if any.
     pub replaced_file: Option<&'r [u8]>,
     pub arena: &'a bun_alloc::Arena,
-    pub event_loop: EventLoop,
-    pub worker_pool: Option<NonNull<bun_threading::ThreadPool>>,
+    pub event_loop: &'a bun_event_loop::AnyEventLoop,
+    pub worker_pool: Option<&'a bun_threading::ThreadPool>,
     pub plugins: Option<PluginSetup<'a>>,
     pub file_map: Option<&'a FileMap>,
     pub typescript_libs: Libs<'r>,

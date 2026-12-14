@@ -111,6 +111,17 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
         text
     }
 
+    pub(in crate::lower) fn intern_decorator_context_name(
+        &mut self,
+        name: PrivateNameId,
+    ) -> StringId {
+        if self.inputs.options.obfuscates {
+            return self.intern_private_name(self.file, name);
+        }
+        let written = self.written_private_name(self.file, name);
+        self.intern_bytes(written)
+    }
+
     pub(in crate::lower) fn intern_private_name_of_member(
         &mut self,
         home: FileId,

@@ -1505,6 +1505,10 @@ impl ModuleGraph {
             .has(&self.plan.may_be_reevaluated, ModuleRef::File(file))
     }
 
+    pub fn has_template_objects_of_each_run(&self, file: FileId) -> bool {
+        self.kind(file) == ModuleKind::CommonJs && self.may_be_reevaluated(file)
+    }
+
     pub fn is_instantiated_ahead(&self, file: FileId) -> bool {
         self.has_instances(file) || self.is_in_rerun_component(file)
     }

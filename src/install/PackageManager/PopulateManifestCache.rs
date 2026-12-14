@@ -16,7 +16,7 @@ use super::enqueue;
 use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
 use crate::package_manifest_map::Freshness;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
 pub(crate) enum StartManifestTaskError {
@@ -138,10 +138,9 @@ pub fn populate_manifest_cache(
                     continue;
                 }
 
-                let res = &pkg_resolutions[pkg_id as usize];
-                if res.tag != ResolutionTag::Npm {
+                let ResolutionKind::Npm(npm) = pkg_resolutions[pkg_id as usize].kind() else {
                     continue;
-                }
+                };
 
                 let pkg_name = pkg_names[pkg_id as usize];
                 let pkg_name_slice = pkg_name.slice(string_buf);
@@ -167,8 +166,7 @@ pub fn populate_manifest_cache(
                 // A published version's metadata never changes, so an expired manifest is still
                 // good enough if it lists the resolved version.
                 let has_version = cached.is_some_and(|(manifest, freshness)| {
-                    freshness == Freshness::Fresh
-                        || manifest.find_by_version(res.npm().version).is_some()
+                    freshness == Freshness::Fresh || manifest.find_by_version(npm.version).is_some()
                 });
                 if !has_version {
                     start_manifest_task(

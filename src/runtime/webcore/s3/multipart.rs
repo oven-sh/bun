@@ -253,7 +253,7 @@ impl NetworkSink {
     /// After an `Err` nothing else is settled, and everything is still released.
     fn report(&self, result: S3UploadResult<'_>) -> JsResult<()> {
         let (flush, end) = (self.flush_promise.take(), self.end_promise.take());
-        let mut owed = self.owed.take();
+        let owed = self.owed.take();
         let mut _drain = None;
         if let Owed::Nothing = owed {
             if !flush.has_value() && !end.has_value() {
@@ -265,7 +265,7 @@ impl NetworkSink {
             _drain = Some(VirtualMachine::get().enter_event_loop_scope());
         }
         let global = &*self.global;
-        let error = match (&result, &mut owed) {
+        let error = match (&result, &owed) {
             (S3UploadResult::Success, _) => None,
             (_, Owed::Result { stream_error, .. }) if stream_error.has() => {
                 Some(stream_error.swap())

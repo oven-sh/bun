@@ -217,8 +217,9 @@ pub(crate) fn take_lint_vm() -> Option<Box<crate::cli::lint_js::LintVm>> {
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
 pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
+    use bun_ptr::{CellExt as _, OptionCellExt as _};
     let slot = &vm.rare_data().default_client_ssl_ctx;
-    if slot.get().is_none() {
+    if slot.is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
         // Mode-neutral CTX (VERIFY_NONE). `us_internal_ssl_attach` overrides
         // each client SSL to VERIFY_PEER + the shared bundled-root store, so
@@ -237,7 +238,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::O
             )),
         }
     }
-    slot.get().clone().unwrap()
+    slot.read(Option::clone).unwrap()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot

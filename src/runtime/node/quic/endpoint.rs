@@ -166,7 +166,7 @@ pub(crate) struct QuicEndpoint {
     vtable_ptr: *const lsquic::NqVtable,
     /// The vtable storage itself; `vtable_ptr` and `ea_stream_if_ctx` point
     /// into this box, so it must outlive both engines.
-    vtable: JsCell<Option<Box<lsquic::NqVtable<QuicEndpoint, QuicSession, QuicStream>>>>,
+    vtable: Cell<Option<Box<lsquic::NqVtable<QuicEndpoint, QuicSession, QuicStream>>>>,
     /// Borrowed views into JSC-owned ArrayBuffers (the wrapper owns both the
     /// ArrayBuffer and this struct, so the pointers are valid for our life).
     state: *mut EndpointState,
@@ -189,7 +189,7 @@ pub(crate) struct QuicEndpoint {
     sni_contexts: JsCell<Vec<(Vec<u8>, TlsContext)>>,
     server_alpn_wire: JsCell<Vec<u8>>,
     pub(super) server_verify_client: Cell<bool>,
-    server_session_options: JsCell<Option<bun_jsc::Strong>>,
+    server_session_options: bun_jsc::StrongOptional,
     disable_stateless_reset: Cell<bool>,
     stateless_reset_burst: Cell<u32>,
     stateless_reset_rate: Cell<f64>,
@@ -809,7 +809,7 @@ impl QuicEndpoint {
 
         let this = QuicEndpoint {
             vtable_ptr: null(),
-            vtable: JsCell::new(None),
+            vtable: Cell::new(None),
             state: null_mut(),
             stats: null_mut(),
             closing: Cell::new(false),
@@ -825,7 +825,7 @@ impl QuicEndpoint {
             sni_contexts: JsCell::new(Vec::new()),
             server_alpn_wire: JsCell::new(Vec::new()),
             server_verify_client: Cell::new(false),
-            server_session_options: JsCell::new(None),
+            server_session_options: bun_jsc::StrongOptional::empty(),
             disable_stateless_reset: Cell::new(disable_stateless_reset),
             origin_blob: JsCell::new(Vec::new()),
             stateless_reset_burst: Cell::new(stateless_reset_burst),
@@ -1515,7 +1515,7 @@ impl QuicEndpoint {
         }
         self.server_tls.set(None);
         self.sni_contexts.with_mut(Vec::clear);
-        self.server_session_options.set(None);
+        self.server_session_options.clear();
         self.with_state(|s| {
             s.closing = 1;
             s.bound = 0;
@@ -1541,12 +1541,7 @@ impl QuicEndpoint {
         global: &JSGlobalObject,
         session: &QuicSession,
     ) -> JsResult<()> {
-        if let Some(options) = self
-            .server_session_options
-            .get()
-            .as_ref()
-            .map(bun_jsc::Strong::get)
-        {
+        if let Some(options) = self.server_session_options.get() {
             session.apply_options(global, options)?;
         }
         Ok(())
@@ -1594,8 +1589,7 @@ impl QuicEndpoint {
         if self.server_engine().is_none() {
             let options = options.to_js();
             if options.is_object() {
-                self.server_session_options
-                    .set(Some(bun_jsc::Strong::create(options, global)));
+                self.server_session_options.set(global, options);
             }
             let tls = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
             // Authoritative origins for the HTTP/3 ORIGIN frame (RFC 9412
@@ -1946,18 +1940,16 @@ impl QuicEndpoint {
     /// `lsquic_engine_destroy` can call back for a session or stream that's already freed.
     /// `Drop` nulls a freed object's lsquic ctx, and for a live one these callbacks
     /// don't dereference session or endpoint pointers.
-    fn detach_for_finalize(&self) {
+    fn detach_for_finalize(&mut self) {
         self.sessions.with_mut(Vec::clear);
         self.pending_new_sessions.with_mut(Vec::clear);
         self.pending_verneg.with_mut(Vec::clear);
-        self.vtable.with_mut(|vt| {
-            if let Some(vt) = vt.as_mut() {
-                vt.owner = null_mut();
-                vt.on_stream_close = QuicStream::on_close_detached;
-                vt.on_conn_closed = QuicSession::on_closed_detached;
-                vt.on_mini_conn_failed = QuicSession::on_mini_conn_failed_detached;
-            }
-        });
+        if let Some(vt) = self.vtable.get_mut() {
+            vt.owner = null_mut();
+            vt.on_stream_close = QuicStream::on_close_detached;
+            vt.on_conn_closed = QuicSession::on_closed_detached;
+            vt.on_mini_conn_failed = QuicSession::on_mini_conn_failed_detached;
+        }
     }
 }
 

@@ -78,7 +78,7 @@ pub struct StringTooLong;
 
 #[derive(Default)]
 pub struct EntryPointResult {
-    pub value: JsCell<crate::strong::Optional>, // jsc.Strong.Optional
+    pub value: crate::strong::Optional,
     pub cjs_set_value: Cell<bool>,
     /// True when the entry module evaluated as CommonJS: Node reports a CJS
     /// entry's top-level throw with origin `uncaughtException` but an ESM
@@ -219,10 +219,10 @@ pub struct VirtualMachine {
     pub main_resolved_path: JsCell<bun_core::String>,
     pub main_hash: Cell<u32>,
     /// Set if code overrides Bun.main to a custom value.
-    pub overridden_main: JsCell<crate::strong::Optional>,
+    pub overridden_main: crate::strong::Optional,
     /// `bun bake`: the plugins of `bake.config.ts`, a JS array. The dev server loads them after the
     /// `[serve.static] plugins` of bunfig.toml.
-    pub bake_config_plugins: JsCell<crate::strong::Optional>,
+    pub bake_config_plugins: crate::strong::Optional,
     /// The names of `bake_config_plugins`.
     pub bake_config_plugin_names: JsCell<Box<[Box<[u8]>]>>,
     /// `bun bake`: the next `Bun.serve()` (its own) adds the routers of a framework: the one in
@@ -230,7 +230,7 @@ pub struct VirtualMachine {
     pub bake_pages: Cell<bool>,
     /// `bun bake`: the `framework` object of a plugin in `bake.config.ts`, as for the `app` option of
     /// `Bun.serve()`. Empty for the default React framework.
-    pub bake_framework: JsCell<crate::strong::Optional>,
+    pub bake_framework: crate::strong::Optional,
     /// Synthetic `bun:main` wrapper source.
     pub entry_point: JsCell<bun_bundler::entry_points::ServerEntryPoint>,
     pub origin: bun_url::URL<'static>,
@@ -332,7 +332,7 @@ pub struct VirtualMachine {
 
     pub rare_data: OnceCell<Box<RareData>>,
     pub proxy_env_storage: crate::rare_data::ProxyEnvStorage,
-    pending_internal_promise: JsCell<crate::strong::Optional>,
+    pending_internal_promise: crate::strong::Optional,
     pub pending_internal_promise_reported_at: Cell<u32>,
     pub hot_reload_deferred: Cell<bool>,
     pub entry_point_result: EntryPointResult,
@@ -371,7 +371,7 @@ pub struct VirtualMachine {
     /// `teardown` takes the rest for `join_child_workers`.
     pub(crate) child_workers: JsCell<crate::web_worker::Children>,
     /// This VM's live pool jobs (`bun_jsc::job`); JS thread only.
-    pub(crate) jobs: JsCell<crate::job::JobList>,
+    pub(crate) jobs: crate::job::JobList,
     /// The door out of this thread (`bun_jsc::vm_handle`): tickets for work
     /// that leaves it are taken here, and `teardown` waits on it.
     handle: crate::VmHandle,
@@ -434,7 +434,7 @@ pub struct VirtualMachine {
 
 #[derive(Default)]
 pub struct TestIsolationState {
-    pub saved_cwd: JsCell<Option<Box<[u8]>>>,
+    pub saved_cwd: Cell<Option<Box<[u8]>>>,
     /// The time zone the test runner applied at startup (`TZ`, default
     /// `Etc/UTC`). Empty means no override (local time). With `--isolate`, re-applied
     /// after every file so a `process.env.TZ` write stays with the file that made it.
@@ -1261,7 +1261,7 @@ impl VirtualMachine {
             let _context = self.enter_context(context.id());
             context.stop(reason)
         };
-        self.jobs.get().cancel_of_context(context.id());
+        self.jobs.cancel_of_context(context.id());
         if let Some(hooks) = runtime_hooks() {
             (hooks.cancel_timers)(self, Some(context));
         }
@@ -2265,7 +2265,7 @@ impl VirtualMachine {
         let mut result = SweepResult::Idle;
         // Pool jobs parked on something external (a pipe that never becomes
         // readable): their completions then arrive through the wait.
-        self.jobs.get().cancel_all();
+        self.jobs.cancel_all();
         result = result.and(match hooks {
             // SAFETY: fn contract.
             Some(hooks) => unsafe { (hooks.stop_active_handles_for_vm_teardown)(self) },
@@ -2794,11 +2794,11 @@ impl VirtualMachine {
             did_look_for_server: Cell::new(false),
             main_resolved_path: JsCell::new(bun_core::String::EMPTY),
             main_hash: Cell::new(0),
-            overridden_main: JsCell::default(),
-            bake_config_plugins: JsCell::default(),
+            overridden_main: Default::default(),
+            bake_config_plugins: Default::default(),
             bake_config_plugin_names: JsCell::default(),
             bake_pages: Cell::new(false),
-            bake_framework: JsCell::default(),
+            bake_framework: Default::default(),
             entry_point: JsCell::default(),
             origin: Default::default(),
             runtime_state: Cell::new(runtime_state),
@@ -2851,7 +2851,7 @@ impl VirtualMachine {
             active_tasks: Cell::new(0),
             rare_data: OnceCell::new(),
             proxy_env_storage: Default::default(),
-            pending_internal_promise: JsCell::default(),
+            pending_internal_promise: Default::default(),
             // Not `hot_reload_counter`'s 0, or a reload that races the first load drops its error.
             pending_internal_promise_reported_at: Cell::new(u32::MAX),
             hot_reload_deferred: Cell::new(false),
@@ -2873,7 +2873,7 @@ impl VirtualMachine {
             gc_controller: Default::default(),
             worker: OnceCell::new(),
             child_workers: JsCell::default(),
-            jobs: JsCell::default(),
+            jobs: Default::default(),
             handle,
             pending_ipc: Cell::new(None),
             hot_reload_counter: Cell::new(0),
@@ -3033,7 +3033,7 @@ impl VirtualMachine {
         self.has_loaded.set(false);
         self.set_main(entry_path);
         self.main_resolved_path.set(bun_core::String::EMPTY);
-        self.overridden_main.set(Default::default());
+        self.overridden_main.clear();
 
         let hooks = runtime_hooks();
         let _ = self.ensure_debugger(true);
@@ -4015,17 +4015,17 @@ impl VirtualMachine {
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,
     /// long after it has settled and the module loader has let go of it.
     pub fn pending_internal_promise(&self) -> Option<&JSInternalPromise> {
-        let cell = self.pending_internal_promise.get().get()?.to_cell()?;
+        let cell = self.pending_internal_promise.get()?.to_cell()?;
         // SAFETY: only the setter below fills the slot. It roots the cell, and once it holds another the stack does.
         Some(unsafe { &*cell.cast() })
     }
 
     pub fn set_pending_internal_promise(&self, promise: Option<&JSInternalPromise>) {
-        self.pending_internal_promise
-            .with_mut(|slot| match promise {
-                Some(promise) => slot.set(self.global(), promise.to_js()),
-                None => slot.clear_without_deallocation(),
-            })
+        let slot = &self.pending_internal_promise;
+        match promise {
+            Some(promise) => slot.set(self.global(), promise.to_js()),
+            None => slot.clear_without_deallocation(),
+        }
     }
 
     /// After a hot reload, surfaces the entry-point promise's rejection (if any) and re-arms the watcher.
@@ -4985,7 +4985,7 @@ impl VirtualMachine {
         );
         self.set_main(Some(entry_path));
         self.main_resolved_path.set(bun_core::String::EMPTY);
-        self.overridden_main.set(Default::default());
+        self.overridden_main.clear();
         if self.test_isolation_state.shares_global.get() {
             Bun__Process__resetArgv(self.global());
         }
@@ -5225,7 +5225,7 @@ impl VirtualMachine {
             // global makes the next file's call a no-op and dispatches
             // node:quic events into the dead realm.
             if !shares_global {
-                rare.node_quic_callbacks.set(Default::default());
+                rare.node_quic_callbacks.clear();
                 // The next file's `node:tls` starts from the stock defaults, so native clients must too.
                 let had_ca = rare.tls_default_ca.take().is_some();
                 let had_ciphers = rare.tls_default_ciphers.take().is_some();
@@ -5281,8 +5281,8 @@ impl VirtualMachine {
             (hooks.cancel_timers)(self, None);
         }
 
-        self.overridden_main.set(Default::default());
-        self.entry_point_result.value.set(Default::default());
+        self.overridden_main.clear();
+        self.entry_point_result.value.clear();
         self.entry_point_result.cjs_set_value.set(false);
         self.entry_point_result.evaluated_as_cjs.set(false);
         self.set_pending_internal_promise(None);

@@ -334,6 +334,8 @@ const state = Thread.restrict({ bytes: new Uint8Array(1024) });
 const render = Thread.restrict(new Proxy(renderOnMainThread, {}));
 ```
 
+For a restricted `RegExp`, `regex.test(text)` and `text.match(regex)` throw on another thread. A method or getter that you take from the prototype may not: `RegExp.prototype.test.call(regex, text)` and `RegExp.prototype.exec.call(regex, text)` run, and can change its `lastIndex`.
+
 ## Promises
 
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
@@ -344,7 +346,7 @@ The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitA
 
 ## Modules
 
-Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
+Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it, unless it's [inside a bundle](#modules-inside-a-bundle). A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
 
 Set a module's exports before it starts a thread that imports it back.
 
@@ -380,6 +382,16 @@ Loading has these other limits. To avoid them, load the modules before you start
 - If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
+
+### Modules inside a bundle
+
+A bundler turns a module that you load with `require()` or `import()` into a function that runs on first use. Other threads don't wait for that function. A thread that loads the module while it's running gets no error, but exports can be missing or `undefined`. With `import()` of a CommonJS file, they can then be missing for the thread that ran it too.
+
+This applies to the output of `bun build`, even with `--splitting`, and to executables that aren't compiled ahead of time: those from `bun compile --no-aot`, or from `bun build --compile` without `--aot`. When `bun compile` compiles your source files, threads do wait for them.
+
+It also applies to a package that ships as a bundle and loads parts of itself on first use. `bun compile` finds the modules in some of those bundles, but can miss them, for example in a minified one.
+
+To avoid it, load those modules before you start the threads, with an `import` statement, `require()` or `await import()`. For a package, first call the functions that load them, and await their results.
 
 ### A top-level `await` that ends on a thread
 

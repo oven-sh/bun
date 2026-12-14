@@ -67,6 +67,13 @@ Views that share the same `directory` share cookies and storage. Pass `dataStore
 </Note>
 
 <Note>
+  Without a `dataStore.directory`, Bun starts Chrome on a temporary profile directory in the system temp directory. On
+  Linux and macOS, Bun deletes that directory when the browser is gone: after `Bun.WebView.closeAll()`, after a crash of
+  the browser, and when your script exits. The directory stays when Bun ends without a normal exit (a signal, a crash, a
+  `--watch` reload), and on Windows.
+</Note>
+
+<Note>
   With the WebKit backend, persistent storage requires macOS 15.2+. On older macOS versions, use `dataStore:
   "ephemeral"` (the default).
 </Note>
@@ -158,6 +165,8 @@ When spawning, Bun passes a minimal flag set:
 --disable-backgrounding-occluded-windows --disable-renderer-backgrounding
 --disable-ipc-flooding-protection --no-startup-window
 ```
+
+`--user-data-dir` is `dataStore.directory` when you pass one. Bun passes none of its own when `argv` has a `--user-data-dir`.
 
 Append your own with `argv` — Chrome resolves duplicate switches last-wins, so you can override any default:
 
@@ -517,6 +526,8 @@ Bun.WebView.closeAll();
 Force-kills (`SIGKILL`) both the Chrome subprocess and the WebKit host subprocess. Pending promises on every view reject on the next event-loop tick. Subsequent `new Bun.WebView()` calls respawn as needed.
 
 Bun calls this automatically at process exit, so browser subprocesses never outlive your script.
+
+On Linux and macOS, `closeAll()` also kills the helper processes of a Chrome that uses a temporary profile, so none of them writes to the profile after Bun deletes it. Bun starts that Chrome outside its own process group. A signal sent to Bun's process group, such as Ctrl-C in a terminal, does not reach it. It exits when Bun exits, because its DevTools pipe closes. A Chrome with a `dataStore.directory` or its own `--user-data-dir` stays in Bun's process group.
 
 ### Event-loop behavior
 

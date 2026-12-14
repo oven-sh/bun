@@ -19,6 +19,10 @@ description: Run a function on another core, with the same globals, modules and 
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
 - **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
+- **Express** also keeps the parameters of the last match on each route. When threads share one app or router, a request can get the `req.params` of another. Create the app and its routers on each thread.
+- **TypeScript** has one scanner and one set of parser variables, so parsing throws. **Prettier** does the same on TypeScript, including code blocks in Markdown.
+- **css-tree** has one parser object, so it returns wrong results or throws. So do **stylelint** and **svgo**, which use it. svgo also parses transforms with one [`/g` regular expression](#regular-expressions), so it can misplace shapes.
+- **d3** keeps its timers in one list, so `forceSimulation()` can loop forever. `Delaunay` has one edge stack, so it can return a wrong result.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
@@ -41,7 +45,7 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
-An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or `globalThis[name]`, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, or your code finds `Thread` in another way, such as through an addon, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it. There, `Thread.current` can be a stand-in that only has the thread's `id`: it isn't the object that `new Thread` returned, and you can't join it or add properties to it.
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or `globalThis[name]`, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, or your code finds `Thread` in another way, such as through an addon, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it. There, `Thread.current` can be a stand-in that only has the thread's `id`: it isn't the object that `new Thread` returned, and you can't join it or add properties to it. Compiled code that says `Thread.current`, with the global `Thread`, always gets the real object. Prefer those words: reading `current` through an alias or a subclass can make the results of your threads much slower to use.
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
@@ -372,11 +376,17 @@ To avoid this, put what the thread needs in a module that doesn't import the ent
 
 A CommonJS file that calls `require()` on an ES module that imports it forms a cycle. Node.js throws `ERR_REQUIRE_CYCLE_MODULE` for most of these. Bun loads them, and the result depends on which thread enters the cycle, and where:
 
-- If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread under `bun test --aot`.
+- If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread in the test runs described below.
 - If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. A load can also throw `require() async module` or a `ReferenceError`.
 - A compiled CommonJS file has one set of exports for all of its importers. One that imported it inside the cycle can see them change when the file ends. If the file throws, loading such an importer later can fail with that error, or run the file again.
 
-Under `bun test --aot`, threads share the loading of these cycles, even if the `require()` never runs. When several threads load modules that depend on one at the same time:
+Under `bun test --aot`, threads share the loading of these cycles if any file of the run, including a dependency:
+
+- Can mock a module. Any `spyOn()` of an object can count, if the compiler can't rule out that the object is a module's exports.
+- Names a module that is missing at compile time, such as an optional dependency.
+- Registers a plugin with `onResolve()` or `module()`. Other uses of `Bun.plugin()` can count too.
+
+In such a run, a `require()` that never runs is enough to make a cycle. When several threads load modules that depend on one at the same time:
 
 - The code after `await import()` can continue on another importer's thread, and the imported modules can run there. That includes the main thread's code.
 - If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this.
@@ -385,6 +395,8 @@ Under `bun test --aot`, threads share the loading of these cycles, even if the `
 - Once the main thread has imported code from disk, a thread's `import()` can spin forever while the main thread has such an import pending.
 
 To avoid these faults of `bun test --aot`, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough. If the `require()` does run, remove the cycle instead, since loading it on the main thread can lose exports or an error.
+
+You can also run those tests with `bun test --useJSThreads` in place of `--aot`. If the mocks are only in other test files, a separate `bun test --aot` command without those files works too.
 
 ### `require()` in a cycle that is still loading
 
@@ -423,6 +435,8 @@ const thread = new Thread(() => {
 ```
 
 The copies still share anything that the package stores on `globalThis` or a built-in prototype.
+
+This doesn't work for a package that imports its own files by a computed name, such as stylelint. Give each thread its own copy of `node_modules` to import from instead.
 
 ## Files, network and processes
 
@@ -545,7 +559,7 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 
 Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
 
-Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
+Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks.
 
 ## Limits
 

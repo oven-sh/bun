@@ -198,6 +198,7 @@ using namespace JSC;
     macro(text) \
     macro(textDecoderStreamDecoder) \
     macro(textEncoderStreamEncoder) \
+    macro(threadBehindStandIn) \
     macro(toClass) \
     macro(toNamespacedPath) \
     macro(traceRequire) \

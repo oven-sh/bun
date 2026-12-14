@@ -313,7 +313,7 @@ impl FilePoll {
         }
     }
 
-    pub fn register(&self, flag: Flags, one_shot: bool) -> sys::Result<()> {
+    pub fn register(&self, flag: PollKind, one_shot: bool) -> sys::Result<()> {
         self.register_with(
             flag,
             if one_shot {
@@ -324,7 +324,7 @@ impl FilePoll {
         )
     }
 
-    pub(crate) fn register_with(&self, flag: Flags, one_shot: OneShotFlag) -> sys::Result<()> {
+    pub(crate) fn register_with(&self, flag: PollKind, one_shot: OneShotFlag) -> sys::Result<()> {
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
@@ -350,7 +350,7 @@ impl FilePoll {
         target_os = "macos",
         target_os = "freebsd"
     ))]
-    fn register_impl(&self, flag: Flags, one_shot: OneShotFlag) -> sys::Result<()> {
+    fn register_impl(&self, flag: PollKind, one_shot: OneShotFlag) -> sys::Result<()> {
         let (loop_, fd) = (self.loop_(), self.fd);
         let watcher_fd = loop_.fd();
 
@@ -378,21 +378,20 @@ impl FilePoll {
             };
 
             let mut flags: u32 = match flag {
-                Flags::Process | Flags::Readable => EPOLL::IN | EPOLL::HUP | one_shot_flag,
-                Flags::Writable => EPOLL::OUT | EPOLL::HUP | EPOLL::ERR | one_shot_flag,
+                PollKind::Process | PollKind::Readable => EPOLL::IN | EPOLL::HUP | one_shot_flag,
+                PollKind::Writable => EPOLL::OUT | EPOLL::HUP | EPOLL::ERR | one_shot_flag,
                 // PSI trigger fds signal via POLLPRI only.
-                Flags::MemoryPressure => EPOLL::PRI | EPOLL::ERR | one_shot_flag,
-                _ => unreachable!(),
+                PollKind::MemoryPressure => EPOLL::PRI | EPOLL::ERR | one_shot_flag,
             };
             // epoll keys on fd alone; if the other direction is already
             // registered on this poll, preserve it in the CTL_MOD mask.
             // (EPOLLONESHOT disarms the whole fd after the first event in
             // either direction, so bidirectional one-shot is not supported.)
-            if flag == Flags::Readable && self.has_flag(Flags::PollWritable) {
+            if flag == PollKind::Readable && self.has_flag(Flags::PollWritable) {
                 debug_assert!(!self.has_flag(Flags::OneShot));
                 flags |= EPOLL::OUT | EPOLL::ERR;
             }
-            if flag == Flags::Writable && self.has_flag(Flags::PollReadable) {
+            if flag == PollKind::Writable && self.has_flag(Flags::PollReadable) {
                 debug_assert!(!self.has_flag(Flags::OneShot));
                 flags |= EPOLL::IN;
             }
@@ -431,9 +430,10 @@ impl FilePoll {
                 EV::ONESHOT
             };
 
+            let ident = || u64::try_from(fd.native()).expect("int cast");
             let change = match flag {
-                Flags::Readable => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                PollKind::Readable => kevent64_s {
+                    ident: ident(),
                     filter: EVFILT::READ,
                     data: 0,
                     fflags: 0,
@@ -441,8 +441,8 @@ impl FilePoll {
                     flags: EV::ADD | one_shot_flag,
                     ext: [self.generation_number() as u64, 0],
                 },
-                Flags::Writable => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                PollKind::Writable => kevent64_s {
+                    ident: ident(),
                     filter: EVFILT::WRITE,
                     data: 0,
                     fflags: 0,
@@ -450,8 +450,8 @@ impl FilePoll {
                     flags: EV::ADD | one_shot_flag,
                     ext: [self.generation_number() as u64, 0],
                 },
-                Flags::Process => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                PollKind::Process => kevent64_s {
+                    ident: ident(),
                     filter: EVFILT::PROC,
                     data: 0,
                     fflags: NOTE::EXIT,
@@ -459,18 +459,9 @@ impl FilePoll {
                     flags: EV::ADD | one_shot_flag,
                     ext: [self.generation_number() as u64, 0],
                 },
-                Flags::Machport => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
-                    filter: EVFILT::MACHPORT,
-                    data: 0,
-                    fflags: 0,
-                    udata: Pollable::init(self).ptr() as u64,
-                    flags: EV::ADD | one_shot_flag,
-                    ext: [self.generation_number() as u64, 0],
-                },
                 // System-wide memory pressure. ident is always 0; EV_CLEAR so each
                 // transition delivers once (matches libdispatch's registration).
-                Flags::MemoryPressure => kevent64_s {
+                PollKind::MemoryPressure => kevent64_s {
                     ident: 0,
                     filter: EVFILT::MEMORYSTATUS,
                     data: 0,
@@ -479,7 +470,6 @@ impl FilePoll {
                     flags: EV::ADD | EV::CLEAR | one_shot_flag,
                     ext: [self.generation_number() as u64, 0],
                 },
-                _ => unreachable!(),
             };
 
             // output events only include change errors
@@ -528,26 +518,25 @@ impl FilePoll {
             let ident = usize::try_from(fd.native()).expect("int cast");
             let udata = Pollable::init(self).ptr();
             let change = match flag {
-                Flags::Readable => {
+                PollKind::Readable => {
                     make_kevent(ident, EVFILT::READ, EV::ADD | one_shot_flag, 0, udata)
                 }
-                Flags::Writable => {
+                PollKind::Writable => {
                     make_kevent(ident, EVFILT::WRITE, EV::ADD | one_shot_flag, 0, udata)
                 }
-                Flags::Process => make_kevent(
+                PollKind::Process => make_kevent(
                     ident,
                     EVFILT::PROC,
                     EV::ADD | one_shot_flag,
                     NOTE::EXIT,
                     udata,
                 ),
-                Flags::Machport | Flags::MemoryPressure => {
+                PollKind::MemoryPressure => {
                     return sys::Result::Err(sys::Error::from_code(
                         sys::E::EOPNOTSUPP,
                         sys::Tag::kevent,
                     ));
                 }
-                _ => unreachable!(),
             };
 
             // No room for events, so that an error on registration becomes errno.
@@ -564,8 +553,8 @@ impl FilePoll {
 
         self.activate(loop_);
         self.set_flag(match flag {
-            Flags::Readable => Flags::PollReadable,
-            Flags::Process => {
+            PollKind::Readable => Flags::PollReadable,
+            PollKind::Process => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     Flags::PollReadable
@@ -575,10 +564,8 @@ impl FilePoll {
                     Flags::PollProcess
                 }
             }
-            Flags::Writable => Flags::PollWritable,
-            Flags::Machport => Flags::PollMachport,
-            Flags::MemoryPressure => Flags::PollMemoryPressure,
-            _ => unreachable!(),
+            PollKind::Writable => Flags::PollWritable,
+            PollKind::MemoryPressure => Flags::PollMemoryPressure,
         });
         self.remove_flags(Flags::NeedsRearm);
 
@@ -630,21 +617,18 @@ impl FilePoll {
         let watcher_fd = loop_.fd();
         let both_directions = disarmed_only
             || (self.has_flag(Flags::PollReadable) && self.has_flag(Flags::PollWritable));
-        let flag: Flags = 'brk: {
+        let flag = 'brk: {
             if disarmed_only || self.has_flag(Flags::PollReadable) {
-                break 'brk Flags::Readable;
+                break 'brk PollKind::Readable;
             }
             if self.has_flag(Flags::PollWritable) {
-                break 'brk Flags::Writable;
+                break 'brk PollKind::Writable;
             }
             if self.has_flag(Flags::PollProcess) {
-                break 'brk Flags::Process;
-            }
-            if self.has_flag(Flags::PollMachport) {
-                break 'brk Flags::Machport;
+                break 'brk PollKind::Process;
             }
             if self.has_flag(Flags::PollMemoryPressure) {
-                break 'brk Flags::MemoryPressure;
+                break 'brk PollKind::MemoryPressure;
             }
             return sys::Result::Ok(());
         };
@@ -691,9 +675,10 @@ impl FilePoll {
             // SAFETY: all-zero is a valid kevent64_s
             let mut changelist: [kevent64_s; 2] = bun_core::ffi::zeroed();
 
+            let ident = || u64::try_from(fd.native()).expect("int cast");
             changelist[0] = match flag {
-                Flags::Readable => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                PollKind::Readable => kevent64_s {
+                    ident: ident(),
                     filter: EVFILT::READ,
                     data: 0,
                     fflags: 0,
@@ -701,17 +686,8 @@ impl FilePoll {
                     flags: EV::DELETE,
                     ext: [0, 0],
                 },
-                Flags::Machport => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
-                    filter: EVFILT::MACHPORT,
-                    data: 0,
-                    fflags: 0,
-                    udata: Pollable::init(self).ptr() as u64,
-                    flags: EV::DELETE,
-                    ext: [0, 0],
-                },
-                Flags::Writable => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                PollKind::Writable => kevent64_s {
+                    ident: ident(),
                     filter: EVFILT::WRITE,
                     data: 0,
                     fflags: 0,
@@ -719,8 +695,8 @@ impl FilePoll {
                     flags: EV::DELETE,
                     ext: [0, 0],
                 },
-                Flags::Process => kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                PollKind::Process => kevent64_s {
+                    ident: ident(),
                     filter: EVFILT::PROC,
                     data: 0,
                     fflags: NOTE::EXIT,
@@ -728,7 +704,7 @@ impl FilePoll {
                     flags: EV::DELETE,
                     ext: [0, 0],
                 },
-                Flags::MemoryPressure => kevent64_s {
+                PollKind::MemoryPressure => kevent64_s {
                     ident: 0,
                     filter: EVFILT::MEMORYSTATUS,
                     data: 0,
@@ -737,14 +713,13 @@ impl FilePoll {
                     flags: EV::DELETE,
                     ext: [0, 0],
                 },
-                _ => unreachable!(),
             };
 
             let mut nchanges = 1;
             if both_directions {
                 // kqueue keys on (fd, filter); delete EVFILT_WRITE as a second change.
                 changelist[1] = kevent64_s {
-                    ident: u64::try_from(fd.native()).expect("int cast"),
+                    ident: ident(),
                     filter: EVFILT::WRITE,
                     data: 0,
                     fflags: 0,
@@ -775,9 +750,9 @@ impl FilePoll {
 
             let errno = sys::get_errno(rc);
             // Global failure (e.g. EBADF on the kqueue fd): the eventlist was not written.
-            if rc < 0 {
+            let Ok(error_count) = usize::try_from(rc) else {
                 return sys::Result::Err(sys::Error::from_code(errno, sys::Tag::kevent));
-            }
+            };
 
             // If an error occurs while processing an element of the changelist
             // and there is enough room in the eventlist, then the event will be
@@ -786,7 +761,7 @@ impl FilePoll {
             // such error events; they are packed from index 0 regardless of
             // which change failed. xnu ORs EV_ERROR into the existing action
             // bits (EV_DELETE|EV_ERROR = 0x4002), so test the bit, not equality.
-            for error in &errors[..usize::try_from(rc.min(2)).expect("int cast")] {
+            for error in errors.iter().take(error_count) {
                 if (error.flags & EV::ERROR) == 0 || error.data == 0 {
                     continue;
                 }
@@ -804,16 +779,17 @@ impl FilePoll {
             let ident = usize::try_from(fd.native()).expect("int cast");
             let udata = Pollable::init(self).ptr();
             changelist[0] = match flag {
-                Flags::Readable => make_kevent(ident, EVFILT::READ, EV::DELETE, 0, udata),
-                Flags::Writable => make_kevent(ident, EVFILT::WRITE, EV::DELETE, 0, udata),
-                Flags::Process => make_kevent(ident, EVFILT::PROC, EV::DELETE, NOTE::EXIT, udata),
-                Flags::Machport | Flags::MemoryPressure => {
+                PollKind::Readable => make_kevent(ident, EVFILT::READ, EV::DELETE, 0, udata),
+                PollKind::Writable => make_kevent(ident, EVFILT::WRITE, EV::DELETE, 0, udata),
+                PollKind::Process => {
+                    make_kevent(ident, EVFILT::PROC, EV::DELETE, NOTE::EXIT, udata)
+                }
+                PollKind::MemoryPressure => {
                     return sys::Result::Err(sys::Error::from_code(
                         sys::E::EOPNOTSUPP,
                         sys::Tag::kevent,
                     ));
                 }
-                _ => unreachable!(),
             };
 
             let mut nchanges = 1;
@@ -864,6 +840,16 @@ impl fmt::Display for FilePoll {
 // ──────────────────────────────────────────────────────────────────────────
 // Flags
 // ──────────────────────────────────────────────────────────────────────────
+
+/// What a poll is registered for.
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum PollKind {
+    Readable,
+    Writable,
+    Process,
+    MemoryPressure,
+}
 
 #[derive(enumset::EnumSetType, strum::IntoStaticStr, Debug)]
 #[strum(serialize_all = "snake_case")]

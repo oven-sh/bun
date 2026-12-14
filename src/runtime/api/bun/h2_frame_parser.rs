@@ -1340,14 +1340,12 @@ impl H2FrameParser {
         result: i32,
     ) -> (usize, usize) {
         let total = pending.len() - offset;
-        let written: usize = if result < 0 {
+        let written = usize::try_from(result).unwrap_or_else(|_| {
             if Self::is_transport_fatal_write_result(result) {
                 self.note_transport_write_fatal();
             }
             0
-        } else {
-            usize::try_from(result).expect("int cast")
-        };
+        });
         if written < total {
             // The rest goes back in front of whatever a re-entrant write buffered meanwhile.
             let reentrant_offset = self.write_buffer_offset.replace(offset + written);
@@ -1373,14 +1371,12 @@ impl H2FrameParser {
             let result: i32 = socket.write_maybe_corked(
                 &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
             );
-            let written: u32 = if result < 0 {
+            let written = u32::try_from(result).unwrap_or_else(|_| {
                 if Self::is_transport_fatal_write_result(result) {
                     self.note_transport_write_fatal();
                 }
                 0
-            } else {
-                u32::try_from(result).expect("int cast")
-            };
+            });
 
             if (written as usize) < buffer_len {
                 self.write_buffer_offset
@@ -1419,14 +1415,12 @@ impl H2FrameParser {
                 let result: i32 = socket.write_maybe_corked(
                     &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
                 );
-                let written: u32 = if result < 0 {
+                let written = u32::try_from(result).unwrap_or_else(|_| {
                     if Self::is_transport_fatal_write_result(result) {
                         self.note_transport_write_fatal();
                     }
                     0
-                } else {
-                    u32::try_from(result).expect("int cast")
-                };
+                });
                 if (written as usize) < buffered_len {
                     self.write_buffer_offset
                         .set(self.write_buffer_offset.get() + written as usize);
@@ -1449,14 +1443,12 @@ impl H2FrameParser {
             self.write_buffer.with_mut(|wb| wb.clear());
             {
                 let result: i32 = socket.write_maybe_corked(bytes);
-                let written: u32 = if result < 0 {
+                let written = u32::try_from(result).unwrap_or_else(|_| {
                     if Self::is_transport_fatal_write_result(result) {
                         self.note_transport_write_fatal();
                     }
                     0
-                } else {
-                    u32::try_from(result).expect("int cast")
-                };
+                });
                 if (written as usize) < bytes.len() {
                     let pending = &bytes[written as usize..];
                     // ops not all data was sent, lets buffer again
@@ -1480,14 +1472,12 @@ impl H2FrameParser {
             return true;
         }
         let result: i32 = socket.write_maybe_corked(bytes);
-        let written: u32 = if result < 0 {
+        let written = u32::try_from(result).unwrap_or_else(|_| {
             if Self::is_transport_fatal_write_result(result) {
                 self.note_transport_write_fatal();
             }
             0
-        } else {
-            u32::try_from(result).expect("int cast")
-        };
+        });
         if (written as usize) < bytes.len() {
             let pending = &bytes[written as usize..];
             // ops not all data was sent, lets buffer again

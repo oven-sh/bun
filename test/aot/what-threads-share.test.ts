@@ -675,7 +675,7 @@ describe.concurrent("Thread.current out of sight", () => {
     `let found; const list = new Thread(() => { found = ${find}; return []; }).join(), alias = found.join();`;
 
   test.each([
-    ["it is used in sight too", `${target} new Set().add(Thread.current); ${joined(walk)}`],
+    ["it is read of an alias too", `${target} const Alias = Thread; new Set().add(Alias.current); ${joined(walk)}`],
     [
       "it is listed",
       `Object.defineProperty(Thread, "current", { enumerable: true }); const list = (Thread.current.list = []), alias = Object.values(Thread)[0].list;`,
@@ -699,7 +699,29 @@ describe.concurrent("Thread.current out of sight", () => {
     expect((await analyze(program)).run).toEqual({ ...passed, stdout: "job\n" });
   });
 
-  test("is a stand-in if only its id is read in sight", async () => {
+  test("does not share a result for a comparison or a key in sight", async () => {
+    const program = `
+      import { readFileSync } from "node:fs";
+      class Job extends Thread { id; } // either
+      function work(main) {
+        try { readFileSync("missing"); } catch {} // either
+        const list = [Thread.current === main, new WeakSet([Thread.current]).has(Thread.current)]; // either
+        for (let i = 0; i < 100; i++) list.push(i);
+        return list;
+      }
+      const list = new Thread(work, Thread.current).join(); // either
+      list.length = 2;
+      const gate = new Int32Array(new SharedArrayBuffer(4)), job = new Job(() => (Atomics.wait(gate, 0, 0), [Thread.current === job, Thread.current.id])); // either
+      Atomics.store(gate, 0, 1), Atomics.notify(gate, 0); // either
+      console.log(...list, ...job.join()); // either`;
+    expect(await analyze(program)).toMatchObject({
+      missed: [],
+      needless: [],
+      run: { ...passed, stdout: "false true true undefined\n" },
+    });
+  });
+
+  test("is a stand-in for a walk", async () => {
     const program = `${target}
       let found;
       const thread = new Thread(() => { found = ${walk}; const { id } = Thread.current; return id; });

@@ -226,7 +226,7 @@ pub(crate) fn do_send(
     }
 
     if message.is_undefined() {
-        return Err(global_object.throw_missing_arguments_value(&["message"]));
+        return Err(global_object.throw_missing_argument("message"));
     }
     if !message.is_string()
         && !message.is_object()

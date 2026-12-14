@@ -993,25 +993,27 @@ pub(in crate::lower) fn lower_export_reference(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     access: ExprId,
 ) -> Option<Reference> {
-    let Some(member) = find_bound_member(lowering.file, access) else {
-        return lowering.lower_module_exports_reference(access);
-    };
-    let holder = lowering.lower_root(access);
-    Some(match member {
-        Member::Variable(export) => {
-            let key = VariableKey::SyntheticExport(export);
-            let variable = lowering.file.ensure_variable(key);
-            Reference::ModuleVariable { variable, holder }
-        }
-        Member::Undefined | Member::Marker(_) => Reference::Discarded { holder },
-        Member::Copy(_) | Member::Binding(_) => {
+    let file = &*lowering.file;
+    let export = match file.inputs.modules.member(file.file, access) {
+        None | Some(Member::OnObject) => return lowering.lower_module_exports_reference(access),
+        Some(Member::Variable(export)) => Some(export),
+        Some(Member::Undefined | Member::Marker(_)) => None,
+        Some(Member::Copy(_) | Member::Binding(_)) => {
             debug_assert!(
                 false,
                 "no store is bound to a copy or to a binding of the module"
             );
-            Reference::Discarded { holder }
+            None
         }
-        Member::OnObject => unreachable!("find_bound_member leaves it to the object"),
+    };
+    let holder = lowering.lower_root(access);
+    Some(match export {
+        Some(export) => {
+            let key = VariableKey::SyntheticExport(export);
+            let variable = lowering.file.ensure_variable(key);
+            Reference::ModuleVariable { variable, holder }
+        }
+        None => Reference::Discarded { holder },
     })
 }
 

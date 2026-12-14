@@ -441,15 +441,9 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-
-        match NodeFS::watch_file(wf_args) {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
     }
 }
 

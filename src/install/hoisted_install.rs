@@ -21,7 +21,7 @@ use crate::package_manager_real::run_tasks::{Caller, run_tasks};
 use crate::prune::LinkedNodeModules;
 use crate::{DependencyID, PackageID};
 
-/// Restores the trees that `Lockfile::filter` replaced for the install pass, and ends the progress
+/// Restores the trees that `filter_lockfile` replaced for the install pass, and ends the progress
 /// bar.
 struct RestoreManager {
     manager: *mut PackageManager,
@@ -131,37 +131,17 @@ pub(crate) fn install_hoisted_packages(
     // child of `mgr_ptr`, so the guard's later derefs keep provenance.
     let this = unsafe { &mut *mgr_ptr };
 
-    // `filter()` repopulates the live ones in-place.
+    // `filter_lockfile()` replaces the live ones.
     let original_trees = this.lockfile.buffers.trees.clone();
     let original_tree_dep_ids = this.lockfile.buffers.hoisted_dependencies.clone();
 
-    let places = {
-        // `lockfile` is `Box<Lockfile>` so the heap object
-        // is disjoint from the `PackageManager` struct; snapshot raw `*mut
-        // Lockfile` first so `filter` can hold `&mut Lockfile`
-        // and `&mut PackageManager` simultaneously through `mgr_ptr`'s
-        // provenance root.
-        let log = this.log;
-        // SAFETY: `mgr_ptr` is the provenance root; `lockfile` is heap-owned
-        // via `Box`, so `*mut Lockfile` does not overlap `*mut PackageManager`.
-        let lockfile_ptr: *mut crate::lockfile::Lockfile = unsafe { &raw mut *(*mgr_ptr).lockfile };
-        // SAFETY: `mgr_ptr` see shadow-reborrow above.
-        unsafe {
-            (*lockfile_ptr)
-                .filter(
-                    log,
-                    &mut *mgr_ptr,
-                    install_root_dependencies,
-                    workspace_filters,
-                    packages_to_install,
-                )?
-                .places
-        }
-    };
-    // SAFETY: `mgr_ptr` is the provenance root derived from the unique `&mut`
-    // fn param; the first reborrow's tag was popped by `&mut *mgr_ptr` in the
-    // block above, so no other borrow of `*mgr_ptr` is live here.
-    let this = unsafe { &mut *mgr_ptr };
+    let places = this
+        .filter_lockfile(
+            install_root_dependencies,
+            workspace_filters,
+            packages_to_install,
+        )?
+        .places;
 
     if log_level.show_progress() {
         let hoisted_len = this.lockfile.buffers.hoisted_dependencies.len();
@@ -274,7 +254,7 @@ pub(crate) fn install_hoisted_packages(
             core::ptr::NonNull::new(lockfile_ptr).expect("lockfile BACKREF non-null"),
         );
 
-        // `filter()` (the only mutator of these buffers) has already run.
+        // `filter_lockfile()` (the only mutator of these buffers) has already run.
         let mut iterator = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::from_slices(
             lockfile_ref.buffers.trees.as_slice(),
             lockfile_ref.buffers.hoisted_dependencies.as_slice(),

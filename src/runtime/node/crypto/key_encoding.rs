@@ -257,6 +257,8 @@ pub(super) fn parse_output_key_encoding<'a>(
     let unsupported_type = match encoding {
         KeyEncoding::Asn1(Asn1Format::Der, EncodingType::Pkcs1) => Some("pkcs1"),
         KeyEncoding::Asn1(Asn1Format::Der, EncodingType::Sec1) => Some("sec1"),
+        // Node ignores the cipher.
+        KeyEncoding::Jwk => Some("jwk"),
         _ => None,
     };
     if let Some(type_name) = unsupported_type {

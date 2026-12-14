@@ -1005,6 +1005,17 @@ describe("crypto.KeyObjects", () => {
     },
   );
 
+  test("Generating a JWK with a cipher throws ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS", () => {
+    const options: any = { privateKeyEncoding: { format: "jwk", cipher: "aes-128-cbc", passphrase: "a" } };
+    const error = errorLike(
+      "Error",
+      "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+      "The selected key encoding jwk does not support encryption.",
+    );
+    expect(() => generateKeyPairSync("ed25519", options)).toThrow(error);
+    expect(() => generateKeyPair("ed25519", options, () => {})).toThrow(error);
+  });
+
   test("secret export buffer format (default)", async () => {
     const buffer = Buffer.from("Hello World");
     const keyObject = createSecretKey(buffer);

@@ -30,6 +30,7 @@ impl JavaScript {
         defines: &'a Define,
         log: &bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
+        host: &mut dyn js_parser::Host,
         cache: Option<&mut dyn js_parser::TranspilerCache>,
     ) -> Result<Option<js_parser::Result<'a>>, crate::Error> {
         let temp_log = bun_ast::Log::init();
@@ -42,7 +43,7 @@ impl JavaScript {
             }
         };
 
-        let result = match parser.parse_with_cache(cache) {
+        let result = match parser.parse_with(Some(host), cache) {
             Ok(r) => {
                 // The parser halts on every logged error.
                 debug_assert_eq!(temp_log.errors.get(), 0);

@@ -22,19 +22,25 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 // is structurally equivalent (growable ring buffer); swap once the re-export lands.
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
-/// The parts of the calling file's transpiler that a macro call uses.
-pub struct MacroContext<'host, 'a> {
-    pub resolver: resolver::ResolverCell<'host, 'a>,
+/// The parts of a transpiler that the parser calls into.
+pub struct ParserHost<'host, 'a> {
+    pub resolver: &'host mut Resolver<'a>,
+    /// Replaces `resolver` for globs.
+    pub(crate) glob_resolver: Option<&'host mut Resolver<'a>>,
+    /// Receives the messages of the resolvers.
+    pub resolver_log: &'host bun_ast::Log,
     /// [`Transpiler::env`] of a transpiler that is borrowed for `'host`.
     env: *const dot_env::Loader,
     /// Also for the caller of `new`, whose transpiler stays borrowed.
     pub options: &'host options::BundleOptions<'a>,
 }
 
-impl<'host, 'a> MacroContext<'host, 'a> {
+impl<'host, 'a> ParserHost<'host, 'a> {
     pub fn new(transpiler: &'host mut Transpiler<'a>, resolver_log: &'host bun_ast::Log) -> Self {
         Self {
-            resolver: resolver::ResolverCell::new(&mut transpiler.resolver, resolver_log),
+            resolver: &mut transpiler.resolver,
+            glob_resolver: None,
+            resolver_log,
             env: transpiler.env,
             options: &transpiler.options,
         }
@@ -48,8 +54,8 @@ impl<'host, 'a> MacroContext<'host, 'a> {
 
 // Defined in `bun_js_parser_jsc::Macro`.
 bun_core::declare_linked! {
-    fn __bun_macro_context_call(
-        ctx: &MacroContext<'_, '_>,
+    fn __bun_call_macro(
+        host: &mut ParserHost<'_, '_>,
         arena: &Arena,
         import_record_path: &[u8],
         source_dir: &[u8],
@@ -62,9 +68,9 @@ bun_core::declare_linked! {
     ) -> Result<bun_ast::Expr, js_ast::Error>;
 }
 
-impl js_ast::Macro::MacroHost for MacroContext<'_, '_> {
-    fn call(
-        &self,
+impl js_ast::Host for ParserHost<'_, '_> {
+    fn call_macro(
+        &mut self,
         arena: &Arena,
         import_record_path: &[u8],
         source_dir: &[u8],
@@ -75,7 +81,7 @@ impl js_ast::Macro::MacroHost for MacroContext<'_, '_> {
         function_name: &[u8],
         last_argument: Option<&[u8]>,
     ) -> Result<bun_ast::Expr, js_ast::Error> {
-        __bun_macro_context_call(
+        __bun_call_macro(
             self,
             arena,
             import_record_path,
@@ -87,6 +93,17 @@ impl js_ast::Macro::MacroHost for MacroContext<'_, '_> {
             function_name,
             last_argument,
         )
+    }
+
+    fn resolve_glob_alias(
+        &mut self,
+        importer_dir: &[u8],
+        glob: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let resolver = self.glob_resolver.as_deref_mut().unwrap_or(self.resolver);
+        resolver.log.redirect_to(self.resolver_log, || {
+            resolver.import_meta_glob_alias(importer_dir, glob)
+        })
     }
 }
 
@@ -1161,7 +1178,6 @@ impl<'a> Transpiler<'a> {
                     bundle: false,
                     code_splitting: false,
                     package_version: b"",
-                    macro_host: None,
                     macro_last_argument: this_parse.macro_last_argument,
                     macro_remap: None,
                     warn_about_unbundled_modules: !target.is_bun(),
@@ -1170,7 +1186,8 @@ impl<'a> Transpiler<'a> {
                     jsc_builtin_syntax: false,
                     output_format: p_opts::Format::Esm,
                     transform_only: self.options.transform_only,
-                    import_meta_glob: None,
+                    // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
+                    expand_import_meta_glob: this_parse.allow_commonjs,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1254,7 +1271,7 @@ impl<'a> Transpiler<'a> {
                     entries: this_parse.replace_exports,
                 };
 
-                let macro_context = MacroContext::new(self, log);
+                let mut host = ParserHost::new(self, log);
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.
@@ -1262,16 +1279,11 @@ impl<'a> Transpiler<'a> {
                 // from them, is alive.
                 let (define, macro_remap) = unsafe {
                     (
-                        bun_ptr::detach_lifetime_ref(&*macro_context.options.define),
-                        bun_ptr::detach_lifetime_ref(&macro_context.options.macro_remap),
+                        bun_ptr::detach_lifetime_ref(&*host.options.define),
+                        bun_ptr::detach_lifetime_ref(&host.options.macro_remap),
                     )
                 };
                 opts.macro_remap = Some(macro_remap);
-                opts.macro_host = Some(&macro_context);
-                // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                if this_parse.allow_commonjs {
-                    opts.import_meta_glob = Some(&macro_context.resolver);
-                }
 
                 // spec calls `transpiler.resolver.caches.js.parse`.
                 // The resolver-side `cache::JavaScript` is a fieldless
@@ -1285,6 +1297,7 @@ impl<'a> Transpiler<'a> {
                     define,
                     log,
                     source,
+                    &mut host,
                     this_parse.runtime_transpiler_cache,
                 ) {
                     Ok(Some(r)) => r,

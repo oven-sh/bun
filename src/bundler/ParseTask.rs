@@ -36,10 +36,10 @@ use crate::bundle_v2::{self as bundler, BundleV2};
 use crate::cache::{Entry as CacheEntry, ExternalFreeFunction};
 use crate::html_scanner::scan_import_records;
 use crate::options::{self, Loader};
-use crate::transpiler::MacroContext;
+use crate::transpiler::ParserHost;
 use crate::{ContentHasher, UseDirective, perf, target_from_hashbang};
+use bun_resolver as _resolver;
 use bun_resolver::fs::{ByteOrderMark, PathResolverExt as _};
-use bun_resolver::{self as _resolver, ResolverCell};
 
 declare_scope!(ParseTask, hidden);
 
@@ -766,11 +766,10 @@ pub mod parse_worker {
     #[allow(clippy::too_many_arguments)]
     fn get_ast(
         log: &Log,
-        topts: &options::BundleOptions<'static>,
         define: &'static js_parser::Define,
         opts: ParserOptions<'static, '_>,
         bump: &'static Bump,
-        resolver: &ResolverCell<'_, '_>,
+        host: &mut ParserHost<'_, 'static>,
         source: &'static Source<'static>,
         loader: Loader,
         unique_key_prefix: u64,
@@ -780,6 +779,7 @@ pub mod parse_worker {
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         use core::fmt::Write as _;
 
+        let topts = host.options;
         match loader {
             Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts => {
                 let _trace = perf::trace("Bundler.ParseJS");
@@ -790,8 +790,8 @@ pub mod parse_worker {
                 // field drift is a hard error) before the move.
                 let fallback_opts = opts.clone_for_lazy_export();
                 let module_type = opts.module_type;
-                return if let Some(res) =
-                    (crate::cache::JavaScript {}).parse(bump, opts, define, log, source, None)?
+                return if let Some(res) = (crate::cache::JavaScript {})
+                    .parse(bump, opts, define, log, source, host, None)?
                 {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
@@ -815,8 +815,8 @@ pub mod parse_worker {
                 } else {
                     bun_resolver::tsconfig_json::JsonMode::Json
                 };
-                let root: Expr = resolver
-                    .with_mut(|it| it.caches.json.parse_json(log, source, mode))?
+                let root: Expr = (host.resolver.caches.json)
+                    .parse_json(log, source, mode)?
                     .unwrap_or_else(|| Expr::init(E::Object::default(), Loc::EMPTY));
                 return Ok(JSAst::init(
                     js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
@@ -2029,8 +2029,10 @@ pub mod parse_worker {
             task.known_target
         };
         let (transpiler, main_resolver) = this.transpiler_and_main_resolver(transpiler_target);
-        let macro_context = MacroContext::new(transpiler, transpiler.log());
-        let topts = macro_context.options;
+        let mut host = ParserHost::new(transpiler, transpiler.log());
+        // Globs use the resolver of `task.known_target`.
+        host.glob_resolver = main_resolver.filter(|_| task.known_target != transpiler_target);
+        let topts = host.options;
         // SAFETY: the AST borrows names from both tables. The worker owns them and does not
         // mutate them until the bundle ends.
         let (define, macro_remap) = unsafe {
@@ -2081,15 +2083,9 @@ pub mod parse_worker {
         opts.bundle = true;
         opts.warn_about_unbundled_modules = false;
         opts.allow_unresolved = &topts.allow_unresolved;
-        opts.macro_host = Some(&macro_context);
         opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
-        // Globs and JSON files use the resolver of `task.known_target`.
-        let main_resolver = main_resolver
-            .filter(|_| task.known_target != transpiler_target)
-            .map(|it| ResolverCell::new(it, it.log));
-        let resolver = main_resolver.as_ref().unwrap_or(&macro_context.resolver);
-        opts.import_meta_glob = Some(resolver);
+        opts.expand_import_meta_glob = true;
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =
@@ -2298,11 +2294,10 @@ pub mod parse_worker {
             } else if !is_empty || loader.handles_empty_file() {
                 get_ast(
                     log,
-                    topts,
                     define,
                     opts,
                     bump,
-                    resolver,
+                    &mut host,
                     source,
                     loader,
                     task_ctx.unique_key,

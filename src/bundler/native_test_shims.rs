@@ -20,7 +20,7 @@ macro_rules! not_called_by_tests {
 not_called_by_tests! {
     __bun_resolver_parse_dependency @ bun_resolver
     __bun_resolver_init_package_manager @ bun_resolver
-    __bun_macro_context_call @ bun_bundler
+    __bun_call_macro @ bun_bundler
     __bun_jsc_wtf_string_hash @ bun_bundler
     __bun_jsc_host_builtins @ bun_bundler
     __bun_jsc_generate_internal_module_bytecode_from_source @ bun_bundler

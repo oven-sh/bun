@@ -31,7 +31,7 @@ pub mod visit;
 pub use lower::import_meta_glob::*;
 pub use p::P;
 pub use parse::parse_entry::{
-    CacheLookup, Options as ParserOptions, ParsedForCache, Parser, TranspilerCache,
+    CacheLookup, Host, Options as ParserOptions, ParsedForCache, Parser, TranspilerCache,
 };
 
 // The part of macros that needs no JSC. The rest is in `bun_js_parser_jsc::Macro`.
@@ -45,23 +45,6 @@ pub mod Macro {
     #[inline]
     pub fn is_macro_path(str_: &[u8]) -> bool {
         str_.starts_with(NAMESPACE_WITH_COLON)
-    }
-
-    /// Implemented by `bun_bundler::transpiler::MacroContext`, which this crate cannot name.
-    pub trait MacroHost {
-        /// The strings of the result are in `arena`.
-        fn call(
-            &self,
-            arena: &bun_alloc::Arena,
-            import_record_path: &[u8],
-            source_dir: &[u8],
-            log: &bun_ast::Log,
-            source: &bun_ast::Source,
-            import_range: bun_ast::Range,
-            caller: bun_ast::Expr,
-            function_name: &[u8],
-            last_argument: Option<&[u8]>,
-        ) -> Result<bun_ast::Expr, crate::Error>;
     }
 
     /// Matches `bun_resolver::package_json::MacroMap`.

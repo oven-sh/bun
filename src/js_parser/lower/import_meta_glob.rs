@@ -18,11 +18,6 @@ use crate::lexer::T;
 use crate::p::P;
 use crate::parser::TransposeState;
 
-/// Not a `link_interface!`: some test binaries link the parser without the resolver.
-pub trait ImportMetaGlobHost {
-    fn resolve_alias(&self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
-}
-
 /// A call as the parser has expanded it. `bun build --compile --aot` reads the file into a tree of its own and writes the same object there.
 pub struct ExpandedImportMetaGlob {
     /// Where the call starts in the source.
@@ -520,7 +515,7 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: &dyn ImportMetaGlobHost,
+        mut host: Option<&mut (dyn crate::Host + '_)>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
@@ -596,8 +591,9 @@ impl<'a> Arguments<'a, '_> {
                 } else {
                     Pattern::new(negated, root, glob)
                 }
-            } else if let Some((dir, aliased)) =
-                host.resolve_alias(importer_dir.unwrap_or(root), glob)
+            } else if let Some(host) = &mut host
+                && let Some((dir, aliased)) =
+                    host.resolve_glob_alias(importer_dir.unwrap_or(root), glob)
             {
                 if strings::contains_char(&dir, 0) || strings::contains_char(&aliased, 0) {
                     return self.invalid(
@@ -1001,7 +997,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     /// Must run before `call` is visited, because afterwards `import.meta["glob"]()` looks the same.
     pub(crate) fn is_import_meta_glob_call(&self, call: &E::Call) -> bool {
-        self.options.import_meta_glob.is_some()
+        self.options.expand_import_meta_glob
             && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
             && !self.is_revisit_for_substitution
             && !self.is_control_flow_dead
@@ -1046,8 +1042,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         arguments: &Result<Literals<'a>, Invalid<'a>>,
         only_keys: bool,
     ) {
-        let (ExprData::ECall(mut call), Some(host)) = (e.data, self.options.import_meta_glob)
-        else {
+        let ExprData::ECall(mut call) = e.data else {
             return;
         };
         // A define may have replaced the target.
@@ -1065,7 +1060,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             arena: self.arena,
         };
         let expansion = match arguments {
-            Ok(literals) => finder.expand(literals, loc, host, is_bundling),
+            Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
             Err(invalid) => Err(*invalid),
         };
         record(loc, only_keys, &expansion);

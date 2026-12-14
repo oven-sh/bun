@@ -7,7 +7,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
 use bun_bundler::entry_points::MacroEntryPoint;
-use bun_bundler::transpiler::MacroContext;
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::{HashMap, VecExt};
 use bun_core::Output;
 use bun_core::strings;
@@ -40,7 +40,7 @@ fn is_macro_path(str: &[u8]) -> bool {
 
 #[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
-    ctx: &MacroContext<'_, '_>,
+    host: &mut ParserHost<'_, '_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
@@ -96,7 +96,8 @@ fn call_macro(
             break 'brk replacement.path.as_bytes();
         }
 
-        let resolve_result = match ctx.resolver.with_mut(|resolver| {
+        let resolver = &mut *host.resolver;
+        let resolve_result = match resolver.log.redirect_to(host.resolver_log, || {
             resolver.resolve(
                 source_dir,
                 import_record_path_without_macro_prefix,
@@ -153,8 +154,8 @@ fn call_macro(
 
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        let cli_args = TransformOptions::clone(ctx.options.cli_args());
-        start_thread(ctx.env().clone_loaded()?, cli_args)
+        let cli_args = TransformOptions::clone(host.options.cli_args());
+        start_thread(host.env().clone_loaded()?, cli_args)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
@@ -170,8 +171,8 @@ fn call_macro(
 
 // `bun_bundler` cannot name JSC types, so it calls this, which is resolved at link time.
 #[bun_core::define_linked(bun_bundler)]
-fn __bun_macro_context_call(
-    ctx: &MacroContext<'_, '_>,
+fn __bun_call_macro(
+    host: &mut ParserHost<'_, '_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
@@ -195,7 +196,7 @@ fn __bun_macro_context_call(
             Err(crate::Error::MacroFailed)
         },
         call_macro,
-        ctx,
+        host,
         bump,
         import_record_path,
         source_dir,

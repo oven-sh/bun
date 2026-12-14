@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::MacroContext;
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -1980,8 +1980,8 @@ impl<'a> Repl<'a> {
 
         // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
         let transpiler = unsafe { vm.transpiler.get_mut() };
-        let macro_context = MacroContext::new(transpiler, vm.log);
-        let options = macro_context.options;
+        let mut host = ParserHost::new(transpiler, vm.log);
+        let options = host.options;
 
         // Set up parser options with repl_mode enabled
         let mut opts =
@@ -1999,7 +1999,6 @@ impl<'a> Repl<'a> {
 
         let define = &options.define;
         opts.macro_remap = Some(&options.macro_remap);
-        opts.macro_host = Some(&macro_context);
 
         // Create log for errors
         let log = bun_ast::Log::init();
@@ -2013,7 +2012,7 @@ impl<'a> Repl<'a> {
             Err(_) => return None,
         };
 
-        let parse_result = match parser.parse() {
+        let parse_result = match parser.parse_with(Some(&mut host), None) {
             Ok(r) => r,
             Err(_) => return None,
         };

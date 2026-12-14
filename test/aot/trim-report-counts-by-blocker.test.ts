@@ -64,8 +64,8 @@ describe.concurrent("one reason to keep more", () => {
       "createRequire and a constant path",
       "main.mjs",
       `import { createRequire } from "node:module";\nconsole.log(typeof createRequire(import.meta.url)("node:path").join);`,
-      146,
-      "dynamic-import runtime-code",
+      23,
+      "",
     ],
     [
       "node:vm",

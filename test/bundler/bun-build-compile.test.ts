@@ -20,7 +20,6 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -43,7 +42,12 @@ function replaceExecutable(path: string, bytes: Buffer) {
 }
 
 // An order file is written under a temporary name, the time XOR the pid, which two runs that end together can share.
-const orderFileBelow = (dir: string) => join(mkdtempSync(join(dir, "order-")), "app.order");
+let recordings = 0;
+function orderFileBelow(dir: string) {
+  const folder = join(dir, `order-${recordings++}`);
+  mkdirSync(folder);
+  return join(folder, "app.order");
+}
 
 describe("Bun.build compile", () => {
   test("compile with current platform target string", async () => {

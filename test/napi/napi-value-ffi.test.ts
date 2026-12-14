@@ -1,5 +1,5 @@
 import { spawnSync } from "bun";
-import { cc, dlopen } from "bun:ffi";
+import { cc, dlopen, type FFIFunction } from "bun:ffi";
 import { beforeAll, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
 import { bunEnv, bunExe, canBuildNodeAddons, isASAN, isWindows, tempDir } from "harness";
@@ -11,7 +11,7 @@ import source from "./napi-app/ffi_addon_1.c" with { type: "file" };
 // Node headers.
 const isFFIUnavailable = !canBuildNodeAddons();
 
-const symbols = {
+const symbols: Record<string, FFIFunction> = {
   set_instance_data: {
     args: ["napi_env", "int"],
     returns: "void",
@@ -38,9 +38,9 @@ beforeAll(() => {
   if (isFFIUnavailable) return;
 
   if (needsInstall()) {
-    // build gyp
+    // Only the headers: the install script builds every addon.
     const install = spawnSync({
-      cmd: [bunExe(), "install", "--verbose"],
+      cmd: [bunExe(), "install", "--ignore-scripts"],
       cwd: join(__dirname, "napi-app"),
       stderr: "inherit",
       env: bunEnv,
@@ -48,7 +48,7 @@ beforeAll(() => {
       stdin: "inherit",
     });
     if (!install.success) {
-      throw new Error("build failed");
+      throw new Error("install failed");
     }
   }
   // TinyCC's setjmp/longjmp error handling conflicts with ASan.

@@ -1,18 +1,44 @@
 // Users may override the global fetch implementation, so we need to ensure these are the originals.
 const bindings = $cpp("NodeFetch.cpp", "createNodeFetchInternalBinding");
-const WebResponse: typeof globalThis.Response = bindings[0];
-const WebRequest: typeof globalThis.Request = bindings[1];
+// undici-types declares these members as class properties; at runtime they are prototype accessors and
+// methods, which the subclasses below override and reach through `super`.
+interface WebResponseMembers {
+  readonly body: ReadableStream | null;
+  readonly headers: globalThis.Headers;
+  readonly ok: boolean;
+  readonly type: globalThis.Response["type"];
+  clone(): globalThis.Response;
+  text(): Promise<string>;
+  json(): Promise<any>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+type WebResponseConstructor = Pick<typeof globalThis.Response, "error" | "json" | "redirect"> &
+  (new (
+    body?: ConstructorParameters<typeof globalThis.Response>[0],
+    init?: ConstructorParameters<typeof globalThis.Response>[1],
+  ) => Omit<globalThis.Response, keyof WebResponseMembers> & WebResponseMembers);
+interface WebRequestMembers {
+  readonly url: string;
+}
+type WebRequestConstructor = new (
+  input: string | URL | globalThis.Request,
+  init?: RequestInit,
+) => Omit<globalThis.Request, keyof WebRequestMembers> & WebRequestMembers;
+
+const WebResponse: WebResponseConstructor = bindings[0];
+const WebRequest: WebRequestConstructor = bindings[1];
 const Blob: typeof globalThis.Blob = bindings[2];
 const WebHeaders: typeof globalThis.Headers = bindings[3];
 const FormData: typeof globalThis.FormData = bindings[4];
 const File: typeof globalThis.File = bindings[5];
 const nativeFetch = Bun.fetch;
+const JSONParse = JSON.parse;
 
 // node-fetch extends from URLSearchParams in their implementation...
 // https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/headers.js#L44
 class Headers extends WebHeaders {
   raw() {
-    const obj = this.toJSON();
+    const obj: Record<string, string | string[]> = this.toJSON();
     for (const key in obj) {
       const val = obj[key];
       if (!$isJSArray(val)) {
@@ -38,8 +64,54 @@ const kBody = Symbol("kBody");
 const kFetched = Symbol("kFetched");
 const HeadersPrototype = Headers.prototype;
 
-function closeEmptyBody(controller) {
+function closeEmptyBody(controller: ReadableStreamDefaultController) {
   controller.close();
+}
+
+// An old-style Stream (minipass, form-data's CombinedStream) is not a Readable, which Readable.toWeb() needs.
+function readableFromOldStyleStream(source: $Node.Stream) {
+  const { PassThrough } = require("node:stream");
+  const passthrough = new PassThrough();
+  // pipe() does not forward "error", so a source that fails would leave the body open forever.
+  source.on("error", err => {
+    // After "end" the body is complete: https://github.com/node-fetch/node-fetch/blob/65ae25a1da2834b046c218685f2085a06f679492/src/body.js#L259-L268
+    if (!passthrough.writableEnded) passthrough.destroy(err);
+  });
+  source.pipe(passthrough);
+  return passthrough;
+}
+
+function webStreamFromOldStyleStream(source: $Node.Stream) {
+  return require("node:stream").Readable.toWeb(readableFromOldStyleStream(source));
+}
+
+// Pipes the source on the first read, so a Request that is only inspected leaves a form-data body unread.
+function lazyWebStreamFromOldStyleStream(source: $Node.Stream) {
+  let reader: ReadableStreamDefaultReader | undefined;
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        reader ??= webStreamFromOldStyleStream(source).getReader();
+        const { done, value } = await reader!.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      cancel(reason) {
+        return reader?.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+// An old-style Stream has no Symbol.asyncIterator, which is how native fetch() and Request read a node stream.
+function withWebBody(init, toWebStream: typeof webStreamFromOldStyleStream) {
+  const body = init?.body;
+  return typeof body?.pipe === "function" &&
+    !body[Symbol.asyncIterator] &&
+    body instanceof require("node:stream").Stream
+    ? require("internal/shared").withMembers(init, { body: toWebStream(body) })
+    : init;
 }
 
 class Response extends WebResponse {
@@ -50,7 +122,7 @@ class Response extends WebResponse {
   constructor(body, init) {
     const { Readable, Stream } = require("node:stream");
     if (body && typeof body === "object" && (body instanceof Stream || body instanceof Readable)) {
-      body = Readable.toWeb(body);
+      body = Readable.toWeb(body instanceof Readable ? body : readableFromOldStyleStream(body));
     }
 
     super(body, init);
@@ -64,7 +136,7 @@ class Response extends WebResponse {
         if (!this[kFetched]) return null;
         web = new ReadableStream({ start: closeEmptyBody });
       }
-      body = this[kBody] = new (require("internal/webstreams_adapters")._ReadableFromWeb)({}, web);
+      body = this[kBody] = new (require("internal/webstreams_adapters")._ReadableFromWeb)({ responseBody: true }, web);
     }
 
     return body;
@@ -75,65 +147,65 @@ class Response extends WebResponse {
   }
 
   clone() {
-    const cloned = Object.setPrototypeOf(super.clone(this), ResponsePrototype);
+    const cloned = Object.setPrototypeOf(super.clone(), ResponsePrototype);
+    // clone() moved the body to a new web stream, so `body` gets a new node stream, as in node-fetch.
+    this[kBody] = undefined;
     if (this[kFetched]) cloned[kFetched] = true;
     return cloned;
   }
 
-  async arrayBuffer() {
-    // load the getter
-    void this.body;
-    return await super.arrayBuffer();
-  }
-
-  async blob() {
-    // load the getter
-    void this.body;
-    return await super.blob();
-  }
-
-  async formData() {
-    // load the getter
-    void this.body;
-    return await super.formData();
-  }
-
+  // node-fetch parses the text, so an empty body rejects:
+  // https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/body.js#L147-L150
+  // The inherited json() resolves null for an empty fetched body (#24955).
   async json() {
-    // load the getter
-    void this.body;
-    return await super.json();
+    return JSONParse(await super.text());
   }
 
   // This is a deprecated function in node-fetch
   // but is still used by some libraries and frameworks (like Astro)
   async buffer() {
-    // load the getter
-    void this.body;
     return new $Buffer(await super.arrayBuffer());
   }
 
-  async text() {
-    // load the getter
-    void this.body;
-    return await super.text();
+  static error() {
+    return Object.setPrototypeOf(super.error(), ResponsePrototype);
   }
 
-  get type() {
-    if (!super.ok) {
-      return "error";
-    }
+  static json(data, init) {
+    return Object.setPrototypeOf(super.json(data, init), ResponsePrototype);
+  }
 
-    return "default";
+  static redirect(url, status) {
+    return Object.setPrototypeOf(super.redirect(url, status), ResponsePrototype);
+  }
+
+  // https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/response.js#L121-L125
+  get type() {
+    return super.type === "error" ? "error" : "default";
   }
 }
 var ResponsePrototype = Response.prototype;
 
 const kUrl = Symbol("kUrl");
+const ObjectHasOwn = Object.hasOwn;
+
+// https.Agent applies `agent.options` to every tls.connect() it makes.
+function tlsFromAgent(agent, url) {
+  if ($isCallable(agent)) {
+    const href = $isObject(url) ? (url.href ?? url.url) : url;
+    if (typeof href !== "string" || !URL.canParse(href)) return undefined;
+    agent = agent.$call(undefined, new URL(href));
+  }
+  if (!$isObject(agent) || !ObjectHasOwn(agent, "options") || !$isObject(agent.options)) return undefined;
+  return require("internal/tls").nodeClientTlsToNative({ __proto__: null, ...agent.options });
+}
 
 class Request extends WebRequest {
   [kUrl]?: string;
 
   constructor(input, init) {
+    init = withWebBody(init, lazyWebStreamFromOldStyleStream);
+
     // node-fetch is relaxed with the URL, for example, it allows "/" as a valid URL.
     // If it's not a valid URL, use a placeholder URL during construction.
     // See: https://github.com/oven-sh/bun/issues/4947
@@ -165,36 +237,57 @@ async function fetch(
   // eslint-disable-next-line no-unused-vars
   init?: RequestInit & { body?: any },
 ) {
-  // Convert Node.js streams to Web ReadableStream if they don't have Symbol.asyncIterator.
-  // This is needed for libraries like `form-data` that use CombinedStream which extends
-  // Node.js Stream but doesn't implement Symbol.asyncIterator.
-  const initBody = init?.body;
-  if (initBody && typeof initBody === "object" && !initBody[Symbol.asyncIterator]) {
-    const { Readable, Stream, PassThrough } = require("node:stream");
-    if (initBody instanceof Stream || initBody instanceof Readable) {
-      // For old-style streams that don't have asyncIterator (like CombinedStream used by form-data),
-      // pipe through a PassThrough stream to convert to a Readable that can be converted to a web stream.
-      let readable = initBody;
-      if (!(readable instanceof Readable)) {
-        const passthrough = new PassThrough();
-        readable.pipe(passthrough);
-        readable = passthrough;
-      }
-      init = { ...init, body: Readable.toWeb(readable) };
-    }
+  if (init && ObjectHasOwn(init, "agent") && (init as any).agent && (init as any).tls === undefined) {
+    const tls = tlsFromAgent((init as any).agent, url);
+    if (tls !== undefined) init = require("internal/shared").withMembers(init, { tls });
   }
-  const response = await nativeFetch.$call(undefined, url, init);
+  init = withWebBody(init, webStreamFromOldStyleStream);
+  let response;
+  try {
+    response = await nativeFetch.$call(undefined, url, init);
+  } catch (error) {
+    throw toNodeFetchError(error);
+  }
   Object.setPrototypeOf(response, ResponsePrototype);
   response[kFetched] = true;
   return response;
 }
 
+// https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/index.js#L70-L217
+function toNodeFetchError(error) {
+  // An abort with a reason of its own, such as AbortSignal.timeout(), keeps rejecting with that reason.
+  if (error instanceof DOMException) return error.name === "AbortError" ? new AbortError(error.message) : error;
+  // Native fetch() sets a numeric `errno` on a request that failed, and none on a bad argument.
+  if (!(error instanceof TypeError) || typeof (error as any).errno !== "number") return error;
+  const { code, path } = error as any;
+  const message = `request to ${path} failed, reason: ${error.message}`;
+  switch (code) {
+    case "UnexpectedRedirect":
+      return new FetchError(
+        `uri requested responds with a redirect, redirect mode is set to error: ${path}`,
+        "no-redirect",
+      );
+    case "TooManyRedirects":
+      return new FetchError(`maximum redirect reached at: ${path}`, "max-redirect");
+    case "RedirectURLInvalid":
+      return new FetchError(message, "invalid-redirect");
+    case "UnsupportedRedirectProtocol":
+      return error;
+  }
+  return new FetchError(message, "system", error);
+}
+
+// Stays a DOMException, unlike node-fetch's AbortError, so `instanceof DOMException` still matches an aborted fetch().
 class AbortError extends DOMException {
-  constructor(message) {
+  type: string;
+
+  constructor(message, type = "aborted") {
     super(message, "AbortError");
+    this.type = type;
   }
 }
 
+// https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/errors/base.js
 class FetchBaseError extends Error {
   type: string;
 
@@ -202,12 +295,39 @@ class FetchBaseError extends Error {
     super(message);
     this.type = type;
   }
+
+  get name() {
+    return this.constructor.name;
+  }
+
+  // In node-fetch v2 `name` is a writable data property.
+  set name(value) {
+    Object.defineProperty(this, "name", {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  get [Symbol.toStringTag]() {
+    return this.constructor.name;
+  }
 }
 
+// https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/errors/fetch-error.js
 class FetchError extends FetchBaseError {
-  constructor(message, type, systemError) {
+  declare code?: string;
+  declare errno?: string;
+  declare erroredSysCall?: string;
+
+  constructor(message, type, systemError?) {
     super(message, type);
-    this.code = systemError?.code;
+    if (systemError) {
+      this.code = this.errno = systemError.code;
+      this.erroredSysCall = systemError.syscall;
+    }
   }
 }
 

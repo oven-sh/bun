@@ -1,0 +1,9 @@
+// Builds: 3
+let c = process.argv.length, out = "";
+/*0..999*/ class X@ { a = c | 0; } function u@(x) { return x.a + 1; } function f@(o, cb) { return [o].map(cb)[0]; } function late@(h) { const v = h.d0_@.d1_@.d2_@.d3_@.d4_@.d5_@.d6_@.d7_@.d8_@.d9_@.d10_@.d11_@.d12_@.d13_@.d14_@.d15_@.d16_@.d17_@; return f@(v.o, v.cb); } out += late@({d0_@: {d1_@: {d2_@: {d3_@: {d4_@: {d5_@: {d6_@: {d7_@: {d8_@: {d9_@: {d10_@: {d11_@: {d12_@: {d13_@: {d14_@: {d15_@: {d16_@: {d17_@: {o: new X@(), cb: u@, z@: c}}}}}}}}}}}}}}}}}}}); const P@ = [x => x + 0,x => x + 1,x => x + 2,x => x + 3,x => x + 4,x => x + 5,x => x + 6], Q@ = [c, c]; function st@(h) { const v = h.e0_@.e1_@.e2_@.e3_@.e4_@.e5_@.e6_@.e7_@.e8_@.e9_@.e10_@.e11_@.e12_@.e13_@; v.p[0] = f@; v.q[0] = x => x + 9; } st@({e0_@: {e1_@: {e2_@: {e3_@: {e4_@: {e5_@: {e6_@: {e7_@: {e8_@: {e9_@: {e10_@: {e11_@: {e12_@: {e13_@: {p: P@, q: Q@, y@: c}}}}}}}}}}}}}}}); function es@(h) { const v = h.g0_@.g1_@.g2_@.g3_@.g4_@.g5_@.g6_@.g7_@.g8_@.g9_@; if (c > 99) JSON.parse("null")(v.p); } es@({g0_@: {g1_@: {g2_@: {g3_@: {g4_@: {g5_@: {g6_@: {g7_@: {g8_@: {g9_@: {p: P@, x@: c}}}}}}}}}}});
+/*0..999*/ function s0_@(h) { return typeof h.p0_@.q0_@.r0_@.s0_@[0]; }
+/*0..999*/ function s1_@(h) { return typeof h.p1_@.q1_@.r1_@.s1_@[0]; }
+/*0..999*/ function z@(o) { const t = o.box@; return t.length; } function g@(w) { const o = {box@: w.h0.p0_@.q0_@.r0_@.s0_@[0]}; let r = z@(o); o.box@ = w.h1.p1_@.q1_@.r1_@.s1_@[0]; r += z@(o); return r; }
+/*0..999*/ function m@() { const h0 = {p0_@:{q0_@:{r0_@:{s0_@:[P@, null]}}}}; out += s0_@(h0); const h1 = {p1_@:{q1_@:{r1_@:{s1_@:[Q@, null]}}}}; out += s1_@(h1); out += g@({w@: 1, h0,h1}); }
+/*0..999*/ m@();
+console.log(out);

@@ -7,7 +7,7 @@
 //!
 //! The compiler is invoked **per-function, post-visit** from the parser's
 //! statement visitor (S::Function / S::Local / S::ExportDefault arms), after
-//! `visit_stmts(body)` has consumed every `scopes_in_order` entry for that
+//! `visit_stmts(body)` has opened every scope of that
 //! body and resolved all identifier refs. JSX has been lowered to
 //! `E::Call { was_jsx_element: true }`. The compiled body replaces the
 //! original in place; a final `finish()` call emits the runtime import and
@@ -25,8 +25,8 @@ use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{
-    self as ast, Expr, G, ImportKind, ImportRecord, Loc, Ref, S, Scope, Stmt, StoreSlice, Symbol,
-    b, flags,
+    self as ast, Expr, G, ImportKind, ImportRecord, Loc, Ref, S, Stmt, StoreSlice, Symbol, b,
+    flags, scope::Members,
 };
 
 use crate::ReactCompilerOptions;
@@ -38,6 +38,7 @@ use crate::compile_result::{CompileDiagnostic, CompileOutput};
 use crate::hir::VariableBinding;
 use crate::imports::{ProgramContext, add_imports_to_program, validate_restricted_imports};
 use crate::lowering::FunctionNode;
+use crate::observer::{CompiledFunction, with_observation};
 use crate::pipeline;
 
 /// JSX runtime symbols the compiler may need to reference in generated code.
@@ -58,11 +59,45 @@ pub enum JsxImportKind {
 /// getters and finishes (returning an owned `HirFunction`) before codegen
 /// takes any `&mut self`, so the two never overlap.
 pub trait Host {
-    fn symbols(&self) -> &[Symbol];
-    fn module_scope(&self) -> &Scope;
-    fn import_records(&self) -> &[ImportRecord];
+    fn symbols(&self) -> &[Symbol<'_>];
+    fn module_members(&self) -> &Members<'_>;
+    fn module_generated(&self) -> &[Ref];
+    fn import_records(&self) -> &[ImportRecord<'_>];
+
+    /// The operand of each `x as T` with the cast, in the order of the operands. The parser drops casts.
+    fn type_casts(&self) -> &[(Loc, Loc)] {
+        &[]
+    }
+
+    /// The `x` of each `x = d` in a pattern with the whole, in the order of the `x`. The parser has no node for it.
+    fn targets_with_defaults(&self) -> &[(Loc, Loc)] {
+        &[]
+    }
+
+    /// What is in parentheses with the outermost of them, in the order of what is in them. The parser drops them, and so
+    /// does upstream's. For a tree that has a node for them.
+    fn parentheses(&self) -> &[(Loc, Loc)] {
+        &[]
+    }
+
+    /// The namespace import that `item` is a member of. The parser makes an import of its own of `ns.member`.
+    fn namespace_of_import_item(&self, _item: Ref) -> Option<Ref> {
+        None
+    }
+
+    /// Whether `ref_` is `__rawTemplate` of the runtime, which the parser calls where a tagged template has text outside ASCII.
+    fn is_raw_template(&self, _ref: Ref) -> bool {
+        false
+    }
+
+    /// Whether `ref_` is bound outside the function being compiled.
+    fn is_module_level(&self, ref_: Ref) -> bool {
+        self.symbols()
+            .get(ref_.inner_index() as usize)
+            .and_then(|sym| self.module_members().get(sym.original_name))
+            .is_some_and(|member| member.ref_ == ref_)
+    }
     fn source(&self) -> &[u8];
-    fn arena(&self) -> &bun_alloc::Arena;
 
     /// Name bytes for any `Ref`, regardless of tag (`Symbol`,
     /// `SourceContentsSlice`, `AllocatedName`). Post-visit, identifier
@@ -70,9 +105,9 @@ pub trait Host {
     /// name lookup; kept for the few `SourceContentsSlice` refs codegen mints.
     fn ref_name(&self, ref_: Ref) -> &[u8];
 
-    /// The `Scope` created at `loc`, if any. Unused post-visit (refs are
+    /// The members of the scope at `loc`, if any. Unused post-visit (refs are
     /// already resolved); always returning `None` is correct.
-    fn scope_for_loc(&self, loc: bun_ast::Loc) -> Option<&Scope>;
+    fn members_for_loc(&self, loc: bun_ast::Loc) -> Option<&Members<'_>>;
 
     /// `Ref` for a JSX runtime symbol (jsx/jsxs/jsxDEV/Fragment/createElement),
     /// declaring it on the parser's `jsx_imports` table on first use so the
@@ -97,7 +132,11 @@ pub trait Host {
     /// resolved from the current scope the way the visit pass resolves it.
     fn jsx_classic_factory(&mut self, loc: Loc) -> Expr;
 
+    /// A new symbol for a module-level name, such as an outlined function.
     fn new_generated(&mut self, name: &[u8]) -> Ref;
+
+    /// A new symbol for a name that the compiled function (or one outlined from it) declares.
+    fn new_local(&mut self, name: &[u8]) -> Ref;
 
     fn new_import_item(&mut self, name: &[u8]) -> Ref {
         self.new_generated(name)
@@ -116,6 +155,15 @@ pub trait Host {
     }
 
     fn record_usage(&mut self, ref_: Ref);
+
+    /// Turns a use of `target` into a read of `target.name`. Returns the value for `E::Dot::is_import_property_use`.
+    fn record_import_property_use(&mut self, _target: &Expr, _name: &[u8]) -> bool {
+        false
+    }
+
+    /// A read that [`Host::record_import_property_use`] counted is called with the import as `this`.
+    fn record_import_property_call(&mut self, _import: Ref, _name: &[u8]) {}
+
     fn add_import_record(&mut self, path: &[u8], kind: ImportKind) -> (u32, Ref);
 }
 
@@ -141,6 +189,8 @@ fn collect_body_directives(stmts: &[Stmt]) -> Vec<&[u8]> {
     for s in stmts {
         match &s.data {
             StmtData::SDirective(d) => out.push(d.value.slice()),
+            // A legal comment that the parser keeps does not end the prologue.
+            StmtData::SComment(_) => {}
             _ => break,
         }
     }
@@ -160,11 +210,13 @@ pub fn has_module_scope_opt_out(stmts: &[Stmt]) -> bool {
 /// visit pass — `scan_imports` populates that field only after visiting), so
 /// imported bindings reach `Environment::resolve_module_type` instead of
 /// degrading to `Global`.
+#[inline(never)]
 pub fn collect_import_bindings(
     stmts: &[Stmt],
     records: &[ImportRecord],
     symbols: &[Symbol],
 ) -> IndexMap<Ref, VariableBinding> {
+    bun_removable_features::removable_definition!(ReactCompiler, collect_import_bindings);
     let mut out = IndexMap::new();
     for stmt in stmts {
         let StmtData::SImport(import) = &stmt.data else {
@@ -178,7 +230,7 @@ pub fn collect_import_bindings(
         let local_name = |ref_: Ref| -> Option<crate::hir::StoreStr> {
             symbols
                 .get(ref_.inner_index() as usize)
-                .map(|sym| sym.original_name)
+                .map(|sym| sym.original_name.into())
         };
         if !import.star_name_loc.is_empty() {
             if let Some(name) = local_name(import.namespace_ref) {
@@ -679,6 +731,10 @@ fn returns_non_node_in_stmts(stmts: &[Stmt]) -> bool {
 }
 
 fn returns_non_node_in_stmt(stmt: &Stmt, result: &mut bool) {
+    if !crate::lowering::thread_has_stack() {
+        return;
+    }
+
     match &stmt.data {
         StmtData::SReturn(ret) => {
             // Visit folds `return undefined` → bare `return;`, so None ≡ undefined here.
@@ -739,6 +795,10 @@ fn calls_hooks_or_creates_jsx_in_stmts(host: &dyn Host, stmts: &[Stmt]) -> bool 
 }
 
 fn calls_hooks_or_creates_jsx_in_stmt(host: &dyn Host, stmt: &Stmt) -> bool {
+    if !crate::lowering::thread_has_stack() {
+        return false;
+    }
+
     match &stmt.data {
         StmtData::SExpr(e) => calls_hooks_or_creates_jsx_in_expr(host, &e.value),
         StmtData::SReturn(ret) => ret
@@ -826,6 +886,10 @@ fn calls_hooks_or_creates_jsx_in_stmt(host: &dyn Host, stmt: &Stmt) -> bool {
 }
 
 fn calls_hooks_or_creates_jsx_in_expr(host: &dyn Host, expr: &Expr) -> bool {
+    if !crate::lowering::thread_has_stack() {
+        return false;
+    }
+
     match &expr.data {
         ExprData::EJsxElement(_) => true,
         ExprData::ECall(call) => {
@@ -870,7 +934,7 @@ fn calls_hooks_or_creates_jsx_in_expr(host: &dyn Host, expr: &Expr) -> bool {
         ExprData::ETemplate(t) => {
             t.tag
                 .as_ref()
-                .is_some_and(|tag| calls_hooks_or_creates_jsx_in_expr(host, tag))
+                .is_some_and(|tag| calls_hooks_or_creates_jsx_in_expr(host, &tag.expr))
                 || t.parts()
                     .iter()
                     .any(|p| calls_hooks_or_creates_jsx_in_expr(host, &p.value))
@@ -930,8 +994,23 @@ fn get_react_function_type(
     func: &FunctionNode<'_>,
     body_directives: &[&[u8]],
     in_react_hoc: bool,
+    is_top_level: bool,
     opts: &ReactCompilerOptions,
 ) -> Option<ReactFunctionType> {
+    let mode = opts.compilation_mode.as_deref().unwrap_or("infer");
+    if mode == "all" && !is_top_level {
+        return None;
+    }
+    let component_or_hook_like = || {
+        get_component_or_hook_like(
+            host,
+            name,
+            func.args(),
+            func.has_rest_arg(),
+            func.body().stmts.slice(),
+            in_react_hoc,
+        )
+    };
     let has_dynamic_gating_directive = opts.dynamic_gating.is_some()
         && body_directives
             .iter()
@@ -939,35 +1018,31 @@ fn get_react_function_type(
     if find_directive_enabling_memoization(body_directives).is_some()
         || has_dynamic_gating_directive
     {
-        return Some(
-            get_component_or_hook_like(host, name, func, in_react_hoc)
-                .unwrap_or(ReactFunctionType::Other),
-        );
+        return Some(component_or_hook_like().unwrap_or(ReactFunctionType::Other));
     }
 
-    match opts.compilation_mode.as_deref().unwrap_or("infer") {
+    match mode {
         "annotation" => None,
-        "infer" => get_component_or_hook_like(host, name, func, in_react_hoc),
+        "infer" => component_or_hook_like(),
         "syntax" => None,
-        "all" => Some(
-            get_component_or_hook_like(host, name, func, in_react_hoc)
-                .unwrap_or(ReactFunctionType::Other),
-        ),
+        "all" => Some(component_or_hook_like().unwrap_or(ReactFunctionType::Other)),
         _ => None,
     }
 }
 
+/// Works on both visited and unvisited function bodies.
 fn get_component_or_hook_like(
     host: &dyn Host,
     name: Option<&[u8]>,
-    func: &FunctionNode<'_>,
+    args: &[G::Arg],
+    has_rest_arg: bool,
+    body: &[Stmt],
     in_react_hoc: bool,
 ) -> Option<ReactFunctionType> {
-    let body = func.body().stmts.slice();
     if let Some(fn_name) = name {
         if is_component_name(fn_name) {
             let is_component = calls_hooks_or_creates_jsx_in_stmts(host, body)
-                && is_valid_component_params(host, func.args(), func.has_rest_arg())
+                && is_valid_component_params(host, args, has_rest_arg)
                 && !returns_non_node_in_stmts(body);
             return if is_component {
                 Some(ReactFunctionType::Component)
@@ -992,11 +1067,6 @@ fn get_component_or_hook_like(
     }
 
     None
-}
-
-/// The part of [`get_component_or_hook_like`] that the binding decides.
-fn is_component_or_hook_like_name(name: Option<&[u8]>, in_react_hoc: bool) -> bool {
-    name.is_some_and(|name| is_component_name(name) || is_hook_name(name)) || in_react_hoc
 }
 
 // -----------------------------------------------------------------------
@@ -1123,11 +1193,13 @@ impl ReactCompilerState {
     /// (`ProgramContext::init_from_scope`, restricted-import validation) is
     /// deferred to the first `maybe_compile_*` call so the parser can set
     /// `p.react_compiler = Some(..)` without a `&mut p` borrow conflict.
+    #[inline(never)]
     pub fn new(
         options: ReactCompilerOptions,
         has_module_scope_opt_out: bool,
         import_bindings: IndexMap<Ref, VariableBinding>,
     ) -> Self {
+        bun_removable_features::removable_definition!(ReactCompiler, Self::new);
         bun_core::scoped_log!(
             react_compiler,
             "ReactCompilerState::new opt_out={}",
@@ -1185,12 +1257,18 @@ impl ReactCompilerState {
         }
     }
 
-    /// Whether [`maybe_compile_pending`] can take this function, decided before its body is visited.
+    /// Decides, before any of a function is visited, whether [`maybe_compile_pending`] will be given it.
+    /// Functions nested in one that is given are never considered, so this has to be as exact as upstream's check.
+    #[allow(clippy::too_many_arguments)]
     pub fn may_compile(
         &self,
+        host: &dyn Host,
         name: Option<&[u8]>,
         in_react_hoc: bool,
+        is_top_level: bool,
         has_react_hooks_suppression: bool,
+        args: &[G::Arg],
+        has_rest_arg: bool,
         body: &[Stmt],
     ) -> bool {
         if self.fatal.is_some()
@@ -1210,6 +1288,10 @@ impl ReactCompilerState {
         if self.options.output_mode.as_deref() == Some("lint") {
             return false;
         }
+        let mode = self.options.compilation_mode.as_deref().unwrap_or("infer");
+        if mode == "all" && !is_top_level {
+            return false;
+        }
         if find_directive_enabling_memoization(&directives).is_some()
             || (self.options.dynamic_gating.is_some()
                 && directives
@@ -1218,11 +1300,23 @@ impl ReactCompilerState {
         {
             return true;
         }
-        match self.options.compilation_mode.as_deref().unwrap_or("infer") {
+        match mode {
             "all" => true,
-            "infer" => is_component_or_hook_like_name(name, in_react_hoc),
+            "infer" => {
+                get_component_or_hook_like(host, name, args, has_rest_arg, body, in_react_hoc)
+                    .is_some()
+            }
             _ => false,
         }
+    }
+
+    pub fn outlined_len(&self) -> usize {
+        self.outlined_decls.len()
+    }
+
+    /// Removes and returns the functions outlined since `outlined_len()` returned `from`. Any left here go at the end of the module.
+    pub fn take_outlined_from(&mut self, from: usize) -> impl Iterator<Item = Stmt> + '_ {
+        self.outlined_decls.drain(from..)
     }
 }
 
@@ -1240,8 +1334,13 @@ pub struct PendingCompile {
     pub flags: flags::FunctionSet,
     pub body_loc: Loc,
     pub args_loc: Loc,
+    /// The binding that names the function: its own declaration, or the `A` in `const A = () => {}`.
     pub binding: Option<Ref>,
+    /// The `B` in `function B() {}`. For a function expression, `B` is declared in the function's own scope.
+    pub own_name: Option<Ref>,
     pub in_react_hoc: bool,
+    /// Declared directly in module scope. `compilationMode: "all"` only compiles these.
+    pub is_top_level: bool,
 }
 
 /// Compiled function pieces that must be written back to the original
@@ -1258,9 +1357,44 @@ pub struct CompileResult {
 /// new body is returned as a `Vec` for the caller to splice into that buffer
 /// (so the existing mangle phase then runs on it), along with the new
 /// args/flags for `visit_func` / arrow-visit to apply.
+#[inline(never)]
 pub fn maybe_compile_pending(
     state: &mut ReactCompilerState,
     host: &mut dyn Host,
+    arena: &bun_alloc::Arena,
+    pending: &PendingCompile,
+    body: &mut [Stmt],
+    name: Option<&[u8]>,
+) -> Option<(Vec<Stmt>, CompileResult)> {
+    bun_removable_features::removable_definition!(ReactCompiler, maybe_compile_pending);
+    with_observation(|observation| {
+        let Some(observation) = observation else {
+            return compile_pending(state, host, arena, pending, body, name);
+        };
+        let outlined_before = state.outlined_decls.len();
+        let mut recording = observation.record(host);
+        let compiled = compile_pending(state, &mut recording, arena, pending, body, name);
+        let referenced = recording.into_referenced();
+        if let Some((body, result)) = &compiled {
+            let function = CompiledFunction {
+                parameters_loc: pending.args_loc,
+                parameters: result.args.slice(),
+                flags: result.flags,
+                body,
+                outlined: &state.outlined_decls[outlined_before..],
+                symbols: &[],
+                import_records: &[],
+            };
+            observation.report_function(host, referenced, &function);
+        }
+        compiled
+    })
+}
+
+fn compile_pending(
+    state: &mut ReactCompilerState,
+    host: &mut dyn Host,
+    arena: &bun_alloc::Arena,
     pending: &PendingCompile,
     body: &mut [Stmt],
     name: Option<&[u8]>,
@@ -1279,9 +1413,11 @@ pub fn maybe_compile_pending(
     let cf = maybe_compile_node(
         state,
         host,
+        arena,
         FunctionNode::Function(&tmp),
         name,
         pending.in_react_hoc,
+        pending.is_top_level,
     )?;
     let mut flags = pending.flags;
     set_flag(&mut flags, flags::Function::IsAsync, cf.is_async);
@@ -1299,9 +1435,11 @@ pub fn maybe_compile_pending(
 fn maybe_compile_node(
     state: &mut ReactCompilerState,
     host: &mut dyn Host,
+    arena: &bun_alloc::Arena,
     node: FunctionNode<'_>,
     name: Option<&[u8]>,
     in_react_hoc: bool,
+    is_top_level: bool,
 ) -> Option<CodegenFunction> {
     bun_core::scoped_log!(
         react_compiler,
@@ -1325,6 +1463,7 @@ fn maybe_compile_node(
         &node,
         &body_directives,
         in_react_hoc,
+        is_top_level,
         &state.options,
     );
     bun_core::scoped_log!(react_compiler, "  -> fn_type={:?}", fn_type);
@@ -1366,11 +1505,6 @@ fn maybe_compile_node(
     // TODO(port): emit the `gate() ? compiled : original` wrapper. The
     // function-declaration path needs statement-level access; for now a valid
     // directive only opts the function in and registers no extra import.
-
-    // SAFETY: the arena is owned by the `Host` implementor (the parser's `P`)
-    // and outlives the `&mut dyn Host` borrow for the duration of this call.
-    let arena: &bun_alloc::Arena =
-        unsafe { &*std::ptr::from_ref::<bun_alloc::Arena>(host.arena()) };
 
     match pipeline::compile_fn(
         &node,
@@ -1416,7 +1550,29 @@ fn maybe_compile_node(
 /// `out_stmts` receives the `react/compiler-runtime` import statement
 /// (prepended) plus any outlined function decls (appended). Returns the
 /// summary `CompileOutput`.
+#[inline(never)]
 pub fn finish(
+    state: ReactCompilerState,
+    host: &mut dyn Host,
+    out_stmts: &mut Vec<Stmt>,
+) -> CompileOutput {
+    bun_removable_features::removable_definition!(ReactCompiler, finish);
+    with_observation(|observation| {
+        let Some(observation) = observation else {
+            return finish_program(state, host, out_stmts);
+        };
+        let output = finish_program(state, &mut observation.record(host), out_stmts);
+        match &output {
+            CompileOutput::Error { error, .. } => observation.report_failure(error),
+            CompileOutput::Unchanged | CompileOutput::Changed { .. } => {
+                observation.report_imports(out_stmts);
+            }
+        }
+        output
+    })
+}
+
+fn finish_program(
     mut state: ReactCompilerState,
     host: &mut dyn Host,
     out_stmts: &mut Vec<Stmt>,

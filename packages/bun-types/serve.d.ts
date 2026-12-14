@@ -6,6 +6,8 @@ declare module "bun" {
    * - if **-1**, there is **backpressure** of messages.
    * - if **>0**, it represents the **number of bytes sent**.
    *
+   * Sending an empty payload (`ws.send("")`, `ws.ping()`, `ws.pong()`) succeeds but also returns **0**.
+   *
    * @example
    * ```js
    * const status = ws.send("Hello!");
@@ -68,7 +70,7 @@ declare module "bun" {
      * Sends a message to the client.
      *
      * @param data The data to send.
-     * @param compress Whether to compress the data. Ignored if the client does not support compression
+     * @param compress Whether to compress the data. Defaults to `false`. Ignored if the client does not support compression
      * @example
      * ```ts
      * ws.send("Hello!");
@@ -82,11 +84,11 @@ declare module "bun" {
      * Sends a text message to the client.
      *
      * @param data The data to send.
-     * @param compress Whether to compress the data. Ignored if the client does not support compression
+     * @param compress Whether to compress the data. Defaults to `false`. Ignored if the client does not support compression
      * @example
      * ```ts
-     * ws.send("Hello!");
-     * ws.send("Compress this.", true);
+     * ws.sendText("Hello!");
+     * ws.sendText("Compress this.", true);
      * ```
      */
     sendText(data: string, compress?: boolean): ServerWebSocketSendStatus;
@@ -95,11 +97,11 @@ declare module "bun" {
      * Sends a binary message to the client.
      *
      * @param data The data to send.
-     * @param compress Whether to compress the data. Ignored if the client does not support compression
+     * @param compress Whether to compress the data. Defaults to `false`. Ignored if the client does not support compression
      * @example
      * ```ts
-     * ws.send(new TextEncoder().encode("Hello!"));
-     * ws.send(new Uint8Array([1, 2, 3, 4]), true);
+     * ws.sendBinary(new TextEncoder().encode("Hello!"));
+     * ws.sendBinary(new Uint8Array([1, 2, 3, 4]), true);
      * ```
      */
     sendBinary(data: BufferSource | Blob, compress?: boolean): ServerWebSocketSendStatus;
@@ -113,17 +115,22 @@ declare module "bun" {
      * - `1011` means the server encountered an error
      * - `1012` means the server is restarting
      * - `1013` means the server is too busy or the client is rate-limited
+     * - `3000` through `3999` are reserved for libraries and frameworks
      * - `4000` through `4999` are reserved for applications
+     *
+     * `0`, `1005` and `1006` send a Close frame with no code, so you can forward the code from a
+     * `close` handler unchanged.
      *
      * To close the connection abruptly, use `terminate()`.
      *
      * @param code The close code to send
-     * @param reason The close reason to send
+     * @param reason The close reason to send. Truncated to 123 bytes of UTF-8, at a character boundary.
      */
     close(code?: number, reason?: string): void;
 
     /**
-     * Closes the connection abruptly.
+     * Closes the connection abruptly, without sending a Close frame. Messages
+     * already queued by `send()` and `publish()` are flushed first.
      *
      * To close the connection gracefully, use `close()`.
      */
@@ -148,7 +155,7 @@ declare module "bun" {
      *
      * @param topic The topic name.
      * @param data The data to send.
-     * @param compress Whether to compress the data. Ignored if the client does not support compression
+     * @param compress Whether to compress the data. Defaults to `false`. Ignored if the client does not support compression
      * @example
      * ```ts
      * ws.publish("chat", "Hello!");
@@ -163,11 +170,11 @@ declare module "bun" {
      *
      * @param topic The topic name.
      * @param data The data to send.
-     * @param compress Whether to compress the data. Ignored if the client does not support compression
+     * @param compress Whether to compress the data. Defaults to `false`. Ignored if the client does not support compression
      * @example
      * ```ts
-     * ws.publish("chat", "Hello!");
-     * ws.publish("chat", "Compress this.", true);
+     * ws.publishText("chat", "Hello!");
+     * ws.publishText("chat", "Compress this.", true);
      * ```
      */
     publishText(topic: string, data: string, compress?: boolean): ServerWebSocketSendStatus;
@@ -177,11 +184,11 @@ declare module "bun" {
      *
      * @param topic The topic name.
      * @param data The data to send.
-     * @param compress Whether to compress the data. Ignored if the client does not support compression
+     * @param compress Whether to compress the data. Defaults to `false`. Ignored if the client does not support compression
      * @example
      * ```ts
-     * ws.publish("chat", new TextEncoder().encode("Hello!"));
-     * ws.publish("chat", new Uint8Array([1, 2, 3, 4]), true);
+     * ws.publishBinary("chat", new TextEncoder().encode("Hello!"));
+     * ws.publishBinary("chat", new Uint8Array([1, 2, 3, 4]), true);
      * ```
      */
     publishBinary(topic: string, data: BufferSource | Blob, compress?: boolean): ServerWebSocketSendStatus;
@@ -242,7 +249,8 @@ declare module "bun" {
      * you only need to call this if you are sending messages outside of those
      * callbacks or in async functions.
      *
-     * @param callback The callback to run.
+     * @param callback The callback to run. It runs even if the socket is closed.
+     * @returns The return value of `callback`.
      * @example
      * ```ts
      * ws.cork((ctx) => {
@@ -252,7 +260,7 @@ declare module "bun" {
      * });
      * ```
      */
-    cork<T = unknown>(callback: (ws: ServerWebSocket<T>) => T): T;
+    cork<R = unknown>(callback: (ws: ServerWebSocket<T>) => R): R;
 
     /**
      * The IP address of the client.
@@ -267,10 +275,10 @@ declare module "bun" {
     /**
      * The ready state of the client.
      *
-     * - if `0`, the client is connecting.
      * - if `1`, the client is connected.
-     * - if `2`, the client is closing.
-     * - if `3`, the client is closed.
+     * - if `3`, the client is closed, or `close()` or `terminate()` was called.
+     *
+     * A `ServerWebSocket` is never `0` (connecting) or `2` (closing).
      *
      * @example
      * ```ts
@@ -291,10 +299,16 @@ declare module "bun" {
      *
      * @example
      * ```ts
-     * let ws: WebSocket;
-     * ws.binaryType = "uint8array";
-     * ws.addEventListener("message", ({ data }) => {
-     *   console.log(data instanceof Uint8Array); // true
+     * Bun.serve({
+     *   websocket: {
+     *     open(ws) {
+     *       ws.binaryType = "uint8array";
+     *     },
+     *     message(ws, message) {
+     *       console.log(message instanceof Uint8Array); // true, for a binary message
+     *     },
+     *   },
+     *   // ...
      * });
      * ```
      */
@@ -328,24 +342,46 @@ declare module "bun" {
      */
     data: T;
 
+    /**
+     * The number of bytes queued by `send()` or `publish()` that haven't been
+     * written to the socket yet.
+     */
     getBufferedAmount(): number;
+
+    /**
+     * Stops reading from the socket, so the client sees TCP backpressure. The
+     * idle timeout is suspended until `resume()`. Sending still works.
+     *
+     * Messages already read from the socket are still delivered.
+     *
+     * @example
+     * ```ts
+     * message(ws, message) {
+     *   if (!file.write(message)) {
+     *     ws.pause();
+     *     file.once("drain", () => ws.resume());
+     *   }
+     * }
+     * ```
+     */
+    pause(): void;
+
+    /**
+     * Starts reading from the socket again after `pause()`.
+     */
+    resume(): void;
+
+    /**
+     * Whether the socket is paused. Always `false` on a closed socket.
+     */
+    readonly isPaused: boolean;
   }
 
   /**
    * Compression options for WebSocket messages.
    */
   type WebSocketCompressor =
-    | "disable"
-    | "shared"
-    | "dedicated"
-    | "3KB"
-    | "4KB"
-    | "8KB"
-    | "16KB"
-    | "32KB"
-    | "64KB"
-    | "128KB"
-    | "256KB";
+    "disable" | "shared" | "dedicated" | "3KB" | "4KB" | "8KB" | "16KB" | "32KB" | "64KB" | "128KB" | "256KB";
 
   /**
    * Server-side {@link ServerWebSocket} event handlers for {@link Bun.serve}
@@ -354,9 +390,10 @@ declare module "bun" {
    * ```ts
    * import { serve } from "bun";
    *
-   * serve<{name: string}>({
+   * serve({
    *   port: 3000,
    *   websocket: {
+   *     data: {} as { name: string | null },
    *     open: (ws) => {
    *       console.log("Client connected");
    *    },
@@ -421,7 +458,7 @@ declare module "bun" {
      * @param ws The websocket that sent the message
      * @param message The message received
      */
-    message(ws: ServerWebSocket<T>, message: string | Buffer<ArrayBuffer>): void | Promise<void>;
+    message?(ws: ServerWebSocket<T>, message: string | Buffer<ArrayBuffer>): void | Promise<void>;
 
     /**
      * Called when a connection is opened.
@@ -470,14 +507,33 @@ declare module "bun" {
     pong?(ws: ServerWebSocket<T>, data: Buffer): void | Promise<void>;
 
     /**
-     * Sets the maximum size of a message, in bytes.
+     * Called when one of the other handlers throws. Without it, the error is an
+     * uncaught exception.
+     *
+     * Not called when an `async` handler rejects. That's an unhandled rejection.
+     *
+     * @param error The value that was thrown
+     * @param ws The websocket whose handler threw
+     */
+    error?(error: Error, ws: ServerWebSocket<T>): void | Promise<void>;
+
+    /**
+     * Sets the maximum size of a received message, in bytes, after
+     * decompression. Larger messages close the connection with code `1009`.
+     *
+     * An integer from `0` to `4294967295`. Larger values are clamped. `0` means
+     * only empty messages are accepted.
      *
      * @default 1024 * 1024 * 16 // 16 MB
      */
     maxPayloadLength?: number;
 
     /**
-     * Sets the maximum number of bytes that can be buffered on a single connection.
+     * Sets the maximum number of bytes that can be buffered on a single
+     * connection. Past the limit, `send()` drops the message and returns `0`.
+     *
+     * An integer from `0` to `4294967295`. Larger values are clamped. `0` means
+     * no limit.
      *
      * @default 1024 * 1024 * 16 // 16 MB
      */
@@ -494,6 +550,9 @@ declare module "bun" {
      * Sets the number of seconds to wait before timing out a connection
      * due to no messages or pings.
      *
+     * An integer from `0` to `960`. `0` disables the timeout and the automatic
+     * pings from `sendPings`. `1` to `7` round up to `8`.
+     *
      * @default 120
      */
     idleTimeout?: number;
@@ -506,14 +565,19 @@ declare module "bun" {
     publishToSelf?: boolean;
 
     /**
-     * Whether the server automatically sends pings to clients and responds to pings.
+     * Whether the server pings a client shortly before `idleTimeout` expires,
+     * which keeps idle connections open as long as the client responds.
+     *
+     * The server always replies to client pings with a pong.
      *
      * @default true
      */
     sendPings?: boolean;
 
     /**
-     * Sets the compression level for messages, for clients that support it.
+     * Enables the permessage-deflate extension, for clients that support it.
+     *
+     * `true` is the same as `{ compress: "shared", decompress: "shared" }`.
      *
      * @default false
      */
@@ -521,11 +585,28 @@ declare module "bun" {
       | boolean
       | {
           /**
-           * Sets the compression level.
+           * The compressor for messages the server sends.
+           *
+           * - `"shared"` or `true`: one compressor for all sockets, reset after each message.
+           * - `"dedicated"` or a size: one compressor per socket that keeps context across
+           *   messages. Compresses better, but uses that much memory per socket.
+           *   `"dedicated"` is the same as `"256KB"`.
+           * - `"disable"` or `false`: never compress, even if `send()` passes `true`.
+           *
+           * @default "shared" if `decompress` is enabled
            */
           compress?: WebSocketCompressor | boolean;
           /**
-           * Sets the decompression level.
+           * The decompressor for messages the server receives.
+           *
+           * - `"shared"` or `true`: one decompressor for all sockets. Clients are told to
+           *   reset their compressor after each message.
+           * - `"dedicated"` or a size: one decompressor per socket. The size is the window size,
+           *   capped at 32 KB. `"dedicated"`, `"64KB"` and larger mean `"32KB"`. `"3KB"` means 2 KB.
+           * - `"disable"` or `false`: no per-socket decompressor. permessage-deflate can't stop a
+           *   client from compressing, so this falls back to `"shared"` if `compress` is enabled.
+           *
+           * @default "shared" if `compress` is enabled
            */
           decompress?: WebSocketCompressor | boolean;
         };
@@ -534,13 +615,11 @@ declare module "bun" {
   namespace Serve {
     type ExtractRouteParams<T> = string extends T
       ? Record<string, string>
-      : T extends `${string}:${infer Param}/${infer Rest}`
-        ? { [K in Param]: string } & ExtractRouteParams<Rest>
-        : T extends `${string}:${infer Param}`
+      : T extends `${string}/:${infer Param}/${infer Rest}`
+        ? { [K in Param]: string } & ExtractRouteParams<`/${Rest}`>
+        : T extends `${string}/:${infer Param}`
           ? { [K in Param]: string }
-          : T extends `${string}*`
-            ? {}
-            : {};
+          : {};
 
     /**
      * Development configuration for {@link Bun.serve}
@@ -596,14 +675,18 @@ declare module "bun" {
      *
      * The route path **must** end in `/*`. The part of the request URL after
      * the prefix is percent-decoded once and opened relative to `dir`.
-     * Non-canonical paths (containing `.`, `..`, empty segments, `%2F`, or a
-     * `%XX` sequence encoding a character that may appear literally in a path
-     * segment) are rejected with `404` so the served path is always the path
-     * the router matched. On Linux the open uses `openat2(RESOLVE_IN_ROOT)`,
-     * so symlinks that would escape `dir` are clamped by the kernel. Routing
-     * is case-sensitive but filesystems on macOS and Windows are not by
-     * default: do not place access-controlled content inside `dir` and rely
-     * on an overlapping route to gate it.
+     * Non-canonical paths (a segment that is exactly `.` or `..`, an empty
+     * segment, `%2F`, or a `%XX` sequence encoding a character that may appear
+     * literally in a path segment) are rejected with `404` so the served path
+     * is always the path the router matched. A symlink never leads out of
+     * `dir`: symlinks resolve as if `dir` were the root directory, so a `..`
+     * stops at `dir` and an absolute target starts from it. Windows follows
+     * symlinks wherever they lead. Dotfiles aren't filtered: any regular file
+     * under `dir` is served, including `.env` or the contents of `.git/`, so
+     * `dir` should only contain public files. Routing is case-sensitive but
+     * filesystems on macOS and Windows are not by default: do not place
+     * access-controlled content inside `dir` and rely on an overlapping route
+     * to gate it.
      *
      * Responses carry `Content-Type` (from the file extension),
      * `Last-Modified`, a weak `ETag`, and support single-range `Range`
@@ -632,13 +715,24 @@ declare module "bun" {
       statCache?: boolean;
     }
 
-    type BaseRouteValue = Response | false | HTMLBundle | BunFile | DirectoryRouteOptions;
+    /**
+     * `Bun.file(path)` is read from disk on each request. Any other `Blob`
+     * (`new Blob()`, a file embedded in a compiled executable, a
+     * {@link Bun.embeddedFiles} entry) is served from memory, like
+     * `new Response(blob)`. An {@link S3File} is rejected.
+     */
+    type BaseRouteValue = Response | false | HTMLBundle | Blob | DirectoryRouteOptions;
 
     type Routes<WebSocketData, R extends string> = {
       [Path in R]:
         | BaseRouteValue
         | Handler<BunRequest<Path>, Server<WebSocketData>, Response>
-        | Partial<Record<HTTPMethod, Handler<BunRequest<Path>, Server<WebSocketData>, Response> | Response>>;
+        | Partial<
+            Record<
+              HTTPMethod,
+              Handler<BunRequest<Path>, Server<WebSocketData>, Response> | Exclude<BaseRouteValue, false>
+            >
+          >;
     };
 
     type RoutesWithUpgrade<WebSocketData, R extends string> = {
@@ -646,7 +740,11 @@ declare module "bun" {
         | BaseRouteValue
         | Handler<BunRequest<Path>, Server<WebSocketData>, Response | undefined | void>
         | Partial<
-            Record<HTTPMethod, Handler<BunRequest<Path>, Server<WebSocketData>, Response | undefined | void> | Response>
+            Record<
+              HTTPMethod,
+              | Handler<BunRequest<Path>, Server<WebSocketData>, Response | undefined | void>
+              | Exclude<BaseRouteValue, false>
+            >
           >;
     };
 
@@ -759,9 +857,27 @@ declare module "bun" {
 
       /**
        * The maximum size of a request body, in bytes
+       *
+       * A request with a larger `Content-Length` gets a `413` before its
+       * handler runs. A body without a declared length is counted as it
+       * arrives. When it passes the limit, Bun aborts the request the way it
+       * does when the client disconnects: `request.signal` aborts and reads of
+       * the body reject. The client gets a `413`, or a connection reset if the
+       * response has already started.
+       *
        * @default 1024 * 1024 * 128 // 128MB
        */
       maxRequestBodySize?: number;
+
+      /**
+       * Sets the number of seconds to wait before timing out a connection
+       * due to inactivity. `0` disables the timeout. The maximum is `255`.
+       *
+       * This is also how long an idle keep-alive connection stays open between requests.
+       *
+       * @default 10
+       */
+      idleTimeout?: number;
 
       /**
        * Whether to render contextual errors with Bun's error page
@@ -867,14 +983,6 @@ declare module "bun" {
        * @experimental
        */
       http1?: boolean;
-
-      /**
-       * Sets the number of seconds to wait before timing out a connection
-       * due to inactivity.
-       *
-       * @default 10
-       */
-      idleTimeout?: number;
     }
 
     interface UnixServeOptions<WebSocketData> extends BaseServeOptions<WebSocketData> {
@@ -939,7 +1047,7 @@ declare module "bun" {
      *
      * The returned promise resolves once every connection is closed.
      *
-     * @param closeActiveConnections Immediately terminate in-flight requests, websockets, and stop accepting new connections.
+     * @param closeActiveConnections Immediately terminate in-flight requests, close websockets with code `1001`, and stop accepting new connections.
      * @default false
      */
     stop(closeActiveConnections?: boolean): Promise<void>;
@@ -981,13 +1089,16 @@ declare module "bun" {
     reload<R extends string>(options: Serve.Options<WebSocketData, R>): Server<WebSocketData>;
 
     /**
-     * Mock the fetch handler for a running server.
+     * Mock the fetch handler for a running server. The handler receives
+     * `(request, server)`, as it does for a request from a socket.
+     *
+     * `init` applies to a string or a `URL`. It is ignored for a `Request`.
      *
      * This feature is not fully implemented: it doesn't normalize URLs
      * consistently in all cases and it doesn't always call the `error`
      * handler.
      */
-    fetch(request: Request | string): Response | Promise<Response>;
+    fetch(request: Request | string | URL, init?: RequestInit): Response | Promise<Response>;
 
     /**
      * Upgrade a {@link Request} to a {@link ServerWebSocket}
@@ -1081,7 +1192,8 @@ declare module "bun" {
      *
      * @param topic The topic to publish to
      * @param data The data to send
-     * @param compress Should the data be compressed? Ignored if the client does not support compression.
+     * @param compress Whether to compress the data. Defaults to `true`, unlike {@link ServerWebSocket.send} and
+     * {@link ServerWebSocket.publish}, which default to `false`. Ignored for subscribers that don't support compression.
      *
      * @returns 0 if the message was dropped for any subscriber (or there were no subscribers), -1 if backpressure was applied for any subscriber, or the number of bytes sent.
      *
@@ -1098,7 +1210,8 @@ declare module "bun" {
      *
      * @example
      * ```js
-     * server.publish("chat", new ArrayBuffer(4), true);
+     * // uncompressed for every subscriber
+     * server.publish("chat", new ArrayBuffer(4), false);
      * ```
      *
      * @example
@@ -1138,6 +1251,7 @@ declare module "bun" {
 
     /**
      * Reset the idle timeout of the given Request to the given number of seconds. `0` means no timeout.
+     * The maximum is `255`, and larger values are clamped to it.
      *
      * @example
      * ```js

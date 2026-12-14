@@ -1,5 +1,6 @@
 #include "NodeVMModule.h"
 #include "BunClientData.h"
+#include "CodeGenerationFromStrings.h"
 #include "NodeVMSourceTextModule.h"
 #include "NodeVMSyntheticModule.h"
 
@@ -35,8 +36,16 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     RETURN_IF_EXCEPTION(scope, {});
 
     for (const auto& [key, value] : m_importAttributes) {
-        attributes->putDirect(globalObject->vm(), JSC::Identifier::fromString(globalObject->vm(), key), JSC::jsString(globalObject->vm(), value),
-            PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete);
+        constexpr unsigned propertyAttributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete;
+        JSC::Identifier identifier = JSC::Identifier::fromString(vm, key);
+        JSValue attributeValue = JSC::jsString(vm, value);
+        // An attribute key can be any string literal, including an array index.
+        if (auto index = parseIndex(identifier)) {
+            attributes->putDirectIndex(globalObject, *index, attributeValue, propertyAttributes, PutDirectIndexLikePutDirect);
+            RETURN_IF_EXCEPTION(scope, {});
+        } else {
+            attributes->putDirect(vm, identifier, attributeValue, propertyAttributes);
+        }
     }
     array->putDirectIndex(globalObject, 1, attributes);
     RETURN_IF_EXCEPTION(scope, {});
@@ -70,6 +79,17 @@ JSValue NodeVMModule::evaluate(JSGlobalObject* globalObject, uint32_t timeout, b
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // With "=strict" only a SyntheticModule gets here, so what these options would stop part-way is the program's own code.
+    if ((timeout || breakOnSigint) && isCodeGenerationFromStringsStrictByFlags()) [[unlikely]] {
+        constexpr auto reason = "cannot be used with --disallow-code-generation-from-strings=strict"_s;
+        if (timeout)
+            ERR::INVALID_ARG_VALUE(scope, globalObject, "options.timeout"_s, jsNumber(timeout), reason);
+        else
+            ERR::INVALID_ARG_VALUE(scope, globalObject, "options.breakOnSigint"_s, jsBoolean(true), reason);
+        return {};
+    }
+
     std::optional<Seconds> timeoutSeconds = timeout ? std::optional { Seconds::fromMilliseconds(timeout) } : std::nullopt;
 
     reconcileEvaluationState(vm);
@@ -345,6 +365,11 @@ JSModuleNamespaceObject* NodeVMModule::namespaceObject(JSC::JSGlobalObject* glob
 
     AbstractModuleRecord* amr = this->moduleRecord(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    // link() can still change the modules that the exports of this one come from.
+    if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(amr); cyclic && cyclic->status() < JSC::CyclicModuleRecord::Status::Linked) {
+        throwError(globalObject, scope, ErrorCode::ERR_VM_MODULE_STATUS, "Module status must not be unlinked or linking"_s);
+        return {};
+    }
     object = amr->getModuleNamespace(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (object) {
@@ -686,6 +711,13 @@ void NodeVMModule::propagateLinked()
         NodeVMModule* module = worklist.takeLast();
         if (!visited.add(module).isNewEntry)
             continue;
+
+        // An importer that got its modules before replaceUnlinkedRecords() links the replaced records, not this one.
+        if (auto* sourceTextModule = dynamicDowncast<NodeVMSourceTextModule>(module)) {
+            JSC::JSModuleRecord* record = sourceTextModule->moduleRecordIfExists();
+            if (!record || record->status() < JSC::CyclicModuleRecord::Status::Linked)
+                continue;
+        }
 
         if (module->status() == Status::Unlinked)
             module->status(Status::Linked);

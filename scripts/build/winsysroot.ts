@@ -1,17 +1,18 @@
 /**
  * Windows sysroot (xwin splat) handling for Windows cross-compiles.
  *
- * Cross-compiling for Windows needs the MSVC CRT/STL + Windows SDK + ATL
+ * Cross-compiling for Windows needs the MSVC CRT/STL + Windows SDK
  * headers and import libraries (see `Config.winsysroot`). Provisioned
- * sysroots come from the agent image (.buildkite/Dockerfile /
- * scripts/bootstrap.sh bake an xwin splat at /opt/winsysroot) or from a
+ * sysroots come from the agent image (the `windowsSysroot` tool of ci-images/spec.ts bakes
+ * an xwin splat at /opt/winsysroot) or from a
  * developer-created splat (docs/project/building-windows.mdx). When none is
  * present, CI builds fetch one into the per-build cache dir at configure
  * time — the build never depends on what the agent image happens to carry.
  *
  * The fetch is two steps, both pinned:
- *   1. Download the xwin release binary for the build host (GitHub).
- *   2. Run `xwin splat` — xwin downloads the CRT/SDK/ATL packages from
+ *   1. Download the xwin release binary for the build host (GitHub) and
+ *      compare its sha256 with the pinned one.
+ *   2. Run `xwin splat` — xwin downloads the CRT/SDK packages from
  *      Microsoft's CDN and lays them out like a Visual Studio install so a
  *      single `/winsysroot` flag works for clang-cl and lld-link.
  *      `--accept-license` accepts Microsoft's license terms for those
@@ -19,34 +20,30 @@
  *      installing VS Build Tools).
  *
  * Idempotent: a sentinel check (SDK include + lib trees with the target
- * arch's kernel32 import lib, plus the ATL headers) makes re-runs a no-op,
+ * arch's kernel32 import lib, plus the CRT headers) makes re-runs a no-op,
  * so calling this on every build only costs time when the sysroot is
  * genuinely absent or incomplete.
  */
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { pins } from "./ci-images/spec.ts";
 import type { Arch, Config } from "./config.ts";
-import { downloadWithRetry, extractTarGz, extractZip } from "./download.ts";
+import { checkSha256, downloadRetry, downloadWithRetry, extractTarGz, extractZip } from "./download.ts";
 import { BuildError } from "./error.ts";
 
-/**
- * Pinned xwin release — https://github.com/Jake-Shadle/xwin/releases
- * Keep in sync with the baked splat in .buildkite/Dockerfile (ARG
- * XWIN_VERSION) and scripts/bootstrap.sh (xwin_version).
- */
-export const XWIN_VERSION = "0.9.0";
+/** Pinned xwin release — https://github.com/Jake-Shadle/xwin/releases. The CI build image's sysroot is made with the same one. */
+export const XWIN_VERSION = pins.windowsSysroot.xwin;
 
 /**
  * The Windows SDK and MSVC CRT versions the splat is pinned to. Passing them
  * to xwin explicitly means a Visual Studio manifest update can't silently
  * move the toolchain to a different SDK/CRT — the targeted Windows version
  * and API surface stay put until these are bumped on purpose.
- * Keep in sync with .buildkite/Dockerfile and scripts/bootstrap.sh.
  */
-export const WINDOWS_SDK_VERSION = "10.0.26100";
-export const MSVC_CRT_VERSION = "14.44.17.14";
+export const WINDOWS_SDK_VERSION = pins.windowsSysroot.sdk;
+export const MSVC_CRT_VERSION = pins.windowsSysroot.crt;
 
 /**
  * Serviced Universal CRT static libraries, fetched from the official
@@ -64,6 +61,11 @@ export const MSVC_CRT_VERSION = "14.44.17.14";
  * newer.
  */
 export const UCRT_SERVICING_VERSION = "10.0.26100.8249";
+/** Of the .nupkg files. */
+export const UCRT_SERVICING_SHA256: Record<Arch, string> = {
+  x64: "dba411916afdd47c99fecdf7d5558df7679d291dc338746590ae9adf5fd0511b",
+  aarch64: "bae2af84725fb943385712a8a3e160d25be4ef0fdf7e5cccbd56c1daed7e36bf",
+};
 
 /**
  * Resolve a directory entry whose on-disk casing varies. A real Visual
@@ -94,10 +96,10 @@ function msArchName(arch: Arch): string {
 
 /**
  * Does `dir` look like a winsysroot usable for an `arch` build? Checks the
- * SDK include tree, the kernel32 import lib for the target arch, and the ATL
- * headers so an interrupted or pre-ATL splat isn't treated as complete.
+ * SDK include tree, the kernel32 import lib for the target arch, and the CRT
+ * headers so an interrupted splat isn't treated as complete.
  * Mirrors `detectWindowsSysroot()`'s sentinel (config.ts), with the extra
- * lib/ATL checks. Case-tolerant: accepts both the SDK's title-case layout
+ * lib/CRT checks. Case-tolerant: accepts both the SDK's title-case layout
  * and xwin's lowercase winsysroot-style layout.
  */
 export function isCompleteWindowsSysroot(dir: string, arch: Arch): boolean {
@@ -110,15 +112,8 @@ export function isCompleteWindowsSysroot(dir: string, arch: Arch): boolean {
     listDir(join(sdkLib, ver, "um", msArchName(arch))).some(f => f.toLowerCase() === "kernel32.lib"),
   );
   if (!hasKernel32) return false;
-  // ATL (<atlstr.h>, needed by src/jsc/bindings/windows/rescle.cpp): xwin's
-  // --include-atl merges the ATL headers into the VC include dir; a real
-  // Visual Studio copy keeps them under atlmfc/include.
   const msvcRoot = join(dir, "VC", "Tools", "MSVC");
-  return listDir(msvcRoot).some(ver =>
-    [join(msvcRoot, ver, "include"), join(msvcRoot, ver, "atlmfc", "include")].some(incDir =>
-      listDir(incDir).some(f => f.toLowerCase() === "atlstr.h"),
-    ),
-  );
+  return listDir(msvcRoot).some(ver => existsSync(join(msvcRoot, ver, "include", "vcruntime.h")));
 }
 
 /**
@@ -153,19 +148,17 @@ function ensureSdkCaseAliases(dir: string): void {
   }
 }
 
-/** xwin release triple for the machine running the build. */
-function xwinHostTriple(cfg: Config): string {
-  const arch = cfg.host.arch === "aarch64" ? "aarch64" : "x86_64";
-  switch (cfg.host.os) {
-    case "linux":
-      return `${arch}-unknown-linux-musl`;
-    case "darwin":
-      return `${arch}-apple-darwin`;
-    default:
-      throw new BuildError(`No xwin release for host ${cfg.host.os}-${cfg.host.arch}`, {
-        hint: "Provide a Windows sysroot via WINDOWS_SYSROOT / --winsysroot instead.",
-      });
+/** The pinned xwin release's archive for the machine running the build: its target triple and its sha256. */
+function xwinRelease(host: Config["host"]): { triple: string; sha256: string } {
+  if (host.os !== "linux") {
+    throw new BuildError(`No xwin release for host ${host.os}-${host.arch}`, {
+      hint: "Provide a Windows sysroot via WINDOWS_SYSROOT / --winsysroot instead.",
+    });
   }
+  return {
+    triple: `${host.arch === "aarch64" ? "aarch64" : "x86_64"}-unknown-linux-musl`,
+    sha256: pins.windowsSysroot.xwinSha256[host.arch],
+  };
 }
 
 /**
@@ -181,10 +174,10 @@ export async function ensureWindowsSysroot(cfg: Config): Promise<void> {
 
   if (!isCompleteWindowsSysroot(dest, cfg.arch)) {
     if (!cfg.ci && !cfg.buildkite) {
-      throw new BuildError(`Windows sysroot at ${dest} is missing the MSVC CRT / Windows SDK / ATL for ${cfg.arch}`, {
+      throw new BuildError(`Windows sysroot at ${dest} is missing the MSVC CRT / Windows SDK for ${cfg.arch}`, {
         hint:
           "Re-create it with xwin (see docs/project/building-windows.mdx):\n" +
-          `  xwin --accept-license --arch x86_64,aarch64 --sdk-version ${WINDOWS_SDK_VERSION} --crt-version ${MSVC_CRT_VERSION} --include-atl splat --use-winsysroot-style --preserve-ms-arch-notation --include-debug-libs --output ${dest}`,
+          `  xwin --accept-license --arch x86_64,aarch64 --sdk-version ${WINDOWS_SDK_VERSION} --crt-version ${MSVC_CRT_VERSION} splat --use-winsysroot-style --preserve-ms-arch-notation --include-debug-libs --output ${dest}`,
       });
     }
     await fetchWindowsSysroot(cfg, dest);
@@ -203,7 +196,8 @@ export async function ensureWindowsSysroot(cfg: Config): Promise<void> {
  */
 export function ucrtServicingLibDir(cfg: Config): string | undefined {
   if (!cfg.windows || cfg.host.os === "windows") return undefined;
-  return join(cfg.cacheDir, `ucrt-servicing-${UCRT_SERVICING_VERSION}`, msArchName(cfg.arch));
+  const pin = UCRT_SERVICING_SHA256[cfg.arch].slice(0, 16);
+  return join(cfg.cacheDir, `ucrt-servicing-${UCRT_SERVICING_VERSION}-${pin}`, msArchName(cfg.arch));
 }
 
 /** Fetch the serviced UCRT libs from the Microsoft.Windows.SDK.CPP NuGet. */
@@ -219,13 +213,13 @@ async function ensureUcrtServicingOverlay(cfg: Config): Promise<void> {
   const arch = msArchName(cfg.arch);
   const pkg = `microsoft.windows.sdk.cpp.${arch}`;
   const url = `https://api.nuget.org/v3-flatcontainer/${pkg}/${UCRT_SERVICING_VERSION}/${pkg}.${UCRT_SERVICING_VERSION}.nupkg`;
-  const stagingDir = join(cfg.cacheDir, `ucrt-servicing-${UCRT_SERVICING_VERSION}`, `${arch}-staging`);
+  const stagingDir = `${libDir}-staging`;
   const nupkg = join(stagingDir, `${pkg}.nupkg`);
 
   console.log(`fetching serviced UCRT libs (${pkg} ${UCRT_SERVICING_VERSION})`);
   rmSync(stagingDir, { recursive: true, force: true });
   mkdirSync(stagingDir, { recursive: true });
-  await downloadWithRetry(url, nupkg, "ucrt-servicing");
+  await downloadWithRetry(url, nupkg, downloadRetry, UCRT_SERVICING_SHA256[cfg.arch]);
   await extractZip(nupkg, stagingDir);
 
   const extractedUcrt = join(stagingDir, "c", "ucrt", arch);
@@ -247,28 +241,41 @@ async function ensureUcrtServicingOverlay(cfg: Config): Promise<void> {
 /** Download xwin and splat the MSVC CRT + Windows SDK into `dest`. */
 async function fetchWindowsSysroot(cfg: Config, dest: string): Promise<void> {
   // ─── 1. xwin binary ───
-  const triple = xwinHostTriple(cfg);
-  const xwinDir = resolve(cfg.cacheDir, `xwin-${XWIN_VERSION}`);
+  const { triple, sha256 } = xwinRelease(cfg.host);
+  const xwinDir = resolve(cfg.cacheDir, `xwin-${XWIN_VERSION}-${sha256.slice(0, 16)}`);
   const xwinExe = join(xwinDir, `xwin-${XWIN_VERSION}-${triple}`, "xwin");
   if (!existsSync(xwinExe)) {
     const url = `https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-${triple}.tar.gz`;
-    const tarball = join(xwinDir, `xwin-${triple}.tar.gz`);
-    mkdirSync(xwinDir, { recursive: true });
-    console.log(`downloading ${url}`);
-    await downloadWithRetry(url, tarball, "xwin");
-    // Keep the release's top-level dir (strip=0) so the exe path is stable.
-    await extractTarGz(tarball, xwinDir, 0);
+    // Process-unique scratch next to the destination: concurrent builds can share the cache directory.
+    const scratch = `${xwinDir}.${process.pid}.tmp`;
+    const tarball = join(scratch, `xwin-${triple}.tar.gz`);
+    try {
+      mkdirSync(scratch, { recursive: true });
+      console.log(`downloading ${url}`);
+      await downloadWithRetry(url, tarball);
+      checkSha256(tarball, sha256);
+      // Keep the release's top-level dir (strip=0) so the exe path is stable.
+      await extractTarGz(tarball, scratch, 0);
+      rmSync(tarball);
+      try {
+        renameSync(scratch, xwinDir);
+      } catch (e) {
+        // another build published the same release first
+        if (!existsSync(xwinExe)) throw e;
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
     if (!existsSync(xwinExe)) {
       throw new BuildError(`xwin binary not found after extraction: ${xwinExe}`);
     }
   }
 
-  // ─── 2. Splat the MSVC CRT + Windows SDK + ATL ───
+  // ─── 2. Splat the MSVC CRT + Windows SDK ───
   // Both target arches in one splat; --include-debug-libs so /MTd (debug
-  // CRT) links work; --include-atl for <atlstr.h> (rescle.cpp);
-  // winsysroot-style + MS arch notation so clang-cl and lld-link resolve it
-  // with a single /winsysroot flag; symlinks stay ON (default) to fix
-  // include/lib casing on a case-sensitive filesystem.
+  // CRT) links work; winsysroot-style + MS arch notation so clang-cl and
+  // lld-link resolve it with a single /winsysroot flag; symlinks stay ON
+  // (default) to fix include/lib casing on a case-sensitive filesystem.
   //
   // The incomplete previous attempt is wiped before re-splatting, but only
   // when `dest` actually looks like a (partial) sysroot — a mistyped
@@ -298,8 +305,6 @@ async function fetchWindowsSysroot(cfg: Config, dest: string): Promise<void> {
     WINDOWS_SDK_VERSION,
     "--crt-version",
     MSVC_CRT_VERSION,
-    // Top-level option (payload selection), not a `splat` option.
-    "--include-atl",
     "--cache-dir",
     join(cfg.cacheDir, "xwin-dl"),
     "splat",

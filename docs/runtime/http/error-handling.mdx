@@ -3,7 +3,7 @@ title: Error Handling
 description: Learn how to handle errors in Bun's development server
 ---
 
-`Bun.serve()` runs in development mode by default. It is turned off when `NODE_ENV=production` is set, when Bun is run with `--production`, or when you pass `development: false`.
+`Bun.serve()` runs in development mode by default. It is turned off when `NODE_ENV=production` is set or when you pass `development: false`.
 
 ```ts title="server.ts" icon="/icons/typescript.svg"
 Bun.serve({
@@ -20,12 +20,15 @@ In development mode, when a request handler throws and no `error` handler return
 
 <Warning>
   The development error page sends source code and file paths to whoever made the request. Set `NODE_ENV=production` (or
-  `development: false`) when deploying so uncaught errors return a plain `500` instead.
+  `development: false`) when deploying so uncaught errors return a plain `500` instead. The `--production` flag does not
+  turn it off: `bun build` and `bun install` have that flag, and `bun run` ignores it.
 </Warning>
 
 ### `error` callback
 
 To handle server-side errors, implement an `error` handler. Return a `Response` to serve to the client when an error occurs. In `development` mode, this response replaces Bun's default error page.
+
+Error messages and stack traces can contain request input and absolute file paths. Escape them with [`Bun.escapeHTML()`](/runtime/utils#bun-escapehtml) before you put them in HTML, and don't send them to clients in production.
 
 ```ts
 Bun.serve({
@@ -33,7 +36,12 @@ Bun.serve({
     throw new Error("woops!");
   },
   error(error) {
-    return new Response(`<pre>${error}\n${error.stack}</pre>`, {
+    console.error(error);
+    if (process.env.NODE_ENV === "production") {
+      return new Response("Internal Server Error", { status: 500 });
+    }
+    return new Response(`<pre>${Bun.escapeHTML(`${error}\n${error.stack}`)}</pre>`, {
+      status: 500,
       headers: {
         "Content-Type": "text/html",
       },

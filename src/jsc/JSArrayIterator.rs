@@ -38,6 +38,17 @@ impl<'a> JSArrayIterator<'a> {
         })
     }
 
+    /// Goes on from the `i` and `len` of an earlier iterator of `array`.
+    pub fn resume(array: JSValue, global: &'a JSGlobalObject, i: u32, len: u32) -> Self {
+        JSArrayIterator {
+            i,
+            len,
+            array,
+            global,
+            fast: None,
+        }
+    }
+
     pub fn next(&mut self) -> JsResult<Option<JSValue>> {
         if !(self.i < self.len) {
             return Ok(None);

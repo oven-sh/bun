@@ -1,4 +1,4 @@
-import { describe } from "bun:test";
+import { describe, expect } from "bun:test";
 import { itBundled } from "./expectBundled";
 
 // Tests for CommonJS <> ESM interop, specifically the __toESM helper behavior.
@@ -61,6 +61,35 @@ describe("bundler", () => {
       // Same behavior - entire module wrapped as default
       stdout: '{"foo":"foo","bar":"bar"}',
     },
+  });
+
+  // `require()` of an ES module returns its export named "module.exports", as `bun run` does.
+  itBundled("cjs/require_of_module_exports_export", {
+    files: {
+      "/entry.js": /* js */ `
+        const make = require('./make.mjs');
+        const { name } = require('./named.mjs');
+        console.log(make('a'), new (require('./class.mjs'))().x, name, require('./plain.mjs').make('b'));
+      `,
+      "/make.mjs": /* js */ `
+        function make(x) { return 'made ' + x; }
+        export default make;
+        export { make as 'module.exports' };
+      `,
+      "/named.mjs": /* js */ `
+        const exported = { name: 'inner' };
+        export const name = 'outer';
+        export { exported as 'module.exports' };
+      `,
+      "/class.mjs": /* js */ `
+        class C { x = 1 }
+        export { C as 'module.exports' };
+      `,
+      "/plain.mjs": /* js */ `
+        export function make(x) { return 'plain ' + x; }
+      `,
+    },
+    run: { stdout: "made a 1 inner plain b" },
   });
 
   // Test 3: import with module.exports = function
@@ -373,10 +402,10 @@ describe("bundler", () => {
       `,
     },
     run: {
-      // The default import is `module.exports`, which for a lifted CommonJS
-      // module is the namespace object itself, so the namespace has no
-      // separate `default` key (the same as a lone `import *`, Test 6).
-      stdout: '{"default":{"foo":"foo","bar":"bar"},"named":"foo","namespace":{"foo":"foo","bar":"bar"}}',
+      // The default import is held as a value, so the module keeps its
+      // CommonJS wrapper and the namespace goes through __toESM, as in Node.
+      stdout:
+        '{"default":{"foo":"foo","bar":"bar"},"named":"foo","namespace":{"default":{"foo":"foo","bar":"bar"},"foo":"foo","bar":"bar"}}',
     },
   });
 
@@ -586,6 +615,340 @@ describe("bundler", () => {
     run: {
       stdout: "[object Arguments]",
     },
+  });
+
+  // ============================================================================
+  // A bundled file that starts with "use strict" keeps the directive as the
+  // first statement of its __commonJS or __esm wrapper in cjs and iife output.
+  // The directive of a chunk's own entry point is at the top of that chunk.
+  //
+  // node runs the node-target bundles. bun loads a bundle with no CommonJS marker
+  // as an ES module, where each file is strict without its directive.
+  // ============================================================================
+
+  const strictPackage = {
+    "/node_modules/ext/package.json": `{ "name": "ext", "version": "1.0.0", "main": "index.js" }`,
+    "/node_modules/ext/index.js": /* js */ `
+      "use strict";
+      exports.self = function () { return this === undefined ? "strict" : "SLOPPY"; };
+      exports.frozen = function () {
+        try { Object.freeze({ x: 1 }).x = 2; return "SLOPPY: no throw"; } catch (e) { return "strict: " + e.name; }
+      };
+      exports.caller = function () {
+        try { return "SLOPPY: " + typeof exports.caller.caller; } catch (e) { return "strict: " + e.name; }
+      };
+    `,
+  };
+  const logStrictPackage = /* js */ `
+    const f = ext.self;
+    console.log(f(), "|", ext.frozen(), "|", ext.caller());
+  `;
+  const directiveFirstIn = (wrapper: string) => new RegExp(`${wrapper}\\(function\\([^)]*\\) \\{\\s*"use strict";`);
+
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`cjs/UseStrictInCommonJSWrapper_format_${format}`, {
+      files: {
+        "/entry.mjs": `import ext from "ext";` + logStrictPackage,
+        ...strictPackage,
+      },
+      target: "node",
+      format,
+      onAfterBundle(api) {
+        const code = api.readFile("/out.js");
+        expect(code).not.toStartWith('"use strict"');
+        expect(code).toMatch(directiveFirstIn("require_ext = __commonJS"));
+      },
+      run: { runtime: "node", stdout: "strict | strict: TypeError | strict: TypeError" },
+    });
+  }
+
+  itBundled("cjs/UseStrictInCommonJSWrapper_commonjs_entry", {
+    files: {
+      "/entry.cjs": `const ext = require("ext");` + logStrictPackage,
+      ...strictPackage,
+    },
+    backend: "cli",
+    target: "node",
+    format: "cjs",
+    run: { runtime: "node", stdout: "strict | strict: TypeError | strict: TypeError" },
+  });
+
+  // Each file exports whether its own body ran in strict mode.
+  const isStrict = `(function () { return this === undefined; })()`;
+  const strictAndSloppyFiles = {
+    "/entry.mjs": /* js */ `
+      import strict from "./strict.cjs";
+      import sloppy from "./sloppy.cjs";
+      import { unwrapped } from "./unwrapped.mjs";
+      console.log(strict, sloppy, unwrapped);
+    `,
+    "/strict.cjs": `"use strict";\nmodule.exports = ${isStrict};`,
+    "/sloppy.cjs": `module.exports = ${isStrict};`,
+    // No wrapper: the file gets no directive and runs in the mode of the chunk.
+    "/unwrapped.mjs": `"use strict";\nexport const unwrapped = ${isStrict};`,
+  };
+
+  // bun runs these two. The `// @bun` pragma makes bun run the text as printed, and the bytecode is compiled from it.
+  for (const bytecode of [false, true]) {
+    itBundled(`cjs/UseStrictInCommonJSWrapper_target_bun${bytecode ? "_bytecode" : ""}`, {
+      files: strictAndSloppyFiles,
+      target: "bun",
+      format: "cjs",
+      bytecode,
+      outdir: "/out",
+      outputPaths: ["/out/entry.js"],
+      onAfterBundle(api) {
+        const code = api.readFile("/out/entry.js");
+        expect(code).toStartWith("// @bun ");
+        expect(code).toMatch(directiveFirstIn("require_strict = __commonJS"));
+        expect(code.split('"use strict"')).toHaveLength(2);
+      },
+      run: { stdout: "true false false" },
+    });
+  }
+
+  itBundled("cjs/UseStrictInCommonJSWrapper_minify", {
+    files: strictAndSloppyFiles,
+    target: "node",
+    format: "cjs",
+    minifyWhitespace: true,
+    minifySyntax: true,
+    minifyIdentifiers: true,
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).toMatch(/\(function\([^)]*\)\{"use strict";/);
+      expect(code.split('"use strict"')).toHaveLength(2);
+    },
+    run: { runtime: "node", stdout: "true false false" },
+  });
+
+  // ESM output is strict everywhere, so the directive is not printed.
+  itBundled("cjs/UseStrictInCommonJSWrapper_format_esm", {
+    files: strictAndSloppyFiles,
+    target: "node",
+    format: "esm",
+    outfile: "/out.mjs",
+    onAfterBundle(api) {
+      api.expectFile("/out.mjs").not.toContain("use strict");
+    },
+    run: { stdout: "true true true" },
+  });
+
+  // The linker inserts the init_*() calls of wrapped imports at the start of the wrapper body.
+  // A directive after them is a plain string statement.
+  const wrappedDependency = {
+    "/dep.mjs": /* js */ `
+      console.log("dep");
+      export const dep = 1;
+    `,
+  };
+  itBundled("cjs/UseStrictBeforeInitCallsInCommonJSWrapper", {
+    files: {
+      "/entry.js": /* js */ `
+        const mixed = require("./mixed.js");
+        console.log(mixed.strict, mixed.dep);
+      `,
+      "/mixed.js": /* js */ `
+        "use strict";
+        import { dep } from "./dep.mjs";
+        module.exports = { strict: ${isStrict}, dep };
+      `,
+      ...wrappedDependency,
+    },
+    target: "node",
+    format: "cjs",
+    onAfterBundle(api) {
+      api
+        .expectFile("/out.js")
+        .toMatch(/require_mixed = __commonJS\(function\([^)]*\) \{\s*"use strict";\s*init_dep\(\);/);
+    },
+    run: { runtime: "node", stdout: "dep\ntrue 1" },
+  });
+  itBundled("cjs/UseStrictBeforeInitCallsInEsmWrapper", {
+    files: {
+      "/entry.js": /* js */ `
+        const lib = require("./lib.mjs");
+        console.log(lib.strict, lib.dep);
+      `,
+      "/lib.mjs": /* js */ `
+        "use strict";
+        import { dep } from "./dep.mjs";
+        export const strict = ${isStrict};
+        export { dep };
+      `,
+      ...wrappedDependency,
+    },
+    target: "node",
+    format: "cjs",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toMatch(/init_lib = __esm\(\(\) => \{\s*"use strict";\s*init_dep\(\);/);
+    },
+    run: { runtime: "node", stdout: "dep\ntrue 1" },
+  });
+
+  // Every statement of this ES module is hoisted out of the __esm closure, so the
+  // parser made no wrapper symbol for it. No closure is printed for the directive.
+  itBundled("cjs/UseStrictEsmFileWithoutWrapperSymbol", {
+    files: {
+      "/entry.cjs": /* js */ `
+        const lib = require("./lib.mjs");
+        console.log(lib.one());
+      `,
+      "/lib.mjs": /* js */ `
+        "use strict";
+        export function one() { return 1; }
+      `,
+    },
+    target: "node",
+    format: "cjs",
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).not.toContain("use strict");
+      expect(code).not.toContain("__esm(");
+    },
+    run: { runtime: "node", stdout: "1" },
+  });
+
+  // The import statement gives this ES module a wrapper symbol, and each of its
+  // statements is hoisted. The closure holds the directive alone, as in esbuild.
+  itBundled("cjs/UseStrictAloneInEsmWrapper", {
+    files: {
+      "/entry.cjs": /* js */ `
+        const lib = require("./lib.mjs");
+        console.log(lib.one());
+      `,
+      "/lib.mjs": /* js */ `
+        "use strict";
+        import "./other.mjs";
+        export function one() { return 1; }
+      `,
+      "/other.mjs": `export const other = 2;`,
+    },
+    target: "node",
+    format: "cjs",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toMatch(/var init_lib = __esm\(\(\) => \{\s*"use strict";\s*\}\);/);
+    },
+    run: { runtime: "node", stdout: "1" },
+  });
+
+  // b.cjs is an entry point and a wrapped dependency of a.cjs. In a.js its directive
+  // is inside its wrapper. In its own chunk the directive is at the top.
+  itBundled("cjs/UseStrictEntryPointRequiredByOtherEntryPoint", {
+    files: {
+      "/a.cjs": /* js */ `
+        const b = require("./b.cjs");
+        console.log("a", ${isStrict}, "b", b);
+      `,
+      "/b.cjs": `"use strict";\nmodule.exports = ${isStrict};`,
+    },
+    entryPoints: ["/a.cjs", "/b.cjs"],
+    outdir: "/out",
+    outputPaths: ["/out/a.js", "/out/b.js"],
+    target: "node",
+    format: "cjs",
+    onAfterBundle(api) {
+      const a = api.readFile("/out/a.js");
+      expect(a).not.toStartWith('"use strict"');
+      expect(a).toMatch(directiveFirstIn("require_b = __commonJS"));
+      const b = api.readFile("/out/b.js");
+      expect(b).toStartWith('"use strict";\n');
+      expect(b.split('"use strict"')).toHaveLength(2);
+    },
+    run: { file: "/out/a.js", runtime: "node", stdout: "a false b true" },
+  });
+
+  // dep.cjs requires the entry point back, so the entry point is wrapped too. Its
+  // directive is printed once, at the top of the chunk, and not inside its wrapper.
+  itBundled("cjs/UseStrictOfWrappedEntryPointStaysAtChunkTop", {
+    files: {
+      "/entry.cjs": /* js */ `
+        "use strict";
+        exports.entry = ${isStrict};
+        exports.dep = require("./dep.cjs").dep;
+        console.log(exports.entry, exports.dep);
+      `,
+      "/dep.cjs": /* js */ `
+        "use strict";
+        require("./entry.cjs");
+        exports.dep = ${isStrict};
+      `,
+    },
+    target: "node",
+    format: "cjs",
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      expect(code).toStartWith('"use strict";\n');
+      expect(code).toMatch(directiveFirstIn("require_dep = __commonJS"));
+      expect(code).not.toMatch(directiveFirstIn("require_entry = __commonJS"));
+      expect(code.split('"use strict"')).toHaveLength(3);
+    },
+    run: { runtime: "node", stdout: "true true" },
+  });
+
+  // The mode of each kind of file that starts with "use strict", in one bundle.
+  // The entry point, a file with no wrapper, and a function that is hoisted out
+  // of an __esm closure run in the mode of the chunk, as in esbuild.
+  const strictEsm = `"use strict";\nexport const top = ${isStrict};\nexport function fn() { return this === undefined; }`;
+  const modeTableFiles = {
+    "/entry.mjs": /* js */ `
+      import cjsImported from "./cjs-imported.cjs";
+      import cjsNoDirective from "./cjs-no-directive.cjs";
+      import * as esmImported from "./esm-imported.mjs";
+      import "./script-imported.js";
+      const cjsRequired = require("./cjs-required.cjs");
+      const esmRequired = require("./esm-required.mjs");
+      require("./script-required.js");
+      const call = f => f();
+      const rows = {
+        "entry": ${isStrict},
+        "import cjs": cjsImported.top,
+        "import cjs, no directive": cjsNoDirective.top,
+        "import esm": esmImported.top,
+        "import esm, function": call(esmImported.fn),
+        "import script": globalThis.scriptImported,
+        "require cjs": cjsRequired.top,
+        "require esm": esmRequired.top,
+        "require esm, function": call(esmRequired.fn),
+        "require script": globalThis.scriptRequired,
+      };
+      for (const row in rows) console.log(row + ": " + (rows[row] ? "strict" : "sloppy"));
+    `,
+    "/cjs-imported.cjs": `"use strict";\nexports.top = ${isStrict};`,
+    "/cjs-no-directive.cjs": `exports.top = ${isStrict};`,
+    "/cjs-required.cjs": `"use strict";\nexports.top = ${isStrict};`,
+    "/esm-imported.mjs": strictEsm,
+    "/esm-required.mjs": strictEsm,
+    "/script-imported.js": `"use strict";\nglobalThis.scriptImported = ${isStrict};`,
+    "/script-required.js": `"use strict";\nglobalThis.scriptRequired = ${isStrict};`,
+  };
+  const modeTable = [
+    "entry: sloppy",
+    "import cjs: strict",
+    "import cjs, no directive: sloppy",
+    "import esm: sloppy",
+    "import esm, function: sloppy",
+    "import script: sloppy",
+    "require cjs: strict",
+    "require esm: strict",
+    "require esm, function: sloppy",
+    "require script: strict",
+  ].join("\n");
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`cjs/UseStrictModeTable_format_${format}`, {
+      files: modeTableFiles,
+      target: "node",
+      format,
+      run: { runtime: "node", stdout: modeTable },
+    });
+  }
+  // bun loads a `.cjs` file as CommonJS and gives the same table as node.
+  itBundled("cjs/UseStrictModeTable_run_by_bun", {
+    files: modeTableFiles,
+    target: "node",
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: modeTable },
   });
 
   // Test 28: export * from an external package whose module.exports is null.
@@ -1235,4 +1598,276 @@ describe("bundler", () => {
       stdout: "function/undefined",
     },
   });
+  // ============================================================================
+  // The named exports of `format: "cjs"` output, as Node's ESM loader sees them
+  //
+  // Node takes the named exports of a CommonJS file from a scan of its text,
+  // made before it runs the file. The output names them in a statement that
+  // never runs: `0 && (module.exports = { add: null, version: null });`.
+  // Bun's runtime does not need that statement, so the importers run in Node.
+  // ============================================================================
+
+  // Prints the names Node's ESM loader gives for `file`, and the names that
+  // `require(file)` has at run time.
+  const logExportNames = (file: string) => /* js */ `
+    import { createRequire } from "node:module";
+    import * as star from "${file}";
+    const names = ns => Object.keys(ns).filter(key => key !== "default" && key !== "module.exports").sort();
+    const dynamic = await import("${file}");
+    const required = createRequire(import.meta.url)("${file}");
+    console.log(JSON.stringify({ star: names(star), dynamic: names(dynamic), required: names(required) }));
+  `;
+  const sameExportNames = (...names: string[]) => JSON.stringify({ star: names, dynamic: names, required: names });
+  // Prints only the names Node's ESM loader gives for each file.
+  const logScannedNames = (...files: string[]) => /* js */ `
+    const names = ns => Object.keys(ns).filter(key => key !== "default" && key !== "module.exports").sort();
+    console.log(JSON.stringify([${files.map(file => `names(await import("${file}"))`).join(", ")}]));
+  `;
+
+  for (const backend of ["cli", "api"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`cjs/NodeReadsExportNames_${backend}${minify ? "_minify" : ""}`, {
+        files: {
+          "/entry.mjs": /* js */ `
+            export function add(a, b) { return a + b; }
+            export const version = "1.2.3";
+            export default "the default";
+          `,
+        },
+        runtimeFiles: {
+          "/named.mjs": /* js */ `
+            import lib, { add, version } from "./out.cjs";
+            console.log(add(1, 2), version, lib.default);
+          `,
+          "/names.mjs": logExportNames("./out.cjs"),
+        },
+        outfile: "/out.cjs",
+        format: "cjs",
+        target: "node",
+        backend,
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: [
+          { file: "/named.mjs", runtime: "node", stdout: "3 1.2.3 the default" },
+          { file: "/names.mjs", runtime: "node", stdout: sameExportNames("add", "version") },
+        ],
+      });
+    }
+  }
+
+  // Every name is written as `name: null`, as a JSON string unless it is an
+  // ASCII identifier, and not as the shorthand `{ add, version }` that esbuild
+  // writes. merve 1.0 (Node 24.14, 25.6 to 25.8) stops at a shorthand `get`,
+  // cjs-module-lexer stops at a bare identifier newer than its Unicode tables,
+  // and Bun's own loader rejects a shorthand `await`, so Bun loads the file
+  // here too.
+  itBundled("cjs/NodeReadsExportNamesThatAreNotPlainIdentifiers", {
+    files: {
+      "/entry.mjs": /* js */ `
+        "use strict";
+        const x = 1;
+        export { x as class, x as let, x as static, x as await, x as get, x as "c-d", x as ünï, x as plain, x as "a\\"b\\\\c" };
+      `,
+    },
+    runtimeFiles: {
+      "/names.mjs": logExportNames("./out.cjs"),
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(
+        `0 && (module.exports = { "a\\"b\\\\c": null, await: null, "c-d": null, class: null, get: null, let: null, plain: null, static: null, "ünï": null });\n`,
+      );
+    },
+    run: ["node", "bun"].map(runtime => ({
+      file: "/names.mjs",
+      runtime: runtime as "node" | "bun",
+      stdout: sameExportNames('a"b\\c', "await", "c-d", "class", "get", "let", "plain", "static", "ünï"),
+    })),
+  });
+
+  // An entry point that something require()s gets an ESM wrapper, and the end
+  // of the file calls that wrapper. The names follow the call.
+  for (const minify of [false, true]) {
+    itBundled(`cjs/NodeReadsExportNamesOfWrappedEntry${minify ? "_minify" : ""}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          export const value = [1, 2, 3].map(n => n * 2);
+          export function self() { return require("./entry.mjs"); }
+        `,
+      },
+      runtimeFiles: {
+        "/names.mjs": logExportNames("./out.cjs"),
+      },
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "node",
+      minifyWhitespace: minify,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.cjs")).toEndWith(
+          minify
+            ? `init_entry();0&&(module.exports={self:null,value:null});\n`
+            : `init_entry();\n// Annotate the CommonJS export names for ESM import in node:\n0 && (module.exports = { self: null, value: null });\n`,
+        );
+      },
+      run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("self", "value") },
+    });
+  }
+
+  // The file of one entry point can print in the output of another. Each output
+  // names the exports of its own entry point only.
+  itBundled("cjs/NodeReadsExportNamesOfEachEntryPoint", {
+    files: {
+      "/a.ts": `import { b } from "./b.ts"; export const a = b + 1;`,
+      "/b.ts": `export const b = 1; export const other = 2;`,
+    },
+    runtimeFiles: {
+      "/names.mjs": logScannedNames("./out/a.js", "./out/b.js"),
+    },
+    entryPoints: ["/a.ts", "/b.ts"],
+    outdir: "/out",
+    format: "cjs",
+    target: "node",
+    run: { file: "/names.mjs", runtime: "node", stdout: `[["a"],["b","other"]]` },
+  });
+
+  // `export * from "ext"` of an external is `...require("ext")` in the
+  // statement. Node then scans that file for its names.
+  const externalStarFiles = {
+    "/node_modules/ext/index.js": `exports.fromExt = 1;`,
+    "/node_modules/ext2/index.js": `exports.fromExt2 = 2;`,
+    "/names.mjs": logExportNames("./out.cjs"),
+  };
+  itBundled("cjs/NodeReadsExportNamesThroughExternalExportStar", {
+    files: {
+      "/entry.mjs": `export * from "ext"; export * from "ext2"; export const own = 1;`,
+    },
+    runtimeFiles: externalStarFiles,
+    external: ["ext", "ext2"],
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(
+        `0 && (module.exports = { own: null, ...require("ext"), ...require("ext2") });\n`,
+      );
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2", "own") },
+  });
+  for (const minify of [false, true]) {
+    itBundled(`cjs/NodeReadsExportNamesThroughExternalExportStarOnly${minify ? "_minify" : ""}`, {
+      files: {
+        "/entry.mjs": `export * from "ext"; export * from "ext2"; export default 5;`,
+      },
+      runtimeFiles: externalStarFiles,
+      external: ["ext", "ext2"],
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "node",
+      minifyWhitespace: minify,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.cjs")).toEndWith(
+          minify
+            ? `0&&(module.exports={...require("ext"),...require("ext2")});\n`
+            : `0 && (module.exports = { ...require("ext"), ...require("ext2") });\n`,
+        );
+      },
+      run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2") },
+    });
+  }
+  // The specifier is a JSON string too.
+  itBundled("cjs/ExportNamesStatementQuotesSpecifier", {
+    files: {
+      "/entry.mjs": `export * from 'we"ird'; export const own = 1;`,
+    },
+    external: ['we"ird'],
+    backend: "api",
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`0 && (module.exports = { own: null, ...require("we\\"ird") });\n`);
+    },
+  });
+
+  // The names that `export *` of a bundled CommonJS file adds are only known at
+  // run time. The statement names the rest.
+  itBundled("cjs/NodeReadsOwnExportNamesNextToBundledCommonJSExportStar", {
+    files: {
+      "/entry.mjs": `export * from "./dep.cjs"; export const own = 1;`,
+      "/dep.cjs": `exports.fromDep = 1;`,
+    },
+    runtimeFiles: {
+      "/names.mjs": logScannedNames("./out.cjs"),
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      const out = api.readFile("/out.cjs");
+      expect(out).toContain("__reExport(exports_entry, ");
+      expect(out).toEndWith(`0 && (module.exports = { own: null });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: `[["own"]]` },
+  });
+
+  // Node adds the names `default` and `module.exports` itself. Node 23.0 to 23.9
+  // aborts when the scan gives them that name.
+  itBundled("cjs/ExportNamesStatementLeavesOutModuleExports", {
+    files: {
+      "/entry.mjs": `export * from "./dep.mjs"; export const own = 1;`,
+      "/dep.mjs": `const P = 1; export { P as "module.exports", P as depName };`,
+    },
+    runtimeFiles: {
+      "/names.mjs": logScannedNames("./out.cjs"),
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`0 && (module.exports = { depName: null, own: null });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: `[["depName","own"]]` },
+  });
+
+  // No statement when there is nothing to name, and none for another target.
+  for (const [name, options] of Object.entries({
+    DefaultOnly: { files: { "/entry.mjs": `export default function f() { return 1; }` } },
+    ModuleExportsOnly: { files: { "/entry.mjs": `const f = 1; export default f; export { f as "module.exports" };` } },
+    NoExports: { files: { "/entry.mjs": `console.log("side effect");` } },
+    CommonJSEntry: { files: { "/entry.cjs": `exports.a = 1; module.exports.b = 2;` } },
+    TargetBrowser: { files: { "/entry.mjs": `export const a = 1;` }, target: "browser" },
+  } as const)) {
+    itBundled(`cjs/NoExportNamesStatement_${name}`, {
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "node",
+      ...options,
+      onAfterBundle(api) {
+        // Neither the `module.exports` form nor the `exports.name` one that a CommonJS entry point would get.
+        expect(api.readFile("/out.cjs")).not.toContain("0 && (");
+      },
+    });
+  }
+
+  // Node cannot load a chunk that has the `@bun-cjs` wrapper, so that chunk
+  // gets no statement. A chunk for Node without the wrapper gets one.
+  for (const [name, options] of Object.entries({
+    TargetBun: { target: "bun" },
+    BunHashbang: { target: "node", files: { "/entry.mjs": `#!/usr/bin/env bun\nexport const a = 1;` } },
+  } as const)) {
+    itBundled(`cjs/ExportNamesStatementOnlyWithoutBunWrapper_${name}`, {
+      files: { "/entry.mjs": `export const a = 1;` },
+      outfile: "/out.cjs",
+      format: "cjs",
+      ...options,
+      onAfterBundle(api) {
+        const out = api.readFile("/out.cjs");
+        expect(out).toContain("// @bun @bun-cjs");
+        expect(out).not.toContain("0 && (");
+      },
+    });
+  }
 });

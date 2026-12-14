@@ -3,27 +3,14 @@
 //! `bun_shell_parser` crate (no `bun_jsc` dependency). `Interpreter::parse`
 //! in `bun_runtime` consumes these via `bun_shell_parser::*`.
 
-#![allow(non_camel_case_types, non_snake_case, clippy::too_many_arguments)]
-
 use core::fmt;
-use std::io::Write as _;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
-use bun_core::{String as BunString, strings};
+use bun_core::{StackCheck, String as BunString, strings};
 
 // `strings::Cursor` aliased as `CodepointCursor` for readability.
 type CodepointCursor = strings::Cursor;
-
-/// Opaque stand-in for `bun_jsc::JSValue` — the parser only *stores* the
-/// jsobjs slice (never inspects it), so the lower-tier crate can stay
-/// JSC-free. `bun_jsc::JSValue` is `#[repr(transparent)] usize`, so callers
-/// in `bun_runtime` may safely reinterpret `&mut [JSValue]` ↔ `&mut [JSValueRaw]`
-/// via a typed pointer cast.
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct JSValueRaw(pub usize);
-type JSValue = JSValueRaw;
 
 bun_core::define_scoped_log!(log, SHELL, hidden);
 
@@ -39,6 +26,8 @@ pub enum ParseError {
     Unknown,
     #[error("Lex")]
     Lex,
+    #[error("NestingTooDeep")]
+    NestingTooDeep,
 }
 
 impl From<ParseError> for crate::Error {
@@ -49,6 +38,7 @@ impl From<ParseError> for crate::Error {
             ParseError::Unexpected => crate::Error::Unexpected,
             ParseError::Unknown => crate::Error::Unknown,
             ParseError::Lex => crate::Error::Lex,
+            ParseError::NestingTooDeep => crate::Error::NestingTooDeep,
         }
     }
 }
@@ -57,10 +47,6 @@ impl From<ParseError> for crate::Error {
 
 pub mod ast {
     use super::*;
-
-    // AST nodes hold `&'arena [T]` slices so the whole tree is
-    // `Clone`/`Copy`-able — required by `Atom::merge` and
-    // `SmolList::init_with_slice`.
 
     #[derive(Copy, Clone)]
     pub struct Script<'arena> {
@@ -120,10 +106,22 @@ pub mod ast {
     /// https://www.gnu.org/software/bash/manual/bash.html#Bash-Conditional-Expressions
     pub struct CondExpr<'arena> {
         pub op: CondExprOp,
-        pub args: CondExprArgList<'arena>,
+        pub args: CondExprArgs<'arena>,
     }
 
-    pub(crate) type CondExprArgList<'arena> = SmolList<Atom<'arena>, 2>;
+    pub enum CondExprArgs<'arena> {
+        Unary(Atom<'arena>),
+        Binary([Atom<'arena>; 2]),
+    }
+
+    impl<'arena> CondExprArgs<'arena> {
+        pub fn slice(&self) -> &[Atom<'arena>] {
+            match self {
+                CondExprArgs::Unary(arg) => core::slice::from_ref(arg),
+                CondExprArgs::Binary(args) => args,
+            }
+        }
+    }
 
     impl<'arena> CondExpr<'arena> {
         pub(crate) fn to_expr(
@@ -327,8 +325,8 @@ pub mod ast {
 
     /// TODO: If we know cond/then/elif/else is just a single command we don't need to store the stmt
     pub struct If<'arena> {
-        pub cond: SmolList<Stmt<'arena>, 1>,
-        pub then: SmolList<Stmt<'arena>, 1>,
+        pub cond: SmolList<'arena, Stmt<'arena>>,
+        pub then: SmolList<'arena, Stmt<'arena>>,
         /// From the spec:
         ///
         /// else_part        : Elif compound_list Then else_part
@@ -339,7 +337,7 @@ pub mod ast {
         /// - 1                                   => just else
         /// - 2n (n is # of elif/then branches)   => n elif/then branches
         /// - 2n + 1                              => n elif/then branches and an else branch
-        pub else_parts: SmolList<SmolList<Stmt<'arena>, 1>, 1>,
+        pub else_parts: SmolList<'arena, SmolList<'arena, Stmt<'arena>>>,
     }
 
     impl<'arena> If<'arena> {
@@ -501,11 +499,7 @@ pub mod ast {
             // `bun_shell_parser` is sys-tier-free so it cannot depend on
             // `bun_sys::O`; mirror those constants here. On POSIX `bun.O.*` is
             // `libc::O_*`. On Windows `bun.O.*` is the *Linux-shaped octal*
-            // values — NOT MSVCRT `_O_*` — because
-            // `bun_sys::open` → `sys_uv::open` → `uv::O::from_bun_o` bit-tests
-            // against those exact values. Using `libc::O_CREAT` (0x100) /
-            // `libc::O_APPEND` (0x8) on Windows silently dropped CREAT/APPEND
-            // through `from_bun_o`, so `> file` failed to create the target.
+            // values — NOT MSVCRT `_O_*`.
             #[cfg(not(windows))]
             const O_RDONLY: i32 = libc::O_RDONLY;
             #[cfg(not(windows))]
@@ -565,7 +559,6 @@ pub mod ast {
         JsBuf(JSBuf),
     }
 
-    #[derive(Clone)]
     pub enum Atom<'arena> {
         Simple(SimpleAtom<'arena>),
         Compound(CompoundAtom<'arena>),
@@ -589,58 +582,48 @@ pub mod ast {
                         || matches!(r, SA::BraceBegin | SA::BraceEnd);
                     let glob = matches!(l, SA::Asterisk | SA::DoubleAsterisk)
                         || matches!(r, SA::Asterisk | SA::DoubleAsterisk);
-                    return Ok(Atom::Compound(CompoundAtom {
+                    Ok(Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: brace,
                         glob_hint: glob,
-                    }));
+                    }))
                 }
-                _ => {}
+                (Atom::Compound(l), Atom::Compound(r)) => {
+                    let total = l.atoms.len() + r.atoms.len();
+                    let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
+                    atoms[..l.atoms.len()].clone_from_slice(l.atoms);
+                    atoms[l.atoms.len()..].clone_from_slice(r.atoms);
+                    Ok(Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
+                        glob_hint: l.glob_hint || r.glob_hint,
+                    }))
+                }
+                (Atom::Simple(l), Atom::Compound(r)) => {
+                    let atoms =
+                        bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
+                    atoms[0] = l.clone();
+                    atoms[1..].clone_from_slice(r.atoms);
+                    Ok(Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
+                            || r.brace_expansion_hint,
+                        glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
+                    }))
+                }
+                (Atom::Compound(l), Atom::Simple(r)) => {
+                    let atoms =
+                        bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
+                    atoms[..l.atoms.len()].clone_from_slice(l.atoms);
+                    atoms[l.atoms.len()] = r.clone();
+                    Ok(Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
+                            || l.brace_expansion_hint,
+                        glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
+                    }))
+                }
             }
-
-            if let (Atom::Compound(l), Atom::Compound(r)) = (&self, right) {
-                let total = l.atoms.len() + r.atoms.len();
-                let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
-                atoms[..l.atoms.len()].clone_from_slice(l.atoms);
-                atoms[l.atoms.len()..].clone_from_slice(r.atoms);
-                return Ok(Atom::Compound(CompoundAtom {
-                    atoms,
-                    brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
-                    glob_hint: l.glob_hint || r.glob_hint,
-                }));
-            }
-
-            if let Atom::Simple(l) = &self {
-                let Atom::Compound(r) = right else {
-                    unreachable!()
-                };
-                let atoms =
-                    bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
-                atoms[0] = l.clone();
-                atoms[1..].clone_from_slice(r.atoms);
-                return Ok(Atom::Compound(CompoundAtom {
-                    atoms,
-                    brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
-                        || r.brace_expansion_hint,
-                    glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
-                }));
-            }
-
-            let Atom::Compound(l) = &self else {
-                unreachable!()
-            };
-            let Atom::Simple(r) = right else {
-                unreachable!()
-            };
-            let atoms = bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
-            atoms[..l.atoms.len()].clone_from_slice(l.atoms);
-            atoms[l.atoms.len()] = r.clone();
-            Ok(Atom::Compound(CompoundAtom {
-                atoms,
-                brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
-                    || l.brace_expansion_hint,
-                glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
-            }))
         }
 
         pub fn atoms_len(&self) -> u32 {
@@ -698,7 +681,6 @@ pub mod ast {
         }
     }
 
-    #[derive(Copy, Clone)]
     pub struct CompoundAtom<'arena> {
         pub atoms: &'arena [SimpleAtom<'arena>],
         pub(crate) brace_expansion_hint: bool,
@@ -715,10 +697,11 @@ pub struct Parser<'bump> {
     /// refs). See `Lexer::js_string_ranges`.
     pub(crate) js_string_ranges: &'bump [TextRange],
     pub(crate) alloc: &'bump Bump,
-    pub(crate) jsobjs: &'bump mut [JSValue],
     pub(crate) current: u32,
     pub errors: bun_alloc::ArenaVec<'bump, ParserError<'bump>>,
     pub(crate) inside_subshell: Option<SubshellKind>,
+    /// `if`, subshell and command substitution all recurse through `parse_stmt`, which checks this.
+    stack_check: StackCheck,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -744,21 +727,17 @@ pub struct ParserError<'bump> {
 type ParseResult<T> = crate::Result<T>;
 
 impl<'bump> Parser<'bump> {
-    pub fn new(
-        bump: &'bump Bump,
-        lex_result: LexResult<'bump>,
-        jsobjs: &'bump mut [JSValue],
-    ) -> ParseResult<Parser<'bump>> {
-        Ok(Parser {
+    pub fn new(bump: &'bump Bump, lex_result: LexResult<'bump>) -> Parser<'bump> {
+        Parser {
             strpool: lex_result.strpool,
             tokens: lex_result.tokens,
             js_string_ranges: lex_result.js_string_ranges,
             alloc: bump,
-            jsobjs,
             current: 0,
             errors: bun_alloc::ArenaVec::new_in(bump),
             inside_subshell: None,
-        })
+            stack_check: StackCheck::init(),
+        }
     }
 
     /// __WARNING__:
@@ -772,12 +751,10 @@ impl<'bump> Parser<'bump> {
             tokens: self.tokens,
             js_string_ranges: self.js_string_ranges,
             alloc: self.alloc,
-            // reshaped for borrowck — move the
-            // exclusive borrow into the subparser and restore it in continue_from_subparser.
-            jsobjs: core::mem::take(&mut self.jsobjs),
             current: self.current,
             errors: core::mem::replace(&mut self.errors, bun_alloc::ArenaVec::new_in(self.alloc)),
             inside_subshell: Some(kind),
+            stack_check: self.stack_check,
         }
     }
 
@@ -791,7 +768,6 @@ impl<'bump> Parser<'bump> {
             &mut subparser.errors,
             bun_alloc::ArenaVec::new_in(self.alloc),
         );
-        self.jsobjs = core::mem::take(&mut subparser.jsobjs);
     }
 
     /// Main parse function
@@ -812,15 +788,9 @@ impl<'bump> Parser<'bump> {
             });
         }
 
-        while if self.inside_subshell.is_none() {
-            !self.r#match(TokenTag::Eof)
-        } else {
-            !self.match_any(&[
-                TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+        while match self.inside_subshell {
+            None => !self.r#match(TokenTag::Eof),
+            Some(kind) => !self.match_any(&[TokenTag::Eof, kind.closing_tok()]),
         } {
             self.skip_newlines();
             stmts.push(self.parse_stmt()?);
@@ -837,19 +807,21 @@ impl<'bump> Parser<'bump> {
     }
 
     pub(crate) fn parse_stmt(&mut self) -> ParseResult<ast::Stmt<'bump>> {
+        if !self.stack_check.is_safe_to_recurse() {
+            self.add_error(format_args!("Nesting depth exceeded"))?;
+            return Err(ParseError::NestingTooDeep.into());
+        }
+
         let mut exprs = bun_alloc::ArenaVec::new_in(self.alloc);
 
-        while if self.inside_subshell.is_none() {
-            !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
-        } else {
-            !self.match_any(&[
+        while match self.inside_subshell {
+            None => !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof]),
+            Some(kind) => !self.match_any(&[
                 TokenTag::Semicolon,
                 TokenTag::Newline,
                 TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+                kind.closing_tok(),
+            ]),
         } {
             let expr = self.parse_expr()?;
             if self.r#match(TokenTag::Ampersand) {
@@ -872,23 +844,19 @@ impl<'bump> Parser<'bump> {
 
     fn parse_binary(&mut self) -> ParseResult<ast::Expr<'bump>> {
         let mut left = self.parse_pipeline()?;
-        while self.match_any(&[TokenTag::DoubleAmpersand, TokenTag::DoublePipe]) {
-            let op: ast::BinaryOp = {
-                let previous = self.prev().tag();
-                match previous {
-                    TokenTag::DoubleAmpersand => ast::BinaryOp::And,
-                    TokenTag::DoublePipe => ast::BinaryOp::Or,
-                    _ => unreachable!(),
-                }
+        loop {
+            let op = match self.peek().tag() {
+                TokenTag::DoubleAmpersand => ast::BinaryOp::And,
+                TokenTag::DoublePipe => ast::BinaryOp::Or,
+                _ => return Ok(left),
             };
+            let _ = self.advance();
 
             let right = self.parse_pipeline()?;
 
             let binary = self.allocate(ast::Binary { op, left, right });
             left = ast::Expr::Binary(binary);
         }
-
-        Ok(left)
     }
 
     fn parse_pipeline(&mut self) -> ParseResult<ast::Expr<'bump>> {
@@ -1072,7 +1040,7 @@ impl<'bump> Parser<'bump> {
 
                         return Ok(ast::CondExpr {
                             op,
-                            args: ast::CondExprArgList::init_with(arg),
+                            args: ast::CondExprArgs::Unary(arg),
                         });
                     }
                 }
@@ -1101,22 +1069,19 @@ impl<'bump> Parser<'bump> {
         };
 
         // Operator must be a regular text token
-        if self.peek().tag() != TokenTag::Text {
+        let Token::Text(range) = self.peek() else {
             self.add_error(format_args!(
                 "Expected a conditional expression operator, but got: {}",
                 bstr::BStr::new(self.peek().as_human_readable(self.strpool))
             ))?;
             return Err(ParseError::Expected.into());
-        }
+        };
 
-        let op_tok = self.expect(TokenTag::Text);
+        let _ = self.advance();
         if !self.r#match(TokenTag::Delimit) {
             self.add_error(format_args!("Expected a single, simple word"))?;
             return Err(ParseError::Expected.into());
         }
-        let Token::Text(range) = op_tok else {
-            unreachable!()
-        };
         let txt = self.text(range);
 
         for &(name, op) in ast::CondExprOp::BINARY_OPS {
@@ -1151,7 +1116,7 @@ impl<'bump> Parser<'bump> {
 
                 return Ok(ast::CondExpr {
                     op,
-                    args: ast::CondExprArgList::init_with_slice(&[arg1, arg2], self.alloc),
+                    args: ast::CondExprArgs::Binary([arg1, arg2]),
                 });
             }
         }
@@ -1166,18 +1131,17 @@ impl<'bump> Parser<'bump> {
     fn parse_if_body(
         &mut self,
         until: &[IfClauseTok],
-    ) -> ParseResult<SmolList<ast::Stmt<'bump>, 1>> {
-        let mut ret: SmolList<ast::Stmt<'bump>, 1> = SmolList::zeroes();
-        while if self.inside_subshell.is_none() {
-            !self.peek_any_comptime_ifclausetok(until) && !self.peek_any_comptime(&[TokenTag::Eof])
-        } else {
-            !self.peek_any_ifclausetok(until)
-                && !self.peek_any(&[
-                    self.inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok(),
-                    TokenTag::Eof,
-                ])
+    ) -> ParseResult<SmolList<'bump, ast::Stmt<'bump>>> {
+        let mut ret: SmolList<'bump, ast::Stmt<'bump>> = SmolList::EMPTY;
+        while match self.inside_subshell {
+            None => {
+                !self.peek_any_comptime_ifclausetok(until)
+                    && !self.peek_any_comptime(&[TokenTag::Eof])
+            }
+            Some(kind) => {
+                !self.peek_any_ifclausetok(until)
+                    && !self.peek_any(&[kind.closing_tok(), TokenTag::Eof])
+            }
         } {
             self.skip_newlines();
             let stmt = self.parse_stmt()?;
@@ -1203,7 +1167,7 @@ impl<'bump> Parser<'bump> {
 
         let then = self.parse_if_body(&[IfClauseTok::Else, IfClauseTok::Elif, IfClauseTok::Fi])?;
 
-        let mut else_parts: SmolList<SmolList<ast::Stmt<'bump>, 1>, 1> = SmolList::zeroes();
+        let mut else_parts: SmolList<'bump, SmolList<'bump, ast::Stmt<'bump>>> = SmolList::EMPTY;
 
         let if_clause_tok = match IfClauseTok::from_tok(self, self.peek()) {
             Some(t) => t,
@@ -1290,7 +1254,7 @@ impl<'bump> Parser<'bump> {
                 Ok(ast::If {
                     cond,
                     then,
-                    else_parts: SmolList::zeroes(),
+                    else_parts: SmolList::EMPTY,
                 })
             }
         }
@@ -1298,17 +1262,16 @@ impl<'bump> Parser<'bump> {
 
     fn parse_simple_cmd(&mut self) -> ParseResult<ast::CmdOrAssigns<'bump>> {
         let mut assigns = bun_alloc::ArenaVec::new_in(self.alloc);
-        while if self.inside_subshell.is_none() {
-            !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
-        } else {
-            !self.check_any(&[
+        while match self.inside_subshell {
+            None => {
+                !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
+            }
+            Some(kind) => !self.check_any(&[
                 TokenTag::Semicolon,
                 TokenTag::Newline,
                 TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+                kind.closing_tok(),
+            ]),
         } {
             if let Some(assign) = self.parse_assign()? {
                 assigns.push(assign);
@@ -1340,8 +1303,8 @@ impl<'bump> Parser<'bump> {
             None => {
                 if assigns.is_empty() {
                     self.add_error(format_args!(
-                        "expected a command or assignment but got: \"{}\"",
-                        <&'static str>::from(self.peek().tag())
+                        "expected a command or assignment but got: {}",
+                        bstr::BStr::new(self.peek().as_human_readable(self.strpool))
                     ))?;
                     return Err(ParseError::Expected.into());
                 }
@@ -1365,37 +1328,25 @@ impl<'bump> Parser<'bump> {
     }
 
     fn parse_redirect(&mut self) -> ParseResult<ParsedRedirect<'bump>> {
-        let has_redirect = self.r#match(TokenTag::Redirect);
-        let redirect = if has_redirect {
-            let Token::Redirect(r) = self.prev() else {
-                unreachable!()
-            };
-            r
-        } else {
-            ast::RedirectFlags::default()
+        let Token::Redirect(redirect) = self.peek() else {
+            return Ok(ParsedRedirect {
+                flags: ast::RedirectFlags::default(),
+                redirect: None,
+            });
         };
-        let redirect_file: Option<ast::Redirect<'bump>> = 'redirect_file: {
-            if has_redirect {
-                if self.r#match(TokenTag::JSObjRef) {
-                    let Token::JSObjRef(obj_ref) = self.prev() else {
-                        unreachable!()
-                    };
-                    break 'redirect_file Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)));
+        let _ = self.advance();
+        let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
+            let _ = self.advance();
+            Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
+        } else {
+            match self.parse_atom()? {
+                Some(file) => Some(ast::Redirect::Atom(file)),
+                None if redirect.duplicate_out() => None,
+                None => {
+                    self.add_error(format_args!("Redirection with no file"))?;
+                    return Err(ParseError::Expected.into());
                 }
-
-                let file = match self.parse_atom()? {
-                    Some(f) => f,
-                    None => {
-                        if redirect.duplicate_out() {
-                            break 'redirect_file None;
-                        }
-                        self.add_error(format_args!("Redirection with no file"))?;
-                        return Err(ParseError::Expected.into());
-                    }
-                };
-                break 'redirect_file Some(ast::Redirect::Atom(file));
             }
-            None
         };
         // TODO check for multiple redirects and error
         Ok(ParsedRedirect {
@@ -1498,14 +1449,7 @@ impl<'bump> Parser<'bump> {
                     false
                 }
                 Token::Eof | Token::Semicolon | Token::Newline => false,
-                t => {
-                    !(self.inside_subshell.is_some()
-                        && self
-                            .inside_subshell
-                            .expect("infallible: checked is_some")
-                            .closing_tok()
-                            == t.tag())
-                }
+                t => !self.closes_subshell(t.tag()),
             } {
                 let next = self.peek_n(1);
                 let next_delimits = self.delimits(next);
@@ -1662,8 +1606,7 @@ impl<'bump> Parser<'bump> {
         }
 
         Ok(match atoms.len() {
-            0 => None,
-            1 => Some(ast::Atom::new_simple(atoms.into_iter().next().unwrap())),
+            0 | 1 => atoms.pop().map(ast::Atom::new_simple),
             _ => Some(ast::Atom::Compound(ast::CompoundAtom {
                 atoms: atoms.into_bump_slice(),
                 brace_expansion_hint: has_brace_open && has_brace_close && has_comma,
@@ -1703,13 +1646,12 @@ impl<'bump> Parser<'bump> {
     }
 
     fn is_at_end(&self) -> bool {
-        self.peek().tag() == TokenTag::Eof
-            || (self.inside_subshell.is_some()
-                && self
-                    .inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok()
-                    == self.peek().tag())
+        self.peek().tag() == TokenTag::Eof || self.closes_subshell(self.peek().tag())
+    }
+
+    fn closes_subshell(&self, tag: TokenTag) -> bool {
+        self.inside_subshell
+            .is_some_and(|kind| kind.closing_tok() == tag)
     }
 
     fn expect(&mut self, toktag: TokenTag) -> Token {
@@ -1736,12 +1678,7 @@ impl<'bump> Parser<'bump> {
             || tag == TokenTag::Semicolon
             || tag == TokenTag::Eof
             || tag == TokenTag::Newline
-            || (self.inside_subshell.is_some()
-                && tag
-                    == self
-                        .inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok())
+            || self.closes_subshell(tag)
     }
 
     fn expect_delimit(&mut self) -> Token {
@@ -1750,12 +1687,9 @@ impl<'bump> Parser<'bump> {
             || self.check(TokenTag::Semicolon)
             || self.check(TokenTag::Newline)
             || self.check(TokenTag::Eof)
-            || (self.inside_subshell.is_some()
-                && self.check(
-                    self.inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok(),
-                ))
+            || self
+                .inside_subshell
+                .is_some_and(|kind| self.check(kind.closing_tok()))
         {
             return self.advance();
         }
@@ -2083,28 +2017,28 @@ impl Token {
             Token::Comma => b"`,`",
             Token::BraceEnd => b"`}`",
             Token::CmdSubstBegin => b"`$(`",
-            Token::CmdSubstQuoted => b"CmdSubstQuoted",
+            Token::CmdSubstQuoted => b"`\"$(`",
             Token::CmdSubstEnd => b"`)`",
             Token::OpenParen => b"`(`",
-            Token::CloseParen => b"`)",
+            Token::CloseParen => b"`)`",
             Token::Var(r) => &strpool[r.start as usize..r.end as usize],
             Token::VarArgv(n) => VARARGV_STRINGS[n as usize],
             Token::Text(r) => &strpool[r.start as usize..r.end as usize],
             Token::SingleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::DoubleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
-            Token::JSObjRef(_) => b"JSObjRef",
+            Token::JSObjRef(_) => b"a JavaScript object",
             Token::DoubleBracketOpen => b"[[",
             Token::DoubleBracketClose => b"]]",
-            Token::Delimit => b"Delimit",
-            Token::Eof => b"EOF",
+            Token::Delimit => b"whitespace",
+            Token::Eof => b"the end of the script",
         }
     }
 }
 
 // ───────────────────────────── Lexer ─────────────────────────────
 
-pub type LexerAscii<'bump> = Lexer<'bump, { StringEncoding::Ascii }>;
-pub type LexerUnicode<'bump> = Lexer<'bump, { StringEncoding::Wtf8 }>;
+pub type LexerAscii<'bump, 'src> = Lexer<'bump, 'src, { StringEncoding::Ascii }>;
+pub type LexerUnicode<'bump, 'src> = Lexer<'bump, 'src, { StringEncoding::Wtf8 }>;
 
 #[derive(Clone, Copy)]
 pub struct LexResult<'bump> {
@@ -2178,15 +2112,15 @@ enum AddDelimiter {
 }
 
 #[derive(Clone, Copy)]
-struct BacktrackSnapshot<'bump, const ENCODING: StringEncoding> {
-    chars: ShellCharIter<'bump, ENCODING>,
+struct BacktrackSnapshot<'src, const ENCODING: StringEncoding> {
+    chars: ShellCharIter<'src, ENCODING>,
     j: u32,
     word_start: u32,
     delimit_quote: bool,
 }
 
-pub struct Lexer<'bump, const ENCODING: StringEncoding> {
-    pub(crate) chars: ShellCharIter<'bump, ENCODING>,
+pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
+    pub(crate) chars: ShellCharIter<'src, ENCODING>,
 
     /// Tell us the beginning of a "word", indexes into the string pool (`buf`)
     /// Anytime a word is added, this needs to be updated
@@ -2211,17 +2145,17 @@ pub struct Lexer<'bump, const ENCODING: StringEncoding> {
 
     /// Contains a list of strings we need to escape
     /// Not owned by this struct
-    pub(crate) string_refs: &'bump [BunString],
+    pub(crate) string_refs: &'src [BunString],
 
     /// Number of JS object references expected (for bounds validation)
     pub(crate) jsobjs_len: u32,
 }
 
-impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
+impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     pub fn new(
         bump: &'bump Bump,
-        src: &'bump [u8],
-        strings_to_escape: &'bump [BunString],
+        src: &'src [u8],
+        strings_to_escape: &'src [BunString],
         jsobjs_len: u32,
     ) -> Self {
         Self {
@@ -2304,8 +2238,8 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         self.delimit_quote = sublexer.delimit_quote;
     }
 
-    fn make_snapshot(&self) -> BacktrackSnapshot<'bump, ENCODING> {
-        // explicit `'bump` so the snapshot borrows the arena, not
+    fn make_snapshot(&self) -> BacktrackSnapshot<'src, ENCODING> {
+        // explicit `'src` so the snapshot borrows the source, not
         // `&self` — otherwise holding a snapshot would freeze the lexer.
         BacktrackSnapshot {
             chars: self.chars,
@@ -2315,7 +2249,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         }
     }
 
-    fn backtrack(&mut self, snap: &BacktrackSnapshot<'bump, ENCODING>) {
+    fn backtrack(&mut self, snap: &BacktrackSnapshot<'src, ENCODING>) {
         self.chars = snap.chars;
         self.j = snap.j;
         self.word_start = snap.word_start;
@@ -2339,7 +2273,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             // would do for any byte NOT in SPECIAL_CHARS_TABLE: append to
             // strpool and advance, with no state change.
             if ENCODING == StringEncoding::Ascii && self.chars.state == CharState::Normal {
-                let scan: Option<(&'bump [u8], usize, usize)> = match &self.chars.src {
+                let scan: Option<(&'src [u8], usize, usize)> = match &self.chars.src {
                     Src::Ascii(a) => {
                         let bytes = a.bytes;
                         let start = a.i;
@@ -2762,7 +2696,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             if next.escaped || next.char != u32::from(b'|') {
                                 self.tokens.push(Token::Pipe);
                             } else {
-                                self.eat().expect("unreachable");
+                                let _ = self.eat();
                                 self.tokens.push(Token::DoublePipe);
                             }
                             fell_through = true;
@@ -2821,7 +2755,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             } else if next.escaped || next.char != u32::from(b'&') {
                                 self.tokens.push(Token::Ampersand);
                             } else {
-                                self.eat().expect("unreachable");
+                                let _ = self.eat();
                                 self.tokens.push(Token::DoubleAmpersand);
                             }
                             fell_through = true;
@@ -2908,9 +2842,8 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             self.strpool.push(u8::try_from(char).expect("int cast"));
             self.j += 1;
         } else {
-            if char <= 0x7F {
-                // guarded by char <= 0x7F
-                self.strpool.push(u8::try_from(char).expect("int cast"));
+            if let Ok(ascii @ ..=0x7F) = u8::try_from(char) {
+                self.strpool.push(ascii);
                 self.j += 1;
                 return Ok(());
             } else {
@@ -3293,16 +3226,13 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                 match bytes[i] {
                     b'0'..=b'9' => {
                         if digit_buf_count as usize >= digit_buf.len() {
-                            let mut error_buf = Vec::new();
-                            write!(
-                                &mut error_buf,
+                            let error_buf = format!(
                                 "Invalid {} (number too high):  {}{}",
                                 name,
                                 bstr::BStr::new(&digit_buf[..digit_buf_count as usize]),
                                 bytes[i] as char
-                            )
-                            .unwrap();
-                            self.add_error(&error_buf);
+                            );
+                            self.add_error(error_buf.as_bytes());
                             return None;
                         }
                         digit_buf[digit_buf_count as usize] = bytes[i];
@@ -3314,17 +3244,14 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             }
 
             if digit_buf_count == 0 {
-                let mut e = Vec::new();
-                write!(&mut e, "Invalid {} (no idx)", name).expect("infallible: in-memory write");
-                self.add_error(&e);
+                let e = format!("Invalid {} (no idx)", name);
+                self.add_error(e.as_bytes());
                 return None;
             }
 
             if i >= bytes.len() || bytes[i] != LEX_JS_REF_TERMINATOR {
-                let mut e = Vec::new();
-                write!(&mut e, "Invalid {} (unterminated)", name)
-                    .expect("infallible: in-memory write");
-                self.add_error(&e);
+                let e = format!("Invalid {} (unterminated)", name);
+                self.add_error(e.as_bytes());
                 return None;
             }
             i += 1;
@@ -3333,9 +3260,8 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             {
                 Ok(n) => n,
                 Err(_) => {
-                    let mut e = Vec::new();
-                    write!(&mut e, "Invalid {} ref ", name).expect("infallible: in-memory write");
-                    self.add_error(&e);
+                    let e = format!("Invalid {} ref ", name);
+                    self.add_error(e.as_bytes());
                     return None;
                 }
             };
@@ -3355,7 +3281,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         None
     }
 
-    fn eat_js_string_ref(&mut self) -> Option<&'bump BunString> {
+    fn eat_js_string_ref(&mut self) -> Option<&'src BunString> {
         if let Some(idx) = self.eat_js_substitution_idx(
             LEX_JS_STRING_PREFIX,
             "JS string ref",
@@ -3368,7 +3294,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
 
     fn validate_js_string_ref_idx(&mut self, idx: usize) -> bool {
         if idx >= self.string_refs.len() {
-            self.add_error(b"Invalid JS string ref (out of bounds");
+            self.add_error(b"Invalid JS string ref (out of bounds)");
             return false;
         }
         true
@@ -3409,7 +3335,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                     }
                     c if (u32::from(b'0')..=u32::from(b'9')).contains(&c) => {
                         is_int = true;
-                        self.eat().unwrap();
+                        let _ = self.eat();
                         self.append_char_to_str_pool(char)?;
                         i += 1;
                         continue;
@@ -3450,7 +3376,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             || (u32::from(b'A')..=u32::from(b'Z')).contains(&c)
                             || c == u32::from(b'_') =>
                         {
-                            self.eat().expect("unreachable");
+                            let _ = self.eat();
                             self.append_char_to_str_pool(char)?;
                         }
                         _ => return Ok(TextRange { start, end: self.j }),
@@ -3728,7 +3654,7 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
             Src::Ascii(a) => a.index()?.char() as u32,
             Src::Unicode(u) => u.index()?.char,
         };
-        if char != u32::from(b'\\') || self.state == CharState::Single {
+        if char != u32::from(b'\\') {
             return Some(InputChar {
                 char,
                 escaped: false,
@@ -3768,8 +3694,12 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
                     }
                 }
             }
-            // We checked `self.state == .Single` above so this is impossible
-            CharState::Single => unreachable!(),
+            CharState::Single => {
+                return Some(InputChar {
+                    char,
+                    escaped: false,
+                });
+            }
         }
 
         Some(InputChar {
@@ -4017,7 +3947,7 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
                 i += 1;
                 break 'brk c as u32;
             }
-            // `utf16_codepoint` never sets `.fail`,
+            // `utf16_codepoint` never reports `failed()`,
             // so an `is_invalid` early-return would be dead; use the non-FFFD variant.
             let ret = strings::utf16_codepoint(&str[i..]);
             i += ret.len as usize;
@@ -4091,216 +4021,38 @@ pub fn is_if_clause_keyword_bunstr(bunstr: &BunString) -> bool {
 
 // ───────────────────────────── SmolList ─────────────────────────────
 
-/// `Allocator` routing `SmolList::Heap` through the parser arena. Must not outlive the arena.
-#[derive(Clone, Copy)]
-pub struct SmolListAlloc(core::ptr::NonNull<Bump>);
-
-// SAFETY: just a pointer to a `Send + Sync` `MimallocArena`.
-unsafe impl Send for SmolListAlloc {}
-// SAFETY: just a pointer to a `Send + Sync` `MimallocArena`.
-unsafe impl Sync for SmolListAlloc {}
-
-impl SmolListAlloc {
-    #[inline]
-    fn new(bump: &Bump) -> Self {
-        Self(core::ptr::NonNull::from(bump))
-    }
-    #[inline]
-    fn arena(&self) -> &Bump {
-        // SAFETY: the arena outlives `self`.
-        unsafe { self.0.as_ref() }
-    }
+/// A list that holds one item inline, and more than one in the arena.
+pub enum SmolList<'a, T> {
+    Inlined(Option<T>),
+    Heap(Vec<T, &'a Bump>),
 }
 
-// SAFETY: forwards every method to `&Bump`'s `Allocator` impl; clones hold the
-// same arena pointer, so blocks stay valid across clones until the arena drops.
-unsafe impl core::alloc::Allocator for SmolListAlloc {
-    #[inline]
-    fn allocate(
-        &self,
-        layout: core::alloc::Layout,
-    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        core::alloc::Allocator::allocate(&self.arena(), layout)
-    }
-    #[inline]
-    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
-        // SAFETY: caller upholds `deallocate`'s contract; `ptr`/`layout` came from this arena.
-        unsafe { core::alloc::Allocator::deallocate(&self.arena(), ptr, layout) }
-    }
-    #[inline]
-    unsafe fn grow(
-        &self,
-        ptr: core::ptr::NonNull<u8>,
-        old: core::alloc::Layout,
-        new: core::alloc::Layout,
-    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: caller upholds `grow`'s contract; `ptr`/`old` came from this arena.
-        unsafe { core::alloc::Allocator::grow(&self.arena(), ptr, old, new) }
-    }
-    #[inline]
-    unsafe fn shrink(
-        &self,
-        ptr: core::ptr::NonNull<u8>,
-        old: core::alloc::Layout,
-        new: core::alloc::Layout,
-    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: caller upholds `shrink`'s contract; `ptr`/`old` came from this arena.
-        unsafe { core::alloc::Allocator::shrink(&self.arena(), ptr, old, new) }
-    }
-}
+impl<'a, T> SmolList<'a, T> {
+    const EMPTY: Self = SmolList::Inlined(None);
 
-pub(crate) type SmolListHeap<T> = Vec<T, SmolListAlloc>;
-
-/// A list that can store its items inlined, and promote itself to an
-/// arena-backed heap list.
-pub enum SmolList<T, const INLINED_MAX: usize> {
-    Inlined(SmolListInlined<T, INLINED_MAX>),
-    Heap(SmolListHeap<T>),
-}
-
-pub struct SmolListInlined<T, const INLINED_MAX: usize> {
-    pub(crate) items: [core::mem::MaybeUninit<T>; INLINED_MAX],
-    pub(crate) len: u32,
-}
-
-impl<T, const INLINED_MAX: usize> Default for SmolListInlined<T, INLINED_MAX> {
-    fn default() -> Self {
-        Self {
-            // `MaybeUninit::uninit()` is `const fn`; an inline-const array
-            // repeat avoids the `assume_init`-on-array-of-MU trick.
-            items: [const { core::mem::MaybeUninit::uninit() }; INLINED_MAX],
-            len: 0,
-        }
-    }
-}
-
-impl<T, const INLINED_MAX: usize> SmolListInlined<T, INLINED_MAX> {
-    fn slice(&self) -> &[T] {
-        // SAFETY: first `len` elements are initialized
-        unsafe { core::slice::from_raw_parts(self.items.as_ptr().cast::<T>(), self.len as usize) }
-    }
-
-    fn slice_mut(&mut self) -> &mut [T] {
-        // SAFETY: first `self.len` elements are initialized; pointer is valid for `len` reads/writes.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.items.as_mut_ptr().cast::<T>(), self.len as usize)
-        }
-    }
-
-    fn promote(&mut self, n: usize, new: T, bump: &Bump) -> SmolListHeap<T> {
-        let mut list = Vec::with_capacity_in(n + 1, SmolListAlloc::new(bump));
-        for i in 0..INLINED_MAX {
-            // SAFETY: all INLINED_MAX slots are initialized when promote is called (len == INLINED_MAX)
-            let v = unsafe { self.items[i].assume_init_read() };
-            list.push(v);
-        }
-        self.len = 0;
-        list.push(new);
-        list
-    }
-}
-
-impl<T, const INLINED_MAX: usize> SmolList<T, INLINED_MAX> {
-    pub(crate) fn zeroes() -> Self {
-        SmolList::Inlined(SmolListInlined::default())
-    }
-
-    pub(crate) fn init_with(val: T) -> Self {
-        let mut inlined = SmolListInlined::<T, INLINED_MAX>::default();
-        inlined.items[0].write(val);
-        inlined.len = 1;
-        SmolList::Inlined(inlined)
-    }
-
-    pub(crate) fn init_with_slice(vals: &[T], bump: &Bump) -> Self
-    where
-        T: Clone,
-    {
-        debug_assert!(vals.len() <= u32::MAX as usize);
-        if vals.len() <= INLINED_MAX {
-            let mut inlined = SmolListInlined::<T, INLINED_MAX>::default();
-            for (i, v) in vals.iter().enumerate() {
-                inlined.items[i].write(v.clone());
-            }
-            inlined.len = u32::try_from(vals.len()).expect("int cast");
-            return SmolList::Inlined(inlined);
-        }
-        let mut heap = Vec::with_capacity_in(vals.len(), SmolListAlloc::new(bump));
-        heap.extend_from_slice(vals);
-        SmolList::Heap(heap)
-    }
-
-    // JSON serialization lives in `json_fmt.rs` (`write_stmt_smol` writes the
-    // slice as a JSON array).
-
-    #[inline]
-    pub fn len(&self) -> usize {
+    fn append(&mut self, new: T, bump: &'a Bump) {
         match self {
-            SmolList::Inlined(i) => i.len as usize,
-            SmolList::Heap(h) => h.len(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn slice(&self) -> &[T] {
-        match self {
-            SmolList::Inlined(i) => {
-                if i.len == 0 {
-                    return &[];
+            SmolList::Inlined(inlined) => match inlined.take() {
+                None => *inlined = Some(new),
+                Some(first) => {
+                    let mut heap = Vec::with_capacity_in(2, bump);
+                    heap.extend([first, new]);
+                    *self = SmolList::Heap(heap);
                 }
-                i.slice()
-            }
-            SmolList::Heap(h) => {
-                if h.is_empty() {
-                    return &[];
-                }
-                h.as_slice()
-            }
-        }
-    }
-
-    #[inline]
-    pub fn get_const(&self, idx: usize) -> &T {
-        &self.slice()[idx]
-    }
-
-    pub(crate) fn append(&mut self, new: T, bump: &Bump) {
-        match self {
-            SmolList::Inlined(inlined) => {
-                if inlined.len as usize == INLINED_MAX {
-                    let promoted = inlined.promote(INLINED_MAX, new, bump);
-                    *self = SmolList::Heap(promoted);
-                    return;
-                }
-                inlined.items[inlined.len as usize].write(new);
-                inlined.len += 1;
-            }
-            SmolList::Heap(heap) => {
-                heap.push(new);
-            }
+            },
+            SmolList::Heap(heap) => heap.push(new),
         }
     }
 }
 
-impl<T, const N: usize> core::ops::Index<usize> for SmolList<T, N> {
-    type Output = T;
-    #[inline]
-    fn index(&self, idx: usize) -> &T {
-        self.get_const(idx)
-    }
-}
+impl<T> core::ops::Deref for SmolList<'_, T> {
+    type Target = [T];
 
-impl<T, const N: usize> Drop for SmolList<T, N> {
-    fn drop(&mut self) {
-        // Heap: the Vec drops itself.
-        // Inlined: drop the initialized prefix so `T: Drop` elements are not
-        // leaked.
-        if let SmolList::Inlined(i) = self {
-            // SAFETY: `slice_mut` covers exactly the initialized prefix
-            // (first `len` elements); we are in `drop`, so nothing observes
-            // the elements afterwards.
-            unsafe { core::ptr::drop_in_place(i.slice_mut()) };
-            i.len = 0;
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            SmolList::Inlined(inlined) => inlined.as_slice(),
+            SmolList::Heap(heap) => heap,
         }
     }
 }

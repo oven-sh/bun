@@ -4,13 +4,11 @@
 
 #![warn(unused_must_use)]
 use bun_boringssl_sys as boring;
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_sha_hmac::hmac;
 
 use bun_sha_hmac::evp::Algorithm;
-
-/// Default expiration time for tokens (24 hours)
-pub const DEFAULT_EXPIRATION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Default HMAC algorithm used for token signing
 pub const DEFAULT_ALGORITHM: Algorithm = Algorithm::Sha256;
@@ -22,8 +20,7 @@ pub enum Error {
 }
 bun_core::impl_tag_error!(Error);
 
-/// Options for generating CSRF tokens. Defaults are noted on
-/// each field; callers must specify all fields.
+/// Options for generating CSRF tokens.
 pub struct GenerateOptions<'a> {
     /// Secret key to use for signing
     pub secret: &'a [u8],
@@ -31,15 +28,12 @@ pub struct GenerateOptions<'a> {
     /// means the token is not bound to any principal
     pub session_id: &'a [u8],
     /// How long the token should be valid (in milliseconds)
-    pub expires_in_ms: u64, // = DEFAULT_EXPIRATION_MS
-    /// Format to encode the token in
-    pub encoding: TokenFormat, // = .base64url
+    pub expires_in_ms: u64,
     /// Algorithm to use for signing
     pub algorithm: Algorithm, // = DEFAULT_ALGORITHM
 }
 
-/// Options for validating CSRF tokens. Defaults are noted on
-/// each field; callers must specify all fields.
+/// Options for validating CSRF tokens.
 pub struct VerifyOptions<'a> {
     /// The token to verify
     pub token: &'a [u8],
@@ -49,7 +43,7 @@ pub struct VerifyOptions<'a> {
     /// means the token is not bound to any principal
     pub session_id: &'a [u8],
     /// Maximum age of the token in milliseconds
-    pub max_age_ms: u64, // = DEFAULT_EXPIRATION_MS
+    pub max_age_ms: u64,
     /// Encoding to use for the token
     pub encoding: TokenFormat, // = .base64url
     /// Algorithm to use for signing
@@ -191,16 +185,12 @@ pub fn verify(options: &VerifyOptions<'_>) -> bool {
     // it could also be a handcrafted token that is invalid
 
     // Extract timestamp (first 8 bytes)
-    let timestamp = u64::from_be_bytes(decoded[0..8].try_into().expect("infallible: size matches"));
+    let timestamp = u64::from_be_bytes(bytes_at(decoded, 0));
 
     // Check if token has expired
     let current_time: u64 = bun_core::time::milli_timestamp() as u64; // @bitCast i64 -> u64
     // Extract expires_in (last 8 bytes)
-    let expires_in = u64::from_be_bytes(
-        decoded[24..32]
-            .try_into()
-            .expect("infallible: size matches"),
-    );
+    let expires_in = u64::from_be_bytes(bytes_at(decoded, 24));
     {
         // respect the token's expiration time
         if expires_in > 0 {

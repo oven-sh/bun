@@ -21,9 +21,11 @@
 //! `None`/`.Normal` rather than an error. EXIF is advisory; we never fail
 //! decode over it.
 
+use super::codecs::Mirror;
+
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Orientation {
+pub(crate) enum Orientation {
     Normal = 1,
     Flop = 2, // mirror horizontal
     Rotate180 = 3,
@@ -35,8 +37,7 @@ pub enum Orientation {
 }
 
 pub(crate) struct Transform {
-    pub(crate) flop: bool,
-    pub(crate) flip: bool,
+    pub(crate) mirror: Option<Mirror>,
     pub(crate) rotate: u16,
 }
 
@@ -45,46 +46,38 @@ impl Orientation {
     pub(crate) fn transform(self) -> Transform {
         match self {
             Orientation::Normal => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 0,
             },
             Orientation::Flop => Transform {
-                flop: true,
-                flip: false,
+                mirror: Some(Mirror::Horizontal),
                 rotate: 0,
             },
             Orientation::Rotate180 => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 180,
             },
             Orientation::Flip => Transform {
-                flop: false,
-                flip: true,
+                mirror: Some(Mirror::Vertical),
                 rotate: 0,
             },
             // 5 = transpose, 7 = transverse. With flop applied BEFORE a CW
             // rotate (Image.applyOrientation order), flop∘rot270 = transpose
             // and flop∘rot90 = transverse.
             Orientation::FlopRotate90 => Transform {
-                flop: true,
-                flip: false,
+                mirror: Some(Mirror::Horizontal),
                 rotate: 270,
             },
             Orientation::Rotate90 => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 90,
             },
             Orientation::FlopRotate270 => Transform {
-                flop: true,
-                flip: false,
+                mirror: Some(Mirror::Horizontal),
                 rotate: 90,
             },
             Orientation::Rotate270 => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 270,
             },
         }
@@ -102,7 +95,12 @@ pub(crate) fn read_jpeg(bytes: &[u8]) -> Orientation {
     let mut i: usize = 2;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xFF {
-            return Orientation::Normal;
+            // The decoder skips to the next 0xFF, so it accepts this junk too.
+            let Some(skip) = bun_core::strings::index_of_char_usize(&bytes[i..], 0xFF) else {
+                return Orientation::Normal;
+            };
+            i += skip;
+            continue;
         }
         let marker = bytes[i + 1];
         match marker {
@@ -111,7 +109,8 @@ pub(crate) fn read_jpeg(bytes: &[u8]) -> Orientation {
                 i += 1;
                 continue;
             }
-            0xD0..=0xD8 => {
+            // 0xFF00 is a stuffed zero, which next_marker() skips the same way.
+            0x00 | 0xD0..=0xD8 => {
                 i += 2;
                 continue;
             }

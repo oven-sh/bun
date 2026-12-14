@@ -209,18 +209,17 @@ impl HostedGitInfo {
     /// Initialize a HostedGitInfo from an extracted structure.
     /// Takes ownership of the extracted structure.
     fn move_from_extracted(
-        extracted: &mut ExtractResult,
+        extracted: ExtractResult,
         host_provider: HostProvider,
         default_representation: Representation,
     ) -> Self {
-        let moved = extracted.move_out();
         Self {
-            committish: extracted.committish.clone(),
-            project: extracted.project.clone(),
-            user: extracted.user.clone(),
+            committish: extracted.committish,
+            project: extracted.project,
+            user: extracted.user,
             host_provider,
             default_representation,
-            _memory_buffer: moved,
+            _memory_buffer: extracted._owned_buffer,
         }
     }
 
@@ -233,7 +232,7 @@ impl HostedGitInfo {
         //  - It aliases `git_url`, in which case it must not be freed.
         //  - It actually points to a new allocation, in which case it must be freed.
         // Modeled as a Cow-like local; Drop handles the owned case.
-        let git_url_owned: Option<Box<[u8]>>;
+        let git_url_owned: Box<[u8]>;
         let mut git_url_mut: &[u8] = git_url;
 
         if is_github_shorthand(git_url) {
@@ -243,13 +242,9 @@ impl HostedGitInfo {
             //
             // TODO(markovejnovic): Perhaps we can avoid this allocation...
             // This one seems quite easy to get rid of.
-            let concatenated = strings::concat(&[b"github:", git_url]);
-            git_url_owned = Some(concatenated);
-            git_url_mut = git_url_owned.as_deref().unwrap();
-        } else {
-            git_url_owned = None;
+            git_url_owned = strings::concat(&[b"github:", git_url]);
+            git_url_mut = &git_url_owned;
         }
-        let _ = &git_url_owned;
 
         let Ok(parsed) = parse_url(git_url_mut) else {
             return Ok(None);
@@ -267,11 +262,11 @@ impl HostedGitInfo {
 
         let is_shortcut = matches!(parsed.proto, UrlProtocol::WellFormed(p) if p.is_shortcut());
         if !is_shortcut {
-            let Some(mut extracted) = host_provider.extract(&parsed.url)? else {
+            let Some(extracted) = host_provider.extract(&parsed.url)? else {
                 return Ok(None);
             };
             return Ok(Some(HostedGitInfo::move_from_extracted(
-                &mut extracted,
+                extracted,
                 host_provider,
                 parsed.proto.default_representation(),
             )));
@@ -692,22 +687,15 @@ impl<'a> UrlProtocolPair<'a> {
 ///
 /// This mirrors the `correctProtocol` function in `hosted-git-info/parse-url.js`.
 fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
-    let mut first_colon_idx: i32 = -1;
-    if let Some(idx) = strings::index_of_char(npa_str, b':') {
-        first_colon_idx = i32::try_from(idx).expect("int cast");
-    }
+    let first_colon_idx = strings::index_of_char_usize(npa_str, b':');
+    let after_colon_idx = first_colon_idx.map_or(0, |idx| idx + 1);
 
-    // The cast here is safe -- first_colon_idx is guaranteed to be [-1, infty)
-    let proto_slice = &npa_str[0..usize::try_from(first_colon_idx + 1).expect("int cast")];
+    let proto_slice = &npa_str[0..after_colon_idx];
 
     if let Some(url_protocol) = WellDefinedProtocol::from_string_with_colon(proto_slice) {
         // We need to slice off the protocol from the string. Note there are two very annoying
         // cases -- one where the protocol string is foo://bar and one where it is foo:bar.
-        let post_colon = strings::substring(
-            npa_str,
-            Some(usize::try_from(first_colon_idx + 1).expect("int cast")),
-            None,
-        );
+        let post_colon = strings::substring(npa_str, Some(after_colon_idx), None);
 
         return UrlProtocolPair {
             url: UrlProtocolPairUrl::Unmanaged(if post_colon.starts_with(b"//") {
@@ -720,12 +708,12 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
     }
 
     // Now we search for the @ character to see if we have a user@host:path GIT+SSH style URL.
-    let first_at_idx = strings::index_of_char(npa_str, b'@');
+    let first_at_idx = strings::index_of_char_usize(npa_str, b'@');
     if let Some(at_idx) = first_at_idx {
         // We have an @ in the string
-        if first_colon_idx != -1 {
+        if let Some(colon_idx) = first_colon_idx {
             // We have a : in the string.
-            if i32::try_from(at_idx).expect("int cast") > first_colon_idx {
+            if at_idx > colon_idx {
                 // The @ is after the :, so we have something like user:pass@host which is a valid
                 // URL. and should be promoted to git_plus_ssh. It's guaranteed that the issue is
                 // not that we have proto://user@host:path because we would've caught that above.
@@ -778,7 +766,7 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
     // it.
     let maybe_dup_slash_idx = strings::index_of(npa_str, b"//");
     if let Some(dup_slash_idx) = maybe_dup_slash_idx {
-        if i32::try_from(dup_slash_idx).expect("int cast") == first_colon_idx + 1 {
+        if dup_slash_idx == after_colon_idx {
             return UrlProtocolPair {
                 url: UrlProtocolPairUrl::Unmanaged(strings::substring(
                     npa_str,
@@ -792,16 +780,14 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
 
     // Well, otherwise we have to split the original URL into two pieces,
     // right at the colon.
-    if first_colon_idx != -1 {
+    if first_colon_idx.is_some() {
         return UrlProtocolPair {
             url: UrlProtocolPairUrl::Unmanaged(strings::substring(
                 npa_str,
-                Some(usize::try_from(first_colon_idx + 1).expect("int cast")),
+                Some(after_colon_idx),
                 None,
             )),
-            protocol: UrlProtocol::Custom(
-                &npa_str[0..usize::try_from(first_colon_idx + 1).expect("int cast")],
-            ),
+            protocol: UrlProtocol::Custom(proto_slice),
         };
     }
 
@@ -818,25 +804,14 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
 pub(crate) fn correct_url<'a>(
     url_proto_pair: &UrlProtocolPair<'a>,
 ) -> Result<UrlProtocolPair<'a>, AllocError> {
-    let at_idx: isize = if let Some(idx) =
-        strings::last_index_before_char(url_proto_pair.url_slice(), b'@', b'#')
-    {
-        isize::try_from(idx).expect("int cast")
-    } else {
-        -1
-    };
+    let at_idx = strings::last_index_before_char(url_proto_pair.url_slice(), b'@', b'#');
+    let col_idx = strings::last_index_before_char(url_proto_pair.url_slice(), b':', b'#');
 
-    let col_idx: isize = if let Some(idx) =
-        strings::last_index_before_char(url_proto_pair.url_slice(), b':', b'#')
+    if let Some(colon) = col_idx
+        && col_idx > at_idx
     {
-        isize::try_from(idx).expect("int cast")
-    } else {
-        -1
-    };
-
-    if col_idx > at_idx {
         let mut duped: Box<[u8]> = Box::from(url_proto_pair.url_slice());
-        duped[usize::try_from(col_idx).expect("int cast")] = b'/';
+        duped[colon] = b'/';
 
         return Ok(UrlProtocolPair {
             url: UrlProtocolPairUrl::Managed(duped),
@@ -844,7 +819,7 @@ pub(crate) fn correct_url<'a>(
         });
     }
 
-    let protocol = if col_idx == -1 && matches!(url_proto_pair.protocol, UrlProtocol::Unknown) {
+    let protocol = if col_idx.is_none() && matches!(url_proto_pair.protocol, UrlProtocol::Unknown) {
         UrlProtocol::WellFormed(WellDefinedProtocol::GitPlusSsh)
     } else {
         url_proto_pair.protocol
@@ -914,7 +889,7 @@ impl HostProvider {
     ///
     /// The second parameter allows you to declare whether the given string includes the protocol:
     /// colon or not.
-    fn from_shortcut(shortcut_str: &[u8], with_colon: bool) -> Option<HostProvider> {
+    pub(crate) fn from_shortcut(shortcut_str: &[u8], with_colon: bool) -> Option<HostProvider> {
         for provider in Self::ALL {
             let shortcut_matches = if with_colon {
                 provider.shortcut() == shortcut_str
@@ -931,7 +906,7 @@ impl HostProvider {
     }
 
     /// Find the appropriate host provider by its domain (e.g. "github.com").
-    fn from_domain(domain_str: &[u8]) -> Option<HostProvider> {
+    pub(crate) fn from_domain(domain_str: &[u8]) -> Option<HostProvider> {
         Self::ALL
             .into_iter()
             .find(|&provider| provider.domain() == domain_str)
@@ -976,24 +951,7 @@ pub(crate) struct ExtractResult {
     pub(crate) user: Option<Range<usize>>,
     pub(crate) project: Range<usize>,
     pub(crate) committish: Option<Range<usize>>,
-    _owned_buffer: Option<Box<[u8]>>,
-}
-
-impl ExtractResult {
-    /// Return the buffer which owns this Result and the allocator responsible for
-    /// freeing it.
-    ///
-    /// Same semantics as C++ STL. Safe-to-deinit Result after this, not safe to
-    /// use it.
-    fn move_out(&mut self) -> Box<[u8]> {
-        let Some(buffer) = self._owned_buffer.take() else {
-            panic!(
-                "Cannot move an empty Result. This is a bug in Bun. Please \
-                 report this issue on GitHub."
-            );
-        };
-        buffer
-    }
+    _owned_buffer: Box<[u8]>,
 }
 
 /// Encapsulates all the various foramtters that different hosts may have. Usually this has
@@ -1006,6 +964,98 @@ pub(crate) mod formatters {
         use super::*;
 
         pub(crate) type Type = fn(url: &URL) -> Result<Option<ExtractResult>, HostedGitInfoError>;
+
+        /// Percent-decodes the parts into one owned buffer.
+        fn build_result(
+            user: Option<&[u8]>,
+            project: &[u8],
+            committish: Option<&[u8]>,
+        ) -> Result<ExtractResult, HostedGitInfoError> {
+            let mut sb = StringBuilder::default();
+            if let Some(u) = user {
+                sb.count(u);
+            }
+            sb.count(project);
+            if let Some(c) = committish {
+                sb.count(c);
+            }
+
+            sb.allocate()?;
+
+            let user_slice = match user {
+                Some(u) => Some(HostedGitInfo::decode_and_append(&mut sb, u)?),
+                None => None,
+            };
+            let project_slice = HostedGitInfo::decode_and_append(&mut sb, project)?;
+            let committish_slice = match committish {
+                Some(c) => Some(HostedGitInfo::decode_and_append(&mut sb, c)?),
+                None => None,
+            };
+
+            Ok(ExtractResult {
+                user: user_slice,
+                project: project_slice,
+                committish: committish_slice,
+                _owned_buffer: sb.move_to_slice(),
+            })
+        }
+
+        /// `/user/project[.git][/aux]` with the committish in the fragment.
+        fn user_project_committish(
+            url: &URL,
+            reject_aux: &[u8],
+            user_optional: bool,
+            error_as_none: bool,
+        ) -> Result<Option<ExtractResult>, HostedGitInfoError> {
+            let pathname_owned = url.pathname().to_owned_slice();
+            let pathname = strings::trim_prefix(&pathname_owned, b"/");
+
+            let mut iter = strings::split(pathname, b"/");
+            let Some(mut user_part) = iter.next() else {
+                return Ok(None);
+            };
+            let mut project_part = iter.next();
+
+            if iter.next() == Some(reject_aux) {
+                return Ok(None);
+            }
+
+            if user_optional && project_part.is_none_or(<[u8]>::is_empty) {
+                project_part = Some(user_part);
+                user_part = b"";
+            }
+            let Some(project_part) = project_part else {
+                return Ok(None);
+            };
+
+            let project = strings::trim_suffix(project_part, b".git");
+            if project.is_empty() {
+                return Ok(None);
+            }
+            let user: Option<&[u8]> = if user_part.is_empty() {
+                if !user_optional {
+                    return Ok(None);
+                }
+                None
+            } else {
+                Some(user_part)
+            };
+
+            let fragment_str = url.fragment_identifier();
+            let fragment_utf8 = fragment_str.to_utf8();
+            let fragment = fragment_utf8.slice();
+            let committish: Option<&[u8]> = if !fragment.is_empty() {
+                Some(fragment)
+            } else {
+                None
+            };
+
+            match build_result(user, project, committish) {
+                Ok(result) => Ok(Some(result)),
+                Err(_) if error_as_none => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
 
         pub(crate) fn github(url: &URL) -> Result<Option<ExtractResult>, HostedGitInfoError> {
             let pathname_owned = url.pathname().to_owned_slice();
@@ -1027,19 +1077,17 @@ pub(crate) mod formatters {
                 return Ok(None);
             }
 
-            // If the type part says something other than "tree", we're not looking at a
-            // github URL that we understand.
+            // Only `/tree/<committish>` is a github URL that we understand.
             if let Some(tp) = type_part {
                 if tp != b"tree" {
                     return Ok(None);
                 }
             }
 
-            // Hold the owned fragment here so the `committish` borrow stays
-            // valid until it's copied into the StringBuilder.
+            // Owns the fragment that `committish` borrows.
             let fragment_utf8;
             let committish: Option<&[u8]> = if type_part.is_none() {
-                fragment_utf8 = url.fragment_identifier().into_utf8();
+                fragment_utf8 = url.fragment_identifier().to_utf8();
                 let fragment = fragment_utf8.slice();
                 if !fragment.is_empty() {
                     Some(fragment)
@@ -1050,86 +1098,13 @@ pub(crate) mod formatters {
                 committish_part
             };
 
-            let mut sb = StringBuilder::default();
-            sb.count(user_part);
-            sb.count(project);
-            if let Some(c) = committish {
-                sb.count(c);
-            }
-
-            sb.allocate()?;
-
-            let user_slice = HostedGitInfo::decode_and_append(&mut sb, user_part)?;
-            let project_slice = HostedGitInfo::decode_and_append(&mut sb, project)?;
-            let committish_slice = match committish {
-                Some(c) => Some(HostedGitInfo::decode_and_append(&mut sb, c)?),
-                None => None,
-            };
-
-            Ok(Some(ExtractResult {
-                user: Some(user_slice),
-                project: project_slice,
-                committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
-            }))
+            Ok(Some(build_result(Some(user_part), project, committish)?))
         }
 
         pub(crate) fn bitbucket(url: &URL) -> Result<Option<ExtractResult>, HostedGitInfoError> {
-            let pathname_owned = url.pathname().to_owned_slice();
-            let pathname = strings::trim_prefix(&pathname_owned, b"/");
-
-            let mut iter = strings::split(pathname, b"/");
-            let Some(user_part) = iter.next() else {
-                return Ok(None);
-            };
-            let Some(project_part) = iter.next() else {
-                return Ok(None);
-            };
-            let aux = iter.next();
-
-            if let Some(a) = aux {
-                if a == b"get" {
-                    return Ok(None);
-                }
-            }
-
-            let project = strings::trim_suffix(project_part, b".git");
-
-            if user_part.is_empty() || project.is_empty() {
-                return Ok(None);
-            }
-
-            let fragment_str = url.fragment_identifier();
-            let fragment_utf8 = fragment_str.to_utf8();
-            let fragment = fragment_utf8.slice();
-            let committish: Option<&[u8]> = if !fragment.is_empty() {
-                Some(fragment)
-            } else {
-                None
-            };
-
-            let mut sb = StringBuilder::default();
-            sb.count(user_part);
-            sb.count(project);
-            if let Some(c) = committish {
-                sb.count(c);
-            }
-
-            sb.allocate()?;
-
-            let user_slice = HostedGitInfo::decode_and_append(&mut sb, user_part)?;
-            let project_slice = HostedGitInfo::decode_and_append(&mut sb, project)?;
-            let committish_slice = match committish {
-                Some(c) => Some(HostedGitInfo::decode_and_append(&mut sb, c)?),
-                None => None,
-            };
-
-            Ok(Some(ExtractResult {
-                user: Some(user_slice),
-                project: project_slice,
-                committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
-            }))
+            user_project_committish(
+                url, b"get", /* user_optional */ false, /* error_as_none */ false,
+            )
         }
 
         pub(crate) fn gitlab(url: &URL) -> Result<Option<ExtractResult>, HostedGitInfoError> {
@@ -1182,181 +1157,20 @@ pub(crate) mod formatters {
                 user: Some(user_slice),
                 project: project_slice,
                 committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
+                _owned_buffer: sb.move_to_slice(),
             }))
         }
 
         pub(crate) fn gist(url: &URL) -> Result<Option<ExtractResult>, HostedGitInfoError> {
-            let pathname_owned = url.pathname().to_owned_slice();
-            let pathname = strings::trim_prefix(&pathname_owned, b"/");
-
-            let mut iter = strings::split(pathname, b"/");
-            let Some(mut user_part) = iter.next() else {
-                return Ok(None);
-            };
-            let mut project_part = iter.next();
-            let aux = iter.next();
-
-            if let Some(a) = aux {
-                if a == b"raw" {
-                    return Ok(None);
-                }
-            }
-
-            if project_part.is_none() || project_part.unwrap().is_empty() {
-                project_part = Some(user_part);
-                user_part = b"";
-            }
-
-            let project = strings::trim_suffix(project_part.unwrap(), b".git");
-            let user: Option<&[u8]> = if !user_part.is_empty() {
-                Some(user_part)
-            } else {
-                None
-            };
-
-            if project.is_empty() {
-                return Ok(None);
-            }
-
-            let fragment_str = url.fragment_identifier();
-            let fragment_utf8 = fragment_str.to_utf8();
-            let fragment = fragment_utf8.slice();
-            let committish: Option<&[u8]> = if !fragment.is_empty() {
-                Some(fragment)
-            } else {
-                None
-            };
-
-            let mut sb = StringBuilder::default();
-            if let Some(u) = user {
-                sb.count(u);
-            }
-            sb.count(project);
-            if let Some(c) = committish {
-                sb.count(c);
-            }
-
-            let Ok(()) = sb.allocate() else {
-                return Ok(None);
-            };
-
-            let user_slice = match user {
-                Some(u) => {
-                    let Ok(r) = HostedGitInfo::decode_and_append(&mut sb, u) else {
-                        return Ok(None);
-                    };
-                    Some(r)
-                }
-                None => None,
-            };
-            let Ok(project_slice) = HostedGitInfo::decode_and_append(&mut sb, project) else {
-                return Ok(None);
-            };
-            let committish_slice = match committish {
-                Some(c) => {
-                    let Ok(r) = HostedGitInfo::decode_and_append(&mut sb, c) else {
-                        return Ok(None);
-                    };
-                    Some(r)
-                }
-                None => None,
-            };
-
-            Ok(Some(ExtractResult {
-                user: user_slice,
-                project: project_slice,
-                committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
-            }))
+            user_project_committish(
+                url, b"raw", /* user_optional */ true, /* error_as_none */ true,
+            )
         }
 
         pub(crate) fn sourcehut(url: &URL) -> Result<Option<ExtractResult>, HostedGitInfoError> {
-            let pathname_owned = url.pathname().to_owned_slice();
-            let pathname = strings::trim_prefix(&pathname_owned, b"/");
-
-            let mut iter = strings::split(pathname, b"/");
-            let Some(user_part) = iter.next() else {
-                return Ok(None);
-            };
-            let Some(project_part) = iter.next() else {
-                return Ok(None);
-            };
-            let aux = iter.next();
-
-            if let Some(a) = aux {
-                if a == b"archive" {
-                    return Ok(None);
-                }
-            }
-
-            let project = strings::trim_suffix(project_part, b".git");
-
-            if user_part.is_empty() || project.is_empty() {
-                return Ok(None);
-            }
-
-            let fragment_str = url.fragment_identifier();
-            let fragment_utf8 = fragment_str.to_utf8();
-            let fragment = fragment_utf8.slice();
-            let committish: Option<&[u8]> = if !fragment.is_empty() {
-                Some(fragment)
-            } else {
-                None
-            };
-
-            let mut sb = StringBuilder::default();
-            sb.count(user_part);
-            sb.count(project);
-            if let Some(c) = committish {
-                sb.count(c);
-            }
-
-            let Ok(()) = sb.allocate() else {
-                return Ok(None);
-            };
-
-            // Inline percent-decode rather than `decode_and_append`: this path
-            // returns None instead of erroring on decode failure.
-            let user_slice = 'blk: {
-                let start = sb.len;
-                let writable = sb.writable();
-                let Ok(decoded_len) = PercentEncoding::decode_into(writable, user_part) else {
-                    return Ok(None);
-                };
-                let decoded_len = decoded_len as usize;
-                sb.len += decoded_len;
-                break 'blk start..start + decoded_len;
-            };
-            let project_slice = 'blk: {
-                let start = sb.len;
-                let writable = sb.writable();
-                let Ok(decoded_len) = PercentEncoding::decode_into(writable, project) else {
-                    return Ok(None);
-                };
-                let decoded_len = decoded_len as usize;
-                sb.len += decoded_len;
-                break 'blk start..start + decoded_len;
-            };
-            let committish_slice = if let Some(c) = committish {
-                let start = sb.len;
-                let writable = sb.writable();
-                let Ok(decoded_len) = PercentEncoding::decode_into(writable, c) else {
-                    return Ok(None);
-                };
-                let decoded_len = decoded_len as usize;
-                sb.len += decoded_len;
-                Some(start..start + decoded_len)
-            } else {
-                None
-            };
-
-            Ok(Some(ExtractResult {
-                user: Some(user_slice),
-                project: project_slice,
-                committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
-            }))
+            user_project_committish(
+                url, b"archive", /* user_optional */ false, /* error_as_none */ true,
+            )
         }
     }
 }

@@ -1,10 +1,10 @@
 // Generates `json_byte_class.h` (nibble LUTs, Highway SIMD kernel) and `json_byte_class.rs` (the
 // derived 256-entry table, Rust scalar indexer): both come from this one table so they agree.
 
-import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Config } from "./config.ts";
-import { writeIfChanged } from "./fs.ts";
+import { assert } from "./error.ts";
+import type { Graph } from "./graph.ts";
 
 const STRUCTURAL = 0x07;
 const WHITESPACE = 0x18;
@@ -14,7 +14,12 @@ const CONTROL = 0x40;
 const LUT_LO = [0x50, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x60, 0x40, 0x48, 0x4c, 0x41, 0x42, 0x49, 0x40, 0x60];
 const LUT_HI = [0x48, 0x40, 0x32, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-const classOf = (b: number): number => LUT_LO[b & 0xf] & LUT_HI[b >> 4];
+const classOf = (b: number): number => {
+  const lo = LUT_LO[b & 0xf];
+  const hi = LUT_HI[b >> 4];
+  assert(lo !== undefined && hi !== undefined, `${b} is not a byte`);
+  return lo & hi;
+};
 
 function check() {
   const classesOf = (b: number): number[] => {
@@ -44,7 +49,7 @@ function check() {
   }
 }
 
-export function generateJsonByteClass(cfg: Config): { h: string; rs: string } {
+export function generateJsonByteClass(n: Graph, cfg: Pick<Config, "codegenDir">): { h: string; rs: string } {
   check();
 
   const banner = (comment: string) => [
@@ -77,7 +82,7 @@ export function generateJsonByteClass(cfg: Config): { h: string; rs: string } {
 
   const table: string[] = [];
   for (let row = 0; row < 256; row += 16) {
-    const cells = [];
+    const cells: string[] = [];
     for (let b = row; b < row + 16; b++) cells.push(hex(classOf(b)));
     table.push(`    ${cells.join(", ")},`);
   }
@@ -98,10 +103,8 @@ export function generateJsonByteClass(cfg: Config): { h: string; rs: string } {
     "",
   ].join("\n");
 
-  mkdirSync(cfg.codegenDir, { recursive: true });
-  const hPath = resolve(cfg.codegenDir, "json_byte_class.h");
-  const rsPath = resolve(cfg.codegenDir, "json_byte_class.rs");
-  writeIfChanged(hPath, h);
-  writeIfChanged(rsPath, rs);
-  return { h: hPath, rs: rsPath };
+  return {
+    h: n.file(resolve(cfg.codegenDir, "json_byte_class.h"), h),
+    rs: n.file(resolve(cfg.codegenDir, "json_byte_class.rs"), rs),
+  };
 }

@@ -30,7 +30,7 @@ describe("MessageEvent constructor", () => {
         lastEventId: "id",
         source: port1,
         ports: [port1],
-      }),
+      } as any),
     ).toMatchObject({
       type: "custom type",
       data: 123,
@@ -101,4 +101,15 @@ describe("MessageEvent constructor", () => {
       message: 'MessageEvent constructor: Expected eventInitDict.ports[0] ("{}") to be an instance of MessagePort.',
     });
   });
+});
+
+test("source and ports are the objects that were given, also after a collection", () => {
+  const events = Array.from({ length: 50 }, (_, tag) => {
+    const port = Object.assign(new MessageChannel().port1, { tag });
+    return new MessageEvent("message", { source: port, ports: [port] } as any);
+  });
+  Bun.gc(true);
+  const tags = events.map((_, tag) => tag);
+  expect(events.map(it => (it.source as any).tag)).toEqual(tags);
+  expect(events.map(it => (it.ports[0] as any).tag)).toEqual(tags);
 });

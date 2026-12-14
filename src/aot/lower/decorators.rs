@@ -8,7 +8,7 @@ use bun_sema::hir::{ClassSide, MemberId};
 use crate::ir::ValueId;
 
 pub(in crate::lower) use self::legacy::{
-    has_legacy_decorators, is_stored_ahead_of_static_initializers, move_decorated_fields,
+    NamesItself, find_where_class_names_itself, has_legacy_decorators, move_decorated_fields,
 };
 pub(in crate::lower) use self::plan::{InitializerLists, plan_decorations};
 

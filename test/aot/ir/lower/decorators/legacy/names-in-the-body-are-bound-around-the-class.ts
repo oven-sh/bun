@@ -10,8 +10,10 @@
 // CHECK-LABEL: function {{*}}name="read"
 // CHECK: = GetModuleVariable variable=[[outer]] @
 // CHECK: = GetModuleVariable variable=[[around]] @
+// CHECK-LABEL: function {{*}}name="C" {{*}}flags=[HasNewTarget, IsChecked]
 // CHECK-LABEL: function {{*}}name="m"
 // CHECK: = GetModuleVariable variable=[[outer]] @
+// CHECK-LABEL: function {{*}}name="E" {{*}}flags=[HasNewTarget, IsChecked, HasExplicitName]
 // CHECK-LABEL: function {{*}}name="m"
 // CHECK: = GetModuleVariable variable=[[inner]] @
 

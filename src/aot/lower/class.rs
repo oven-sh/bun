@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::FileLowering;
-use super::decorators::Decoration;
+use super::decorators::{Decoration, NamesItself};
 use super::member::PropertyName;
 use crate::ir::{LayoutId, PropertyKeyId, StringId, ValueId};
 
@@ -128,6 +128,7 @@ pub(in crate::lower) struct ClassPlan {
     pub(in crate::lower) injected_elements: Vec<ClassElement>,
     pub(in crate::lower) static_elements: Vec<ClassElement>,
     pub(in crate::lower) elements_behind_class: Vec<ClassElement>,
+    pub(in crate::lower) names_itself: NamesItself,
     pub(in crate::lower) decorations: Vec<Decoration>,
     pub(in crate::lower) instance_method_initializers: Option<u32>,
     pub(in crate::lower) initializer_list_count: u32,

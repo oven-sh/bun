@@ -5,7 +5,8 @@ use bun_sema::bind::decorator_metadata::{
 use bun_sema::bind::{Binding, Bound, Decl, ScopeId};
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    self, ClassId, ClassSide, ExprKind, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
+    self, ClassId, ClassSide, ExprKind, Flags, FnBody, FnId, MemberId, MemberKind, ModifierId,
+    PropKey, Span,
 };
 use smallvec::SmallVec;
 
@@ -54,22 +55,55 @@ pub(in crate::lower) fn has_legacy_decorators(hir: &hir::File<'_>, class: ClassI
         || members.any(|member| is_legacy_decorated_member(hir, member))
 }
 
-/// The transpiler writes `let C; C = class { static { C = this; } .. }` for a class that its decorators store when a
-/// static initializer names the class, or when a text given to `eval` in the class can. The binding is then undefined
-/// from the declaration on, and the class as it is written while the static initializers run.
-pub(in crate::lower) fn is_stored_ahead_of_static_initializers(
+/// Where the body of a class declaration names the class, if its decorators store the class. The transpiler writes such a
+/// class without a name of its own, so that its body reads what the decorators have stored:
+/// `let C = class {..}` for `InBody`, and `let C; C = class { static { C = this; } .. }` for `InStaticInitializer`.
+/// There `C` is undefined from the declaration on, and the class as it is written while the static initializers run.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(in crate::lower) enum NamesItself {
+    Nowhere,
+    InBody,
+    InStaticInitializer,
+}
+
+/// A text given to `eval` in the class counts as a name in each place.
+pub(in crate::lower) fn find_where_class_names_itself(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     plan: &ClassPlan,
     class: ClassId,
-) -> bool {
+) -> NamesItself {
+    let node = hir[class];
     let is_stored = plan.transform == ClassTransform::Legacy
-        && hir[class].name.is_some()
+        && node.name.is_some()
         && is_class_stored_by_legacy_decorators(hir, class);
     if !is_stored {
-        return false;
+        return NamesItself::Nowhere;
     }
-    let mut pending = Vec::new();
+    let class_scope = bound.class_scope[class.idx()];
+    let is_in_class = |mut scope: ScopeId| {
+        while scope != class_scope && scope.is_some() {
+            scope = bound.scopes[scope.idx()].parent;
+        }
+        scope.is_some()
+    };
+    let mut evals = bound.runtime.eval_scopes().iter();
+    let has_eval = evals.any(|(_, eval)| is_in_class(eval.scope));
+    let name = Binding::Symbol(bound.declared_symbol(Decl::Class(class)));
+    let names_class = |mut pending: Vec<TreeNode>| {
+        while let Some(node) = pending.pop() {
+            if let TreeNode::Expr(expression) = node
+                && matches!(hir[expression].kind, ExprKind::Ident(_))
+                && bound.binding(expression) == name
+            {
+                return true;
+            }
+            push_children(hir, node, &mut pending);
+        }
+        false
+    };
+
+    let mut in_static_initializers = Vec::new();
     for element in &plan.static_elements {
         let member = match *element {
             ClassElement::StaticBlock(member)
@@ -80,34 +114,44 @@ pub(in crate::lower) fn is_stored_ahead_of_static_initializers(
             | ClassElement::AssignedField { .. }
             | ClassElement::RunInitializers { .. } => continue,
         };
-        pending.extend(member.init.some().map(TreeNode::Expr));
-        pending.extend(member.func.some().map(TreeNode::Function));
+        in_static_initializers.extend(member.init.some().map(TreeNode::Expr));
+        in_static_initializers.extend(member.func.some().map(TreeNode::Function));
     }
-    if pending.is_empty() {
-        return false;
+    if !in_static_initializers.is_empty() && (has_eval || names_class(in_static_initializers)) {
+        return NamesItself::InStaticInitializer;
     }
-    let class_scope = bound.class_scope[class.idx()];
-    let is_in_class = |mut scope: ScopeId| {
-        while scope != class_scope && scope.is_some() {
-            scope = bound.scopes[scope.idx()].parent;
+
+    // The decorators of the members and of their parameters run behind the class, and so do the values of the static
+    // fields that the decorators move there.
+    let mut in_body = Vec::new();
+    in_body.extend(node.extends.some().map(TreeNode::Expr));
+    for member in node.members.iter() {
+        let is_behind_class = hir[member].flags.contains(Flags::STATIC)
+            && is_field_moved_by_legacy_decorators(hir, member);
+        let member = hir[member];
+        if let PropKey::Computed(key) = member.key {
+            in_body.push(TreeNode::Expr(key));
         }
-        scope.is_some()
-    };
-    let mut evals = bound.runtime.eval_scopes().iter();
-    if evals.any(|(_, eval)| is_in_class(eval.scope)) {
-        return true;
-    }
-    let name = Binding::Symbol(bound.declared_symbol(Decl::Class(class)));
-    while let Some(node) = pending.pop() {
-        if let TreeNode::Expr(expression) = node
-            && matches!(hir[expression].kind, ExprKind::Ident(_))
-            && bound.binding(expression) == name
-        {
-            return true;
+        if !is_behind_class {
+            in_body.extend(member.init.some().map(TreeNode::Expr));
         }
-        push_children(hir, node, &mut pending);
+        let Some(function) = member.func.some() else {
+            continue;
+        };
+        for parameter in hir[function].params.iter() {
+            in_body.push(TreeNode::Pattern(hir[parameter].pat));
+            in_body.extend(hir[parameter].default.some().map(TreeNode::Expr));
+        }
+        match hir[function].body {
+            FnBody::None => {}
+            FnBody::Block(statements) => in_body.extend(hir.ids(statements).map(TreeNode::Stmt)),
+            FnBody::Expr(expression) => in_body.push(TreeNode::Expr(expression)),
+        }
     }
-    false
+    match has_eval || names_class(in_body) {
+        true => NamesItself::InBody,
+        false => NamesItself::Nowhere,
+    }
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {

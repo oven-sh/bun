@@ -13,7 +13,7 @@ use super::{
     PrintedConstructor, PrintedForEachObject,
 };
 use crate::ir::ClassSlot;
-use crate::lower::decorators::{self, InitializerLists};
+use crate::lower::decorators::{self, InitializerLists, NamesItself};
 use crate::modules::KnownObjects;
 
 pub(in crate::lower) fn runtime_members(
@@ -378,6 +378,7 @@ pub(super) fn plan_class(
         injected_elements: Vec::new(),
         static_elements: Vec::new(),
         elements_behind_class: Vec::new(),
+        names_itself: NamesItself::Nowhere,
         decorations: Vec::new(),
         instance_method_initializers: None,
         initializer_list_count: 0,
@@ -393,6 +394,7 @@ pub(super) fn plan_class(
         ClassTransform::Legacy => {
             plan_elements(hir, bound, class, &no_lists, declares, &mut plan);
             decorators::move_decorated_fields(hir, &mut plan);
+            plan.names_itself = decorators::find_where_class_names_itself(hir, bound, &plan, class);
         }
         ClassTransform::Standard => {
             debug_assert_eq!(field_semantics, FieldSemantics::Define);

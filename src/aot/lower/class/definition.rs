@@ -7,7 +7,7 @@ use super::members::ClassHead;
 use super::{ClassEvaluation, ClassPlan, ClassTransform, constructor, fields, has_instance_brand};
 use crate::ir::generated::MethodKind;
 use crate::ir::{ClassSlot, StringId, ValueId};
-use crate::lower::decorators::{StandardDecorationResult, is_stored_ahead_of_static_initializers};
+use crate::lower::decorators::{NamesItself, StandardDecorationResult};
 use crate::lower::member::{GivenName, PropertyName};
 use crate::lower::{FileLowering, FunctionLowering, layouts, scope};
 
@@ -24,7 +24,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let binding = Binding::Symbol(self.file.bound.declared_symbol(Decl::Class(class)));
         let name = self.file.hir[class].name;
         if name.is_some() {
-            self.evaluate_class(class, None, Some((binding, name)));
+            let has_own_name = self.file.shows_own_class_name(class);
+            let given = (!has_own_name).then(|| self.file.name_given_by_binding(binding, name));
+            self.evaluate_class(class, given, Some((binding, name)));
             return;
         }
         let default_name = self.file.default_export_name().map(|name| {
@@ -98,8 +100,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         let inner = bound.inner_class_symbol(class).some();
         let scopes = self.enter_class_scopes(class);
-        let is_stored_early = is_stored_ahead_of_static_initializers(hir, bound, &plan, class);
-        let stored_early = outer.filter(|_| is_stored_early);
+        let stored_early = outer.filter(|_| plan.names_itself == NamesItself::InStaticInitializer);
         if let Some((binding, name)) = stored_early {
             let undefined = self.builder.undefined();
             scope::initialize_binding(self, binding, name, undefined);

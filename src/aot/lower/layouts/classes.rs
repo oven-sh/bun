@@ -28,6 +28,7 @@ use crate::ir::{
 };
 use crate::known_helpers::StateOwner;
 use crate::lower::class::ClassElement;
+use crate::lower::decorators::NamesItself;
 use crate::lower::module::LibraryFunctionForm;
 use crate::lower::positions::is_made_by_its_file;
 use crate::lower::{
@@ -69,7 +70,7 @@ impl FileLowering<'_, '_, '_, '_> {
             return false;
         }
         let ClassOwner::Expr(value) = self.bound.class_owner[class.idx()] else {
-            return true;
+            return self.class_plan(class).names_itself == NamesItself::Nowhere;
         };
         self.has_standard_class_decorators(class)
             || !self.leaves_out_own_name(value, self.class_binding(class))

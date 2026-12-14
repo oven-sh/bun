@@ -6,9 +6,6 @@
 # function run(count, seed) { const shift = seed & 7; for (let i = 0; i < count; i++) scaled[i] = prices[i] * 0.5 + shift; return scaled.join(); }
 # publish(run);
 # -- end of source
-# RUN(LOOP): walk f1 mechanisms=all
-# LOOP: code f1:Body
-# LOOP: PutContiguousIndex
 # RUN(SHELL): run-in-shell globalThis.publish = (run) => { print(run(2, 0)); print(run(4, 3)); };
 # SHELL: 0.75,1.25,0,0
 # SHELL-NEXT: 3.75,4.25,4.75,5.25

@@ -792,12 +792,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.end_of_statement();
             }
             StmtKind::Directive { expr, raw } => {
-                let is_plain = matches!(hir[expr].kind, ExprKind::String(text) if text == raw);
+                let literal = hir.skip_type_assertions(expr);
+                let is_plain = matches!(hir[literal].kind, ExprKind::String(text) if text == raw);
                 match is_plain {
-                    true => self.lowest(expr),
+                    true => self.lowest(literal),
                     // With an escape, it is not the directive that it would be without.
                     false => {
-                        let written = hir[expr].pos as usize..hir[expr].end as usize;
+                        let written = hir[literal].pos as usize..hir[literal].end as usize;
                         self.text.extend_from_slice(&hir.text[written]);
                     }
                 }

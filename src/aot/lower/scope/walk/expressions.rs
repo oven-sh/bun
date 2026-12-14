@@ -105,6 +105,14 @@ impl Walker<'_, '_> {
             }
             ExprKind::PrivateIdentifier(_) => self.record_private_name(expression, context),
             ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call) => {
+                let (file, modules) = (self.input.file, self.input.modules);
+                if matches!(self.hir[expression].kind, ExprKind::TaggedTemplate(_))
+                    && modules.has_template_objects_of_each_run(file)
+                {
+                    let slot = ScopeSlot::TemplateObject(expression);
+                    self.record_slot_use(context.function, self.file_scope, slot);
+                    self.record_slot_store(context, self.file_scope, slot);
+                }
                 self.visit_call(expression, call, context);
             }
             ExprKind::Unary { operand, .. } => self.push_operands_of_store([operand], context),

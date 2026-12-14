@@ -2,12 +2,10 @@
 
 //! Implements building a Bake application to production
 
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_paths::Path;
-use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use std::io::Write as _;
-use std::sync::OnceLock;
 
 use bstr::BStr;
 
@@ -68,16 +66,6 @@ fn side_name(s: bun_bundler::options::Side) -> &'static str {
     }
 }
 
-/// Process-lifetime backing storage for the dotenv singleton; `OnceLock` owns
-/// the allocation.
-struct DotenvSingleton {
-    loader: UnsafeCell<dotenv::Loader>,
-}
-// SAFETY: `build_command` runs single-threaded during CLI init; the singleton
-// is set exactly once before any reader exists.
-unsafe impl Sync for DotenvSingleton {}
-static DOTENV_SINGLETON: OnceLock<DotenvSingleton> = OnceLock::new();
-
 pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     bake::print_warning();
 
@@ -116,14 +104,9 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     };
     let vm = VirtualMachine::init_bake(ctx.log, vm_options)?;
 
-    vm.event_loop().ensure_waker();
     vm.preload.set(ctx.preloads.clone());
     vm.transpiler.with_mut(|b| {
-        // `BundleOptions.install` is `Option<NonNull<_>>`, so no
-        // lifetime-extension cast is needed.
-        let install_ptr = ctx.install.as_deref().map(NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         b.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
@@ -147,7 +130,6 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
     });
-    vm.event_loop().ensure_waker();
     match &ctx.debug.macros {
         MacroOptions::Disable => {
             vm.transpiler.with_mut(|t| t.options.no_macros = true);
@@ -182,12 +164,10 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     // releases the lock.
     let _api_lock = vm.jsc_vm().get_api_lock();
 
-    // Note: `PerThread` owns its data. Start with an empty placeholder so Drop
-    // (which detaches the C++-side per-thread pointer) runs in this frame's
-    // LIFO order — under the API lock.
-    let mut pt = PerThread::placeholder(vm);
+    // Lives in this frame so that it is still attached while an error is printed.
+    let mut pt = None;
 
-    match build_with_vm(ctx, &cwd, &mut pt) {
+    match build_with_vm(ctx, &cwd, vm, &mut pt) {
         Err(crate::Error::JSError) => {
             let err_value = vm.global().take_exception(jsc::JsError::Thrown);
             vm.print_error_like_object_to_console(err_value.to_error().unwrap_or(err_value));
@@ -226,13 +206,17 @@ fn write_sourcemap_to_disk(
     let without_prefix = bun_paths::without_leading_dot_slash(&file.dest_path);
 
     let mut key = Vec::with_capacity(6 + without_prefix.len());
-    write!(&mut key, "bake:/{}", BStr::new(without_prefix)).expect("infallible: in-memory write");
+    key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
     source_maps.put(&key, OutputFileIndex::init(source_map_index))?;
     Ok(())
 }
 
-fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<()> {
-    let vm = pt.vm;
+fn build_with_vm(
+    ctx: Context,
+    cwd: &[u8],
+    vm: &'static VirtualMachine,
+    pt: &mut Option<PerThread>,
+) -> crate::Result<()> {
     let global = vm.global();
     // allocator = bun.default_allocator — dropped per §Allocators
 
@@ -362,16 +346,9 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         .unwrap_or(false);
 
     // this is probably wrong
-    // Note: process-lifetime dotenv singleton owned via `OnceLock`
-    // (PORTING.md §Forbidden: no leaking).
-    let backing = DOTENV_SINGLETON.get_or_init(|| DotenvSingleton {
-        loader: UnsafeCell::new(dotenv::Loader::init()),
-    });
-    // SAFETY: single-threaded CLI init; `get_or_init` guarantees one-time
-    // setup and `backing` is never moved (static storage).
-    let loader = unsafe { &mut *backing.loader.get() };
+    let mut loader = Box::new(dotenv::Loader::init());
     loader.map.put(b"NODE_ENV", b"production")?;
-    dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
+    dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
     let init_transpiler = |renderer, bundler_options| {
@@ -665,14 +642,13 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                             );
 
                             let mut key = Vec::with_capacity(6 + without_prefix.len());
-                            write!(&mut key, "bake:/{}", BStr::new(without_prefix))
-                                .expect("infallible: in-memory write");
+                            key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
                             output_module_map.put(
                                 &key,
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
                             )?;
                         }
-                        OutputKind::Asset => {}
+                        OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
                         OutputKind::Sourcemap => {}
                         OutputKind::ModuleInfo
@@ -712,14 +688,14 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     }
 
-    *pt = PerThread::init(
-        pt.vm,
+    let pt = pt.insert(PerThread::init(
+        vm,
         entry_points,
         bundled_outputs_list,
         module_keys,
         &output_module_map,
         source_maps,
-    )?;
+    )?);
     pt.attach();
 
     // Static site generator
@@ -731,6 +707,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         JSValue::create_empty_array(global, router.types.len()).map_err(js_err)?;
 
     for (i, router_type) in router.types.iter().enumerate() {
+        let i = u32::try_from(i).expect("int cast");
         if let Some(client_file) = router_type.client_file {
             let str = BunString::create_format(format_args!(
                 "{}{}",
@@ -740,11 +717,11 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             .into_js(global)
             .map_err(js_err)?;
             client_entry_urls
-                .put_index(global, u32::try_from(i).expect("int cast"), str)
+                .put_index(global, i, str)
                 .map_err(js_err)?;
         } else {
             client_entry_urls
-                .put_index(global, u32::try_from(i).expect("int cast"), JSValue::NULL)
+                .put_index(global, i, JSValue::NULL)
                 .map_err(js_err)?;
         }
 
@@ -781,18 +758,10 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             JSValue::NULL
         };
         server_render_funcs
-            .put_index(
-                global,
-                u32::try_from(i).expect("int cast"),
-                server_render_func,
-            )
+            .put_index(global, i, server_render_func)
             .map_err(js_err)?;
         server_param_funcs
-            .put_index(
-                global,
-                u32::try_from(i).expect("int cast"),
-                server_param_func,
-            )
+            .put_index(global, i, server_param_func)
             .map_err(js_err)?;
     }
 
@@ -858,6 +827,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
 
     let mut params_buf: Vec<&[u8]> = Vec::new();
     for (nav_index, &route_index) in navigatable_routes.iter().enumerate() {
+        let nav_index = u32::try_from(nav_index).expect("int cast");
         let mut params_guard = scopeguard::guard(&mut params_buf, |b| b.clear());
         let params_buf = &mut **params_guard;
 
@@ -973,7 +943,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         route_patterns
             .put_index(
                 global,
-                u32::try_from(nav_index).expect("int cast"),
+                nav_index,
                 pattern_string.into_js(global).map_err(js_err)?,
             )
             .map_err(js_err)?;
@@ -983,24 +953,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             pt.input_file(main_file_route_index).abs_path(),
         ));
         route_source_files
-            .put_index(
-                global,
-                u32::try_from(nav_index).expect("int cast"),
-                src_path.into_js(global).map_err(js_err)?,
-            )
+            .put_index(global, nav_index, src_path.into_js(global).map_err(js_err)?)
             .map_err(js_err)?;
 
         route_nested_files
-            .put_index(
-                global,
-                u32::try_from(nav_index).expect("int cast"),
-                file_list,
-            )
+            .put_index(global, nav_index, file_list)
             .map_err(js_err)?;
         route_type_and_flags
             .put_index(
                 global,
-                u32::try_from(nav_index).expect("int cast"),
+                nav_index,
                 JSValue::js_number_from_int32(
                     TypeAndFlags::new(
                         route.r#type.get(),
@@ -1023,30 +985,22 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                 })
                 .map_err(js_err)?;
             route_param_info
-                .put_index(
-                    global,
-                    u32::try_from(nav_index).expect("int cast"),
-                    param_info_array,
-                )
+                .put_index(global, nav_index, param_info_array)
                 .map_err(js_err)?;
         } else {
             route_param_info
-                .put_index(
-                    global,
-                    u32::try_from(nav_index).expect("int cast"),
-                    JSValue::NULL,
-                )
+                .put_index(global, nav_index, JSValue::NULL)
                 .map_err(js_err)?;
         }
         route_style_references
-            .put_index(global, u32::try_from(nav_index).expect("int cast"), styles)
+            .put_index(global, nav_index, styles)
             .map_err(js_err)?;
     }
 
     let render_promise = BakeRenderRoutesForProdStatic(
         global,
         &StringView::from_bytes(&root_dir_path),
-        pt.all_server_files.as_ref().unwrap().get(),
+        pt.all_server_files.get(),
         server_render_funcs,
         server_param_funcs,
         client_entry_urls,

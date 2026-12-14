@@ -1,11 +1,11 @@
 use super::{ExportTables, Resolution};
-use crate::modules::ModuleRef;
 use crate::modules::commonjs_exports::{
     AliasTarget, ModuleEntries, NameEntry, is_listed_for_importers,
 };
 use crate::modules::graph;
 use crate::modules::interop::ModuleKind;
 use crate::modules::module_set::ModuleSet;
+use crate::modules::{KnownMarker, ModuleRef};
 use bun_sema::atom::{Atom, known};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::hir::FnId;
@@ -24,7 +24,6 @@ struct NameRow {
     module: u32,
     name: Atom,
     is_always_created: bool,
-    is_always_listed: bool,
     is_hidden: bool,
     copy: ImporterCopy,
     target: Option<Resolution>,
@@ -45,12 +44,10 @@ impl NameRow {
             entry.getter.is_some(),
             module.lists_only_enumerable_names && module.runs_in_place,
         );
-        let is_always_created = entry.created_at != u32::MAX;
         NameRow {
             module: number,
             name: entry.name,
-            is_always_created,
-            is_always_listed: is_listed && is_always_created,
+            is_always_created: entry.created_at != u32::MAX,
             is_hidden: !is_listed,
             copy: ImporterCopy::None,
             target: None,
@@ -154,7 +151,8 @@ impl CommonJsNames {
             return false;
         };
         let row = self.row(module, name);
-        entries.is_half || !entries.has_names || !row.is_some_and(|row| row.is_always_listed)
+        let is_always_listed = row.is_some_and(|row| row.is_always_created && !row.is_hidden);
+        entries.is_half || !entries.has_names || !is_always_listed
     }
 
     pub(in crate::modules) fn has_name_once_run(&self, module: ModuleRef, name: Atom) -> bool {
@@ -190,7 +188,8 @@ impl CommonJsNames {
 
     fn shows_member(&self, module: ModuleRef, name: Atom) -> bool {
         let entries = self.entries_of(module);
-        name != known::default || entries.is_some_and(|entries| entries.marker == Some(true))
+        name != known::default
+            || entries.is_some_and(|entries| entries.marker == Some(KnownMarker::Present))
     }
 
     pub(in crate::modules) fn names_of(&self, module: ModuleRef) -> Option<Vec<Atom>> {
@@ -249,8 +248,8 @@ impl Resolver<'_, '_> {
 
     fn find_source(&self, written: AliasTarget) -> Source {
         let (module, name) = match written {
-            AliasTarget::Binding(symbol) => return Source::Binding(symbol),
-            AliasTarget::Member { module, name } => (module, name),
+            AliasTarget::Binding { symbol, .. } => return Source::Binding(symbol),
+            AliasTarget::Member { module, name, .. } => (module, name),
         };
         if let Some(number) = self.names.number_of(module) {
             return Source::Name {
@@ -268,7 +267,7 @@ impl Resolver<'_, '_> {
             return Source::Unknown;
         }
         let resolved = self.tables.resolve(self.modules, file, name);
-        if resolved.required_name.is_some() {
+        if resolved.required_name().is_some() {
             return Source::Unknown;
         }
         match resolved.resolution {
@@ -298,7 +297,7 @@ impl Resolver<'_, '_> {
             return Vec::new();
         }
         let names = entries.names.iter();
-        let asked = names.filter_map(|entry| match self.find_source(entry.getter?.target) {
+        let asked = names.filter_map(|entry| match self.find_source(entry.getter?) {
             Source::Name { number, .. } => Some(number as u32),
             Source::Binding(_) | Source::Unknown => None,
         });
@@ -360,7 +359,7 @@ impl Resolver<'_, '_> {
             let Some(getter) = entry.getter else {
                 continue;
             };
-            let target = self.resolve(self.find_source(getter.target));
+            let target = self.resolve(self.find_source(getter));
             if target == Resolution::NotFound {
                 return false;
             }
@@ -370,7 +369,7 @@ impl Resolver<'_, '_> {
                 return false;
             }
             let is_told_from_copy = !is_found_by_import
-                || getter.is_seen_unfilled
+                || getter.is_seen_unfilled()
                 || self.can_be_told_from_copy(target);
             let is_copy_of_name =
                 !is_told_from_copy && matches!(target, Resolution::Synthetic { .. });
@@ -425,7 +424,6 @@ mod tests {
     use super::*;
     use crate::compile::testing::{default_settings, with_bind_input};
     use crate::modules::BindInput;
-    use crate::modules::commonjs_exports::Getter;
     use crate::modules::module_set::collect_modules;
     use crate::modules::requests::scan_files;
     use crate::modules::testing::{file_named, symbol_named};
@@ -488,16 +486,25 @@ mod tests {
 
     fn getter(name: Atom, target: AliasTarget) -> NameEntry {
         NameEntry {
-            getter: Some(Getter {
-                target,
-                is_seen_unfilled: false,
-            }),
+            getter: Some(target),
             ..variable(name)
         }
     }
 
     fn member(module: ModuleRef, name: Atom) -> AliasTarget {
-        AliasTarget::Member { module, name }
+        AliasTarget::Member {
+            module,
+            name,
+            needs_marker: false,
+            is_defined_in_front_of_load: false,
+        }
+    }
+
+    fn binding(symbol: Sym) -> AliasTarget {
+        AliasTarget::Binding {
+            symbol,
+            is_seen_unfilled: false,
+        }
     }
 
     fn entries_of(module: ModuleRef, names: Vec<NameEntry>) -> ModuleEntries {
@@ -511,7 +518,7 @@ mod tests {
             is_replaced_late: false,
             exports_ordinary_object: true,
             exports_function: false,
-            marker: Some(false),
+            marker: Some(KnownMarker::Absent),
             names,
         }
     }
@@ -640,8 +647,8 @@ mod tests {
             let names = fixture.resolve(vec![entries_of(
                 a,
                 vec![
-                    getter(fixed, AliasTarget::Binding(fixed_binding)),
-                    getter(changed, AliasTarget::Binding(changed_binding)),
+                    getter(fixed, binding(fixed_binding)),
+                    getter(changed, binding(changed_binding)),
                 ],
             )]);
             let variable_of = |binding: Sym| Some(Resolution::Variable(binding));
@@ -667,7 +674,7 @@ mod tests {
                     a,
                     vec![
                         unseen(getter(x, member(b, y))),
-                        unseen(getter(changed, AliasTarget::Binding(changed_binding))),
+                        unseen(getter(changed, binding(changed_binding))),
                     ],
                 ),
                 entries_of(b, vec![variable(y)]),

@@ -33,17 +33,20 @@ impl ReferencePass<'_, '_> {
                     }
                 }
                 ExprKind::ImportMeta => {
-                    self.has_import_meta = true;
+                    let import_meta = self.import_meta.get_or_insert_default();
                     if bound.parent_of_expr(e) != Parent::None {
-                        self.import_meta_may_be_modified |= may_modify_import_meta(hir, bound, e);
-                        self.writes_import_meta_path |= writes_import_meta_path(hir, bound, e);
+                        import_meta.may_be_modified |= may_modify_import_meta(hir, bound, e);
+                        import_meta.has_path_written |= writes_import_meta_path(hir, bound, e);
                     }
                 }
                 _ => {}
             }
         }
-        if self.import_meta_may_be_modified && !self.writes_import_meta_path {
-            self.writes_import_meta_path = may_write_path_under_alias(hir, bound);
+        if let Some(import_meta) = &mut self.import_meta
+            && import_meta.may_be_modified
+            && !import_meta.has_path_written
+        {
+            import_meta.has_path_written = may_write_path_under_alias(hir, bound);
         }
         for (index, stmt) in hir.stmts.iter().enumerate() {
             let (StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. }) = stmt.kind else {

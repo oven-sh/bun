@@ -1,5 +1,5 @@
 use bun_aot::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
 use bun_ptr::detach_lifetime;
@@ -13,7 +13,8 @@ use crate::BundleV2;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, PluginHook, Resolve, ResolveOwner,
+    ResolveValue,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -21,10 +22,17 @@ use crate::options::Target;
 const FILE_NAMESPACE: &[u8] = b"file";
 
 #[derive(Default)]
-struct WaiterState {
-    has_deferred: bool,
+enum Pending {
+    #[default]
+    Nothing,
     /// Of the thread that has lent the turn until it is woken.
-    sleeper: Option<CompletionHandle<'static>>,
+    Sleeper(CompletionHandle<'static>),
+    DeferNotice,
+}
+
+#[derive(Default)]
+struct WaiterState {
+    pending: Pending,
     answer: Option<Answer>,
 }
 
@@ -50,8 +58,8 @@ pub struct PluginWaiter {
 impl PluginWaiter {
     pub fn defer(&self) {
         let mut state = self.state.lock();
-        state.has_deferred = true;
         self.wake(&mut state);
+        state.pending = Pending::DeferNotice;
     }
 
     pub(crate) fn answer_load(&self, value: LoadValue) {
@@ -75,7 +83,8 @@ impl PluginWaiter {
     }
 
     fn wake(&self, state: &mut WaiterState) {
-        if let Some(sleeper) = state.sleeper.take() {
+        if let Pending::Sleeper(sleeper) = state.pending {
+            state.pending = Pending::Nothing;
             sleeper.turn.answer_sent();
         }
         self.changed.broadcast();
@@ -83,11 +92,11 @@ impl PluginWaiter {
 
     fn lend_turn<R>(&self, completion: CompletionHandle<'static>, wait: fn(&Self) -> R) -> R {
         let mut state = self.state.lock();
-        if state.answer.is_some() || state.has_deferred {
+        if state.answer.is_some() || matches!(state.pending, Pending::DeferNotice) {
             drop(state);
             return wait(self);
         }
-        state.sleeper = Some(completion);
+        state.pending = Pending::Sleeper(completion);
         drop(state);
         let result = completion.wait_for_plugins(|| wait(self));
         completion.turn.answer_taken();
@@ -100,7 +109,8 @@ impl PluginWaiter {
             if let Some(answer) = state.answer.take() {
                 return WakeReason::Answered(answer);
             }
-            if core::mem::take(&mut state.has_deferred) {
+            if let Pending::DeferNotice = state.pending {
+                state.pending = Pending::Nothing;
                 return WakeReason::Deferred;
             }
             self.changed.wait_guarded(&mut state);
@@ -267,7 +277,7 @@ impl PluginRequests {
             return is_matched;
         }
         let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, false);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnResolve);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -288,12 +298,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, true);
+            return self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, true);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)
@@ -468,7 +478,7 @@ fn loaded_from_value(
         LoadValue::Success(success) => Ok(Loaded::Source {
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
         LoadValue::Err(message) => {
@@ -531,7 +541,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File })
                 if &**contents == b"from file"
         )
     }
@@ -593,7 +603,7 @@ mod tests {
         assert_eq!(pool.all.len(), 1);
         // SAFETY: the pool is alive.
         let state = unsafe { second.as_ref() }.state.lock();
-        assert!(!state.has_deferred);
+        assert!(matches!(state.pending, Pending::Nothing));
         assert!(state.answer.is_none());
     }
 
@@ -684,7 +694,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true })
+            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin })
                 if &*contents == b"from plugin"
         ));
     }

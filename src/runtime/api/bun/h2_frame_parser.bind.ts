@@ -4,6 +4,11 @@ import * as table from "../../../codegen/builtins/lib.ts";
 const js = { capability: "js", throws: true } as const;
 const buffer = b.bytes({ from: ["buffer"], held: "handle" });
 
+export const H2PseudoHeader = b.enumeration(
+  { Authority: ":authority", Method: ":method", Path: ":path", Scheme: ":scheme", Status: ":status" },
+  { toJS: true },
+);
+
 /** What the session calls. Each gets the `context` of the options first. */
 export const H2Handlers = b.dictionary({
   streamStart: b.callable.optional,

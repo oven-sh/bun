@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use bun_alloc::Arena;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
-use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Log, S, Stmt};
+use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_glob::BunGlobWalker;
@@ -17,45 +17,6 @@ use bun_paths::{Path, from_portable, fs};
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::TransposeState;
-
-type ResolveAlias =
-    unsafe fn(*mut (), &Log, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
-
-/// Not a `link_interface!`: some test binaries link the parser without the resolver.
-#[derive(Clone, Copy)]
-pub struct ImportMetaGlobHost<'a> {
-    resolver: *mut (),
-    resolver_log: Option<&'a Log>,
-    resolve_alias: ResolveAlias,
-}
-
-impl<'a> ImportMetaGlobHost<'a> {
-    pub const WITHOUT_ALIASES: Self = Self {
-        resolver: std::ptr::null_mut(),
-        resolver_log: None,
-        resolve_alias: |_, _, _, _| None,
-    };
-
-    /// # Safety
-    /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
-    pub unsafe fn new(
-        resolver: *mut (),
-        resolver_log: &'a Log,
-        resolve_alias: ResolveAlias,
-    ) -> Self {
-        Self {
-            resolver,
-            resolver_log: Some(resolver_log),
-            resolve_alias,
-        }
-    }
-
-    fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        let log = self.resolver_log?;
-        // SAFETY: the contract of `new`.
-        unsafe { (self.resolve_alias)(self.resolver, log, importer_dir, glob) }
-    }
-}
 
 /// A call as the parser has expanded it. `bun build --compile --aot` reads the file into a tree of its own and writes the same object there.
 pub struct ExpandedImportMetaGlob {
@@ -167,11 +128,15 @@ struct Options<'a> {
 /// A pattern split at its first segment that has glob syntax.
 struct Pattern {
     negated: bool,
-    /// Absolute. Empty when `glob` matches against the whole path.
+    /// Absolute. Empty when `below` matches against the whole path.
     dir: Vec<u8>,
-    glob: Vec<u8>,
-    /// No segment has glob syntax, and `glob` is the file name.
-    is_name: bool,
+    below: Below,
+}
+
+enum Below {
+    Glob(Vec<u8>),
+    /// The file name, if no segment has glob syntax.
+    Name(Vec<u8>),
 }
 
 struct Expansion<'a> {
@@ -217,11 +182,17 @@ fn path_below<'p>(ancestor: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
 /// Vite leaves these unescaped in `query` keys and values, plus `=` in values.
 const QUERY_PUNCTUATION: &[u8] = b";,?:@$-_.!~*'()|`^";
 
-fn append_query_component(out: &mut Vec<u8>, text: &[u8], is_key: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryPart {
+    Value,
+    Key,
+}
+
+fn append_query_component(out: &mut Vec<u8>, text: &[u8], part: QueryPart) {
     for &byte in text {
         if byte.is_ascii_alphanumeric()
             || strings::contains_char(QUERY_PUNCTUATION, byte)
-            || (byte == b'=' && !is_key)
+            || (byte == b'=' && part == QueryPart::Value)
         {
             out.push(byte);
         } else if byte == b' ' {
@@ -349,8 +320,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names)?,
-                    glob: rest.to_vec(),
-                    is_name: false,
+                    below: Below::Glob(rest.to_vec()),
                 });
             }
             let name_start = names.len();
@@ -366,8 +336,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names[..name_start])?,
-                    glob: names[name_start..].to_vec(),
-                    is_name: true,
+                    below: Below::Name(names[name_start..].to_vec()),
                 });
             };
             names.push(b'/');
@@ -379,11 +348,13 @@ impl Pattern {
         let Some(path) = path_below(&self.dir, file) else {
             return false;
         };
-        if self.is_name {
-            return path == self.glob;
+        match &self.below {
+            Below::Name(name) => path == name,
+            Below::Glob(glob) => {
+                let path = with_posix_separators(path);
+                bun_glob::r#match(glob, strings::trim_leading_char(&path, b'/')).matches()
+            }
         }
-        let path = with_posix_separators(path);
-        bun_glob::r#match(&self.glob, strings::trim_leading_char(&path, b'/')).matches()
     }
 }
 
@@ -402,24 +373,29 @@ fn find_files(
         }
         shared_dir = Some(shared);
 
-        if pattern.is_name {
-            let file = Path::resolve(&[&pattern.dir, &pattern.glob]);
-            if let Ok(bun_sys::ExistsAtType::File) =
-                bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
-            {
-                files.push(file.to_vec());
+        let glob = match &pattern.below {
+            Below::Glob(glob) => glob,
+            Below::Name(name) => {
+                let file = Path::resolve(&[&pattern.dir, name]);
+                if let Ok(bun_sys::ExistsAtType::File) =
+                    bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
+                {
+                    files.push(file.to_vec());
+                }
+                continue;
             }
-            continue;
-        }
+        };
 
         let walked = BunGlobWalker::init_with_cwd(
-            &pattern.glob,
+            glob,
             &pattern.dir,
-            exhaustive,
-            true,
-            true,
-            false,
-            true,
+            bun_glob::walk::Options {
+                dot: exhaustive,
+                absolute: true,
+                follow_symlinks: true,
+                error_on_broken_symlinks: false,
+                only_files: true,
+            },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
         )
         .and_then(|walker| match walker {
@@ -539,7 +515,7 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: ImportMetaGlobHost<'_>,
+        mut host: Option<&mut (dyn crate::Host + '_)>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
@@ -610,14 +586,14 @@ impl<'a> Arguments<'a, '_> {
                     Some(Pattern {
                         negated,
                         dir: Vec::new(),
-                        glob: glob.to_vec(),
-                        is_name: false,
+                        below: Below::Glob(glob.to_vec()),
                     })
                 } else {
                     Pattern::new(negated, root, glob)
                 }
-            } else if let Some((dir, aliased)) =
-                host.resolve_alias(importer_dir.unwrap_or(root), glob)
+            } else if let Some(host) = &mut host
+                && let Some((dir, aliased)) =
+                    host.resolve_glob_alias(importer_dir.unwrap_or(root), glob)
             {
                 if strings::contains_char(&dir, 0) || strings::contains_char(&aliased, 0) {
                     return self.invalid(
@@ -878,11 +854,11 @@ impl<'a> Arguments<'a, '_> {
             if !out.is_empty() {
                 out.push(b'&');
             }
-            append_query_component(&mut out, name, true);
+            append_query_component(&mut out, name, QueryPart::Key);
             let text = text.slice(self.arena);
             if !text.is_empty() {
                 out.push(b'=');
-                append_query_component(&mut out, text, false);
+                append_query_component(&mut out, text, QueryPart::Value);
             }
         }
         Ok(self.arena.alloc_slice_copy(&out))
@@ -1021,7 +997,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     /// Must run before `call` is visited, because afterwards `import.meta["glob"]()` looks the same.
     pub(crate) fn is_import_meta_glob_call(&self, call: &E::Call) -> bool {
-        self.options.import_meta_glob.is_some()
+        self.options.expand_import_meta_glob
             && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
             && !self.is_revisit_for_substitution
             && !self.is_control_flow_dead
@@ -1066,13 +1042,15 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         arguments: &Result<Literals<'a>, Invalid<'a>>,
         only_keys: bool,
     ) {
-        let (ExprData::ECall(mut call), Some(host)) = (e.data, self.options.import_meta_glob)
-        else {
+        let ExprData::ECall(mut call) = e.data else {
             return;
         };
         // A define may have replaced the target.
         if !is_import_meta_glob(call.target) {
             return;
+        }
+        if let ExprData::EDot(glob) = call.target.data {
+            self.forget_import_meta(glob.target.loc);
         }
         let loc = e.loc;
         let is_bundling = self.options.bundle;
@@ -1082,7 +1060,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             arena: self.arena,
         };
         let expansion = match arguments {
-            Ok(literals) => finder.expand(literals, loc, host, is_bundling),
+            Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
             Err(invalid) => Err(*invalid),
         };
         record(loc, only_keys, &expansion);

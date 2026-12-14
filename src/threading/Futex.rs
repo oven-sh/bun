@@ -142,7 +142,7 @@ mod windows_impl {
         let timeout_value: windows::LARGE_INTEGER;
         let timeout_ptr: *const windows::LARGE_INTEGER = match timeout {
             Some(delay) => {
-                timeout_value = -windows::LARGE_INTEGER::try_from(delay / 100).unwrap();
+                timeout_value = -(delay / 100).cast_signed();
                 &timeout_value
             }
             None => core::ptr::null(),
@@ -247,8 +247,8 @@ mod linux_impl {
     ) -> Result<(), TimeoutError> {
         use bun_sys::linux;
         let ts = timeout.map(|timeout_ns| linux::timespec {
-            sec: <_>::try_from(timeout_ns / NS_PER_S).unwrap(),
-            nsec: <_>::try_from(timeout_ns % NS_PER_S).unwrap(),
+            sec: (timeout_ns / NS_PER_S).cast_signed(),
+            nsec: (timeout_ns % NS_PER_S).cast_signed(),
         });
         let rc = linux::futex_wait(ptr, expect, ts.as_ref());
 
@@ -309,8 +309,8 @@ mod freebsd_impl {
         if let Some(timeout_ns) = timeout {
             tm._flags = 0; // use relative time not UMTX_ABSTIME
             tm._clockid = libc::CLOCK_MONOTONIC as u32;
-            tm._timeout.tv_sec = <_>::try_from(timeout_ns / NS_PER_S).unwrap();
-            tm._timeout.tv_nsec = <_>::try_from(timeout_ns % NS_PER_S).unwrap();
+            tm._timeout.tv_sec = (timeout_ns / NS_PER_S).cast_signed();
+            tm._timeout.tv_nsec = (timeout_ns % NS_PER_S).cast_signed();
             tm_size = core::mem::size_of::<libc::_umtx_time>();
             tm_ptr = (&mut tm as *mut libc::_umtx_time).cast();
         }

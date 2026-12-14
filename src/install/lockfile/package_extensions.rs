@@ -14,7 +14,7 @@ use crate::dependency::{self, Behavior, TagExt as _, VersionTag};
 use crate::lockfile_real::override_selector::parse_package_segment;
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice};
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{Dependency, DependencyID, PackageID, PackageNameHash, invalid_package_id};
 
 #[derive(Default)]
@@ -55,6 +55,17 @@ pub(crate) enum Kind {
     Peer = 1,
     /// A peer the package declares, made optional.
     OptionalPeer = 2,
+}
+
+impl Kind {
+    /// The kind of a row that an extension adds.
+    fn of(behavior: Behavior) -> Kind {
+        if behavior.is_peer() {
+            Kind::Peer
+        } else {
+            Kind::Dependency
+        }
+    }
 }
 
 /// The keys of an entry in bun.lock.
@@ -310,16 +321,16 @@ impl PackageExtensions {
         );
     }
 
-    /// Returns the dependencies `packageExtensions` adds to a package, as `(name hash, is peer)`.
+    /// Returns the dependencies `packageExtensions` adds to a package.
     pub(crate) fn dependencies_added_to(
         &self,
         name_hash: PackageNameHash,
         version: semver::Version,
         buf: &[u8],
-    ) -> Vec<(PackageNameHash, bool)> {
+    ) -> Vec<(PackageNameHash, Kind)> {
         Wanted::of(&self.rules, name_hash, version, buf)
             .iter()
-            .map(|wanted| (wanted.edge.name_hash, wanted.behavior.is_peer()))
+            .map(|wanted| (wanted.edge.name_hash, Kind::of(wanted.behavior)))
             .collect()
     }
 
@@ -419,13 +430,13 @@ impl Lockfile {
         unresolved: &mut Vec<DependencyID>,
     ) -> Result<bool, AllocError> {
         let resolution = self.packages.items_resolution()[id as usize];
-        if resolution.tag != ResolutionTag::Npm {
+        let ResolutionKind::Npm(npm) = resolution.kind() else {
             return Ok(false);
-        }
+        };
         let mut wanted = Wanted::of(
             rules,
             self.packages.items_name_hash()[id as usize],
-            resolution.npm().version,
+            npm.version,
             self.buffers.string_bytes.as_slice(),
         );
         if wanted.is_empty() && applied.is_empty() {
@@ -436,13 +447,6 @@ impl Lockfile {
             return Ok(false);
         }
         let was = |name_hash, kind| applied.contains(&Applied(package, name_hash, kind));
-        let kind_of = |row: &Dependency| {
-            if row.behavior.is_peer() {
-                Kind::Peer
-            } else {
-                Kind::Dependency
-            }
-        };
 
         let slice = self.packages.items_dependencies()[id as usize];
         let (off, len) = (slice.off as usize, slice.len as usize);
@@ -459,7 +463,7 @@ impl Lockfile {
             if let Some(rule) = &mut rule {
                 rule.found = true;
             }
-            let kind = kind_of(&row);
+            let kind = Kind::of(row.behavior);
             if was(name_hash, kind) {
                 let Some(rule) = rule else {
                     changed = true;
@@ -497,7 +501,7 @@ impl Lockfile {
                 continue;
             }
             let row = self.package_extension_row(rule, log)?;
-            now.push(Applied(package, row.name_hash, kind_of(&row)));
+            now.push(Applied(package, row.name_hash, Kind::of(row.behavior)));
             rows.push((row, invalid_package_id));
             changed = true;
         }
@@ -549,19 +553,19 @@ impl Lockfile {
     }
 
     /// Used when migrating from pnpm-lock.yaml, which doesn't say which dependencies came from
-    /// `packageExtensions`. `added` lists the ones that the package's manifest doesn't declare, as
-    /// `(package, name hash, is peer)`. Each one gets the extension's range, keeps its resolved
-    /// version, and is recorded as added by an extension.
+    /// `packageExtensions`. `added` lists the ones that the package's manifest doesn't declare. Each
+    /// one gets the extension's range, keeps its resolved version, and is recorded as added by an
+    /// extension.
     #[cold]
     #[inline(never)]
     pub(crate) fn record_migrated_package_extensions(
         &mut self,
         log: &bun_ast::Log,
-        added: &[(PackageID, PackageNameHash, bool)],
+        added: &[(PackageID, PackageNameHash, Kind)],
     ) -> Result<(), AllocError> {
         let rules = core::mem::take(&mut self.package_extensions.rules);
-        let result = added.iter().try_for_each(|&(id, name_hash, is_peer)| {
-            self.record_migrated_package_extension(&rules, log, id, name_hash, is_peer)
+        let result = added.iter().try_for_each(|&(id, name_hash, kind)| {
+            self.record_migrated_package_extension(&rules, log, id, name_hash, kind)
         });
         self.package_extensions.rules = rules;
         result
@@ -573,7 +577,7 @@ impl Lockfile {
         log: &bun_ast::Log,
         id: PackageID,
         name_hash: PackageNameHash,
-        is_peer: bool,
+        kind: Kind,
     ) -> Result<(), AllocError> {
         let wanted = Wanted::of(
             rules,
@@ -584,11 +588,11 @@ impl Lockfile {
         let slice = self.packages.items_dependencies()[id as usize];
         let at = (slice.off as usize..(slice.off + slice.len) as usize).find(|&at| {
             let row = &self.buffers.dependencies[at];
-            row.name_hash == name_hash && row.behavior.is_peer() == is_peer
+            row.name_hash == name_hash && Kind::of(row.behavior) == kind
         });
-        let wanted = wanted.iter().find(|wanted| {
-            wanted.edge.name_hash == name_hash && wanted.behavior.is_peer() == is_peer
-        });
+        let wanted = wanted
+            .iter()
+            .find(|wanted| wanted.edge.name_hash == name_hash && Kind::of(wanted.behavior) == kind);
         let (Some(wanted), Some(at)) = (wanted, at) else {
             return Ok(());
         };
@@ -599,19 +603,16 @@ impl Lockfile {
             (self.packages.items_resolution()).get(self.buffers.resolutions[at] as usize);
         let is_in_range = version.try_npm().is_some_and(|range| {
             resolved.is_none_or(|resolved| {
-                resolved.tag == ResolutionTag::Npm
-                    && (range.version).satisfies(resolved.npm().version, buf, buf)
+                let ResolutionKind::Npm(npm) = resolved.kind() else {
+                    return false;
+                };
+                (range.version).satisfies(npm.version, buf, buf)
             })
         });
-        if !is_in_range || (resolved.is_none() && !is_peer) {
+        if !is_in_range || (resolved.is_none() && kind == Kind::Dependency) {
             return Ok(());
         }
         self.buffers.dependencies[at].version = version;
-        let kind = if is_peer {
-            Kind::Peer
-        } else {
-            Kind::Dependency
-        };
         let package = self.package_extension_key(id);
         self.package_extensions
             .record(Applied(package, name_hash, kind));

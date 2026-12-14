@@ -13,19 +13,44 @@
   "src/jsc/Debugger.rs": {
     "thread spawn": 1
   },
+  "src/jsc/JSArrayBuffer.rs": {
+    "unsafe impl Send": [
+      "ArrayBufferContents"
+    ],
+    "unsafe impl Sync": [
+      "ArrayBufferContents"
+    ]
+  },
   "src/jsc/JSSecrets.rs": {
     "unsafe impl Send": [
       "SecretsOptions"
     ]
   },
   "src/jsc/NodeCompileCache.rs": {
-    "thread spawn": 1,
+    "thread spawn": 1
+  },
+  "src/jsc/ProcessEnv.rs": {
     "unsafe impl Send": [
-      "AlignedBlob"
+      "SharedEnvStore"
     ]
   },
   "src/jsc/RuntimeTranspilerStore.rs": {
     "WorkPool::schedule*": 1
+  },
+  "src/jsc/WebAssembly.rs": {
+    "unsafe impl Send": [
+      "SharedWasmMemory",
+      "WasmModule"
+    ],
+    "unsafe impl Sync": [
+      "SharedWasmMemory",
+      "WasmModule"
+    ]
+  },
+  "src/jsc/compiled_program.rs": {
+    "unsafe impl Send": [
+      "ReservedPages"
+    ]
   },
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
@@ -36,18 +61,23 @@
     ]
   },
   "src/jsc/web_worker.rs": {
-    "thread spawn": 1,
-    "unsafe impl Send": [
-      "OwnedByThread"
+    "thread spawn": 1
+  },
+  "src/jsc/webcore/BroadcastChannel.rs": {
+    "VmBound<": [
+      "Cell"
+    ]
+  },
+  "src/jsc/webcore/message_pipe.rs": {
+    "VmBound<": [
+      "Weak"
     ]
   },
   "src/jsc/webcore_types.rs": {
     "unsafe impl Send": [
-      "Blob",
       "Store"
     ],
     "unsafe impl Sync": [
-      "Blob",
       "Store"
     ]
   },
@@ -62,13 +92,14 @@
   "src/runtime/api/bundle_thread.rs": {
     "thread spawn": 1
   },
-  "src/runtime/bake/production/mod.rs": {
-    "unsafe impl Sync": [
-      "DotenvSingleton"
-    ]
-  },
   "src/runtime/cli/check_command.rs": {
     "thread spawn": 1
+  },
+  "src/runtime/cli/content_mapper_process.rs": {
+    "thread spawn": 1,
+    "unsafe impl Send": [
+      "LoopToWake"
+    ]
   },
   "src/runtime/cli/fuzzilli_compile_loop.rs": {
     "thread spawn": 1
@@ -135,11 +166,11 @@
   "src/runtime/node/fs_events.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [
-      "CoreFoundation"
+      "CoreFoundation",
+      "StartedStream"
     ],
     "unsafe impl Sync": [
-      "CoreFoundation",
-      "FSEventsLoop"
+      "CoreFoundation"
     ]
   },
   "src/runtime/node/memory_pressure.rs": {
@@ -157,11 +188,8 @@
     ],
     "owned_task!": [
       "CpSingleTask",
+      "CpSingleTask",
       "ReaddirSubtask"
-    ],
-    "unsafe impl Send": [
-      "AsyncFSTask<R, A, F>",
-      "AsyncReaddirRecursiveTask"
     ]
   },
   "src/runtime/node/node_fs_stat_watcher.rs": {
@@ -211,8 +239,8 @@
   "src/runtime/webcore/fetch/FetchTasklet.rs": {
     "HTTPThread::schedule": 1
   },
-  "src/runtime/webcore/s3/client.rs": {
-    "HTTPThread::schedule": 2
+  "src/runtime/webcore/s3/download_stream.rs": {
+    "HTTPThread::schedule": 1
   },
   "src/runtime/webcore/s3/simple_request.rs": {
     "HTTPThread::schedule": 1

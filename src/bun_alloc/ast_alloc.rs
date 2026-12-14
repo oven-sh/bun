@@ -68,18 +68,14 @@ pub struct AstAllocState {
 }
 
 impl AstAllocState {
-    /// Allocate a clean state without materialising 16 KB on the stack.
+    /// Release builds without ASAN initialize the allocation in place. Debug and ASAN builds copy the value from the stack.
     fn new_boxed() -> Box<Self> {
-        let mut boxed = Box::<Self>::new_uninit();
-        let p = boxed.as_mut_ptr();
-        // SAFETY: the header fields are written before `assume_init`;
-        // `bump_chunk` is `MaybeUninit` and may stay uninitialised.
-        unsafe {
-            (&raw mut (*p).bump_cursor).write(0);
-            (&raw mut (*p).spill).write(None);
-            (&raw mut (*p).owned_spill).write(None);
-            boxed.assume_init()
-        }
+        Box::new(Self {
+            bump_cursor: 0,
+            spill: None,
+            owned_spill: None,
+            bump_chunk: [MaybeUninit::uninit(); BUMP_CHUNK],
+        })
     }
 
     /// Bulk-free everything allocated through this state. Any pointer
@@ -110,29 +106,11 @@ impl AstAllocState {
     fn bump_alloc(&mut self, size: usize, align: usize) -> Option<*mut u8> {
         debug_assert!(size != 0 && size <= BUMP_MAX && align.is_power_of_two());
         debug_assert!(align <= mimalloc::MI_MAX_ALIGN_SIZE);
-        debug_assert!(self.bump_cursor <= BUMP_CHUNK);
-        // SAFETY: `bump_cursor <= BUMP_CHUNK` (invariant: only advanced below
-        // after the bounds check), so `add` is at most one-past-the-end.
-        let cur = unsafe {
-            self.bump_chunk
-                .as_mut_ptr()
-                .cast::<u8>()
-                .add(self.bump_cursor)
-        };
-        let remaining = BUMP_CHUNK - self.bump_cursor;
-        let pad = cur.align_offset(align);
-        if pad <= remaining && size <= remaining - pad {
-            // SAFETY: `pad + size <= remaining`, so `cur + pad` and
-            // `cur + pad + size` stay within `bump_chunk` (one-past-the-end at
-            // most).
-            unsafe {
-                let aligned = cur.add(pad);
-                self.bump_cursor += pad + size;
-                Some(aligned)
-            }
-        } else {
-            None
-        }
+        let base = self.bump_chunk.as_ptr().addr();
+        let start = ((base + self.bump_cursor + align - 1) & !(align - 1)) - base;
+        let block = self.bump_chunk.get_mut(start..)?.get_mut(..size)?;
+        self.bump_cursor = start + size;
+        Some(block.as_mut_ptr().cast())
     }
 
     /// The state's spill `mi_heap_t`: the borrowed target installed by
@@ -325,7 +303,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
     let Some(state) = active_state() else {
         // Global fallback (no AST scope active). `mi_malloc` tolerates
         // `size == 0` (unique non-null pointer), so no special-casing.
-        return mimalloc::mi_malloc_auto_align(layout.size(), layout.align()).cast();
+        return mimalloc::patient::mi_malloc_auto_align(layout.size(), layout.align()).cast();
     };
     // Small, normally-aligned requests: carve from the state's inline chunk so
     // a burst of tiny `AstVec`s costs zero mallocs (and stays out of
@@ -340,7 +318,8 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
             return p;
         }
     }
-    mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align()).cast()
+    mimalloc::patient::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align())
+        .cast()
 }
 
 // SAFETY:
@@ -391,14 +370,12 @@ unsafe impl Allocator for AstAlloc {
         // `allocate` + `ptr::write_bytes(0)` cannot. Never bump-carved (the
         // chunk is uninitialised); same lifetime semantics as `heap_alloc`.
         // Mirrors `MimallocArena::allocate_zeroed`.
-        let p: *mut u8 = match active_state() {
-            None => mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast(),
-            Some(state) => {
-                mimalloc::mi_heap_zalloc_aligned(state.heap_ptr(), layout.size(), layout.align())
-                    .cast()
-            }
+        let (size, align) = (layout.size(), layout.align());
+        let p = match active_state() {
+            None => mimalloc::patient::mi_zalloc_auto_align(size, align),
+            Some(state) => mimalloc::patient::mi_heap_zalloc_aligned(state.heap_ptr(), size, align),
         };
-        alloc_result(p, layout.size())
+        alloc_result(p.cast::<u8>(), layout.size())
     }
 
     #[inline]

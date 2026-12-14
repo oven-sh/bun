@@ -16,6 +16,7 @@ use super::body::{Body, BodyMixin, Value as BodyValue, ValueError as BodyValueEr
 use super::request::Pristine;
 use super::{FetchHeaders, ReadableStream};
 
+use super::blob::store::Data as StoreData;
 use super::blob::{Blob, BodyFacts};
 use super::fetch::request_init::HeadersInit;
 use bun_ptr::weak_ptr::WeakPtrData;
@@ -200,7 +201,6 @@ impl Response {
 
     #[inline]
     pub(crate) fn set_init_headers(&self, headers: Option<HeadersRef>) {
-        // old headers dropped (HeadersRef::Drop derefs the C++ handle)
         self.init.with_mut(|init| init.headers = headers);
     }
 
@@ -232,21 +232,15 @@ impl Response {
     }
 
     /// For constructors only: does not copy the content type of the body into new headers.
-    fn headers_mut(&mut self) -> &mut HeadersRef {
+    fn headers_mut(&mut self) -> &FetchHeaders {
         let init = self.init.as_mut();
         init.headers.get_or_insert_with(HeadersRef::create_empty)
     }
 
     /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
     #[inline]
-    pub(crate) fn clone_init_headers(
-        &self,
-        global: &JSGlobalObject,
-    ) -> JsResult<Option<HeadersRef>> {
-        match self.get_init_headers() {
-            Some(headers) => headers.clone_this(global),
-            None => Ok(None),
-        }
+    pub(crate) fn clone_init_headers(&self) -> Option<HeadersRef> {
+        self.get_init_headers().map(FetchHeaders::clone_this)
     }
 
     #[inline]
@@ -270,7 +264,6 @@ impl Response {
         let names_decoded_coding = headers
             .fast_get(HTTPHeaderName::ContentEncoding)
             .is_some_and(|value| {
-                let value = value.to_utf8();
                 let mut codings = bun_http::HeaderValueIterator::init(value.slice())
                     .map(bun_http::Encoding::from_token)
                     .filter(|coding| *coding != Some(bun_http::Encoding::Identity));
@@ -280,13 +273,13 @@ impl Response {
         if !names_decoded_coding {
             return;
         }
-        let mut headers = self.swap_init_headers().unwrap();
+        let headers = self.swap_init_headers().unwrap();
         headers.fast_remove(HTTPHeaderName::ContentEncoding);
         headers.fast_remove(HTTPHeaderName::ContentLength);
         if self.status_code() == 206
             && headers
                 .fast_get(HTTPHeaderName::ContentRange)
-                .is_some_and(|value| RangeRequest::is_whole_content_range(value.to_utf8().slice()))
+                .is_some_and(|value| RangeRequest::is_whole_content_range(value.slice()))
         {
             headers.fast_remove(HTTPHeaderName::ContentRange);
             self.set_init(self.get_method(), 200, BunString::EMPTY);
@@ -451,17 +444,20 @@ impl Response {
         self.status_code()
     }
 
-    fn get_or_create_headers(&self, global_this: &JSGlobalObject) -> JsResult<&FetchHeaders> {
+    pub(crate) fn get_or_create_headers(
+        &self,
+        global_this: &JSGlobalObject,
+    ) -> JsResult<&HeadersRef> {
         if self.get_init_headers().is_none() {
-            let mut headers = HeadersRef::create_empty();
+            let headers = HeadersRef::create_empty();
             let result = self
                 .get_body_value()
-                .put_content_type_default(&mut headers, global_this);
+                .put_content_type_default(&headers, global_this);
             self.set_init_headers(Some(headers));
             result?;
         }
 
-        Ok(self.get_init_headers().unwrap())
+        Ok(self.init.get().headers.as_ref().unwrap())
     }
 
     pub(crate) fn get_headers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -472,7 +468,7 @@ impl Response {
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
         if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.to_utf8());
+                return Some(value);
             }
         }
 
@@ -611,7 +607,7 @@ impl Response {
 
     pub(crate) fn clone_value(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Response> {
         let body = Body::new(self.clone_body_value_via_cached_stream(cx)?);
-        let init = self.init.get().clone(cx.global())?;
+        let init = self.init.get().clone();
         Ok(Response {
             body,
             init: JsCell::new(init),
@@ -654,8 +650,7 @@ impl Response {
                 // no-op
             } else if arg_init.is_number() {
                 response.init.with_mut(|i| {
-                    i.status_code =
-                        u16::try_from(0.max(arg_init.to_int32()).min(i32::from(u16::MAX))).unwrap();
+                    i.status_code = u16::try_from(arg_init.to_int32().max(0)).unwrap_or(u16::MAX);
                 });
             } else {
                 if let Some(init) = Init::init(global_this, arg_init)? {
@@ -727,8 +722,8 @@ impl Response {
         global_this: &JSGlobalObject,
         status_code: i32,
     ) -> JsResult<u16> {
-        match status_code {
-            301 | 302 | 303 | 307 | 308 => Ok(u16::try_from(status_code).expect("int cast")),
+        match u16::try_from(status_code) {
+            Ok(status_code @ (301 | 302 | 303 | 307 | 308)) => Ok(status_code),
             _ => {
                 let err = global_this.create_range_error_instance(format_args!(
                     "Failed to execute 'redirect' on 'Response': Invalid status code"
@@ -823,13 +818,12 @@ impl Response {
     ) -> JsResult<RefPtr<Response>> {
         if body.is_object() {
             if let Some(blob) = body.as_class_ref::<Blob>() {
-                if blob.is_s3() {
+                if let Some(StoreData::S3(s3)) = blob.store().map(|store| &store.data) {
                     if !init.is_undefined_or_null() {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "new Response(s3File) does not support ResponseInit options",
                         )));
                     }
-                    let s3 = blob.store.get().as_ref().unwrap().data.as_s3();
                     let credentials = s3.get_credentials();
 
                     let result = match credentials.sign_request::<false>(
@@ -857,7 +851,7 @@ impl Response {
                         }
                     };
                     // `defer result.deinit()` — SignResult: Drop frees owned buffers at scope exit.
-                    let mut headers = HeadersRef::create_empty();
+                    let headers = HeadersRef::create_empty();
                     headers.put(
                         HTTPHeaderName::Location,
                         &StringView::ascii(&result.url),
@@ -885,8 +879,8 @@ impl Response {
                     ..Default::default()
                 };
             }
-            if init_value.is_object() {
-                break 'brk Init::init(global_this, init_value)?.expect("unreachable");
+            if let Some(init) = Init::init(global_this, init_value)? {
+                break 'brk init;
             }
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Failed to construct 'Response': The provided body value is not of type 'ResponseInit'",
@@ -911,7 +905,7 @@ impl Response {
             super::body::extract(global_this, body)?
         };
 
-        if let Some(headers) = init.headers.as_deref_mut() {
+        if let Some(headers) = init.headers.as_deref() {
             body.value
                 .get()
                 .put_content_type_default(headers, global_this)?;
@@ -1022,23 +1016,18 @@ impl Default for Init {
     }
 }
 
-impl Init {
-    pub(crate) fn clone(&self, ctx: &JSGlobalObject) -> JsResult<Init> {
-        let headers = match &self.headers {
-            // `clone_this` does a deep copy on the C++ side and may return
-            // null on OOM/throw. Flatten the
-            // `Option<HeadersRef>` so a null clone leaves `headers` empty.
-            Some(head) => head.clone_this(ctx)?,
-            None => None,
-        };
-        Ok(Init {
-            headers,
+impl Clone for Init {
+    fn clone(&self) -> Init {
+        Init {
+            headers: self.headers.as_deref().map(FetchHeaders::clone_this),
             status_code: self.status_code,
             status_text: self.status_text.clone(),
             method: self.method,
-        })
+        }
     }
+}
 
+impl Init {
     /// The members are taken in the order in which `init` reads them.
     fn from_parts(global_this: &JSGlobalObject, parts: &InitParts) -> JsResult<Init> {
         let mut init = Init {
@@ -1067,8 +1056,8 @@ impl Init {
 
     fn set_status(&mut self, global_this: &JSGlobalObject, status_value: JSValue) -> JsResult<()> {
         let number = status_value.coerce_to_int64(global_this)?;
-        if (200 <= number && number < 600) || number == 101 {
-            self.status_code = (u32::try_from(number).expect("int cast")) as u16;
+        if let Ok(status_code @ (101 | 200..600)) = u16::try_from(number) {
+            self.status_code = status_code;
         } else {
             let err = global_this.create_range_error_instance(format_args!(
                 "The status provided ({}) must be 101 or in the range of [200, 599]",
@@ -1107,14 +1096,13 @@ impl Init {
 
         match Pristine::of(&response_init) {
             Pristine::Request(req) => {
-                if let Some(headers) = req.get_fetch_headers_unless_empty() {
-                    result.headers = headers.clone_this(global_this)?;
-                }
+                result.headers =
+                    (req.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this);
 
                 result.method = req.method.known().unwrap_or(Method::GET);
                 return Ok(Some(result));
             }
-            Pristine::Response(resp) => return Ok(Some(resp.init.get().clone(global_this)?)),
+            Pristine::Response(resp) => return Ok(Some(resp.init.get().clone())),
             Pristine::No => {}
         }
 

@@ -1,3 +1,4 @@
+use super::resolve::{LanguageMembers, SourceDialect};
 use super::table::{
     self, BuiltinFlags, BuiltinId, BuiltinKind, BuiltinName, Origin, Platforms, Prototype,
     RuntimeFunction, RuntimeFunctionRole, RuntimeModule,
@@ -18,6 +19,7 @@ pub struct RuntimeUses {
     pub modules_read_whole: Box<[RuntimeModule]>,
     pub exports_read: Box<[(RuntimeModule, &'static str)]>,
     pub functions: Box<[RuntimeFunction]>,
+    pub receivers: Box<[BuiltinId]>,
     pub lets_in_what_nobody_names: bool,
     pub asks: AsksOfText,
 }
@@ -549,6 +551,7 @@ impl Collected {
             modules_read_whole: list_modules(&self.modules_read_whole),
             exports_read: self.exports_read.clone().into(),
             functions: functions.collect(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }
@@ -871,14 +874,28 @@ pub struct Mentions<'a> {
     pub roads_to_namespaces: RoadsToNamespaces,
     pub namespace_names_read: &'a [BuiltinName],
     pub called: &'a [BuiltinId],
-    pub is_of_program: bool,
-    pub holds_language: bool,
+    pub receivers: &'a [BuiltinId],
+    pub dialect: SourceDialect,
+    pub language_members: LanguageMembers,
 }
 
 impl RuntimeUses {
     pub fn of_mentions(mentions: &Mentions<'_>, platform: Platforms) -> RuntimeUses {
-        Collector::of_mentions(mentions, platform)
-            .map_or_else(RuntimeUses::default, Collector::finish)
+        let uses = Collector::of_mentions(mentions, platform)
+            .map_or_else(RuntimeUses::default, Collector::finish);
+        RuntimeUses {
+            receivers: mentions.receivers.into(),
+            ..uses
+        }
+    }
+
+    pub fn of_exposed(exposed: &[BuiltinId], platform: Platforms) -> RuntimeUses {
+        let mentions = Mentions {
+            mentioned: exposed,
+            exposed,
+            ..Mentions::default()
+        };
+        RuntimeUses::of_mentions(&mentions, platform)
     }
 
     pub fn of_asks(asks: &AsksOfText, platform: Platforms) -> RuntimeUses {
@@ -918,12 +935,7 @@ impl RuntimeUses {
         }
         exposed.sort_numbers();
         exposed.dedup();
-        let mentions = Mentions {
-            mentioned: &exposed,
-            exposed: &exposed,
-            ..Mentions::default()
-        };
-        RuntimeUses::of_mentions(&mentions, platform)
+        RuntimeUses::of_exposed(&exposed, platform)
     }
 }
 
@@ -946,9 +958,11 @@ impl Collector {
             mut roads_to_namespaces,
             namespace_names_read,
             called,
-            is_of_program,
-            holds_language,
+            receivers: _,
+            dialect,
+            language_members,
         } = *mentions;
+        let holds_language = language_members == LanguageMembers::Held;
         let is_held = |id: &BuiltinId| holds_language && is_of_language(table::canonical_id(*id));
         let names_nothing = mentioned.iter().all(is_held)
             && exposed.is_empty()
@@ -980,7 +994,7 @@ impl Collector {
             }
             collector.add_what_is_written_in_place_of(id);
         }
-        if !is_of_program {
+        if dialect == SourceDialect::Runtime {
             for &name in members_read {
                 collector.add_language_members_named(name);
             }
@@ -1012,14 +1026,14 @@ impl Collector {
             });
         let finds_code_without_names = (collector.marks_met)
             .intersects(Marks::LEADS_TO_PRINTER | Marks::HANDS_OUT_MEMBER_BY_KEY);
-        collector.lets_in_what_nobody_names =
-            is_of_program && (lets_in_what_nobody_names || finds_code_without_names);
+        collector.lets_in_what_nobody_names = dialect == SourceDialect::Program
+            && (lets_in_what_nobody_names || finds_code_without_names);
         let reads_by_unknown_key =
             reads_by_unknown_key || collector.marks_met.contains(Marks::READS_MEMBER_BY_KEY);
         if collector.lets_in_what_nobody_names {
             return Some(collector);
         }
-        if is_of_program {
+        if dialect == SourceDialect::Program {
             let has_code =
                 |id: &BuiltinId| is_name_of_language_member_with_code(table::entry(*id).name);
             let members = mentioned.iter().map(|&id| table::canonical_id(id));

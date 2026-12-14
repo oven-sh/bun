@@ -6,8 +6,8 @@ use super::ast::{
     Pattern, Span, Tree, Value,
 };
 use super::doc::{
-    Brace, Code, Doc, EMPTY, Js, JsKind, Parser, dedent, group, indent, owned, text, trim_left,
-    trim_right,
+    Brace, Code, Doc, EMPTY, Js, JsKind, JsPlace, Parser, dedent, group, indent, owned, text,
+    trim_left, trim_right,
 };
 use super::parser::{RESERVED_WORDS, closing_tag_omitted};
 use crate::html::embed::infer_parser_by_type_attribute;
@@ -15,9 +15,11 @@ use crate::html::preprocess::slice;
 use crate::options::{
     AttributePosition, FormatOptions, HtmlWhitespaceSensitivity, SvelteOptions, SveltePart as Part,
 };
+use crate::range::Edge;
 use crate::stack::Stack;
 use crate::text::{
-    has_newline, has_newline_backwards, is_previous_line_empty, skip_newline, skip_spaces,
+    CommentKind, has_newline, has_newline_backwards, is_previous_line_empty, skip_newline,
+    skip_spaces,
 };
 use bun_core::strings;
 use bun_lint::utils::text::is_identifier_name;
@@ -337,6 +339,15 @@ struct Parent {
     element: Option<Id>,
 }
 
+/// What is between an element's tags.
+#[derive(Copy, Clone)]
+enum Body {
+    Empty,
+    /// Only whitespace, in an inline element.
+    EmptyWithLine,
+    Children,
+}
+
 pub(crate) struct Printer<'a, 'o> {
     pub(crate) tree: Tree<'a>,
     /// `options.originalText`
@@ -620,7 +631,7 @@ impl<'a, 'o> Printer<'a, 'o> {
     }
 
     /// `shouldHugStart`, `shouldHugEnd`
-    fn should_hug(&self, id: Id, is_supported_language: bool, is_start: bool) -> bool {
+    fn should_hug(&self, id: Id, is_supported_language: bool, edge: Edge) -> bool {
         let Some(element) = self.element(id) else {
             return false;
         };
@@ -631,9 +642,9 @@ impl<'a, 'o> Printer<'a, 'o> {
             return false;
         }
         let children = self.tree.fragment(element.fragment);
-        let child = match is_start {
-            true => children.first(),
-            false => children.last(),
+        let child = match edge {
+            Edge::Start => children.first(),
+            Edge::End => children.last(),
         };
         let Some(&child) = child else {
             return true;
@@ -641,9 +652,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         if self.options.html_whitespace_sensitivity == HtmlWhitespaceSensitivity::Ignore {
             return false;
         }
-        match is_start {
-            true => !self.text_starts_with_white_space(child),
-            false => !self.text_ends_with_white_space(child),
+        match edge {
+            Edge::Start => !self.text_starts_with_white_space(child),
+            Edge::End => !self.text_ends_with_white_space(child),
         }
     }
 
@@ -796,11 +807,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         Js {
             text: self.js_text(start, end),
             kind: JsKind::Expression,
-            has_single_quotes: false,
-            is_on_one_line: false,
+            place: JsPlace::Elsewhere,
             remove_parentheses: false,
             forbids_trailing_comment: false,
-            follows: None,
         }
     }
 
@@ -816,7 +825,7 @@ impl<'a, 'o> Printer<'a, 'o> {
     /// `printSvelteBlockJS`
     fn print_block_js(&self, expression: Expression) -> Doc<'a> {
         Self::code(Js {
-            is_on_one_line: true,
+            place: JsPlace::BlockExpression,
             ..self.js(expression)
         })
     }
@@ -826,7 +835,10 @@ impl<'a, 'o> Printer<'a, 'o> {
         Doc::List(vec![
             Doc::Token("{"),
             Self::code(Js {
-                follows: Some(Brace::InValue),
+                place: JsPlace::AfterBrace {
+                    brace: Brace::InValue,
+                    has_single_quotes: false,
+                },
                 ..self.js(expression)
             }),
             Doc::Token("}"),
@@ -945,11 +957,12 @@ impl<'a, 'o> Printer<'a, 'o> {
             };
             let attributes = element.attributes.clone();
             let is_at_end_of_line = match attributes.last() {
-                None => !last_comment.is_block,
+                None => last_comment.kind == CommentKind::Line,
                 // `printTrailingComment` uses a line suffix for these, and for every comment after one.
                 Some(&last) => {
                     (all.iter().filter(|it| it.span.start >= self.tree[last].end)).any(|it| {
-                        !it.is_block || has_newline_backwards(self.text, it.span.start as usize)
+                        it.kind == CommentKind::Line
+                            || has_newline_backwards(self.text, it.span.start as usize)
                     })
                 }
             };
@@ -983,9 +996,9 @@ impl<'a, 'o> Printer<'a, 'o> {
     /// Prints a comment's text. The plugin's `printComment`.
     fn print_js_comment(&self, comment: Comment) -> Doc<'a> {
         let source = comment.span.of(self.text);
-        text(match comment.is_block {
-            true => source,
-            false => source.strip_suffix(b"\r").unwrap_or(source),
+        text(match comment.kind {
+            CommentKind::Block => source,
+            CommentKind::Line => source.strip_suffix(b"\r").unwrap_or(source),
         })
     }
 
@@ -999,11 +1012,13 @@ impl<'a, 'o> Printer<'a, 'o> {
         for comment in leading {
             let (start, end) = (comment.span.start as usize, comment.span.end as usize);
             parts.push(self.print_js_comment(comment));
-            parts.push(match (comment.is_block, has_newline(self.text, end)) {
-                (false, _) => Doc::Hardline,
-                (true, false) => Doc::Token(" "),
-                (true, true) if has_newline_backwards(self.text, start) => Doc::Hardline,
-                (true, true) => Doc::Line,
+            parts.push(match (comment.kind, has_newline(self.text, end)) {
+                (CommentKind::Line, _) => Doc::Hardline,
+                (CommentKind::Block, false) => Doc::Token(" "),
+                (CommentKind::Block, true) if has_newline_backwards(self.text, start) => {
+                    Doc::Hardline
+                }
+                (CommentKind::Block, true) => Doc::Line,
             });
             if has_newline(
                 self.text,
@@ -1013,13 +1028,12 @@ impl<'a, 'o> Printer<'a, 'o> {
             }
         }
         parts.push(printed);
-        // `printTrailingComment`. `previous` is whether the previous comment got a line suffix, and whether it's a
-        // block comment.
-        let mut previous: Option<(bool, bool)> = None;
+        // `printTrailingComment`. `previous` is whether the previous comment got a line suffix, and its kind.
+        let mut previous: Option<(bool, CommentKind)> = None;
         for comment in trailing {
             let start = comment.span.start as usize;
             let contents = self.print_js_comment(comment);
-            let follows_line_comment = previous == Some((true, false));
+            let follows_line_comment = previous == Some((true, CommentKind::Line));
             let has_line_suffix = if follows_line_comment || has_newline_backwards(self.text, start)
             {
                 let empty_line = match is_previous_line_empty(self.text, start) {
@@ -1029,10 +1043,10 @@ impl<'a, 'o> Printer<'a, 'o> {
                 let suffix = Doc::List(vec![Doc::Hardline, empty_line, contents]);
                 parts.push(Doc::LineSuffix(Box::new(suffix)));
                 true
-            } else if !comment.is_block || previous.is_some_and(|it| it.0) {
+            } else if comment.kind == CommentKind::Line || previous.is_some_and(|it| it.0) {
                 let suffix = Doc::List(vec![Doc::Token(" "), contents]);
                 parts.push(Doc::LineSuffix(Box::new(suffix)));
-                if !comment.is_block {
+                if comment.kind == CommentKind::Line {
                     parts.push(Doc::BreakParent);
                 }
                 true
@@ -1040,7 +1054,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 parts.extend([Doc::Token(" "), contents]);
                 false
             };
-            previous = Some((has_line_suffix, comment.is_block));
+            previous = Some((has_line_suffix, comment.kind));
         }
         Doc::List(parts)
     }
@@ -1060,9 +1074,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         let comments = self.element_comments.remove(&id).unwrap_or_default();
         (comments.into_iter())
             .map(|it| {
-                let end = match it.is_block {
-                    true => EMPTY,
-                    false => Doc::BreakParent,
+                let end = match it.kind {
+                    CommentKind::Block => EMPTY,
+                    CommentKind::Line => Doc::BreakParent,
                 };
                 Doc::List(vec![Doc::Line, self.print_js_comment(it), end])
             })
@@ -1314,8 +1328,10 @@ impl<'a, 'o> Printer<'a, 'o> {
             Kind::ExpressionTag(expression) => Doc::List(vec![
                 Doc::Token("{"),
                 Self::code(Js {
-                    has_single_quotes: self.quoted_depth > 0,
-                    follows: Some(Brace::InValue),
+                    place: JsPlace::AfterBrace {
+                        brace: Brace::InValue,
+                        has_single_quotes: self.quoted_depth > 0,
+                    },
                     ..self.js(*expression)
                 }),
                 Doc::Token("}"),
@@ -1447,11 +1463,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                     DirectiveKind::Class => ("class:", with_value(self, expression)),
                     DirectiveKind::Let if is_own_name => ("let:", EMPTY),
                     DirectiveKind::Let => ("let:", with_value(self, expression)),
-                    DirectiveKind::Transition(true, true) => {
-                        ("transition:", with_value(self, expression))
-                    }
-                    DirectiveKind::Transition(true, false) => ("in:", with_value(self, expression)),
-                    DirectiveKind::Transition(..) => ("out:", with_value(self, expression)),
+                    DirectiveKind::Transition => ("transition:", with_value(self, expression)),
+                    DirectiveKind::In => ("in:", with_value(self, expression)),
+                    DirectiveKind::Out => ("out:", with_value(self, expression)),
                     DirectiveKind::Use => ("use:", with_value(self, expression)),
                     DirectiveKind::Animate => ("animate:", with_value(self, expression)),
                 };
@@ -1470,7 +1484,10 @@ impl<'a, 'o> Printer<'a, 'o> {
         };
         let js = Self::code(Js {
             remove_parentheses: expression.kind == ExpressionKind::Sequence,
-            follows: Some(Brace::InValue),
+            place: JsPlace::AfterBrace {
+                brace: Brace::InValue,
+                has_single_quotes: false,
+            },
             ..self.js(expression)
         });
         Doc::List(vec![
@@ -1777,12 +1794,17 @@ impl<'a, 'o> Printer<'a, 'o> {
             return group(parts);
         }
         let (first, last) = (children.first().copied(), children.last().copied());
-        let hugs_start = self.should_hug(id, is_supported_language, true);
-        let hugs_end = self.should_hug(id, is_supported_language, false);
+        let hugs_start = self.should_hug(id, is_supported_language, Edge::Start);
+        let hugs_end = self.should_hug(id, is_supported_language, Edge::End);
         let is_inline = self.is_inline_element(id);
         // This has to be computed before the text is trimmed.
-        let has_line_in_it =
-            is_inline && first.is_some_and(|it| self.text_starts_with_white_space(it));
+        let body = if !is_empty {
+            Body::Children
+        } else if is_inline && first.is_some_and(|it| self.text_starts_with_white_space(it)) {
+            Body::EmptyWithLine
+        } else {
+            Body::Empty
+        };
         let inner = Parent {
             fragment: element.fragment,
             element: Some(id),
@@ -1812,7 +1834,7 @@ impl<'a, 'o> Printer<'a, 'o> {
             return group(parts);
         }
         if hugs_start && hugs_end {
-            let body = self.print_body(inner, (is_empty, has_line_in_it));
+            let body = self.print_body(inner, body);
             let hugged = vec![
                 Doc::Softline,
                 group(vec![Doc::Token(">"), body, closing_tag("")]),
@@ -1856,7 +1878,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 self.trim_text_right(last);
             }
         }
-        let body = self.print_body(inner, (is_empty, has_line_in_it));
+        let body = self.print_body(inner, body);
         if hugs_start {
             parts.extend([
                 indent(vec![Doc::Softline, group(vec![Doc::Token(">"), body])]),
@@ -1926,22 +1948,16 @@ impl<'a, 'o> Printer<'a, 'o> {
     }
 
     /// `body()`
-    fn print_body(&mut self, inner: Parent, (is_empty, has_line_in_it): (bool, bool)) -> Doc<'a> {
-        if is_empty {
+    fn print_body(&mut self, inner: Parent, body: Body) -> Doc<'a> {
+        match (body, self.pre_depth > 0) {
             // With `bracketSameLine` the plugin has a line here even in `<pre>`, and it breaks together with the
             // start tag.
-            if self.pre_depth > 0 {
-                return EMPTY;
-            }
-            return match (has_line_in_it, self.bracket_same_line()) {
-                (true, _) => Doc::Line,
-                (false, true) => Doc::Softline,
-                (false, false) => EMPTY,
-            };
-        }
-        match self.pre_depth > 0 {
-            true => self.print_pre(inner),
-            false => self.print_children(inner),
+            (Body::Empty | Body::EmptyWithLine, true) => EMPTY,
+            (Body::EmptyWithLine, false) => Doc::Line,
+            (Body::Empty, false) if self.bracket_same_line() => Doc::Softline,
+            (Body::Empty, false) => EMPTY,
+            (Body::Children, true) => self.print_pre(inner),
+            (Body::Children, false) => self.print_children(inner),
         }
     }
 
@@ -1991,8 +2007,10 @@ impl<'a, 'o> Printer<'a, 'o> {
             Kind::ExpressionTag(expression) => tag(
                 "{",
                 Self::code(Js {
-                    has_single_quotes: self.quoted_depth > 0,
-                    follows: Some(Brace::InMarkup),
+                    place: JsPlace::AfterBrace {
+                        brace: Brace::InMarkup,
+                        has_single_quotes: self.quoted_depth > 0,
+                    },
                     ..self.js(expression)
                 }),
             ),
@@ -2003,11 +2021,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                 Self::code(Js {
                     text: self.js_text(declarator.start, declarator.end),
                     kind: JsKind::Expression,
-                    has_single_quotes: false,
-                    is_on_one_line: false,
+                    place: JsPlace::Elsewhere,
                     remove_parentheses: true,
                     forbids_trailing_comment: false,
-                    follows: None,
                 }),
             ),
             Kind::DeclarationTag(declaration) => tag(
@@ -2015,11 +2031,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                 Self::code(Js {
                     text: self.js_text(declaration.start, declaration.end),
                     kind: JsKind::Statement,
-                    has_single_quotes: false,
-                    is_on_one_line: false,
+                    place: JsPlace::Elsewhere,
                     remove_parentheses: false,
                     forbids_trailing_comment: true,
-                    follows: None,
                 }),
             ),
             Kind::DebugTag(identifiers) => {
@@ -2065,7 +2079,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 // Without an `as`, Svelte resumes where the expression ends, which is before any `)` or comment. The
                 // plugin prints `{#each (a = 1)}`.
                 let list = Self::code(Js {
-                    is_on_one_line: true,
+                    place: JsPlace::BlockExpression,
                     remove_parentheses: context.is_none(),
                     forbids_trailing_comment: context.is_none(),
                     ..self.js(expression)
@@ -2182,11 +2196,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                 let head = Self::code(Js {
                     text: self.js_text(expression.start, end_of_parameters),
                     kind: JsKind::Function,
-                    has_single_quotes: false,
-                    is_on_one_line: false,
+                    place: JsPlace::Elsewhere,
                     remove_parentheses: false,
                     forbids_trailing_comment: false,
-                    follows: None,
                 });
                 Doc::List(vec![
                     Doc::Token("{#snippet "),

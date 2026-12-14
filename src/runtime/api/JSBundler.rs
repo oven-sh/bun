@@ -25,7 +25,7 @@ use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
 use crate::cli::compile_command::RequestOrigin;
-use crate::cli::compile_options::{self, CompileFlags, OptionError, TrimFlags};
+use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
 // `CompileTarget.fromJS` / `.fromSlice` are JSC-aware option parsers shared
 // with the CLI build path; live in `bun_bundler_jsc::options_jsc`.
@@ -144,8 +144,10 @@ pub(crate) mod js_bundler {
         /// `foldChunksForTesting`, read only where `bun:internal-for-testing` resolves: see `BundleOptions::fold_chunks`.
         pub(crate) fold_chunks: bool,
         pub(crate) module_preload: bool,
-        /// `check`: see `BundleOptions::type_check`.
-        pub(crate) check: bool,
+        /// `check`: `BundleOptions::type_check`.
+        pub(crate) check: Option<options::TypeCheck>,
+        /// `check: { runExternalCode: true }`
+        pub(crate) runs_external_code: bool,
         pub(crate) dts: bool,
         pub(crate) drop: StringSet,
         pub(crate) features: StringSet,
@@ -215,7 +217,8 @@ pub(crate) mod js_bundler {
                 min_chunk_size: None,
                 fold_chunks: true,
                 module_preload: true,
-                check: false,
+                check: None,
+                runs_external_code: false,
                 dts: false,
                 drop: StringSet::default(),
                 features: StringSet::default(),
@@ -353,7 +356,11 @@ pub(crate) mod js_bundler {
         ensure_included(global_this, jit, "compile", "the JIT compilers", "jit")
     }
 
-    fn check_compile_keys(global_this: &JSGlobalObject, compile: JSValue) -> JsResult<()> {
+    fn check_compile_keys(
+        global_this: &JSGlobalObject,
+        compile: JSValue,
+        is_aot: bool,
+    ) -> JsResult<()> {
         let Some(compile_object) = compile.get_object() else {
             return Ok(());
         };
@@ -368,7 +375,9 @@ pub(crate) mod js_bundler {
         )?;
         while let Some((key, _)) = keys.next()? {
             let key = key.to_utf8();
-            if let Some(error) = compile_options::misplaced_key(key.slice(), true) {
+            if let Some(error) = compile_options::unknown_compile_key(key.slice(), is_aot)
+                && compile.get_own_truthy(global_this, key.slice())?.is_some()
+            {
                 return Err(throw_option_error(global_this, error));
             }
         }
@@ -429,6 +438,19 @@ pub(crate) mod js_bundler {
             .map_err(|error| throw_option_error(global_this, error))?;
         *exec_argv = OwnedString { list };
         Ok(())
+    }
+
+    /// The member `key` of `compile`, or else the one with the name that canary builds gave it.
+    fn get_renamed(
+        global_this: &JSGlobalObject,
+        compile: JSValue,
+        key: &str,
+        earlier_key: &str,
+    ) -> JsResult<Option<JSValue>> {
+        match compile.get(global_this, key)? {
+            Some(value) => Ok(Some(value)),
+            None => compile.get(global_this, earlier_key),
+        }
     }
 
     /// A member of `compile` that holds a string or an array of strings.
@@ -505,22 +527,27 @@ pub(crate) mod js_bundler {
                 aot: compile
                     .get_boolean_loose(global_this, "aot")?
                     .unwrap_or(false),
-                omits_function_source: compile.get_boolean_loose(global_this, "functionSource")?
-                    == Some(false),
+                omits_function_source: (compile.get(global_this, "functionSource")?)
+                    .is_some_and(|value| !value.is_null() && !value.to_boolean()),
                 obfuscates: compile
                     .get_boolean_loose(global_this, "obfuscate")?
                     .unwrap_or(false),
                 admits_inspector: compile
                     .get_boolean_loose(global_this, "inspector")?
                     .unwrap_or(false),
-                allows_code_from_disk: compile
-                    .get_boolean_loose(global_this, "allowCodeFromDisk")?
-                    .unwrap_or(false),
+                allows_code_from_disk: get_renamed(
+                    global_this,
+                    compile,
+                    "aotAllowCodeFromDisk",
+                    "allowCodeFromDisk",
+                )?
+                .is_some_and(JSValue::to_boolean),
                 ..Default::default()
             };
 
-            if let Some(explain) = compile.get(global_this, "aotExplain")?
+            if let Some(explain) = get_renamed(global_this, compile, "explain", "aotExplain")?
                 && !explain.is_undefined_or_null()
+                && explain != JSValue::FALSE
             {
                 if explain.is_array() {
                     let mut iter = explain.array_iterator(global_this)?;
@@ -595,8 +622,11 @@ pub(crate) mod js_bundler {
         ) -> CompileFlags<'a> {
             CompileFlags {
                 is_executable: true,
-                aot: self.aot,
-                no_aot: false,
+                aot: if self.aot {
+                    AotRequest::On
+                } else {
+                    AotRequest::Off
+                },
                 explain: self.explain.iter().map(Vec::as_slice).collect(),
                 has_huge_heap: false,
                 is_in_place: false,
@@ -649,8 +679,8 @@ pub(crate) mod js_bundler {
                     return Ok(None);
                 };
 
-                if compile_value.is_boolean() {
-                    if compile_value == JSValue::FALSE {
+                if let Some(compile) = compile_value.get_boolean() {
+                    if !compile {
                         return Ok(None);
                     }
                     return Ok(Some((this, RawCompileFlags::default())));
@@ -666,7 +696,7 @@ pub(crate) mod js_bundler {
                 }
             };
 
-            check_compile_keys(global_this, object)?;
+            check_compile_keys(global_this, object, asks_for_aot(global_this, config)?)?;
 
             if let Some(target) = object.get_own(global_this, &BunString::static_("target"))? {
                 this.compile_target = compile_target_from_js(global_this, target)?;
@@ -848,17 +878,17 @@ pub(crate) mod js_bundler {
 
             if let Some(jit_policy) = object.get(global_this, "jitPolicy")? {
                 if !jit_policy.is_undefined() {
-                    if !jit_policy.is_number() {
+                    let Some(number) = jit_policy.get_number() else {
                         return Err(global_this.throw_invalid_property_type_value(
                             b"compile.jitPolicy",
                             b"number",
                             jit_policy,
                         ));
-                    }
-                    let scale = jit_policy.as_number() as f32;
+                    };
+                    let scale = number as f32;
                     if !(scale.is_finite() && scale >= 1.0) {
                         return Err(global_this.throw_range_error(
-                            jit_policy.as_number(),
+                            number,
                             bun_jsc::RangeErrorOptions {
                                 field_name: b"compile.jitPolicy",
                                 msg: b"a finite number >= 1",
@@ -875,6 +905,31 @@ pub(crate) mod js_bundler {
     }
 
     impl Config {
+        /// For an HTML route of `Bun.serve`. What `from_js` checks these against stays unset.
+        pub(crate) fn for_html_route(
+            code_splitting: bool,
+            source_map: options::SourceMapOption,
+        ) -> Config {
+            Config {
+                target: Target::Browser,
+                code_splitting,
+                source_map,
+                ..Default::default()
+            }
+        }
+
+        /// Whether `compile` asks for standalone HTML, which makes no executable, so it is cleared.
+        pub(crate) fn take_standalone_html(&mut self) -> bool {
+            let is_standalone_html = self.compile.is_some()
+                && self.target == Target::Browser
+                && self.entry_points.count() > 0
+                && (self.entry_points.keys().iter()).all(|ep| ep.ends_with(b".html"));
+            if is_standalone_html {
+                self.compile = None;
+            }
+            is_standalone_html
+        }
+
         fn for_target(global_this: &JSGlobalObject, target: JSValue) -> JsResult<Config> {
             // Config implements Drop, so functional-record-update from Default::default()
             // is rejected by rustc (E0509). Construct default then mutate instead.
@@ -961,8 +1016,9 @@ pub(crate) mod js_bundler {
                     function,
                     config,
                     onstart_promise_array,
-                    iter.i == iter.len,
-                    false,
+                    PluginHost::Build {
+                        is_last_plugin: iter.i == iter.len,
+                    },
                 )?;
                 if plugin_result.as_promise().is_some() {
                     return Ok(Some(plugin_result));
@@ -1001,7 +1057,7 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(value) = config.get(global_this, "bytecodeDepth")? {
-                if value.is_number() && value.as_number().is_nan() {
+                if value.get_number().is_some_and(f64::is_nan) {
                     return Err(global_this.throw_invalid_property_type_value(
                         b"bytecodeDepth",
                         b"integer",
@@ -1091,8 +1147,8 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(source_map_js) = config.get_truthy(global_this, "sourcemap")? {
-                if source_map_js.is_boolean() {
-                    if source_map_js == JSValue::TRUE {
+                if let Some(enabled) = source_map_js.get_boolean() {
+                    if enabled {
                         this.source_map = if has_out_dir {
                             options::SourceMapOption::Linked
                         } else {
@@ -1113,10 +1169,10 @@ pub(crate) mod js_bundler {
                 if !env.is_undefined() {
                     if env == JSValue::NULL
                         || env == JSValue::FALSE
-                        || (env.is_number() && env.as_number() == 0.0)
+                        || env.get_number() == Some(0.0)
                     {
                         this.env_behavior = api::DotEnvBehavior::Disable;
-                    } else if env == JSValue::TRUE || (env.is_number() && env.as_number() == 1.0) {
+                    } else if env == JSValue::TRUE || env.get_number() == Some(1.0) {
                         this.env_behavior = api::DotEnvBehavior::LoadAll;
                     } else if env.is_string() {
                         let slice = env.to_utf8(global_this)?;
@@ -1226,11 +1282,22 @@ pub(crate) mod js_bundler {
             if let Some(module_preload) = config.get_boolean_loose(global_this, "modulePreload")? {
                 this.module_preload = module_preload;
             }
-            if let Some(check) = config.get_boolean_loose(global_this, "check")? {
-                if check {
+            if let Some(check) = config.get(global_this, "check")? {
+                use crate::api::js_bundle_completion_task::{
+                    check_types, check_types_with_external_code,
+                };
+                let runs_external_code = check.is_object()
+                    && check.get_boolean_strict(global_this, "runExternalCode")? == Some(true);
+                this.runs_external_code = runs_external_code;
+                this.check = match runs_external_code {
+                    true => Some(check_types_with_external_code),
+                    false => check
+                        .to_boolean()
+                        .then_some(check_types as options::TypeCheck),
+                };
+                if this.check.is_some() {
                     ensure_type_checker(global_this, "check")?;
                 }
-                this.check = check;
             }
             if let Some(dts) = config.get_boolean_loose(global_this, "dts")? {
                 if dts {
@@ -1257,8 +1324,7 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(minify) = config.get_truthy(global_this, "minify")? {
-                if minify.is_boolean() {
-                    let value = minify.to_boolean();
+                if let Some(value) = minify.get_boolean() {
                     this.minify.whitespace = value;
                     this.minify.syntax = value;
                     this.minify.identifiers = value;
@@ -1615,8 +1681,8 @@ pub(crate) mod js_bundler {
             if let Some(metafile_value) =
                 config.get_own(global_this, &BunString::static_("metafile"))?
             {
-                if metafile_value.is_boolean() {
-                    this.metafile = metafile_value == JSValue::TRUE;
+                if let Some(metafile) = metafile_value.get_boolean() {
+                    this.metafile = metafile;
                 } else if metafile_value.is_string() {
                     // metafile: "path/to/meta.json" - shorthand for { json: "..." }
                     this.metafile = true;
@@ -1642,10 +1708,11 @@ pub(crate) mod js_bundler {
                 }
             }
 
-            for key in compile_options::COMPILE_AOT_KEYS {
-                if config.get(global_this, key)?.is_some()
-                    && let Some(error) = compile_options::misplaced_key(key.as_bytes(), false)
-                {
+            let is_aot = asks_for_aot(global_this, config)?;
+            for key in compile_options::keys_refused_beside_compile(is_aot) {
+                if config.get(global_this, key)?.is_some() {
+                    let key = key.as_bytes();
+                    let error = OptionError::KeyBelongsInCompile { key };
                     return Err(throw_option_error(global_this, error));
                 }
             }
@@ -1656,7 +1723,7 @@ pub(crate) mod js_bundler {
                 this.compile.as_ref().map(|c| c.compile_target),
             )? {
                 let compile = this.compile.insert(compile);
-                let flags = raw.compile_flags(compile, this.source_map, this.check);
+                let flags = raw.compile_flags(compile, this.source_map, this.check.is_some());
                 let settings = compile_options::resolve(&flags)
                     .map_err(|error| throw_option_error(global_this, error))?;
                 compile.aot = settings.aot;
@@ -1873,7 +1940,7 @@ pub(crate) mod js_bundler {
         match config.get_array(global_this, "plugins")? {
             Some(array) => {
                 let iter = array.array_iterator(global_this)?;
-                continue_build(config, target, array, iter, JSValue::UNDEFINED, None, None)
+                continue_build(config, target, array, iter, JSValue::UNDEFINED, None)
             }
             None => start_build(global_this, config, target, None, None),
         }
@@ -1924,9 +1991,9 @@ pub(crate) mod js_bundler {
         array: JSValue,
         mut iter: jsc::JSArrayIterator<'_>,
         onstart_promise_array: JSValue,
-        mut plugins: Option<OwnedPlugin>,
-        returned: Option<Returned>,
+        resumed: Option<(OwnedPlugin, Returned)>,
     ) -> JsResult<JSValue> {
+        let (mut plugins, returned) = resumed.unzip();
         let global = iter.global;
         let context = global.bun_vm().context_of_caller();
         let Some(setup) = Config::for_target(global, target)?.set_up_plugins(
@@ -1976,7 +2043,7 @@ pub(crate) mod js_bundler {
         let (promise, config, target, array) = (get(0)?, get(1)?, get(2)?, get(3)?);
         let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
         // SAFETY: `continue_build` put it there.
-        let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
+        let plugins = unsafe { OwnedPlugin::from_js(get(6)?) };
         let iter = jsc::JSArrayIterator::resume(array, global, i, len);
         let onstart_promise_array = onstart_promise_array.to_js();
         let err = match continue_build(
@@ -1985,8 +2052,7 @@ pub(crate) mod js_bundler {
             array,
             iter,
             onstart_promise_array,
-            plugins,
-            Some((parked, promise)),
+            Some((plugins, (parked, promise))),
         ) {
             Ok(_) => return Ok(()),
             Err(err @ jsc::JsError::Thrown) if !global.has_pending_termination_exception() => {
@@ -2063,19 +2129,10 @@ pub(crate) mod js_bundler {
         unsafe { &*bv2 }
     }
 
-    /// `&mut Plugin` for the live `BundleV2` backref stored on `Resolve`/`Load`.
-    ///
-    /// Centralises the `Option<NonNull> → &mut T` deref so the three callers
-    /// (`JSBundlerPlugin__onResolveAsync`, `on_defer`,
-    /// `JSBundlerPlugin__onLoadAsync`) stay safe at the call site. `plugins`
-    /// is `Some` whenever the plugin chain is dispatched (asserted by
-    /// `js_loop_for_plugins`). The `Plugin` storage is heap-
-    /// disjoint from `Resolve`/`Load`, so the returned `&mut` does not alias
-    /// the caller's request.
+    /// `plugins` is `Some` whenever the plugin chain is dispatched (asserted by `js_loop_for_plugins`).
     #[inline]
-    fn bv2_plugin<'a>(bv2: *mut BundleV2<'static>) -> &'a mut Plugin {
-        // SAFETY: see fn doc — `plugins.is_some()`, disjoint heap.
-        unsafe { &mut *bv2_ref(bv2).plugins.unwrap().as_ptr() }
+    fn bv2_plugin(bv2: *mut BundleV2<'static>) -> bun_ptr::BackRef<Plugin> {
+        bun_ptr::BackRef::from(bv2_ref(bv2).plugins.unwrap())
     }
 
     #[unsafe(no_mangle)]
@@ -2108,7 +2165,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = global.take_exception(err);
                     ResolveValue::Err(plugin_msg_from_js(
-                        plugin,
+                        &plugin,
                         resolve.import_record.source_file,
                         exception,
                     ))
@@ -2225,7 +2282,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = plugin.global_object().take_exception(err);
                     LoadValue::Err(plugin_msg_from_js(
-                        plugin,
+                        &plugin,
                         this.owner.path().text,
                         exception,
                     ))
@@ -2277,7 +2334,7 @@ pub(crate) mod js_bundler {
         // strong ref), so the elided lifetime — output borrows `plugin` — is
         // sound and discharges the deref obligation at the type level.
         safe fn JSBundlerPlugin__globalObject(plugin: &Plugin) -> &JSGlobalObject;
-        safe fn JSBundlerPlugin__appendDeferPromise(plugin: &mut Plugin) -> JSValue;
+        safe fn JSBundlerPlugin__appendDeferPromise(plugin: &Plugin) -> JSValue;
         safe fn JSBundlerPlugin__runSetupFunction(
             plugin: &Plugin,
             object: JSValue,
@@ -2343,6 +2400,12 @@ pub(crate) mod js_bundler {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum PluginHost {
+        Build { is_last_plugin: bool },
+        Bake,
+    }
+
     /// JSC-aware methods on the C++ `JSBundlerPlugin` opaque. The opaque type
     /// itself is owned by `bun_bundler` (lower tier, no JSC dep), so these are
     /// added as an extension trait rather than an inherent `impl`.
@@ -2359,14 +2422,13 @@ pub(crate) mod js_bundler {
         /// (`.defer()`). JS thread.
         fn tombstone(&self);
         fn global_object(&self) -> &JSGlobalObject;
-        fn append_defer_promise(&mut self) -> JSValue;
+        fn append_defer_promise(&self) -> JSValue;
         fn add_plugin(
             &self,
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue>;
         /// Thin FFI forward; the host-call wrapper / exception check is the
         /// caller's responsibility (`jsc::host_fn::from_js_host_call`).
@@ -2424,7 +2486,7 @@ pub(crate) mod js_bundler {
             JSBundlerPlugin__globalObject(self)
         }
 
-        fn append_defer_promise(&mut self) -> JSValue {
+        fn append_defer_promise(&self) -> JSValue {
             JSBundlerPlugin__appendDeferPromise(self)
         }
 
@@ -2433,11 +2495,14 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue> {
             jsc::mark_binding();
             let _tracer = bun_core::perf::trace("JSBundler.addPlugin");
+            let (is_last, is_bake) = match host {
+                PluginHost::Build { is_last_plugin } => (is_last_plugin, false),
+                PluginHost::Bake => (false, true),
+            };
             jsc::from_js_host_call(self.global_object(), || {
                 JSBundlerPlugin__runSetupFunction(
                     self,
@@ -2469,7 +2534,7 @@ pub(crate) mod js_bundler {
     ///
     /// Runs on the JS thread, so allocations go through the global heap; the
     /// bundler arena is owned by another thread.
-    fn plugin_msg_from_js(plugin: &mut Plugin, file: &[u8], exception: JSValue) -> bun_ast::Msg {
+    fn plugin_msg_from_js(plugin: &Plugin, file: &[u8], exception: JSValue) -> bun_ast::Msg {
         let global = plugin.global_object();
         match bun_ast_jsc::msg_from_js(global, file.to_vec(), exception) {
             Ok(msg) => msg,

@@ -440,7 +440,7 @@ pub fn set_windows_metadata(
         (w!("LegalCopyright"), copyright),
     ] {
         let Some(value) = value else { continue };
-        let value = to_utf16_alloc_for_real(value, false, false)?;
+        let value = to_utf16_alloc_for_real(value, false)?;
         match until_nul(&value) {
             [] => {}
             value => info.set_string(key, value),

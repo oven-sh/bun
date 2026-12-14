@@ -70,7 +70,7 @@ pub(crate) fn destination(page: &Page, slab: Slab) -> Option<(List, usize)> {
     }
 }
 
-/// The resident units without a live block.
+/// The units of resident system pages that have no live block.
 pub(crate) fn idle_units(page: &Page, slab: Slab) -> u64 {
     let is_idle = |&unit: &usize| {
         let blocks = blocks_touching(slab, unit, unit + 1);
@@ -82,7 +82,8 @@ pub(crate) fn idle_units(page: &Page, slab: Slab) -> u64 {
             page.used(word) & own == 0
         })
     };
-    let resident = bits::ones(page.resident().get());
+    let per_page = os::page_size() / UNIT;
+    let resident = bits::ones(bits::touched_groups(page.resident().get(), per_page));
     resident.filter(is_idle).map(|unit| 1 << unit).sum()
 }
 
@@ -252,13 +253,13 @@ impl Cursor {
 
 /// After this, the cursor of the class has a block.
 #[inline]
-pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab) -> Option<()> {
+pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Option<()> {
     let cursor = shard.cursor(class);
     let has_other_page = || shard.ring(List::of_slabs(class)).len() > 0;
     while !(cursor.page.get_relaxed())
         .is_some_and(|page| cursor.advance(page, slab, has_other_page()))
     {
-        next_page(shard, class, slab)?;
+        next_page(shard, class, slab, is_touched)?;
     }
     Some(())
 }
@@ -274,7 +275,7 @@ fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
 }
 
 #[inline(never)]
-fn next_page(shard: &Shard, class: usize, slab: Slab) -> Option<()> {
+fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Option<()> {
     let cursor = shard.cursor(class);
     cursor.size.set(slab.size() as u32);
     cursor.next_word.set(0);
@@ -296,7 +297,7 @@ fn next_page(shard: &Shard, class: usize, slab: Slab) -> Option<()> {
     if contents.nonzero == 0 {
         cursor.untouched.set(0);
     }
-    if (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
+    if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
         os::populate(page.start(), SLICE);
     }
     Some(())

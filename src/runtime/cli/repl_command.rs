@@ -78,7 +78,7 @@ impl ReplCommand {
             global_cache: ctx.debug.global_cache,
             smol: ctx.runtime_options.smol,
             eval_mode: true,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             ..Default::default()
         };
         let vm = VirtualMachine::init(ctx.log, options)?;
@@ -87,16 +87,12 @@ impl ReplCommand {
         vm.dns_result_order.set(dns_order as u8);
 
         // Configure bundler options
-        // `BundleOptions.install` is `Option<NonNull<_>>` so no
-        // lifetime-extension cast is needed.
-        let install_ptr = ctx.install.as_deref().map(core::ptr::NonNull::from);
         let offline = ctx
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
         let configured = vm.transpiler.with_mut(|b| {
-            b.options.install = install_ptr;
-            b.resolver.opts.install = install_ptr;
+            b.resolver.install = ctx.install.take();
             b.resolver.opts.install_preference = offline;
             b.options.install_preference = offline;
             b.resolver.env_loader = NonNull::new(b.env);

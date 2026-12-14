@@ -9,7 +9,7 @@ pub(crate) mod visit_stmt;
 use crate::lexer as js_lexer;
 use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
-    FnOnlyDataVisit, FnOrArrowDataVisit, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
+    FnOnlyDataVisit, FnOrArrowDataVisit, Form, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
     RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs, VisitArgsOpts,
     VisitDeclOpts, is_eval_or_arguments,
 };
@@ -75,7 +75,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         mut func: G::Fn,
         open_parens_loc: bun_ast::Loc,
-        is_expr: bool,
+        form: Form,
     ) -> G::Fn {
         debug_assert!(
             !self.scan_only,
@@ -96,7 +96,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if let Some(name) = func.name {
             if let Some(name_ref) = name.ref_.to_nullable() {
-                self.record_declared_symbol_in(name_ref, is_expr);
+                self.record_declared_symbol_in(name_ref, form == Form::Expression);
                 let symbol_name = self.load_name_from_ref(name_ref);
                 if is_eval_or_arguments(symbol_name) {
                     self.mark_strict_mode_feature(
@@ -142,16 +142,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut temp_opts = PrependTempRefsOpts {
             kind: StmtsKind::FnBody,
         };
-        if rc_candidate.is_taken {
+        if let Some(taken) = rc_candidate.taken {
             self.react_compiler_pending = Some(bun_react_compiler::PendingCompile {
                 args: func.args,
                 flags: func.flags,
                 body_loc,
                 args_loc: func.open_parens_loc,
-                binding: rc_candidate.binding,
+                binding: taken.binding,
                 own_name: func.name.map(|n| n.ref_).filter(|r| r.is_valid()),
-                in_react_hoc: rc_candidate.in_react_hoc,
-                is_top_level: rc_candidate.is_top_level,
+                in_react_hoc: taken.in_react_hoc,
+                is_top_level: taken.is_top_level,
             });
         }
         self.visit_stmts_and_prepend_temp_refs(&mut stmts, &mut temp_opts)
@@ -160,7 +160,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if let Some(result) = self.react_compiler_result.take() {
             func.args = result.args;
             func.flags = result.flags;
-            if let Some(b) = rc_candidate.binding {
+            if let Some(b) = rc_candidate.taken.and_then(|it| it.binding) {
                 self.record_usage(b);
             }
         }
@@ -362,7 +362,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if self.options.features.react_fast_refresh {
                     // When hooks are immediately assigned to something, we need to hash the binding.
                     if let Some(last_hook) = self.react_refresh.last_hook_seen {
-                        if let Some(call) = decl.value.unwrap().data.e_call() {
+                        if let Some(call) = val.data.e_call() {
                             if core::ptr::eq(last_hook, &raw const *call) {
                                 // disjoint field borrows — `react_refresh.hook_ctx_storage`
                                 // points at caller-frame stack storage (detached lifetime via
@@ -820,7 +820,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // Arena-owned B::Array valid for 'a; exclusive during visit pass.
                 for item in bind.items_mut() {
                     self.visit_binding(item.binding, duplicate_arg_check.as_deref_mut());
-                    if let Some(default_value) = item.default_value {
+                    if let Some(default_value) = &mut item.default_value {
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
                         let prev_decorator_class_name2 = self.decorator_class_name;
                         if was_anonymous_named_expr {
@@ -834,18 +834,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 }
                             }
                         }
-                        self.visit_expr(item.default_value.as_mut().unwrap());
+                        self.visit_expr(default_value);
                         self.decorator_class_name = prev_decorator_class_name2;
 
                         if let BData::BIdentifier(bind_) = item.binding.data {
                             let bind_ = bind_.get();
                             let name =
                                 self.symbols[bind_.r#ref.inner_index() as usize].original_name;
-                            item.default_value = Some(self.maybe_keep_expr_symbol_name(
-                                item.default_value.expect("unreachable"),
+                            *default_value = self.maybe_keep_expr_symbol_name(
+                                *default_value,
                                 name,
                                 was_anonymous_named_expr,
-                            ));
+                            );
                         }
                     }
                 }
@@ -858,7 +858,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     self.visit_binding(property.value, duplicate_arg_check.as_deref_mut());
-                    if let Some(default_value) = property.default_value {
+                    if let Some(default_value) = &mut property.default_value {
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
                         let prev_decorator_class_name3 = self.decorator_class_name;
                         if was_anonymous_named_expr {
@@ -872,18 +872,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 }
                             }
                         }
-                        self.visit_expr(property.default_value.as_mut().unwrap());
+                        self.visit_expr(default_value);
                         self.decorator_class_name = prev_decorator_class_name3;
 
                         if let BData::BIdentifier(bind_) = property.value.data {
                             let bind_ = bind_.get();
                             let name =
                                 self.symbols[bind_.r#ref.inner_index() as usize].original_name;
-                            property.default_value = Some(self.maybe_keep_expr_symbol_name(
-                                property.default_value.expect("unreachable"),
+                            *default_value = self.maybe_keep_expr_symbol_name(
+                                *default_value,
                                 name,
                                 was_anonymous_named_expr,
-                            ));
+                            );
                         }
                     }
                 }
@@ -962,7 +962,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name_scope_loc: bun_ast::Loc,
         class: &mut G::Class,
         default_name_ref: Ref,
-        is_expr: bool,
+        form: Form,
     ) -> Ref {
         debug_assert!(
             !self.scan_only,
@@ -972,7 +972,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.visit_ts_decorators(class.ts_decorators);
 
         if let Some(name) = class.class_name {
-            self.record_declared_symbol_in(name.ref_, is_expr);
+            self.record_declared_symbol_in(name.ref_, form == Form::Expression);
         }
 
         self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc)
@@ -1004,7 +1004,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.decorated_class_names.push((inner_ref, name_ref));
                 // The name of a class expression is declared nowhere else:
                 // the renamer still has to number it around its neighbors.
-                if is_expr {
+                if form == Form::Expression {
                     VecExt::append(&mut self.current_scope.generated, name_ref);
                 }
                 inner_ref

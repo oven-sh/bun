@@ -42,3 +42,33 @@ add.plugin = plugin;
     );
   }
 });
+
+// In a bundle of CommonJS modules, `module` is a parameter, and nothing needs the type of its `exports`.
+test.concurrent.each([
+  ["with a type from a missing module", `/** @type {import("not-installed").Bundled} */\n  module.exports = 1;`],
+  ["an empty array", "module.exports = [];"],
+])("the exports of a bundled module: %s", async (_, assignment) => {
+  using dir = tempDir("check-exports-of-bundled-modules", {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, allowJs: true, checkJs: true, lib: ["esnext"], types: [] },
+      files: ["bundle.js"],
+    }),
+    "other.js": "module.exports = 1;\n",
+    "bundle.js": `/**
+ * @param {any} require
+ * @param {any} module
+ */
+function bundled(require, module) {
+  require("./other.js");
+  ${assignment}
+}
+bundled(1, 2);
+`,
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  expect((stdout + stderr).split("\n").filter(line => line.includes("error TS"))).toEqual([]);
+  expect(exitCode).toBe(0);
+});

@@ -99,14 +99,10 @@ pub fn update_package_json_and_install_with_manager(
 
     let mut update_requests = UpdateRequestArray::with_capacity(64);
     if subcommand != Subcommand::PatchCommit && subcommand != Subcommand::Patch {
-        // `&'static`, so the sub-slice does not borrow `*manager`.
-        let positionals: &'static [&'static [u8]] = &manager.options.positionals[1..];
         UpdateRequest::parse(
-            // `dependency::parse_with_tag` is the only consumer of `pm`; it inserts
-            // into `pm.known_npm_aliases` for `npm:`-aliased positionals.
-            Some(manager),
+            &mut manager.known_npm_aliases,
             ctx.log,
-            positionals,
+            &manager.options.positionals[1..],
             &mut update_requests,
             subcommand,
         );
@@ -189,10 +185,12 @@ fn update_package_json_and_install_with_manager_with_updates(
         manager.update_target_workspaces = Some(
             selected
                 .iter()
-                .map(|&id| super::UpdateTargetWorkspace {
-                    is_root: resolutions[id as usize].tag == crate::resolution::Tag::Root,
-                    name_hash: name_hashes[id as usize],
-                    name: Box::from(names[id as usize].slice(sbuf)),
+                .map(|&id| {
+                    super::UpdateTargetWorkspace::from(super::Importer::new(
+                        resolutions[id as usize].tag,
+                        name_hashes[id as usize],
+                        names[id as usize].slice(sbuf),
+                    ))
                 })
                 .collect(),
         );
@@ -366,10 +364,10 @@ fn update_package_json_and_install_with_manager_with_updates(
     {
         let log = manager.log;
         let root = package_json_entry_or_crash(manager, log, root_package_json_path).root;
-        let root_is_targeted = manager
-            .update_target_workspaces
-            .as_deref()
-            .is_none_or(|t| t.iter().any(|w| w.is_root));
+        let root_is_targeted = manager.update_target_workspaces.as_deref().is_none_or(|t| {
+            t.iter()
+                .any(|w| matches!(w, super::UpdateTargetWorkspace::Root))
+        });
 
         if let Some(stuff) = not_in_workspace_root {
             let root_target = WorkspaceTarget::root();

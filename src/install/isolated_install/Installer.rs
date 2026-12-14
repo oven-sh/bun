@@ -1,10 +1,10 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
-use std::io::Write as _;
 
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::EscapeControlChars;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Environment, Global, Output};
 use bun_core::{ZStr, strings};
 use bun_paths::{self as paths, OSPath, Path};
@@ -20,7 +20,7 @@ use super::file_copier::FileCopier;
 use super::hardlinker::Hardlinker;
 use super::store::{self, Store};
 use super::store::{EntryColumns as _, NodeColumns as _};
-use super::symlinker::{self, Symlinker};
+use super::symlinker::{self, LinkForm, Symlinker};
 use crate::bin_real;
 use crate::bun_fs;
 use crate::bun_progress::NodeId;
@@ -37,7 +37,7 @@ use crate::package_manager_real::{INBOX, THREAD_POOL};
 use crate::postinstall_optimizer;
 use crate::postinstall_optimizer::PostinstallOptimizer;
 use crate::prune::LinkedNodeModules;
-use crate::resolution;
+use crate::resolution::{self, Kind as ResolutionKind};
 use crate::{
     self as install, DependencyID, Lockfile, PackageID, PackageManager, Resolution,
     TaskCallbackContext, TruncatedPackageNameHash, bin, invalid_dependency_id,
@@ -486,7 +486,7 @@ impl<'a> Installer<'a> {
         {
             // A staged link that failed only wrote to the staging directory.
             let _ = self
-                .local_staging_path(entry_id, lock.mode)
+                .local_staging_path(entry_id, lock.mode())
                 .and_then(|staging| Fd::cwd().delete_tree(&staging));
         }
 
@@ -704,7 +704,7 @@ impl<'a> Installer<'a> {
                 // Nothing cleans up a staging path next to a folder, so delete it in place.
                 self.delete_local_store_package_in_place(entry_id);
             } else {
-                let staging = self.staging_lock.get_or_init(StagingLock::acquire).mode;
+                let staging = self.staging_lock.get_or_init(StagingLock::acquire).mode();
                 // Don't wait, because a running script keeps its package open on Windows. Whatever
                 // the error, nothing is left installed.
                 let _ = self.clear_local_store_package(entry_id, staging, false);
@@ -718,7 +718,7 @@ impl<'a> Installer<'a> {
         let Ok(mut path) = self.abs_store_path(entry_id) else {
             return;
         };
-        if is_link(&path) == Some(false)
+        if occupant(&path) == Occupant::Real
             && let Ok(patch_info) = self.package_patch_info(self.store.ids(entry_id).pkg_id)
         {
             let mut hash_buf = install::BuntagHashBuf::default();
@@ -1199,7 +1199,7 @@ impl Task {
                         if list.first_index == 0 {
                             for (i, item) in list.items[1..].iter().enumerate() {
                                 if item.is_some() {
-                                    list.first_index = u8::try_from(i + 1).expect("int cast");
+                                    list.first_index = i + 1;
                                     break;
                                 }
                             }
@@ -1261,10 +1261,9 @@ impl Task {
                 .should_ignore_lifecycle_scripts(
                     &postinstall_optimizer::PkgInfo {
                         name_hash: pkgs.items_name_hash()[pkg_id as usize],
-                        version: if pkg_res.tag == ResolutionTag::Npm {
-                            Some(pkg_res.npm().version)
-                        } else {
-                            None
+                        version: match pkg_res.kind() {
+                            ResolutionKind::Npm(npm) => Some(npm.version),
+                            _ => None,
                         },
                         version_buf: lockfile.buffers.string_bytes.as_slice(),
                     },
@@ -1435,22 +1434,19 @@ impl<'a> Installer<'a> {
 
         let mut version_buf: Vec<u8> = Vec::new();
 
-        write!(&mut version_buf, "{}@", bstr::BStr::new(pkg_name)).expect("unreachable");
+        version_buf.push_fmt(format_args!("{}@", bstr::BStr::new(pkg_name)));
 
         match pkg_res.tag {
             ResolutionTag::Workspace => {
                 if let Some(workspace_version) = lockfile.workspace_versions.get(&pkg_name_hash) {
-                    write!(&mut version_buf, "{}", workspace_version.fmt(string_buf))
-                        .expect("unreachable");
+                    version_buf.push_fmt(format_args!("{}", workspace_version.fmt(string_buf)));
                 }
             }
             _ => {
-                write!(
-                    &mut version_buf,
+                version_buf.push_fmt(format_args!(
                     "{}",
                     pkg_res.fmt(string_buf, bun_core::fmt::PathSep::Posix),
-                )
-                .expect("unreachable");
+                ));
             }
         }
 
@@ -1495,21 +1491,21 @@ impl<'a> Installer<'a> {
     ) -> &'b ZStr {
         let manager = self.manager();
         let pkg_res = self.resolution(entry_id);
-        match pkg_res.tag {
-            ResolutionTag::Npm => directories::cached_npm_package_folder_name(
+        match pkg_res.kind() {
+            ResolutionKind::Npm(npm) => directories::cached_npm_package_folder_name(
                 manager,
                 buf,
                 self.pkg_name(entry_id),
-                pkg_res.npm().version,
+                npm.version,
                 patch_hash,
             ),
-            ResolutionTag::Git => {
-                directories::cached_git_folder_name(manager, buf, pkg_res.git(), patch_hash)
+            ResolutionKind::Git(git) => {
+                directories::cached_git_folder_name(manager, buf, git, patch_hash)
             }
-            ResolutionTag::Github => {
-                directories::cached_github_folder_name(manager, buf, pkg_res.github(), patch_hash)
+            ResolutionKind::Github(github) => {
+                directories::cached_github_folder_name(manager, buf, github, patch_hash)
             }
-            ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+            ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                 let pkg_id = self.store.ids(entry_id).pkg_id;
                 directories::cached_tarball_folder_name(
                     manager,
@@ -1626,7 +1622,7 @@ impl<'a> Installer<'a> {
             let _ = Fd::cwd().delete_tree(&staging);
             Staging::Off
         } else {
-            self.staging_lock.get_or_init(StagingLock::acquire).mode
+            self.staging_lock.get_or_init(StagingLock::acquire).mode()
         };
 
         let mut link_in_place = false;
@@ -1638,22 +1634,24 @@ impl<'a> Installer<'a> {
                 let local = self
                     .abs_local_store_entry_path(entry_id)
                     .map_err(TaskError::LinkPackage)?;
-                let is_stale_link = is_link(&local);
-                if is_stale_link == Some(true)
-                    && let Err(err) = remove_link(&local)
-                    && err.get_errno() != sys::Errno::ENOENT
-                {
-                    // Do NOT proceed: the backend below would write *through* the live symlink.
-                    return Err(TaskError::LinkPackage(err));
-                }
-
-                made_entry |= is_stale_link != Some(false);
-                if is_stale_link == Some(false) {
-                    self.remove_planted_links_in(entry_id, local.len())
-                        .map_err(TaskError::LinkPackage)?;
-                    link_in_place |= self
-                        .clear_local_store_package(entry_id, staging, true)
-                        .is_err();
+                match occupant(&local) {
+                    Occupant::Link => {
+                        if let Err(err) = remove_link(&local)
+                            && err.get_errno() != sys::Errno::ENOENT
+                        {
+                            // Do NOT proceed: the backend below would write *through* the live symlink.
+                            return Err(TaskError::LinkPackage(err));
+                        }
+                        made_entry = true;
+                    }
+                    Occupant::Missing => made_entry = true,
+                    Occupant::Real => {
+                        self.remove_planted_links_in(entry_id, local.len())
+                            .map_err(TaskError::LinkPackage)?;
+                        link_in_place |= self
+                            .clear_local_store_package(entry_id, staging, true)
+                            .is_err();
+                    }
                 }
             }
 
@@ -1821,8 +1819,13 @@ impl<'a> Installer<'a> {
     pub(crate) fn link_to_hidden_node_modules(&self, entry_id: StoreEntryId) {
         for name in self.hidden_hoist_names(entry_id) {
             let (store, lockfile) = (self.store, self.lockfile());
-            let _ =
-                Self::link_hidden_name(store, lockfile, entry_id, name, self.is_new_bun_modules);
+            // symlinks won't exist if node_modules/.bun is new
+            let strategy = if self.is_new_bun_modules {
+                symlinker::Strategy::ExpectMissing
+            } else {
+                symlinker::Strategy::ExpectExisting
+            };
+            let _ = Self::link_hidden_name(store, lockfile, entry_id, name, strategy);
         }
     }
 
@@ -1832,7 +1835,7 @@ impl<'a> Installer<'a> {
         lockfile: &Lockfile,
         entry_id: StoreEntryId,
         name: &[u8],
-        is_new_bun_modules: bool,
+        strategy: symlinker::Strategy,
     ) -> sys::Result<bool> {
         let pkg_id = store.ids(entry_id).pkg_id;
         let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
@@ -1860,26 +1863,18 @@ impl<'a> Installer<'a> {
             dest: &dest,
             target: &target,
             // `install_isolated_packages` already removed planted links up to here.
-            real_len: if is_new_bun_modules {
-                dest.len()
-            } else {
-                HIDDEN_NODE_MODULES.len()
+            real_len: match strategy {
+                symlinker::Strategy::ExpectMissing => dest.len(),
+                symlinker::Strategy::ExpectExisting => HIDDEN_NODE_MODULES.len(),
             },
             node_modules_len: 0,
             is_behind_link: false,
-            is_absolute: false,
+            form: LinkForm::Relative,
             #[cfg(windows)]
             fallback_junction_target: &full_target,
         };
 
-        // symlinks won't exist if node_modules/.bun is new
-        let link_strategy: symlinker::Strategy = if is_new_bun_modules {
-            symlinker::Strategy::ExpectMissing
-        } else {
-            symlinker::Strategy::ExpectExisting
-        };
-
-        symlinker.ensure_symlink(link_strategy)
+        symlinker.ensure_symlink(strategy)
     }
 
     fn maybe_replace_node_modules_path(&self, pkg_id: PackageID) -> Option<StoreEntryId> {
@@ -1959,12 +1954,13 @@ impl<'a> Installer<'a> {
         // A relative symlink is resolved from its real location, so `dest` needs its real path when
         // `node_modules` or the workspace's directory is itself a symlink.
         let is_linked = resolve_linked_node_modules(&mut dest);
-        let linked_member = if !is_linked && pkg_res.tag == ResolutionTag::Workspace {
-            let path = lockfile.str(pkg_res.workspace());
-            lockfile.linked_members.get(path)
-        } else {
-            None
-        };
+        let linked_member =
+            if !is_linked && let ResolutionKind::Workspace(workspace) = pkg_res.kind() {
+                let path = lockfile.str(workspace);
+                lockfile.linked_members.get(path)
+            } else {
+                None
+            };
         if cfg!(not(windows))
             && let Some(member) = linked_member
         {
@@ -2012,7 +2008,11 @@ impl<'a> Installer<'a> {
                 real_len: if all_real { dest.len() } else { real_len },
                 node_modules_len,
                 is_behind_link,
-                is_absolute: all_absolute || (cfg!(windows) && is_linked && !stays_behind_link),
+                form: if all_absolute || (cfg!(windows) && is_linked && !stays_behind_link) {
+                    LinkForm::Absolute
+                } else {
+                    LinkForm::Relative
+                },
                 #[cfg(windows)]
                 fallback_junction_target: &to,
             };
@@ -2035,18 +2035,24 @@ impl<'a> Installer<'a> {
 
             let dep_pkg_id = self.store.ids(dep.entry_id).pkg_id;
             let dep_res = &pkg_resolutions[dep_pkg_id as usize];
-            let folder_is_inside_this_package = dep_res.tag == ResolutionTag::Folder
-                && super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id);
+            let folder_inside_this_package = match dep_res.kind() {
+                ResolutionKind::Folder(folder)
+                    if super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
+                {
+                    Some(folder)
+                }
+                _ => None,
+            };
             let dep_is_nested_folder =
                 self.store.entries.items_nested_folder()[dep.entry_id.get() as usize];
             // `build_store` only binds a nested folder to the packages containing it.
-            debug_assert!(folder_is_inside_this_package || !dep_is_nested_folder);
+            debug_assert!(folder_inside_this_package.is_some() || !dep_is_nested_folder);
 
-            let dep_store_path = if folder_is_inside_this_package {
+            let dep_store_path = if let Some(folder) = folder_inside_this_package {
                 let Some(package_dir_name) = entry_node_modules_name else {
                     continue;
                 };
-                let folder = dep_res.folder().slice(string_buf);
+                let folder = folder.slice(string_buf);
                 let Some(path) = self.nested_folder_path(entry_id, package_dir_name, folder)?
                 else {
                     continue;
@@ -2079,8 +2085,8 @@ impl<'a> Installer<'a> {
         }
 
         // See `Lockfile::bundled_by_folder`.
-        if pkg_res.tag == ResolutionTag::Folder {
-            let folder = pkg_res.folder().slice(string_buf);
+        if let ResolutionKind::Folder(folder) = pkg_res.kind() {
+            let folder = folder.slice(string_buf);
             for bundled in lockfile.bundled_by_folder(folder) {
                 let dep_name = bundled.name.slice(string_buf);
                 let Ok(shipped) = build_abs_path(|path| {
@@ -2123,7 +2129,7 @@ impl<'a> Installer<'a> {
                     continue;
                 }
                 if let Ok(dest) = self.abs_dependency_link_path(entry_id, dep.dep_id)
-                    && is_link(&dest) == Some(true)
+                    && occupant(&dest) == Occupant::Link
                 {
                     let _ = remove_link(&dest);
                 }
@@ -2588,10 +2594,10 @@ impl<'a> Installer<'a> {
 
     fn append_store_node_modules_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
         let pkg_res = self.resolution(entry_id);
-        match pkg_res.tag {
-            ResolutionTag::Root => {}
-            ResolutionTag::Workspace => {
-                append_workspace_path(buf, self.lockfile().str(pkg_res.workspace()));
+        match pkg_res.kind() {
+            ResolutionKind::Root => {}
+            ResolutionKind::Workspace(workspace) => {
+                append_workspace_path(buf, self.lockfile().str(workspace));
             }
             _ => self.append_local_store_entry_path(buf, entry_id),
         }
@@ -2676,12 +2682,12 @@ impl<'a> Installer<'a> {
 
     fn append_store_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
         let pkg_res = self.resolution(entry_id);
-        match pkg_res.tag {
-            ResolutionTag::Workspace => {
-                append_workspace_path(buf, self.lockfile().str(pkg_res.workspace()));
+        match pkg_res.kind() {
+            ResolutionKind::Workspace(workspace) => {
+                append_workspace_path(buf, self.lockfile().str(workspace));
             }
-            ResolutionTag::Symlink => {
-                let target = self.lockfile().str(pkg_res.symlink());
+            ResolutionKind::Symlink(symlink) => {
+                let target = self.lockfile().str(symlink);
                 let base: &[u8] = if crate::dependency::is_link_path(target) {
                     bun_fs::FileSystem::get().top_level_dir()
                 } else {
@@ -2764,7 +2770,7 @@ fn check_len(path: Path) -> sys::Result<Path> {
         .map_err(|_| sys::Error::from_code(sys::E::ENAMETOOLONG, sys::Tag::symlink))
 }
 
-/// Checks the length, because `is_link` reports a path that is too long as missing.
+/// Checks the length, because `occupant` reports a path that is too long as missing.
 fn build_path(append: impl FnOnce(&mut Path)) -> sys::Result<Path> {
     let mut path = Path::new();
     append(&mut path);
@@ -2832,18 +2838,24 @@ pub(crate) fn installed_marker<'b>(
     }
 }
 
-/// Returns whether `path` itself is a symlink (or a junction on Windows), or `None` if nothing
-/// exists there.
-pub(crate) fn is_link(path: &ZStr) -> Option<bool> {
+/// What is at a path, without following it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Occupant {
+    Missing,
+    /// A symlink, or a junction on Windows.
+    Link,
+    Real,
+}
+
+pub(crate) fn occupant(path: &ZStr) -> Occupant {
     #[cfg(windows)]
-    {
-        sys::get_file_attributes(path).map(|a| a.is_reparse_point)
-    }
+    let is_link = sys::get_file_attributes(path).map(|a| a.is_reparse_point);
     #[cfg(not(windows))]
-    {
-        sys::lstat(path)
-            .ok()
-            .map(|st| sys::posix::s_islnk(st.st_mode as u32))
+    let is_link = (sys::lstat(path).ok()).map(|st| sys::posix::s_islnk(st.st_mode as u32));
+    match is_link {
+        None => Occupant::Missing,
+        Some(true) => Occupant::Link,
+        Some(false) => Occupant::Real,
     }
 }
 

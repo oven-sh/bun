@@ -4,7 +4,7 @@ use crate::lexer as js_lexer;
 use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
 use crate::parser::{
-    PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
+    Form, PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
     StrictModeFeature, statement_cares_about_scope,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
@@ -661,8 +661,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .map(|n| n.ref_);
                         }
                         let open_parens_loc = func.func.open_parens_loc;
-                        func.func =
-                            p.visit_func(core::mem::take(&mut func.func), open_parens_loc, false);
+                        func.func = p.visit_func(
+                            core::mem::take(&mut func.func),
+                            open_parens_loc,
+                            Form::Declaration,
+                        );
                         p.react_compiler_candidate_name = None;
 
                         if p.is_control_flow_dead {
@@ -833,8 +836,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     StmtData::SClass(mut class_ref) => {
                         let class: &mut S::Class = &mut *class_ref;
-                        let _ =
-                            p.visit_class(s2_loc, &mut class.class, data.default_name.ref_, false);
+                        let _ = p.visit_class(
+                            s2_loc,
+                            &mut class.class,
+                            data.default_name.ref_,
+                            Form::Declaration,
+                        );
 
                         if p.is_control_flow_dead {
                             restore_dead!();
@@ -971,7 +978,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         let open_parens_loc = data.func.open_parens_loc;
         let this_expr_count_before = p.this_expr_count;
-        data.func = p.visit_func(core::mem::take(&mut data.func), open_parens_loc, false);
+        data.func = p.visit_func(
+            core::mem::take(&mut data.func),
+            open_parens_loc,
+            Form::Declaration,
+        );
         p.in_deleted_export = original_in_deleted;
         p.react_compiler_candidate_name = None;
 
@@ -1126,7 +1137,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.in_deleted_export = true;
         }
 
-        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, false);
+        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, Form::Declaration);
         p.in_deleted_export = original_in_deleted;
 
         // Remove the export flag inside a namespace
@@ -1346,11 +1357,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         if let Some(label) = &mut data.label {
             let name = p.load_name_from_ref(label.ref_);
-            let res = p.find_label_symbol(label.loc, name);
-            if res.found {
-                label.ref_ = res.r#ref;
-            } else {
-                data.label = None;
+            match p.find_label_symbol(label.loc, name) {
+                Some(found) => label.ref_ = found.r#ref,
+                None => data.label = None,
             }
         } else if !p.fn_or_arrow_data_visit.is_inside_loop
             && !p.fn_or_arrow_data_visit.is_inside_switch
@@ -1372,9 +1381,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         if let Some(label) = &mut data.label {
             let name = p.load_name_from_ref(label.ref_);
-            let res = p.find_label_symbol(label.loc, name);
-            label.ref_ = res.r#ref;
-            if res.found && !res.is_loop {
+            let found = p.find_label_symbol(label.loc, name);
+            label.ref_ = found.map_or(Ref::NONE, |it| it.r#ref);
+            if found.is_some_and(|it| !it.is_loop) {
                 let r = js_lexer::range_of_identifier(p.source, stmt.loc);
                 p.log().add_range_error_fmt(
                     Some(p.source),
@@ -2336,8 +2345,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // ts_namespace is set for the enum scope (push_scope_for_visit_pass populated it
         // during the parse pass); exported_members is an arena-backed `StoreRef`.
-        let mut exported_members: js_ast::StoreRef<js_ast::TSNamespaceMemberMap> =
-            p.current_scope.ts_namespace.unwrap().exported_members;
+        let ts_namespace = p.current_scope.ts_namespace.as_ref().unwrap();
+        let mut exported_members = ts_namespace.exported_members;
 
         // We normally don't fold numeric constants because they might increase code
         // size, but it's important to fold numeric constants inside enums since

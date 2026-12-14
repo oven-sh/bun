@@ -6,12 +6,17 @@
 //!   body of an arrow function.
 //! - The message: something is missing, something is in excess, or just that the type isn't assignable.
 
+use super::context::PatternNames;
+use super::decl::MissingTypeArgument;
+use super::errors_iteration::ContextualParamType;
 use super::explain::NOWHERE;
-use super::explain_relation::RelationDiagnostic;
+use super::explain_relation::{ExplainedRelation, RelationDiagnostic};
 use super::relate::Relation;
 use super::related::FileSpan;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent};
+use crate::check::services::SignatureKind;
+use crate::check::symbols::IterationProtocol;
 
 /// `getImpliedConstraint`: reduces `[X] extends [Y]` to `X extends Y`, repeatedly. In tsgo's AST an element with a
 /// name, a `?` or a `...` isn't a tuple type node, and neither is a `ParenthesizedType`, so unwrapping stops there. A
@@ -28,9 +33,7 @@ fn unwrap_unary_tuples(
         written: ty,
         member_type: TupleMemberType::Plain,
         name: Atom::NONE,
-        optional: false,
-        rest: false,
-        has_dots: false,
+        form: TupleElemForm::Required,
         start: hir[ty].pos,
         end: hir[ty].end,
     };
@@ -38,8 +41,7 @@ fn unwrap_unary_tuples(
     let is_plain = |elem: &TupleElem, parent: TypeNodeId| {
         elem.ty.is_some()
             && elem.name.is_none()
-            && !elem.optional
-            && !elem.rest
+            && elem.form == TupleElemForm::Required
             && super::spans::Spans::of(hir)
                 .parens_before(hir[parent].pos as usize, hir[elem.ty].pos as usize)
                 .next()
@@ -221,6 +223,9 @@ impl Checker<'_, '_> {
     /// `c.checkTypeAssignableToAndOptionallyElaborate(c.checkExpressionCached(initializer), t, node, initializer, nil, nil)`
     fn check_initializer(&mut self, file: FileId, initializer: ExprId, t: TypeId, node: FileSpan) {
         let source = self.type_of_expr(file, initializer);
+        if self.orders_clones_as_created() && self.compares_signatures_with(source, t) {
+            self.note_signatures_resolved(file, source);
+        }
         let expr = Some((file, initializer));
         self.check_type_assignable_to_and_optionally_elaborate(
             source,
@@ -234,8 +239,7 @@ impl Checker<'_, '_> {
     }
 
     /// `checkVariableLikeDeclaration` for a variable, starting at "validate the initializer". `type_of_name` is what
-    /// `getTypeOfSymbol` returned. `links.resolvedType` may be another type, if a loop's back edge led here again and assigned
-    /// it from what the loop had collected until then.
+    /// `getTypeOfSymbol` returned for a name: the type it computed, even if a resolution inside it assigned another one.
     pub(super) fn check_variable_initializer(
         &mut self,
         file: FileId,
@@ -264,10 +268,10 @@ impl Checker<'_, '_> {
                 ExprKind::Call(_) | ExprKind::New(_) | ExprKind::Await(_)
             );
         // FOR SPEED: without an annotation the variable's type is the widened type of the initializer, except in a
-        // `for`-`of`, where it's the element type.
+        // `for`-`of`, where it's the element type, and in a `for`-`in`.
         if decl.ty.is_none()
             && !is_quick_type_of_signature
-            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } if left == stmt))
+            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } | StmtKind::ForIn { left, .. } if left == stmt))
         {
             return;
         }
@@ -278,10 +282,7 @@ impl Checker<'_, '_> {
         if self.is_binding_pattern_in_ambient_or_type_node(file, decl.pat) {
             return;
         }
-        let target = match type_of_name {
-            Some(ty) => ty,
-            None => self.type_of_pat(file, decl.pat),
-        };
+        let target = type_of_name.unwrap_or_else(|| self.type_of_pat(file, decl.pat));
         let target = self.convert_auto_to_any(target);
         let source = self.type_of_expr(file, decl.init);
         // `getESSymbolLikeTypeForNode`, `isValidESSymbolDeclaration`: for a `const` with an identifier name, in its own
@@ -297,6 +298,9 @@ impl Checker<'_, '_> {
             }
             _ => source,
         };
+        if self.orders_clones_as_created() && self.compares_signatures_with(source, target) {
+            self.note_signatures_resolved(file, source);
+        }
         let at = (file, hir[decl.pat].pos, self.end_of_pat(file, decl.pat));
         self.check_type_assignable_to_and_optionally_elaborate(
             source,
@@ -507,7 +511,7 @@ impl Checker<'_, '_> {
     }
 
     /// True if `pat` is, or is part of, a parameter of a function without a body.
-    fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
+    pub(super) fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
         use crate::bind::PatParent;
         let (hir, bound) = (self.hir(file), self.bound(file));
         loop {
@@ -556,7 +560,9 @@ impl Checker<'_, '_> {
         // A binding pattern is compared with `getWidenedTypeForVariableLikeDeclaration`, not with a symbol's type. The
         // adjustments of `assignContextualParameterTypes` and `assignParameterType` only reach the symbol's type.
         let index = (p.0 - hir[func].params.start) as usize;
-        let (Some(ty), _) = self.contextual_param_type_at_check(file, func, index) else {
+        let (ContextualParamType::AsChecked(ty) | ContextualParamType::Instantiated(ty)) =
+            self.contextual_param_type_at_check(file, func, index)
+        else {
             return resolved;
         };
         let ty = if is_optional { self.optional(ty) } else { ty };
@@ -741,8 +747,7 @@ impl Checker<'_, '_> {
         else {
             return;
         };
-        // `Some(false)`: created from a pattern whose names are all known.
-        if self.pattern_of_type(context) != Some(false) {
+        if self.pattern_of_type(context) != Some(PatternNames::AllKnown) {
             return;
         }
         let Some(members) = self.members(context) else {
@@ -898,11 +903,10 @@ impl Checker<'_, '_> {
             let (type_arguments, mapper) = effective.get_or_insert_with(|| {
                 // `getEffectiveTypeArguments`
                 let actual = self.types_from_nodes(file, nodes);
+                let missing = MissingTypeArgument::in_file(hir);
                 let filled = match sig {
-                    Some(sig) => {
-                        self.fill_sig_type_args_as(sig, type_parameters, &actual, hir.is_js)
-                    }
-                    None => self.fill_type_args_as(type_parameters, &actual, hir.is_js),
+                    Some(sig) => self.fill_sig_type_args_as(sig, type_parameters, &actual, missing),
+                    None => self.fill_type_args_as(type_parameters, &actual, missing),
                 };
                 let mapper = self.mapper_from(type_parameters, &filled);
                 (filled, mapper)
@@ -931,7 +935,7 @@ impl Checker<'_, '_> {
         let constructor = self.base_constructor_type_of_class(sym);
         let apparent = self.apparent_type(constructor);
         // `getConstructorsForTypeArguments`
-        for sig in self.signatures(apparent, true) {
+        for sig in self.signatures(apparent, SignatureKind::Construct) {
             let type_parameters = self.sig_type_params(sig);
             if nodes.len() < self.min_type_argument_count(&type_parameters)
                 || nodes.len() > type_parameters.len()
@@ -1034,7 +1038,7 @@ impl Checker<'_, '_> {
             }
             if is_variable
                 && let TypeNodeKind::Mapped(m) = hir[parent].kind
-                && ty == self.type_param(file, hir[m].param)
+                && self.non_distributed(ty) == self.type_param(file, hir[m].param)
                 && let Some((_, constraint)) = self.mapped_key_flow_constraint(file, parent, node)
             {
                 constraints.push(constraint);
@@ -1103,8 +1107,9 @@ impl Checker<'_, '_> {
     }
 
     /// The mapped type arm of `getConditionalFlowTypeOfType`. If `node` is the template `X` of the mapped type
-    /// `parent`, written `{ [K in keyof T]: X }` without an `as` clause, and the constraint of `T` is arrays and tuples
-    /// only, returns `K` and the constraint `number | `${number}`` that `K` has inside `X`.
+    /// `parent`, which has no `as` clause and whose keys are those of a type parameter `T`
+    /// (`getHomomorphicTypeVariable`), and the constraint of `T` is arrays and tuples only, returns `K` and the
+    /// constraint `number | `${number}`` that `K` has inside `X`.
     fn mapped_key_flow_constraint(
         &mut self,
         file: FileId,
@@ -1118,10 +1123,7 @@ impl Checker<'_, '_> {
         if hir[m].ty != node || hir[m].name_ty.is_some() {
             return None;
         }
-        let Some((source, true)) = self.mapped_modifiers_source(file, parent) else {
-            return None;
-        };
-        let source = self.actual_type_variable(source);
+        let source = self.homomorphic_type_variable(file, parent, MapperId::IDENTITY)?;
         let constraint = self.constraint_of_type_param(source)?;
         // `everyType` applies the predicate to `never` itself, which has no parts.
         if constraint.is_never()
@@ -1155,12 +1157,12 @@ impl Checker<'_, '_> {
     /// `getTypeFromTypeNode` of a tuple element: `getTypeFromOptionalTypeNode`, `getTypeFromRestTypeNode`,
     /// `getTypeFromNamedTupleTypeNode`.
     pub(super) fn type_from_tuple_element(&mut self, file: FileId, elem: TupleElem) -> TypeId {
-        if elem.has_dots {
+        if elem.has_dots() {
             let element = super::errors_type_nodes::rest_element_type_node(self.hir(file), &elem);
             return self.type_from_node(file, element.unwrap_or(elem.ty));
         }
         let ty = self.type_from_node(file, elem.ty);
-        if elem.optional {
+        if elem.is_optional() {
             self.optional_property(ty)
         } else {
             ty
@@ -1330,7 +1332,7 @@ impl Checker<'_, '_> {
                 return TypeId::ERROR;
             }
         }
-        match self.iteration_types(declared, is_async) {
+        match self.iteration_types(declared, IterationProtocol::of(flags)) {
             // If awaiting it is an error, the declared type is used.
             Some(t) if is_async => {
                 let returned = self.map_type(t.returned, |c, m| c.awaited_argument(m).unwrap_or(m));
@@ -1468,6 +1470,7 @@ impl Checker<'_, '_> {
         if self.try_is_type_related_to(source, target, Relation::Assignable, false) == Ok(true) {
             return true;
         }
+        // Nothing a discarded task reports is kept.
         if error_node.is_none() || self.task.was_discarded() {
             return false;
         }
@@ -1589,9 +1592,9 @@ impl Checker<'_, '_> {
         head_message: Option<u32>,
         diagnostic_output: Option<&mut Vec<Reported>>,
     ) -> bool {
-        for construct in [true, false] {
+        for kind in [SignatureKind::Construct, SignatureKind::Call] {
             let mut would_do = false;
-            for sig in self.signatures(source, construct) {
+            for sig in self.signatures(source, kind) {
                 let returned = self.sig_return(sig);
                 if !self.is_any(returned)
                     && !returned.is_never()
@@ -1609,7 +1612,10 @@ impl Checker<'_, '_> {
             if !self.check_type_assignable_to_ex(source, target, Some(node), head_message, output)
                 && let Some(mut diagnostic) = diags.pop()
             {
-                let code = if construct { 6213 } else { 6212 };
+                let code = match kind {
+                    SignatureKind::Construct => 6213,
+                    SignatureKind::Call => 6212,
+                };
                 diagnostic.add_related_info(self.new_diagnostic(node, code, &[]));
                 self.report_diagnostic(diagnostic, diagnostic_output);
                 return true;
@@ -1880,6 +1886,8 @@ impl Checker<'_, '_> {
         }
         // In `CompareTypes` order, because ties go to whichever comes first, or last.
         let parts = self.parts(target);
+        let as_met = self.members_as_met(parts);
+        let parts = as_met.as_deref().unwrap_or(parts);
         // `findMatchingTypeReferenceOrTypeAliasReference`
         if let TypeData::Ref { target: declared, .. } = *self.data(source)
             && let Some(&same) = parts.iter().find(|&&t| matches!(*self.data(t), TypeData::Ref { target: other, .. } if other == declared))
@@ -1909,12 +1917,12 @@ impl Checker<'_, '_> {
             return Some(other);
         }
         // `findBestTypeForInvokable`
-        for construct in [false, true] {
-            if !self.signatures(source, construct).is_empty()
+        for kind in [SignatureKind::Call, SignatureKind::Construct] {
+            if !self.signatures(source, kind).is_empty()
                 && let Some(callable) = parts
                     .iter()
                     .copied()
-                    .find(|&t| !self.signatures(t, construct).is_empty())
+                    .find(|&t| !self.signatures(t, kind).is_empty())
             {
                 return Some(callable);
             }
@@ -1976,7 +1984,7 @@ impl Checker<'_, '_> {
         let Some(sig) = self.single_call_signature(source) else {
             return false;
         };
-        let expected = self.signatures(target, false);
+        let expected = self.signatures(target, SignatureKind::Call);
         if expected.is_empty() {
             return false;
         }
@@ -2040,38 +2048,32 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── diagnostics ─────────────────────────────
 
-    /// `checkTypeRelatedToEx(source, target, assignableRelation, errorNode, headMessage)` with 2684 as the head message,
-    /// for two types that the caller already found to be unrelated. `error_span` is the span of `errorNode`.
-    pub(super) fn report_this_not_assignable(
+    /// `checkTypeRelatedToEx(source, target, assignableRelation, errorNode, headMessage)` with 2684 as the head message.
+    /// `error_span` is the span of `errorNode`.
+    pub(super) fn check_this_assignable(
         &mut self,
         source: TypeId,
         target: TypeId,
         error_span: FileSpan,
-    ) {
+    ) -> bool {
         let relation = Relation::Assignable;
-        let (is_related, diagnostic) =
-            self.relation_diagnostic(source, target, relation, error_span, Some(2684));
-        let diagnostic = match diagnostic {
-            // The caller used a different relation, so there's no elaboration to give.
-            None if is_related && self.related(source, target, relation) => {
-                self.relation_error_without_elaboration(source, target, error_span)
-            }
-            Some(diagnostic) => diagnostic,
-            None => return,
-        };
+        let diagnostic =
+            match self.relation_diagnostic(source, target, relation, error_span, Some(2684)) {
+                ExplainedRelation::Related => return true,
+                ExplainedRelation::Unrelated(None) => return false,
+                ExplainedRelation::Unrelated(Some(diagnostic)) => diagnostic,
+            };
         let RelationDiagnostic {
             at,
             mut lines,
             related,
         } = diagnostic;
-        if lines.is_empty() {
-            return;
-        }
         let first = lines.remove(0);
         let mut diagnostic = Reported::new(at, first.code, first.args);
         super::explain::add_lines(&mut diagnostic.message_chain, lines);
         diagnostic.related_information = related;
         self.add_diagnostic(diagnostic);
+        false
     }
 
     /// True if `getTypeWithThisArgument` changes `ty`: a reference with a `this` type to instantiate, or an

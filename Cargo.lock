@@ -172,6 +172,7 @@ dependencies = [
  "bun_glob",
  "bun_hash",
  "bun_js_parser",
+ "bun_opaque",
  "bun_options_types",
  "bun_paths",
  "bun_react_compiler",
@@ -653,7 +654,6 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_dispatch",
- "bun_dotenv",
  "bun_io",
  "bun_ptr",
  "bun_threading",
@@ -733,6 +733,7 @@ name = "bun_global_allocator"
 version = "0.0.0"
 dependencies = [
  "bun_malloc",
+ "libc",
 ]
 
 [[package]]
@@ -740,6 +741,7 @@ name = "bun_hash"
 version = "0.0.0"
 dependencies = [
  "bun_highway",
+ "bun_pod",
  "rustc-hash",
 ]
 
@@ -748,6 +750,7 @@ name = "bun_highway"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_alloc",
  "bun_pod",
 ]
 
@@ -814,27 +817,10 @@ dependencies = [
 name = "bun_http_jsc"
 version = "0.0.0"
 dependencies = [
- "bstr",
- "bun_alloc",
- "bun_analytics",
- "bun_base64",
- "bun_boringssl",
- "bun_collections",
  "bun_core",
- "bun_highway",
  "bun_http",
- "bun_http1",
  "bun_http_types",
- "bun_io",
  "bun_jsc",
- "bun_opaque",
- "bun_ptr",
- "bun_uws",
- "bun_uws_sys",
- "bun_websocket",
- "bun_zlib",
- "strum",
- "thiserror",
 ]
 
 [[package]]
@@ -1244,6 +1230,7 @@ name = "bun_lint_eslint"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_collections",
  "bun_core",
  "bun_glob",
  "bun_hash",
@@ -1325,6 +1312,7 @@ dependencies = [
  "bun_semver",
  "bun_sort",
  "bun_text_diff",
+ "bun_zstd",
  "smallvec",
 ]
 
@@ -1387,6 +1375,7 @@ dependencies = [
 name = "bun_lsquic_sys"
 version = "0.0.0"
 dependencies = [
+ "bun_boringssl_sys",
  "bun_core",
  "bun_opaque",
  "bun_sys",

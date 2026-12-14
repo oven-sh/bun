@@ -17,7 +17,8 @@ const compilerOptions = {
 };
 
 type Case = { name: string; source: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1. Under `noEmit`, it prints the errors of declaration files only if there are
+// no other errors, so a literal that repeats a name has its TS1117 alone. TypeScript 7.0.2 prints them beside it.
 const cases: Case[] = [
   {
     name: "a nested array before an array",
@@ -53,13 +54,8 @@ const cases: Case[] = [
     name: "the place of the first member",
     source:
       'export const v = { b: [{}], a: (1 as any) ? { c: "y" satisfies unknown } : {}, b: [{ c: "z" satisfies unknown }, {}] };\n',
-    errors: [
-      "a.ts(1,23): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.",
-      "a.ts(1,32): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,54): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,80): error TS1117: An object literal cannot have multiple properties with the same name.",
-      "a.ts(1,93): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-    ],
+    // TypeScript 7.0.2 also prints TS9017 at (1,23) and TS9013 at (1,32), (1,54) and (1,93).
+    errors: ["a.ts(1,80): error TS1117: An object literal cannot have multiple properties with the same name."],
   },
   {
     name: "ten members",

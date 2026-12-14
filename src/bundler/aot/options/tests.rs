@@ -171,12 +171,12 @@ fn default_options_convert() {
             assert!(log.msgs.is_empty());
             assert_eq!(
                 options.code.conditions,
-                byte_lists(&["bun", "node", "node-addons", "aot"])
+                byte_lists(&["bun", "node", "module-sync", "node-addons", "aot"])
             );
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
             assert!(!options.load.omits_builtin_modules);
-            assert!(!options.load.runs_tests);
+            assert!(!options.load.runs_tests());
             assert_eq!(options.paths.module_prefix, b"/$bunfs/root/");
             assert_eq!(options.paths.root_directory, b"/project");
             options.debug_assert_valid();
@@ -350,7 +350,7 @@ fn custom_conditions_append_once() {
     });
     assert_eq!(
         code.conditions,
-        byte_lists(&["bun", "node", "node-addons", "aot", "custom"])
+        byte_lists(&["bun", "node", "module-sync", "node-addons", "aot", "custom"])
     );
     assert_eq!(
         code.custom_conditions,
@@ -367,7 +367,10 @@ fn disabled_addons_remove_condition() {
             ..Default::default()
         });
     });
-    assert_eq!(code.conditions, byte_lists(&["bun", "node", "aot"]));
+    assert_eq!(
+        code.conditions,
+        byte_lists(&["bun", "node", "module-sync", "aot"])
+    );
 }
 
 #[test]
@@ -739,7 +742,7 @@ fn builtin_modules_follow_option() {
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
     assert!(load.omits_builtin_modules);
-    assert!(!load.runs_tests);
+    assert!(!load.runs_tests());
 }
 
 #[test]
@@ -750,7 +753,7 @@ fn test_runner_follows_option() {
         ..Case::default()
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
-    assert!(load.runs_tests);
+    assert!(load.runs_tests());
     assert!(!load.omits_builtin_modules);
 }
 

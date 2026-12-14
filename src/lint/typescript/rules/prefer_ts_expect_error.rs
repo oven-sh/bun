@@ -33,13 +33,13 @@ fn is_valid_ts_ignore_present(comment: Token) -> bool {
 
 /// The same for oxlint. Only a `\n` ends a line.
 fn is_valid_ts_ignore_present_for_oxlint(comment: Token) -> bool {
-    let (value, is_block) = (comment.comment_value(), comment.kind() == TokenKind::Block);
+    let (value, kind) = (comment.comment_value(), comment.kind());
     let mut rest = value;
-    if is_block {
+    if kind == TokenKind::Block {
         let lines = value.strip_suffix(b"\n").unwrap_or(value);
         rest = strings::last_index_of_char(lines, b'\n').and_then(|at| lines.get(at + 1..)).unwrap_or(lines);
     }
-    after_comment_decoration(rest, is_block).starts_with(TS_IGNORE) && comment.kind() != TokenKind::Shebang
+    after_comment_decoration(rest, kind).starts_with(TS_IGNORE) && kind != TokenKind::Shebang
 }
 
 impl Rule for PreferTsExpectError {
@@ -61,10 +61,10 @@ impl Rule for PreferTsExpectError {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         for comment in cx.file().comments() {
-            let is_oxlint = cx.language().is_oxlint;
-            if !match is_oxlint {
-                true => is_valid_ts_ignore_present_for_oxlint(comment),
-                false => is_valid_ts_ignore_present(comment),
+            let tool = cx.language().tool();
+            if !match tool {
+                Tool::Oxlint => is_valid_ts_ignore_present_for_oxlint(comment),
+                Tool::Eslint => is_valid_ts_ignore_present(comment),
             } {
                 continue;
             }
@@ -75,7 +75,7 @@ impl Rule for PreferTsExpectError {
                 let open: &[u8] = if is_line_comment { b"//" } else { b"/*" };
                 let close: &[u8] = if is_line_comment { b"" } else { b"*/" };
                 // oxlint replaces every occurrence in the comment.
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     let parts: Vec<&[u8]> = strings::split(value, TS_IGNORE).collect();
                     return Some(fixer.replace(comment, [open, &parts.join(&b"@ts-expect-error"[..]), close].concat()));
                 }

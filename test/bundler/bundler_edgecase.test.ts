@@ -157,6 +157,17 @@ describe("bundler", () => {
     capture: ["`?`", "hello`\\?`"],
     target: "bun",
   });
+  itBundled("edgecase/NamespaceOfExportStarFromExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as paths from './paths';
+        console.log(typeof paths.join, Object.keys(paths).includes("resolve"));
+      `,
+      "/paths.js": /* js */ `export * from "node:path";`,
+    },
+    target: "node",
+    run: { stdout: "function true" },
+  });
   // https://github.com/oven-sh/bun/issues/2699
   itBundled("edgecase/ImportNamedFromExportStarCJS", {
     files: {

@@ -34,6 +34,7 @@ import { createInterface } from "node:readline";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import path from "path";
+import { npmAtOneMoment } from "../../../_util/npm-at-one-moment";
 const debug = process.env.DEBUG ? console.log : () => {};
 
 const originalProcessEnv = process.env;
@@ -153,6 +154,14 @@ describe("ChildProcess.spawn()", () => {
       errors: [],
     });
   });
+});
+
+it("fork() takes the path of a module in a Buffer", async () => {
+  using dir = tempDir("fork-buffer", { "child.js": `process.send("from the child", () => process.disconnect());` });
+  const modulePath: any = Buffer.from(path.join(String(dir), "child.js"));
+  const child = fork(modulePath, [], { execPath: process.execPath, env: bunEnv });
+  const [[message], [code]] = await Promise.all([once(child, "message"), once(child, "exit")]);
+  expect({ message, code }).toEqual({ message: "from the child", code: 0 });
 });
 
 describe("fork() IPC", () => {
@@ -1546,7 +1555,7 @@ it("it accepts stdio passthrough", async () => {
     cmd: [bunExe(), "install"],
     cwd: package_dir,
     stdio: ["inherit", "pipe", "pipe"],
-    env: bunEnv,
+    env: { ...bunEnv, ...npmAtOneMoment() },
   });
   const [installStderr, installExitCode] = await Promise.all([installProc.stderr.text(), installProc.exited]);
   if (installExitCode !== 0) {

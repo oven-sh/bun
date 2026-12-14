@@ -499,14 +499,13 @@ one reference (`StringImpl::setMutableFlags()`). Rules:
   `String::thread_isolated_copy()`, `ThreadIsolated<T>`, or own bytes
   (`Box<[u8]>`, `clone_utf8` on arrival).
 - Letting several VMs reach one impl (process-global registry, one
-  `SerializedScriptValue` with many receivers): `String::make_thread_shareable()`
-  (C++ `Bun::makeThreadShareable` / `threadShareableCopy` /
-  `toCrossThreadShareable`) once — pre-hashed, never atomized in place, so each
+  `BroadcastChannel` message with many receivers): `String::make_thread_shareable()`
+  (C++ `Bun::makeThreadShareable`) once — pre-hashed, never atomized in place, so each
   receiver's atom table takes its own copy — then hand out plain `clone()`s.
   Static strings already qualify.
 
 Worked examples: `ObjectURLRegistry`, `StandaloneModuleGraph::File`, the
-structured-clone object fast paths.
+long strings of a structured-clone message.
 
 ## Common Patterns
 

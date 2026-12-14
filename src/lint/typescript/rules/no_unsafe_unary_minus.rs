@@ -22,9 +22,9 @@ impl NoUnsafeUnaryMinus {
         };
         // tsgolint's message has the first union part that isn't a number or bigint, typescript-eslint's has the whole
         // type.
-        let reported = match cx.language().is_oxlint {
-            true => part,
-            false => arg_type,
+        let reported = match cx.language().tool() {
+            Tool::Oxlint => part,
+            Tool::Eslint => arg_type,
         };
         cx.report(node, UNARY_MINUS).data("type", reported.to_text());
     }

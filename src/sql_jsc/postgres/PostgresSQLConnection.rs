@@ -37,6 +37,7 @@ use crate::postgres::{PostgresSQLQuery, PostgresSQLStatement};
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{self, ConnectionTimers, TimedConnection};
 use crate::shared::server_identity;
+use crate::shared::sql_data_cell::RowShape;
 use crate::shared::start_tls::{start_tls, verifies_certificate};
 use bun_sql::postgres::AnyPostgresError;
 use bun_sql::postgres::PostgresErrorOptions;
@@ -78,7 +79,7 @@ pub struct PostgresSQLConnection {
     pipeline: JsCell<Pipeline>,
 
     write_buffer: JsCell<OffsetByteList>,
-    read_buffer: JsCell<OffsetByteList>,
+    read_buffer: Cell<OffsetByteList>,
     writer: Cell<Writer>,
 
     pub(crate) poll_ref: KeepAlive,
@@ -393,8 +394,7 @@ impl PostgresSQLConnection {
             )
         });
         debug!("flushData: wrote {}/{} bytes", wrote, chunk.len());
-        if wrote > 0 {
-            let wrote = usize::try_from(wrote).expect("int cast");
+        if let Ok(wrote @ 1..) = usize::try_from(wrote) {
             SocketMonitor::write(&chunk[..wrote]);
             self.write_buffer.with_mut(|b| b.consume(wrote));
         }
@@ -825,7 +825,7 @@ fn open(
                 && BUN_FEATURE_FLAG_DISABLE_SQL_AUTO_PIPELINING.get() != Some(true),
         )),
         write_buffer: JsCell::new(OffsetByteList::default()),
-        read_buffer: JsCell::new(OffsetByteList::default()),
+        read_buffer: Cell::new(OffsetByteList::default()),
         writer: Cell::new(Writer::Idle),
         poll_ref: KeepAlive::default(),
         global_object: BackRef::new(global_object),
@@ -1486,18 +1486,18 @@ impl PostgresSQLConnection {
         };
         let global = self.global();
         let result_mode = request.result_mode.get();
-        let objects = match result_mode {
-            SQLQueryResultMode::Objects => true,
-            SQLQueryResultMode::Raw | SQLQueryResultMode::Values => false,
-        };
-        if objects {
+        if result_mode == SQLQueryResultMode::Objects {
             let owner = self.js_value.get().try_get().unwrap_or_default();
             statement
                 .columns
                 .with_mut(|columns| columns.build_structure(owner, global));
         }
         let columns = statement.columns.get();
-        let structure = objects.then_some(&columns.structure);
+        let shape = match result_mode {
+            SQLQueryResultMode::Objects => RowShape::Object(&columns.structure),
+            SQLQueryResultMode::Values => RowShape::Values,
+            SQLQueryResultMode::Raw => RowShape::Raw,
+        };
 
         let mut putter = DataCell::Putter {
             list: SmallVec::new(),
@@ -1532,15 +1532,7 @@ impl PostgresSQLConnection {
         let pending_value =
             postgres_sql_query::js::pending_value_get_cached(this_value).unwrap_or_default();
         pending_value.ensure_still_alive();
-        match putter.to_js(
-            pending_value,
-            structure
-                .and_then(|structure| structure.js_value())
-                .unwrap_or(JSValue::UNDEFINED),
-            columns.flags,
-            result_mode,
-            structure,
-        ) {
+        match putter.to_js(pending_value, columns.flags, shape) {
             Ok(result) if pending_value.is_empty() => {
                 postgres_sql_query::js::pending_value_set_cached(this_value, global, result)
             }

@@ -32,6 +32,11 @@ pub(crate) fn whole_groups(bits: u64, size: usize) -> u64 {
     (run_starts(bits, size) & (u64::MAX / group)) * group
 }
 
+/// Sets the whole of each such group that has any bit set.
+pub(crate) fn touched_groups(bits: u64, size: usize) -> u64 {
+    !whole_groups(!bits, size)
+}
+
 #[inline]
 pub(crate) fn ones(mut bits: u64) -> impl Iterator<Item = usize> {
     core::iter::from_fn(move || {

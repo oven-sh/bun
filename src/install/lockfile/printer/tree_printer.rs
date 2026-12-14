@@ -3,7 +3,7 @@ use bun_io::Write;
 use bun_semver as semver;
 
 use crate::lockfile_real::package::PackageColumns as _;
-use crate::package_manager_real::{PackageUpdateInfo, TrackInstalledBin};
+use crate::package_manager_real::{Importer, PackageUpdateInfo, TrackInstalledBin};
 use bun_core::fmt::{PathSep, escape_control_chars};
 use bun_install::lockfile::{Printer, package::Meta as PackageMeta, reachable};
 use bun_install::{
@@ -14,6 +14,25 @@ use bun_sys::Fd;
 
 type Bitset = DynamicBitSet;
 
+enum Section<'a> {
+    /// The summary has no other sections, so `print_catalog_entry_updates` runs here.
+    Sole {
+        id_map: &'a mut [DependencyID],
+    },
+    Root,
+    /// Has a header.
+    Workspace,
+}
+
+impl Section<'_> {
+    fn id_map(&mut self) -> Option<&mut [DependencyID]> {
+        match self {
+            Section::Sole { id_map } => Some(id_map),
+            Section::Root | Section::Workspace => None,
+        }
+    }
+}
+
 fn print_installed_workspace_section<W: Write>(
     this: &Printer,
     manager: &mut PackageManager,
@@ -21,12 +40,9 @@ fn print_installed_workspace_section<W: Write>(
     workspace_package_id: PackageID,
     installed: &Bitset,
     printed_new_install: &mut bool,
-    id_map: Option<&mut [DependencyID]>,
+    mut section: Section<'_>,
     update_owners: &[PackageID],
-    // The summary has no other sections, so `print_catalog_entry_updates` runs here.
-    sole_section: bool,
     enable_ansi_colors: bool,
-    print_section_header: bool,
 ) -> Result<(), crate::Error> {
     let lockfile = &this.lockfile;
     let string_buf = lockfile.buffers.string_bytes.as_slice();
@@ -50,7 +66,7 @@ fn print_installed_workspace_section<W: Write>(
     // `updating_packages` holds one original per name, so a name declared by several owners (or groups) is one row.
     let mut update_dedupe: HashMap<PackageNameHash, ()> = HashMap::new();
 
-    let mut id_map = id_map;
+    let print_section_header = matches!(section, Section::Workspace);
     macro_rules! print_section_header_once {
         () => {
             if print_section_header && !printed_section_header {
@@ -76,7 +92,7 @@ fn print_installed_workspace_section<W: Write>(
                 dep_id,
                 installed,
                 if owner == workspace_package_id {
-                    id_map.as_deref_mut()
+                    section.id_map()
                 } else {
                     None
                 },
@@ -103,7 +119,7 @@ fn print_installed_workspace_section<W: Write>(
     }
 
     if !print_section_header {
-        if sole_section
+        if matches!(section, Section::Sole { .. })
             && print_catalog_entry_updates(
                 this,
                 manager,
@@ -144,7 +160,7 @@ fn print_installed_workspace_section<W: Write>(
             manager,
             dep_id,
             installed,
-            id_map.as_deref_mut(),
+            section.id_map(),
             pkg_metas,
         ) {
             ShouldPrintPackageInstallResult::Return => return Ok(()),
@@ -246,8 +262,8 @@ fn should_print_package_install(
     }
 
     let resolution = this.lockfile.packages.items_resolution()[package_id as usize];
-    if resolution.tag == resolution::Tag::Npm {
-        let npm_version = resolution.npm().version;
+    if let resolution::Kind::Npm(npm) = resolution.kind() {
+        let npm_version = npm.version;
         let string_buf = this.lockfile.buffers.string_bytes.as_slice();
         if let Some(entry) = update_info_of(manager, dependency, string_buf) {
             if let Some(original_version) = entry.original_version {
@@ -476,9 +492,9 @@ fn print_transitive_updates<W: Write>(
             continue;
         }
         let resolution = &pkg_resolutions[package_id];
-        if resolution.tag != resolution::Tag::Npm {
+        let resolution::Kind::Npm(npm) = resolution.kind() else {
             continue;
-        }
+        };
         let name = names[package_id].slice(string_buf);
         let Some(info) = manager.updating_packages.get(name) else {
             continue;
@@ -489,7 +505,7 @@ fn print_transitive_updates<W: Write>(
         let Some(original) = info.original_version else {
             continue;
         };
-        let version = resolution.npm().version;
+        let version = npm.version;
         if original.eql(version) {
             continue;
         }
@@ -677,11 +693,9 @@ pub(crate) fn print<W: Write>(
                 0,
                 installed,
                 &mut had_printed_new_install,
-                None,
+                Section::Root,
                 &[0],
-                /* sole_section */ false,
                 enable_ansi_colors,
-                /* print_section_header */ false,
             )?;
 
             for &workspace_dep_id in &workspaces_to_print {
@@ -693,11 +707,9 @@ pub(crate) fn print<W: Write>(
                     workspace_package_id,
                     installed,
                     &mut had_printed_new_install,
-                    None,
+                    Section::Workspace,
                     &[workspace_package_id],
-                    /* sole_section */ false,
                     enable_ansi_colors,
-                    /* print_section_header */ true,
                 )?;
             }
         } else {
@@ -729,11 +741,14 @@ pub(crate) fn print<W: Write>(
                         .filter(|&importer| {
                             importer < end
                                 && targets.iter().any(|target| {
-                                    target.matches(
-                                        importer == 0,
-                                        name_hashes[importer as usize],
-                                        names[importer as usize].slice(string_buf),
-                                    )
+                                    target.matches(if importer == 0 {
+                                        Importer::Root
+                                    } else {
+                                        Importer::Member {
+                                            name_hash: name_hashes[importer as usize],
+                                            name: names[importer as usize].slice(string_buf),
+                                        }
+                                    })
                                 })
                         })
                         .collect();
@@ -747,11 +762,11 @@ pub(crate) fn print<W: Write>(
                 workspace_package_id,
                 installed,
                 &mut had_printed_new_install,
-                Some(&mut id_map),
+                Section::Sole {
+                    id_map: &mut id_map,
+                },
                 &update_owners,
-                /* sole_section */ true,
                 enable_ansi_colors,
-                /* print_section_header */ false,
             )?;
         }
     } else {

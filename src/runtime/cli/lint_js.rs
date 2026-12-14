@@ -257,7 +257,7 @@ fn start_vm(
     let options = jsc::VirtualMachineInitOptions {
         cli_args: cli_args.cloned(),
         argv: &ARGV,
-        is_main_thread: false,
+        thread: jsc::virtual_machine::VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options).map_err(|error| failed(error.name()))?;
@@ -275,7 +275,6 @@ fn start_vm(
         })
         .map_err(|error| failed(error.name()))?;
     vm.load_extra_env();
-    vm.event_loop().ensure_waker();
     Ok(())
 }
 
@@ -416,7 +415,7 @@ impl Start {
                 true => jsc::expect_few_lint_vms(),
                 false => jsc::expect_vm_per_thread(self.is_short.load(Ordering::Relaxed)),
             }
-            // The first VM also creates process-wide singletons like `FileSystem::instance()`, which isn't safe from
+            // The first VM also initializes process-wide singletons like `FileSystem`, which isn't safe from
             // several threads at once. So the others wait here until it's up.
             first = Some(start_vm(log, self.cli_args.get()).and_then(|()| {
                 let vm = VirtualMachine::get();
@@ -727,6 +726,18 @@ impl Shared {
     }
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Activity {
+    #[default]
+    Working,
+    /// A call of `with_vm_here` is on its stack.
+    InVmCall,
+    /// It's waiting for work.
+    Idle,
+    /// It has run the `exit` handlers, or freed its VM.
+    Gone,
+}
+
 /// A thread with a VM.
 #[derive(Default)]
 struct Member {
@@ -736,14 +747,9 @@ struct Member {
     failure: Option<Vec<u8>>,
     /// How many calls its VM has answered.
     calls: u8,
-    /// A call of `with_vm_here` is on its stack.
-    is_in_use: bool,
-    /// It's waiting for work.
-    is_idle: bool,
+    activity: Activity,
     /// It frees its VM once it's done with its file, and takes no more work.
     is_freed: bool,
-    /// It has run the `exit` handlers, or freed its VM.
-    is_gone: bool,
     /// [`Shared::number`] of the last work that it has finished its part of.
     done_with: u64,
     /// The same for the last work that it has started helpers for, and how many of them are at it.
@@ -859,7 +865,8 @@ impl Crew {
     /// `Err` if a thread couldn't be started.
     fn start_more(crew: &Arc<Crew>, state: &mut CrewState) -> Result<(), Vec<u8>> {
         loop {
-            let free = |it: &&Member| !it.is_freed && (it.is_idle || it.is_starting());
+            let free =
+                |it: &&Member| !it.is_freed && (it.activity == Activity::Idle || it.is_starting());
             let light = state.posted.iter().filter(|it| it.size < HEAVY).count();
             // SAFETY: read from `shared` under the lock.
             let has_files = (state.shared).is_some_and(|it| unsafe { it.work() }.needs_realms());
@@ -929,7 +936,8 @@ impl Crew {
                 return Next::End { frees };
             }
             // Heavy jobs go to the first member. It leaves the other jobs alone as long as another member is free.
-            let others_are_free = (state.all.iter().skip(1)).any(|it| it.is_idle && !it.is_freed);
+            let others_are_free =
+                (state.all.iter().skip(1)).any(|it| it.activity == Activity::Idle && !it.is_freed);
             let found = match at {
                 0 => (state.posted.iter().position(|it| it.size >= HEAVY))
                     .or_else(|| state.posted.front().filter(|_| !others_are_free).map(|_| 0)),
@@ -962,9 +970,11 @@ impl Crew {
                 Some(shared) => return Next::Light(shared),
                 None => {}
             }
-            state.all[at].is_idle = state.all[at].helpers == 0;
+            if state.all[at].helpers == 0 {
+                state.all[at].activity = Activity::Idle;
+            }
             self.is_posted.wait_guarded(&mut state);
-            state.all[at].is_idle = false;
+            state.all[at].activity = Activity::Working;
         }
     }
 
@@ -1017,7 +1027,7 @@ impl Crew {
                 }
                 Next::End { frees } => {
                     end_vm(frees);
-                    crew.state.lock().all[at].is_gone = true;
+                    crew.state.lock().all[at].activity = Activity::Gone;
                     crew.is_over.notify_all();
                     break;
                 }
@@ -1172,8 +1182,8 @@ impl Crew {
     fn with_vm_of(crew: &Arc<Crew>, at: usize, size: usize, then: &mut dyn FnMut(&mut dyn Vm)) {
         let (is_outermost, failure) = {
             let member = &mut crew.state.lock().all[at];
-            let was_in_use = core::mem::replace(&mut member.is_in_use, true);
-            (!was_in_use, member.failure.clone())
+            let before = core::mem::replace(&mut member.activity, Activity::InVmCall);
+            (before != Activity::InVmCall, member.failure.clone())
         };
         then(&mut Own { crew, at, failure });
         if !is_outermost {
@@ -1181,7 +1191,7 @@ impl Crew {
         }
         collect_between_files();
         let mut state = crew.state.lock();
-        state.all[at].is_in_use = false;
+        state.all[at].activity = Activity::Working;
         Crew::note_file(crew, &mut state, at, size);
     }
 
@@ -1193,7 +1203,10 @@ impl Crew {
         if at != 0
             && state.memory.is_too_much(planned)
             && vms.count - state.heavy_vms() > 1
-            && !state.all.iter().any(|it| it.is_freed && !it.is_gone)
+            && !state
+                .all
+                .iter()
+                .any(|it| it.is_freed && it.activity != Activity::Gone)
         {
             state.memory.freed_at = state.memory.files_done;
             state.all[at].is_freed = true;
@@ -1273,7 +1286,7 @@ impl Crew {
         for at in 0..state.all.len() {
             state.ends = Some(at);
             self.is_posted.notify_all();
-            while !state.all[at].is_gone {
+            while state.all[at].activity != Activity::Gone {
                 self.is_over.wait_guarded(&mut state);
             }
         }

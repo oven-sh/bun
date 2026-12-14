@@ -197,7 +197,7 @@ fn describe_captured_binding(
             precedes_hoisted_functions: false,
         });
     }
-    let is_entered_once_per_instance = context.has_instances
+    let is_entered_once_per_instance = context.instances.is_some()
         && context.is_entered_once_per_instance(context.scope_of(binding))
         && !matches!(binding, BindingRef::Slot(_, ScopeSlot::ModuleInstance));
     CapturedBinding {

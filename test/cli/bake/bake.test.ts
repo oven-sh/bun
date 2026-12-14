@@ -403,6 +403,7 @@ test.concurrent("bun bake --help", async () => {
       --console # print console logs from browser
       --no-console # don't print console logs from browser
       --check # type check the project first, and again after each change. With errors, do not serve it
+      --runExternalCode # with --check: run the programs from node_modules that contentMappers in tsconfig.json lists
       --no-clear-screen # do not clear the terminal on a reload"
   `);
   expect(exitCode).toBe(0);
@@ -708,6 +709,34 @@ test.concurrent("bun bake loads the plugins of bake.config.ts, with those of bun
   expect(css).toContain(".config-development");
   expect(css).toContain(".bunfig-plugin");
   expect(css).not.toContain(".unchanged");
+});
+
+test.concurrent("bun bake reports what is thrown while it lists the plugins, and keeps serving", async () => {
+  using dir = tempDir("bake-command-plugin-list-throws", {
+    "app/pages/index.html": page,
+    "bake.config.ts": `export default { plugins: [{ name: "a", setup() {} }] };`,
+    "app/server.ts": `
+      function set(value) {
+        if (value?.setup) throw new Error("from the setter");
+        Object.defineProperty(this, 0, { value, writable: true, enumerable: true, configurable: true });
+      }
+      export default {
+        fetch() {
+          Object.defineProperty(Array.prototype, 0, { set, configurable: true });
+          return new Response("armed");
+        },
+      };
+    `,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  expect(await get(url, "/arm")).toBe("200 armed");
+  expect(await get(url, "/")).toBe("500 Plugin Error");
+  expect(await get(url, "/arm")).toBe("200 armed");
+  proc.kill();
+  expect(await proc.stderr.text()).toContain("error: from the setter");
 });
 
 test.concurrent("bun bake listens on localhost when the export of app/server.ts has an empty hostname", async () => {

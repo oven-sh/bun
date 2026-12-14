@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "acc4eda23f9e8ce51e633a33bf63168c8c9027a8";
+export const WEBKIT_VERSION = "28ae21d83bb972b47485d1fc951dcec4091de266";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
 import type { EngineSources } from "../aot.ts";
-import { evaluateCMake, type CMakeEvaluation } from "../cmake.ts";
+import { evaluateCMake, evaluateGeneratorExpressions, type CMakeEvaluation } from "../cmake.ts";
 import type { Config } from "../config.ts";
 import { assert, BuildError } from "../error.ts";
 import { computeCpuTargetFlags, computeHardeningFlags, fuzzilliCoverageFlags, linuxIcuRoot } from "../flags.ts";
@@ -76,6 +76,7 @@ function prebuiltSuffix(cfg: Config): string {
   if (cfg.hardened) s += "-hardened";
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
+  if (cfg.hardenedMalloc) s += "-hardened-malloc";
   return s;
 }
 
@@ -747,10 +748,16 @@ function webkitLists(wk: WebKitBuild): WebKitLists {
       variables: { ...variables, CMAKE_CURRENT_SOURCE_DIR: dir },
       includeMacros: { webkit_include_config_files_if_exists: "PlatformJSCOnly.cmake" },
     });
+    // What a C or C++ compile gets of the list: WebKit's lists have generator expressions where Swift gets another value.
+    const list = (variable: string): string[] =>
+      evaluated
+        .list(variable)
+        .map(item => evaluateGeneratorExpressions(item, ["C", "CXX"]))
+        .filter(item => item !== "");
     // A set: cmake takes a file a list names twice (bmalloc's TZoneLog.cpp on macOS) once.
     return {
-      paths: variable => [...new Set(evaluated.list(variable).map(p => resolve(dir, p)))],
-      values: variable => evaluated.list(variable),
+      paths: variable => [...new Set(list(variable).map(p => resolve(dir, p)))],
+      values: variable => list(variable),
     };
   };
   return { bmalloc: library(wk.BM), wtf: library(join(wk.WTF, "wtf")), jsc: library(wk.JSC) };
@@ -2024,11 +2031,16 @@ function forwardingSource(wk: WebKitBuild, program: string, source: string): Mad
 /**
  * `operator new` reports out of memory through a function bun's runtime defines
  * (src/global_allocator). These programs link the same allocator without that runtime.
+ * Where WebKit sorts what it allocates into domains, it refers to the parts of bun that
+ * do so as well (bmalloc/MimallocDomains.cpp): of bun's C++ there is none here.
  */
 function outOfMemoryHook(cfg: Config, program: string): MadeUpSource {
+  const sortsBindings = cfg.hardenedMalloc
+    ? `extern "C" const unsigned char Bun__bindingsSortIntoDomains;\nconst unsigned char Bun__bindingsSortIntoDomains = 1;\n`
+    : "";
   return [
     join(depBuildDir(cfg, "WebKit"), "programs", program, "OutOfMemory.cpp"),
-    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n`,
+    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n${sortsBindings}`,
   ];
 }
 

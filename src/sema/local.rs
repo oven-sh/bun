@@ -20,6 +20,7 @@
 use crate::table::Prepared;
 use crate::util::{LocalVec, Placement, free_slot, is_too_full, slot_value, slots_for};
 use std::cell::{Cell, RefCell};
+use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -185,7 +186,10 @@ impl MarkedSlots {
         }
         let at = match self.marks.get(vacancy.at) {
             Some(0) if vacancy.table_len == self.marks.len() => vacancy.at,
-            _ => self.free_slot(spread as u32),
+            _ => {
+                cold_path();
+                self.free_slot(spread as u32)
+            }
         };
         self.put(at, slot_value(spread, number));
     }
@@ -835,7 +839,7 @@ impl Log {
 }
 
 /// A `Buffer` has room for this many tables.
-pub(crate) const MAX_TABLES: usize = 80;
+pub(crate) const MAX_TABLES: usize = 96;
 
 /// The task-local parts of all `Buffered` tables, indexed by slot. A field of the `Task`. They're stored inline in the
 /// task, not behind a pointer, so a table whose slot is a compile-time constant finds its part at a fixed offset from
@@ -1275,7 +1279,10 @@ impl<'s> Buffer<'s> {
     #[inline]
     pub(crate) fn shadowed(&self, slot: u32, file: u32, index: u32) -> u32 {
         match self.half(slot) {
-            Some(half) if !half.sparse.is_empty() => half.sparse_cell(node_word(file, index)),
+            Some(half) if !half.sparse.is_empty() => {
+                cold_path();
+                half.sparse_cell(node_word(file, index))
+            }
             _ => 0,
         }
     }

@@ -4,10 +4,11 @@
 use super::SourceDialect;
 use super::mention_use::MentionUse;
 use super::resolver::Resolver;
+use super::written_members::holder_of;
 use crate::builtins::table::{self, BuiltinId};
 use bun_sema::atom::Atom;
-use bun_sema::bind::{Binding, Parent};
-use bun_sema::hir::{ExprId, ExprKind, MemberKey};
+use bun_sema::bind::{AssignmentTarget, Binding};
+use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, PropKey};
 
 /// The globals that are not the same with and without threads.
 const GLOBALS: [BuiltinId; 6] = [
@@ -19,17 +20,17 @@ const GLOBALS: [BuiltinId; 6] = [
     BuiltinId::Atomics,
 ];
 
-/// Each field has a bit for each of `GLOBALS`.
+/// What is done with the global `Thread`. The others turn nothing on: programs without threads have those names too.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct ThreadGlobals {
-    used: u8,
-    stored: u8,
+    used: bool,
+    stored: bool,
 }
 
 impl ThreadGlobals {
-    /// A program that stores a global of one of these names means its own.
+    /// A program that stores a global of that name means its own.
     pub fn need_threads(self) -> bool {
-        self.used & !self.stored != 0
+        self.used && !self.stored
     }
 
     pub fn add(&mut self, other: ThreadGlobals) {
@@ -68,26 +69,53 @@ impl Resolver<'_, '_> {
                 continue;
             }
             self.output.mentions_that_observe_threads.push(Some(expr));
-            let outermost = self.outermost_assertion_of(expr);
-            if bound.is_write_only_access(hir, outermost) {
-                self.output.thread_globals.stored |= 1 << position;
-            } else if self.needs_threads(GLOBALS[position], expr, outermost) {
-                self.output.thread_globals.used |= 1 << position;
+            if GLOBALS[position] != BuiltinId::Thread {
+                continue;
             }
+            if self.may_be_created_by_store(expr) {
+                self.output.thread_globals.stored = true;
+            } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
+                self.output.thread_globals.used = true;
+            }
+        }
+        if let [Some(thread), ..] = atoms {
+            self.output.thread_globals.stored |= self.may_define_global_indirectly(thread);
         }
     }
 
-    fn needs_threads(&self, global: BuiltinId, expr: ExprId, outermost: ExprId) -> bool {
-        match (global, self.classify_use(expr)) {
-            (BuiltinId::Atomics, _) | (_, MentionUse::Inspected) => false,
-            (BuiltinId::Lock, MentionUse::Called(_)) => true,
-            // It is also an interface of Web Locks, which libraries look at and nobody can construct.
-            (BuiltinId::Lock, _) => {
-                let parent = self.input.bound.parent_of_expr(outermost);
-                matches!(parent, Parent::ClassExtends(_))
+    fn may_be_created_by_store(&self, target: ExprId) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        match bound.get_assignment_target(hir, self.outermost_assertion_of(target)) {
+            Some(AssignmentTarget::Assign(None) | AssignmentTarget::ForInOrOf) => true,
+            Some(AssignmentTarget::Assign(Some(BinOp::Nullish | BinOp::Or))) => {
+                hir.member_key(target).is_some()
             }
-            _ => true,
+            _ => false,
         }
+    }
+
+    /// By a call, or through a variable: `(root => { root.Thread = Own })(globalThis)`.
+    fn may_define_global_indirectly(&self, name: Atom) -> bool {
+        let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
+        if !holders.any(|it| it == BuiltinId::GlobalThis) {
+            return false;
+        }
+        let hir = self.input.hir;
+        // Following the operand of every call would take quadratic time.
+        let spells_key = hir.props.iter().any(|it| it.key == PropKey::Name(name))
+            || (self.evaluated_exprs())
+                .any(|it| matches!(hir[it].kind, ExprKind::String(text) if text == name));
+        self.evaluated_exprs().any(|expr| {
+            let defines = match hir.member_key(expr) {
+                Some((object, key)) => {
+                    key == MemberKey::Name(name)
+                        && self.may_be_created_by_store(expr)
+                        && self.global_object_flows_to(object)
+                }
+                None => spells_key && self.is_call_that_may_define_global(expr, name),
+            };
+            defines && self.is_evaluated(expr)
+        })
     }
 
     pub(super) fn note_thread_global_in_pattern(&mut self, holder: BuiltinId, name: Atom) {
@@ -99,8 +127,6 @@ impl Resolver<'_, '_> {
             return;
         };
         self.output.mentions_that_observe_threads.push(None);
-        if !matches!(GLOBALS[position], BuiltinId::Atomics | BuiltinId::Lock) {
-            self.output.thread_globals.used |= 1 << position;
-        }
+        self.output.thread_globals.used |= GLOBALS[position] == BuiltinId::Thread;
     }
 }

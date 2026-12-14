@@ -4960,6 +4960,23 @@ test.concurrent("react-compiler leaves a string that grows long to the engine", 
         const s = "${Buffer.alloc(5000, "x")}";
         return <div title={[${Array(6).fill("s").join(", ")}].join("")} n={n} />;
       }
+      export function Keyed({ n, o }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        return <div title={[${Array(6).fill("o[s]").join(", ")}].join("")} n={n} />;
+      }
+      export function Stored({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        const o = {};
+        ${Array(6).fill("o[s] = n;").join(" ")}
+        return <div title={o} n={n} />;
+      }
+      export function Known({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        if (!s || s.length < 5000) {
+          useNever(n);
+        }
+        return <div title={s} n={n} />;
+      }
       export function Short({ n }) {
         let s = "ab";
         s += s;
@@ -4968,8 +4985,10 @@ test.concurrent("react-compiler leaves a string that grows long to the engine", 
       }
     `,
     "main.js": `
-      import { Added, Template, Short, Read } from "./out.js";
+      import { Added, Template, Short, Read, Keyed, Stored, Known } from "./out.js";
+      const o = { [Buffer.alloc(5000, "x")]: "key" };
       console.log(Added({ n: 1 }).title.length, Template({ n: 1 }).title.length, Short({ n: 1 }).title, Read({ n: 1 }).title.length);
+      console.log(Keyed({ n: 1, o }).title, Object.values(Stored({ n: 1 }).title), Known({ n: 1 }).title.length);
     `,
     "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
     "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
@@ -4998,9 +5017,16 @@ test.concurrent("react-compiler leaves a string that grows long to the engine", 
   );
   expect(build).toMatchObject({ stderr: "", exitCode: 0 });
   const out = await Bun.file(join(String(dir), "out.js")).text();
-  expect(out.length).toBeLessThan(32 * 1024);
+  expect(out.length).toBeLessThan(48 * 1024);
   expect(out).toContain(`"abab-abab"`);
-  expect(await run("main.js")).toEqual({ stdout: "131072 131072 abab-abab 30000\n", stderr: "", exitCode: 0 });
+  expect(out.match(/ _c\(/g)).toHaveLength(7);
+  // The compiler still knows what the string is, so it drops the branch with the conditional hook, which it would refuse.
+  expect(out).not.toContain("useNever");
+  expect(await run("main.js")).toEqual({
+    stdout: "131072 131072 abab-abab 30000\nkeykeykeykeykeykey [ 1 ] 5000\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 // Each default in a pattern is a join. EnterSSA made a phi at each join for each variable that is read after it, and

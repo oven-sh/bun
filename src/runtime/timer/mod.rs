@@ -4,7 +4,7 @@
 use bun_core::{Timespec, TimespecMockMode};
 use bun_io::heap::HeapNode as _;
 use bun_jsc::js_threads::seats;
-use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
+use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine, VmThread};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
 use std::sync::Arc;
@@ -385,9 +385,9 @@ impl All {
         0
     }
 
-    pub(crate) fn init(vm: &VirtualMachine) -> Self {
+    pub(crate) fn init(thread: &VmThread) -> Self {
         Self {
-            last_id: Cell::new(if vm.is_js_thread() {
+            last_id: Cell::new(if matches!(thread, VmThread::JsThreads { .. }) {
                 TimerIds::BLOCK
             } else {
                 1

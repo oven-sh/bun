@@ -230,7 +230,7 @@ pub(crate) fn on_internal_message_primary<'a>(
 
 pub(crate) fn handle_internal_message_primary(
     global: &JSGlobalObject,
-    subprocess: &Subprocess<'_>,
+    subprocess: &Subprocess,
     message: JSValue,
 ) -> JsResult<()> {
     let Some(ipc_data) = subprocess.ipc() else {

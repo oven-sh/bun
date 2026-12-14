@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use core::ptr::NonNull;
 
 use crate::webcore::ReadableStream;
 use bun_io::max_buf;
@@ -19,8 +18,7 @@ pub(crate) struct PipeReader {
     // `ParentRef` encapsulates the single unsafe deref behind a safe `Deref`/`get()`;
     // the Subprocess owns this PipeReader (via `Readable::Pipe`) and is guaranteed
     // live whenever `process.is_some()`.
-    // `'static` erases the borrow-checker lifetime (Subprocess is heap-pinned).
-    process: Cell<Option<ParentRef<Subprocess<'static>>>>,
+    process: Cell<Option<ParentRef<Subprocess>>>,
     event_loop: bun_io::EventLoopCtx,
     ref_count: RefCount<PipeReader>,
     /// Held from `start()` until the read ends or moves into a stream.
@@ -37,7 +35,7 @@ impl PipeReader {
 
     pub(crate) fn create(
         event_loop: &EventLoop,
-        process: NonNull<Subprocess<'static>>,
+        process: ParentRef<Subprocess>,
         result: StdioResult,
         limit: Option<&max_buf::OwnerRef>,
     ) -> Attached<PipeReader> {
@@ -48,7 +46,7 @@ impl PipeReader {
         let this = RefPtr::new(PipeReader {
             ref_count: RefCount::init(),
             start_ref: Cell::new(None),
-            process: Cell::new(Some(ParentRef::from(process))),
+            process: Cell::new(Some(process)),
             reader,
             event_loop: event_loop.event_loop_ctx(),
             stdio_result: Cell::new(result),
@@ -59,14 +57,11 @@ impl PipeReader {
         this.into()
     }
 
-    /// # Safety
-    /// `this` is live. It may be freed.
-    pub(crate) unsafe fn on_io(this: *mut Self, event: IoEvent) {
-        // SAFETY: fn contract. Filling the buffer releases no ref.
-        let result = unsafe { (*this).reader.read((*this).event_loop, Some(event)) };
-        if !matches!(result, ReadResult::Pending) {
-            // SAFETY: fn contract.
-            unsafe { RefPtr::init_ref(this) }.on_read_result(result);
+    /// Once the read has ended, returns `start_ref` and the result for [`Self::on_read_result`], which may free `self`.
+    pub(crate) fn on_io(&self, event: IoEvent) -> Option<(RefPtr<Self>, ReadResult)> {
+        match self.reader.read(self.event_loop, Some(event)) {
+            ReadResult::Pending => None,
+            result => Some((self.start_ref.take()?, result)),
         }
     }
 
@@ -105,7 +100,7 @@ impl PipeReader {
         self.on_read_result(started.unwrap_or_else(ReadResult::Err));
     }
 
-    fn on_read_result(self: &RefPtr<Self>, result: ReadResult) {
+    pub(crate) fn on_read_result(self: &RefPtr<Self>, result: ReadResult) {
         let output = match result {
             ReadResult::Pending => return,
             ReadResult::Done => Readable::Buffer(self.reader.take_buffer().into_boxed_slice()),

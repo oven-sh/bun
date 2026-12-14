@@ -11,6 +11,7 @@ import {
   inBothModes,
   isExact,
   lose,
+  nothingAdded,
   passed,
   withLog,
   type HeadsAndBodies,
@@ -501,6 +502,48 @@ test.concurrent("a global that an option can leave out stays tracked", async () 
   const program = `const buffer = new SharedArrayBuffer(4);
     console.log(new Thread(() => typeof Temporal === "object" && buffer instanceof SharedArrayBuffer && !new Int32Array(buffer)[0]).join());`;
   expect(await analyze(program)).toEqual(isExact);
+});
+
+inBothModes("becoming a prototype is a write", flags => {
+  const reading = (made: string, inherit = "Object.create(it)") => `
+    const it = ${made};
+    const thread = new Thread(() => { ${inherit}; });
+    const found = it.absent; // shared
+    thread.join();
+    console.log(found === undefined);`;
+
+  test.each(["Buffer.alloc(2)", "[1]", "new Map()", "() => {}", "{ a: 1 }"])("to %s", async made => {
+    expect(await analyze(reading(made), nothingAdded, ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([
+    "Object.setPrototypeOf({}, it)",
+    "Reflect.setPrototypeOf({}, it)",
+    "return { __proto__: it }",
+    "({}).__proto__ = it",
+    "(class extends it {})",
+    "function F() {} F.prototype = it; new F()",
+    "function F() {} F.prototype = it; (class extends F {})",
+    "function F() {} F.prototype = it; Reflect.construct(Map, [], F)",
+    "function* g() {} g.prototype = it; g()",
+  ])("by %s", async inherit => {
+    expect(await analyze(reading("class {}", inherit), nothingAdded, ...flags)).toMatchObject({
+      missed: [],
+      run: passed,
+    });
+  });
+
+  test("but not to its heirs", async () => {
+    const program = `
+      const it = { inherited: 1 };
+      const thread = new Thread(() => {
+        const heir = Object.create(it); // either
+        heir.own = 1;
+        return heir.own + heir.inherited;
+      });
+      console.log(thread.join() === 2);`;
+    expect(await analyze(program, nothingAdded, ...flags)).toMatchObject(isExact);
+  });
 });
 
 test.concurrent.each(["Math.max", "Math", "Date", "TextEncoder"])(

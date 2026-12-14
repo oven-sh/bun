@@ -904,6 +904,39 @@ test.concurrent.each(["mine[0] + mine.length !== 3", "seen.has(mine) || (i < 3 &
   120_000,
 );
 
+test.concurrent(
+  "threads list the properties of objects while they make them prototypes",
+  async () => {
+    const program = `${onFourThreads}
+    class Point { #hidden = 1; x = 1; y = 0.5; }
+    function make(n) {
+      const byName = {};
+      for (let i = 0; i < 3 + (n % 40); i++) byName["k" + i] = i;
+      delete byName.k1;
+      return [byName, { list: [n], b: "b" }, JSON.parse('{"p":[1]}'), new Point()];
+    }
+    function read(objects) {
+      let sum = 0;
+      for (const object of objects) {
+        for (const name in object) sum += name.length + Object.hasOwn(object, name);
+        sum += Object.keys({ ...object }).length + JSON.stringify(object).length + ("x" in Object.create(object));
+      }
+      return sum;
+    }
+    const items = Array.from({ length: 500 }, (_, n) => make(n));
+    const expected = items.map((_, n) => read(make(n))), met = new Int32Array(items.length);
+    console.log(onFourThreads(() => items.every((item, n) => {
+      Atomics.add(met, n, 1);
+      for (let spins = 0; spins < 20000 && Atomics.load(met, n) < 4; spins++);
+      return read(item) === expected[n];
+    })).join());
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "true,true,true,true\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
 describe("proof checks of the length of a typed array that another thread changes during a loop", () => {
   const views = ["new Uint8Array(6)", "new Float64Array(6)", "Buffer.alloc(6)"];
   const program = (change: string, afterLoop = "") => `
@@ -963,6 +996,14 @@ describe("proof checks of the length of a typed array that another thread change
     "allow it to hide a method where %s",
     async (_, start) => {
       expect(await runForEachView(start + program("view.at = () => 100", "+ own.at(0)"))).toEqual(printingTwice(106));
+    },
+    120_000,
+  );
+
+  test.concurrent(
+    "allow it to become a prototype",
+    async () => {
+      expect(await runForEachView(program("Object.create(view)"))).toEqual(printingTwice(6));
     },
     120_000,
   );

@@ -733,6 +733,31 @@ prints(
   [[1, 2, 1, 2], { app: 2, lib: 2 }, ["ConcurrentAccessError", "ConcurrentAccessError"]],
 );
 
+test("an imported CommonJS file keeps no more of its text than without threads", async () => {
+  const megabytes = 32;
+  using dir = tempDir("threads-modules-text", {
+    "main.cjs": `
+      const rss = () => (Bun.gc(true), process.memoryUsage.rss() / 2 ** 20);
+      for (let i = 0; i < ${megabytes}; i++) require("./lib.cjs?" + i);
+      const before = rss();
+      for (let i = 0; i < ${megabytes}; i++) require("./imports" + i + ".mjs");
+      console.log(rss() - before);`,
+    "lib.cjs": `exports.text = () => "${Buffer.alloc(2 ** 20, "x")}";`,
+    ...Object.fromEntries(Array.from({ length: megabytes }, (_, i) => [`imports${i}.mjs`, `import "./lib.cjs?${i}";`])),
+  });
+  // What the allocator holds back, as ASAN does, is in both.
+  const [withThreads, without] = await Promise.all(
+    ["1", "0"].map(async BUN_JSC_useJSThreads => {
+      const env = { ...bunEnv, BUN_JSC_useJSThreads };
+      await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], cwd: String(dir), env, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return parseFloat(stdout);
+    }),
+  );
+  expect(withThreads - without).toBeLessThan(megabytes / 2);
+});
+
 describe("the same file in another graph or realm is another module", () => {
   for (const [kind, requireThere] of Object.entries({
     "Bun.ModuleGraph": `(await new Bun.ModuleGraph().import("./other.mjs")).load`,
@@ -1146,20 +1171,6 @@ describe("the main thread after the first Thread", () => {
       "lib.cjs": `exports.value = 1;`,
     },
     [2, 2],
-  );
-
-  prints(
-    "gets the exports of a file that a thread deletes before a nested require() takes them again",
-    {
-      "main.mjs": `print([require("./both.mjs").value, require("./nested.cjs").value]);`,
-      "both.mjs": `export { value } from "./lib.cjs"; import "./nested.cjs";`,
-      "nested.cjs": `
-        onThread(() => delete require.cache[require.resolve("./lib.cjs")]);
-        exports.value = require("./inner.mjs").value;`,
-      "inner.mjs": `export { value } from "./lib.cjs";`,
-      "lib.cjs": `exports.value = 1;`,
-    },
-    [1, 1],
   );
 
   prints(

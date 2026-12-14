@@ -99,6 +99,18 @@ const cases = {
       assert.throws(() => Object.setPrototypeOf(global, global), { message: "cyclic __proto__ value" });
     }
   },
+
+  "a context and its object agree after a deletion"() {
+    const sandbox = {};
+    const global = globalOf(sandbox);
+    const remove = () => delete global.key;
+    const check = () => {
+      assert.strictEqual("key" in global, "key" in sandbox);
+      remove();
+    };
+    race(() => (global.key = 1), remove, check);
+    race(() => Object.defineProperty(global, "key", { value: 1, configurable: true }), remove, check);
+  },
 };
 
 cases[process.argv[2]]();

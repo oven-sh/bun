@@ -59,6 +59,7 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
     "eval declares a function while it is deleted",
     "Atomics refuse the globalThis of a contextified object",
     "no prototype cycle goes through a globalThis",
+    "a context and its object agree after a deletion",
   ])(
     "%s",
     async name => {

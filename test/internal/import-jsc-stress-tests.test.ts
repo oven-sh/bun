@@ -63,6 +63,7 @@ const marked = "//@ runDefault\n//@ slow!\n" + passes;
 const condition = '//@ requireOptions("--useJIT=false") if $memoryLimited\n' + passes;
 const belowTheCode = passes + "//@ skip\n";
 const licensed = "// Copyright 2013 the V8 project authors. All rights reserved.\n" + passes;
+const importsAPackage = 'await import("a-package-that-no-test-installs").catch(() => {});\n';
 
 test.concurrent("a new file that exits 0 every time becomes a fixture", async () => {
   using dir = tempDir("import-jsc-stress-tests", {
@@ -219,7 +220,7 @@ test.concurrent("the command prints what became of each file", async () => {
   });
   const commits = await webkit(String(dir), {
     "JSTests/stress/fails.js": fails,
-    "JSTests/stress/imports-a-package.js": 'await import("a-package-that-no-test-installs").catch(() => {});\n',
+    "JSTests/stress/imports-a-package.js": importsAPackage,
     "JSTests/stress/marked.js": marked,
     "JSTests/stress/passes.js": passes,
   });
@@ -249,6 +250,9 @@ test.concurrent("the command prints what became of each file", async () => {
     "",
   ]);
   expect(asked).toEqual([]);
-  expect(Object.keys(filesOf(out))).toEqual(["imports-a-package.js", "passes.js"]);
+  expect(filesOf(out)).toEqual({
+    "imports-a-package.js": "// @bun\n" + importsAPackage,
+    "passes.js": "// @bun\n" + passes,
+  });
   expect(exitCode).toBe(0);
 });

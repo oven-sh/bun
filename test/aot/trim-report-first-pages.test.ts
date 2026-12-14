@@ -301,7 +301,7 @@ test("formatters keep the locales that they are made with", async () => {
 });
 
 // Bun's library reads `constructor` from objects that nobody knows. That hands out no constructor of a formatter, which could then be given any locale.
-test.failing(
+test(
   "a formatter keeps its locale beside code that reads `constructor` from what it is handed: every locale for ja",
   async () => {
     const beside = await report(

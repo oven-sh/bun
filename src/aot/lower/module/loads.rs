@@ -349,6 +349,35 @@ pub(crate) fn lower_import_call(
     }
 }
 
+/// What `await import("bun")` gives. Nobody but the await takes the promise, so the object is in no promise.
+pub(crate) fn lower_await_of_import(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    operand: ExprId,
+) -> Option<ValueId> {
+    let hir = lowering.file.hir;
+    let call = hir.skip_type_assertions(operand);
+    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
+        return None;
+    };
+    let position = hir[call].pos;
+    if args.len() != 1
+        || hir.replaces_evaluation(position)
+        || hir.replaced_evaluation(call).is_some()
+    {
+        return None;
+    }
+    let modules = lowering.file.inputs.modules;
+    let site = ImportSiteKind::ImportCall(call);
+    let SiteAnswer::Module(module) = modules.site_answer(lowering.file.file, site) else {
+        return None;
+    };
+    let object = find_object_replacing_namespace(hir, lowering.file.decisions(), args, module)?;
+    lowering.set_position(position);
+    let nothing = lowering.builder.undefined();
+    lowering.emit_await(nothing);
+    Some(lowering.emit_builtin_import(object, None))
+}
+
 fn lower_written_import(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,

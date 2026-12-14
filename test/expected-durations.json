@@ -336,6 +336,10 @@
     "default": 1200,
     "asan": 4800
   },
+  "aot/trim-knows-what-the-host-answers.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
   "aot/standard-streams-beside-run-time-code-in-a-trimmed-executable.test.ts": {
     "default": 6500,
     "asan": 26000

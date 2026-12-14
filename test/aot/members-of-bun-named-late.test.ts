@@ -155,6 +155,7 @@ const walks: [string, string, string][] = [
 const followed = [
   "named on Bun",
   "taken out of Bun by a pattern",
+  "taken out of import()",
   "named on a constant",
   "named on a constant of the module",
   "named on globalThis.Bun",

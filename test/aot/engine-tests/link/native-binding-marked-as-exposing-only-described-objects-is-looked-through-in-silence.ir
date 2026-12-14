@@ -1,8 +1,8 @@
-# The same with the binding of node_fs_binding.bind.ts. Its rows: read, it answers an instance of a class of the host; it is never called. No row of it gives a symbol or says "anything": the look through it
-# raises alone, for the binding answers no one object of the table that lists its members.
+# The same with the binding of node_fs_binding.bind.ts. Its rows: read, it answers an instance of a class of the host; it is never called. The table marks it ExposesOnlyDescribedObjects: every member of the
+# class has a row, so the look through it raises nothing. Without the mark it would, for the binding answers no one object of the table that lists its members.
 # LIBRARY: own
 # RUN: link functions mechanisms=all
-# CHECK-NOT: function f2 unreached
+# CHECK: function f2 unreached
 
 module m0 path="main.js" displayPath="main.js" body=f0
 module m1 path="internal:process/tick_ring" displayPath="internal:process/tick_ring" kind=RuntimeSource exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=InternalProcessTick_ring body=f1

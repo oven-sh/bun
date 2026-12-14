@@ -353,6 +353,7 @@ When Bun waits for one of your promises and then needs an object that is kept to
 - Your own `for await` loop, and the iterator of a `Readable` whose chunks are promises.
 - A `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`. A generator in it can't go on reading its source on the other thread.
 - `WebAssembly.compileStreaming()` and `instantiateStreaming()` of a promise. The instance belongs to the thread that settles it, and a streamed `Response` of any other thread is refused.
+- The `onLoad()` and `module()` of `Bun.plugin()`, if the load began before the program's first `Thread`. The module then runs on the thread that settles the promise.
 - `captureRejections` of an HTTP/2 session.
 - `util.callbackify()`, the hooks and subtests of `node:test`, and the `onResolve()`, `onLoad()` and `onEnd()` of a bundler plugin. Your next callback runs on the other thread, and after `onEnd()` so does the code that awaits `Bun.build()`.
 - `performance.timerify()`, whose entry doesn't reach your observer, and `node:timers/promises` with a promise as its value, which leaves its abort listener behind.
@@ -566,7 +567,7 @@ Any thread can call `controller.abort()`, and all threads see `signal.aborted` a
 
 Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`.
 
-A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too.
+A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. The promises of `read()`, `write()`, `close()`, `abort()` and `cancel()` settle there too, so they wait while that thread is blocked. If it has ended, they settle on the thread that takes its place. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too.
 
 Open one SQLite connection for each thread. Another thread that uses the connection or its statements gets a `ConcurrentAccessError`. Bun closes the connection when its thread ends.
 

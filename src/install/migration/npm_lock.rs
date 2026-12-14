@@ -159,8 +159,6 @@ struct Migrator<'a> {
     /// Indexes of the entries that have no integrity and whose tarball URL is under neither the
     /// configured registry nor the default one.
     unverifiable: Vec<u32>,
-    silent: bool,
-    verbose: bool,
     /// `npm-shrinkwrap.json` or `package-lock.json`, for warnings.
     lockfile_name: &'static str,
 }
@@ -207,8 +205,6 @@ pub(super) fn migrate_packages(
     let mut index = StringHashMap::<u32>::default();
     index.reserve(entry_count);
 
-    let silent = manager.options.log_level.is_silent();
-    let verbose = manager.options.log_level.is_verbose();
     let mut migrator = Migrator {
         this,
         options: &manager.options,
@@ -225,8 +221,6 @@ pub(super) fn migrate_packages(
         url: Vec::new(),
         patched: String::new(),
         unverifiable: Vec::new(),
-        silent,
-        verbose,
         lockfile_name,
     };
 
@@ -388,7 +382,7 @@ impl<'a> Migrator<'a> {
         let name_hash = string_hash(name);
         let name_string = self.this.string_buf().append_with_hash(name, name_hash)?;
 
-        if !self.silent
+        if !self.options.log_level.is_silent()
             && matches!(pkg.get(b"patched"), Some(p) if !matches!(p, E::JsonValue::Boolean(false)))
         {
             if !self.patched.is_empty() {
@@ -801,7 +795,7 @@ impl<'a> Migrator<'a> {
                 };
                 let Some((dep_name, version)) = version.filter(|(_, v)| v.tag() != DepTag::Catalog)
                 else {
-                    if !self.silent {
+                    if !self.options.log_level.is_silent() {
                         bun_core::warn!(
                             "skipping \"{}@{}\" from {}: unsupported version specifier",
                             bun_core::fmt::escape_control_chars(name),
@@ -892,7 +886,7 @@ impl<'a> Migrator<'a> {
                         INVALID_PACKAGE_ID
                     }
                     None => {
-                        if !has_entry && self.verbose {
+                        if !has_entry && self.options.log_level.is_verbose() {
                             bun_core::warn!(
                                 "skipping \"{}@{}\" from package-lock.json: no entry for this dependency of \"{}\"",
                                 bun_core::fmt::for_terminal(bstr::BStr::new(name)),
@@ -955,7 +949,7 @@ impl<'a> Migrator<'a> {
                 .copied()
                 .filter(|&t| !self.link_entries.is_set(t as usize));
             let Some(t) = target else {
-                if self.verbose {
+                if self.options.log_level.is_verbose() {
                     bun_core::warn!(
                         "workspace \"{}\" ({}) not in {}, resolving from package.json",
                         bun_core::fmt::escape_control_chars(&ws.name),
@@ -1053,7 +1047,7 @@ impl<'a> Migrator<'a> {
             return;
         }
         self.skipped_external.set(t as usize);
-        if !self.silent {
+        if !self.options.log_level.is_silent() {
             bun_core::warn!(
                 "skipping \"{}\" from {}: transitive folder dependency \"{}\" is outside the project",
                 bun_core::fmt::escape_control_chars(name),
@@ -1076,7 +1070,7 @@ impl<'a> Migrator<'a> {
     /// Drops the dependency, so that the install resolves it from the `file:` specifier of the
     /// package that declares it.
     fn skip_copied_folder(&mut self, t: u32, name: &[u8]) {
-        if self.verbose && !self.shadowed.is_set(t as usize) {
+        if self.options.log_level.is_verbose() && !self.shadowed.is_set(t as usize) {
             bun_core::warn!(
                 "skipping \"{}\" from {}: folder copied by npm (--install-links)",
                 bun_core::fmt::escape_control_chars(name),
@@ -1114,7 +1108,7 @@ impl<'a> Migrator<'a> {
     }
 
     fn warn_unreachable(&self) {
-        if !self.verbose {
+        if !self.options.log_level.is_verbose() {
             return;
         }
         let mut count: usize = 0;

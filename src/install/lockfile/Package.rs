@@ -2585,13 +2585,13 @@ impl Package<u64> {
 
         for group in &dependency_groups {
             if let Some(dependencies_q) = json.as_property(group.prop) {
-                let root_of_workspaces = match &mut kind {
+                let root_ctx = match &mut kind {
                     PackageKind::Main(root_ctx) if group.behavior.is_workspace() => Some(root_ctx),
                     _ => None,
                 };
                 'brk: {
                     if dependencies_q.expr.is_array() {
-                        let Some(root_ctx) = root_of_workspaces else {
+                        let Some(root_ctx) = root_ctx else {
                             let _ = bun_ast::add_error_pretty!(
                                 log,
                                 source,
@@ -2618,7 +2618,7 @@ impl Package<u64> {
                     }
 
                     if let Some(rows) = JsonObjectStringRows::new(&dependencies_q.expr, &bump) {
-                        if let Some(root_ctx) = root_of_workspaces {
+                        if let Some(root_ctx) = root_ctx {
                             // yarn workspaces expects a "workspaces" property shaped like this:
                             //
                             //    "workspaces": {

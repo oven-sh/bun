@@ -15,7 +15,7 @@ use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
 use bun_http::ssl_config::CertificateList;
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_sys::{self as syscall, Fd, Mode, Stdio};
 use bun_uws::{self as uws, InitializedGroup, SocketGroup};
 
@@ -189,7 +189,7 @@ pub struct RareData {
     // This does not handle ShadowRealm correctly!
     pub(crate) cleanup_hooks: JsCell<Vec<CleanupHook>>,
     /// Joins `cleanup_hooks` once `VirtualMachine::teardown` has everything back from other threads.
-    pub(crate) cleanup_hooks_after_teardown_wait: JsCell<Vec<CleanupHook>>,
+    pub(crate) cleanup_hooks_after_teardown_wait: Cell<Vec<CleanupHook>>,
 
     #[cfg(not(windows))]
     pub(crate) file_polls: OnceCell<Box<FilePollStore>>,
@@ -210,7 +210,7 @@ pub struct RareData {
     /// SHA-256 + map lookup. Ref owned here. Lazy-init body lives in
     /// `bun_runtime` (it calls `SSLContextCache::get_or_create_digest`).
     /// Held until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
-    pub default_client_ssl_ctx: JsCell<Option<boring::OwnedSslCtx>>,
+    pub default_client_ssl_ctx: Cell<Option<boring::OwnedSslCtx>>,
     /// The config of a `fetch` without TLS options, kept so each request doesn't copy and hash the default CA list.
     pub http_client_tls_defaults: JsCell<Option<bun_http::ssl_config::SharedPtr>>,
     pub(crate) tls_defaults_version: Cell<u64>,
@@ -224,20 +224,20 @@ pub struct RareData {
     pub pipe_read_scratch: Box<bun_event_loop::PipeReadScratch>,
 
     /// `node:http2` outbound header block scratch; see [`Self::take_h2_header_scratch`].
-    h2_header_scratch: JsCell<Option<H2HeaderScratch>>,
+    h2_header_scratch: Cell<Option<H2HeaderScratch>>,
     /// Output scratch for one JS-thread `CompressionStream` step; see [`Self::take_compression_scratch`].
-    compression_scratch: JsCell<Option<Vec<u8>>>,
+    compression_scratch: Cell<Option<Vec<u8>>>,
     /// Inflated payload of one `new WebSocket()` client message; see [`Self::take_websocket_inflate_scratch`].
-    websocket_inflate_scratch: JsCell<Option<Vec<u8>>>,
+    websocket_inflate_scratch: Cell<Option<Vec<u8>>>,
 
     // There is intentionally no `aws_signature_cache` field — storage lives in
     // `bun_s3_signing::credentials::AWS_SIGNATURE_CACHE` (process static; it
     // was always reached via the main-thread VM, so it was a singleton in
     // practice). Hosting it in the consumer crate removes the upward
     // `s3_signing → jsc` hook.
-    pub s3_default_client: JsCell<Strong>,
+    pub s3_default_client: Strong,
     /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
-    pub node_quic_callbacks: JsCell<Strong>,
+    pub node_quic_callbacks: Strong,
     default_csrf_secret: OnceCell<[u8; 16]>,
 
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
@@ -266,7 +266,7 @@ impl RareData {
             entropy_cache: JsCell::new(None),
             hot_map: OnceCell::new(),
             cleanup_hooks: JsCell::new(Vec::new()),
-            cleanup_hooks_after_teardown_wait: JsCell::new(Vec::new()),
+            cleanup_hooks_after_teardown_wait: Cell::new(Vec::new()),
             #[cfg(not(windows))]
             file_polls: OnceCell::new(),
             spawn_ipc_group: SocketGroup::default(),
@@ -274,16 +274,16 @@ impl RareData {
             #[cfg(windows)]
             has_test_coordinator_pipe: Default::default(),
             socket_groups: SocketGroups::new(),
-            default_client_ssl_ctx: JsCell::new(None),
+            default_client_ssl_ctx: Cell::new(None),
             http_client_tls_defaults: JsCell::new(None),
             tls_defaults_version: Cell::new(0),
             listening_sockets_for_watch_mode: Mutex::new(Vec::new()),
             pipe_read_scratch: Box::new(bun_event_loop::PipeReadScratch::new()),
-            h2_header_scratch: JsCell::new(None),
-            compression_scratch: JsCell::new(None),
-            websocket_inflate_scratch: JsCell::new(None),
-            s3_default_client: JsCell::new(Strong::empty()),
-            node_quic_callbacks: JsCell::new(Strong::empty()),
+            h2_header_scratch: Cell::new(None),
+            compression_scratch: Cell::new(None),
+            websocket_inflate_scratch: Cell::new(None),
+            s3_default_client: Strong::empty(),
+            node_quic_callbacks: Strong::empty(),
             default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
@@ -639,8 +639,8 @@ fn lazy_group<'a>(
 
 impl RareData {
     pub(crate) fn release_js_handles(&self) {
-        self.s3_default_client.set(Default::default());
-        self.node_quic_callbacks.set(Default::default());
+        self.s3_default_client.clear();
+        self.node_quic_callbacks.clear();
         self.last_base_url.clear();
         (self.node_http_header_values.iter()).for_each(|it| it.set(None));
     }
@@ -681,7 +681,7 @@ impl RareData {
     /// Returns a taken scratch. Keeps the first one returned and drops oversized ones.
     pub fn put_back_h2_header_scratch(&self, mut scratch: H2HeaderScratch) {
         const KEEP: usize = 64 * 1024;
-        if self.h2_header_scratch.get().is_none()
+        if self.h2_header_scratch.is_none()
             && scratch.block.capacity() <= KEEP
             && scratch.encoded.capacity() <= KEEP
         {
@@ -699,7 +699,7 @@ impl RareData {
     /// Hand a taken buffer back; the slot keeps the first one returned and lets an oversized one go.
     pub fn put_back_compression_scratch(&self, mut buffer: Vec<u8>) {
         const KEEP: usize = 256 * 1024;
-        if self.compression_scratch.get().is_none() && buffer.capacity() <= KEEP {
+        if self.compression_scratch.is_none() && buffer.capacity() <= KEEP {
             buffer.clear();
             self.compression_scratch.set(Some(buffer));
         }
@@ -715,7 +715,7 @@ impl RareData {
     /// Hand a taken buffer back; the slot keeps the first one returned and lets an oversized one go.
     pub fn put_back_websocket_inflate_scratch(&self, mut buffer: Vec<u8>) {
         const KEEP: usize = 256 * 1024;
-        if self.websocket_inflate_scratch.get().is_none() && buffer.capacity() <= KEEP {
+        if self.websocket_inflate_scratch.is_none() && buffer.capacity() <= KEEP {
             buffer.clear();
             self.websocket_inflate_scratch.set(Some(buffer));
         }
@@ -776,7 +776,7 @@ impl RareData {
         func: CleanupHookFunction,
     ) {
         self.cleanup_hooks_after_teardown_wait
-            .with_mut(|hooks| hooks.push(CleanupHook::from(global_this, ctx, func)));
+            .extend_from_slice(&[CleanupHook::from(global_this, ctx, func)]);
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.

@@ -17,7 +17,7 @@ use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     self as jsc, EncodedSliceJsc, ErrorCode, JSGlobalObject, JSObject, JSPropertyIterator, JSValue,
-    JsCell, JsClass, JsError, JsResult, SystemError,
+    JsClass, JsError, JsResult, SystemError,
 };
 #[cfg(target_os = "macos")]
 use bun_paths as path;
@@ -201,7 +201,7 @@ pub(crate) struct FFI {
     /// Leaked when not close()d: dlclose on GC is unsound because .ptr addresses escape the collector's view.
     pub dylib: ManuallyDrop<Cell<Option<bun_sys::DynLib>>>,
     /// Leaked like `dylib`.
-    pub functions: ManuallyDrop<JsCell<StringArrayHashMap<Function>>>,
+    pub functions: ManuallyDrop<Cell<StringArrayHashMap<Function>>>,
     /// Leaked like `functions`, which call into it.
     pub shared_state: ManuallyDrop<Cell<Option<TCC::OwnedState>>>,
 }
@@ -210,7 +210,7 @@ impl Default for FFI {
     fn default() -> Self {
         Self {
             dylib: ManuallyDrop::new(Cell::new(None)),
-            functions: ManuallyDrop::new(JsCell::new(StringArrayHashMap::default())),
+            functions: ManuallyDrop::new(Cell::new(StringArrayHashMap::default())),
             shared_state: ManuallyDrop::new(Cell::new(None)),
         }
     }
@@ -1231,7 +1231,7 @@ impl FFI {
         let lib = FFI {
             dylib: ManuallyDrop::new(Cell::new(None)),
             shared_state: ManuallyDrop::new(Cell::new(Some(tcc_state))),
-            functions: ManuallyDrop::new(JsCell::new(core::mem::take(&mut compile_c.symbols.map))),
+            functions: ManuallyDrop::new(Cell::new(core::mem::take(&mut compile_c.symbols.map))),
         };
 
         let js_object = lib.to_js(global_this);
@@ -1317,29 +1317,22 @@ impl FFI {
         // SAFETY: C++ indexes `functionsValue` unchecked up to its length. It is empty or the array
         // that `cc` filled from 0 to its length, which JS never sees.
         let is_running = unsafe { Bun__FFI__closeFunctions(cx.global(), this_value.to_js()) };
+        let mut functions = self.functions.take();
         if is_running {
             // The running call returns into the compiled code, so leak it.
-            self.functions.with_mut(|functions| {
-                let states = functions.values_mut().iter_mut();
-                states
-                    .filter_map(|function| function.state.take())
-                    .for_each(TCC::OwnedState::leak);
-            });
+            let states = functions.values_mut().iter_mut();
+            states
+                .filter_map(|function| function.state.take())
+                .for_each(TCC::OwnedState::leak);
         }
         self.dylib.set(None);
         // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
-        let has_napi_env = self
-            .functions
-            .get()
-            .values()
-            .iter()
-            .any(Function::needs_napi_env);
+        let has_napi_env = functions.values().iter().any(Function::needs_napi_env);
         if let Some(state) = self.shared_state.take()
             && (is_running || has_napi_env)
         {
             state.leak();
         }
-        self.functions.set(StringArrayHashMap::default());
     }
 
     pub(crate) fn print_callback(global: &JSGlobalObject, object: JSValue) -> JsResult<JSValue> {

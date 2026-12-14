@@ -64,8 +64,8 @@ pub(crate) use handlers::{Handlers, HandlersOwner, SocketConfig};
 pub(crate) use listener::{Listener, PreviousSocket};
 pub(crate) use socket_address::SocketAddress;
 pub(crate) use socket_body::{
-    DeferredWriteCompletion, Flags as SocketFlags, NativeCallbacks, NewSocket, SocketMode,
-    TCPSocket, TLSSocket, server_ctx_rejects_unauthorized, server_ctx_requests_cert,
+    DeferredWriteCompletion, Flags as SocketFlags, NewSocket, SocketMode, TCPSocket, TLSSocket,
+    server_ctx_rejects_unauthorized, server_ctx_requests_cert,
 };
 
 #[cfg(windows)]

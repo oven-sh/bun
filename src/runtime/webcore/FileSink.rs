@@ -67,7 +67,7 @@ pub(crate) struct FileSink {
     /// Strong reference to the JS wrapper object to prevent GC from collecting it
     /// while an async operation is pending. This is set when endFromJS returns a
     /// pending Promise and cleared when the operation completes.
-    pub(crate) js_sink_ref: JsCell<bun_jsc::strong::Optional>,
+    pub(crate) js_sink_ref: bun_jsc::strong::Optional,
     /// Armed while a file this sink opened for a `Bun.ModuleGraph`'s script is open, and under
     /// `bun test --isolate` while its copy of a descriptor is.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
@@ -235,7 +235,7 @@ impl FileSink {
         self.pending.run();
 
         // See `protect_js_wrapper`.
-        self.js_sink_ref.set(Default::default());
+        self.js_sink_ref.clear();
     }
 }
 
@@ -529,7 +529,7 @@ impl FileSink {
             && self.writer.is_writing_to_file()
         {
             self.pending.run();
-            self.js_sink_ref.set(Default::default());
+            self.js_sink_ref.clear();
         }
     }
 
@@ -839,10 +839,7 @@ impl FileSink {
     /// This should be called when endFromJS returns a pending Promise.
     /// The reference is released when runPending() completes.
     pub(crate) fn protect_js_wrapper(&self, global_this: &JSGlobalObject, js_wrapper: JSValue) {
-        // SAFETY(JsCell): `Strong::set` is a JSC root-slot write; does not
-        // re-enter user JS.
-        self.js_sink_ref
-            .with_mut(|r| r.set(global_this, js_wrapper));
+        self.js_sink_ref.set(global_this, js_wrapper);
     }
 
     pub(crate) fn init(fd: Fd, event_loop_handle: impl Into<EventLoopHandle>) -> RefPtr<FileSink> {
@@ -1111,7 +1108,7 @@ impl crate::webcore::sink::WrappedSink for FileSink {
     /// Does not clear `pending` or `pipe`: I/O in flight may still need them.
     fn wrapper_detached(this: &RefPtr<Self>) {
         this.release_ref_stranded_by_shutdown();
-        this.js_sink_ref.set(Default::default());
+        this.js_sink_ref.clear();
     }
     fn ref_guard(this: &RefPtr<Self>) -> Option<RefPtr<Self>> {
         Some(this.clone())
@@ -1269,7 +1266,7 @@ impl FileSink {
             flush_error: JsCell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),
-            js_sink_ref: JsCell::new(bun_jsc::strong::Optional::empty()),
+            js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),
             closes_with_test_file: Cell::new(false),
         }

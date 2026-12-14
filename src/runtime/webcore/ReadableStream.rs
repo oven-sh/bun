@@ -627,7 +627,7 @@ impl ReadableStream {
                     cx.vm().event_loop_ptr(),
                 )),
                 buffered: bun_jsc::JsCell::new(bytes),
-                read_error: bun_jsc::JsCell::new(Some(err)),
+                read_error: Cell::new(Some(err)),
                 // The reader never starts: a sink attached later ends with the error.
                 done: Cell::new(true),
                 ..Default::default()

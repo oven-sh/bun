@@ -272,7 +272,7 @@ pub struct Worker {
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
-    ast_memory_store: bun_ast::ASTMemoryAllocator,
+    ast_memory_store: bun_ast::ASTMemoryAllocator<'static>,
 
     /// `ThreadPoolLib.Thread.current` — `None` when called off a pool thread.
     /// `ParentRef` (not raw `*mut`) because the pool-owned `Thread` strictly
@@ -347,7 +347,7 @@ impl Worker {
         WORKER_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
         Output::Source::configure_thread();
         let heap = AliasableBox::new(ThreadLocalArena::new());
-        // SAFETY: `heap` is the last field to drop, so it outlives the transpilers that borrow the
+        // SAFETY: `heap` is the last field to drop, so it outlives the fields that borrow the
         // arena and the log allocated in it. A `Worker` is used by one thread at a time.
         let arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
         let log = arena.alloc(bun_ast::Log::init());

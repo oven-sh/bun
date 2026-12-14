@@ -508,8 +508,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode happy-dom/lib/index.js": {
           "js": "62afdf7895d0bf1ada5b0a9d3d5db79b9e68be7c593740b7beed57cf9beaf382",
           "jsc": {
-            "bytes": 2207760,
-            "sha256": "48a964e51d7ca08b91c50268f22b9ddbb11f32de55534c8bf45b4107fa3f171a",
+            "bytes": 2207832,
+            "sha256": "88ea3377d8deb0a12c8a7c6288fdc2f999fa1e0039ebfda9c8874d45fe809497",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
@@ -522,8 +522,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode libraries.js": {
           "js": "0dfadfbf64ade596820ae6768247f9d068a6cceb198b725f8fa9ebc0afba6efc",
           "jsc": {
-            "bytes": 20932120,
-            "sha256": "f58a0f3e353a486e1e676dbbb3335e62fdf7474bd2ca7368447dd21570d0e1ec",
+            "bytes": 20933232,
+            "sha256": "a5521d3148e04250f7f42e1f79ca67602b0e6f9310b2f73c7b79073bcb17f81d",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -557,15 +557,15 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode svelte/compiler/index.js": {
           "js": "13a72d109260dd6a6a473644f13bd7fe148dffdc92af6d394cb99b3946f61b1c",
           "jsc": {
-            "bytes": 1817936,
-            "sha256": "48ee1308c83c8c19eac4f5929b77a1d4ae2b980c63cc5116a40b1dd8c48661a2",
+            "bytes": 1817944,
+            "sha256": "4c261a3bb70bfc2d6f8fe4049e0cb9f1eed527785791ed86910ea0621fa19b02",
           },
         },
         "bun build --bytecode undici/index.js": {
           "js": "3f3ae90a994abc857ad1296cc2167697e57bb9e5980cce919a4297c435bff7b9",
           "jsc": {
-            "bytes": 845936,
-            "sha256": "54b656d85cd29d62dd86a4cf2467329dea6be75719419255bc080be948a20440",
+            "bytes": 845992,
+            "sha256": "fc9f4109dd3434c671ca92aa677ea01477256e5ca0e99cd87293837b9951680a",
           },
         },
         "vm.Script big.js": {

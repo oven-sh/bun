@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{
     ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
-    Strong,
+    Strong, StrongOptional,
 };
 use bun_lsquic_sys as lsquic;
 
@@ -154,13 +154,13 @@ pub(crate) struct QuicStream {
     /// Owning session (raw pointer; the JS-side Strong keeps it alive).
     session: Cell<*mut QuicSession>,
     pub(super) key: Key,
-    session_js: JsCell<Option<Strong>>,
+    session_js: StrongOptional,
     pub(crate) this_value: JsCell<JsRef>,
     state: Cell<*mut StreamState>,
     stats: Cell<*mut u64>,
     pub(super) outbound: JsCell<Outbound>,
     inbound: JsCell<Inbound>,
-    wakeup: JsCell<Option<Strong>>,
+    wakeup: Cell<Option<Strong>>,
     peer_stop_sending_code: Cell<Option<u64>>,
     /// The codes of resetStream() and stopSending() calls made before the stream opened. on_open() applies them.
     reset_at_open: Cell<Option<u64>>,
@@ -204,13 +204,13 @@ impl QuicStream {
             raw: lsquic::HandleCell::empty(),
             session: Cell::new(core::ptr::from_ref(session).cast_mut()),
             key,
-            session_js: JsCell::new(Some(Strong::create(session_handle, global))),
+            session_js: StrongOptional::create(session_handle, global),
             this_value: JsCell::new(JsRef::empty()),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             outbound: JsCell::new(Outbound::default()),
             inbound: JsCell::new(Inbound::default()),
-            wakeup: JsCell::new(None),
+            wakeup: Cell::new(None),
             peer_stop_sending_code: Cell::new(None),
             reset_at_open: Cell::new(None),
             stop_sending_at_open: Cell::new(None),
@@ -845,7 +845,7 @@ impl QuicStream {
             );
         }
         self.wakeup.set(None);
-        self.session_js.set(None);
+        self.session_js.clear();
         self.this_value.with_mut(|r| r.downgrade());
     }
 

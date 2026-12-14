@@ -87,7 +87,7 @@ pub(crate) struct Stream {
     /// An RST_STREAM closed the stream. `Peer` once the peer has sent one, even after ours.
     pub reset: Cell<Option<ResetBy>>,
     /// The JS `Http2Stream`.
-    pub js_context: JsCell<StrongOptional>,
+    pub js_context: StrongOptional,
     /// JS destroyed its `Http2Stream`, or only waits for someone to read it.
     released: Cell<bool>,
     /// The handler that tells JS about the close has run, or is running for a close that JS asked for.
@@ -139,7 +139,7 @@ impl Stream {
             opened_by,
             state: Cell::new(state),
             reset: Cell::new(None),
-            js_context: JsCell::new(StrongOptional::empty()),
+            js_context: StrongOptional::empty(),
             released: Cell::new(false),
             close_delivered: Cell::new(false),
             closed_in_read: Cell::new(0),
@@ -180,7 +180,7 @@ impl Stream {
 
     /// Closed, and JS has no `Http2Stream` for it any more.
     fn is_forgettable(&self) -> bool {
-        self.is_closed() && (self.released.get() || !self.js_context.get().has())
+        self.is_closed() && (self.released.get() || !self.js_context.has())
     }
 
     #[inline]
@@ -201,12 +201,11 @@ impl Stream {
     pub(crate) fn context(&self) -> JSValue {
         self.js_context
             .get()
-            .get()
             .unwrap_or_else(|| JSValue::js_number(self.id as f64))
     }
 
     pub(crate) fn set_context(&self, value: JSValue, global: &JSGlobalObject) {
-        self.js_context.set(StrongOptional::create(value, global));
+        self.js_context.set(global, value);
     }
 
     /// The stream error that answers an inbound DATA frame, if the stream has to refuse it.
@@ -352,7 +351,7 @@ impl StreamTable {
 
     /// Remembers the `Http2Stream` of `stream` past its release, for as long as something else keeps it alive.
     pub(crate) fn remember_unread(&self, stream: &Stream, global: &JSGlobalObject) {
-        let Some(context) = stream.js_context.get().get() else {
+        let Some(context) = stream.js_context.get() else {
             return;
         };
         let weak = Weak::create_passive(context, global);

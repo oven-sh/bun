@@ -22,6 +22,8 @@ use bun_io::ParentDeathWatchdog;
 use bun_io::{FilePoll, KeepAlive, OwnedFilePoll};
 #[cfg(windows)]
 use bun_iocp::{LoopRef, Request};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bun_ptr::CellExt as _;
 use bun_ptr::{JsCell, RefPtr};
 #[cfg(windows)]
 use bun_sys::windows as w;
@@ -104,7 +106,7 @@ impl PendingExit {
 pub struct Process {
     pub pid: PidT,
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pidfd: JsCell<Option<bun_sys::File>>,
+    pidfd: Cell<Option<bun_sys::File>>,
     /// Empty while it runs.
     status: OnceCell<Status>,
     #[cfg(unix)]
@@ -372,7 +374,10 @@ impl Process {
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            let Some(watchfd) = self.pidfd.get().as_ref().map(|file| file.fd().native()) else {
+            let Some(watchfd) = self
+                .pidfd
+                .read(|file| file.as_ref().map(|file| file.fd().native()))
+            else {
                 debug_assert!(self.has_exited());
                 return Err(bun_sys::Error::from_code(
                     bun_sys::E::ESRCH,
@@ -1193,7 +1198,7 @@ impl SpawnResultExt for SpawnResult {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
             pid: self.pid,
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            pidfd: JsCell::new(self.pidfd),
+            pidfd: Cell::new(self.pidfd),
             #[cfg(unix)]
             event_loop: event_loop.into(),
             #[cfg(windows)]

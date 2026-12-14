@@ -212,7 +212,7 @@ function here<T>(value: T, mustReturn?: (result: any, isFulfilled: boolean) => b
 }
 
 /** `withHandlersOnThisThread`, where the promise that it gives has to wait for the handlers. */
-function thenHere<Then extends Function>(then: Then): Then {
+function thenHere<Then extends (...args: any[]) => unknown>(then: Then): Then {
   return function (this: unknown, onFulfilled: () => unknown, onRejected: () => unknown) {
     return here(new Promise((resolve, reject) => then.$call(this, resolve, reject))).$then(onFulfilled, onRejected);
   } as Function as Then;

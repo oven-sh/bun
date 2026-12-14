@@ -170,6 +170,31 @@ fn deferred_import_is_separate_request() {
 }
 
 #[test]
+fn source_phase_import_of_a_file_that_only_a_worker_may_start_asks_for_no_module() {
+    let job =
+        "import source other from './other.ts'; import './last.ts'; postMessage(typeof other);";
+    let files = [
+        (
+            "main.ts",
+            "import { start } from './pool.ts'; start('./job.ts');",
+        ),
+        (
+            "pool.ts",
+            "export const start = (entry: string) => new Worker(entry);",
+        ),
+        ("job.ts", job),
+        ("other.ts", "export default 1;"),
+        ("last.ts", "export {};"),
+    ];
+    with_program(&files, |program| {
+        assert_eq!(program.request_lines("job.ts"), ["request last.ts"]);
+        let answers = program.site_answers("job.ts");
+        let is_erased = matches!(answers[0], (ImportSiteKind::Import(_), SiteAnswer::Erased));
+        assert!(is_erased, "{answers:?}");
+    });
+}
+
+#[test]
 fn star_export_of_runtime_names_is_dynamic() {
     let main = "
         import './alias.js';

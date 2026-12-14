@@ -422,7 +422,9 @@ function styleText(format, text, options) {
     skipColorize = !require("internal/util/colors").shouldColorize(stream);
   }
 
-  const formatArray = $isJSArray(format) ? format : [format];
+  const formatArray = (USES_THREADS ? !$isProxyObject(format) && $isArray(format) : $isJSArray(format))
+    ? format
+    : [format];
 
   let openCodes = "";
   let closeCodes = "";

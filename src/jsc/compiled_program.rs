@@ -51,6 +51,7 @@ unsafe extern "C" {
     /// Not `safe fn`: past the header check it reads a C++ `bool` from the bytes unvalidated.
     fn Bun__AOT__omitsFunctionSource(image: FfiSlice<'_>) -> bool;
     fn Bun__AOT__useNoImageOnThisThread(specifier: FfiSlice<'_>) -> bool;
+    safe fn Bun__AOT__recordWorkerRunFromSource(global: &JSGlobalObject, path: &bun_core::String);
     safe fn Bun__AOT__imageCode() -> Bytes;
     safe fn Bun__AOT__takePagesForTablesOfFirstThread();
     safe fn Bun__isCompiledProgramFile(path: &bun_core::String) -> bool;
@@ -1120,6 +1121,10 @@ impl Drop for PagesOfThread {
 
 pub(crate) fn did_start_thread() {
     Bun__AOT__didStartThread();
+}
+
+pub(crate) fn record_worker_run_from_source(global: &JSGlobalObject, path: &[u8]) {
+    Bun__AOT__recordWorkerRunFromSource(global, &bun_core::String::clone_utf8(path));
 }
 
 /// On the thread of a Worker that starts from text, before its VM is created. Nothing where this Bun runs nothing but compiled code.

@@ -355,11 +355,18 @@ impl WebWorker {
             let dot_slash = OnceCell::new();
             let path = resolve_entry_point_specifier_quietly(parent, specifier, &dot_slash);
             // A text that the build knew is compiled, and so is a file of the executable.
-            path.is_none_or(|path| {
+            let is_uncompiled = path.is_none_or(|path| {
                 crate::compiled_program::find_entry_point_by_source_path(path).is_none()
                     && !bun_options_types::standalone_path::is_bun_standalone_file_path(path)
                     && !crate::compiled_program::is_compiled_module(path)
-            })
+            });
+            if is_uncompiled
+                && !is_text
+                && let Some(path) = path
+            {
+                crate::compiled_program::record_worker_run_from_source(parent.global(), path);
+            }
+            is_uncompiled
         };
 
         // Everything the worker thread needs from this VM is copied here, on

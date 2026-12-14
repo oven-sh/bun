@@ -3489,7 +3489,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
         if !from_source.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
+                "<yellow>{} file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
                 from_source.len(),
                 if from_source.len() == 1 { "" } else { "s" }
             );

@@ -366,6 +366,11 @@ bool recordAddonLoadedFromDisk(JSC::JSGlobalObject* globalObject, const String& 
 
 }
 
+extern "C" void Bun__AOT__recordWorkerRunFromSource(JSC::JSGlobalObject* globalObject, const BunString* path)
+{
+    Bun::recordFileRunFromSource(globalObject, path->toWTFString(), "a Worker started from it, and the build didn't find it"_s);
+}
+
 extern "C" void Bun__AOT__setVerbose(bool isVerbose)
 {
     JSC::AOT::setVerbose(isVerbose);

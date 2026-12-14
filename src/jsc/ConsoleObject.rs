@@ -1409,7 +1409,7 @@ pub fn format2(
     let mut this_value: JSValue = vals[0];
     // see E0509 note above.
     let mut fmt = Formatter::new(global);
-    fmt.remaining_values = bun_ptr::RawSlice::new(&vals[1..]);
+    fmt.remaining_values = &vals[1..];
     fmt.ordered_properties = options.ordered_properties;
     fmt.quote_strings = options.quote_strings;
     fmt.max_depth = options.max_depth;
@@ -1435,17 +1435,15 @@ pub fn format2(
             any = true;
 
             tag = formatter::Tag::get(this_value, global)?;
-            if matches!(tag.tag, TagPayload::String) && !fmt.remaining().is_empty() {
+            if matches!(tag.tag, TagPayload::String) && !fmt.remaining_values.is_empty() {
                 tag.tag = TagPayload::StringPossiblyFormatted;
             }
 
             fmt.format::<true>(tag, writer, this_value, global)?;
-            if fmt.remaining().is_empty() {
+            let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                 break;
-            }
-
-            this_value = fmt.remaining()[0];
-            fmt.advance_remaining();
+            };
+            this_value = next_value;
         }
         if level == MessageLevel::Error {
             let _ = writer.write_all(pfmt!("<r>", true).as_bytes());
@@ -1457,17 +1455,15 @@ pub fn format2(
             }
             any = true;
             tag = formatter::Tag::get(this_value, global)?;
-            if matches!(tag.tag, TagPayload::String) && !fmt.remaining().is_empty() {
+            if matches!(tag.tag, TagPayload::String) && !fmt.remaining_values.is_empty() {
                 tag.tag = TagPayload::StringPossiblyFormatted;
             }
 
             fmt.format::<false>(tag, writer, this_value, global)?;
-            if fmt.remaining().is_empty() {
+            let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                 break;
-            }
-
-            this_value = fmt.remaining()[0];
-            fmt.advance_remaining();
+            };
+            this_value = next_value;
         }
     }
 
@@ -1590,11 +1586,7 @@ pub mod formatter {
     pub struct Formatter<'a> {
         pub global_this: &'a JSGlobalObject,
 
-        /// Callers seat this to a stack slice and reset it to `EMPTY` before
-        /// the backing storage goes away. A `&'a`
-        /// slice cannot express that without forcing `'a` to outlive locals;
-        /// `RawSlice` carries the outlives-holder invariant instead.
-        pub(crate) remaining_values: bun_ptr::RawSlice<JSValue>,
+        pub(super) remaining_values: &'a [JSValue],
         pub map: visited::Map,
         /// Pooled backing for `map`. `None` until the first cell that can have
         /// circular refs is formatted; `Drop` returns it to `visited::Pool`.
@@ -1630,7 +1622,7 @@ pub mod formatter {
         pub fn new(global_this: &'a JSGlobalObject) -> Self {
             Self {
                 global_this,
-                remaining_values: bun_ptr::RawSlice::EMPTY,
+                remaining_values: &[],
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
                 indent: 0,
@@ -1688,23 +1680,6 @@ pub mod formatter {
                 format_buffer_as_text: self.format_buffer_as_text,
                 dom_printer: self.dom_printer,
             }
-        }
-
-        /// View the queued `%`-format arguments as a slice.
-        ///
-        /// Callers always seat `remaining_values` to a slice that outlives the
-        /// dereference site and reset it to `EMPTY` before the backing storage
-        /// is released (RawSlice invariant).
-        #[inline]
-        pub(crate) fn remaining(&self) -> &[JSValue] {
-            self.remaining_values.slice()
-        }
-
-        /// Drop the first queued `%`-format argument.
-        #[inline]
-        pub(crate) fn advance_remaining(&mut self) {
-            let s = self.remaining_values;
-            self.remaining_values = bun_ptr::RawSlice::new(&s.slice()[1..]);
         }
     }
 
@@ -2374,12 +2349,9 @@ pub mod formatter {
                             break;
                         }
 
-                        // borrowck — `writer` holds `&mut self.estimated_line_length`,
-                        // so route `remaining_values` reads/writes through the `RawSlice`
-                        // field directly instead of the `&self` helper methods.
-                        if self.remaining_values.is_empty() {
+                        let Some((&next_value, rest)) = self.remaining_values.split_first() else {
                             break;
-                        }
+                        };
 
                         let token: PercentTag = match slice[i as usize] {
                             b's' => PercentTag::S,
@@ -2416,11 +2388,7 @@ pub mod formatter {
                         i = 0;
                         hit_percent = true;
                         len = slice.len() as u32;
-                        let next_value = {
-                            let s = self.remaining_values;
-                            self.remaining_values = bun_ptr::RawSlice::new(&s.slice()[1..]);
-                            s.slice()[0]
-                        };
+                        self.remaining_values = rest;
 
                         // https://console.spec.whatwg.org/#formatter
                         const MAX_BEFORE_E_NOTATION: f64 = 1.0e21;
@@ -5616,13 +5584,9 @@ pub mod formatter {
             value: JSValue,
             writer: &mut dyn bun_io::Write,
         ) -> JsResult<()> {
-            let one = [value];
-            self.remaining_values = bun_ptr::RawSlice::new(&one);
             let global = self.global_this;
-            let result = Tag::get(value, global)
-                .and_then(|tag| self.format::<ENABLE_ANSI_COLORS>(tag, writer, value, global));
-            self.remaining_values = bun_ptr::RawSlice::EMPTY;
-            result
+            let tag = Tag::get(value, global)?;
+            self.format::<ENABLE_ANSI_COLORS>(tag, writer, value, global)
         }
     }
 

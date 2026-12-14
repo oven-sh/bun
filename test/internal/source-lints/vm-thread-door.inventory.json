@@ -73,6 +73,11 @@
       "InboxState"
     ]
   },
+  "src/jsc/js_threads/settings.rs": {
+    "unsafe impl Send": [
+      "EntryPath"
+    ]
+  },
   "src/jsc/js_threads/shared_cell.rs": {
     "unsafe impl Send": [
       "SharedCell"

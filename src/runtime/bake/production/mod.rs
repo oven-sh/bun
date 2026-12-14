@@ -440,7 +440,6 @@ fn build_with_vm(
     let mut entry_points = EntryPointMap {
         root: Box::from(cwd),
         files: EntryPointHashMap::default(),
-        owned_paths: Vec::new(),
     };
 
     for fsr in &framework.file_system_router_types {
@@ -734,7 +733,7 @@ fn build_with_vm(
             bun_core::err_generic!("Framework does not support static site generation");
             bun_core::note!(
                 "The file {} is missing the \"prerender\" export, which defines how to generate static files.",
-                bun_core::fmt::quote(&Path::relative(cwd, pt.input_file(server_file).abs_path()))
+                bun_core::fmt::quote(&Path::relative(cwd, &pt.input_file(server_file).abs_path))
             );
             Global::crash();
         }
@@ -748,7 +747,7 @@ fn build_with_vm(
                     "The file {} is missing the \"getParams\" export, which defines how to generate static files.",
                     bun_core::fmt::quote(&Path::relative(
                         cwd,
-                        pt.input_file(server_file).abs_path()
+                        &pt.input_file(server_file).abs_path
                     ))
                 );
                 Global::crash();
@@ -950,7 +949,7 @@ fn build_with_vm(
 
         let src_path = BunString::clone_utf8(&Path::relative(
             cwd,
-            pt.input_file(main_file_route_index).abs_path(),
+            &pt.input_file(main_file_route_index).abs_path,
         ));
         route_source_files
             .put_index(global, nav_index, src_path.into_js(global).map_err(js_err)?)

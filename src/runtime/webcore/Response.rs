@@ -83,7 +83,7 @@ impl bun_jsc::JsClass for Response {
 /// Every JS-facing member takes `&Response` (not
 /// `&mut Response`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are therefore wrapped in `Cell` (Copy
-/// scalars) or `JsCell` (non-Copy `init`/`url`/`js_ref`). Both are
+/// scalars) or `JsCell` (non-Copy `init`/`url`). Both are
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
 #[derive(bun_ptr::CellRefCounted)]
@@ -102,7 +102,7 @@ pub(crate) struct Response {
     /// Response was GC'd (null) instead of dereferencing a freed pointer when
     /// backpressure lets GC run between `render()` and the async callback.
     weak_ptr_data: WeakPtrData,
-    pub(crate) js_ref: JsCell<JsRef>,
+    pub(crate) js_ref: JsRef,
 
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
@@ -121,7 +121,7 @@ impl Default for Response {
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
             sharing: Cell::new(Sharing::Owned),
-            js_ref: JsCell::new(JsRef::empty()),
+            js_ref: JsRef::empty(),
             reported_estimated_size: Cell::new(0),
             abort_listener: OnceCell::new(),
         }
@@ -138,7 +138,7 @@ pub(crate) type WeakRef = bun_ptr::WeakPtr<Response>;
 impl crate::webcore::body::BodyOwnerJs for Response {
     #[inline]
     fn js_ref(&self) -> Option<JSValue> {
-        self.js_ref.get().try_get()
+        self.js_ref.try_get()
     }
     #[inline]
     fn body_get_cached(this: JSValue) -> Option<JSValue> {

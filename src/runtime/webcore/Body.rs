@@ -1628,7 +1628,7 @@ pub(crate) fn refuse_if_of_another_thread(global: &JSGlobalObject, value: JSValu
 }
 
 /// `value`, or a copy if it is a `Request` or `Response` that to cast would claim.
-pub(crate) fn for_printing(global: &JSGlobalObject, value: JSValue) -> JSValue {
+pub(crate) fn copy_if_shared(global: &JSGlobalObject, value: JSValue) -> JSValue {
     use bun_removable_features::call_removable;
     use jsc::bindgen::threads::if_shared;
     if_shared(value, |it| {

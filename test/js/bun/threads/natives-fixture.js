@@ -88,6 +88,67 @@ const cases = {
     });
   },
 
+  async "a Request or Response of another thread does not pass for something else"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response("denied", { status: 403 });
+    assert(response.body);
+    const shared = new Request("http://a/");
+    await onThread(async () => {
+      const options = { port: 0, fetch: () => new Response() };
+      using server = Bun.serve(options);
+      for (const route of [{ GET: response, POST: options.fetch }, response]) {
+        assert.throws(() => Bun.serve({ ...options, routes: { "/": route } }).stop(), refusal("Response"));
+        assert.throws(() => server.reload({ ...options, routes: { "/": route } }), refusal("Response"));
+      }
+      assert.throws(() => Bun.spawn([process.execPath], { stdin: request }), refusal("Request"));
+      assert.throws(() => Bun.spawn([process.execPath], { stdin: response }), refusal("Response"));
+      assert.throws(() => new HTMLRewriter().transform(response), refusal("Response"));
+      assert.throws(() => new HTMLRewriter().transform(shared), { message: "Expected Response or Body" });
+    });
+    same(shared.bodyUsed, false);
+  },
+
+  async "threads serve one table of routes"() {
+    await Bun.write("denied.html", "file");
+    const denied = body => new Response(body, { status: 403, headers: { a: "b" } });
+    const routes = {
+      "/text": { GET: denied("tëxt"), POST: () => new Response() },
+      "/bytes": { GET: denied(Buffer.from("bytes")) },
+      "/file": { GET: denied(Bun.file("denied.html")) },
+      "/empty": { GET: denied(null) },
+      "/json": { GET: Response.json(1, { status: 403 }) },
+    };
+    const plain = Object.fromEntries(Object.entries(routes).map(([path, { GET }]) => [path, GET]));
+    async function serve(routes) {
+      using server = Bun.serve({ port: 0, routes, fetch: () => new Response("fallback") });
+      const ask = async path => {
+        const it = await fetch(new URL(path, server.url));
+        return [it.status, it.headers.get("a"), it.headers.get("content-type"), await it.text()];
+      };
+      same(await Promise.all(Object.keys(routes).map(ask)), [
+        [403, "b", "text/plain;charset=utf-8", "tëxt"],
+        [403, "b", null, "bytes"],
+        [403, "b", "text/html;charset=utf-8", "file"],
+        [403, "b", null, ""],
+        [403, null, "application/json;charset=utf-8", "1"],
+      ]);
+    }
+    for (const table of [routes, plain]) {
+      await together(() => serve(table));
+      await serve(table);
+    }
+    same(await onThread(() => plain["/text"].text()), "tëxt");
+    await assert.rejects(serve(plain), { message: "Response body has already been used" });
+
+    // A copy of the text for each route would be 400 MB.
+    const large = new Response(Buffer.alloc(2 << 20, "a").toString());
+    const many = Object.fromEntries(Array.from({ length: 200 }, (_, id) => ["/" + id, large]));
+    const before = process.memoryUsage.rss();
+    using _ = Bun.serve({ port: 0, routes: many });
+    assert(process.memoryUsage.rss() - before < Number(process.env.MAX_GROWTH_MB ?? 100) << 20);
+    same(large.headers.get("content-type"), "text/plain;charset=utf-8");
+  },
+
   async "any thread can print any instance"() {
     using server = Bun.serve({ port: 0, fetch: () => new Response("a") });
     const channel = new BroadcastChannel("a");

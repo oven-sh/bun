@@ -490,6 +490,7 @@ impl Stdio {
             return Ok(());
         }
 
+        webcore::body::refuse_if_of_another_thread(cx.global(), value)?;
         Err(cx.global().throw_invalid_arguments(format_args!(
             "stdio must be an array of 'inherit', 'ignore', or null"
         )))

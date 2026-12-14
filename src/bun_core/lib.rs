@@ -706,7 +706,7 @@ pub fn concat_into<'b, T: Copy>(dest: &'b mut [T], parts: &[&[T]]) -> &'b mut [T
 ///
 /// Consolidates ~20 identical
 /// `match self { Self::V(x) => x, _ => unreachable!() }` accessors across
-/// `jsc` / `bundler` / `ini` / `resolver` / `ast` / `install` into one
+/// `jsc` / `bundler` / `ini` / `ast` / `install` into one
 /// macro. Invoke it *inside* an `impl Enum { ... }` block:
 ///
 /// ```ignore
@@ -718,11 +718,6 @@ pub fn concat_into<'b, T: Copy>(dest: &'b mut [T], parts: &[&[T]]) -> &'b mut [T
 ///     bun_core::enum_unwrap!(PrepareResult, Value => into fn into_value -> Expr);
 /// }
 /// ```
-///
-/// The `&`/`&mut` arm returns `&$Out` / `&mut $Out`, so when the variant
-/// payload is itself a reference (e.g. `Entries(&'static mut DirEntry)`),
-/// auto-deref/reborrow coerces `&&mut T` → `&T` and `&mut &mut T` → `&mut T`
-/// to satisfy the declared return type.
 #[macro_export]
 macro_rules! enum_unwrap {
     ($vis:vis $Enum:ident, $Variant:ident => fn $get:ident / $get_mut:ident -> $Out:ty) => {

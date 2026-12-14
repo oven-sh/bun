@@ -328,16 +328,13 @@ pub mod fs {
             RealFS::get_default_temp_dir()
         }
 
-        /// Returns the cached
-        /// `*EntriesOption` slot owned by the resolver's BSSMap singleton
-        /// (process-lifetime).
         #[inline]
         pub fn read_directory(
             &self,
             dir: &[u8],
             generation: Generation,
             store_fd: bool,
-        ) -> crate::CrateResult<&'static EntriesOption> {
+        ) -> crate::CrateResult<EntriesOption> {
             self.fs.read_directory(dir, None, generation, store_fd)
         }
     }
@@ -577,7 +574,7 @@ pub mod fs {
     // Re-exported here so the public path `bun_resolver::fs::*` is preserved.
     pub use crate::fs_full::{
         DirEntry, DirEntryIterator, Entry, EntryCache, EntryKind, EntryLookup,
-        FilenameStoreAppender, dir_entry, join_dir_entry,
+        FilenameStoreAppender, Listing, dir_entry, join_dir_entry,
     };
 
     use bun_core::Generation;
@@ -585,79 +582,37 @@ pub mod fs {
     use bun_sys::Fd;
     use bun_threading::Guarded;
 
-    // Port of `threadlocal var temp_entries_option: EntriesOption = undefined` —
-    // `read_directory*` returns a pointer into this when the entry-cache is
-    // disabled or the path is `mark_not_found`. `RefCell` (not `UnsafeCell`) so
-    // the per-thread unique-borrow is debug-checked; matches the sibling
-    // `TEMP_ENTRIES_OPTION` in `fs.rs`.
-    thread_local! {
-        static TEMP_ENTRIES_OPTION: core::cell::RefCell<core::mem::MaybeUninit<EntriesOption>> =
-            const { core::cell::RefCell::new(core::mem::MaybeUninit::uninit()) };
-    }
-
-    fn temp_entries_option_write(value: EntriesOption) -> &'static EntriesOption {
-        TEMP_ENTRIES_OPTION.with_borrow_mut(|slot| {
-            slot.write(value);
-            // SAFETY: just wrote; threadlocal storage outlives the caller.
-            // Re-erase to 'static for the BSSMap-shaped
-            // unbounded `&EntriesOption` return type — the `RefMut` guard
-            // drops immediately on return, so no live `RefCell` borrow aliases
-            // the escaped reference.
-            unsafe { &*slot.as_ptr() }
-        })
-    }
-
-    // Modeled as
-    // an unbounded `&mut DirEntry` so resolver match arms (`Entries(entries) =>
-    // entries.dir`) auto-deref. The backing storage is the BSSMap singleton;
-    // `'static` is the ARENA lifetime.
+    #[derive(Clone, Copy)]
     pub enum EntriesOption {
-        Entries(&'static mut DirEntry),
+        Entries(&'static DirEntry),
         Err(dir_entry::Err),
     }
 
     impl EntriesOption {
-        // Payload is `&'static mut DirEntry`; auto-deref coerces to `&DirEntry` / `&mut DirEntry`.
-        bun_core::enum_unwrap!(pub EntriesOption, Entries => fn entries / entries_mut -> DirEntry);
-
-        /// The listing, or the error that reading the directory gave.
-        pub fn try_entries(&self) -> crate::CrateResult<&DirEntry> {
+        /// The directory, or the error that reading it gave.
+        pub fn try_entries(self) -> crate::CrateResult<&'static DirEntry> {
             match self {
-                EntriesOption::Entries(entries) => Ok(&**entries),
+                EntriesOption::Entries(dir_entry) => Ok(dir_entry),
                 EntriesOption::Err(err) => Err(err.canonical_error),
             }
         }
 
-        pub(crate) fn as_entries(&self) -> Option<&DirEntry> {
+        pub(crate) fn as_entries(self) -> Option<&'static DirEntry> {
             match self {
-                EntriesOption::Entries(entries) => Some(&**entries),
+                EntriesOption::Entries(dir_entry) => Some(dir_entry),
                 EntriesOption::Err(_) => None,
             }
         }
+    }
 
+    impl DirEntry {
         /// Probe the cached listing for `query` and return the lookup plus the
-        /// listing fd, in one `entries` critical section. A
-        /// stale-generation re-read rewrites the slot's `DirEntry` (and frees
-        /// the old map's buckets) in place under that lock, so the map must
-        /// not be walked after unlock; the returned entry is
-        /// EntryStore-owned and stays valid. The caller must NOT already hold
+        /// listing fd, in one `entries` critical section. The caller must NOT already hold
         /// the `entries` lock (it is non-recursive).
-        pub(crate) fn lookup(&self, query: &[u8]) -> (Option<crate::fs_full::EntryLookup>, Fd) {
-            let _lock = FileSystem::get().fs.entries.lock();
-            match self {
-                EntriesOption::Entries(entries) => (entries.get(query), entries.fd),
-                EntriesOption::Err(_) => (None, Fd::INVALID),
-            }
-        }
-
-        /// Listing dir snapshot under the `entries` lock (watch
-        /// registration); `None` when the slot holds a read error.
-        pub(crate) fn dir(&self) -> Option<&'static [u8]> {
-            let _lock = FileSystem::get().fs.entries.lock();
-            match self {
-                EntriesOption::Entries(entries) => Some(entries.dir),
-                EntriesOption::Err(_) => None,
-            }
+        pub(crate) fn lookup(&self, query: &[u8]) -> (Option<EntryLookup>, Fd) {
+            let entries_map = FileSystem::get().fs.entries.lock();
+            let listing = entries_map.listing(self);
+            (listing.get(query), listing.fd)
         }
     }
 
@@ -670,11 +625,11 @@ pub mod fs {
     bun_alloc::bss_map_inner! { entries_option_map : EntriesOption, 2048, true }
 
     /// Resolver-side wrapper over `EntriesOptionMap` exposing the BSSMap surface
-    /// (`get`, `get_or_put`, `at_index`, `put`, `mark_not_found`). ZST handle —
+    /// (`get`, `get_or_put`, `at_index`, `mark_not_found`). ZST handle —
     /// every call resolves to the `entries_option_map()` singleton; this keeps
     /// `RealFS` small without inlining the (large) backing array.
     ///
-    /// The only instance is in `RealFS::entries`.
+    /// The only instance is in `RealFS::entries`; `listing` and `listing_mut` rely on that.
     pub struct EntriesMap(());
     impl EntriesMap {
         #[inline]
@@ -682,32 +637,35 @@ pub mod fs {
             // SAFETY: the singleton is never freed, and `&mut self` proves that `entries` is locked.
             unsafe { &mut *entries_option_map() }
         }
-        pub fn get(&mut self, key: &[u8]) -> Option<&mut EntriesOption> {
-            self.inner().get(key)
+        pub fn get(&mut self, key: &[u8]) -> Option<EntriesOption> {
+            self.inner().get(key).copied()
         }
         pub(crate) fn get_or_put(&mut self, key: &[u8]) -> crate::CrateResult<bun_alloc::Result> {
             self.inner()
                 .get_or_put(key)
                 .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))
         }
-        pub(crate) fn at_index(
-            &mut self,
-            index: bun_alloc::IndexType,
-        ) -> Option<&mut EntriesOption> {
-            self.inner().at_index(index)
+        pub(crate) fn at_index(&mut self, index: bun_alloc::IndexType) -> Option<EntriesOption> {
+            self.inner().at_index(index).copied()
         }
-        pub(crate) fn put(
+        /// Replaces the listing of `in_place`, or caches a new `DirEntry`, which is never freed.
+        pub(crate) fn put_listing(
             &mut self,
             result: &mut bun_alloc::Result,
-            value: EntriesOption,
-        ) -> crate::CrateResult<*mut EntriesOption> {
-            // `BSSMapInner::put` mutates `result.index` to record placement; callers
-            // (e.g. `dir_info_cached_maybe_log`) re-read `result.index` post-`put`, so the
-            // mutation must be visible — pass through directly.
+            in_place: Option<&'static DirEntry>,
+            dir: &'static [u8],
+            listing: Listing,
+        ) -> crate::CrateResult<&'static DirEntry> {
+            let dir_entry = match in_place {
+                Some(existing) => {
+                    *self.listing_mut(existing) = listing;
+                    existing
+                }
+                None => Box::leak(Box::new(DirEntry::init(dir, listing))),
+            };
             self.inner()
-                .put(result, value)
-                .map(std::ptr::from_mut::<EntriesOption>)
-                .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))
+                .put(result, EntriesOption::Entries(dir_entry))?;
+            Ok(dir_entry)
         }
         pub(crate) fn mark_not_found(&mut self, result: bun_alloc::Result) {
             self.inner().mark_not_found(result)
@@ -801,71 +759,59 @@ pub mod fs {
         }
 
         /// Iterate `handle` and populate a
-        /// fresh `DirEntry` (re-using `prev_map` Entry slots where the name matches).
+        /// fresh `Listing` (re-using `prev_map` Entry slots where the name matches).
         fn readdir<I: DirEntryIterator>(
-            mut prev_map: Option<&mut dir_entry::EntryMap>,
-            dir_: &'static [u8],
+            prev_map: Option<&dir_entry::EntryMap>,
+            dir: &'static [u8],
             generation: Generation,
             handle: &bun_sys::Dir,
             iterator: &mut I,
-        ) -> crate::CrateResult<DirEntry> {
+        ) -> crate::CrateResult<Listing> {
             let mut iter = bun_sys::iterate_dir(handle.fd());
-            let mut dir = DirEntry::init(dir_, generation);
+            let mut listing = Listing::init(generation);
             let mut filename_store = FilenameStoreAppender::new();
             while let Some(entry_) = iter.next()? {
                 // debug("readdir entry {}", BStr::new(entry_.name.slice()));
                 if let Some(entry) =
-                    dir.add_entry_with_store(prev_map.as_deref_mut(), &entry_, &mut filename_store)?
+                    listing.add_entry_with_store(dir, prev_map, &entry_, &mut filename_store)?
                 {
                     iterator.next(entry);
                 }
             }
 
-            // debug("readdir({}, {}) = {}", handle, dir_, dir.data.count());
-
-            Ok(dir)
+            Ok(listing)
         }
     }
 
     impl EntriesMap {
-        /// Cache (or threadlocal-
-        /// stash) an `EntriesOption::Err` for `dir` and hand back its address.
+        /// Caches `err` for `dir`.
         fn put_error(
             &mut self,
             dir: &[u8],
             err: crate::Error,
-        ) -> crate::CrateResult<&'static EntriesOption> {
+        ) -> crate::CrateResult<EntriesOption> {
             let mut get_or_put_result = self.get_or_put(dir)?;
+            let value = EntriesOption::Err(dir_entry::Err {
+                original_err: err,
+                canonical_error: err,
+            });
             if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
                 self.mark_not_found(get_or_put_result);
-                return Ok(temp_entries_option_write(EntriesOption::Err(
-                    dir_entry::Err {
-                        original_err: err,
-                        canonical_error: err,
-                    },
-                )));
+            } else {
+                self.inner().put(&mut get_or_put_result, value)?;
             }
-            let opt = self.put(
-                &mut get_or_put_result,
-                EntriesOption::Err(dir_entry::Err {
-                    original_err: err,
-                    canonical_error: err,
-                }),
-            )?;
-            // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
-            Ok(unsafe { &*opt })
+            Ok(value)
         }
     }
 
     impl RealFS {
-        /// A missing directory's `Err` is this thread's scratch slot; read it before the next call.
         pub fn read_directory(
             &self,
             dir_: &[u8],
             handle_: Option<Fd>,
             generation: Generation,
             store_fd: bool,
-        ) -> crate::CrateResult<&'static EntriesOption> {
+        ) -> crate::CrateResult<EntriesOption> {
             self.read_directory_with_iterator(dir_, handle_, generation, store_fd, &mut ())
         }
 
@@ -884,38 +830,31 @@ pub mod fs {
             generation: Generation,
             store_fd: bool,
             iterator: &mut I,
-        ) -> crate::CrateResult<&'static EntriesOption> {
+        ) -> crate::CrateResult<EntriesOption> {
             let dir = bun_paths::without_trailing_sep(dir_maybe_trail_slash);
 
             crate::Resolver::assert_valid_cache_key(dir);
             let mut entries_map = self.entries.lock();
 
-            let mut in_place: Option<*mut DirEntry> = None;
+            let mut in_place = None;
 
             let mut cache_result = entries_map.get_or_put(dir)?;
             if cache_result.has_checked_if_exists() {
                 if let Some(cached_result) = entries_map.at_index(cache_result.index) {
-                    // erase to raw immediately so the early-return reborrow
-                    // doesn't conflict with the `entries_map` borrow above.
-                    let cached_ptr = std::ptr::from_mut::<EntriesOption>(cached_result);
-                    // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
-                    // Single `&mut` reborrow — the catch-all arm binds and returns the
-                    // scrutinee directly so no second `&mut *cached_ptr` is materialized
-                    // while the first is on the borrow stack (Stacked Borrows hygiene).
-                    match unsafe { &mut *cached_ptr } {
-                        EntriesOption::Entries(e) if e.is_stale_for(generation) => {
-                            in_place = Some(std::ptr::from_mut::<DirEntry>(*e));
+                    match cached_result {
+                        EntriesOption::Entries(existing)
+                            if entries_map.listing(existing).is_stale_for(generation) =>
+                        {
+                            in_place = Some(existing);
                         }
                         cached => return Ok(cached),
                     }
                 } else if cache_result.status == bun_alloc::ItemStatus::NotFound && generation == 0
                 {
-                    return Ok(temp_entries_option_write(EntriesOption::Err(
-                        dir_entry::Err {
-                            original_err: crate::Error::Sys(bun_errno::SystemErrno::ENOENT),
-                            canonical_error: crate::Error::Sys(bun_errno::SystemErrno::ENOENT),
-                        },
-                    )));
+                    return Ok(EntriesOption::Err(dir_entry::Err {
+                        original_err: crate::Error::Sys(bun_errno::SystemErrno::ENOENT),
+                        canonical_error: crate::Error::Sys(bun_errno::SystemErrno::ENOENT),
+                    }));
                 }
             }
 
@@ -930,13 +869,8 @@ pub mod fs {
             };
 
             // if we get this far, it's a real directory, so we can just store the dir name.
-            // An in-place refresh always keeps the slot's existing interned name: callers
-            // spell the same directory with and without a trailing slash, and rewriting
-            // `dir` to the other spelling races every unlocked `Entry::dir()` reader.
             let dir: &'static [u8] = if let Some(existing) = in_place {
-                // SAFETY: `in_place` points to a `DirEntry` inside the BSSMap singleton;
-                // its `dir` field is DirnameStore-interned (&'static).
-                unsafe { (*existing).dir }
+                existing.dir
             } else if !had_handle {
                 DirnameStore::instance().append_slice(dir_maybe_trail_slash)?
             } else {
@@ -946,48 +880,25 @@ pub mod fs {
             };
 
             // Cache miss: read the directory entries
-            let prev = in_place.map(|p| {
-                // SAFETY: BSSMap-owned, no aliasing here (`entries` locked).
-                unsafe { &mut (*p).data }
-            });
-            let mut entries = match Self::readdir(prev, dir, generation, handle, iterator) {
-                Ok(e) => e,
+            let prev = in_place.map(|existing| &entries_map.listing(existing).data);
+            let mut listing = match Self::readdir(prev, dir, generation, handle, iterator) {
+                Ok(listing) => listing,
                 Err(err) => {
                     if let Some(existing) = in_place {
-                        // SAFETY: see above.
-                        unsafe { (*existing).data.clear() };
+                        entries_map.listing_mut(existing).data.clear();
                     }
                     return entries_map.put_error(dir, err);
                 }
             };
 
-            // `EntriesOption::Entries` here holds an unbounded `&mut DirEntry` (raw, BSSMap-stored
-            // pointer), so a fresh slot is a leaked `Box<DirEntry>` whose lifetime is the
-            // `entries_option_map()` singleton (process-static).
-            let entries_ptr: *mut DirEntry = match in_place {
-                Some(p) => p,
-                None => bun_core::heap::into_raw(Box::new(DirEntry::init(dir, generation))),
-            };
-            if let Some(original) = in_place {
-                // SAFETY: BSSMap-owned; `entries` locked.
-                unsafe { (*original).data.clear() };
-            }
             if let Some(opened) = opened.filter(|_| store_fd && !self.need_to_close_files()) {
-                entries.fd = opened.into_raw();
-                FileSystem::set_max_fd(entries.fd.native());
+                listing.fd = opened.into_raw();
+                FileSystem::set_max_fd(listing.fd.native());
             }
 
-            // SAFETY: `entries_ptr` is either a live BSSMap slot (`in_place`) or a fresh
-            // leaked Box; exclusively owned here under the `entries` lock.
-            unsafe { *entries_ptr = entries };
-            let result = EntriesOption::Entries(
-                // SAFETY: see above — re-borrow as 'static for the BSSMap slot.
-                unsafe { &mut *entries_ptr },
-            );
-
-            let out = entries_map.put(&mut cache_result, result)?;
-            // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
-            Ok(unsafe { &*out })
+            entries_map
+                .put_listing(&mut cache_result, in_place, dir, listing)
+                .map(EntriesOption::Entries)
         }
 
         /// Evicts `file_path` from the directory-entry cache; returns whether
@@ -1213,49 +1124,29 @@ pub mod fs {
     impl EntriesMap {
         /// Index lookup with generation-check
         /// re-read (open + readdir + cache replace) when the cached listing is
-        /// stale. The generation-stale branch drops the existing `DirEntry`
-        /// (and the bucket allocation behind its `data` map) in place, and
-        /// every `.data` reader holds the `entries` lock for the probe.
-        pub(crate) fn entries_at(
+        /// stale.
+        pub(crate) fn listing_at(
             &mut self,
             index: bun_alloc::IndexType,
             generation: Generation,
-        ) -> Option<&EntriesOption> {
-            // Raw, so that `put_error` can borrow the map again.
-            let result_ptr = std::ptr::from_mut::<EntriesOption>(self.at_index(index)?);
-            // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
-            if let EntriesOption::Entries(existing) = unsafe { &mut *result_ptr } {
-                if existing.is_stale_for(generation) {
-                    let e_ptr: *mut DirEntry = std::ptr::from_mut::<DirEntry>(*existing);
-                    // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries` locked.
-                    let dir = unsafe { (*e_ptr).dir };
-                    let handle = match bun_sys::Dir::open(dir) {
-                        Ok(handle) => handle,
-                        Err(err) => {
-                            // SAFETY: see above.
-                            unsafe { (*e_ptr).data.clear() };
-                            return self.put_error(dir, err.into()).ok();
-                        }
-                    };
-                    // SAFETY: see above — exclusive `&mut` on the prev map for the duration of `readdir`.
-                    let prev = Some(unsafe { &mut (*e_ptr).data });
-                    match RealFS::readdir(prev, dir, generation, &handle, &mut ()) {
-                        Ok(new_entry) => {
-                            // SAFETY: see above.
-                            unsafe { (*e_ptr).data.clear() };
-                            // SAFETY: see above — slot is exclusively owned here.
-                            unsafe { *e_ptr = new_entry };
-                        }
-                        Err(err) => {
-                            // SAFETY: see above.
-                            unsafe { (*e_ptr).data.clear() };
-                            return self.put_error(dir, err).ok();
-                        }
+        ) -> Option<&Listing> {
+            let existing = self.at_index(index)?.as_entries()?;
+            if self.listing(existing).is_stale_for(generation) {
+                let dir = existing.dir;
+                let prev = Some(&self.listing(existing).data);
+                match bun_sys::Dir::open(dir)
+                    .map_err(Into::into)
+                    .and_then(|handle| RealFS::readdir(prev, dir, generation, &handle, &mut ()))
+                {
+                    Ok(listing) => *self.listing_mut(existing) = listing,
+                    Err(err) => {
+                        self.listing_mut(existing).data.clear();
+                        let _ = self.put_error(dir, err);
+                        return None;
                     }
                 }
             }
-            // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
-            Some(unsafe { &*result_ptr })
+            Some(self.listing(existing))
         }
     }
 
@@ -1384,10 +1275,7 @@ pub mod fs {
     }
 
     pub mod file_system {
-        pub use super::{DirEntry, DirnameStore, Entry, EntryKind, FilenameStore, RealFS};
-        pub mod real_fs {
-            pub use crate::fs::EntriesOption;
-        }
+        pub use super::{DirnameStore, Entry, EntryKind, FilenameStore, RealFS};
     }
 }
 
@@ -1413,15 +1301,8 @@ pub mod dir_entry_accessor {
         pub(crate) value: Option<&'static DirEntry>,
     }
 
-    // `dir_entry::EntryMap` derefs to a `hashbrown` map; iterate that directly.
-    type EntryMapIter = bun_collections::hashbrown::hash_map::Iter<
-        'static,
-        bun_collections::StringHashMapKey,
-        &'static Entry,
-    >;
-
     pub struct DirEntryDirIter {
-        value: Option<EntryMapIter>,
+        entries: std::vec::IntoIter<&'static Entry>,
     }
 
     impl AccessorDirIter for DirEntryDirIter {
@@ -1429,40 +1310,32 @@ pub mod dir_entry_accessor {
 
         #[inline]
         fn next(&mut self) -> Maybe<Option<walk::AccessorDirEntry<'_>>> {
-            if let Some(value) = &mut self.value {
-                let Some((key, entry)) = value.next() else {
-                    return Ok(None);
-                };
-                // This iterator holds a
-                // live `.data` iterator across calls, which the `entries` lock
-                // cannot cover; it is only sound on the single-threaded CLI
-                // glob walk (`bun run --filter`), before any concurrent
-                // resolver exists to rewrite the map.
-                let kind = entry.kind(&FS::get().fs, true);
-                // `Entry::kind` resolved through symlinks above; a non-empty
-                // cached realpath is what records the entry as a symlink.
-                let symlink_target = entry.cache().symlink.as_bytes();
-                let kind = match kind {
-                    EntryKind::File => walk::AccessorEntryKind::File,
-                    EntryKind::Dir => walk::AccessorEntryKind::Directory {
-                        symlink_target: (!symlink_target.is_empty()).then_some(symlink_target),
-                    },
-                    // The walker gets to apply its own broken-symlink handling.
-                    EntryKind::Dangling => walk::AccessorEntryKind::SymLink,
-                };
-                Ok(Some(walk::AccessorDirEntry { name: key, kind }))
-            } else {
-                Ok(None)
-            }
+            let Some(entry) = self.entries.next() else {
+                return Ok(None);
+            };
+            let kind = entry.kind(&FS::get().fs, true);
+            // `kind` resolved symlinks: a non-empty cached realpath marks one.
+            let symlink_target = entry.cache().symlink.as_bytes();
+            let kind = match kind {
+                EntryKind::File => walk::AccessorEntryKind::File,
+                EntryKind::Dir => walk::AccessorEntryKind::Directory {
+                    symlink_target: (!symlink_target.is_empty()).then_some(symlink_target),
+                },
+                // The walker gets to apply its own broken-symlink handling.
+                EntryKind::Dangling => walk::AccessorEntryKind::SymLink,
+            };
+            let name = entry.base_lowercase();
+            Ok(Some(walk::AccessorDirEntry { name, kind }))
         }
 
         #[inline]
         fn iterate(dir: &DirEntryHandle) -> Self {
-            let Some(entry) = dir.value else {
-                return DirEntryDirIter { value: None };
-            };
+            let entries = dir.value.map_or_else(Vec::new, |entry| {
+                let entries_map = FS::get().fs.entries.lock();
+                entries_map.listing(entry).data.values().copied().collect()
+            });
             DirEntryDirIter {
-                value: Some(entry.data.iter()),
+                entries: entries.into_iter(),
             }
         }
     }
@@ -1488,7 +1361,10 @@ pub mod dir_entry_accessor {
         /// Like statat but does not follow symlinks.
         fn lstatat(handle: &DirEntryHandle, path_: &ZStr) -> Maybe<Stat> {
             match handle.value {
-                Some(entry) => Syscall::lstatat(entry.fd, path_),
+                Some(entry) => {
+                    let fd = FS::get().fs.entries.lock().listing(entry).fd;
+                    Syscall::lstatat(fd, path_)
+                }
                 None => Syscall::lstat(path_),
             }
         }
@@ -1510,9 +1386,7 @@ pub mod dir_entry_accessor {
                 .read_directory(path.as_bytes(), None, 0, false)
                 .map_err(crate::Error::into_core)?;
             match res {
-                EntriesOption::Entries(entry) => Ok(Ok(DirEntryHandle {
-                    value: Some(&**entry),
-                })),
+                EntriesOption::Entries(entry) => Ok(Ok(DirEntryHandle { value: Some(entry) })),
                 EntriesOption::Err(err) => Err(err.original_err.into_core()),
             }
         }

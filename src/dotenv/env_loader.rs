@@ -53,8 +53,7 @@ impl DefaultEnvFile {
 /// `bun_resolver` in the crate graph, so the directory listing is taken
 /// generically; the only operation `load_default_files` performs is a lookup
 /// of a known-at-compile-time filename. Callers snapshot the resolver's
-/// listing into a [`DirEntryKeys`] (the live `DirEntry` map may be rewritten
-/// in place by a concurrent resolver, so `load` must not probe it directly).
+/// listing into a [`DirEntryKeys`].
 pub trait DirEntryProbe {
     /// The argument MUST already be ASCII-lowercase.
     fn has_comptime_query(&self, query_lower: &'static [u8]) -> bool;

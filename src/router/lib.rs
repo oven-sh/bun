@@ -31,7 +31,7 @@ fn wyhash(input: &[u8]) -> u64 {
 }
 
 // `bun.fs` namespace — `bun_router` depends on `bun_resolver` directly, so
-// name the real `FileSystem` / `Entry` / `DirEntry` / `DirnameStore` types.
+// name the real `FileSystem` / `Entry` / `Listing` / `DirnameStore` types.
 use bun_resolver::DirInfo;
 use bun_resolver::DirInfoRef;
 use bun_resolver::fs as Fs;
@@ -461,13 +461,10 @@ impl<'a> RouteLoader<'a> {
     ) {
         let fs = self.fs;
 
-        // Snapshot the cached `DirEntry`'s entries under the `entries` lock:
-        // another thread (e.g. the bundler's resolver) rewrites this map in place
-        // under that lock, so iterating it live would walk freed buckets.
         let entries: Vec<&Fs::Entry> = {
             let mut entries_map = fs.fs.entries.lock();
-            match root_dir_info.get_cached_entries(&mut entries_map) {
-                Some(entries) => entries.data.values().copied().collect(),
+            match root_dir_info.get_cached_listing(&mut entries_map) {
+                Some(listing) => listing.data.values().copied().collect(),
                 None => return,
             }
         };

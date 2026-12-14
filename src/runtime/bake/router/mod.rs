@@ -484,7 +484,7 @@ pub(crate) trait InsertionHandler {
 
 /// Hash context (wyhash final4, seed 0) for the `zig_hash_map` rebuild below.
 ///
-/// `scan_inner` walks `DirEntry.data` to discover routes; the resulting child
+/// `scan_inner` walks `Listing.data` to discover routes; the resulting child
 /// order is the map's iteration order, and the linear-probe bucket walk is
 /// what `test/bake/framework-router.test.ts` snapshots. `EntryMap` is a
 /// `std::collections::HashMap`, which has a different layout, so we rebuild
@@ -533,7 +533,7 @@ impl FrameworkRouter {
         let fs = bun_resolver::fs::FileSystem::get();
 
         {
-            // Note: `entries.data` is backed by `std::collections::HashMap`,
+            // Note: `listing.data` is backed by `std::collections::HashMap`,
             // whose iteration order is unspecified. The route-tree child order
             // is this iteration order (see `insert`), and
             // `test/bake/framework-router.test.ts` snapshots it. Rebuild into a
@@ -547,12 +547,10 @@ impl FrameworkRouter {
                 ZigStringHashContext,
             > = Default::default();
             {
-                // Copy under the `entries` lock: other threads rewrite the cached
-                // `DirEntry` map in place under that lock. Dropped before the
-                // walk so the `read_dir_info_ignore_error` recursion can re-lock.
+                // Unlocked before the walk: the recursion locks `entries` again.
                 let mut entries_map = fs.fs.entries.lock();
-                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
-                    for (k, &v) in entries.data.iter() {
+                if let Some(listing) = dir_info.get_cached_listing(&mut entries_map) {
+                    for (k, &v) in listing.data.iter() {
                         let _ = zig_order.put(Box::from(&**k), v);
                     }
                 }

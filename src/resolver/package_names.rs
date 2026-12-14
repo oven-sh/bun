@@ -332,9 +332,9 @@ impl Resolver<'_> {
             return Vec::new();
         };
         let mut entries_map = self.rfs().entries.lock();
-        let entries = directory.get_entries(&mut entries_map, self.generation);
-        let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
-            entries.data.keys().map(|name| name.to_vec()).collect()
+        let listing = directory.get_listing(&mut entries_map, self.generation);
+        let mut names: Vec<Vec<u8>> = listing.map_or_else(Vec::new, |listing| {
+            listing.data.keys().map(|name| name.to_vec()).collect()
         });
         names.shared_sort();
         names

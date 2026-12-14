@@ -107,13 +107,11 @@ impl FileSystemRouter {
         };
 
         if let Some(dir_ref) = root_dir_info {
-            // Snapshot the cached `DirEntry`'s entries under the `entries` lock
-            // (other threads rewrite the map in place under that lock), then drop
-            // the guard: `bust_dir_cache` / the recursion below re-acquire it.
+            // Copied: `bust_dir_cache` and the recursion lock `entries` again.
             let entries: Vec<&Fs::Entry> = {
                 let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
-                match dir_ref.get_cached_entries(&mut entries_map) {
-                    Some(entries) => entries.data.values().copied().collect(),
+                match dir_ref.get_cached_listing(&mut entries_map) {
+                    Some(listing) => listing.data.values().copied().collect(),
                     None => Vec::new(),
                 }
             };

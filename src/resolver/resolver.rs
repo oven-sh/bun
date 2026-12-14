@@ -1689,10 +1689,6 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            // Probe the listing in one `entries` critical section: a
-            // concurrent resolver at another generation rewrites this `DirEntry`'s
-            // map in place under that lock. The entry stays valid after
-            // unlock (EntryStore-owned).
             if let Some(query) = dir.get_entry(self.generation, name.filename) {
                 let symlink_path = query.entry().symlink(self.rfs(), self.store_fd);
                 if !symlink_path.is_empty() {
@@ -3337,18 +3333,9 @@ impl<'a> Resolver<'a> {
             // we've already looked up this package before
             return Ok(Some(dir_info));
         }
-        // Hold the `entries` lock across the in-place `DirEntry` rewrite below and
-        // the `dir_info_uncached` call, mirroring `dir_info_cached_miss`: the
-        // route loaders iterate the `DirEntry.data` map under this lock.
         let mut entries_map = self.rfs().entries.lock();
         let mut cached_dir_entry_result = entries_map.get_or_put(dir_path)?;
 
-        // NOTE: always assigned by either the cached-hit arm or the
-        // `needs_iter` block below; null-init so rustc accepts the proof.
-        let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
-            core::ptr::null_mut();
-        let mut needs_iter = true;
-        let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
         let open_dir = match bun_sys::open_dir_for_iteration(FD::cwd(), dir_path) {
             Ok(d) => d,
             Err(err) => {
@@ -3363,105 +3350,28 @@ impl<'a> Resolver<'a> {
         };
         let close_dir = bun_sys::CloseOnDrop::new(open_dir);
 
-        if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
-            if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if !entries.is_stale_for(self.generation) {
-                    dir_entries_option = cached_entry;
-                    needs_iter = false;
-                } else {
-                    in_place = Some(std::ptr::from_mut(*entries));
-                }
-            }
-        }
+        let cached = entries_map
+            .at_index(cached_dir_entry_result.index)
+            .and_then(Fs::EntriesOption::as_entries);
 
-        if needs_iter {
-            // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to slots
-            // in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this fn and
-            // are accessed under its lock.
-            let mut new_entry = Fs::file_system::DirEntry::init(
-                if let Some(existing) = in_place {
-                    // SAFETY: see block-wide note above.
-                    unsafe { &*existing }.dir
-                } else {
-                    Fs::file_system::DirnameStore::instance()
-                        .append_slice(dir_path)
-                        .expect("unreachable")
-                },
-                self.generation,
-            );
-
-            // Pre-size `data` so the per-entry inserts below skip the
-            // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
-            // covers a typical node_modules package dir; larger dirs still
-            // rehash from there (cheap relative to starting at 0).
-            new_entry.data.reserve(64);
-
-            let mut dir_iterator = bun_sys::iterate_dir(open_dir);
-            // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
-            // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
-            let mut filename_store = FilenameStoreAppender::new();
-            while let Ok(Some(_value)) = dir_iterator.next() {
-                new_entry
-                    .add_entry_with_store(
-                        // SAFETY: see block-wide note above.
-                        in_place.map(|existing| unsafe { &mut (*existing).data }),
-                        &_value,
-                        &mut filename_store,
-                    )
-                    .expect("unreachable");
-            }
-            if let Some(existing) = in_place {
-                // SAFETY: see block-wide note above.
-                // NOTE: `StringHashMap` (std::HashMap newtype)
-                // has no separate `clear_and_free`; `clear()` drops all entries.
-                unsafe { &mut *existing }.data.clear();
-            }
-
+        let dir_entry = if let Some(cached) = cached
+            && !entries_map.listing(cached).is_stale_for(self.generation)
+        {
+            cached
+        } else {
+            let (dir, mut listing) = self.read_listing(&entries_map, cached, dir_path, open_dir);
             if self.store_fd {
-                new_entry.fd = close_dir.into_raw();
+                listing.fd = close_dir.into_raw();
             }
-            // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
-            // so a zeroed slot is UB; box `new_entry` directly for the fresh case.
-            let dir_entries_ptr = match in_place {
-                Some(p) => {
-                    // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
-                    unsafe { *p = new_entry };
-                    p
-                }
-                None => bun_core::heap::into_raw(Box::new(new_entry)),
-            };
+            entries_map
+                .put_listing(&mut cached_dir_entry_result, cached, dir, listing)
+                .expect("unreachable")
+        };
 
-            bun_core::scoped_log!(
-                crate::fs_full::Fs,
-                "readdir({}, {}) = {}",
-                open_dir,
-                bstr::BStr::new(dir_path),
-                // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly
-                // boxed entry (see block-wide note above).
-                unsafe { (*dir_entries_ptr).data.count() },
-            );
-
-            dir_entries_option = entries_map
-                .put(
-                    &mut cached_dir_entry_result,
-                    Fs::file_system::real_fs::EntriesOption::Entries(
-                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
-                        unsafe { &mut *dir_entries_ptr },
-                    ),
-                )
-                .expect("unreachable");
-        }
-
-        // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and
-        // outlives the resolver. Hoist the `&'static [u8] dir` read out so no `&EntriesOption`
-        // temporary is live when the raw `*mut` is passed below (avoids a needless Unique
-        // retag that would pop the shared tag mid-argument-list under Stacked Borrows).
-        let dir_entries_dir = unsafe { &*dir_entries_option }.entries().dir;
         self.dir_info_uncached(
             &mut entries_map,
-            dir_entries_dir,
-            // already `*mut EntriesOption` — pass raw, no intermediate `&mut` retag
-            dir_entries_option,
+            dir_entry.dir,
+            dir_entry,
             &dir_cache_info_result,
             cached_dir_entry_result.index,
             // Packages in the global disk cache are top-level, we shouldn't try
@@ -3471,6 +3381,48 @@ impl<'a> Resolver<'a> {
             Some(package_id),
         )
         .map(Some)
+    }
+
+    /// Returns the interned directory name too. A read error ends the listing early.
+    fn read_listing(
+        &self,
+        entries_map: &Fs::EntriesMap,
+        in_place: Option<&'static Fs::DirEntry>,
+        dir_path: &[u8],
+        open_dir: FD,
+    ) -> (&'static [u8], Fs::Listing) {
+        let dir = if let Some(existing) = in_place {
+            existing.dir
+        } else {
+            Fs::file_system::DirnameStore::instance()
+                .append_slice(dir_path)
+                .expect("unreachable")
+        };
+        let prev_map = in_place.map(|existing| &entries_map.listing(existing).data);
+        let mut listing = Fs::Listing::init(self.generation);
+
+        // A typical node_modules package fits in 64, so the inserts below do not rehash.
+        listing.data.reserve(64);
+
+        // A permission-denied ancestor has no fd to enumerate; its listing stays empty.
+        if open_dir.is_valid() {
+            let mut dir_iterator = bun_sys::iterate_dir(open_dir);
+            let mut filename_store = FilenameStoreAppender::new();
+            while let Ok(Some(entry)) = dir_iterator.next() {
+                listing
+                    .add_entry_with_store(dir, prev_map, &entry, &mut filename_store)
+                    .expect("unreachable");
+            }
+        }
+
+        bun_core::scoped_log!(
+            crate::fs_full::Fs,
+            "readdir({}, {}) = {}",
+            open_dir,
+            bstr::BStr::new(dir_path),
+            listing.data.count(),
+        );
+        (dir, listing)
     }
 
     fn enqueue_dependency_to_resolve(
@@ -3614,15 +3566,12 @@ impl<'a> Resolver<'a> {
                     };
 
                 let base = bun_paths::basename(abs_esm_path);
-                // One `entries` critical section for the probe and the
-                // listing fd: a concurrent resolver at another generation
-                // rewrites the `DirEntry` in place under that lock. The entry
-                // stays valid after unlock (EntryStore-owned).
+                // One critical section: entry and fd come from the same listing.
                 let looked_up = {
                     let mut entries_map = self.rfs().entries.lock();
                     resolved_dir_info
-                        .get_entries(&mut entries_map, self.generation)
-                        .map(|entries| (entries.get(base), entries.fd))
+                        .get_listing(&mut entries_map, self.generation)
+                        .map(|listing| (listing.get(base), listing.fd))
                 };
                 let Some((entry_lookup, dirname_fd)) = looked_up else {
                     esm_resolution.status = Status::ModuleNotFound;
@@ -3762,10 +3711,6 @@ impl<'a> Resolver<'a> {
     /// `exports`/`imports` target isn't a file: probe extensions like `load_as_file` does.
     /// `is_wildcard` enables the extensionless probe (oven-sh/bun#29679). The
     /// TypeScript rewrite (oven-sh/bun#10001) runs for every target, as in esbuild.
-    ///
-    /// Each probe goes through [`DirInfo::get_entry`] so the map walk happens
-    /// under the `entries` lock; `dirname_fd` was captured under the caller's
-    /// critical section.
     fn probe_target_extensions(
         &mut self,
         resolved_dir_info: DirInfoRef,
@@ -4106,7 +4051,7 @@ impl<'a> Resolver<'a> {
     /// `readdir` + `dir_info_uncached` fill that runs only on a cache miss.
     /// Split out so the hot cache-hit path above doesn't pay the ~8.6 KB stack
     /// frame (and the per-page stack-probe sequence) that the readdir
-    /// temporaries below force on every call.
+    /// temporaries force on every call if `read_listing` is inlined.
     #[cold]
     #[inline(never)]
     fn dir_info_cached_miss(
@@ -4161,11 +4106,11 @@ impl<'a> Resolver<'a> {
 
             if let Some(top_entry) = entries_map.get(top) {
                 match top_entry {
-                    Fs::file_system::real_fs::EntriesOption::Entries(entries) => {
-                        slot.safe_path = entries.dir;
-                        slot.fd = entries.fd;
+                    Fs::EntriesOption::Entries(dir_entry) => {
+                        slot.safe_path = dir_entry.dir;
+                        slot.fd = entries_map.listing(dir_entry).fd;
                     }
-                    Fs::file_system::real_fs::EntriesOption::Err(err) => {
+                    Fs::EntriesOption::Err(err) => {
                         debuglog!(
                             "Failed to load DirEntry {}  {} - {}",
                             bstr::BStr::new(top),
@@ -4377,113 +4322,25 @@ impl<'a> Resolver<'a> {
             let mut cached_dir_entry_result =
                 entries_map.get_or_put(dir_path).expect("unreachable");
 
-            let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
-                core::ptr::null_mut();
-            let mut needs_iter = true;
-            let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
+            let cached = entries_map
+                .at_index(cached_dir_entry_result.index)
+                .and_then(Fs::EntriesOption::as_entries);
 
-            if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
-                if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if !entries.is_stale_for(self.generation) {
-                        dir_entries_option = cached_entry;
-                        needs_iter = false;
-                    } else {
-                        in_place = Some(std::ptr::from_mut(*entries));
-                    }
-                }
-            }
-
-            if needs_iter {
-                // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to
-                // slots in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this
-                // fn and are accessed under its lock.
-                let mut new_entry = Fs::file_system::DirEntry::init(
-                    if let Some(existing) = in_place {
-                        // SAFETY: see block-wide note above.
-                        unsafe { &*existing }.dir
-                    } else {
-                        Fs::file_system::DirnameStore::instance()
-                            .append_slice(dir_path)
-                            .expect("unreachable")
-                    },
-                    self.generation,
-                );
-
-                // Pre-size `data` so the per-entry inserts below skip the
-                // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
-                // covers a typical node_modules package dir; larger dirs
-                // still rehash from there (cheap relative to starting at 0).
-                new_entry.data.reserve(64);
-
-                // A permission-denied ancestor has no fd to enumerate; its
-                // entry set stays empty.
-                if open_dir.is_valid() {
-                    let mut dir_iterator = bun_sys::iterate_dir(open_dir);
-                    // NOTE: `WrappedIterator::next` returns
-                    // `Result<Option<IteratorResult>>`, so use `?`-style break-on-error.
-                    // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
-                    // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
-                    let mut filename_store = FilenameStoreAppender::new();
-                    loop {
-                        let _value = match dir_iterator.next() {
-                            Ok(Some(v)) => v,
-                            Ok(None) => break,
-                            Err(_) => break,
-                        };
-                        new_entry
-                            .add_entry_with_store(
-                                // SAFETY: see block-wide note above.
-                                in_place.map(|existing| unsafe { &mut (*existing).data }),
-                                &_value,
-                                &mut filename_store,
-                            )
-                            .expect("unreachable");
-                    }
-                }
-                if let Some(existing) = in_place {
-                    // SAFETY: see block-wide note above.
-                    // NOTE: bun_collections::StringHashMap exposes `clear`, which drops all entries.
-                    unsafe { &mut *existing }.data.clear();
-                }
-                new_entry.fd = if self.store_fd { open_dir } else { FD::INVALID };
-                // NOTE: `DirEntry.data` is a `HashMap`
-                // (`NonNull` inside), so a zeroed slot is UB and `*ptr = new_entry` would drop it.
-                // Box `new_entry` directly for the fresh case; assign-into only for `in_place`.
-                let dir_entries_ptr = match in_place {
-                    Some(p) => {
-                        // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
-                        unsafe { *p = new_entry };
-                        p
-                    }
-                    None => bun_core::heap::into_raw(Box::new(new_entry)),
-                };
-                // NOTE (Stacked Borrows): log BEFORE `entries.put` stores the
-                // `&'static mut DirEntry` — a later read through the parent raw
-                // pointer would pop that reference's Unique tag (the ordering
-                // is unobservable).
-                bun_core::scoped_log!(
-                    crate::fs_full::Fs,
-                    "readdir({}, {}) = {}",
-                    open_dir,
-                    bstr::BStr::new(dir_path),
-                    // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a
-                    // freshly boxed entry (see block-wide note above).
-                    unsafe { (*dir_entries_ptr).data.count() },
-                );
-                dir_entries_option = entries_map.put(
-                    &mut cached_dir_entry_result,
-                    Fs::file_system::real_fs::EntriesOption::Entries(
-                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
-                        unsafe { &mut *dir_entries_ptr },
-                    ),
-                )?;
-            }
+            let dir_entry = if let Some(cached) = cached
+                && !entries_map.listing(cached).is_stale_for(self.generation)
+            {
+                cached
+            } else {
+                let (dir, mut listing) =
+                    self.read_listing(&entries_map, cached, dir_path, open_dir);
+                listing.fd = if self.store_fd { open_dir } else { FD::INVALID };
+                entries_map.put_listing(&mut cached_dir_entry_result, cached, dir, listing)?
+            };
 
             top_parent = Some(self.dir_info_uncached(
                 &mut entries_map,
                 dir_path,
-                // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and outlives the resolver.
-                dir_entries_option,
+                dir_entry,
                 &queue_top.result,
                 cached_dir_entry_result.index,
                 top_parent,
@@ -4987,18 +4844,16 @@ impl<'a> Resolver<'a> {
         base: &[u8],
         out: &mut MatchResult,
     ) -> MatchStatus {
-        // Lookup + listing fd in one critical section (see `DirInfo::get_entry`
-        // for the rewrite this guards against); the fd gate matches
-        // `DirInfo::get_file_descriptor`.
+        // The fd gate matches `DirInfo::get_file_descriptor`.
         let looked_up = {
             let mut entries_map = self.rfs().entries.lock();
             dir_info
-                .get_entries(&mut entries_map, self.generation)
-                .map(|entries| {
+                .get_listing(&mut entries_map, self.generation)
+                .map(|listing| {
                     (
-                        entries.get(base),
+                        listing.get(base),
                         if FeatureFlags::STORE_FILE_DESCRIPTORS {
-                            entries.fd
+                            listing.fd
                         } else {
                             FD::INVALID
                         },
@@ -5414,35 +5269,31 @@ impl<'a> Resolver<'a> {
 
         let dir_path = bun_paths::without_trailing_sep(bun_paths::dirname(path).unwrap_or(path));
 
-        // PORT — `dir_entry` is a slot in the BSSMap singleton (ARENA, see
-        // LIFETIMES.tsv); wrap in `BackRef` so later `&mut self` calls
-        // (debug_logs / load_extension / dirname_store) don't trip borrowck
-        // while each read goes through safe `BackRef: Deref` (pointee outlives
-        // holder by ARENA invariant).
-        let dir_entry = bun_ptr::BackRef::new(
-            this.rfs()
-                .read_directory(dir_path, None, this.generation, this.store_fd)
-                .ok()?,
-        );
-
-        if let Fs::file_system::real_fs::EntriesOption::Err(err) = dir_entry.get() {
-            match err.original_err {
-                crate::Error::Sys(bun_errno::SystemErrno::ENOENT)
-                | crate::Error::Sys(bun_errno::SystemErrno::ENOTDIR) => {}
-                _ => {
-                    let _ = this.log.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "Cannot read directory \"{}\": {}",
-                            bstr::BStr::new(dir_path),
-                            bstr::BStr::new(err.original_err.name())
-                        ),
-                    );
+        let dir_entry = match this
+            .rfs()
+            .read_directory(dir_path, None, this.generation, this.store_fd)
+            .ok()?
+        {
+            Fs::EntriesOption::Entries(dir_entry) => dir_entry,
+            Fs::EntriesOption::Err(err) => {
+                match err.original_err {
+                    crate::Error::Sys(bun_errno::SystemErrno::ENOENT)
+                    | crate::Error::Sys(bun_errno::SystemErrno::ENOTDIR) => {}
+                    _ => {
+                        let _ = this.log.add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "Cannot read directory \"{}\": {}",
+                                bstr::BStr::new(dir_path),
+                                bstr::BStr::new(err.original_err.name())
+                            ),
+                        );
+                    }
                 }
+                return None;
             }
-            return None;
-        }
+        };
 
         // The name of a share is not an entry of the share.
         let base = bun_paths::components(path).next_back().unwrap_or_default();
@@ -5455,10 +5306,7 @@ impl<'a> Resolver<'a> {
             ));
         }
 
-        // Each probe of the listing goes through `EntriesOption::lookup`, a
-        // single `entries` critical section (see its doc for the
-        // in-place rewrite this guards against).
-        let (plain_query, plain_dirname_fd) = dir_entry.get().lookup(base);
+        let (plain_query, plain_dirname_fd) = dir_entry.lookup(base);
         if let Some(query) = plain_query {
             if query.entry().kind(this.rfs(), this.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = this.debug_logs.as_mut() {
@@ -5535,7 +5383,7 @@ impl<'a> Resolver<'a> {
                     }
                     let file_name = &candidate[base_start..];
 
-                    let (ts_query, ts_dirname_fd) = dir_entry.get().lookup(file_name);
+                    let (ts_query, ts_dirname_fd) = dir_entry.lookup(file_name);
                     if let Some(query) = ts_query {
                         if query.entry().kind(this.rfs(), this.store_fd)
                             == Fs::file_system::EntryKind::File
@@ -5585,11 +5433,9 @@ impl<'a> Resolver<'a> {
             // For existent directories which don't find a match
             // Start watching it automatically,
             if let Some(watcher) = this.watcher.as_ref() {
-                if let Some(dir) = dir_entry.get().dir() {
-                    bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
-                        watcher.on_maybe_watch_directory(dir)
-                    });
-                }
+                bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
+                    watcher.on_maybe_watch_directory(dir_entry.dir)
+                });
             }
         }
         None
@@ -5599,7 +5445,7 @@ impl<'a> Resolver<'a> {
         &mut self,
         path: &[u8],
         base_start: usize,
-        dir_entry: bun_ptr::BackRef<Fs::file_system::real_fs::EntriesOption>,
+        dir_entry: &Fs::DirEntry,
     ) -> Option<LoadResult> {
         let file_name = &path[base_start..];
 
@@ -5610,7 +5456,7 @@ impl<'a> Resolver<'a> {
             ));
         }
 
-        let (ext_query, dirname_fd) = dir_entry.get().lookup(file_name);
+        let (ext_query, dirname_fd) = dir_entry.lookup(file_name);
         if let Some(query) = ext_query {
             if query.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = self.debug_logs.as_mut() {
@@ -5643,24 +5489,13 @@ impl<'a> Resolver<'a> {
         &mut self,
         entries_map: &mut Fs::EntriesMap,
         path: &'static [u8],
-        _entries: *mut Fs::file_system::real_fs::EntriesOption,
+        dir_entry: &Fs::DirEntry,
         result: &allocators::OnceResult<DirInfo::DirInfo>,
         dir_entry_index: allocators::IndexType,
         parent: Option<DirInfoRef>,
         fd: FD,
         package_id: Option<Install::PackageID>,
     ) -> crate::CrateResult<DirInfoRef> {
-        // SAFETY: `_entries` is a live slot (caller contract); the payload
-        // `DirEntry` is a separate process-lifetime allocation, so the shared
-        // `BackRef` survives entries-map traffic. All uses below are `&self`
-        // reads under the `entries` lock.
-        let dir_entries = bun_ptr::BackRef::new(unsafe { &*_entries }.entries());
-        macro_rules! entries {
-            () => {
-                dir_entries.get()
-            };
-        }
-
         let mut info = DirInfo::DirInfo {
             abs_path: path,
             // .abs_real_path = path,
@@ -5675,9 +5510,10 @@ impl<'a> Resolver<'a> {
         info.flags
             .set_present(DirInfo::Flag::IsNodeModules, base == b"node_modules");
 
+        let listing = entries_map.listing(dir_entry);
         // if (entries != null) {
         if !info.is_node_modules() {
-            if let Some(entry) = entries!().get_comptime_query(b"node_modules") {
+            if let Some(entry) = listing.get_comptime_query(b"node_modules") {
                 info.flags.set_present(
                     DirInfo::Flag::HasNodeModules,
                     entry.entry().kind(self.rfs(), self.store_fd)
@@ -5689,7 +5525,7 @@ impl<'a> Resolver<'a> {
         if self.care_about_bin_folder {
             if info.has_node_modules() {
                 self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b"node_modules/.bin"]));
-            } else if info.is_node_modules() && entries!().has_comptime_query(b".bin") {
+            } else if info.is_node_modules() && listing.has_comptime_query(b".bin") {
                 self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b".bin"]));
             }
         }
@@ -5720,16 +5556,16 @@ impl<'a> Resolver<'a> {
 
             // Make sure "absRealPath" is the real path of the directory (resolving any symlinks)
             if !self.opts.preserve_symlinks {
-                if let Some(parent_entries) = parent_.get_entries(entries_map, self.generation) {
-                    if let Some(lookup) = parent_entries.get(base) {
-                        let entries_fd = entries!().fd;
-                        if entries_fd.is_valid()
+                if let Some(parent_listing) = parent_.get_listing(entries_map, self.generation) {
+                    if let Some(lookup) = parent_listing.get(base) {
+                        let listing_fd = entries_map.listing(dir_entry).fd;
+                        if listing_fd.is_valid()
                             && !lookup.entry().cache().fd.is_valid()
                             && self.store_fd
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
                             let _entry_guard = lookup.entry().mutex.lock_guard();
-                            lookup.entry().set_cache_fd(entries_fd);
+                            lookup.entry().set_cache_fd(listing_fd);
                         }
 
                         let mut symlink = lookup.entry().symlink(self.rfs(), self.store_fd);
@@ -5784,9 +5620,10 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        let listing = entries_map.listing(dir_entry);
         // Record if this directory has a package.json file
         if self.opts.load_package_json {
-            if let Some(lookup) = entries!().get_comptime_query(b"package.json") {
+            if let Some(lookup) = listing.get_comptime_query(b"package.json") {
                 if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
@@ -5855,7 +5692,7 @@ impl<'a> Resolver<'a> {
         // Record if this directory has a tsconfig.json or jsconfig.json file
         if self.opts.load_tsconfig_json {
             let mut tsconfig_path = None;
-            if let Some(lookup) = entries!().get_comptime_query(b"tsconfig.json") {
+            if let Some(lookup) = listing.get_comptime_query(b"tsconfig.json") {
                 if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
@@ -5864,7 +5701,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             if tsconfig_path.is_none() {
-                if let Some(lookup) = entries!().get_comptime_query(b"jsconfig.json") {
+                if let Some(lookup) = listing.get_comptime_query(b"jsconfig.json") {
                     if lookup.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::File
                     {

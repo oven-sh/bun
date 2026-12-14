@@ -70,11 +70,10 @@ pub(crate) fn view(
 
             // Try our best to get the package.json name they meant
             'from_package_json: {
-                // `root_dir` is in the resolver's directory cache, so lookups must hold
-                // the `entries` lock.
-                let has_package_json = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get().fs.entries.lock();
-                    manager.root_dir.has_comptime_query(b"package.json")
+                let (has_package_json, fd) = {
+                    let entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                    let listing = entries_map.listing(manager.root_dir);
+                    (listing.has_comptime_query(b"package.json"), listing.fd)
                 };
                 if !has_package_json {
                     const NO_NAME: &str = "no package name given and no package.json found";
@@ -85,7 +84,6 @@ pub(crate) fn view(
                     }
                     Global::exit(1);
                 }
-                let fd = manager.root_dir.fd;
                 if !fd.is_valid() {
                     break 'from_package_json;
                 }

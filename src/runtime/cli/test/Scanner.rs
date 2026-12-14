@@ -143,9 +143,7 @@ impl<'a> Scanner<'a> {
 
         // you typed "." and we already scanned it
         if !self.has_iterated {
-            if let EntriesOption::Entries(entries) = root {
-                // Collect first so `self.next(…)` doesn't overlap the
-                // `entries.data` borrow.
+            if let EntriesOption::Entries(dir_entry) = root {
                 // this branch is taken when the resolver already has
                 // `path` cached (e.g. `run_env_loader`/`read_dir_info` read the
                 // cwd before the scanner runs), so `read_directory_with_iterator`
@@ -154,7 +152,12 @@ impl<'a> Scanner<'a> {
                 // base name so test-file discovery order is deterministic —
                 // regression/issue/26851 relies on `a_*.test` running before
                 // `b_*.test` under `--bail`.
-                let mut entries: Vec<&fs::Entry> = entries.data.values().copied().collect();
+                let mut entries: Vec<&fs::Entry> = (self.fs().fs.entries.lock())
+                    .listing(dir_entry)
+                    .data
+                    .values()
+                    .copied()
+                    .collect();
                 index_sort::sort_slice_by(&mut entries, |a, b| {
                     a.base_lowercase().cmp(b.base_lowercase())
                 });
@@ -202,7 +205,7 @@ impl<'a> Scanner<'a> {
         &mut self,
         name: &[u8],
         handle: Option<Fd>,
-    ) -> crate::Result<&'static EntriesOption> {
+    ) -> crate::Result<EntriesOption> {
         self.fs()
             .fs
             .read_directory_with_iterator(name, handle, 0, false, self)

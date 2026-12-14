@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 bun_sort.workspace = true
 # `raw-entry` powers `StringHashMap::{get_hashed, put_static_key_hashed}` — the
-# precomputed-hash probe/insert path the resolver's `DirEntry::add_entry` hot
+# precomputed-hash probe/insert path the resolver's `Listing::add_entry_with_store` hot
 # loop uses so it hashes each basename once instead of on every lookup + insert.
 hashbrown = { workspace = true, features = ["raw-entry"] }
 # Only for its `nightly` feature: see the hashbrown comment in the workspace `Cargo.toml`.

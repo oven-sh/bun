@@ -1,3 +1,4 @@
+use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io::Write as _;
@@ -288,7 +289,7 @@ impl EntryLookup {
 pub mod dir_entry {
     use super::{Entry, EntryStoreBacking};
 
-    /// Lowercased-basename → entry map backing `DirEntry::data`.
+    /// Lowercased-basename → entry map backing `Listing::data`.
     pub(crate) type EntryMap = bun_collections::StringHashMap<&'static Entry>;
 
     /// Process-wide append-only store that owns all `Entry` allocations.
@@ -324,21 +325,51 @@ pub struct DirEntry {
     // `dir` is interned in
     // DirnameStore (a process-lifetime BSSList), so `&'static` is correct.
     pub dir: &'static [u8],
-    pub fd: Fd,
-    pub(crate) generation: Generation,
-    pub data: dir_entry::EntryMap,
+    listing: ListingCell,
 }
 
 impl DirEntry {
+    pub(crate) fn init(dir: &'static [u8], listing: Listing) -> DirEntry {
+        DirEntry {
+            dir,
+            listing: ListingCell(UnsafeCell::new(listing)),
+        }
+    }
+}
+
+struct ListingCell(UnsafeCell<Listing>);
+
+// SAFETY: the value is only borrowed together with the one `EntriesMap`, which is behind a lock.
+unsafe impl Sync for ListingCell where Listing: Send + Sync {}
+
+impl crate::fs::EntriesMap {
+    pub fn listing<'l>(&'l self, dir_entry: &'l DirEntry) -> &'l Listing {
+        // SAFETY: there is one `EntriesMap`, so `&self` excludes `listing_mut` on every thread.
+        unsafe { &*dir_entry.listing.0.get() }
+    }
+
+    pub(crate) fn listing_mut<'l>(&'l mut self, dir_entry: &'l DirEntry) -> &'l mut Listing {
+        // SAFETY: there is one `EntriesMap`, so `&mut self` excludes every other borrow of a listing.
+        unsafe { &mut *dir_entry.listing.0.get() }
+    }
+}
+
+/// The part of a [`DirEntry`] that a re-read replaces in place.
+pub struct Listing {
+    pub fd: Fd,
+    generation: Generation,
+    pub data: dir_entry::EntryMap,
+}
+
+impl Listing {
     /// A build takes no listing but its own: another one can have run while its plugins wrote files.
     #[inline]
     pub(crate) fn is_stale_for(&self, generation: Generation) -> bool {
         generation != 0 && self.generation != generation
     }
 
-    pub(crate) fn init(dir: &'static [u8], generation: Generation) -> DirEntry {
-        DirEntry {
-            dir,
+    pub(crate) fn init(generation: Generation) -> Listing {
+        Listing {
             data: dir_entry::EntryMap::default(),
             generation,
             fd: Fd::INVALID,
@@ -353,7 +384,8 @@ impl DirEntry {
     /// Returns the stored entry, or `None` for a kind that is not kept (a device, a socket, ...).
     pub(crate) fn add_entry_with_store(
         &mut self,
-        prev_map: Option<&mut dir_entry::EntryMap>,
+        dir: &'static [u8],
+        prev_map: Option<&dir_entry::EntryMap>,
         entry: &bun_sys::dir_iterator::IteratorResult<'_>,
         filename_store: &mut FilenameStoreAppender,
     ) -> crate::CrateResult<Option<&Entry>> {
@@ -384,7 +416,7 @@ impl DirEntry {
         // lowercased key, *and* the insert into `self.data` — and the hash is
         // computed once here (`name_hash`) rather than re-derived by the probe
         // and again by the insert. A stack scratch covers the common short
-        // case (matches `DirEntry::get`); only a basename longer than
+        // case (matches `Listing::get`); only a basename longer than
         // `MAX_PATH_BYTES` — which `getdents`/`FindNextFile` can't produce —
         // would touch the heap.
         let mut name_lc_buf = bun_paths::path_buffer_pool::get();
@@ -411,7 +443,7 @@ impl DirEntry {
                 // `name_hash` instead of re-hashing.
                 if let Some(&existing) = map.get_hashed(name_hash, name_lc) {
                     let _guard = existing.mutex.lock_guard();
-                    // `dir` stays: `self` has the `dir` of the `DirEntry` that owns `map`.
+                    // `existing.dir` stays: `dir` is that of the `DirEntry` that owns `map`.
 
                     // No cache rewrite here, even when the kind changed: a
                     // lock-free `kind()`/`symlink()` reader that already
@@ -447,7 +479,7 @@ impl DirEntry {
             slot.write(Entry {
                 base_,
                 base_lowercase_,
-                dir: self.dir,
+                dir,
                 mutex: Mutex::new(),
                 // Call "stat" lazily for performance. The "@material-ui/icons" package
                 // contains a directory with over 11,000 entries in it and running "stat"
@@ -479,29 +511,11 @@ impl DirEntry {
         Ok(Some(stored))
     }
 
-    /// Debug-only contract check: every `.data` probe must run under
-    /// the `entries` lock, because `entries_at` rewrites the `DirEntry` in place under
-    /// that lock and frees the old map's buckets. This assert turns the next
-    /// unlocked probe into a deterministic debug-build failure instead of a
-    /// rare segfault.
-    #[inline]
-    fn debug_assert_entries_locked() {
-        debug_assert!(
-            crate::fs::FileSystem::get()
-                .fs
-                .entries
-                .is_held_by_current_thread(),
-            "DirEntry.data probed without the entries lock; a concurrent \
-             stale-generation re-read frees the map's buckets in place"
-        );
-    }
-
     // `query_` borrow is detached from the returned `Entry` lifetime so callers
     // can pass a slice into the same threadlocal buffer they then mutate. The
     // lookup key is the lowercased basename; a case-mismatched query still
     // returns the stored entry.
     pub fn get(&self, query_: &[u8]) -> Option<EntryLookup> {
-        Self::debug_assert_entries_locked();
         if query_.is_empty() || query_.len() > MAX_PATH_BYTES {
             return None;
         }
@@ -515,20 +529,15 @@ impl DirEntry {
     /// Looks up a cached entry by name. Takes a `&'static [u8]` that is
     /// already lowercase, so no per-call lowercasing buffer is needed.
     pub(crate) fn get_comptime_query(&self, query_lower: &'static [u8]) -> Option<EntryLookup> {
-        Self::debug_assert_entries_locked();
         let &entry = self.data.get(query_lower)?;
         Some(EntryLookup { entry })
     }
 
     /// True if a cached entry exists for the given already-lowercase name.
     pub fn has_comptime_query(&self, query_lower: &'static [u8]) -> bool {
-        Self::debug_assert_entries_locked();
         self.data.contains_key(query_lower)
     }
 }
-
-// `data` drops itself and `dir` is interned in DirnameStore (see the comment
-// on `DirEntry::dir`). Body would be empty, so no `impl Drop`.
 
 #[derive(Default, Clone, Copy)]
 pub struct ModKey {

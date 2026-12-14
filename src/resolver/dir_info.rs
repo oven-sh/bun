@@ -97,44 +97,39 @@ impl DirInfo {
         if FeatureFlags::STORE_FILE_DESCRIPTORS {
             let mut entries_map = fs::FileSystem::get().fs.entries.lock();
             return self
-                .get_cached_entries(&mut entries_map)
-                .map_or(Fd::INVALID, |e| e.fd);
+                .get_cached_listing(&mut entries_map)
+                .map_or(Fd::INVALID, |listing| listing.fd);
         }
         Fd::INVALID
     }
 
-    /// Generation-checked listing; see [`EntriesMap::entries_at`](fs::EntriesMap::entries_at).
-    pub fn get_entries<'l>(
+    /// Generation-checked listing; see [`EntriesMap::listing_at`](fs::EntriesMap::listing_at).
+    pub fn get_listing<'l>(
         &self,
         entries_map: &'l mut fs::EntriesMap,
         generation: Generation,
-    ) -> Option<&'l fs::DirEntry> {
-        entries_map
-            .entries_at(self.entries, generation)?
-            .as_entries()
+    ) -> Option<&'l fs::Listing> {
+        entries_map.listing_at(self.entries, generation)
     }
 
     /// Generation-checked lookup of one basename in this directory's cached
-    /// listing, performed in a single `entries` critical section. A
-    /// concurrent resolver with another generation rewrites the `DirEntry` in
-    /// place under that lock ([`EntriesMap::entries_at`](fs::EntriesMap::entries_at)
-    /// drops the old `data` map's buckets), so probing the map after the lock
-    /// is released can walk freed buckets.
+    /// listing, performed in a single `entries` critical section.
     pub(crate) fn get_entry(
         &self,
         generation: Generation,
         query: &[u8],
     ) -> Option<fs::EntryLookup> {
-        self.get_entries(&mut fs::FileSystem::get().fs.entries.lock(), generation)?
+        self.get_listing(&mut fs::FileSystem::get().fs.entries.lock(), generation)?
             .get(query)
     }
 
     /// As-cached listing access with no generation check.
-    pub fn get_cached_entries<'l>(
+    pub fn get_cached_listing<'l>(
         &self,
         entries_map: &'l mut fs::EntriesMap,
-    ) -> Option<&'l fs::DirEntry> {
-        entries_map.at_index(self.entries)?.as_entries()
+    ) -> Option<&'l fs::Listing> {
+        let dir_entry = entries_map.at_index(self.entries)?.as_entries()?;
+        Some(entries_map.listing(dir_entry))
     }
 
     /// The enclosing browser scope, which can be this directory.

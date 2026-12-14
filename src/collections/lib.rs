@@ -134,7 +134,7 @@ pub use array_hash_map::{
     StringHashMapUnownedKey, StringSet, VacantEntry, string_hash_map,
 };
 /// Downstream crates name hashbrown's iterator/entry types in struct fields
-/// (e.g. `bun_resolver::DirEntryDirIter`). `StringHashMap` `Deref`s to a
+/// (e.g. `bun_ast::scope::MembersIter`). `StringHashMap` `Deref`s to a
 /// `hashbrown::HashMap`, so those iterators are the API surface; re-export
 /// the crate so callers don't grow their own direct dep just to spell the
 /// type. (A type alias per iterator would work too, but every `.iter()` /

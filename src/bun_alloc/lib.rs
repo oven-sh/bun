@@ -1264,12 +1264,13 @@ impl<ValueType, const COUNT: usize> OverflowList<ValueType, COUNT> {
     }
 
     #[inline]
-    fn append(&mut self, value: ValueType) -> core::result::Result<&mut ValueType, AllocError> {
+    fn append(&mut self, value: ValueType) -> core::result::Result<(), AllocError> {
         let idx = self.count as usize;
         let block = self.ptrs.get_mut(idx / COUNT).ok_or(AllocError)?;
         let items: &mut [_; COUNT] = (**block.get_or_insert_with(Box::new_uninit)).as_mut();
         self.count += 1;
-        Ok(items[idx % COUNT].write(value))
+        items[idx % COUNT].write(value);
+        Ok(())
     }
 
     #[inline]
@@ -1520,7 +1521,6 @@ impl<const COUNT: usize, const ITEM_LENGTH: usize> BSSStringList<COUNT, ITEM_LEN
 pub struct BSSMapInner<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool> {
     pub(crate) index: IndexMap,
     overflow_list: OverflowList<ValueType, BSS_OVERFLOW_BLOCK_SIZE>,
-    mutex: Mutex<()>,
     // Only `[0..backing_buf_used]` is initialized.
     backing_buf: [MaybeUninit<ValueType>; COUNT],
     backing_buf_used: u16,
@@ -1540,7 +1540,6 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         // SAFETY: caller contract — `slot` is a valid, exclusive, aligned
         // `*mut Self` in all-zeros storage from `bss_heap_init`, where `overflow_list` is empty.
         unsafe {
-            addr_of_mut!((*slot).mutex).write(Mutex::new(()));
             addr_of_mut!((*slot).index).write(IndexMap::default());
             addr_of_mut!((*slot).backing_buf_used).write(0);
         }
@@ -1568,7 +1567,6 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     ) -> core::result::Result<Result, AllocError> {
         let _key = Self::key_hash(denormalized_key);
 
-        let _guard = self.mutex.lock();
         match self.index.entry(_key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let v = *e.get();
@@ -1595,39 +1593,25 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
 
     pub fn get(&mut self, denormalized_key: &[u8]) -> Option<&mut ValueType> {
         let _key = Self::key_hash(denormalized_key);
-        // Hold the lock across `slot_at` —
-        // a concurrent `put()` could otherwise mutate `overflow_list`/`backing_buf` while
-        // we dereference `index`.
-        let _guard = self.mutex.lock();
         let index = self.index.get(&_key).copied()?;
-        Self::slot_at(&mut self.overflow_list, &mut self.backing_buf, index)
+        self.at_index(index)
     }
 
     pub fn mark_not_found(&mut self, result: Result) {
-        let _guard = self.mutex.lock();
         self.index.insert(result.hash, NOT_FOUND);
     }
 
     pub fn at_index(&mut self, index: IndexType) -> Option<&mut ValueType> {
-        Self::slot_at(&mut self.overflow_list, &mut self.backing_buf, index)
-    }
-
-    /// `at_index` on the two fields it reads, for a caller that holds the guard of `mutex`.
-    fn slot_at<'a>(
-        overflow_list: &'a mut OverflowList<ValueType, BSS_OVERFLOW_BLOCK_SIZE>,
-        backing_buf: &'a mut [MaybeUninit<ValueType>; COUNT],
-        index: IndexType,
-    ) -> Option<&'a mut ValueType> {
         if index.index() == NOT_FOUND.index() || index.index() == UNASSIGNED.index() {
             return None;
         }
 
         if index.is_overflow() {
-            Some(overflow_list.at_index_mut(index))
+            Some(self.overflow_list.at_index_mut(index))
         } else {
             // SAFETY: a non-sentinel, non-overflow index was assigned by `put`, which
             // initialized this slot via `.write()`.
-            Some(unsafe { backing_buf[index.index() as usize].assume_init_mut() })
+            Some(unsafe { self.backing_buf[index.index() as usize].assume_init_mut() })
         }
     }
 
@@ -1635,9 +1619,7 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         &mut self,
         result: &mut Result,
         value: ValueType,
-    ) -> core::result::Result<&mut ValueType, AllocError> {
-        let _guard = self.mutex.lock();
-
+    ) -> core::result::Result<(), AllocError> {
         if result.index.index() == NOT_FOUND.index() || result.index.index() == UNASSIGNED.index() {
             result
                 .index
@@ -1652,26 +1634,23 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
 
         // Insert into `index` only after the slot is materialized below, so a
         // failed (fallible) `append` can't leave a dangling hash -> index entry.
-        let ret = if result.index.is_overflow() {
+        if result.index.is_overflow() {
             if self.overflow_list.len() == result.index.index() {
-                self.overflow_list.append(value)?
+                self.overflow_list.append(value)?;
             } else {
-                let ptr = self.overflow_list.at_index_mut(result.index);
-                *ptr = value;
-                ptr
+                *self.overflow_list.at_index_mut(result.index) = value;
             }
         } else {
             let idx = result.index.index() as usize;
             // Raw write — fresh slots are uninit; no drop glue runs.
-            self.backing_buf[idx].write(value)
-        };
+            self.backing_buf[idx].write(value);
+        }
         self.index.insert(result.hash, result.index);
-        Ok(ret)
+        Ok(())
     }
 
     /// Returns true if the entry was removed.
     pub fn remove(&mut self, denormalized_key: &[u8]) -> bool {
-        let _guard = self.mutex.lock();
         let _key = Self::key_hash(denormalized_key);
         self.index.remove(&_key).is_some()
     }

@@ -3260,8 +3260,8 @@ impl RunCommand {
                     .flatten()
                 {
                     let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
-                    if let Some(entries) = bin_dir.get_cached_entries(&mut entries_map) {
-                        for &value in entries.data.values() {
+                    if let Some(listing) = bin_dir.get_cached_listing(&mut entries_map) {
+                        for &value in listing.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
                             {
@@ -3292,8 +3292,8 @@ impl RunCommand {
                 .flatten()
             {
                 let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
-                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
-                    for &value in entries.data.values() {
+                if let Some(listing) = dir_info.get_cached_listing(&mut entries_map) {
+                    for &value in listing.data.values() {
                         let name = value.base();
                         if name[0] != b'.'
                             && this_transpiler

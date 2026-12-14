@@ -7,8 +7,6 @@ use bun_collections::StringHashMap;
 use bun_collections::StringSet;
 use bun_core::{Output, ZBox};
 use bun_paths::Path;
-#[cfg(not(windows))]
-use bun_ptr::BackRef;
 use bun_resolver::Resolver;
 use bun_resolver::fs::FileSystem;
 #[cfg(not(windows))]
@@ -109,7 +107,7 @@ struct HotReloader {
     main: MainFile,
 
     #[cfg(not(windows))]
-    tombstones: StringHashMap<BackRef<Fs::EntriesOption>>,
+    tombstones: StringHashMap<&'static Fs::DirEntry>,
 
     /// `None` for `bun build --watch`, which replaces the process before it would post a task.
     reload_handle: Option<crate::VmHandle>,
@@ -337,26 +335,22 @@ impl HotReloader {
     }
 
     #[cfg(not(windows))]
-    fn put_tombstone(&mut self, key: &[u8], value: BackRef<Fs::EntriesOption>) {
+    fn put_tombstone(&mut self, key: &[u8], value: &'static Fs::DirEntry) {
         self.tombstones.put(key, value).expect("unreachable");
     }
 
     #[cfg(not(windows))]
-    fn get_tombstone(&mut self, key: &[u8]) -> Option<BackRef<Fs::EntriesOption>> {
+    fn get_tombstone(&mut self, key: &[u8]) -> Option<&'static Fs::DirEntry> {
         self.tombstones.get(key).copied()
     }
 
-    /// Returns `key`'s cached listing, or `None` if it isn't cached or the cached result is a read error.
-    /// Resolver threads rewrite the cache under the `entries` lock. The slot is never freed.
+    /// Returns `key`'s cached directory, or `None` if it isn't cached or the cached result is a read error.
     #[cfg(not(windows))]
     fn cached_dir_entry(
         rfs: &Fs::file_system::RealFS,
         key: &[u8],
-    ) -> Option<BackRef<Fs::EntriesOption>> {
-        match rfs.entries.lock().get(key) {
-            Some(existing @ Fs::EntriesOption::Entries(_)) => Some(BackRef::new(existing)),
-            _ => None,
-        }
+    ) -> Option<&'static Fs::DirEntry> {
+        rfs.entries.lock().get(key)?.try_entries().ok()
     }
 }
 
@@ -458,15 +452,15 @@ impl bun_watcher::WatcherContext for HotReloader {
                     #[cfg(not(windows))]
                     {
                         let mut affected_buf: [&[u8]; 128] = [b"".as_slice(); 128];
-                        let mut entries_option: Option<BackRef<Fs::EntriesOption>> = None;
+                        let mut dir_entry = None;
 
                         let affected: &[&[u8]] = 'brk: {
                             if IS_KQUEUE {
                                 if let Some(existing) = Self::cached_dir_entry(rfs, file_path) {
                                     self.put_tombstone(file_path, existing);
-                                    entries_option = Some(existing);
+                                    dir_entry = Some(existing);
                                 } else if let Some(existing) = self.get_tombstone(file_path) {
-                                    entries_option = Some(existing);
+                                    dir_entry = Some(existing);
                                 }
 
                                 if event.op.contains(WatchOp::WRITE) {
@@ -484,7 +478,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 let mut affected_i: usize = 0;
 
                                 // if a file descriptor is stale, we need to close it
-                                if event.op.contains(WatchOp::DELETE) && entries_option.is_some() {
+                                if event.op.contains(WatchOp::DELETE) && dir_entry.is_some() {
                                     for (entry_id, parent_hash) in parents.iter().enumerate() {
                                         if *parent_hash == current_hash {
                                             let affected_path: &[u8] = &file_paths[entry_id];
@@ -512,9 +506,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                         if !affected.is_empty() && !IS_KQUEUE {
                             if let Some(existing) = Self::cached_dir_entry(rfs, file_path) {
                                 self.put_tombstone(file_path, existing);
-                                entries_option = Some(existing);
+                                dir_entry = Some(existing);
                             } else if let Some(existing) = self.get_tombstone(file_path) {
-                                entries_option = Some(existing);
+                                dir_entry = Some(existing);
                             }
                         }
 
@@ -551,7 +545,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                             }
                         }
 
-                        if let Some(dir_ent) = entries_option {
+                        if let Some(dir_entry) = dir_entry {
                             let mut last_file_hash: bun_watcher::HashType =
                                 bun_watcher::HashType::MAX;
 
@@ -577,16 +571,8 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     let path_string: bun_ptr::Interned;
                                     let file_hash: bun_watcher::HashType;
                                     let abs_path: &[u8] = 'brk: {
-                                        // Probe `.data` under the `entries` lock; a
-                                        // resolver at a newer generation rewrites
-                                        // the map in place under that lock. The
-                                        // entry stays valid after unlock
-                                        // (EntryStore-owned).
-                                        let looked_up = {
-                                            let _entries_lock = rfs.entries.lock();
-                                            (dir_ent.try_entries().ok())
-                                                .and_then(|it| it.get(changed_name))
-                                        };
+                                        let looked_up =
+                                            rfs.entries.lock().listing(dir_entry).get(changed_name);
                                         if let Some(file_ent) = looked_up {
                                             // reset the file descriptor
                                             let ent = file_ent.entry();

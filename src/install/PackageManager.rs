@@ -2341,25 +2341,17 @@ pub fn init(
     drop(root_package_json_file);
 
     let top_level_dir = fs.top_level_dir();
-    // Returns the resolver's BSSMap-owned
-    // `*EntriesOption` slot.
-    let entries_option = fs.read_directory(top_level_dir, 0, true)?.try_entries()?;
+    let root_dir = fs.read_directory(top_level_dir, 0, true)?.try_entries()?;
 
     env.load_process()?;
     // This is read before the project's `.env` files are loaded, so they cannot set it.
     let env_ignores_scripts = env_ignores_scripts(env);
     if cli.env_files.is_empty() && !cli.no_env_file && !ctx.args.disable_default_env_files {
-        // `.data` must only be probed while `entries` is locked.
-        let env_probe_keys = {
-            let _entries_lock = fs.fs.entries.lock();
-            dot_env::DirEntryKeys(
-                entries_option
-                    .data
-                    .iter()
-                    .map(|(k, _)| Box::from(&**k))
-                    .collect(),
-            )
-        };
+        let env_probe_keys = dot_env::DirEntryKeys(
+            (fs.fs.entries.lock().listing(root_dir).data.iter())
+                .map(|(k, _)| Box::from(&**k))
+                .collect(),
+        );
         // Follows `BUN_ENV` / `NODE_ENV` like `bun run`, but defaults to the production set.
         let suffix = match env.get_node_env() {
             Some(b"development") => dot_env::DotEnvFileSuffix::Development,
@@ -2429,7 +2421,7 @@ pub fn init(
     let manager_ptr = allocate_package_manager(
         options,
         ctx.log,
-        entries_option,
+        root_dir,
         env,
         original_package_json_path.to_zbox(),
         root_package_json_path,
@@ -2596,7 +2588,7 @@ fn init_with_runtime_once(
     // user-reachable failure (the cwd may have been deleted out from under the
     // process, or be unreadable: ENOENT/EACCES/ENOTDIR), and bailing out here
     // leaves `holder::RAW_PTR` null rather than pointing at an uninitialized
-    // manager. Returns the resolver's BSSMap-owned `*EntriesOption` slot.
+    // manager.
     let top_level_dir = FileSystem::get().top_level_dir();
     let root_dir = FileSystem::get()
         .read_directory(top_level_dir, 0, true)?
@@ -2753,12 +2745,12 @@ fn init_with_runtime_once(
     // temporarily moving the boxed lockfile out so the `&mut PackageManager`
     // passed in does not alias the `&mut Lockfile` receiver.
     manager.lockfile.init_empty();
-    if let Ok(fs::EntriesOption::Entries(entries)) =
+    if let Ok(fs::EntriesOption::Entries(dir_entry)) =
         FileSystem::get().read_directory(project_dir, 0, false)
         && {
-            // `.data` probes must hold the `entries` lock.
-            let _entries_lock = FileSystem::get().fs.entries.lock();
-            entries.has_comptime_query(b"bun.lock") || entries.has_comptime_query(b"bun.lockb")
+            let entries_map = FileSystem::get().fs.entries.lock();
+            let listing = entries_map.listing(dir_entry);
+            listing.has_comptime_query(b"bun.lock") || listing.has_comptime_query(b"bun.lockb")
         }
         && let Ok(dir) = bun_sys::Dir::open(project_dir)
     {
@@ -2771,7 +2763,7 @@ fn init_with_runtime_once(
         // Workspace paths are relative to `root_dir`. A lockfile records them relative to its own
         // directory, and `parse_with_json` makes them relative to the working directory.
         if manager.lockfile.packages.len() > 0 {
-            manager.root_dir = entries;
+            manager.root_dir = dir_entry;
             // Auto-install ignores an override that points away from the registry, so it also drops
             // what such an override resolved to in the lockfile.
             use crate::lockfile_real::package::PackageColumns as _;

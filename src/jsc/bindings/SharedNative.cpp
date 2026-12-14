@@ -56,7 +56,11 @@ void markAsOfThisThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
 
 void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
 {
-    auto owner = Bindgen::ownerOf(cell);
+    postToOwner(Bindgen::ownerOf(cell), WTF::move(task));
+}
+
+void postToOwner(Bindgen::Owner owner, WTF::Function<void()>&& task)
+{
     Bun__JSThreads__postToOwner(RefPtr { WebCore::clientData(owner.vm)->vmHandle }.leakRef(), owner.id, new WebCore::EventLoopTask(WTF::move(task)));
 }
 

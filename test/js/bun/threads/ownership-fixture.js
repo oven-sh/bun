@@ -451,6 +451,21 @@ const cases = {
     for (isRequest of [false, true]) (await own(), await onThread(own));
   },
 
+  async "a rewrite goes on as its Thread after that has ended"() {
+    for (const beside of [run => run(), besideBusyThreads, besideBlockedThread]) {
+      const ready = Promise.withResolvers();
+      const { text } = await onThread(() => {
+        const target = new EventTarget();
+        const element = it => (target.dispatchEvent(new Event("a")), it.setInnerContent("b"), ready.promise);
+        return { text: new HTMLRewriter().on("a", { element }).transform(new Response("<a></a><a></a>")).text() };
+      });
+      await beside(async () => {
+        ready.resolve();
+        assert.strictEqual(await text, "<a>b</a><a>b</a>");
+      });
+    }
+  },
+
   async "a download is aborted when its Thread ends"() {
     const start = controller => controller.enqueue(new Uint8Array(4e6));
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });

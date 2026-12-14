@@ -22,7 +22,7 @@ pub enum WrapperKind {
 /// What a call of the wrapped module does after its body has thrown.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum AfterThrow {
-    AnswersWhatIsThere,
+    ReturnsPartialExports,
     RunsBodyAgain,
     ThrowsAgain,
 }
@@ -273,7 +273,7 @@ impl Evaluator<'_, '_> {
             return None;
         }
         let after_throw = if self.only_answers(returned, &thrown.variables, Ok(answer_of_half)) {
-            AfterThrow::AnswersWhatIsThere
+            AfterThrow::ReturnsPartialExports
         } else if self.only_answers(returned, &thrown.variables, Err(Value::Thrown)) {
             AfterThrow::ThrowsAgain
         } else if self.starts_anew(returned, &thrown.variables, &first, &call) {

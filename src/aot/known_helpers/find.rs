@@ -128,7 +128,7 @@ impl FileHelpers {
         self.functions_may_run_early
     }
 
-    fn find_function_held_for_good(&self, symbol: SymbolId) -> Option<FnId> {
+    fn find_permanently_held_function(&self, symbol: SymbolId) -> Option<FnId> {
         let values = self.binding(symbol)?;
         let [held] = values.functions[..] else {
             return None;
@@ -421,7 +421,7 @@ pub(super) fn find_imported_helpers<'o>(
         let before = found.len();
         for specifier in hir[import].named.iter() {
             let held = find_exported_symbol(files, imported, hir[specifier].imported)
-                .and_then(|symbol| helpers[imported.idx()].find_function_held_for_good(symbol));
+                .and_then(|symbol| helpers[imported.idx()].find_permanently_held_function(symbol));
             let local = bound.declared_symbol(Decl::ImportSpec(specifier));
             if let (Some(held), Some(local)) = (held, local.some()) {
                 found.push((local, (imported, held)));

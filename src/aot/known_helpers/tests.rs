@@ -1078,7 +1078,7 @@ fn functions_that_wrap_modules_are_known_by_what_they_do() {
     let plain = Wrapper {
         kind: WrapperKind::CommonJs,
         takes_literal: false,
-        after_throw: AfterThrow::AnswersWhatIsThere,
+        after_throw: AfterThrow::ReturnsPartialExports,
         exports: Some(known::exports),
         arguments: [Exports, Module, Undefined],
     };

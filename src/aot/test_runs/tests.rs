@@ -161,7 +161,7 @@ fn a_file_that_the_runner_starts_is_of_the_tests_whoever_else_imports_it() {
 }
 
 #[test]
-fn files_that_import_each_other_are_the_products_where_it_imports_any_of_them() {
+fn import_cycles_belong_to_the_product_if_it_imports_any_member() {
     let of_run = [
         (
             "a.test.ts",

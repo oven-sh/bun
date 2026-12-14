@@ -752,7 +752,7 @@ impl Importers {
         }
     }
 
-    fn leave_out_places_that_lead_nowhere(&mut self) {
+    fn remove_dead_ends(&mut self) {
         let mut is_found: Vec<bool> = (0..self.imports.len())
             .map(|place| place < self.asked && !self.is_taken[place])
             .collect();
@@ -862,7 +862,7 @@ fn find_importers_outside_run_in_rounds(
                 && graph.asked_and_not_taken < left_at_last_look
                 && work_since_last_look >= sought.len()
             {
-                graph.leave_out_places_that_lead_nowhere();
+                graph.remove_dead_ends();
                 left_at_last_look = graph.asked_and_not_taken;
                 work_since_last_look = 0;
             }
@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn importer_of_a_settled_file_is_looked_at_again_for_another() {
+    fn importer_of_a_settled_file_is_reconsidered_for_another() {
         let texts = [
             (
                 "/made-up/other/both.ts",

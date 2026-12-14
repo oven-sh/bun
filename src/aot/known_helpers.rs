@@ -300,7 +300,7 @@ impl KnownHelpers {
     }
 
     /// Like `certain_callee`, where the helper may be one of another file. What it names are names of that file.
-    pub fn certain_callee_of_any_file(
+    pub fn known_callee_in_any_file(
         &self,
         files: &Files<'_>,
         file: FileId,

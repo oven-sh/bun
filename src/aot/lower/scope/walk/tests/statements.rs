@@ -530,7 +530,7 @@ fn deep_tree_does_not_recurse() {
 }
 
 #[test]
-fn functions_exported_by_getters_start_at_the_getter_on_rings() {
+fn functions_exported_by_getters_start_at_the_getter_in_import_cycles() {
     let check = |body_of_b: &str, starts_early: bool| {
         let source = format!(
             "var __commonJS = (cb, mod) => () => \

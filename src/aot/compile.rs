@@ -211,7 +211,7 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub holds_what_unseen_code_finds: bool,
     pub may_ask_module_loader: bool,
     pub holds_it_for_uses_of_files_alone: bool,
-    pub holds_it_for_loads_by_unknown_names_alone: bool,
+    pub is_held_only_for_loads_by_unknown_names: bool,
     pub finish_asset_reads: &'b dyn Fn(),
     pub known_library_regions: &'b dyn Fn() -> Option<KnownRegions>,
 }
@@ -543,7 +543,7 @@ impl<'a> Build<'a> {
         let output =
             self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, mut loaded| {
                 let bound = build.bind_modules(&loaded)?;
-                if loaded.holds_it_for_loads_by_unknown_names_alone
+                if loaded.is_held_only_for_loads_by_unknown_names
                     && bound
                         .projects
                         .application

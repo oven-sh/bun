@@ -501,7 +501,7 @@ impl Finder<'_, '_> {
         }
         let known = self
             .helpers
-            .certain_callee_of_any_file(self.files, self.file, site.callee)?;
+            .known_callee_in_any_file(self.files, self.file, site.callee)?;
         let shape = classify(known.shape)?;
         let callback = self.find_callback(hir.id_at(site.args, 0), shape.takes_literal)?;
         if !self.can_be_body(callback, shape.kind, ThisOfBody::Unknown) {
@@ -718,9 +718,9 @@ impl Finder<'_, '_> {
             let known = self.helpers.function(self.file, factory);
             return known.is_some_and(|known| known.shape.helper() == Helper::Require);
         }
-        let Some(known) =
-            self.helpers
-                .certain_callee_of_any_file(self.files, self.file, site.callee)
+        let Some(known) = self
+            .helpers
+            .known_callee_in_any_file(self.files, self.file, site.callee)
         else {
             return false;
         };

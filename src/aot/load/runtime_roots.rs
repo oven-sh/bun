@@ -32,7 +32,7 @@ pub(crate) struct RuntimeRoots {
     pub asks: RuntimeUses,
     pub holds_what_unseen_code_finds: bool,
     pub holds_it_for_uses_of_files_alone: bool,
-    pub holds_it_for_loads_by_unknown_names_alone: bool,
+    pub is_held_only_for_loads_by_unknown_names: bool,
     pub keeps_code_without_names: bool,
     pub may_ask_module_loader: bool,
 }
@@ -210,7 +210,7 @@ pub(crate) fn collect_runtime_roots(
         holds_data_file |= roots.holds_data_file;
     }
     asks_of_texts.roads_to_namespaces |= find_roads_by_module_objects(application);
-    let lets_it_in_beside_loads_by_unknown_names =
+    let is_needed_without_loads_by_unknown_names =
         lets_it_in_beside_uses_of_files || known_name_may_go_to_loader_of_host;
     lets_it_in_beside_uses_of_files |= may_go_to_loader_of_host;
     lets_in_what_nobody_names |= lets_it_in_beside_uses_of_files;
@@ -246,8 +246,8 @@ pub(crate) fn collect_runtime_roots(
         || imports_uncompiled_code
         || asks_module_of_host
         || contents.worker_constructor.is_named()
-        || lets_it_in_beside_loads_by_unknown_names;
-    let holds_it_for_loads_by_unknown_names_alone = !is_held_otherwise
+        || is_needed_without_loads_by_unknown_names;
+    let is_held_only_for_loads_by_unknown_names = !is_held_otherwise
         && (contents.loads_by_unknown_name || contents.loads_by_unknown_path)
         && !RuntimeUses::of_asks(&asks_of_texts, platform).has_module_of_host();
     let loads_more_code = further.serves_unseen_code
@@ -320,7 +320,7 @@ pub(crate) fn collect_runtime_roots(
         holds_it_for_uses_of_files_alone: holds_what_unseen_code_finds
             && !keeps_code_without_names
             && !lets_it_in_beside_uses_of_files,
-        holds_it_for_loads_by_unknown_names_alone,
+        is_held_only_for_loads_by_unknown_names,
         asks,
         keeps_code_without_names,
         may_ask_module_loader,
@@ -673,10 +673,10 @@ mod tests {
     }
 
     #[test]
-    fn load_by_unknown_name_is_one_reason_of_several_to_hold_what_unseen_code_finds() {
+    fn load_by_unknown_name_is_one_of_several_reasons_to_keep_the_library() {
         let runtime = runtime_modules();
         let alone = |source: &str| {
-            collect_roots_of(source, &runtime).holds_it_for_loads_by_unknown_names_alone
+            collect_roots_of(source, &runtime).is_held_only_for_loads_by_unknown_names
         };
         let load = "export const load = (at: string) => require(at);";
         assert!(alone(load));

@@ -1117,8 +1117,7 @@ impl<'a> Build<'a> {
             holds_what_unseen_code_finds: roots.holds_what_unseen_code_finds,
             may_ask_module_loader: roots.may_ask_module_loader,
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
-            holds_it_for_loads_by_unknown_names_alone: roots
-                .holds_it_for_loads_by_unknown_names_alone,
+            is_held_only_for_loads_by_unknown_names: roots.is_held_only_for_loads_by_unknown_names,
             finish_asset_reads: project.finish_asset_reads,
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;

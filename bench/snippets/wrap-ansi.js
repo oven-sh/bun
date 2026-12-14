@@ -36,9 +36,8 @@ const asciiWord = "abcdefghij".repeat(810);
 const asciiWord16 = `${asciiWord}\u65E5`;
 const japaneseWord = "日本語のテキストを折り返すテストです全角文字は幅2としてカウントされます".repeat(20);
 // Grapheme clusters of several codepoints: variation selector, ZWJ sequence, flag, skin tone, keycap.
-const emojiWord = "\u2764\uFE0F\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u{1F1F8}\u{1F1EA}\u{1F44D}\u{1F3FD}1\uFE0F\u20E3".repeat(
-  100,
-);
+const emojiWord =
+  "\u2764\uFE0F\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u{1F1F8}\u{1F1EA}\u{1F44D}\u{1F3FD}1\uFE0F\u20E3".repeat(100);
 
 // Options
 const hardOpts = { hard: true };

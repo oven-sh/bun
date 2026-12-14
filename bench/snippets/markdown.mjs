@@ -75,9 +75,10 @@ const paragraphs = {
   Japanese: "日本語のテキストを折り返すテストです。全角文字は幅2としてカウントされます。 ".repeat(40),
   Thai: "ภาษาไทยเป็นภาษาที่มีวรรณยุกต์ และเขียนโดยไม่เว้นวรรคระหว่างคำ ".repeat(40),
   // Grapheme clusters of several codepoints: variation selector, flag, ZWJ sequence, skin tone.
-  emoji: "Ship it \u{1F680} with \u2764\uFE0F from \u{1F1F8}\u{1F1EA}, \u{1F468}\u200D\u{1F469}\u200D\u{1F467} says \u{1F44D}\u{1F3FD}. ".repeat(
-    40,
-  ),
+  emoji:
+    "Ship it \u{1F680} with \u2764\uFE0F from \u{1F1F8}\u{1F1EA}, \u{1F468}\u200D\u{1F469}\u200D\u{1F467} says \u{1F44D}\u{1F3FD}. ".repeat(
+      40,
+    ),
 };
 const table = `| Name | Value | Description |\n|------|-------|-------------|\n${"| foo  | 1     | First item  |\n".repeat(200)}`;
 

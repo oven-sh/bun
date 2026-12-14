@@ -1491,15 +1491,18 @@ describe("ansi renderer line wrapping", () => {
       expect(lines(`\`${cluster.repeat(2)}\`\n`, 1)).toEqual([cluster, cluster]);
     });
 
-    test.each(Object.entries(clusters))("a word of %s takes the columns that Bun.stringWidth gives it", (_, cluster) => {
-      // Three clusters are 6 columns.
-      const word = cluster.repeat(3);
-      expect(lines(`aaa ${word} bbb\n`, 9)).toEqual(["aaa", word, "bbb"]);
-      expect(lines(`aaa ${word} bbb\n`, 13)).toEqual([`aaa ${word}`, "bbb"]);
-      expect(lines(`aaa ${word} bbb\n`, 14)).toEqual([`aaa ${word} bbb`]);
-      // The line under a heading is as wide as the heading.
-      expect(lines(`# ${word}\n`, 0)).toEqual([word, "======"]);
-    });
+    test.each(Object.entries(clusters))(
+      "a word of %s takes the columns that Bun.stringWidth gives it",
+      (_, cluster) => {
+        // Three clusters are 6 columns.
+        const word = cluster.repeat(3);
+        expect(lines(`aaa ${word} bbb\n`, 9)).toEqual(["aaa", word, "bbb"]);
+        expect(lines(`aaa ${word} bbb\n`, 13)).toEqual([`aaa ${word}`, "bbb"]);
+        expect(lines(`aaa ${word} bbb\n`, 14)).toEqual([`aaa ${word} bbb`]);
+        // The line under a heading is as wide as the heading.
+        expect(lines(`# ${word}\n`, 0)).toEqual([word, "======"]);
+      },
+    );
 
     test("a table column is as wide as the clusters in its cells", () => {
       const rows = Object.values(clusters).map(cluster => `| ${cluster} | ${cluster.repeat(2)}a |`);

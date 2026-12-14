@@ -142,7 +142,13 @@ const extensionFormatMap = {
 const cascadedLoader = {
   kEvaluationPhase: "evaluation",
   kSourcePhase: "source",
-  import(specifier: string, parentURL?: string, _importAttributes?: object, _phase?: string) {
+  import(specifier: string, parentURL?: string, _importAttributes?: object, phase?: string) {
+    // The REPL gives what this returns to node:vm, which rejects `import.source()`
+    // with ERR_VM_MODULE_NOT_MODULE for anything but a vm.Module, as in Node.
+    // Giving nothing has that result, and a source phase import evaluates nothing.
+    if (phase === cascadedLoader.kSourcePhase) {
+      return undefined;
+    }
     // Relative specifiers resolve against the referrer the REPL threads
     // through (cwd/repl), not against this bundled module.
     if (parentURL && (specifier.startsWith("./") || specifier.startsWith("../"))) {

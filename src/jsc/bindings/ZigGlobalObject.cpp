@@ -939,7 +939,12 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
     auto* record = entry->record();
     if (!record)
         return false;
-    if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record))
+    auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+    // Only source phase imports have asked for it. They take the record and load none of the module's imports, so the
+    // record stays as it was made. A load that reaches the record through its importer leaves requests on it.
+    if (entry->isRequestedAtSourcePhaseOnly() && (!cyclic || (cyclic->status() == JSC::CyclicModuleRecord::Status::New && cyclic->resolvedRequests().isEmpty() && cyclic->loadedModules().isEmpty())))
+        return true;
+    if (cyclic)
         return cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluated;
     return record->moduleEnvironmentMayBeNull() != nullptr;
 }
@@ -4566,6 +4571,10 @@ extern "C" JSModuleRecord* Bun__createPrelinkedModuleRecordForPipeline(Zig::Glob
         return record;
     }
     loader->setPrelinkedRecord(vm, moduleIndex, record);
+    // Only source phase imports have asked for this module. They take its record and load none of its imports, so JSC's
+    // walk loads those when another import asks.
+    if (auto* entry = loader->getRegisteredMayBeNull(key, ScriptFetchParameters::Type::JavaScript); entry && entry->isRequestedAtSourcePhaseOnly())
+        return record;
     registerPrelinkedSubgraph(globalObject, loader, *graph, record, nullptr);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return record;
@@ -4601,6 +4610,12 @@ static void collectStandaloneClosure(Zig::GlobalObject* globalObject, JSModuleLo
         for (size_t i = 0; i < requests.size(); ++i) {
             auto& request = requests[i];
             if (request.m_attributes && request.m_attributes->type() != ScriptFetchParameters::Type::JavaScript) {
+                closure.complete = false;
+                continue;
+            }
+            // A source phase import takes the record of its module and loads none of that module's imports. JSC's pipeline
+            // makes that record: it knows which modules no other import has asked for yet.
+            if (request.m_phase == JSC::ModulePhase::Source) {
                 closure.complete = false;
                 continue;
             }

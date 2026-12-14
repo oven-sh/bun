@@ -11,13 +11,15 @@ class NodeVMSourceTextModule;
 
 class NodeVMModuleRequest final {
 public:
-    NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes = {});
+    NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes = {}, JSC::ModulePhase phase = JSC::ModulePhase::Evaluation);
 
+    // [specifier, attributes, phase name]
     JSArray* toJS(JSGlobalObject* globalObject) const;
 
 private:
     WTF::String m_specifier;
     WTF::HashMap<WTF::String, WTF::String> m_importAttributes;
+    JSC::ModulePhase m_phase;
 };
 
 class NodeVMModule : public JSC::JSDestructibleObject {

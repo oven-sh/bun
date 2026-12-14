@@ -1331,6 +1331,20 @@ static JSObject* loadedOriginalNamespace(Zig::GlobalObject*, const String& speci
 static String redirectedModuleKey(Zig::GlobalObject*, BunPlugin::OnLoad::RunningModuleMock&, const String& key, const String& mocked);
 static void returnTurn(Zig::GlobalObject*, JSModuleMock*);
 
+// Whether `importer` asks for `loaded` with source phase imports alone. It then has the record of that module, which it
+// does not link or evaluate, and whose own imports are not loaded for it. [[LoadedModules]] has one entry for all the
+// phases of a specifier and keeps the phase of the request that filled it.
+static bool isSourcePhaseImportOnly(JSC::AbstractModuleRecord* importer, const JSC::AbstractModuleRecord::LoadedModuleRequest& loaded)
+{
+    if (loaded.m_phase != JSC::ModulePhase::Source) [[likely]]
+        return false;
+    for (auto& request : importer->requestedModulesToLink()) {
+        if (request.m_specifier.impl() == loaded.m_specifier.impl() && request.type() == loaded.type())
+            return false;
+    }
+    return true;
+}
+
 // Asks `functor` about the modules that evaluating `start` would evaluate too, or find in the middle of it, until it returns true.
 template<typename Functor>
 static bool anyUnevaluatedImport(JSC::AbstractModuleRecord* start, const Functor& functor)
@@ -1338,7 +1352,11 @@ static bool anyUnevaluatedImport(JSC::AbstractModuleRecord* start, const Functor
     HashSet<JSC::AbstractModuleRecord*> seen;
     Vector<JSC::AbstractModuleRecord*> work { start };
     while (!work.isEmpty()) {
-        for (auto& loaded : work.takeLast()->loadedModules().values()) {
+        auto* record = work.takeLast();
+        for (auto& loaded : record->loadedModules().values()) {
+            // A source phase import evaluates nothing.
+            if (isSourcePhaseImportOnly(record, loaded))
+                continue;
             auto* imported = dynamicDowncast<JSC::CyclicModuleRecord>(loaded.m_module.get());
             if (!imported || imported->isSCCEvaluated() || !seen.add(imported).isNewEntry)
                 continue;
@@ -2801,7 +2819,13 @@ __attribute__((noinline, minsize)) static void rankWaitingModuleMocks(Zig::Globa
 
     auto unfinishedRecord = [&](JSC::ModuleRegistryEntry* entry) -> JSC::CyclicModuleRecord* {
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
-        return cyclic && !cyclic->isSCCEvaluated() ? cyclic : nullptr;
+        if (!cyclic || cyclic->isSCCEvaluated())
+            return nullptr;
+        // Source phase imports take the record of a module and load none of its imports. While they alone have asked for
+        // the module, no load is under way for it. A load that reaches the record through its importer leaves requests on it.
+        if (entry->isRequestedAtSourcePhaseOnly() && cyclic->status() == JSC::CyclicModuleRecord::Status::New && cyclic->resolvedRequests().isEmpty() && cyclic->loadedModules().isEmpty())
+            return nullptr;
+        return cyclic;
     };
     auto importOf = [&](JSC::AbstractModuleRecord* record, const JSC::AbstractModuleRecord::ModuleRequest& request) -> UniquedStringImpl* {
         JSC::ModuleMapKey key { request.m_specifier.impl(), request.type() };

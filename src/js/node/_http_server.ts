@@ -1096,6 +1096,7 @@ Server.prototype[kRealListen] = function (
   fd?: number,
   wildcard?: string,
 ) {
+  if (USES_THREADS) require("internal/threads").checkContextsOfServerNames(this[tlsSymbol]?.[kSNIContexts]);
   {
     // What the first connection and the first request need, so that neither waits for it.
     loadNet(tls);

@@ -611,6 +611,12 @@ Don't count on the `ConcurrentAccessError` to protect such an object from anothe
 
 Make a new server object for each thread that listens, also if the one before it has closed its own. An `http2.createSecureServer({ allowHTTP1: true })` that has served HTTP/1 on one thread throws a `ConcurrentAccessError` on the next, from `close()` and from the timer that checks for slow requests.
 
+A context from `tls.createSecureContext()` belongs to the thread that created it. Share the options (`ca`, `cert`, `key`) instead, also in an `https.Agent`. On another thread, the `ConcurrentAccessError` arrives in one of these ways:
+
+- A connection that has it as `secureContext` emits `'error'`.
+- If an `SNICallback` selects it, the server drops the client and emits `'tlsClientError'`.
+- If it was passed to `addContext()`, the server emits `'error'` and doesn't listen. If the server is listening already, `addContext()` throws.
+
 A histogram from `monitorEventLoopDelay()` measures the event loop of the thread that enabled it, and stops when that thread ends.
 
 A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.

@@ -675,6 +675,12 @@ function materializeServerExport(value) {
 
 Server.prototype.addContext = function addContext(hostname, context) {
   const tlsServer = this[tlsSymbol];
+  // What addServerName() refuses must not be kept for the next listen().
+  if (USES_THREADS && this[serverSymbol]) {
+    require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
+    if (context instanceof require("node:tls").SecureContext)
+      require("internal/threads").checkSecureContext(context.context);
+  }
   tlsServer.addContext(hostname, context);
   const handle = this[serverSymbol];
   if (handle) addServerName(handle, hostname, tlsServer[kSNIContexts].$get(hostname).context);

@@ -964,6 +964,7 @@ function onSNIResolution(state, err, context) {
   state.settled = true;
   consumeSNIResult(state, err, context);
   if (!state.suspended) return; // synchronous resolution - serverName's return carries it
+  if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
   if (state.failed !== undefined) {
     stashSNIError(state);
     state.socketHandle?.resumeSNI(undefined, true);
@@ -1114,6 +1115,7 @@ const SocketHandlers = {
       state.suspended = true;
       return true;
     }
+    if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
     const failed = state.failed;
     if (failed !== undefined) {
       // Stash the error so the handshake-failure handler emits
@@ -2135,6 +2137,8 @@ Socket.prototype.connect = function connect(...args) {
     initSocketHandle(this);
   }
 
+  if (USES_THREADS && tls && require("internal/threads").failsForSecureContext(this, tls.secureContext)) return this;
+
   if (!pipe) {
     lookupAndConnect(this, options);
   } else {
@@ -2362,6 +2366,7 @@ Socket.prototype[Symbol.for("::bunUpgradeServerTLS::")] = function (
     isNamedPipeSocket(socket) ||
     hasUnflushedWrites(connection)
   ) {
+    if (USES_THREADS && require("internal/threads").failsForSecureContext(this, tls.secureContext)) return;
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.
     attachTLSEngine(this, connection, options);
@@ -3718,6 +3723,7 @@ Server.prototype[kRealListen] = function (
   contexts,
   fd,
 ) {
+  if (USES_THREADS) require("internal/threads").checkContextsOfServerNames(contexts);
   // NOTE: accepted sockets are always allowHalfOpen:true at the native layer
   // (hardcoded below); the stream layer implements allowHalfOpen=false
   // semantics itself, so the server option is consumed in JS only.

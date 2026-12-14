@@ -10,34 +10,30 @@ const DOT: u8 = b'.';
 #[inline(always)]
 pub fn is_ascii(text: &[u8]) -> bool {
     const HIGHEST_BITS: u128 = u128::from_ne_bytes([0x80; 16]);
-    let (start, len) = (text.as_ptr(), text.len());
-    // SAFETY: every read lies in `text`. One that ends with it may overlap the one before it.
-    unsafe {
-        let block = |at: usize| start.add(at).cast::<u128>().read_unaligned();
-        if len > 32 {
-            let mut seen = block(len - 32) | block(len - 16);
-            let mut at = 0;
-            while at + 32 < len {
-                seen |= block(at) | block(at + 16);
-                at += 32;
-            }
-            return seen & HIGHEST_BITS == 0;
-        }
-        if len >= 16 {
-            return (block(0) | block(len - 16)) & HIGHEST_BITS == 0;
-        }
-        if len >= 8 {
-            let first = start.cast::<u64>().read_unaligned();
-            let last = start.add(len - 8).cast::<u64>().read_unaligned();
-            return (first | last) & HIGHEST_BITS as u64 == 0;
-        }
-        if len >= 4 {
-            let first = start.cast::<u32>().read_unaligned();
-            let last = start.add(len - 4).cast::<u32>().read_unaligned();
-            return (first | last) & HIGHEST_BITS as u32 == 0;
-        }
-        len == 0 || (*start | *start.add(len / 2) | *start.add(len - 1)) < 0x80
+    /// The first and last `N` bytes, which may overlap.
+    #[inline(always)]
+    fn ends<const N: usize>(text: &[u8]) -> Option<([u8; N], [u8; N])> {
+        Some((*text.first_chunk()?, *text.last_chunk()?))
     }
+    let bits = |block: &[u8; 32]| {
+        let (halves, _) = block.as_chunks();
+        u128::from_ne_bytes(halves[0]) | u128::from_ne_bytes(halves[1])
+    };
+    if let Some([_, last @ ..]) = text.last_chunk::<33>() {
+        let (blocks, _) = text[..text.len() - 1].as_chunks();
+        let seen = (blocks.iter()).fold(bits(last), |seen, block| seen | bits(block));
+        return seen & HIGHEST_BITS == 0;
+    }
+    if let Some((first, last)) = ends(text) {
+        return (u128::from_ne_bytes(first) | u128::from_ne_bytes(last)) & HIGHEST_BITS == 0;
+    }
+    if let Some((first, last)) = ends(text) {
+        return (u64::from_ne_bytes(first) | u64::from_ne_bytes(last)) & HIGHEST_BITS as u64 == 0;
+    }
+    if let Some((first, last)) = ends(text) {
+        return (u32::from_ne_bytes(first) | u32::from_ne_bytes(last)) & HIGHEST_BITS as u32 == 0;
+    }
+    ends(text).is_none_or(|([first], [last])| (first | text[text.len() / 2] | last) < 0x80)
 }
 
 /// Whether the part of `path` that starts at `start` is "." or "..".

@@ -3182,9 +3182,8 @@ impl Package<u64> {
         // one exists (matching pnpm/yarn). Webpack relies on this for
         // `webpack-cli`, which it lists in meta but not in
         // `peerDependencies`.
-        let meta_only = optional_peer_dependencies.iterator();
-        for entry in meta_only {
-            let external_name = string_builder.append::<ExternalString>(*entry.value_ptr);
+        for name in optional_peer_dependencies.values() {
+            let external_name = string_builder.append::<ExternalString>(name);
             if let Some(dep_) = Self::parse_dependency(
                 &mut lockfile.workspace_paths,
                 &mut lockfile.workspace_versions,

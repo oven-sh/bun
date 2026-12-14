@@ -3464,7 +3464,7 @@ impl BunXFastPath {
     pub(crate) fn try_launch(
         ctx: &mut ContextData,
         path_to_use: &[u16],
-        env: &mut DotEnv::Loader,
+        env: &DotEnv::Loader,
         passthrough: &[Box<[u8]>],
     ) {
         use bun_install::windows_shim::bun_shim_impl;

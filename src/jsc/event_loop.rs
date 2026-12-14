@@ -45,8 +45,7 @@ pub use crate::posix_signal_handle::PosixSignalTask;
 
 bun_core::declare_scope!(EventLoop, hidden);
 
-pub type Queue =
-    bun_collections::LinearFifo<Task, bun_collections::linear_fifo::DynamicBuffer<Task>>;
+type Queue = std::collections::VecDeque<Task>;
 
 /// For the JS thread, but for `post`, `wakeup` and the atomics. No borrow of a queue spans a task.
 pub struct EventLoop {
@@ -122,7 +121,7 @@ impl EventLoop {
     /// `vm` owns the result.
     pub(crate) fn new(vm: NonNull<VirtualMachine>, uws_loop: &'static uws::Loop) -> Self {
         Self {
-            tasks: UnsafeCell::new(Queue::init()),
+            tasks: UnsafeCell::new(Queue::new()),
             closed_for_tasks: Cell::new(false),
             global_is_going: Cell::new(false),
             immediate_tasks: Cell::default(),
@@ -131,7 +130,7 @@ impl EventLoop {
             owes_checkpoint: Cell::new(false),
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
-            plugin_requests: UnsafeCell::new(Queue::init()),
+            plugin_requests: UnsafeCell::new(Queue::new()),
             plugin_request_refills_left: Cell::new(Self::CONCURRENT_REFILLS_PER_TICK),
             isolated_poster: OnceCell::new(),
             global: Cell::new(None),
@@ -689,11 +688,8 @@ impl EventLoop {
         }
 
         // SAFETY: from here on tasks are only moved between queues.
-        let tasks = unsafe { &mut *self.tasks.get() };
-        let start_count = tasks.readable_length();
-        let _ = tasks.ensure_unused_capacity(count);
-        Self::take_concurrent_tasks(tasks, concurrent);
-        tasks.readable_length() - start_count
+        unsafe { &mut *self.tasks.get() }.extend(concurrent);
+        count
     }
 
     /// Fold refs/unrefs queued through `ref_keep_alive`/`unref_keep_alive`
@@ -734,13 +730,13 @@ impl EventLoop {
     pub fn has_pending_tasks(&self) -> bool {
         self.queued_task_count() > 0
             // SAFETY: a read of the length.
-            || unsafe { &*self.plugin_requests.get() }.readable_length() > 0
+            || !unsafe { &*self.plugin_requests.get() }.is_empty()
             || self.has_concurrent_tasks()
     }
 
     fn queued_task_count(&self) -> usize {
         // SAFETY: a read of the length.
-        unsafe { &*self.tasks.get() }.readable_length()
+        unsafe { &*self.tasks.get() }.len()
     }
 
     /// Any thread.
@@ -760,19 +756,19 @@ impl EventLoop {
             unsafe { (&mut *self.tasks.get(), &mut *self.plugin_requests.get()) };
         let refills_left = &self.plugin_request_refills_left;
         if refills_left.get() > 0
-            && plugin_requests.readable_length() == 0
+            && plugin_requests.is_empty()
             && !self.concurrent_plugin_requests.is_empty()
         {
             refills_left.update(|left| left - 1);
-            let batch = self.concurrent_plugin_requests.pop_batch();
-            Self::take_concurrent_tasks(plugin_requests, batch);
+            // `clear` rewinds the head of an empty queue, so the next tasks reuse the front of the buffer.
+            plugin_requests.clear();
+            plugin_requests.extend(self.concurrent_plugin_requests.pop_batch());
         }
-        if let Some(request) = plugin_requests.read_item() {
-            plugin_requests.reset_head_if_empty();
+        if let Some(request) = plugin_requests.pop_front() {
             return Some(request);
         }
-        let Some(task) = tasks.read_item() else {
-            tasks.reset_head_if_empty();
+        let Some(task) = tasks.pop_front() else {
+            tasks.clear();
             return None;
         };
         refills_left.update(|left| (left + 1).min(Self::CONCURRENT_REFILLS_PER_TICK));
@@ -881,8 +877,8 @@ impl EventLoop {
             unsafe { self.release_task_unrun(task) };
             return;
         }
-        // SAFETY: `write_item` only allocates.
-        let _ = unsafe { &mut *self.tasks.get() }.write_item(task);
+        // SAFETY: `push_back` only allocates.
+        unsafe { &mut *self.tasks.get() }.push_back(task);
     }
 
     /// Teardown phase C is next. What a finalizer enqueues from here on is
@@ -920,13 +916,6 @@ impl EventLoop {
         }
     }
 
-    /// Move a batch that other threads posted into `tasks`.
-    fn take_concurrent_tasks(tasks: &mut Queue, batch: impl Iterator<Item = Task>) {
-        for task in batch {
-            let _ = tasks.write_item(task);
-        }
-    }
-
     /// Release, without running, every task still queued — what other
     /// threads posted and what this thread enqueued — through each type's
     /// `release_unrun`, and refuse (release on arrival) anything
@@ -939,11 +928,8 @@ impl EventLoop {
             // SAFETY: both borrows end before `promote_yield_tasks` borrows `tasks` again.
             let (tasks, plugin_requests) =
                 unsafe { (&mut *self.tasks.get(), &mut *self.plugin_requests.get()) };
-            Self::take_concurrent_tasks(tasks, self.concurrent_tasks.pop_batch());
-            Self::take_concurrent_tasks(
-                plugin_requests,
-                self.concurrent_plugin_requests.pop_batch(),
-            );
+            tasks.extend(self.concurrent_tasks.pop_batch());
+            plugin_requests.extend(self.concurrent_plugin_requests.pop_batch());
             let _ = self.promote_yield_tasks();
             while let Some(task) = self.next_task() {
                 // SAFETY: JS thread, heap alive; `task` just left the queue.
@@ -1001,11 +987,8 @@ impl EventLoop {
         if !self.has_yield_tasks() {
             return false;
         }
-        // SAFETY: `write_item` only allocates.
-        let tasks = unsafe { &mut *self.tasks.get() };
-        for task in self.yield_tasks.take() {
-            let _ = tasks.write_item(task);
-        }
+        // SAFETY: `extend` only allocates.
+        unsafe { &mut *self.tasks.get() }.extend(self.yield_tasks.take());
         true
     }
 

@@ -214,7 +214,6 @@ NativeFunctionsJSInspectorProfilerCppJsFunction_startCPUProfiler/0: it is not ca
 NativeFunctionsJSInspectorProfilerCppJsFunction_startPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_stopCPUProfiler/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_stopPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
-NativeFunctionsLinear_fifo_testingBindTsOrderedRemoveProbe/0: it is not called: a helper of Bun's own tests that takes the kinds of its operands on trust or reads freed memory on purpose
 NativeFunctionsMarkdownObjectInternalsBindTsSetMaxMarkdownBlockBytesForTesting/0: it is not called: it changes how the rest of the process behaves
 NativeFunctionsMemory_pressureBindTsPsiTrigger/0: it is not called: it changes how the rest of the process behaves
 NativeFunctionsNapi_bodyBindTsThreadsafeFunctionLiveCount/0: it is not called: it compiles or loads machine code

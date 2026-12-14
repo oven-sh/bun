@@ -208,13 +208,11 @@ impl PackageManager {
             *package_id = package.meta.id;
         }
 
-        bun_core::handle_oom(
-            (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
-                rows: package.dependencies,
-                install_peer: false,
-                from_command: false,
-            }),
-        );
+        (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
+            rows: package.dependencies,
+            install_peer: false,
+            from_command: false,
+        });
 
         package
     }
@@ -638,7 +636,7 @@ impl PackageManager {
                         rows: DependencySlice::new(dependency_id, 1),
                         install_peer,
                         from_command: false,
-                    })?;
+                    });
                 }
             }
             // A linker's `run_tasks` starts this checkout. Here it would be dropped.
@@ -655,7 +653,7 @@ impl PackageManager {
     /// same tree. A git, GitHub or tarball package brings its own dependencies, so the peers wait
     /// for it too.
     pub(crate) fn has_peers_to_process(&self) -> bool {
-        self.peer_dependencies.readable_length() > 0
+        !self.peer_dependencies.is_empty()
             && self.lockfile.scratch.dependency_list_queue.is_empty()
             && !self.waits_for_remote_package()
     }
@@ -669,15 +667,11 @@ impl PackageManager {
 
     /// Queues the deferred peers for `drain_dependency_list`, in `peer_batch_order`. The first
     /// dependency on a name to be resolved decides what the others bind to.
-    pub(crate) fn process_peer_dependency_list(&mut self) -> Result<(), crate::Error> {
+    pub(crate) fn process_peer_dependency_list(&mut self) {
         if !self.has_peers_to_process() {
-            return Ok(());
+            return;
         }
-        let mut batch: Vec<DependencyID> =
-            Vec::with_capacity(self.peer_dependencies.readable_length());
-        while let Some(peer_dependency_id) = self.peer_dependencies.read_item() {
-            batch.push(peer_dependency_id);
-        }
+        let mut batch = core::mem::take(&mut self.peer_dependencies);
         self.look_ahead.in_peer_pass = true;
         self.look_ahead.deferred_peers_seen = 0;
         for i in self.peer_batch_order(&mut batch) {
@@ -685,9 +679,10 @@ impl PackageManager {
                 rows: DependencySlice::new(batch[i as usize], 1),
                 install_peer: true,
                 from_command: true,
-            })?;
+            });
         }
-        Ok(())
+        batch.clear();
+        self.peer_dependencies = batch;
     }
 
     /// Sorts `batch` by id and returns indices into it, in an order independent of arrival.

@@ -301,9 +301,6 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:headers_jsc.bind.ts:h3LiveCounts": [
     'import { fetchH3Internals } from "bun:internal-for-testing";\nfetchH3Internals.liveCounts()',
   ],
-  "native:Bindgen:linear_fifo_testing.bind.ts:orderedRemoveProbe": [
-    'import { linearFifoOrderedRemoveProbe } from "bun:internal-for-testing";\nlinearFifoOrderedRemoveProbe(0)',
-  ],
   "native:Bindgen:node_fs_binding.bind.ts:rmOptionsForTesting": [
     `import { exposedInternals } from "bun:internal-for-testing";\n${temporary}\nexposedInternals["internal/fs/utils"].validateRmOptionsSync(folder, { recursive: true, force: true }, false)`,
   ],

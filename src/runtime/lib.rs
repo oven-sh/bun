@@ -64,7 +64,6 @@ pub(crate) mod ipc_host;
 pub(crate) mod jsc_hooks;
 #[path = "JSONLineBuffer.rs"]
 pub(crate) mod json_line_buffer;
-pub(crate) mod linear_fifo_testing;
 pub(crate) mod napi;
 pub(crate) mod read_ahead;
 pub(crate) mod removed_feature;

@@ -1,4 +1,5 @@
 use crate::mal_prelude::*;
+use bun_core::vec::BorrowedBuf;
 use core::mem::MaybeUninit;
 
 use bun_alloc::Arena as Bump;
@@ -537,23 +538,12 @@ impl LinkerContext<'_, '_> {
 
         let mut declared_symbols = DeclaredSymbolList::default();
         let exports_ref = self.graph.ast.items_exports_ref()[id as usize];
-        let all_export_stmts_len = needs_exports_variable as usize
-            + (!properties.is_empty()) as usize
-            + force_include_exports_for_entry_point as usize;
-        // The trailing `all_export_stmts_len` slots of `stmts_slab`
-        // (after the per-export `eat1`s above) are filled below in the order
-        // {var exports={}, __export(...), module.exports=__toCommonJS(...)}.
-        let all_export_stmts_base = stmts_head;
-        macro_rules! emit_export_stmt {
-            ($value:expr) => {{
-                stmts_slab[stmts_head].write($value);
-                stmts_head += 1;
-            }};
-        }
+        let mut export_stmts = BorrowedBuf::from(&mut stmts_slab[stmts_head..]);
+        let mut emit_export_stmt = |stmt: Stmt| export_stmts.unfilled().append(&[stmt]);
 
         // Prefix this part with "var exports = {}" if this isn't a CommonJS entry point
         if needs_exports_variable {
-            emit_export_stmt!(Stmt::allocate(
+            emit_export_stmt(Stmt::allocate(
                 arena,
                 S::Local {
                     decls: G::DeclList::from_slice(&[G::Decl {
@@ -612,7 +602,7 @@ impl LinkerContext<'_, '_> {
                     })
                     .expect("unreachable");
             }
-            emit_export_stmt!(Stmt::allocate(
+            emit_export_stmt(Stmt::allocate(
                 arena,
                 S::SExpr {
                     value: Expr::allocate(
@@ -651,7 +641,7 @@ impl LinkerContext<'_, '_> {
         // drops it when another entry point's chunk prints this file.
         if force_include_exports_for_entry_point {
             let to_common_js_ref = self.runtime_function(b"__toCommonJS");
-            emit_export_stmt!(Stmt::assign(
+            emit_export_stmt(Stmt::assign(
                 Expr::allocate(
                     arena,
                     E::Dot {
@@ -677,10 +667,8 @@ impl LinkerContext<'_, '_> {
             ));
         }
 
-        debug_assert_eq!(stmts_head - all_export_stmts_base, all_export_stmts_len); // all must be used
-
         // No need to generate a part if it'll be empty
-        if all_export_stmts_len > 0 {
+        if export_stmts.len() > 0 {
             // - we must already have preallocated the parts array
             // - if the parts list is completely empty, we shouldn't have gotten here in the first place
 
@@ -688,16 +676,7 @@ impl LinkerContext<'_, '_> {
             // here will be used after this during tree shaking.
             ast_parts.as_mut_slice()[bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize] = Part {
                 stmts: if self.options.output_format != Format::InternalBakeDev {
-                    let init = &mut stmts_slab[all_export_stmts_base..stmts_head];
-                    debug_assert_eq!(init.len(), all_export_stmts_len);
-                    // SAFETY: the `[all_export_stmts_base..stmts_head]` window of
-                    // `stmts_slab` is fully initialized above (`debug_assert_eq!`
-                    // just verified head == base+len); same-layout cast
-                    // `[MaybeUninit<Stmt>]` → `[Stmt]`. The worker arena
-                    // outlives the link pass.
-                    bun_ast::StoreSlice::new_mut(unsafe {
-                        &mut *(std::ptr::from_mut::<[MaybeUninit<Stmt>]>(init) as *mut [Stmt])
-                    })
+                    bun_ast::StoreSlice::new_mut(export_stmts.into_filled_mut())
                 } else {
                     bun_ast::StoreSlice::EMPTY
                 },

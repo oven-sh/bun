@@ -51,7 +51,7 @@ const neverCalledNatives: ReadonlyMap<RegExp, string> = new Map([
     "only the code of Bun and of the engine calls it, and it takes the kinds of its operands on trust",
   ],
   [
-    /createNativeFrameForTesting|orderedRemoveProbe|noProxyMatches|createStatsForIno|describeCheckerQueries|createMemfdForTesting|jsFunction_readFreedStringUnderASAN/i,
+    /createNativeFrameForTesting|noProxyMatches|createStatsForIno|describeCheckerQueries|createMemfdForTesting|jsFunction_readFreedStringUnderASAN/i,
     "a helper of Bun's own tests that takes the kinds of its operands on trust or reads freed memory on purpose",
   ],
   [/jsFunction_(aotBuiltin(Entries|Mismatches)|builtinFeatureUses)|collectSyncWithoutSweep/, "a helper of Bun's own tests that takes no operand and a tenth of a second"],

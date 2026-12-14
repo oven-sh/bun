@@ -860,9 +860,7 @@ impl CompileC {
         debug_assert!(self.deferred_errors.is_empty());
 
         let source_first = ZBox::from_bytes(self.source.first().as_bytes());
-        let mut iter = self.symbols.map.iterator();
-        while let Some(entry) = iter.next() {
-            let symbol: &[u8] = &**entry.key_ptr;
+        for (symbol, function) in self.symbols.map.iter_mut() {
             // FIXME: why are we duping here? can we at least use a stack
             // fallback allocator?
             let duped = ZBox::from_bytes(symbol);
@@ -874,7 +872,7 @@ impl CompileC {
                 ));
                 return Err(crate::Error::JSError);
             };
-            entry.value_ptr.symbol_from_dynamic_library = Some(sym.as_ptr());
+            function.symbol_from_dynamic_library = Some(sym.as_ptr());
         }
 
         self.error_check()

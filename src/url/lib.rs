@@ -528,21 +528,11 @@ impl<'a> URL<'a> {
     pub fn host_with_path(&self) -> &'a [u8] {
         if !self.host.is_empty() {
             if self.path.len() > 1
-                && bun_alloc::is_slice_in_buffer(self.path, self.href)
-                && bun_alloc::is_slice_in_buffer(self.host, self.href)
+                && let Some(path) = self.href.subslice_range(self.path)
+                && let Some(host) = self.href.subslice_range(self.host)
+                && let Some(host_with_path) = self.href.get(host.start..path.end)
             {
-                let end = self.path.as_ptr() as usize + self.path.len();
-                let start = self.host.as_ptr() as usize;
-                let len: usize = end
-                    - start
-                    - (if self.path.ends_with(b"/") {
-                        1usize
-                    } else {
-                        0usize
-                    });
-                let ptr = start as *const u8;
-                // SAFETY: start..end is a subrange of self.href (both slices verified above)
-                return unsafe { core::slice::from_raw_parts(ptr, len) };
+                return host_with_path.strip_suffix(b"/").unwrap_or(host_with_path);
             }
             return self.host;
         }

@@ -24,8 +24,6 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
-use bun_core::UnwrapOrOom as _;
 #[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
 use bun_ptr::Unique;
@@ -43,7 +41,7 @@ type Node = Unique<AnyTaskWithExtraContext>;
 bun_core::intrusive_field!(AnyTaskWithExtraContext, next: bun_threading::Link<Self>);
 
 /// FIFO of the nodes of queued tasks.
-type Queue = LinearFifo<Node, DynamicBuffer<Node>>;
+type Queue = std::collections::VecDeque<Node>;
 
 /// The part of a [`MiniEventLoop`] that other threads use.
 pub struct Inbox {
@@ -121,7 +119,7 @@ impl MiniEventLoop {
     pub(crate) fn init() -> MiniEventLoop {
         let loop_: &UwsLoop = UwsLoop::get();
         MiniEventLoop {
-            tasks: RefCell::new(Queue::init()),
+            tasks: RefCell::new(Queue::new()),
             inbox: Inbox {
                 tasks: ConcurrentTaskQueue::default(),
                 uws_loop: AtomicPtr::new(core::ptr::from_ref(loop_).cast_mut()),
@@ -139,14 +137,8 @@ impl MiniEventLoop {
     /// Moves what was posted into `tasks`, and returns how many are waiting there.
     fn tick_concurrent(&self) -> usize {
         let mut tasks = self.tasks.borrow_mut();
-        let concurrent = self.inbox.tasks.pop_batch();
-        tasks
-            .ensure_unused_capacity(concurrent.len())
-            .unwrap_or_oom();
-        for task in concurrent {
-            tasks.write_item(task).unwrap_or_oom();
-        }
-        tasks.readable_length()
+        tasks.extend(self.inbox.tasks.pop_batch());
+        tasks.len()
     }
 
     #[inline]
@@ -172,7 +164,7 @@ impl MiniEventLoop {
     fn run_tasks(&self, context: *mut c_void) {
         loop {
             // The `RefMut` is dropped before the callback, which may re-enter the loop.
-            let Some(task) = self.tasks.borrow_mut().read_item() else {
+            let Some(task) = self.tasks.borrow_mut().pop_front() else {
                 return;
             };
             let ctx = task.ctx.expect("ctx is non-null");

@@ -568,7 +568,7 @@ pub fn install_with_manager(
     // When everything came from the cache, the peers usually do too. Resolving them here keeps
     // such an install from announcing a round of downloads that never happens.
     if manager.pending_task_count() == 0 {
-        resolve_peers_without_waiting(manager)?;
+        resolve_peers_without_waiting(manager);
     }
 
     // `TransitiveUpdate::plan` only saw the versions in bun.lock. A direct dependency that `--latest`
@@ -578,7 +578,7 @@ pub fn install_with_manager(
         && !manager.options.do_.update_direct_only())
     .then_some(&direct_deps_before);
     if manager.pending_task_count() > 0
-        || manager.peer_dependencies.readable_length() > 0
+        || !manager.peer_dependencies.is_empty()
         || !named.latest_rows.is_empty()
         || moved_direct.is_some()
     {
@@ -588,7 +588,7 @@ pub fn install_with_manager(
     if manager.summary.changes_resolutions()
         && !manager.options.enable.frozen_lockfile()
         && reresolve_links_to_dropped_workspaces(manager)
-        && (manager.pending_task_count() > 0 || manager.peer_dependencies.readable_length() > 0)
+        && (manager.pending_task_count() > 0 || !manager.peer_dependencies.is_empty())
     {
         resolve_pending_tasks(
             manager,
@@ -1049,10 +1049,7 @@ impl<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool>
     fn is_done(closure: &mut Self, this: &mut PackageManager) -> bool {
         loop {
             if CHECK_PEERS {
-                if let Err(err) = this.process_peer_dependency_list() {
-                    closure.err = Some(err);
-                    return true;
-                }
+                this.process_peer_dependency_list();
             }
 
             this.drain_dependency_list();
@@ -2184,7 +2181,7 @@ fn wait_for_resolution(manager: &mut PackageManager) -> crate::Result<()> {
         wait_until_ready_for_peers(manager)?;
     }
 
-    resolve_peers_without_waiting(manager)?;
+    resolve_peers_without_waiting(manager);
 
     if manager.pending_task_count() > 0 {
         wait_for_peers(manager)?;
@@ -2193,10 +2190,10 @@ fn wait_for_resolution(manager: &mut PackageManager) -> crate::Result<()> {
 }
 
 /// Resolves the deferred peers without waiting. A peer that needs a download stays in the queue.
-fn resolve_peers_without_waiting(manager: &mut PackageManager) -> crate::Result<()> {
+fn resolve_peers_without_waiting(manager: &mut PackageManager) {
     // An error ends the install, so the peers are not worth another round of requests.
     if manager.log.has_errors() {
-        return Ok(());
+        return;
     }
     manager.peer_askers = None;
 
@@ -2207,10 +2204,9 @@ fn resolve_peers_without_waiting(manager: &mut PackageManager) -> crate::Result<
     // queue iteratively here — entering the event loop (`waitForPeers`)
     // with zero pending I/O would block forever.
     while manager.has_peers_to_process() {
-        manager.process_peer_dependency_list()?;
+        manager.process_peer_dependency_list();
         manager.drain_dependency_list();
     }
-    Ok(())
 }
 
 /// Returns the old lockfile.
@@ -2302,7 +2298,7 @@ fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: 
     manager.look_ahead.in_peer_pass = false;
     manager.peer_askers = None;
     // A clean has no mapping for rows, so the rows that the first pass left waiting are dropped.
-    (manager.peer_dependencies).discard(manager.peer_dependencies.readable_length());
+    manager.peer_dependencies.clear();
     for waiters in manager.task_queue.values_mut() {
         waiters.retain(|waiter| !matches!(waiter, TaskCallbackContext::Dependency(_)));
     }
@@ -2443,7 +2439,7 @@ fn reresolve_rows_outside_overrides(
     }
     enqueue_peer_rows(manager, &peer_rows, &mut moved)?;
     manager.drain_dependency_list();
-    if manager.pending_task_count() > 0 || manager.peer_dependencies.readable_length() > 0 {
+    if manager.pending_task_count() > 0 || !manager.peer_dependencies.is_empty() {
         resolve_pending_tasks(manager, root, log_level, &mut NamedUpdates::default(), None)?;
     }
     if manager.log.has_errors() {

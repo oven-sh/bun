@@ -9,8 +9,7 @@ use crate::Error as BunError;
 use bun_alloc::AllocError;
 use bun_collections::{
     ArrayHashMap, ArrayIdentityContext, ArrayIdentityContextU64, DynamicBitSet,
-    HashMap as BunHashMap, IdentityContext, LinearFifo, StringHashMap, index_sort,
-    linear_fifo::DynamicBuffer,
+    HashMap as BunHashMap, IdentityContext, StringHashMap, index_sort,
 };
 use bun_core::fmt::PathSep;
 use bun_core::{Global, Output, UnwrapOrOom as _};
@@ -1650,7 +1649,7 @@ impl Lockfile {
 
         let mut builder = tree::Builder::<METHOD> {
             self_contained,
-            queue: tree::TreeFiller::init(),
+            queue: Default::default(),
             resolution_lists: self.packages.items_resolutions(),
             resolutions,
             dependencies: self.buffers.dependencies.as_slice(),
@@ -1681,7 +1680,7 @@ impl Lockfile {
         Tree::default().process_subtree(tree::ROOT_DEP_ID, tree::INVALID_ID, &mut builder)?;
 
         // This goes breadth-first
-        while let Some(item) = builder.queue.read_item() {
+        while let Some(item) = builder.queue.pop_front() {
             use tree::BuilderEntryColumns as _;
             let tree = builder.list.items_tree()[item.tree_id as usize];
             tree.process_subtree(item.dependency_id, item.hoist_root_id, &mut builder)?;
@@ -2732,8 +2731,9 @@ pub(crate) struct QueuedRows {
 }
 
 /// One first-in, first-out list of `DependencyQueue`.
+#[derive(Default)]
 struct Lane {
-    items: LinearFifo<QueuedRows, DynamicBuffer<QueuedRows>>,
+    items: std::collections::VecDeque<QueuedRows>,
     /// How many items have left the lane so far.
     finished: usize,
     /// Counted like `finished`: every item before this one has started its downloads.
@@ -2741,38 +2741,27 @@ struct Lane {
 }
 
 impl Lane {
-    fn init() -> Lane {
-        Lane {
-            items: LinearFifo::<QueuedRows, DynamicBuffer<QueuedRows>>::init(),
-            finished: 0,
-            requested: 0,
-        }
-    }
-
     #[inline]
     fn is_empty(&self) -> bool {
-        self.items.readable_length() == 0
+        self.items.is_empty()
     }
 
     /// Drops the rows of the first item that come before `next`.
     #[inline]
     fn finish_rows_before(&mut self, next: DependencyID) {
-        let head = self.items.peek_item_mut(0);
-        head.rows = DependencySlice::new(next, head.rows.end() - next);
-        if head.rows.len == 0 {
-            self.items.discard(1);
-            self.finished += 1;
-        }
+        debug_assert!(!self.is_empty());
+        let finished = self.items.pop_front_if(|head| {
+            head.rows = DependencySlice::new(next, head.rows.end() - next);
+            head.rows.len == 0
+        });
+        self.finished += usize::from(finished.is_some());
     }
 
     /// `skips_first_row` is true if the first row of this lane is the one that the queue waits for.
     fn next_unrequested(&mut self, skips_first_row: bool) -> Option<QueuedRows> {
         let index = self.requested.max(self.finished) - self.finished;
-        if index >= self.items.readable_length() {
-            return None;
-        }
+        let mut item = *self.items.get(index)?;
         self.requested = self.finished + index + 1;
-        let mut item = self.items.peek_item(index);
         if index == 0 && skips_first_row {
             item.rows = DependencySlice::new(item.rows.off + 1, item.rows.len - 1);
         }
@@ -2780,9 +2769,8 @@ impl Lane {
     }
 
     fn clear(&mut self) {
-        let queued = self.items.readable_length();
-        self.items.discard(queued);
-        self.finished += queued;
+        self.finished += self.items.len();
+        self.items.clear();
     }
 }
 
@@ -2804,9 +2792,9 @@ pub(crate) struct DependencyQueue {
 impl DependencyQueue {
     fn init() -> DependencyQueue {
         DependencyQueue {
-            commanded: Lane::init(),
+            commanded: Lane::default(),
             asked_as: BunHashMap::default(),
-            found: Lane::init(),
+            found: Lane::default(),
             waits_for: None,
         }
     }
@@ -2823,7 +2811,8 @@ impl DependencyQueue {
             rows: DependencySlice::new(id, 1),
             install_peer,
             from_command: true,
-        })
+        });
+        Ok(())
     }
 
     /// Returns the dependency to resolve instead of the lockfile's row `id`, if `push_commanded`
@@ -2836,18 +2825,18 @@ impl DependencyQueue {
         self.asked_as.get(&id)
     }
 
-    pub(crate) fn push(&mut self, item: QueuedRows) -> Result<(), AllocError> {
+    pub(crate) fn push(&mut self, item: QueuedRows) {
         if item.rows.len == 0 {
-            return Ok(());
+            return;
         }
         if !item.from_command {
-            return self.found.items.write_item(item);
+            return self.found.items.push_back(item);
         }
         // It may be the new front of the queue.
         if self.commanded.is_empty() {
             self.waits_for = None;
         }
-        self.commanded.items.write_item(item)
+        self.commanded.items.push_back(item);
     }
 
     #[inline]
@@ -2864,10 +2853,8 @@ impl DependencyQueue {
     /// Returns the item at the front. Its first row is the next one to resolve.
     #[inline]
     pub(crate) fn head(&self) -> Option<QueuedRows> {
-        if !self.commanded.is_empty() {
-            return Some(self.commanded.items.peek_item(0));
-        }
-        (!self.found.is_empty()).then(|| self.found.items.peek_item(0))
+        let commanded = self.commanded.items.front();
+        commanded.or_else(|| self.found.items.front()).copied()
     }
 
     /// Marks the rows of `head` that come before `next` as done. `head` is what `Self::head`

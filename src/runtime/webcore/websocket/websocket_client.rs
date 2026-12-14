@@ -13,7 +13,6 @@ use core::net::SocketAddr;
 
 use bun_boringssl::c::OwnedSslCtx;
 use bun_collections::LinearFifo;
-use bun_collections::linear_fifo::DynamicBuffer;
 use bun_core::scoped::ScopedFlag as _;
 use bun_core::{String as BunString, strings};
 use bun_io::KeepAlive;
@@ -183,9 +182,9 @@ pub(crate) struct Client<const SSL: bool> {
     sent_fin: Cell<bool>,
 
     pub(crate) receive_body_remain: Cell<usize>,
-    pub(crate) receive_buffer: RefCell<LinearFifo<u8, DynamicBuffer<u8>>>,
+    pub(crate) receive_buffer: RefCell<LinearFifo>,
 
-    pub(crate) send_buffer: RefCell<LinearFifo<u8, DynamicBuffer<u8>>>,
+    pub(crate) send_buffer: RefCell<LinearFifo>,
 
     pub(crate) poll_ref: KeepAlive,
 
@@ -243,7 +242,7 @@ impl<const SSL: bool> Client<SSL> {
         log!("clearData");
         self.poll_ref.unref(VirtualMachine::get().loop_ctx());
         self.clear_receive_buffers(true);
-        self.clear_send_buffers(true);
+        self.send_buffer.take();
         self.initial_data.take();
         self.control_frame_started.set(false);
         self.control_payload_len.set(0);
@@ -415,34 +414,12 @@ impl<const SSL: bool> Client<SSL> {
     }
 
     fn clear_receive_buffers(&self, free: bool) {
-        // `discard` never rewinds `head`; `reset_head_if_empty` keeps `readable_slice(0)` contiguous.
-        {
-            let mut receive_buffer = self.receive_buffer.borrow_mut();
-            let len = receive_buffer.readable_length();
-            receive_buffer.discard(len);
-            receive_buffer.reset_head_if_empty();
-        }
-
+        self.receive_buffer.borrow_mut().clear();
         if free {
-            self.receive_buffer
-                .replace(LinearFifo::<u8, DynamicBuffer<u8>>::init());
+            self.receive_buffer.take();
         }
 
         self.receive_body_remain.set(0);
-    }
-
-    fn clear_send_buffers(&self, free: bool) {
-        // see clear_receive_buffers — discard instead of poking
-        // private `head`/`count`.
-        {
-            let mut send_buffer = self.send_buffer.borrow_mut();
-            let len = send_buffer.readable_length();
-            send_buffer.discard(len);
-        }
-        if free {
-            self.send_buffer
-                .replace(LinearFifo::<u8, DynamicBuffer<u8>>::init());
-        }
     }
 
     fn dispatch_compressed_data(&self, data: &[u8], kind: Opcode) {
@@ -594,13 +571,11 @@ impl<const SSL: bool> Client<SSL> {
     /// Dispatch the message accumulated in `receive_buffer`, then reset the per-message state.
     fn dispatch_buffered_message(&self, kind: Opcode, compressed: bool) {
         // Take the fifo first: `dispatch_*` can reach `clear_receive_buffers(true)` and free the readable slice.
-        let buf = self
-            .receive_buffer
-            .replace(LinearFifo::<u8, DynamicBuffer<u8>>::init());
+        let buf = self.receive_buffer.take();
         if compressed {
-            self.dispatch_compressed_data(buf.readable_slice(0), kind);
+            self.dispatch_compressed_data(buf.readable_slice(), kind);
         } else {
-            self.dispatch_data(buf.readable_slice(0), kind);
+            self.dispatch_data(buf.readable_slice(), kind);
         }
         // Restore the taken fifo so its capacity is kept for the next message.
         self.receive_buffer.replace(buf);
@@ -1190,11 +1165,9 @@ impl<const SSL: bool> Client<SSL> {
     }
 
     fn send_buffer_out(&self) {
-        let mut buf = self
-            .send_buffer
-            .replace(LinearFifo::<u8, DynamicBuffer<u8>>::init());
+        let mut buf = self.send_buffer.take();
         let wrote: Option<usize> = loop {
-            let out_buf = buf.readable_slice(0);
+            let out_buf = buf.readable_slice();
             debug_assert!(!out_buf.is_empty());
             let slice_len = out_buf.len();
             let wrote = self.write_to_transport(out_buf);
@@ -1492,8 +1465,8 @@ impl<const SSL: bool> Client<SSL> {
             close_received: RefCell::new(None),
             sent_fin: Cell::new(false),
             receive_body_remain: Cell::new(0),
-            receive_buffer: RefCell::new(LinearFifo::<u8, DynamicBuffer<u8>>::init()),
-            send_buffer: RefCell::new(LinearFifo::<u8, DynamicBuffer<u8>>::init()),
+            receive_buffer: RefCell::default(),
+            send_buffer: RefCell::default(),
             poll_ref: KeepAlive::init(),
             header_fragment: Cell::new(None),
             payload_length_frame_bytes: Cell::new([0u8; 8]),

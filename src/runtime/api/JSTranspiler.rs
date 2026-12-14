@@ -34,7 +34,6 @@ use bun_removable_features::{Feature, call_removable_or};
 use bun_resolver::package_json::{MacroMap, PackageJSON};
 use bun_resolver::tsconfig_json::TSConfigJSON;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
-use bun_collections::ArrayHashMapExt;
 use bun_core::scoped::SetForScope;
 use bun_core::{EncodedSlice, String as BunString, StringView};
 use bun_options_types::schema::api;
@@ -1073,8 +1072,7 @@ impl JSTranspiler {
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
 
-        let Some(mut parse_result) =
-            self.get_parse_result(global, &arena, code, loader, None, &log)?
+        let Some(parse_result) = self.get_parse_result(global, &arena, code, loader, None, &log)?
         else {
             return Err(global.throw(format_args!("Failed to parse")));
         };
@@ -1087,7 +1085,7 @@ impl JSTranspiler {
             self.config.trim_unused_imports.unwrap_or(false),
         )?;
 
-        let named_exports_value = named_exports_to_js(global, &mut parse_result.ast.named_exports)?;
+        let named_exports_value = named_exports_to_js(global, &parse_result.ast.named_exports)?;
 
         JSValue::create_object2(
             global,
@@ -1230,7 +1228,7 @@ fn clone_for_macros(global: &JSGlobalObject, value: JSValue) -> JsResult<Box<[u8
 
 fn named_exports_to_js(
     global: &JSGlobalObject,
-    named_exports: &mut bun_ast::ast_result::NamedExports,
+    named_exports: &bun_ast::ast_result::NamedExports,
 ) -> JsResult<JSValue> {
     if named_exports.count() == 0 {
         return JSValue::create_empty_array(global, 0);
@@ -1238,11 +1236,7 @@ fn named_exports_to_js(
 
     // NOTE: `StringArrayHashMap` has no in-place sort, so collect the keys, sort them
     // lexicographically, then emit `BunString`s in that order.
-    let mut keys: Vec<&[u8]> = Vec::with_capacity(named_exports.count());
-    let mut named_exports_iter = named_exports.iterator();
-    while let Some(entry) = named_exports_iter.next() {
-        keys.push(&**entry.key_ptr);
-    }
+    let mut keys: Vec<&[u8]> = named_exports.keys().iter().map(|key| &**key).collect();
     index_sort::sort_slice_unstable_by(&mut keys, |a, b| a.cmp(b));
 
     let names: Vec<StringView<'_>> = keys.into_iter().map(StringView::from_bytes).collect();

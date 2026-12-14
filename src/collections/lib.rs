@@ -20,7 +20,7 @@ pub mod vec_ext;
 // `bun_collections::bounded_array::*` paths keep resolving.
 pub use bun_core::bounded_array;
 pub mod identity_context;
-pub mod linear_fifo;
+mod linear_fifo;
 
 pub mod bit_set;
 pub mod pool;
@@ -128,10 +128,10 @@ pub use identity_context::{
 
 pub mod array_hash_map;
 pub use array_hash_map::{
-    ArrayHashMap, ArrayHashMapExt, AutoContext, CaseInsensitiveAsciiStringArrayHashMap,
-    CaseInsensitiveAsciiStringContext, Entry, GetOrPutResult, MapEntry, OccupiedEntry,
-    StringArrayHashMap, StringHashMap, StringHashMapContext, StringHashMapKey,
-    StringHashMapUnownedKey, StringSet, VacantEntry, string_hash_map,
+    ArrayHashMap, AutoContext, CaseInsensitiveAsciiStringArrayHashMap,
+    CaseInsensitiveAsciiStringContext, GetOrPutResult, MapEntry, OccupiedEntry, StringArrayHashMap,
+    StringHashMap, StringHashMapContext, StringHashMapKey, StringHashMapUnownedKey, StringSet,
+    VacantEntry, string_hash_map,
 };
 /// Downstream crates name hashbrown's iterator/entry types in struct fields
 /// (e.g. `bun_resolver::DirEntryDirIter`). `StringHashMap` `Deref`s to a

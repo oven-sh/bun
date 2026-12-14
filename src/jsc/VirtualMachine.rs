@@ -2753,7 +2753,7 @@ impl VirtualMachine {
             (hooks.init_runtime_state)(handle.clone(), &mut transpiler, &opts);
         let uws_loop = uws::Loop::get();
         let mut event_loop = EventLoop::new(this, uws_loop);
-        let _ = (event_loop.tasks.get_mut()).ensure_unused_capacity(64);
+        event_loop.tasks.get_mut().reserve(64);
         let vm = VirtualMachine {
             global: EnginePtr(Cell::new(core::ptr::null_mut())),
             bun_watcher: JsCell::new(None),

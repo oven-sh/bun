@@ -377,7 +377,7 @@ impl<'a> Cmd<'a> {
         redirection_fd: &mut Option<OwnedFd>,
     ) -> Option<Yield> {
         let me = interp.nodes[this.idx()].as_cmd_mut();
-        let env = &mut interp.envs[me.base.shell];
+        let env = &interp.envs[me.base.shell];
         // NUL-terminate every arg for the argv of a subprocess.
         for a in args.iter_mut() {
             if a.last() != Some(&0) {
@@ -387,12 +387,8 @@ impl<'a> Cmd<'a> {
         let first_arg = trim_suffix(&args[0], b"\0");
 
         // Fill env from export_env + cmd_local_env.
-        {
-            let mut iter = env.export_env.iterator();
-            spawn_args.fill_env::<false>(&mut iter);
-            let mut iter = env.cmd_local_env.iterator();
-            spawn_args.fill_env::<false>(&mut iter);
-        }
+        spawn_args.fill_env::<false>(&env.export_env);
+        spawn_args.fill_env::<false>(&env.cmd_local_env);
 
         // Resolve argv[0] via PATH (`bun_which::which`).
         let resolved: Option<Vec<u8>> = {

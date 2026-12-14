@@ -744,9 +744,6 @@ export const decodeURIComponentSIMD = $bindgen("Cookie.bind.ts", "decodeURICompo
 
 export const getDevServerDeinitCount = $bindgen("DevServer.bind.ts", "getDeinitCountForTesting");
 export const getCounters = $bindgen("Counters.bind.ts", "createCountersObject");
-export const linearFifoOrderedRemoveProbe = $bindgen("linear_fifo_testing.bind.ts", "orderedRemoveProbe") as (
-  scenario: number,
-) => number[];
 export const hasNonReifiedStatic = $newCppFunction("InternalForTesting.cpp", "jsFunction_hasReifiedStatic", 1);
 
 const setNativeSocketOptions: (socket: unknown, option: 1 | 2, size: number) => void = $bindgen(

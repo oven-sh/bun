@@ -153,9 +153,6 @@ const BANNED: { name: string; re: RegExp; hint: string }[] = [
 // Documented, ratcheted exceptions: `file: count`. Prefer converting over
 // adding an entry here.
 const ALLOW: Record<string, number> = {
-  // `#[cfg(test)]` unit test built only by `cargo test -p bun_collections`,
-  // which does not link the highway objects.
-  "src/collections/linear_fifo.rs": 1,
   // What `line_starts` does for short texts.
   "src/highway/lib.rs": 1,
   // Stands in for highway where the checker is built by itself.

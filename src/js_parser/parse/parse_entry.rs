@@ -616,13 +616,8 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
 
             let import_records = p.import_records.items_mut();
-            let mut iter = p
-                .parse_pass_symbol_uses
-                .as_mut()
-                .expect("set above for TS")
-                .iterator();
-            while let Some(entry) = iter.next() {
-                let val = entry.value_ptr;
+            let symbol_uses = p.parse_pass_symbol_uses.as_ref();
+            for val in symbol_uses.expect("set above for TS").values() {
                 if val.used {
                     import_records[val.import_record_index as usize]
                         .flags

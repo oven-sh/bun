@@ -17,9 +17,6 @@ use crate::options;
 
 /// Keyed by source path hash.
 pub(crate) type ResolveResults = HashMap<u64, ()>;
-// `bun_collections::LinearFifo<T, DynamicBuffer<T>>` would be exact,
-// but `DynamicBuffer` isn't re-exported from `bun_collections` yet. `VecDeque`
-// is structurally equivalent (growable ring buffer); swap once the re-export lands.
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
 /// The parts of a transpiler that the parser calls into.

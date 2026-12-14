@@ -1237,11 +1237,8 @@ impl PackageManager {
 }
 
 pub fn flush_network_queue(this: &mut PackageManager) {
-    while let Some(network_task) = this
-        .network_task_fifo
-        .read_item()
-        .or_else(|| this.retry_queue.pop_due())
-    {
+    let due_retries = core::iter::from_fn(|| this.retry_queue.pop_due());
+    for network_task in this.network_queue.drain(..).chain(due_retries) {
         let batch = if matches!(network_task.callback, NetworkTaskCallback::Extract(_)) {
             &mut this.network_tarball_batch
         } else {

@@ -10142,13 +10142,6 @@
     "windows": 1200,
     "windows-aarch64": 900
   },
-  "internal/linear-fifo.test.ts": {
-    "default": 100,
-    "asan": 200,
-    "musl": 100,
-    "windows": 100,
-    "windows-aarch64": 100
-  },
   "internal/macos-cross-config.test.ts": {
     "default": 200,
     "asan": 344,

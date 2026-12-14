@@ -278,21 +278,6 @@ pub mod vec {
         &mut v[prev..]
     }
 
-    /// Reserve `additional`, advance `len` by `additional`, and return the
-    /// newly-exposed (uninitialized) tail.
-    ///
-    /// # Safety
-    /// Caller must fully write the returned slice before any read of
-    /// `v[prev_len..]` (the slots are uninitialized on entry).
-    #[inline]
-    pub(crate) unsafe fn writable_slice<T>(v: &mut Vec<T>, additional: usize) -> &mut [T] {
-        v.reserve(additional);
-        let prev = v.len();
-        // SAFETY: caller contract — slice is fully written before any read.
-        unsafe { v.set_len(prev + additional) };
-        &mut v[prev..]
-    }
-
     /// Drop the first `n` elements of `v` in place via overlapping memmove
     /// (`copy_within(n.., 0)`) + `truncate`, retaining capacity. Equivalent
     /// to `v.drain(..n)` for `T: Copy` but without the iterator machinery.

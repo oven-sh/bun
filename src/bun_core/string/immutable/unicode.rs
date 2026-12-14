@@ -10,17 +10,13 @@ use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
 
 crate::declare_scope!(strings, hidden);
 
-/// Widen-append `src` ASCII bytes onto `dst` as `u16` code units. Reserves,
-/// commits the new length, then scalar-widens via `copy_u8_into_u16`. Folds
-/// the `reserve + set_len + copy_u8_into_u16` triple repeated across the
-/// UTF-8→UTF-16 paths into one audited block.
+/// Widen-append `src` ASCII bytes onto `dst` as `u16` code units.
 #[inline]
 pub(super) fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
     if src.is_empty() {
         return;
     }
-    // SAFETY: copy_u8_into_u16 fills exactly src.len() slots.
-    copy_u8_into_u16(unsafe { crate::vec::writable_slice(dst, src.len()) }, src);
+    dst.extend(src.iter().map(|&byte| u16::from(byte)));
 }
 
 /// Narrow-append `src` Latin-1/ASCII `u16` code units onto `dst` as bytes.
@@ -30,8 +26,8 @@ fn append_u16_as_u8(dst: &mut Vec<u8>, src: &[u16]) {
     if src.is_empty() {
         return;
     }
-    // SAFETY: copy_u16_into_u8 fills exactly src.len() bytes.
-    copy_u16_into_u8(unsafe { crate::vec::writable_slice(dst, src.len()) }, src);
+    dst.reserve(src.len());
+    crate::vec::append_with(dst, src.len(), |to| bun_highway::copy_u16_to_u8(src, to));
 }
 
 // ───── canonical WTF-8 single-rune decode ─────

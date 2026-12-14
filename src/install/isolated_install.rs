@@ -29,10 +29,8 @@ use std::sync::atomic::Ordering;
 use crate::resolvers::folder_resolver::is_whole_file_system;
 use bstr::BStr;
 use bun_alloc::AllocError;
-use bun_collections::linear_fifo::DynamicBuffer;
 use bun_collections::{
-    ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, LinearFifo, StringArrayHashMap,
-    index_sort,
+    ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, StringArrayHashMap, index_sort,
 };
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
@@ -1216,13 +1214,10 @@ fn build_store(
 
     let mut store_entries: store::entry::List = store::entry::List::default();
 
-    let mut entry_queue: LinearFifo<QueuedEntry, DynamicBuffer<QueuedEntry>> =
-        LinearFifo::<QueuedEntry, DynamicBuffer<QueuedEntry>>::init();
-
-    entry_queue.write_item(QueuedEntry {
+    let mut entry_queue = std::collections::VecDeque::from([QueuedEntry {
         node_id: store::node::Id::from(0),
         entry_parent_id: store::entry::Id::INVALID,
-    })?;
+    }]);
 
     let mut public_hoisted: StringArrayHashMap<()> = StringArrayHashMap::default();
 
@@ -1230,7 +1225,7 @@ fn build_store(
     let mut hidden_hoist_keys: Vec<store::entry::DependenciesItem> = Vec::new();
 
     // Second pass: Deduplicate nodes when the pkg_id and peer set match an existing entry.
-    'next_entry: while let Some(entry) = entry_queue.read_item() {
+    'next_entry: while let Some(entry) = entry_queue.pop_front() {
         let pkg_id = node_pkg_ids[entry.node_id.get() as usize];
 
         let dedupe_entry = dedupe.get_or_put(pkg_id)?;
@@ -1411,10 +1406,10 @@ fn build_store(
         });
 
         for &child_node_id in &node_nodes[entry.node_id.get() as usize] {
-            entry_queue.write_item(QueuedEntry {
+            entry_queue.push_back(QueuedEntry {
                 node_id: child_node_id,
                 entry_parent_id: new_entry_id,
-            })?;
+            });
         }
     }
 

@@ -145,7 +145,7 @@ impl ArrayHashContext<[u8]> for CaseInsensitiveAsciiStringContext {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// GetOrPutResult / Entry / Iterator
+// GetOrPutResult / KV
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Result of `get_or_put*`. When `found_existing == false`, `*value_ptr` is a
@@ -162,52 +162,6 @@ pub struct GetOrPutResult<'a, K, V> {
 pub struct KV<K, V> {
     pub key: K,
     pub value: V,
-}
-
-/// Iterator entry — both halves mutable.
-pub struct Entry<'a, K, V> {
-    pub key_ptr: &'a mut K,
-    pub value_ptr: &'a mut V,
-}
-
-/// Insertion-order iterator yielding `Entry`.
-pub struct Iter<'a, K, V> {
-    keys: *mut K,
-    values: *mut V,
-    len: usize,
-    index: usize,
-    _marker: PhantomData<&'a mut [(K, V)]>,
-}
-
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = Entry<'a, K, V>;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.len {
-            return None;
-        }
-        let i = self.index;
-        self.index += 1;
-        // SAFETY: `keys`/`values` point at `len`-element Vec backing arrays
-        // borrowed mutably for `'a`; each index is yielded at most once so the
-        // returned `&mut`s are disjoint.
-        unsafe {
-            Some(Entry {
-                key_ptr: &mut *self.keys.add(i),
-                value_ptr: &mut *self.values.add(i),
-            })
-        }
-    }
-}
-
-/// Extension surface dependents name as `bun_collections::ArrayHashMapExt` so
-/// they can spell the iterator type generically (`<M as ArrayHashMapExt>::Iterator`).
-pub trait ArrayHashMapExt {
-    type Key;
-    type Value;
-    type Iterator<'a>: Iterator<Item = Entry<'a, Self::Key, Self::Value>>
-    where
-        Self: 'a;
-    fn iterator(&mut self) -> Self::Iterator<'_>;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -620,16 +574,6 @@ impl<K, V, C, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         &mut self.values
     }
 
-    pub fn iterator(&mut self) -> Iter<'_, K, V> {
-        Iter {
-            keys: self.keys.as_mut_ptr(),
-            values: self.values.as_mut_ptr(),
-            len: self.keys.len(),
-            index: 0,
-            _marker: PhantomData,
-        }
-    }
-
     pub fn clear_retaining_capacity(&mut self) {
         self.keys.clear();
         self.values.clear();
@@ -648,12 +592,14 @@ impl<K, V, C, A: MapAllocator> ArrayHashMap<K, V, C, A> {
         self.clear_retaining_capacity();
     }
 
-    /// std-HashMap-compat: shared iteration over `(key, value)` pairs in
-    /// insertion order. Distinct from [`iterator`](Self::iterator) which yields
-    /// mutable `Entry { key_ptr, value_ptr }` and requires `&mut self`.
+    /// `(key, value)` pairs in insertion order.
     #[inline]
     pub fn iter(&self) -> core::iter::Zip<core::slice::Iter<'_, K>, core::slice::Iter<'_, V>> {
         self.keys.iter().zip(self.values.iter())
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+        self.keys.iter().zip(self.values.iter_mut())
     }
 
     /// Index lookup for callers whose context is an inherent-method
@@ -1045,8 +991,7 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
 // std-compatible Entry API
 // ──────────────────────────────────────────────────────────────────────────
 
-/// std-HashMap-compat entry. Named `MapEntry` (not `Entry`) to avoid clashing
-/// with the iterator `Entry` above; re-exported as `bun_collections::hash_map::Entry`.
+/// std-HashMap-compat entry, re-exported as `bun_collections::hash_map::Entry`.
 pub enum MapEntry<'a, K, V, C, A: MapAllocator = Global> {
     Occupied(OccupiedEntry<'a, K, V, C, A>),
     Vacant(VacantEntry<'a, K, V, C, A>),
@@ -1337,18 +1282,6 @@ impl<V: Default, C: ArrayHashContext<[u8]> + Default, A: MapAllocator> StringArr
         }
         let i = self.inner.push_entry(box_key::<A>(key), value, h);
         Ok(self.inner.gop_at(i, false))
-    }
-}
-
-impl<V, C, A: MapAllocator> ArrayHashMapExt for StringArrayHashMap<V, C, A> {
-    type Key = Box<[u8], A>;
-    type Value = V;
-    type Iterator<'a>
-        = Iter<'a, Box<[u8], A>, V>
-    where
-        Self: 'a;
-    fn iterator(&mut self) -> Iter<'_, Box<[u8], A>, V> {
-        self.inner.iterator()
     }
 }
 

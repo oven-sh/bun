@@ -9,10 +9,8 @@ use crate::bun_fs as fs;
 use crate::bun_fs::FileSystem;
 use crate::bun_progress::{NodeId as ProgressNodeId, Progress};
 use crate::bun_schema::api as Api;
-use bun_collections::linear_fifo::{DynamicBuffer, StaticBuffer};
-use bun_collections::{
-    ArrayHashMap, HashMap, HiveArrayFallback, LinearFifo, StringArrayHashMap, index_sort,
-};
+use bun_collections::smallvec::SmallVec;
+use bun_collections::{ArrayHashMap, HashMap, HiveArrayFallback, StringArrayHashMap, index_sort};
 use bun_core::{Global, Output};
 use bun_core::{SensitiveCString, ZBox};
 use bun_core::{ZStr, strings};
@@ -287,7 +285,7 @@ pub(crate) type FolderResolutionMap = HashMap<FolderResolutionKey, FolderResolut
 pub(crate) type NpmAliasMap =
     HashMap<PackageNameHash, Box<[u8]> /* , IdentityContext<u64>, 80 */>;
 
-type NetworkQueue = LinearFifo<Unique<NetworkTask>, StaticBuffer<Unique<NetworkTask>, 32>>;
+type NetworkQueue = SmallVec<[Unique<NetworkTask>; 32]>;
 
 pub type PatchTaskQueue = UnboundedQueue<Box<PatchTask>>;
 pub type AsyncNetworkTaskQueue = UnboundedQueue<Unique<NetworkTask>>;
@@ -561,7 +559,7 @@ pub struct PackageManager {
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
     pub(crate) network_tarball_batch: Vec<http::ReadyRequest>,
     pub(crate) network_resolve_batch: Vec<http::ReadyRequest>,
-    pub(crate) network_task_fifo: NetworkQueue,
+    pub(crate) network_queue: NetworkQueue,
     pub(crate) retry_queue: crate::retry_timer::RetryQueue,
     /// Joins `task_batch` in `flush_dependency_queue`.
     pub(crate) patch_batch: thread_pool::Batch,
@@ -593,7 +591,7 @@ pub struct PackageManager {
     pub global_dir: Option<bun_sys::Dir>,
     pub(crate) global_link_dir_path: &'static [u8],
 
-    pub(crate) peer_dependencies: LinearFifo<DependencyID, DynamicBuffer<DependencyID>>,
+    pub(crate) peer_dependencies: Vec<DependencyID>,
 
     // The required peer dependencies that have to agree on a version, as (name hash, dependency,
     // the package that declares it, true if no package provides it anywhere), sorted by name.
@@ -1454,7 +1452,7 @@ fn allocate_package_manager(
 
         wr!(options, options);
         wr!(active_lifecycle_scripts, Default::default());
-        wr!(network_task_fifo, NetworkQueue::init());
+        wr!(network_queue, NetworkQueue::new());
         wr!(retry_queue, Default::default());
         wr!(log, log);
         wr!(root_dir, root_dir);
@@ -1521,10 +1519,7 @@ fn allocate_package_manager(
         wr!(global_link_dir, None);
         wr!(global_dir, None);
         wr!(global_link_dir_path, b"");
-        wr!(
-            peer_dependencies,
-            LinearFifo::<DependencyID, DynamicBuffer<DependencyID>>::init()
-        );
+        wr!(peer_dependencies, Vec::new());
         wr!(peer_askers, None);
         wr!(local_in_root, Vec::new());
         wr!(alias_rows, Vec::new());

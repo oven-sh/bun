@@ -804,11 +804,11 @@ fn wait_for_tasks(this: &mut PackageManager) -> crate::Result<()> {
 }
 
 pub fn enqueue_network_task(this: &mut PackageManager, task: Unique<NetworkTask>) {
-    if this.network_task_fifo.writable_length() == 0 {
+    if this.network_queue.len() >= this.network_queue.inline_size() {
         run_tasks::flush_network_queue(this);
     }
 
-    (this.network_task_fifo.write_item(task)).expect("there is room");
+    this.network_queue.push(task);
 }
 
 pub fn enqueue_patch_task(this: &mut PackageManager, task: Box<PatchTask>) {
@@ -1205,9 +1205,8 @@ fn request_ahead(this: &mut PackageManager) {
     }
     // These are not queued yet: they are the next batch of the peer pass.
     while this.look_ahead.in_peer_pass
-        && this.look_ahead.deferred_peers_seen < this.peer_dependencies.readable_length()
+        && let Some(&id) = (this.peer_dependencies).get(this.look_ahead.deferred_peers_seen)
     {
-        let id = (this.peer_dependencies).peek_item(this.look_ahead.deferred_peers_seen);
         this.look_ahead.deferred_peers_seen += 1;
         let item = Lockfile::QueuedRows {
             rows: Lockfile::DependencySlice::new(id, 1),
@@ -1667,7 +1666,7 @@ fn on_first_resolution(
     this: &mut PackageManager,
     version: &dependency::Version,
     package: &Package,
-) -> crate::Result<()> {
+) {
     if verbose_install() {
         bun_core::pretty_errorln!(
             "   -> \"{}\": \"{}\" -> {}@{}",
@@ -1684,8 +1683,7 @@ fn on_first_resolution(
         rows: package.dependencies,
         install_peer: false,
         from_command: false,
-    })?;
-    Ok(())
+    });
 }
 
 fn enqueue_resolved_task(
@@ -1987,7 +1985,7 @@ pub(crate) fn bind_row(
 
                     if let Some(result) = resolve_result {
                         if let Some(new) = result.new {
-                            on_first_resolution(this, version, &new.package)?;
+                            on_first_resolution(this, version, &new.package);
                             if let Some(task) = new.task {
                                 enqueue_resolved_task(this, new.package.meta.id, task);
                             }
@@ -1999,7 +1997,7 @@ pub(crate) fn bind_row(
                     }
 
                     if dependency.behavior.is_peer() && !install_peer {
-                        this.peer_dependencies.write_item(id)?;
+                        this.peer_dependencies.push(id);
                         return Ok(Row::Done);
                     }
 
@@ -2232,7 +2230,7 @@ fn bind_row_without_manifest(
                         wait_for_remote_task(this, commit_id, waiter());
 
                         if dependency.behavior.is_peer() && !install_peer {
-                            this.peer_dependencies.write_item(id)?;
+                            this.peer_dependencies.push(id);
                             return Ok(());
                         }
 
@@ -2263,7 +2261,7 @@ fn bind_row_without_manifest(
                 }
 
                 if dependency.behavior.is_peer() && !install_peer {
-                    this.peer_dependencies.write_item(id)?;
+                    this.peer_dependencies.push(id);
                     return Ok(());
                 }
 
@@ -2285,7 +2283,7 @@ fn bind_row_without_manifest(
                 wait_for_remote_task(this, clone_id, waiter());
 
                 if dependency.behavior.is_peer() && !install_peer {
-                    this.peer_dependencies.write_item(id)?;
+                    this.peer_dependencies.push(id);
                     return Ok(());
                 }
 
@@ -2334,7 +2332,7 @@ fn bind_row_without_manifest(
 
             if let Some(result) = _result {
                 if let Some(new) = &result.new {
-                    on_first_resolution(this, version, &new.package)?;
+                    on_first_resolution(this, version, &new.package);
                     // should not trigger a network call
                     debug_assert!(new.task.is_none());
                 }
@@ -2435,7 +2433,7 @@ fn bind_row_without_manifest(
             wait_for_remote_task(this, task_id, waiter());
 
             if dependency.behavior.is_peer() && !install_peer {
-                this.peer_dependencies.write_item(id)?;
+                this.peer_dependencies.push(id);
                 return Ok(());
             }
 

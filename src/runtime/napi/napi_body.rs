@@ -7,8 +7,6 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bun_collections::LinearFifo;
-use bun_collections::linear_fifo::DynamicBuffer;
 use bun_core::Unaligned;
 use bun_event_loop::{BoxedTask, Posted, TaskTag, Taskable, task_tag};
 use bun_io::{JsKeepAlive, KeepAlive};
@@ -2636,7 +2634,7 @@ pub(crate) struct ThreadSafeFunction {
     call_js: Option<napi_threadsafe_function_call_js>,
 }
 
-type TsfnQueue = LinearFifo<AddonData, DynamicBuffer<AddonData>>;
+type TsfnQueue = std::collections::VecDeque<AddonData>;
 
 struct TsfnShared {
     queue: TsfnQueue,
@@ -2732,7 +2730,7 @@ impl TsfnShared {
 
     /// The items are the caller's to give back to the addon once the lock is dropped.
     fn take_queue(&mut self) -> TsfnQueue {
-        core::mem::replace(&mut self.queue, TsfnQueue::init())
+        core::mem::take(&mut self.queue)
     }
 
     /// Node's MaybeDelete. Drop the result after unlocking.
@@ -2847,7 +2845,7 @@ impl ThreadSafeFunction {
             ClosingState::Closed | ClosingState::Finalized => return Some(DispatchStep::Finalize),
             // Finalizes whatever thread_count is: after an abort the other threads may never release (Node's CloseHandlesAndMaybeDelete).
             ClosingState::Closing => {}
-            ClosingState::NotClosing if shared.queue.readable_length() > 0 => {
+            ClosingState::NotClosing if !shared.queue.is_empty() => {
                 if is_stopped {
                     // The queue waits for the next dispatch, or for `env_teardown`.
                     return None;
@@ -2874,9 +2872,9 @@ impl ThreadSafeFunction {
 
     fn dequeue(&self, shared: &mut TsfnShared) -> Option<DispatchStep> {
         let was_blocked = self.is_blocked(shared);
-        let item = shared.queue.read_item()?;
+        let item = shared.queue.pop_front()?;
 
-        if shared.queue.readable_length() == 0 && shared.thread_count == 0 {
+        if shared.queue.is_empty() && shared.thread_count == 0 {
             shared.closing = ClosingState::Closing;
             if self.max_queue_size > 0 {
                 self.blocking_condvar.signal();
@@ -2889,7 +2887,7 @@ impl ThreadSafeFunction {
     }
 
     fn is_blocked(&self, shared: &TsfnShared) -> bool {
-        self.max_queue_size > 0 && shared.queue.readable_length() >= self.max_queue_size
+        self.max_queue_size > 0 && shared.queue.len() >= self.max_queue_size
     }
 
     /// One queued call from the drain, which is its landing frame: what it
@@ -2939,11 +2937,11 @@ impl ThreadSafeFunction {
     /// the signal napi_threadsafe_function_call_js documents for "free this,
     /// JS is no longer reachable" (Node's ThreadSafeFunction::EmptyQueue). A
     /// function created without a call_js_cb has nothing to give back.
-    fn hand_back(&self, mut items: TsfnQueue) {
+    fn hand_back(&self, items: TsfnQueue) {
         let Some(call_js) = self.call_js else {
             return;
         };
-        while let Some(item) = items.read_item() {
+        for item in items {
             // SAFETY: as in `deliver`.
             unsafe { call_js(ptr::null_mut(), napi_value(0), self.ctx, item) };
         }
@@ -2980,7 +2978,7 @@ impl ThreadSafeFunction {
             return NapiStatus::closing;
         }
 
-        let _ = shared.queue.write_item(item); // OOM/capacity failures are fire-and-forget
+        shared.queue.push_back(item);
         self.schedule_dispatch(shared);
         NapiStatus::ok
     }
@@ -3075,7 +3073,7 @@ impl ThreadSafeFunction {
         if vm.worker_ref().is_some() && self.call_js.is_some() {
             match &target {
                 Some(target) if !was_closing => {
-                    while let Some(item) = queued.read_item() {
+                    while let Some(item) = queued.pop_front() {
                         // The env's cleanup hook is each delivery's landing frame.
                         crate::dispatch::fold(self.deliver(js, target, item));
                     }
@@ -3200,7 +3198,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
 
     let function = ThreadSafeFunction::new(ThreadSafeFunction {
         shared: Guarded::new(TsfnShared {
-            queue: TsfnQueue::init(),
+            queue: TsfnQueue::new(),
             thread_count: i64::try_from(initial_thread_count).expect("int cast"),
             closing: ClosingState::NotClosing,
             dispatch_ref: None,

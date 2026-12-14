@@ -6,7 +6,7 @@
 //! a browser tab if it has a callback to a previously loaded chunk; so DevServer
 //! should be aware of it.
 
-use bun_collections::{ArrayHashMap, LinearFifo, linear_fifo::StaticBuffer};
+use bun_collections::{ArrayHashMap, smallvec::SmallVec};
 use bun_core::string_joiner::StringJoiner;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_sourcemap::{self as source_map, SourceMapState};
@@ -362,7 +362,7 @@ pub(crate) struct SourceMapStore {
     /// - The script loads and moves the ref into "strongly held" by the HmrSocket
     /// - The expiry time passes
     /// - Too many different weak references exist
-    pub(crate) weak_refs: LinearFifo<WeakRef, StaticBuffer<WeakRef, WEAK_REF_ENTRY_MAX>>,
+    pub(crate) weak_refs: SmallVec<[WeakRef; WEAK_REF_ENTRY_MAX]>,
     /// Shared
     pub(crate) weak_ref_sweep_timer: OwnedTimer,
 }
@@ -373,14 +373,14 @@ impl Default for SourceMapStore {
     fn default() -> Self {
         Self {
             entries: ArrayHashMap::new(),
-            weak_refs: LinearFifo::<WeakRef, StaticBuffer<WeakRef, WEAK_REF_ENTRY_MAX>>::init(),
+            weak_refs: SmallVec::new(),
             weak_ref_sweep_timer: OwnedTimer::init_paused(TimerTag::DevServerSweepSourceMaps),
         }
     }
 }
 
 impl SourceMapStore {
-    /// ArrayHashMap/LinearFifo have no `const fn` ctors; callers use
+    /// ArrayHashMap has no `const fn` ctor; callers use
     /// this in lieu of a `const`.
     #[inline]
     pub(crate) fn empty() -> Self {
@@ -448,24 +448,14 @@ impl SourceMapStore {
 
         let mut new_weak_ref_count: u32 = 1;
 
-        let mut found = false;
-        for i in 0..self.weak_refs.readable_length() {
-            let r = self.weak_refs.peek_item(i);
-            if r.key() == key {
-                new_weak_ref_count += r.count;
-                self.weak_refs.ordered_remove_item(i);
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        if let Some(i) = self.weak_refs.iter().position(|r| r.key() == key) {
+            new_weak_ref_count += self.weak_refs.remove(i).count;
+        } else if self.weak_refs.len() >= WEAK_REF_ENTRY_MAX {
             // If full, one must be expired to make room.
-            if self.weak_refs.readable_length() >= WEAK_REF_ENTRY_MAX {
-                let first = self.weak_refs.read_item().unwrap();
-                self.unref_count(first.key(), first.count);
-                if self.weak_ref_sweep_timer.next.get().sec == first.expire {
-                    self.weak_ref_sweep_timer.disarm();
-                }
+            let first = self.weak_refs.remove(0);
+            self.unref_count(first.key(), first.count);
+            if self.weak_ref_sweep_timer.next.get().sec == first.expire {
+                self.weak_ref_sweep_timer.disarm();
             }
         }
 
@@ -474,8 +464,7 @@ impl SourceMapStore {
             WEAK_REF_EXPIRY_SECONDS * 1000,
         );
         self.weak_refs
-            .write_item(WeakRef::init(key, new_weak_ref_count, expire.sec))
-            .expect("unreachable"); // space has been cleared above
+            .push(WeakRef::init(key, new_weak_ref_count, expire.sec));
 
         if self.weak_ref_sweep_timer.state.get() != EventLoopTimerState::ACTIVE {
             map_log!("arming weak ref sweep timer");
@@ -497,18 +486,15 @@ impl SourceMapStore {
         let Some(entry) = self.entries.get_mut(&key) else {
             return false;
         };
-        let weak_refs = &self.weak_refs;
-        if let Some(i) =
-            (0..weak_refs.readable_length()).find(|&i| weak_refs.peek_item(i).key() == key)
-        {
-            let r = self.weak_refs.peek_item_mut(i);
+        let mut weak_refs = self.weak_refs.iter_mut().enumerate();
+        if let Some((i, r)) = weak_refs.find(|(_, r)| r.key() == key) {
             r.count = r.count.saturating_sub(1);
             let r_count = r.count;
             if mode == RemoveOrUpgradeMode::Remove {
                 self.unref(key);
             }
             if r_count == 0 {
-                self.weak_refs.ordered_remove_item(i);
+                self.weak_refs.remove(i);
             }
         } else {
             entry.ref_count += mode as u32;
@@ -523,13 +509,8 @@ impl SourceMapStore {
     }
 
     pub(crate) fn locate_weak_ref(&self, key: Key) -> Option<LocateWeakRefResult> {
-        for i in 0..self.weak_refs.readable_length() {
-            let r = self.weak_refs.peek_item(i);
-            if r.key() == key {
-                return Some(LocateWeakRefResult { r#ref: r });
-            }
-        }
-        None
+        let r#ref = *self.weak_refs.iter().find(|r| r.key() == key)?;
+        Some(LocateWeakRefResult { r#ref })
     }
 
     /// `SourceMapStore.sweepWeakRefs` — pop expired weak-refs, decrement,
@@ -549,11 +530,11 @@ impl SourceMapStore {
         // sign-correct without u64 wrap.
         let now: i64 = now_ts.sec.max(0);
 
-        while let Some(item) = store.weak_refs.read_item() {
+        while let Some(&item) = store.weak_refs.first() {
             if item.expire <= now {
+                store.weak_refs.remove(0);
                 store.unref_count(item.key(), item.count);
             } else {
-                store.weak_refs.unget(&[item]).expect("unreachable"); // space exists since the last item was just removed.
                 crate::jsc_hooks::timer_all().update(
                     OwnedTimer::node(&raw const store.weak_ref_sweep_timer),
                     &Timespec {

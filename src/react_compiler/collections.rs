@@ -85,7 +85,7 @@ impl<K: Hash + Eq, V> Entries<K, V> for Hashed<K, V> {
         K: 'a,
         V: 'a,
     {
-        self.iterator().map(|e| (&*e.key_ptr, &mut *e.value_ptr))
+        self.iter_mut()
     }
     fn into_entries(self) -> (AstVec<K>, AstVec<V>) {
         self.into_entries()

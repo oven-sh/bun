@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use bun_alloc::AllocError;
-use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
+use bun_collections::{GetOrPutResult, StringSet};
 use bun_core::{self, Output};
 use bun_core::{CStringList, strings};
 use bun_paths::{self, Path};
@@ -1318,34 +1318,24 @@ impl Map {
     /// The 32,767-character limit applies to `CreateProcessA` (ANSI) only; the
     /// Unicode block has no documented size limit, so this sizes the buffer to
     /// the actual contents instead of failing when the environment is large.
-    pub fn write_windows_env_block(&mut self) -> Vec<u16> {
+    pub fn write_windows_env_block(&self) -> Vec<u16> {
         // UTF-16 output is at most one code unit per UTF-8 input byte (ASCII
         // is 1:1; multi-byte sequences shrink; surrogate pairs are 2 units
         // from 4 bytes), so the UTF-8 byte length is a safe upper bound.
         let mut capacity: usize = 4;
-        {
-            let mut it = self.map.iterator();
-            while let Some(pair) = it.next() {
-                capacity += pair.key_ptr.len() + 1 + pair.value_ptr.value.len() + 1;
-            }
+        for (key, entry) in self.map.iter() {
+            capacity += key.len() + 1 + entry.value.len() + 1;
         }
 
         let mut result = vec![0u16; capacity];
         let mut i: usize = 0;
-        {
-            let mut it = self.map.iterator();
-            while let Some(pair) = it.next() {
-                i += strings::convert_utf8_to_utf16_in_buffer(&mut result[i..], pair.key_ptr).len();
-                result[i] = b'=' as u16;
-                i += 1;
-                i += strings::convert_utf8_to_utf16_in_buffer(
-                    &mut result[i..],
-                    &pair.value_ptr.value,
-                )
-                .len();
-                result[i] = 0;
-                i += 1;
-            }
+        for (key, entry) in self.map.iter() {
+            i += strings::convert_utf8_to_utf16_in_buffer(&mut result[i..], key).len();
+            result[i] = b'=' as u16;
+            i += 1;
+            i += strings::convert_utf8_to_utf16_in_buffer(&mut result[i..], &entry.value).len();
+            result[i] = 0;
+            i += 1;
         }
         // Terminator: four trailing NUL u16s (already zero-initialized above).
         result.truncate(i + 4);

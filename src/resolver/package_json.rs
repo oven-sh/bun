@@ -1,4 +1,3 @@
-use core::cell::{OnceCell, UnsafeCell};
 use std::borrow::Cow;
 
 use bun_ast as js_ast;
@@ -8,7 +7,7 @@ use bun_core::StackCheck;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
 use bun_paths::portable::{from_portable_rooted, from_portable_specifier};
-use bun_paths::{MAX_PATH_BYTES, NODE_MODULES_NEEDLE, Path, PathBuffer, from_portable};
+use bun_paths::{MAX_PATH_BYTES, NODE_MODULES_NEEDLE, Path, from_portable, path_buffer_pool};
 use bun_semver as Semver;
 use bun_semver::String as SemverString;
 use bun_sys::converted_spelling;
@@ -1550,35 +1549,6 @@ use bun_core::strings::{replace, replacement_size};
 
 const INVALID_PERCENT_CHARS: [&[u8]; 4] = [b"%2f", b"%2F", b"%5c", b"%5C"];
 
-struct ModuleBufs {
-    resolved_path_buf_percent: PathBuffer,
-    resolve_target_buf: PathBuffer,
-}
-
-thread_local! {
-    // Heap-allocate the buffer struct on first use and store only a pointer
-    // in TLS so the static-TLS template stays small (PE/COFF has no
-    // TLS-BSS; ELF PT_TLS MemSiz scales with this — see test/js/bun/binary/tls-segment-size).
-    // resolve_target / resolve_target_reverse are RECURSIVE (Map/Array arms call themselves), so a
-    // RefCell + escaped `&mut PathBuffer` would create aliased `&mut` at the inner call → UB.
-    // Use raw-pointer access; only form `&mut PathBuffer` inside the non-recursive `String` arms
-    // where the buffers are actually written (no overlap with a live outer `&mut`).
-    static MODULE_BUFS: OnceCell<Box<UnsafeCell<ModuleBufs>>> = const { OnceCell::new() };
-}
-
-#[inline]
-fn module_bufs() -> *mut ModuleBufs {
-    MODULE_BUFS.with(|slot| {
-        slot.get_or_init(|| {
-            Box::new(UnsafeCell::new(ModuleBufs {
-                resolved_path_buf_percent: PathBuffer::ZEROED,
-                resolve_target_buf: PathBuffer::ZEROED,
-            }))
-        })
-        .get()
-    })
-}
-
 /// The field of `package.json` whose map is being resolved.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubpathField {
@@ -1650,10 +1620,7 @@ impl<'a> ESModule<'a> {
             };
         }
 
-        // SAFETY: threadlocal UnsafeCell; finalize() does not recurse, so this is the unique
-        // live `&mut` to resolved_path_buf_percent on this thread.
-        let resolved_path_buf_percent: &mut PathBuffer =
-            unsafe { &mut (*module_bufs()).resolved_path_buf_percent };
+        let mut resolved_path_buf_percent = path_buffer_pool::get();
         let len = match bun_url::PercentEncoding::decode_into(
             &mut resolved_path_buf_percent.0,
             &result.path,
@@ -1878,12 +1845,6 @@ impl<'a> ESModule<'a> {
         }
         match &target.data {
             EntryData::String(str) => {
-                let mb = module_bufs();
-                // SAFETY: threadlocal UnsafeCell; the `String` arm does NOT recurse into
-                // resolve_target, so these are the unique live `&mut`s on this thread for
-                // the duration of this arm. Map/Array arms below DO recurse and must not
-                // hold these — that's why acquisition is here, not at fn entry.
-                let resolve_target_buf: &mut PathBuffer = unsafe { &mut (*mb).resolve_target_buf };
                 let str: &[u8] = str;
                 if let Some(log) = self.debug_logs.as_deref_mut() {
                     log.add_note_fmt(format_args!(
@@ -1980,18 +1941,18 @@ impl<'a> ESModule<'a> {
                             // Return the URL resolution of resolvedTarget with every instance of "*" replaced with subpath.
                             let len = replacement_size(str, b"*", subpath);
                             invalid_specifier_if_too_long!(len);
-                            let _ = replace(str, b"*", subpath, &mut resolve_target_buf.0);
-                            let result = &resolve_target_buf.0[0..len];
+                            let mut result = vec![0; len].into_boxed_slice();
+                            let _ = replace(str, b"*", subpath, &mut result);
                             if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
                                     "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                                     bstr::BStr::new(subpath),
                                     bstr::BStr::new(str),
-                                    bstr::BStr::new(result)
+                                    bstr::BStr::new(&result)
                                 ));
                             }
                             return Resolution {
-                                path: Box::<[u8]>::from(result),
+                                path: result,
                                 status: Status::PackageResolve,
                             };
                         } else {
@@ -2000,10 +1961,11 @@ impl<'a> ESModule<'a> {
                             // (e.g. `@myproject/resolver`) that we hand back to
                             // package-resolve. Per the Node.js packages spec these
                             // are URL-like specifiers and must keep forward slashes.
-                            let mut joined = bun_paths::path_buffer_pool::get();
+                            let mut normalized = path_buffer_pool::get();
+                            let mut joined = path_buffer_pool::get();
                             let result = bun_node_path::join_posix_t(
                                 &[str, subpath],
-                                &mut resolve_target_buf.0,
+                                &mut normalized.0,
                                 &mut joined.0,
                             );
                             if let Some(log) = this.debug_logs.as_deref_mut() {
@@ -2067,34 +2029,34 @@ impl<'a> ESModule<'a> {
                     // Return the URL resolution of resolvedTarget with every instance of "*" replaced with subpath.
                     let len = replacement_size(resolved_target, b"*", subpath);
                     invalid_specifier_if_too_long!(len);
-                    let _ = replace(resolved_target, b"*", subpath, &mut resolve_target_buf.0);
-                    let result = &resolve_target_buf.0[0..len];
+                    let mut result = vec![0; len].into_boxed_slice();
+                    let _ = replace(resolved_target, b"*", subpath, &mut result);
                     if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                             bstr::BStr::new(subpath),
                             bstr::BStr::new(resolved_target),
-                            bstr::BStr::new(result)
+                            bstr::BStr::new(&result)
                         ));
                     }
 
-                    if let Some(invalid) = find_invalid_segment(result) {
+                    if let Some(invalid) = find_invalid_segment(&result) {
                         if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The path \"{}\" is invalid because it contains an invalid segment \"{}\"",
-                                bstr::BStr::new(result),
+                                bstr::BStr::new(&result),
                                 bstr::BStr::new(invalid)
                             ));
                         }
                         return Resolution {
-                            path: Box::<[u8]>::from(result),
+                            path: result,
                             status: Status::InvalidModuleSpecifier,
                         };
                     }
 
                     // Wildcard expansion: tag for `probe_target_extensions` (oven-sh/bun#29679, #10001).
                     return Resolution {
-                        path: Box::<[u8]>::from(result),
+                        path: result,
                         status: Status::ExactEndsWithStar,
                     };
                 } else {

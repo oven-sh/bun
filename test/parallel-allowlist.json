@@ -379,7 +379,6 @@
     "internal/build-rust-toolchain-probe.test.ts",
     "internal/harness-max-rss.test.ts",
     "internal/internal-module-blob.test.ts",
-    "internal/linear-fifo.test.ts",
     "internal/macos-cross-config.test.ts",
     "js/bun/archive.test.ts",
     "js/bun/globals.test.js",

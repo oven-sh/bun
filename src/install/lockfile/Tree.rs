@@ -493,7 +493,7 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) resolutions: &'a mut [PackageID],
     pub(crate) dependencies: &'a [Dependency],
     pub(crate) resolution_lists: &'a [DependencyIDSlice],
-    pub(crate) queue: TreeFiller,
+    pub(crate) queue: std::collections::VecDeque<FillItem>,
     pub(crate) log: &'a bun_ast::Log,
     /// `buffers.resolutions` is empty or stale, also through `filter.manager`: read `resolutions`.
     pub(crate) lockfile: &'a Lockfile,
@@ -1580,11 +1580,11 @@ impl Tree {
                     if builder.contested_rows.insert((id, dep_id), ()).is_none()
                         && builder.resolution_lists[pkg_id as usize].len > 0
                     {
-                        builder.queue.write_item(FillItem {
+                        builder.queue.push_back(FillItem {
                             tree_id: id,
                             dependency_id: dep_id,
                             hoist_root_id,
-                        })?;
+                        });
                     }
                 }
                 HoistDependencyResult::Resolve(res_id) => {
@@ -1628,11 +1628,11 @@ impl Tree {
                         builder.shipped_rows.insert((id, dep_id), ());
                     }
                     if builder.resolution_lists[pkg_id as usize].len > 0 {
-                        builder.queue.write_item(FillItem {
+                        builder.queue.push_back(FillItem {
                             tree_id: id,
                             dependency_id: dep_id,
                             hoist_root_id,
-                        })?;
+                        });
                     }
                 }
                 HoistDependencyResult::Rebind(res_id) => {
@@ -1718,12 +1718,12 @@ impl Tree {
                     if pkg_id != invalid_package_id
                         && builder.resolution_lists[pkg_id as usize].len > 0
                     {
-                        builder.queue.write_item(FillItem {
+                        builder.queue.push_back(FillItem {
                             tree_id: id,
                             dependency_id: dep_id,
                             // if it's bundled, start a new hoist root
                             hoist_root_id: if bundled { id } else { hoist_root_id },
-                        })?;
+                        });
                     }
                 }
             }
@@ -2102,7 +2102,7 @@ impl Tree {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// FillItem / TreeFiller
+// FillItem
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
@@ -2114,10 +2114,6 @@ pub struct FillItem {
     /// beyond this tree if they're in a subtree
     pub(crate) hoist_root_id: Id,
 }
-
-// Dynamic, heap-backed ring buffer.
-pub(crate) type TreeFiller =
-    bun_collections::LinearFifo<FillItem, bun_collections::linear_fifo::DynamicBuffer<FillItem>>;
 
 /// Returns every `(peer dependency, package)` pair that some placement of the owner resolves,
 /// nearest folder first.

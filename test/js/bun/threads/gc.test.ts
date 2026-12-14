@@ -6,6 +6,7 @@ const fixture = join(import.meta.dir, "gc-fixture.ts");
 
 const cases = [
   "statistics count the objects of every thread",
+  "statistics count the protected objects of every thread",
   "heap snapshots have the objects of every thread",
   "a thread that waits in its event loop frees its dead objects",
   "threads collect while the main thread waits in its event loop",

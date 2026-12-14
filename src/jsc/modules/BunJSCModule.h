@@ -288,12 +288,17 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
     // HandleSet, so merge those slots into the protected counts.
     TypeCountSet protectedTypeCounts = vm.heap.protectedObjectTypeCounts();
     size_t strongRootCount = 0;
-    for (auto* block = WebCore::clientData(vm)->m_strongRootBlockHead; block; block = block->next()) {
-        block->forEachOccupiedCell([&](JSC::JSCell* cell) {
-            protectedTypeCounts.add(cell->classInfo()->className);
-            ++strongRootCount;
-        });
-    }
+    vm.heap.forEachHeapOfGroup([&](JSC::Heap& heap) {
+        // The VM of a thread that is starting.
+        if (!heap.vm().clientData)
+            return;
+        for (auto* block = WebCore::clientData(heap.vm())->m_strongRootBlockHead; block; block = block->next()) {
+            block->forEachOccupiedCell([&](JSC::JSCell* cell) {
+                protectedTypeCounts.add(cell->classInfo()->className);
+                ++strongRootCount;
+            });
+        }
+    });
     JSValue protectedCounts = createdSortedTypeCounts(WTF::move(protectedTypeCounts));
 
     JSObject* object = constructEmptyObject(globalObject);

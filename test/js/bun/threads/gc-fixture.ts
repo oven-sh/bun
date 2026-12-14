@@ -47,6 +47,23 @@ const cases: Record<string, () => unknown> = {
     }
   },
 
+  async "statistics count the protected objects of every thread"() {
+    const before = heapStats().protectedObjectCount;
+    const state = { step: "new" };
+    const thread = new Thread(() => {
+      const timers = Array.from({ length: 500 }, () => setTimeout(() => {}, 1e6));
+      Atomics.store(state, "step", "armed");
+      while (Atomics.load(state, "step") !== "counted");
+      for (const timer of timers) clearTimeout(timer);
+    });
+    while (Atomics.load(state, "step") !== "armed");
+    const { protectedObjectCount, protectedObjectTypeCounts } = heapStats();
+    Atomics.store(state, "step", "counted");
+    await thread.asyncJoin();
+    assert.equal(protectedObjectTypeCounts.Timeout, 500);
+    assert(protectedObjectCount >= before + 500);
+  },
+
   "heap snapshots have the objects of every thread"() {
     const kept = inParallel(3, () => Array.from({ length: 100 }, () => new Kept())).flat();
     const count = () => {

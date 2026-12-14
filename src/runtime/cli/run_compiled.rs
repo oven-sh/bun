@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -149,7 +150,7 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         if shares_process {
             let replaced = &mut aot.replaced_by_tests.builtins;
             replaced.extend(bun_aot::builtins::lists_laid_anew_between_test_files());
-            replaced.sort_unstable();
+            replaced.sort_numbers();
             replaced.dedup();
         }
     }
@@ -167,9 +168,8 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         })));
     }
 
-    let mut said_before_the_build = bun_ast::Log::init();
-    // SAFETY: nothing else borrows the log in front of the build.
-    unsafe { ctx.log_mut() }.append_to(&mut said_before_the_build);
+    let said_before_the_build = bun_ast::Log::init();
+    ctx.log.append_to(&said_before_the_build);
 
     let mut entry_points = entry_points;
     if has_globals_of_vitest {
@@ -192,30 +192,27 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
     let outcome = match compile_from_context(&mut *ctx, product) {
         Err(error) => {
             print_log(&said_before_the_build);
-            print_log(ctx.log_ref());
+            print_log(ctx.log);
             Output::err_generic("{}", (BStr::new(error.name()),));
             exit_or_wait_for_change(watched)
         }
         Ok(Err(failure)) => {
-            // SAFETY: nothing else borrows the log behind a build.
-            let log = unsafe { ctx.log_mut() };
-            if !log.has_errors() {
-                log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
+            if !ctx.log.has_errors() {
+                ctx.log
+                    .add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
             }
             let target = &ctx.bundler_options.compile_target;
             print_log(&said_before_the_build);
-            print_failure(ctx.log_ref(), RequestOrigin::BuildFlag, target, &failure);
+            print_failure(ctx.log, RequestOrigin::BuildFlag, target, &failure);
             exit_or_wait_for_change(watched)
         }
         Ok(Ok(outcome)) => outcome,
     };
     // A program forked this process, and what goes to its stderr is the program's to read. One that reads nothing would leave it waiting in write().
     if env_var::NODE_CHANNEL_FD.get().is_some() {
-        // SAFETY: nothing else borrows the log behind a build.
-        let messages = &mut unsafe { ctx.log_mut() }.msgs;
-        messages.retain(|message| message.kind == bun_ast::Kind::Err);
+        (ctx.log.msgs).with_taken(|msgs| msgs.retain(|message| message.kind == bun_ast::Kind::Err));
     }
-    print_log(ctx.log_ref());
+    print_log(ctx.log);
     // A run from the sources has no image to say which names the files add to built-in objects.
     #[cfg(unix)]
     let program = outcome.unnamed_file.map(Program::Written);
@@ -229,12 +226,12 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         .then(|| write_check_result(watched, names_added));
     let handover = match program {
         Some(_) => Handover {
-            flag: GRAPH_FLAG,
+            flag: HandoverFlag::Graph,
             program,
             bytes_after: check_result.as_deref().unwrap_or_default(),
         },
         None => Handover {
-            flag: CHECKED_FLAG,
+            flag: HandoverFlag::Checked,
             program: check_result.as_deref().map(Program::Bytes),
             bytes_after: &[],
         },
@@ -256,14 +253,12 @@ fn log_what_is_handed_over(ctx: &ContextData, test_file_count: usize, handover: 
     {
         return;
     }
-    if handover.flag == GRAPH_FLAG {
-        bun_core::print_errorln!(
-            "AOT test run | one program | test files {}",
-            test_file_count
-        );
-    }
     match handover.flag {
-        GRAPH_FLAG => {
+        HandoverFlag::Graph => {
+            bun_core::print_errorln!(
+                "AOT test run | one program | test files {}",
+                test_file_count
+            );
             let (length, hash) = handover.program.map_or((0, 0), Program::length_and_hash);
             bun_core::print_errorln!(
                 "AOT test run | the program | test files compiled {} | {} bytes | hash {:016x}",
@@ -272,7 +267,7 @@ fn log_what_is_handed_over(ctx: &ContextData, test_file_count: usize, handover: 
                 hash,
             )
         }
-        _ => bun_core::print_errorln!("AOT test run | no program"),
+        HandoverFlag::Checked => bun_core::print_errorln!("AOT test run | no program"),
     }
 }
 
@@ -350,20 +345,16 @@ pub(crate) fn log_account_of_process(who: core::fmt::Arguments<'_>) {
     #[cfg(unix)]
     if env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
         let usage_of = |who: libc::c_int| {
-            let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-            // SAFETY: all zeroes is a valid `rusage`, and the kernel writes one.
-            unsafe {
-                libc::getrusage(who, usage.as_mut_ptr());
-                usage.assume_init()
-            }
+            let mut usage: libc::rusage = bun_core::ffi::zeroed();
+            bun_sys::c::getrusage(who, &mut usage);
+            usage
         };
         let (own, children) = (usage_of(libc::RUSAGE_SELF), usage_of(libc::RUSAGE_CHILDREN));
         let mut main_thread = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the kernel writes the time into it.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut main_thread) };
+        bun_core::ffi::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut main_thread);
         let ms = |time: libc::timeval| time.tv_sec as i64 * 1000 + time.tv_usec as i64 / 1000;
         bun_core::print_errorln!(
             "AOT account | {} | wall {} ms | user {} ms | system {} ms | main thread {} ms | waited for: user {} ms | system {} ms | minor faults {} | major faults {} | switches of its own will {} | against it {} | peak {} MB",
@@ -430,15 +421,15 @@ impl WatcherContext for RestartOnChange {
         }
         Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(CLEARS_TERMINAL.load(Ordering::Relaxed), false);
+            bun_core::reload_process(
+                CLEARS_TERMINAL.load(Ordering::Relaxed),
+                bun_core::OnReloadFailure::Exit,
+            );
         });
     }
 
     fn on_error(&mut self, error: bun_sys::Error) {
-        Output::err_generic(
-            "--watch could not watch the files of the program: {}",
-            (&error,),
-        );
+        Output::err_generic("--watch could not watch the program's files: {}", (&error,));
         Global::exit(1)
     }
 }
@@ -518,7 +509,7 @@ fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u
     let mut paths = watched.map_or_else(Vec::new, |watched| {
         core::mem::take(&mut *watched.paths.lock())
     });
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup();
     let mut result = Vec::new();
     for path in paths {
@@ -569,21 +560,35 @@ impl Program<'_> {
 
 #[derive(Copy, Clone)]
 struct Handover<'a> {
-    flag: &'static [u8],
+    flag: HandoverFlag,
     program: Option<Program<'a>>,
     /// The check result after a graph.
     bytes_after: &'a [u8],
 }
 
-const GRAPH_FLAG: &[u8] = b"--aot-graph-fd=";
-const CHECKED_FLAG: &[u8] = b"--aot-checked=";
+/// The flag that tells the second process what its descriptor holds.
+#[derive(Copy, Clone)]
+enum HandoverFlag {
+    Graph,
+    Checked,
+}
+
+impl HandoverFlag {
+    fn prefix(self) -> &'static [u8] {
+        match self {
+            HandoverFlag::Graph => b"--aot-graph-fd=",
+            HandoverFlag::Checked => b"--aot-checked=",
+        }
+    }
+}
+
 const NO_DESCRIPTOR: &[u8] = b"-";
 
 #[cold]
 #[inline(never)]
 pub(crate) fn print_failure_and_exit(ctx: &ContextData, failure: &CompileFailure) -> ! {
     exit_with_failure(
-        ctx.log_ref(),
+        ctx.log,
         RequestOrigin::BuildFlag,
         &ctx.bundler_options.compile_target,
         failure,
@@ -842,8 +847,11 @@ fn start_second_process(
     let descriptor_text = descriptor_text
         .as_ref()
         .map_or(NO_DESCRIPTOR, String::as_bytes);
-    let arguments =
-        second_process_arguments(typed, own_count, &[handover.flag, descriptor_text].concat());
+    let arguments = second_process_arguments(
+        typed,
+        own_count,
+        &[handover.flag.prefix(), descriptor_text].concat(),
+    );
     let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
     if let Some(Err(error)) =
         original_cwd.map(|directory| bun_sys::chdir(&ZBox::from_bytes(directory)))
@@ -857,31 +865,15 @@ fn start_second_process(
     Global::exit(1)
 }
 
-/// `block` is what a parent process hands to the C runtime of its child: a count, then a byte of flags for each
-/// descriptor, then a handle for each. The answer starts at descriptor 3.
-#[cfg(any(windows, test))]
-fn list_open_extra_descriptors(block: &[u8]) -> Vec<bool> {
-    const IS_OPEN: u8 = 1;
-    const MOST_THAT_LIBUV_HANDS_ON: usize = 255;
-    let Some((count, rest)) = block.split_first_chunk::<4>() else {
-        return Vec::new();
-    };
-    let count = (u32::from_ne_bytes(*count) as usize)
-        .min(rest.len() / (1 + size_of::<usize>()))
-        .min(MOST_THAT_LIBUV_HANDS_ON);
-    let flags_from_3_up = rest[..count].iter().skip(3);
-    flags_from_3_up
-        .map(|flags| (flags & IS_OPEN) != 0)
-        .collect()
-}
-
+/// Whether each inherited descriptor is open, starting at descriptor 3.
 #[cfg(windows)]
 fn list_inherited_extra_descriptors() -> Box<[bool]> {
-    let is_still_open = |index: usize| Fd::from_uv(3 + index as i32).native() as isize > 0;
-    list_open_extra_descriptors(bun_sys::windows::inherited_descriptors())
-        .into_iter()
-        .enumerate()
-        .map(|(index, was_open)| was_open && is_still_open(index))
+    use bun_sys::windows_format::crt_descriptors::{MAX_COUNT, open_states};
+    let initial_states = open_states(bun_sys::windows::inherited_descriptors()).take(MAX_COUNT);
+    (0..)
+        .zip(initial_states)
+        .skip(3)
+        .map(|(fd, was_open)| was_open && Fd::from_crt(fd).native() as isize > 0)
         .collect()
 }
 
@@ -926,12 +918,6 @@ fn run_second_process(arguments: Vec<Vec<u8>>, original_cwd: Option<&[u8]>) -> u
         stderr: sync::SyncStdio::Inherit,
         stdout: sync::SyncStdio::Inherit,
         stdin: sync::SyncStdio::Inherit,
-        windows: crate::api::bun_process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
         inherited_extra_fds: list_inherited_extra_descriptors(),
         ..Default::default()
     });
@@ -966,8 +952,11 @@ fn start_second_process(
     original_cwd: Option<&[u8]>,
 ) -> ! {
     let Some(Program::Bytes(bytes)) = handover.program else {
-        let arguments =
-            second_process_arguments(typed, own_count, &[handover.flag, NO_DESCRIPTOR].concat());
+        let arguments = second_process_arguments(
+            typed,
+            own_count,
+            &[handover.flag.prefix(), NO_DESCRIPTOR].concat(),
+        );
         Output::flush();
         Global::exit(run_second_process(arguments, original_cwd))
     };
@@ -979,7 +968,7 @@ fn start_second_process(
     let arguments = second_process_arguments(
         typed,
         own_count,
-        &[handover.flag, descriptor_text.as_bytes()].concat(),
+        &[handover.flag.prefix(), descriptor_text.as_bytes()].concat(),
     );
     Output::flush();
     let exit_code = run_second_process(arguments, original_cwd);
@@ -1006,7 +995,7 @@ fn parse_descriptor(text: &[u8]) -> Option<Fd> {
 #[cold]
 #[inline(never)]
 pub(crate) fn use_graph_descriptor(text: &[u8]) {
-    if Graph::get().is_some() {
+    if Graph::get_ref().is_some() {
         return;
     }
     let Some(descriptor) = parse_descriptor(text) else {
@@ -1095,7 +1084,7 @@ pub(crate) const PROGRAM_FILE_FLAG: &[u8] = b"--aot-program-file=";
 #[cfg(not(bun_locked_environment))]
 #[cold]
 #[inline(never)]
-pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<*mut Graph>> {
+pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'static Graph>> {
     use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable};
 
     if bun_core::getenv_z(bun_core::zstr!("BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING")).is_none() {
@@ -1171,11 +1160,11 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<*mut Gr
     Ok(graph)
 }
 
-pub(crate) fn graph() -> Option<&'static dyn bun_resolver::StandaloneModuleGraph> {
+pub(crate) fn graph() -> Option<&'static Graph> {
     if !runs_compiled_code() {
         return None;
     }
-    Some(Graph::get_ref()?)
+    Graph::get_ref()
 }
 
 /// The compiled program, to pass on to the workers of `bun test --parallel`.
@@ -1192,7 +1181,7 @@ pub(crate) fn graph_flag_of_test_worker() -> Option<Vec<u8>> {
         // After stdio and the channel to the coordinator.
         false => 4,
     };
-    Some([GRAPH_FLAG, number.to_string().as_bytes()].concat())
+    Some([HandoverFlag::Graph.prefix(), number.to_string().as_bytes()].concat())
 }
 
 #[inline]
@@ -1212,7 +1201,9 @@ pub(crate) fn test_files_share_global(ctx: &ContextData) -> bool {
 pub(crate) fn use_check_result(text: &[u8]) {
     IS_CHECKED.store(true, Ordering::Relaxed);
     bun_core::replace_restart_arguments(|argument| {
-        argument.starts_with(CHECKED_FLAG).then_some(&b"--aot"[..])
+        argument
+            .starts_with(HandoverFlag::Checked.prefix())
+            .then_some(&b"--aot"[..])
     });
     if text == NO_DESCRIPTOR {
         return;
@@ -1322,17 +1313,19 @@ pub(crate) extern "C" fn Bun__AOT__runsTestFilesAgain() -> bool {
 pub(crate) extern "C" fn Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(
     global: &bun_jsc::JSGlobalObject,
 ) -> bool {
-    let Some(file) = crate::test_runner::bun_test::clone_active_strong() else {
+    if crate::test_runner::jest::Jest::runner().is_none() {
         return false;
-    };
-    file.is_loading.get()
-        && global
-            .bun_vm()
-            .pending_internal_promise()
-            .is_some_and(|load| {
-                bun_jsc::JSInternalPromise::opaque_mut(load).status()
-                    != bun_jsc::js_promise::Status::Pending
-            })
+    }
+    bun_removable_features::removable_body_behind_value!(Test, {
+        let Some(file) = crate::test_runner::bun_test::clone_active_strong() else {
+            return false;
+        };
+        file.is_loading.get()
+            && global
+                .bun_vm()
+                .pending_internal_promise()
+                .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
+    })
 }
 
 /// BunCompiledModules.cpp. Immediates that were set have yet to run.
@@ -1478,7 +1471,7 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
             place.rsplitn(3, |&byte| byte == b':').nth(2)
         })
         .collect();
-    askers.sort_unstable();
+    askers.shared_sort();
     askers.dedup();
     if askers.is_empty() {
         return Vec::new();
@@ -1641,7 +1634,7 @@ fn add_to_environment(map: &bun_dotenv::Map) {
 pub(crate) fn print_build_id_and_exit() -> ! {
     let Some(id) = bun_crash_handler::build_id::build_id() else {
         Output::err_generic(
-            "--aot-build-id: this executable holds no compiled program",
+            "--aot-build-id: this executable contains no compiled program",
             (),
         );
         Global::exit(1)
@@ -1673,21 +1666,21 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
             Global::exit(0)
         }
         DecodedReport::NoCompiledFrames => Output::err_generic(
-            "--aot-decode-crash-report: that report has no frames from this executable's compiled code",
+            "--aot-decode-crash-report: the report has no stack frames from this executable's compiled code",
             (),
         ),
         DecodedReport::OtherBuild {
             of_report: Some(of_report),
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report is from the build whose ID starts with {}. The ID of this executable starts with {}. Only the build that crashed can read its report",
+            "--aot-decode-crash-report: the report is from the build whose ID starts with {}, but this executable's build ID starts with {}. Only the build that crashed can decode its report",
             (BStr::new(&of_report), BStr::new(&of_executable)),
         ),
         DecodedReport::OtherBuild {
             of_report: None,
             of_executable,
         } => Output::err_generic(
-            "--aot-decode-crash-report: that report names no build, so it is not from this executable, whose build ID starts with {}",
+            "--aot-decode-crash-report: the report has no build ID, so it isn't from this executable, whose build ID starts with {}",
             (BStr::new(&of_executable),),
         ),
     }

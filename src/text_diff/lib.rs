@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use bits::{Bits, Level, Pass, STRIP};
+use bun_core::bytes_at;
 use bun_core::strings::{
     count_char, index_of, index_of_char_usize as index_of_char, last_index_of_char,
 };
@@ -198,8 +199,7 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap())
-                ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, i)) ^ u64::from_le_bytes(bytes_at(b, i));
             if x != 0 {
                 return i + (x.trailing_zeros() / 8) as usize;
             }
@@ -219,8 +219,8 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[n - i - 8..n - i].try_into().unwrap())
-                ^ u64::from_le_bytes(b[n - i - 8..n - i].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, n - i - 8))
+                ^ u64::from_le_bytes(bytes_at(b, n - i - 8));
             if x != 0 {
                 return i + (x.leading_zeros() / 8) as usize;
             }
@@ -1447,20 +1447,31 @@ fn push_trimmed<T: Elem>(a: &[T], b: &[T], mut h: Hunk, out: &mut Vec<Hunk>) {
 // ───────────────────────────── line mode ─────────────────────────────
 
 /// Open-addressing table from line content to dense id. A slot is the top 32 bits
-/// of the hash plus the id, and candidates are confirmed by comparing bytes.
-struct Interner<'a> {
+/// of the hash plus the id, and candidates are confirmed by comparing the lines.
+struct Interner<K> {
     slots: Vec<(u32, u32)>,
     mask: usize,
-    lines: Vec<&'a [u8]>,
+    lines: Vec<K>,
     /// The lines, with their hashes, whose first `PROBES` slots were taken by others. Slots are never freed, so a
     /// later search for such a line ends up here too.
-    overflow: BTreeMap<(u64, &'a [u8]), u32>,
+    overflow: BTreeMap<(u64, K), u32>,
+}
+
+trait Key: Copy + Ord {
+    fn hash(self) -> u64;
+}
+
+impl Key for &[u8] {
+    #[inline(always)]
+    fn hash(self) -> u64 {
+        hash_bytes(self)
+    }
 }
 
 const EMPTY: u32 = u32::MAX;
 const PROBES: usize = 64;
 
-impl<'a> Interner<'a> {
+impl<K: Key> Interner<K> {
     fn with_capacity(lines: usize) -> Self {
         let cap = (lines * 2).max(16).next_power_of_two();
         Self {
@@ -1472,8 +1483,8 @@ impl<'a> Interner<'a> {
     }
 
     #[inline]
-    fn intern(&mut self, line: &'a [u8]) -> u32 {
-        let h = hash_bytes(line);
+    fn intern(&mut self, line: K) -> u32 {
+        let h = line.hash();
         let tag = (h >> 32) as u32;
         let mut i = h as usize & self.mask;
         for _ in 0..PROBES {
@@ -1496,7 +1507,7 @@ impl<'a> Interner<'a> {
     }
 
     #[cold]
-    fn intern_in_overflow(&mut self, hash: u64, line: &'a [u8]) -> u32 {
+    fn intern_in_overflow(&mut self, hash: u64, line: K) -> u32 {
         *self.overflow.entry((hash, line)).or_insert_with(|| {
             self.lines.push(line);
             self.lines.len() as u32 - 1
@@ -1505,7 +1516,7 @@ impl<'a> Interner<'a> {
 
     /// The next id, for a line that is new and that the caller finds again by itself.
     #[inline]
-    fn push_new(&mut self, line: &'a [u8]) -> u32 {
+    fn push_new(&mut self, line: K) -> u32 {
         self.lines.push(line);
         self.lines.len() as u32 - 1
     }
@@ -1519,8 +1530,8 @@ impl<'a> Interner<'a> {
         *self = grown;
     }
 
-    fn find(&self, line: &[u8]) -> Option<u32> {
-        let h = hash_bytes(line);
+    fn find(&self, line: K) -> Option<u32> {
+        let h = line.hash();
         let tag = (h >> 32) as u32;
         let mut i = h as usize & self.mask;
         for _ in 0..PROBES {
@@ -1542,7 +1553,7 @@ impl<'a> Interner<'a> {
 fn tokenize<'a>(
     text: &'a [u8],
     base: usize,
-    interner: &mut Interner<'a>,
+    interner: &mut Interner<&'a [u8]>,
     ids: &mut Vec<u32>,
     offs: &mut Vec<u32>,
 ) {
@@ -1931,9 +1942,8 @@ impl CharDiff {
         };
         if ma.is_empty() || mb.is_empty() {
             hunks.push(whole);
-        } else if let Some((long_is_a, at)) = contains(ma, mb) {
+        } else if let Some((ga, gb)) = contains(ma, mb) {
             // The shorter side appears verbatim inside the longer one.
-            let (ga, gb) = if long_is_a { (at, 0) } else { (0, at) };
             let common = ma.len().min(mb.len());
             push_nonempty(
                 hunks,
@@ -1990,12 +2000,12 @@ fn push_nonempty(hunks: &mut Vec<Hunk>, h: Hunk) {
     }
 }
 
-/// If the shorter of `a`/`b` occurs inside the longer: (longer is a, offset).
-fn contains(a: &[u8], b: &[u8]) -> Option<(bool, usize)> {
+/// If the shorter of `a`/`b` occurs inside the longer: where it starts in `a` and in `b`.
+fn contains(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
     if a.len() >= b.len() {
-        index_of_by_start(a, b).map(|i| (true, i))
+        index_of_by_start(a, b).map(|i| (i, 0))
     } else {
-        index_of_by_start(b, a).map(|i| (false, i))
+        index_of_by_start(b, a).map(|i| (0, i))
     }
 }
 
@@ -3103,7 +3113,7 @@ mod tests {
     #[test]
     fn interner_finds_lines_that_got_no_slot() {
         let count = 2 * PROBES;
-        let mask = Interner::with_capacity(count).mask;
+        let mask = Interner::<&[u8]>::with_capacity(count).mask;
         let lines: Vec<String> = (0..)
             .map(|i| format!("{i}\n"))
             .filter(|line| hash_bytes(line.as_bytes()) as usize & mask == 0)

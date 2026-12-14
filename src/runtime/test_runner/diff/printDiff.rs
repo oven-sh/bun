@@ -343,13 +343,7 @@ impl<'c, W: Write> Printer<'c, W> {
             .any(|s| matches!(s, Segment::Skipped { .. }));
         let mut was_skipped = has_skipped;
         for (i, seg) in segments.iter().enumerate() {
-            if let Segment::Skipped { lines } = *seg {
-                was_skipped = true;
-                removed_line_number += lines;
-                inserted_line_number += lines;
-                continue;
-            }
-            if was_skipped {
+            if was_skipped && !matches!(seg, Segment::Skipped { .. }) {
                 was_skipped = false;
                 let (mut original, mut changed) = (0, 0);
                 for seg in &segments[i..] {
@@ -401,7 +395,11 @@ impl<'c, W: Write> Printer<'c, W> {
                     removed_diff_lines += removed_lines;
                     inserted_diff_lines += inserted_lines;
                 }
-                Segment::Skipped { .. } => unreachable!(),
+                Segment::Skipped { lines } => {
+                    was_skipped = true;
+                    removed_line_number += lines;
+                    inserted_line_number += lines;
+                }
             }
         }
         self.end_row();

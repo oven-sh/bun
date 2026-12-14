@@ -351,14 +351,9 @@ impl Diagnostic {
 
 #[derive(Clone, Copy)]
 pub struct Help {
-    /// The description text exactly as written in the param spec — may still
-    /// contain `<tag>` colour markup. Source for the ANSI form built lazily
-    /// by [`pretty_help_desc`] on the `bun --help` colour path.
+    /// The description, with its `<tag>` markup as ANSI escapes.
     pub msg: &'static [u8],
-    /// `msg` with `<tag>` colour markup stripped — the non-TTY / piped help form.
-    /// Precomputed at compile time by `parse_param!` (the strip is the only
-    /// transform that needs to be ready without a TTY); the ANSI-coloured form is
-    /// derived from `msg` on demand instead of being baked into rodata.
+    /// The description without colour.
     pub msg_plain: &'static [u8],
     pub value: &'static [u8],
 }
@@ -452,25 +447,11 @@ fn get_help_simple(param: &Param<Help>) -> &'static [u8] {
     param.id.msg
 }
 
-/// The param description with `<tag>` colour markup resolved — ANSI escapes when
-/// stdout is a colour-capable TTY, stripped otherwise.
-///
-/// The tag-stripped form ([`Help::msg_plain`]) is precomputed in rodata; the
-/// ANSI form is *not* — it is rewritten from [`Help::msg`] here, only when colour
-/// output is actually requested. That `<tag>`→ANSI rewrite only ever runs on
-/// `bun --help` / `bun run --help`; `--print` and ordinary runs never reach this
-/// path, so they pay neither the per-invocation reparse nor the extra rodata a
-/// baked-in `msg_ansi` array would cost on every flag and subcommand. (The
-/// colour case is rare enough that doing the rewrite
-/// lazily at runtime is the better trade for binary size.)
-#[cold]
-#[inline(never)]
-#[allow(clippy::disallowed_methods)] // template is a runtime help-string parameter
-fn pretty_help_desc(param: &Param<Help>) -> std::borrow::Cow<'static, [u8]> {
+fn pretty_help_desc(param: &Param<Help>) -> &'static [u8] {
     if Output::enable_ansi_colors_stdout() {
-        std::borrow::Cow::Owned(bun_core::output::pretty_fmt_runtime(param.id.msg, true))
+        param.id.msg
     } else {
-        std::borrow::Cow::Borrowed(param.id.msg_plain)
+        param.id.msg_plain
     }
 }
 
@@ -659,14 +640,11 @@ pub fn simple_help(params: &[Param<Help>]) {
         let spaces_after = vec![b' '; num_spaces_after];
 
         simple_print_param(param).expect("unreachable");
-        // `pretty_help_desc` resolves the `<tag>` markup
-        // (ANSI on a colour TTY, stripped otherwise) so `--help` output is
-        // tag-clean regardless of which helper a command uses.
         let desc = pretty_help_desc(param);
         bun_core::pretty!(
             "  {}  {}",
             bstr::BStr::new(&spaces_after),
-            bstr::BStr::new(desc.as_ref()),
+            bstr::BStr::new(desc),
         );
     }
 }
@@ -695,13 +673,11 @@ pub fn simple_help_bun_top_level(params: &[Param<Help>]) {
                 let total_len = param_display_width(param);
                 let num_spaces_after = MAX_SPACING - total_len;
 
-                // `pretty_help_desc`
-                // resolves the markup (ANSI on a colour TTY, stripped otherwise).
                 let desc = pretty_help_desc(param);
                 bun_core::pretty!(
                     "{}{}",
                     bstr::BStr::new(&SPACE_BUF[0..num_spaces_after]),
-                    bstr::BStr::new(desc.as_ref()),
+                    bstr::BStr::new(desc),
                 );
             }
         }

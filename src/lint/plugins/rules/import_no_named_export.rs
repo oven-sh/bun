@@ -27,7 +27,7 @@ impl Rule for NoNamedExport {
             None => language.source_type == SourceType::Module,
         };
         // oxlint doesn't check the source type.
-        (language.is_oxlint || is_module).then_some(())
+        (language.is_oxlint() || is_module).then_some(())
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {

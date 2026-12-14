@@ -89,7 +89,7 @@ pub struct PackageJSON {
     /// The `PackageJSON` itself is the owner so the bytes free if it ever drops.
     /// (This owner field keeps that erased borrow, and the map values above, alive.)
     pub(crate) source_contents: Box<[u8]>,
-    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape>>,
+    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
     pub(crate) main_fields: MainFieldMap,
     pub module_type: ModuleType,
     pub version: Box<[u8]>,
@@ -285,7 +285,7 @@ impl SideEffects {
 impl PackageJSON {
     pub fn parse_macros_json(
         macros: js_ast::Expr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json_source: &bun_ast::Source,
     ) -> MacroMap {
         let mut macro_map = MacroMap::default();
@@ -375,11 +375,7 @@ impl PackageJSON {
         let include_scripts = include_scripts_ == IncludeScripts::IncludeScripts;
 
         let r_fs = fs::FileSystem::get();
-        // SAFETY: PORT (Stacked Borrows) — `r.log()` returns a RAW `*mut` (see
-        // the `Resolver::log()` note), and no other `&mut *r.log` retag occurs
-        // while this one is live in this function. Caller upholds the
-        // single-thread `Resolver` aliasing contract.
-        let r_log: &mut bun_ast::Log = unsafe { &mut *r.log() };
+        let r_log = r.log;
 
         let package_json_path_ =
             Path::resolve(&[r_fs.top_level_dir(), input_path, b"package.json"]);
@@ -404,7 +400,7 @@ impl PackageJSON {
         // (allocator dropped — global mimalloc)
 
         let entry_contents: Box<[u8]> =
-            match (r.caches.fs).read_file_and_close(package_json_path, dirname_fd) {
+            match crate::cache::Fs::read_file_and_close(package_json_path, dirname_fd) {
                 Ok(contents) => contents.into_boxed_slice(),
                 Err(err) => {
                     if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {
@@ -775,7 +771,7 @@ impl PackageJSON {
                                 &package_json.version,
                                 DependencyVersionTag::Npm,
                                 &sliced,
-                                Some(&mut *r_log),
+                                Some(r_log),
                             ) {
                                 if dependency_version.is_exact_npm() {
                                     if let Some(resolved) = pm.lockfile_resolve(
@@ -904,7 +900,7 @@ impl PackageJSON {
                                         name_hash,
                                         version_str,
                                         &sliced_str,
-                                        Some(&mut *r_log),
+                                        Some(r_log),
                                         !strings::contains(package_json_path, NODE_MODULES_NEEDLE),
                                     ) {
                                         let dependency = Dependency {
@@ -1050,7 +1046,7 @@ impl ExportsMap {
 
     pub(crate) fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json: js_ast::Expr,
     ) -> Option<ExportsMap> {
         let mut visitor = Visitor {
@@ -1071,7 +1067,7 @@ impl ExportsMap {
 
 pub(crate) struct Visitor<'a> {
     pub(crate) source: &'a bun_ast::Source<'a>,
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     stack_check: StackCheck,
 }
 
@@ -1083,7 +1079,7 @@ impl<'a> Visitor<'a> {
                 data: EntryData::Null,
             },
             js_ast::ExprData::EString(str) => {
-                debug_assert!(!str.is_utf16);
+                debug_assert!(!str.is_utf16());
                 Entry {
                     data: EntryData::String(Box::from(str.data.slice())),
                 }
@@ -1583,6 +1579,15 @@ fn module_bufs() -> *mut ModuleBufs {
     })
 }
 
+/// The field of `package.json` whose map is being resolved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubpathField {
+    /// `"exports"`
+    Exports,
+    /// `"imports"`
+    Imports,
+}
+
 impl<'a> ESModule<'a> {
     pub(crate) fn resolve(
         &mut self,
@@ -1602,7 +1607,7 @@ impl<'a> ESModule<'a> {
             };
         }
 
-        let result = self.resolve_imports_exports(specifier, imports, true, b"/");
+        let result = self.resolve_imports_exports(specifier, imports, SubpathField::Imports, b"/");
 
         match result.status {
             Status::Undefined | Status::Null => Resolution {
@@ -1704,14 +1709,20 @@ impl<'a> ESModule<'a> {
 
             if let Some(main_export) = main_export {
                 if !matches!(main_export.data, EntryData::Null) {
-                    let result = self.resolve_target::<false>(package_url, main_export, b"", false);
+                    let result = self.resolve_target::<false>(
+                        package_url,
+                        main_export,
+                        b"",
+                        SubpathField::Exports,
+                    );
                     if result.status != Status::Null && result.status != Status::Undefined {
                         return result;
                     }
                 }
             }
         } else if matches!(exports.data, EntryData::Map(_)) && exports.keys_start_with_dot() {
-            let result = self.resolve_imports_exports(subpath, exports, false, package_url);
+            let result =
+                self.resolve_imports_exports(subpath, exports, SubpathField::Exports, package_url);
             if result.status != Status::Null && result.status != Status::Undefined {
                 return result;
             }
@@ -1741,7 +1752,7 @@ impl<'a> ESModule<'a> {
         &mut self,
         match_key: &[u8],
         match_obj: &Entry,
-        is_imports: bool,
+        field: SubpathField,
         package_url: &[u8],
     ) -> Resolution {
         if let Some(logs) = self.debug_logs.as_deref_mut() {
@@ -1758,7 +1769,7 @@ impl<'a> ESModule<'a> {
                     log.add_note_fmt(format_args!("Found \"{}\"", bstr::BStr::new(match_key)));
                 }
 
-                return self.resolve_target::<false>(package_url, target, b"", is_imports);
+                return self.resolve_target::<false>(package_url, target, b"", field);
             }
         }
 
@@ -1798,7 +1809,7 @@ impl<'a> ESModule<'a> {
                                 package_url,
                                 target,
                                 subpath,
-                                is_imports,
+                                field,
                             );
                         }
                     }
@@ -1816,7 +1827,7 @@ impl<'a> ESModule<'a> {
                             ));
                         }
                         let mut result =
-                            self.resolve_target::<false>(package_url, target, subpath, is_imports);
+                            self.resolve_target::<false>(package_url, target, subpath, field);
                         if result.status == Status::Exact
                             || result.status == Status::ExactEndsWithStar
                         {
@@ -1854,7 +1865,7 @@ impl<'a> ESModule<'a> {
         package_url: &[u8],
         target: &Entry,
         subpath: &[u8],
-        internal: bool,
+        field: SubpathField,
     ) -> Resolution {
         if !self.stack_check.is_safe_to_recurse() {
             if let Some(logs) = self.debug_logs.as_deref_mut() {
@@ -1961,7 +1972,7 @@ impl<'a> ESModule<'a> {
                         ));
                     }
 
-                    if internal
+                    if field == SubpathField::Imports
                         && !strings::has_prefix(str, b"../")
                         && !strings::has_prefix(str, b"/")
                     {
@@ -1973,7 +1984,7 @@ impl<'a> ESModule<'a> {
                             let result = &resolve_target_buf.0[0..len];
                             if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
-                                    "Subsituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
+                                    "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                                     bstr::BStr::new(subpath),
                                     bstr::BStr::new(str),
                                     bstr::BStr::new(result)
@@ -2118,7 +2129,7 @@ impl<'a> ESModule<'a> {
                             package_url,
                             &entry.value,
                             subpath,
-                            internal,
+                            field,
                         );
                         if result.status.is_undefined() {
                             continue;
@@ -2163,12 +2174,8 @@ impl<'a> ESModule<'a> {
 
                 for target_value in array.iter() {
                     // Let resolved be the result, continuing the loop on any Invalid Package Target error.
-                    let result = self.resolve_target::<PATTERN>(
-                        package_url,
-                        target_value,
-                        subpath,
-                        internal,
-                    );
+                    let result =
+                        self.resolve_target::<PATTERN>(package_url, target_value, subpath, field);
                     if result.status == Status::InvalidPackageTarget
                         || result.status == Status::Null
                     {

@@ -8,7 +8,7 @@ use crate::options::{FormatOptions, HtmlRoot, JavaScriptParser};
 use bun_lint::ast::{Expr, File};
 use bun_lint::span::{Span, Spanned};
 use rustc_hash::FxHashMap;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// True if Prettier parses the code with a parser that has no `ChainExpression` around an optional chain. That's Babel,
 /// which parses JavaScript and every expression in HTML (even TypeScript ones), or `angular-estree-parser`. Prettier's
@@ -36,6 +36,8 @@ pub(crate) struct JsFormatContext<'a> {
     cached_elements: FxHashMap<Span, FormatElement>,
     /// With `quoteProps: "consistent"`, one entry per enclosing object: true if its properties are quoted.
     quote_needed_stack: Vec<bool>,
+    /// The same for each long pattern.
+    pub(crate) quote_needed_in_patterns: RefCell<FxHashMap<Span, bool>>,
     /// See `utils/tailwindcss.rs`. The last one is active.
     tailwind_contexts: Vec<TailwindContext>,
     /// See `Formatter::is_quiet`.
@@ -85,6 +87,7 @@ impl<'a> JsFormatContext<'a> {
             skip_trailing_comments: false,
             cached_elements: FxHashMap::default(),
             quote_needed_stack: Vec::new(),
+            quote_needed_in_patterns: RefCell::default(),
             tailwind_contexts: plugin_context.into_iter().collect(),
             is_quiet: false,
             cursor: CursorRegion::NONE,
@@ -184,7 +187,7 @@ impl<'a> JsFormatContext<'a> {
     /// previous value, if there is a context.
     #[inline]
     pub(crate) fn disable_tailwind_context(&mut self, is_disabled: bool) -> Option<bool> {
-        let context = (self.tailwind_contexts.last_mut()).filter(|it| !it.follows_plugin)?;
+        let context = (self.tailwind_contexts.last_mut()).filter(|it| !it.follows_plugin())?;
         Some(std::mem::replace(&mut context.is_disabled, is_disabled))
     }
 }

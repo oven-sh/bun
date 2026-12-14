@@ -155,13 +155,7 @@ The following `FFIType` values are supported.
 
 `buffer` arguments must be a `TypedArray` or `DataView`.
 
-`buffer_length` is `buffer`'s length twin: pass the **same** `TypedArray`/`DataView` you passed
-for the `buffer` parameter, and the callee receives that view's **byte length** as an unsigned
-64-bit integer. The engine reads the pointer and the length off the same object at the moment of
-the call, so the two always agree. You can't get that atomic snapshot by passing `view.byteLength`
-yourself, because a length read in JavaScript beforehand can go stale against a resizable,
-growable, or transferred buffer. `buffer_length` is argument-only and, like the napi types, not
-available inside `cc()`.
+`buffer_length` passes the byte length of a `buffer` argument as an unsigned 64-bit integer. Pass the same `TypedArray` or `DataView` for both. Bun reads the pointer and the length from it at the moment of the call, so they always match, even for a resizable, growable or transferred buffer, where a `byteLength` read beforehand can be out of date. `buffer_length` only works in `args`, and not in `cc()`.
 
 ```ts
 const {
@@ -235,14 +229,9 @@ When used in `returns`, `FFIType.cstring` coerces the pointer to a JavaScript `s
 symbols.puts("Hello, world!"); // args: ["cstring"] — pass the string directly
 ```
 
-**Lifetime of a `cstring` return.** The pointer is whatever the C function returned: memory
-owned by the native side (a static, a buffer it manages, or heap it allocated). The engine copies
-nothing on return, and the JavaScript string is cloned out of that memory. The one aliasing case is
-a C function that hands back a pointer _derived from a `cstring` argument you passed as a JavaScript
-string_. The engine transcodes that argument into its call-scoped buffer, so treat such a returned
-pointer as valid only until your next FFI call reuses that buffer (the usual C rule for functions
-that return their input). Clone it (via the returned string, or `new CString`) rather than holding
-the raw address.
+**Lifetime of a `cstring` return.** Bun copies the C string into a new JavaScript string before the call returns, so the memory stays the native side's to manage.
+
+A `cstring` argument that you pass as a JavaScript string is a temporary copy, which Bun frees or reuses once the call returns. So declare a function that returns a pointer into its argument, like `strchr`, with `returns: "cstring"`. A `ptr` that it returns points to memory that `new CString` can't safely read after the call.
 
 ---
 
@@ -341,7 +330,9 @@ When you're done with a `JSCallback`, call `close()` to free the memory.
 
 `JSCallback` has experimental support for thread-safe callbacks. You need this if you pass a callback function into a different thread from the one that created it. Enable it with the optional `threadsafe` parameter.
 
-Thread-safe callbacks can be invoked from **any thread** — including threads spawned by your native library that Bun is not otherwise aware of. The engine copies the C arguments on the calling thread and marshals the invocation onto the JavaScript thread. There it converts the arguments exactly as for an ordinary callback (`i64`/`u64`/`usize` arguments arrive as BigInts; pointers arrive as numbers) and runs your function. Because the invocation is asynchronous from C's point of view, the value returned to the C caller is unspecified. You may declare a non-`void` `returns` (the example below uses `"bool"`), but the C side must treat a thread-safe callback as returning `void` and ignore its return value.
+A thread-safe callback can be called from any thread, including threads that your native library starts. Bun copies the C arguments on the calling thread, then runs your function on the JavaScript thread with the arguments converted as for an ordinary callback (`i64`, `u64` and `usize` arrive as BigInts, pointers as numbers).
+
+The call is asynchronous for the C side, so the value it gets back is unspecified. Even if you declare `returns` (the example below uses `"bool"`), the C side must treat the callback as returning `void`.
 
 ```ts
 const searchIterator = new JSCallback((ptr, length) => /hello/.test(new CString(ptr, 0, Number(length))), {

@@ -587,6 +587,7 @@ describe.concurrent.each(["sab", "mmap"])("ws.send() of %s memory while another 
         cmd: [bunExe(), path.join(import.meta.dir, "websocket-server-deflate-race-fixture.ts")],
         env: {
           ...bunEnv,
+          BUN_INTERNAL_CHECK_COMPRESSION: "0",
           MODE: mode,
           FILE: path.join(String(dir), "bytes.bin"),
           // symbolize=0: symbolizing a sanitizer report takes longer than the test timeout.

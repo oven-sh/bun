@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_paths::basename;
@@ -10,7 +11,7 @@ use bun_sema::import_sites::{ImportSpecifier, JsxMode};
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::resolve::{ScriptKind, is_declaration_file_name};
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use crate::builtins::table::{self, BuiltinId, BuiltinName, MemberLookup, Mutability, Scope};
 use crate::load::fold_inputs::create_application_fold_inputs;
@@ -39,7 +40,8 @@ pub(crate) fn imports_vitest(path: &[u8], text: &[u8]) -> bool {
         script_kind: has_declaration_file_name.then_some(ScriptKind::Ts),
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
+        accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text, &atoms);
@@ -96,7 +98,7 @@ pub(crate) fn lists_laid_anew_between_test_files() -> Vec<u32> {
     let holders = [&b"process"[..], b"Bun"].into_iter();
     let lists = holders.filter_map(|holder| find_locked_member_of_global(holder, b"argv"));
     let mut lists: Vec<u32> = lists.map(BuiltinId::to_wire).collect();
-    lists.sort_unstable();
+    lists.sort_numbers();
     lists
 }
 

@@ -233,6 +233,30 @@ it.each([
   expect(exitCode).toBe(1);
 });
 
+it.skipIf(!isPosix)("writes no colors to a redirected stderr when stdout is a terminal", async () => {
+  using server = Bun.serve({ tls, port: 0, fetch: () => new Response(null, { status: 403 }) });
+  await using terminal = new Bun.Terminal({ data() {} });
+  await using proc = spawn({
+    cmd: ["sh", "-c", 'exec "$0" create github.com/owner/template dest --no-install --no-git 2>stderr.txt', bunExe()],
+    cwd: x_dir,
+    terminal,
+    env: {
+      ...env,
+      CI: undefined,
+      FORCE_COLOR: undefined,
+      NO_COLOR: undefined,
+      TERM: "xterm-256color",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      GITHUB_API_DOMAIN: `${server.hostname}:${server.port}`,
+    },
+  });
+  const exitCode = await proc.exited;
+  const err = await Bun.file(join(x_dir, "stderr.txt")).text();
+  expect(err).toContain("[github] GET owner/template");
+  expect(err).not.toContain("\x1b");
+  expect(exitCode).toBe(1);
+});
+
 // `\` separates as well, so this entry is `nested.txt` in `sub`.
 it("sees a link in the destination behind a `\\` in the name of a tarball entry", async () => {
   const gz = gzipSync(Buffer.concat([tarEntry("pkg/sub\\nested.txt", Buffer.from("template")), Buffer.alloc(1024)]));
@@ -720,7 +744,7 @@ describe.concurrent("local template into an existing directory", () => {
       });
       const { err, exitCode } = await createInProj(String(dir), flag);
 
-      expect(err).toContain(": renaming gitignore to .gitignore\n");
+      expect(err).toContain("error: could not rename gitignore to .gitignore: ");
       expect(await tree(join(String(dir), "proj"))).toEqual({
         ".gitignore/inner.txt": "mine",
         "gitignore": "template",

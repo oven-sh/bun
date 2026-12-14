@@ -1,6 +1,6 @@
 import { setSocketOptions } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { tls } from "harness";
+import { isWindows, tls } from "harness";
 import crypto from "node:crypto";
 import net from "node:net";
 import nodeTls from "node:tls";
@@ -298,6 +298,8 @@ describe("WebSocket.bufferedAmount", () => {
       const ws = new WebSocket(`ws://127.0.0.1:${originPort}`);
       await open(ws);
       const peer = await origin.upgraded;
+      // Windows takes a write of any size as soon as the socket is writable. With this much waiting for the peer it is not.
+      if (isWindows) ws.send(new Uint8Array(16 * 1024 * 1024));
       sendUntilCounted(ws);
       const queued = ws.bufferedAmount;
       const closed = new Promise(resolve => (ws.onclose = resolve));

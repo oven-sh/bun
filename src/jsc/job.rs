@@ -1,7 +1,7 @@
 //! Work that leaves the JS thread and comes back.
 //!
-//! A [`Job`] is created on the JS thread, does its heavy part on the
-//! [`WorkPool`], and completes on the JS thread again. It holds a
+//! A [`Job`] is created on the JS thread, does its heavy part on a thread
+//! pool, and completes on the JS thread again. It holds a
 //! [`Ticket`](crate::Ticket) for the whole trip, so its VM is guaranteed to be
 //! alive throughout and its completion is always delivered: `then` runs while
 //! the VM may still run script, and a completion that lands after the VM began
@@ -19,6 +19,7 @@
 //! Node's equivalent is `ThreadPoolWork` + `req_wrap`; WebCore's is
 //! `WorkerRunLoop::postTask` with `ActiveDOMObject`-owned completions.
 
+use core::cell::Cell;
 use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
@@ -26,9 +27,14 @@ use core::ptr::NonNull;
 
 use bun_core::{from_field_ptr, heap};
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
+use bun_event_loop::{Task, Taskable};
 use bun_io::{JsKeepAlive, KeepAlive};
-use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
+#[cfg(windows)]
+use bun_iocp::blocking::CancelToken;
+use bun_threading::ThreadPool;
+use bun_threading::work_pool::{Batch, Task as WorkPoolTask, WorkPool};
 
+use crate::StopReason;
 use crate::debugger::AsyncTaskTracker;
 use crate::virtual_machine::VirtualMachine;
 use crate::vm_handle::Ticket;
@@ -188,6 +194,11 @@ pub trait JobContext: Sized + 'static {
     /// Whether the job is queued under `ContextId::NONE`: [`then`](Self::then) also runs after the scheduling context stops or `bun test --isolate` moves on.
     const OUTLIVES_SCRIPT: bool = false;
 
+    /// The pool that [`Job::schedule`] hands the job to.
+    fn pool() -> &'static ThreadPool {
+        WorkPool::get()
+    }
+
     /// Pool thread, VM not yet in its final wait when the pool reached the job
     /// (a job reached later is handed back unrun, as Node's environment
     /// cleanup `uv_cancel`s queued work). Return `done` to complete now; keep
@@ -215,16 +226,27 @@ pub trait OwnedJob: Sized + 'static {
 
     /// As [`JobContext::OUTLIVES_SCRIPT`].
     const OUTLIVES_SCRIPT: bool;
+    /// Whether [`run`](Self::run) is also called during the VM's final wait.
+    const SHOULD_RUN_DURING_TEARDOWN: bool = false;
 
-    /// Pool thread. Not called if the VM is in its final wait by then.
+    /// As [`JobContext::pool`]. [`resume`](Self::resume) runs on the [`WorkPool`].
+    fn pool() -> &'static ThreadPool {
+        WorkPool::get()
+    }
+
+    /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
     /// Pool thread.
     fn resume(job: Running<Self>, with: Self::Resume);
     /// As [`JobContext::then`].
     fn then(off: Self::OffThread, js: Self::Js, cx: &JsThread<'_>) -> JsResult<()>;
+    /// JS thread, in place of [`then`](Self::then) for a job that is released.
+    fn release(_: Self::OffThread, _: Self::Js) {}
 }
 
 mod sealed {
+    use crate::StopReason;
+
     /// What both sides of a job can see. Sealed: `cancel` must not complete a job, because the
     /// [`JobList`](super::JobList) is being walked.
     pub trait Shared: Send + Sync + Default {
@@ -232,23 +254,43 @@ mod sealed {
         const CANCELLABLE: bool;
         /// JS thread, when the job's VM or context stops (possibly more than once), wherever the
         /// job is: make it finish soon.
-        fn cancel(&self);
+        fn cancel(&self, reason: StopReason);
     }
 
     impl Shared for () {
         const CANCELLABLE: bool = false;
-        fn cancel(&self) {}
+        fn cancel(&self, _: StopReason) {}
     }
 
     #[cfg(not(windows))]
     impl<J: bun_io::fd_wait::Waiter> Shared for bun_io::fd_wait::Parking<J> {
         const CANCELLABLE: bool = true;
-        fn cancel(&self) {
+        fn cancel(&self, _: StopReason) {
             self.cancel();
         }
     }
 }
 use sealed::Shared;
+
+/// Interrupts the blocking I/O of a job.
+#[cfg(windows)]
+#[derive(Clone, Default)]
+pub struct CancelTokens {
+    pub read: CancelToken,
+    pub write: CancelToken,
+}
+
+#[cfg(windows)]
+impl Shared for CancelTokens {
+    const CANCELLABLE: bool = true;
+    fn cancel(&self, reason: StopReason) {
+        self.read.cancel();
+        // A Worker waits for its writes.
+        if reason == StopReason::VmTeardown && VirtualMachine::get().is_main_thread.get() {
+            self.write.cancel();
+        }
+    }
+}
 
 impl<C: JobContext> OwnedJob for C {
     type OffThread = C::OffThread;
@@ -256,6 +298,10 @@ impl<C: JobContext> OwnedJob for C {
     type Shared = ();
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = <C as JobContext>::OUTLIVES_SCRIPT;
+
+    fn pool() -> &'static ThreadPool {
+        <C as JobContext>::pool()
+    }
 
     fn run(job: Running<Self>) {
         // SAFETY: live job, whose `off` is the pool's for this callback. A `Completion` does not reach it.
@@ -272,13 +318,17 @@ impl<C: JobContext> OwnedJob for C {
     }
 }
 
+struct JobVTable {
+    complete: unsafe fn(*mut JobHeader, &JsThread<'_>) -> JsResult<()>,
+    release_unrun: unsafe fn(*mut JobHeader),
+    cancel: unsafe fn(*mut JobHeader, StopReason),
+}
+
 /// The type-erased head of every [`Job<C>`] (one task tag serves every `C`),
 /// linked into its VM's [`JobList`] while the job is live.
 #[repr(C)]
 pub struct JobHeader {
-    complete: unsafe fn(*mut JobHeader, &JsThread<'_>) -> JsResult<()>,
-    release_unrun: unsafe fn(*mut JobHeader),
-    cancel: unsafe fn(*mut JobHeader),
+    vtable: &'static JobVTable,
     prev: *mut JobHeader,
     next: *mut JobHeader,
     /// The context whose script scheduled the job: once it stops, the
@@ -292,28 +342,28 @@ pub struct JobHeader {
 /// empty by default), so its stop phase can [`cancel`](Shared::cancel) them.
 #[derive(Default)]
 pub struct JobList {
-    head: *mut JobHeader,
+    head: Cell<*mut JobHeader>,
 }
 
 impl JobList {
-    fn push(&mut self, job: *mut JobHeader) {
+    fn push(&self, job: *mut JobHeader) {
+        let next = self.head.replace(job);
         // SAFETY: `job` is a live, unlinked header; JS thread.
         unsafe {
             (*job).prev = core::ptr::null_mut();
-            (*job).next = self.head;
-            if !self.head.is_null() {
-                (*self.head).prev = job;
+            (*job).next = next;
+            if !next.is_null() {
+                (*next).prev = job;
             }
         }
-        self.head = job;
     }
-    fn unlink(&mut self, job: *mut JobHeader) {
+    fn unlink(&self, job: *mut JobHeader) {
         // SAFETY: `job` is linked in this list; JS thread.
         unsafe {
             let (prev, next) = ((*job).prev, (*job).next);
             if prev.is_null() {
-                debug_assert!(core::ptr::eq(self.head, job));
-                self.head = next;
+                debug_assert!(core::ptr::eq(self.head.get(), job));
+                self.head.set(next);
             } else {
                 (*prev).next = next;
             }
@@ -324,12 +374,12 @@ impl JobList {
     }
     /// A `Bun.ModuleGraph`'s context stopped (JS thread): ask its live jobs to finish soon.
     pub fn cancel_of_context(&self, context: crate::ContextId) {
-        let mut job = self.head;
+        let mut job = self.head.get();
         while !job.is_null() {
             // SAFETY: as `cancel_all`.
             unsafe {
                 if (*job).context == context {
-                    ((*job).cancel)(job);
+                    ((*job).vtable.cancel)(job, StopReason::Disposed);
                 }
                 job = (*job).next;
             }
@@ -338,12 +388,12 @@ impl JobList {
 
     /// The VM's stop phase (JS thread): ask every live job to finish soon.
     pub fn cancel_all(&self) {
-        let mut job = self.head;
+        let mut job = self.head.get();
         while !job.is_null() {
             // SAFETY: linked ⇒ live (jobs unlink, on this thread, before they
             // are freed); `cancel` neither frees nor unlinks.
             unsafe {
-                ((*job).cancel)(job);
+                ((*job).vtable.cancel)(job, StopReason::VmTeardown);
                 job = (*job).next;
             }
         }
@@ -375,35 +425,40 @@ struct Pooled<S, R> {
     task: WorkPoolTask,
 }
 
-impl<C: OwnedJob> bun_event_loop::Taskable for Job<C> {
-    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::AnyTaskJob;
-    /// Reached through the header (`release_unrun_erased`): the tag is shared.
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract; JS thread with the heap alive.
-        drop(unsafe { Self::take(this, VirtualMachine::get()) })
-    }
-    /// `JobHeader::context`.
-    unsafe fn context(this: *const Self) -> bun_event_loop::ContextId {
-        // SAFETY: fn contract.
-        unsafe { (*this).header.context }
-    }
-}
-
 impl<C: OwnedJob> Job<C> {
     /// JS thread: build the job, keep the loop alive for it, hand it to the pool.
     #[track_caller]
     pub fn schedule(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
+        // SAFETY: the pool owns the job now.
+        C::pool().schedule(unsafe { Batch::from(Self::create(cx, off, js)) });
+    }
+
+    /// Like [`schedule`](Self::schedule), for a `run` that takes less time than the way to the pool and back.
+    #[track_caller]
+    pub fn run_inline(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
+        Self::run_on_pool(Self::create(cx, off, js));
+    }
+
+    /// The task has to run exactly once.
+    #[track_caller]
+    fn create(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) -> *mut WorkPoolTask {
         let job = heap::into_raw(Box::new(Self {
             header: JobHeader {
-                // SAFETY: (this and the entry below) the erased dispatchers are
-                // only reached through this header, so `p` is this `Job<C>`.
-                complete: |p, cx| unsafe { Self::complete(p.cast::<Self>(), cx) },
-                // SAFETY: as above.
-                release_unrun: |p| unsafe {
-                    <Self as bun_event_loop::Taskable>::release_unrun(p.cast::<Self>())
+                vtable: &JobVTable {
+                    // SAFETY: (this and the entry below) the erased dispatchers are
+                    // only reached through this header, so `p` is this `Job<C>`.
+                    complete: |p, cx| unsafe { Self::complete(p.cast::<Self>(), cx) },
+                    release_unrun: |p| {
+                        // SAFETY: as above.
+                        let (off, js) =
+                            unsafe { Self::take(p.cast::<Self>(), VirtualMachine::get()) };
+                        C::release(off, js);
+                    },
+                    // SAFETY: linked ⇒ live, and no thread borrows `shared` mutably.
+                    cancel: |p, reason| unsafe {
+                        Shared::cancel(&(*p.cast::<Self>()).pooled.shared, reason)
+                    },
                 },
-                // SAFETY: linked ⇒ live, and no thread borrows `shared` mutably.
-                cancel: |p| unsafe { Shared::cancel(&(*p.cast::<Self>()).pooled.shared) },
                 prev: core::ptr::null_mut(),
                 next: core::ptr::null_mut(),
                 context: if C::OUTLIVES_SCRIPT {
@@ -426,18 +481,18 @@ impl<C: OwnedJob> Job<C> {
             off,
             js,
         }));
-        // SAFETY: live until completed/released on this thread; the pool owns it now.
+        // SAFETY: live until completed/released on this thread.
         unsafe {
             if C::Shared::CANCELLABLE {
-                cx.vm().jobs.with_mut(|j| j.push(&raw mut (*job).header));
+                cx.vm().jobs.push(&raw mut (*job).header);
             }
-            WorkPool::schedule(&raw mut (*job).pooled.task);
+            &raw mut (*job).pooled.task
         }
     }
 
     fn run_on_pool(task: *mut WorkPoolTask) {
-        // SAFETY: only reachable through the `task.callback` slot wired in
-        // `schedule`; the pool calls back with exactly that field of a live job.
+        // SAFETY: the pool, through the `task.callback` slot wired in `create`,
+        // or `run_inline` passes exactly that field of a live job.
         let this: *mut Self = unsafe {
             let pooled = from_field_ptr!(Pooled<C::Shared, C::Resume>, task, task);
             from_field_ptr!(Self, pooled, pooled)
@@ -449,7 +504,7 @@ impl<C: OwnedJob> Job<C> {
             ticket,
         };
         match resume {
-            None if job.ticket.cancelled() => job.finish(),
+            None if !C::SHOULD_RUN_DURING_TEARDOWN && job.ticket.cancelled() => job.finish(),
             None => C::run(job),
             Some(with) => C::resume(job, with),
         }
@@ -464,7 +519,7 @@ impl<C: OwnedJob> Job<C> {
         // SAFETY: fn contract.
         let mut job = unsafe { heap::take(this) };
         if C::Shared::CANCELLABLE {
-            vm.jobs.with_mut(|j| j.unlink(&raw mut job.header));
+            vm.jobs.unlink(&raw mut job.header);
         }
         (job.off, job.js)
     }
@@ -531,10 +586,10 @@ impl<C: OwnedJob> Running<C> {
     /// thread may free the job the moment it is queued) and is dropped here.
     pub fn finish(self) {
         let job = self.job.hand_on();
-        // SAFETY: nothing else touches the node of a job that is not finished, and the job is
-        // freed after its task left the queue.
-        let node = unsafe { (*job).concurrent_task.from(job) };
-        self.ticket.post_intrusive(NonNull::from(node));
+        let task = Task::new::<FinishedJob>(FinishedJob(job.cast()));
+        // SAFETY: nothing else touches the node of a job that is not finished, and `task` owns the job.
+        let node = unsafe { ConcurrentTask::in_place(&raw mut (*job).concurrent_task, task) };
+        self.ticket.post(node);
     }
 }
 
@@ -562,7 +617,7 @@ impl<S, R> Suspended<S, R> {
     #[inline]
     pub fn resume(self) {
         // SAFETY: the pool is done with the task of a job that it has called, and owns the job now.
-        WorkPool::schedule(unsafe { &raw mut (*self.job.hand_on()).task });
+        unsafe { WorkPool::schedule(&raw mut (*self.job.hand_on()).task) };
     }
 }
 
@@ -584,44 +639,45 @@ impl<T> Drop for Unfinished<T> {
     }
 }
 
-/// Event-loop dispatch for every `Job<C>` (one tag): run its completion.
-///
-/// # Safety
-/// `ptr` is a `Job<C>` posted by its `Running` (for some `C`).
-pub unsafe fn complete_erased(ptr: *mut (), global: &JSGlobalObject) -> JsResult<()> {
-    let header = ptr.cast::<JobHeader>();
-    let vm = global.bun_vm();
-    // One scheduled by a file `bun test --isolate` has since retired: the swap was that file's
-    // exit, and a `then` that calls back directly (node:crypto's callback forms) would run its
-    // script under the next file.
-    // SAFETY: `Job<C>` is `#[repr(C)]` with the header first.
-    let (generation, context) = unsafe { ((*header).generation, (*header).context) };
-    if generation != vm.test_isolation_generation.get() && context != crate::ContextId::NONE {
-        // SAFETY: as below; released exactly once, here.
-        unsafe { ((*header).release_unrun)(header) };
-        return Ok(());
+/// Owns a `Job<C>` of any `C` (one tag) that its [`Running`] has posted.
+pub struct FinishedJob(*mut JobHeader);
+
+impl Taskable for FinishedJob {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::AnyTaskJob;
+    type Payload = Self;
+    fn release_unrun(job: Self) {
+        // SAFETY: `job` owns it; JS thread with the heap alive.
+        unsafe { ((*job.0).vtable.release_unrun)(job.0) }
     }
-    // The completion continues the script that scheduled the job, except with `OUTLIVES_SCRIPT`.
-    let context = match context {
-        crate::ContextId::NONE => vm.root_context(),
-        context => vm.context_of(context),
-    };
-    // SAFETY: as above.
-    unsafe { ((*header).complete)(header, &global.js_thread(context)) }
+    fn context(job: &Self) -> crate::ContextId {
+        // SAFETY: `job` owns it, and the field is not written after `create`.
+        unsafe { (*job.0).context }
+    }
 }
 
-/// Teardown's release for a queued, never-dispatched `Job<C>` completion
-/// (JS thread, heap alive).
-///
-/// # Safety
-/// As [`complete_erased`].
-pub unsafe fn release_unrun_erased(ptr: *mut ()) {
-    let header = ptr.cast::<JobHeader>();
-    // SAFETY: as above.
-    unsafe { ((*header).release_unrun)(header) }
+impl FinishedJob {
+    pub fn complete(self, global: &JSGlobalObject) -> JsResult<()> {
+        let vm = global.bun_vm();
+        // One scheduled by a file `bun test --isolate` has since retired: the swap was that file's
+        // exit, and a `then` that calls back directly (node:crypto's callback forms) would run its
+        // script under the next file.
+        // SAFETY: `self` owns the job.
+        let (generation, context) = unsafe { ((*self.0).generation, (*self.0).context) };
+        if generation != vm.test_isolation_generation.get() && context != crate::ContextId::NONE {
+            Self::release_unrun(self);
+            return Ok(());
+        }
+        // The completion continues the script that scheduled the job, except with `OUTLIVES_SCRIPT`.
+        let context = match context {
+            crate::ContextId::NONE => vm.root_context(),
+            context => vm.context_of(context),
+        };
+        // SAFETY: as above.
+        unsafe { ((*self.0).vtable.complete)(self.0, &global.js_thread(context)) }
+    }
 }
 
-// The erased dispatchers above cast `*mut Job<C>` to `*mut JobHeader`.
+// `Running::finish` casts `*mut Job<C>` to `*mut JobHeader`.
 const _: () = assert!(core::mem::offset_of!(Job<Never>, header) == 0);
 
 #[doc(hidden)]

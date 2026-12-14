@@ -236,7 +236,11 @@ console.log(new Function("a", "b", "return a " + (process.argv.length > 90 ? "-"
 
         const executable = await compile(folder, "obfuscated", buildFlags.obfuscate);
         const obfuscated = await spawned([executable], folder, env);
-        expect({ ...obfuscated }).toMatchObject({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
+        // What require.resolve() gives is a path in the executable too, not one of the machine that built it.
+        const paths = plain.stdout.split("\n")[1];
+        const resolved = paths.slice(0, paths.indexOf(",")).replace("readsItsOwnPath", "isResolved");
+        const stdout = plain.stdout.replace(/(?<=\/readsItsOwnPath\.ts ).*(?= required$)/m, () => resolved);
+        expect({ ...obfuscated }).toMatchObject({ stdout, stderr: plain.stderr, exitCode: 0 });
 
         const bytes = bytesAndStoredStrings(executable);
         const held = (name: string) => bytes.includes(name);

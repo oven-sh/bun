@@ -1,9 +1,9 @@
 //! The `ModuleLoader` struct, `FetchFlags`, and the builtin-module lookup
-//! helpers. `transpile_source_code` / `fetch_builtin_module` and the
+//! helpers. `fetch_without_on_load_plugins` / `fetch_builtin_module` and the
 //! `Bun__transpile*` / `Bun__resolve*` C++ entry points live in
 //! `bun_runtime::jsc_hooks` (they reach into `node::fs`, the transpiler, and
 //! the standalone graph); this crate calls the first two through link-time
-//! `extern "Rust"` decls.
+//! `declare_linked!` decls.
 
 use bun_alloc::Arena as ArenaAllocator;
 use bun_options_types::LoaderExt as _;
@@ -26,7 +26,6 @@ pub struct ModuleLoader {
     pub eval_source: core::cell::OnceCell<Box<bun_ast::Source<'static>>>,
     /// User's `-e` bytes under `--interactive` (see `Eval::interactive_script`).
     pub interactive_eval_script: core::cell::Cell<Option<&'static [u8]>>,
-    pub macro_load_states: bun_js_parser::Macro::MacroLoadStates,
 }
 
 static IS_ALLOWED_TO_USE_INTERNAL_TESTING_APIS: core::sync::atomic::AtomicBool =
@@ -97,33 +96,20 @@ impl FetchFlags {
     }
 }
 
-pub struct TranspileArgs<'a> {
-    pub specifier: &'a [u8],
-    pub referrer: &'a [u8],
-    pub input_specifier: &'a bun_core::String,
-    pub log: *mut bun_ast::Log,
-    pub virtual_source: Option<&'a bun_ast::Source<'a>>,
-    pub global_object: &'a JSGlobalObject,
-    pub flags: FetchFlags,
-    pub extra: &'a TranspileExtra<'a>,
-}
-
-pub struct TranspileExtra<'a> {
-    pub path: bun_resolver::fs::Path<'a>,
-    /// `Cell`s so the `.wasm` re-entry can change them and recurse.
-    pub loader: core::cell::Cell<bun_ast::Loader>,
-    pub module_type: core::cell::Cell<bun_bundler::options::ModuleType>,
-}
-
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::jsc_hooks`.
-    pub(crate) fn __bun_transpile_source_code(
+    pub(crate) fn fetch_without_on_load_plugins(
         jsc_vm: &VirtualMachine,
-        args: &TranspileArgs<'_>,
-    ) -> Result<ResolvedSource, crate::CrateError>;
+        global_object: &JSGlobalObject,
+        specifier: &bun_core::String,
+        referrer: &bun_core::String,
+        loader: Option<bun_ast::Loader>,
+        log: &bun_ast::Log,
+        flags: FetchFlags,
+    ) -> crate::CrateResult<ResolvedSource>;
     /// Defined in `bun_runtime::jsc_hooks`. `None` when the specifier is not a
     /// builtin / standalone-graph module.
-    pub(crate) safe fn __bun_fetch_builtin_module(
+    fn __bun_fetch_builtin_module(
         jsc_vm: &VirtualMachine,
         global: &JSGlobalObject,
         specifier: &bun_core::String,
@@ -252,28 +238,22 @@ pub fn bun_aliases_get(name: &[u8]) -> Option<bun_resolve_builtins::Alias> {
 /// Node's `--expose-internals`.
 pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSourceTag)> {
     let rest = spec.strip_prefix(b"internal/")?;
-    if !bun_resolve_builtins::expose_internals_enabled() {
+    if !bun_resolve_builtins::expose_internals_enabled()
+        || bun_removable_features::is_removed(bun_removable_features::Feature::InternalForTesting)
+    {
         return None;
     }
     let mut name = Vec::with_capacity(b"internal:".len() + rest.len());
     name.extend_from_slice(b"internal:");
     name.extend_from_slice(rest);
     let tag = crate::ResolvedSourceTag::try_from_name(&name)?;
-    let internal_for_testing = bun_removable_features::Feature::InternalForTesting;
-    if tag.feature() == Some(internal_for_testing)
-        && bun_removable_features::is_removed(internal_for_testing)
-    {
-        return None;
-    }
     Some((name, tag))
 }
 
-/// C++ entry point: whether `data[..len]` names a builtin module.
+/// C++ entry point: whether `str` names a builtin module.
 /// `bun test`'s stand-ins for packages ("vitest", "@jest/globals", "bun:test/vitest") don't count.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> bool {
-    // SAFETY: C++ guarantees `data[..len]` is a valid UTF-8 specifier slice.
-    let str = unsafe { bun_core::ffi::slice(data, len) };
+// HOST_EXPORT(ModuleLoader__isBuiltin, c)
+pub fn is_builtin(str: &[u8]) -> bool {
     (str != b"bun:test/vitest"
         && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, Default::default()))
         || exposed_internal_tag(str).is_some()
@@ -281,10 +261,8 @@ unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> boo
 
 /// Module loader resolve hook: index into the codegen'd `Bun::builtinModuleKeys` of the canonical key a builtin alias
 /// (`"path"`, `"node:path"`, `"bun:sqlite"`) resolves to, or -1.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ModuleLoader__builtinAliasIndex(data: *const u8, len: usize) -> i32 {
-    // SAFETY: C++ guarantees `data[..len]` is a live 8-bit specifier slice.
-    let str = unsafe { bun_core::ffi::slice(data, len) };
+// HOST_EXPORT(ModuleLoader__builtinAliasIndex, c)
+pub fn builtin_alias_index(str: &[u8]) -> i32 {
     bun_aliases_get(str)
         .and_then(|alias| crate::builtin_module_key_index::get(alias.path.as_bytes()))
         .map_or(-1, i32::from)

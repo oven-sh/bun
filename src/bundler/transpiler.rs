@@ -22,12 +22,94 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 // is structurally equivalent (growable ring buffer); swap once the re-export lands.
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
-use js_ast::Macro::MacroContext;
-pub use js_ast::Macro::{MacroJSCtx, MacroLoadStates};
-/// The default (zero) macro JS context value.
-#[inline]
-pub const fn default_macro_js_value() -> MacroJSCtx {
-    MacroJSCtx::ZERO
+/// The parts of a transpiler that the parser calls into.
+pub struct ParserHost<'host, 'a> {
+    pub resolver: &'host mut Resolver<'a>,
+    /// Replaces `resolver` for globs.
+    glob_resolver: Option<&'host mut Resolver<'a>>,
+    /// Receives the messages of the resolvers.
+    pub resolver_log: &'host bun_ast::Log,
+    /// [`Transpiler::env`] of a transpiler that is borrowed for `'host`.
+    env: *const dot_env::Loader,
+    /// Also for the caller of `new`, whose transpiler stays borrowed.
+    pub options: &'host options::BundleOptions<'a>,
+    /// A structured clone, for every macro call.
+    pub macro_last_argument: Option<&'host [u8]>,
+}
+
+impl<'host, 'a> ParserHost<'host, 'a> {
+    pub fn new(
+        transpiler: &'host mut Transpiler<'a>,
+        glob_resolver: Option<&'host mut Resolver<'a>>,
+        resolver_log: &'host bun_ast::Log,
+        macro_last_argument: Option<&'host [u8]>,
+    ) -> Self {
+        Self {
+            resolver: &mut transpiler.resolver,
+            glob_resolver,
+            resolver_log,
+            env: transpiler.env,
+            options: &transpiler.options,
+            macro_last_argument,
+        }
+    }
+
+    pub fn env(&self) -> &dot_env::Loader {
+        // SAFETY: as for `Transpiler::env`.
+        unsafe { &*self.env }
+    }
+}
+
+// Defined in `bun_js_parser_jsc::Macro`.
+bun_core::declare_linked! {
+    fn __bun_call_macro(
+        host: &mut ParserHost<'_, '_>,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error>;
+}
+
+impl js_ast::Host for ParserHost<'_, '_> {
+    fn call_macro(
+        &mut self,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error> {
+        __bun_call_macro(
+            self,
+            arena,
+            import_record_path,
+            source_dir,
+            log,
+            source,
+            import_range,
+            caller,
+            function_name,
+        )
+    }
+
+    fn resolve_glob_alias(
+        &mut self,
+        importer_dir: &[u8],
+        glob: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let resolver = self.glob_resolver.as_deref_mut().unwrap_or(self.resolver);
+        resolver.log.redirect_to(self.resolver_log, || {
+            resolver.import_meta_glob_alias(importer_dir, glob)
+        })
+    }
 }
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
@@ -38,9 +120,6 @@ pub const fn default_macro_js_value() -> MacroJSCtx {
 /// on every VM so that the options can be used for transpilation.
 pub struct Transpiler<'a> {
     pub options: options::BundleOptions<'a>,
-    // Raw ptr — the same `*Log` is aliased into `linker.log` and
-    // `resolver.log` (see `set_log`). `&'a mut` would forbid that aliasing.
-    pub log: *mut bun_ast::Log,
     // Bundler is an AST crate per PORTING.md, so an arena is threaded even
     // though callers usually pass `bun.default_allocator`.
     pub arena: &'a Arena,
@@ -51,24 +130,11 @@ pub struct Transpiler<'a> {
     pub(crate) resolve_queue: ResolveQueue,
     pub(crate) elapsed: u64,
 
-    // `ModuleLoader::transpile_source_code` (jsc_hooks.rs) calls
-    // `transpiler.linker.link()`. `linker.log` is set
-    // by `configure_linker` below; `set_log` keeps `linker.log` in sync.
-    pub linker: crate::linker::Linker,
     // Raw ptr — the global `DotEnv::Loader` singleton.
     pub env: *mut dot_env::Loader,
 }
 
 impl<'a> Transpiler<'a> {
-    /// Takes `*mut Log` (not `&'a mut`) because the same
-    /// `*Log` is aliased into `linker.log` / `resolver.log`; the struct
-    /// field is a raw pointer for that reason.
-    pub fn set_log(&mut self, log: *mut bun_ast::Log) {
-        self.log = log;
-        self.linker.log = log;
-        self.resolver.log = core::ptr::NonNull::new(log).expect("set_log: log is non-null");
-    }
-
     // TODO: remove this method. it does not make sense
     pub fn set_arena(&mut self, arena: &'a Arena) {
         self.arena = arena;
@@ -77,32 +143,9 @@ impl<'a> Transpiler<'a> {
         // resolver/lib.rs `// arena: dropped`), so nothing left to thread.
     }
 
-    /// Shared read-only borrow of the `Log`. Use for `has_errors()` /
-    /// `.errors` / `.warnings` checks; prefer [`Self::log_mut`] for writes.
     #[inline]
-    pub fn log(&self) -> &bun_ast::Log {
-        // SAFETY: `self.log` is non-null after `init` (set to the
-        // caller-provided arena `Log`) and outlives `self`. Read-only access
-        // here cannot conflict with the aliased raw copies in
-        // `self.{resolver,linker,options}.log` (those are also reads or
-        // serialized writes on the bundle thread).
-        unsafe { &*self.log }
-    }
-
-    /// Reborrow the shared `Log`. The `&self` receiver lets call sites pass
-    /// other `self.*` fields as arguments without a borrow-checker conflict;
-    /// callers must not hold two results live at once, nor hold a result
-    /// across a `self.{resolver,linker}` call that itself writes to the
-    /// aliased `*mut Log` (see field comment — same allocation is threaded
-    /// into `linker.log` / `resolver.log`).
-    #[inline]
-    pub fn log_mut<'r>(&self) -> &'r mut bun_ast::Log {
-        // SAFETY: `self.log` is non-null after `init` (set to the
-        // caller-provided arena `Log`) and outlives `self`. The unbounded `'r`
-        // mirrors the prior open-coded `unsafe { &mut *self.log }`; the
-        // aliased raw copies in `self.{resolver,linker,options}.log` are never
-        // dereferenced while a `log_mut()` result is live (caller contract).
-        unsafe { &mut *self.log }
+    pub fn log(&self) -> &'a bun_ast::Log {
+        self.resolver.log
     }
 
     /// Shared read-only borrow of the `DotEnv::Loader`. Prefer this over
@@ -111,7 +154,7 @@ impl<'a> Transpiler<'a> {
     #[inline]
     pub fn env(&self) -> &'a dot_env::Loader {
         // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::INSTANCE` singleton, both of
+        // caller-provided loader or the `dot_env::instance()` singleton, both of
         // which live for at least `'a`. Shared access cannot conflict with the
         // raw aliases in `resolver.env_loader` (those are reads or serialized
         // writes on the same thread).
@@ -125,7 +168,7 @@ impl<'a> Transpiler<'a> {
     #[inline]
     pub fn env_mut(&self) -> &'a mut dot_env::Loader {
         // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::INSTANCE` singleton, both of
+        // caller-provided loader or the `dot_env::instance()` singleton, both of
         // which live for at least `'a`. No other live `&mut Loader` exists at
         // any call site (single-threaded; `resolver.env_loader` aliases as a
         // raw `NonNull`, never as a held `&mut`).
@@ -150,17 +193,14 @@ impl<'a> Transpiler<'a> {
     pub fn for_worker(
         from: &Transpiler<'a>,
         arena: &'a Arena,
-        log: *mut bun_ast::Log,
+        log: &'a bun_ast::Log,
     ) -> Transpiler<'a> {
-        let mut options = from.options.for_worker();
-        options.log = log;
+        let options = from.options.for_worker();
         let resolver_opts = resolver_bundle_options_subset(&options);
-        let log_nn = core::ptr::NonNull::new(log).expect("Transpiler::for_worker: log is non-null");
-        let resolver = Resolver::for_worker(&from.resolver, log_nn, resolver_opts);
+        let resolver = Resolver::for_worker(&from.resolver, log, resolver_opts);
 
         Transpiler {
             options,
-            log,
             arena,
             // Per-worker scratch — workers never read the parent's accumulated state.
             result: options::TransformResult::default(),
@@ -169,7 +209,6 @@ impl<'a> Transpiler<'a> {
             resolve_results: Box::new(ResolveResults::default()),
             resolve_queue: ResolveQueue::default(),
             elapsed: 0,
-            linker: crate::linker::Linker::init(log),
             env: from.env,
         }
     }
@@ -178,18 +217,8 @@ impl<'a> Transpiler<'a> {
     pub fn load_own_defines(&mut self) -> crate::Result<()> {
         self.options.defines_loaded = false;
         let env = self.env_mut();
-        self.options.load_defines(self.arena, Some(env))
-    }
-
-    /// # Safety
-    /// The contract of [`MacroContext::new`].
-    pub unsafe fn macro_context<'p>(
-        this: *mut Self,
-        macro_load_states: &'p MacroLoadStates,
-        macro_js_ctx: MacroJSCtx,
-    ) -> MacroContext<'p> {
-        // SAFETY: the caller's contract.
-        unsafe { MacroContext::new(this.cast(), macro_load_states, macro_js_ctx) }
+        self.options
+            .load_defines(self.resolver.log, self.arena, Some(env))
     }
 
     /// Returns the resolver's auto-install package-manager handle. Errs when
@@ -210,9 +239,8 @@ impl<'a> Transpiler<'a> {
         // `E::Object`) — same lifetime as the block-store. Only the bundler
         // resets it; install/`--define` (which also use the block-store) hold
         // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's FULL early-return gate (`DISABLE_RESET ||
-        // memory_allocator() != null`, Stmt.rs `Store::reset`): macro
-        // evaluation pins the store via `DisableStoreReset`, and
+        // the block-store's early-return gate (`has_node_arena()`,
+        // Stmt.rs `Store::reset`):
         // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
         // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
         // and the active `AstAlloc` state belongs to that scope, NOT the
@@ -221,9 +249,7 @@ impl<'a> Transpiler<'a> {
         // transpiles left while `--define`/install still hold `StoreRef`s
         // into them (and the side module's debug assert that *its* state is
         // the installed one would fire).
-        if !bun_ast::stmt::data::Store::disable_reset()
-            && bun_ast::stmt::data::Store::memory_allocator().is_null()
-        {
+        if !bun_ast::ast_memory_allocator::has_node_arena() {
             bun_ast::store_ast_alloc_heap::reset();
         }
     }
@@ -303,14 +329,10 @@ impl<'a> Transpiler<'a> {
                     // ignore this error, we will print the original error
                 }
 
-                self.log_mut().add_error_fmt(
+                self.log().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "{} resolving \"{}\" (entry point)",
-                        err,
-                        bstr::BStr::new(entry_point)
-                    ),
+                    format_args!("{}", EntryPointFailure { err, entry_point }),
                 );
                 Err(err)
             }
@@ -334,7 +356,7 @@ impl<'a> Transpiler<'a> {
         };
 
         if is_builtin {
-            self.log_mut().add_error_fmt(
+            self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
@@ -343,11 +365,11 @@ impl<'a> Transpiler<'a> {
                 ),
             );
         } else {
-            self.log_mut().add_error_fmt(
+            self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "\"{}\" is disabled due to \"browser\" field in package.json (entry point)",
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
                     bstr::BStr::new(entry_point)
                 ),
             );
@@ -370,7 +392,10 @@ impl<'a> Transpiler<'a> {
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut is_production = env_loader.is_production();
+        let mut mode = match env_loader.is_production() {
+            true => options::ForceNodeEnv::Production,
+            false => options::ForceNodeEnv::Unspecified,
+        };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
@@ -399,31 +424,35 @@ impl<'a> Transpiler<'a> {
         // Spec passed `&this.options.env` as a separate arg; `load_defines` now
         // reads `&self.env` internally so the disjoint borrow is resolved
         // inside the `&mut self` scope without `unsafe`.
-        self.options.load_defines(self.arena, Some(env_loader))?;
+        self.options
+            .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        let mut is_development = false;
         if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
                 if !node_env.is_empty() {
                     if let Some(s) = node_env[0].data.value.e_string() {
                         if s.eql_comptime(b"production") {
-                            is_production = true;
+                            mode = options::ForceNodeEnv::Production;
                         } else if s.eql_comptime(b"development") {
-                            is_development = true;
+                            mode = options::ForceNodeEnv::Development;
                         }
                     }
                 }
             }
         }
 
-        if is_development {
-            self.options.set_production(false);
-            self.resolver.opts.set_production(false);
-            self.options.force_node_env = options::ForceNodeEnv::Development;
-            self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
-        } else if is_production {
-            self.options.set_production(true);
-            self.resolver.opts.set_production(true);
+        match mode {
+            options::ForceNodeEnv::Development => {
+                self.options.set_production(false);
+                self.resolver.opts.set_production(false);
+                self.options.force_node_env = options::ForceNodeEnv::Development;
+                self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
+            }
+            options::ForceNodeEnv::Production => {
+                self.options.set_production(true);
+                self.resolver.opts.set_production(true);
+            }
+            options::ForceNodeEnv::Unspecified => {}
         }
         Ok(())
     }
@@ -438,10 +467,33 @@ impl<'a> Transpiler<'a> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// `configure_linker*` / `run_env_loader`
+// `configure_from_tsconfig` / `run_env_loader`
 // ══════════════════════════════════════════════════════════════════════════
 
 use bun_resolver::tsconfig_json::TSConfigJSON;
+
+/// What a failed [`Transpiler::resolve_entry_point`] logs: `Could not find the entry point "x"`,
+/// or for another error, `Could not resolve the entry point "x": <error>`.
+pub struct EntryPointFailure<'a> {
+    pub err: crate::Error,
+    pub entry_point: &'a [u8],
+}
+
+impl core::fmt::Display for EntryPointFailure<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let entry_point = bstr::BStr::new(self.entry_point);
+        let name = self.err.name();
+        if name == "ModuleNotFound" {
+            write!(f, "Could not find the entry point \"{entry_point}\"")
+        } else {
+            let why = bun_core::coreutils_error_map::Described(name);
+            write!(
+                f,
+                "Could not resolve the entry point \"{entry_point}\": {why}"
+            )
+        }
+    }
+}
 
 /// D042: resolver-side and bundler-side `jsx::Pragma` are now the SAME
 /// nominal type (`bun_options_types::jsx::Pragma`). Identity clone; kept so
@@ -461,25 +513,20 @@ fn merge_tsconfig_jsx_into(tsconfig: &TSConfigJSON, out: &mut crate::options_imp
 }
 
 impl<'a> Transpiler<'a> {
-    /// Initialize `self.linker` with the log of this `Transpiler`,
-    /// optionally auto-configuring JSX from the nearest `tsconfig.json`.
-    pub fn configure_linker_with_auto_jsx(&mut self, auto_jsx: bool) {
-        self.linker = crate::linker::Linker::init(self.log);
-
-        if auto_jsx {
-            // Most of the time, this will already be cached
-            let top_level_dir = Fs::FileSystem::get().top_level_dir();
-            if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
-                if let Some(tsconfig) = self.resolver.tsconfig_json(&root_dir) {
-                    // If we don't explicitly pass JSX, try to get it from the root tsconfig
-                    if self.options.transform_options.jsx.is_none() {
-                        self.options.jsx = jsx_pragma_from_resolver(&tsconfig.jsx);
-                    }
-                    self.options.emit_decorator_metadata = tsconfig.emit_decorator_metadata;
-                    self.options.experimental_decorators = tsconfig.experimental_decorators;
-                    if let Some(v) = tsconfig.use_define_for_class_fields {
-                        self.options.use_define_for_class_fields = v;
-                    }
+    /// Configures JSX, decorators and class fields from the top-level directory's `tsconfig.json`.
+    pub fn configure_from_tsconfig(&mut self) {
+        // Most of the time, this will already be cached
+        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
+                // If we don't explicitly pass JSX, try to get it from the root tsconfig
+                if self.options.transform_options.jsx.is_none() {
+                    self.options.jsx = jsx_pragma_from_resolver(&tsconfig.jsx);
+                }
+                self.options.emit_decorator_metadata = tsconfig.emit_decorator_metadata;
+                self.options.experimental_decorators = tsconfig.experimental_decorators;
+                if let Some(v) = tsconfig.use_define_for_class_fields {
+                    self.options.use_define_for_class_fields = v;
                 }
             }
         }
@@ -496,12 +543,6 @@ impl<'a> Transpiler<'a> {
             true => self.resolver.aot_package_config(path),
             false => None,
         }
-    }
-
-    /// [`Self::configure_linker_with_auto_jsx`] with `auto_jsx = true`.
-    #[inline]
-    pub fn configure_linker(&mut self) {
-        self.configure_linker_with_auto_jsx(true);
     }
 
     /// Load `.env` files into the env loader according to
@@ -544,21 +585,18 @@ impl<'a> Transpiler<'a> {
                     _ => return Ok(()),
                 };
 
-                if let Some(tsconfig) = self.resolver.tsconfig_json(&dir_info) {
+                if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
                     merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
                 }
 
-                // Copy the listing's basenames out under `entries_mutex`,
+                // Copy the listing's basenames out under the `entries` lock,
                 // refreshing it at our generation in the same critical
                 // section: concurrent resolvers rewrite the `DirEntry` map in
                 // place under that lock, and `dot_env::Loader::load` does
                 // file I/O between probes.
                 let dir = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
-                    match dir_info.get_entries_ref_locked(self.resolver.generation) {
+                    let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
+                    match dir_info.get_entries(&mut entries_map, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
                             entries.data.iter().map(|(k, _)| Box::from(&**k)).collect(),
                         ),
@@ -602,7 +640,7 @@ impl<'a> Transpiler<'a> {
 // `ParseResult` / `AlreadyBundled` / `ParseOptions` + `Transpiler::parse*`
 // — used by `ModuleLoader::transpile_source_code` (jsc_hooks.rs) and
 // `JSTranspiler`. The body of
-// `parse_maybe_return_file_only_allow_shared_buffer` does the source-load
+// `parse_internal` does the source-load
 // step (virtual / client-entry / `node:` fallback) and dispatches to the
 // per-loader transpile branches.
 // ══════════════════════════════════════════════════════════════════════════
@@ -648,15 +686,6 @@ pub struct ParseResult<'a> {
     pub ast: bun_ast::Ast<'a>,
     pub already_bundled: AlreadyBundled,
     pub empty: bool,
-
-    /// Owns the bytes that `source.contents` points into when they came from
-    /// `cache::Fs::read_file_with_allocator` (non-shared-buffer path) or a
-    /// decoded `data:` URL. That borrow is erased, so the backing must live at least as long as
-    /// the `ParseResult`; threading it here means it drops when the result is
-    /// recycled instead of leaking via `mem::forget` (PORTING.md §Forbidden).
-    /// `Contents::Empty`/`Borrowed` for the virtual-source / shared-buffer
-    /// paths (no-op on drop).
-    pub source_contents_backing: resolver::cache::Contents,
 }
 
 impl<'a> ParseResult<'a> {
@@ -665,7 +694,6 @@ impl<'a> ParseResult<'a> {
         arena: &'a bun_alloc::Arena,
         source: bun_ast::Source<'a>,
         loader: options::Loader,
-        source_contents_backing: resolver::cache::Contents,
     ) -> Self {
         ParseResult {
             source,
@@ -673,7 +701,6 @@ impl<'a> ParseResult<'a> {
             ast: bun_ast::Ast::empty_in(arena),
             already_bundled: AlreadyBundled::None,
             empty: true,
-            source_contents_backing,
         }
     }
 }
@@ -694,6 +721,7 @@ impl ParseOptions<'_, '_> {
 
 pub struct ParseOptions<'a, 'b> {
     pub arena: &'a Arena,
+    pub log: &'a bun_ast::Log,
     pub dirname_fd: FD,
     pub file_descriptor: Option<FD>,
 
@@ -706,12 +734,12 @@ pub struct ParseOptions<'a, 'b> {
     /// the lib.rs shim. Callers pass `transpiler.options.jsx.clone()`.
     pub jsx: crate::options_impl::jsx::Pragma,
     pub macro_remappings: MacroRemap,
-    pub macro_js_ctx: MacroJSCtx,
-    pub macro_load_states: &'a MacroLoadStates,
+    pub macro_last_argument: Option<&'a [u8]>,
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
+    /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
+    pub data_url_body: Option<&'a mut Vec<u8>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
-    pub inject_jest_globals: bool,
-    pub is_test_entry_point: bool,
+    pub test_role: bun_ast::runtime::TestRunRole,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
     pub experimental_decorators: bool,
@@ -766,25 +794,6 @@ fn to_parser_module_type(
     m: crate::options_impl::ModuleType,
 ) -> js_ast::parser::options::ModuleType {
     m
-}
-
-/// The inline `bun_resolver::fs` module exposes the `FileSystem`
-/// struct + `INSTANCE`/`INSTANCE_LOADED` statics (resolver/lib.rs:120,129) but
-/// not the `init` constructor (that lives in the still-gated file-backed
-/// `resolver/fs.rs`). All fields are `pub` and `EntriesMap`/`Mutex` have
-/// public constructors, so reproduce the singleton-init here:
-/// first call sets `top_level_dir` (defaulting to getcwd),
-/// subsequent calls return the existing instance untouched.
-fn init_file_system(top_level_dir: Option<&'static [u8]>) -> crate::Result<*mut Fs::FileSystem> {
-    // `FileSystem` initialization calls `adjustUlimit()`
-    // to raise RLIMIT_NOFILE and stores the returned limit in
-    // `file_limit`/`file_quota`, and touches the `DirEntry.EntryStore`
-    // singleton. The previous hand-built `Implementation { file_limit: 0, .. }`
-    // skipped both, so `RealFS::need_to_close_files` (resolver/lib.rs:1594)
-    // evaluated `!(0 > 254 && ..)` → always `true`, defeating directory-fd
-    // caching, and the process never had its fd ulimit raised — large module
-    // graphs could hit EMFILE where the spec build does not.
-    Fs::FileSystem::init(top_level_dir).map_err(Into::into)
 }
 
 /// Project this crate's `options::BundleOptions<'a>` into the
@@ -869,9 +878,6 @@ pub(crate) fn resolver_bundle_options_subset(
             }
         }),
         global_cache: src.global_cache,
-        // Both sides store
-        // `Option<NonNull<api::BunInstall>>`, so this is a straight copy.
-        install: src.install,
         load_package_json: src.load_package_json,
         load_tsconfig_json: src.load_tsconfig_json,
         main_field_extension_order: ropts::owned_string_list(src.main_field_extension_order),
@@ -898,7 +904,6 @@ pub(crate) fn resolver_bundle_options_subset(
         compile: src.compile_mode.is_executable(),
         supports_multiple_outputs: src.supports_multiple_outputs,
         tree_shaking: src.tree_shaking,
-        allow_runtime: src.allow_runtime,
     }
 }
 
@@ -906,19 +911,12 @@ impl<'a> Transpiler<'a> {
     /// Builds on:
     ///   * [`options::BundleOptions::from_api`] — `bun_bundler::options`
     ///   * [`Resolver::init1`] — `bun_resolver`
-    ///
-    /// `log` / `env_loader_` are raw pointers (not `&'a mut`) to
-    /// match the struct field types — the same `*Log` is aliased into
-    /// `linker.log` / `resolver.log` (see `set_log`).
     pub fn init(
         arena: &'a Arena,
-        log: *mut bun_ast::Log,
+        log: &'a bun_ast::Log,
         opts: api::TransformOptions,
         env_loader_: Option<*mut dot_env::Loader>,
     ) -> crate::Result<Transpiler<'a>> {
-        // Caller contract: `log` is never null. Validate up front so the
-        // deref sites below go through `NonNull` rather than the raw argument.
-        let log_nn = core::ptr::NonNull::new(log).expect("Transpiler::init: log is non-null");
         bun_ast::expr::data::Store::create();
         bun_ast::stmt::data::Store::create();
         // These two `create()`s are eager (not deferred to the first `parse()`)
@@ -926,13 +924,13 @@ impl<'a> Transpiler<'a> {
         // `from_api` → `defines_from_transform_options` always materialises at
         // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
         // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which `expect()`s the store exists). So there is no
+        // resets it — which asserts that the store exists). So there is no
         // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `Store::init()` only allocates the small `Store` header — the first
+        // `create()` only marks the store — the first
         // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
         // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
         // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) costs nothing beyond that header.
+        // `E::String` expression nodes) allocates nothing.
         // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
         // object-literal JSON is parsed below (during option setup) and the
         // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
@@ -941,18 +939,7 @@ impl<'a> Transpiler<'a> {
         // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
         // *do* get the side arena from the first parsed file onward.
 
-        // `FileSystem::init` wants `&'static [u8]`. Intern via `DirnameStore`
-        // (the same path `FileSystem::init` already uses for the
-        // `None`/getcwd case — fs.rs:222) so the cwd lives in the
-        // process-lifetime BSS string store without `Box::leak`. PORTING.md
-        // §Forbidden bars `Box::leak` even for singletons; on subsequent
-        // per-worker `Transpiler::init` calls the previous leak was discarded
-        // (`FileSystem::init` only stores `top_level_dir` on first call).
-        let cwd: Option<&'static [u8]> = match opts.absolute_working_dir.as_deref() {
-            Some(s) => Some(Fs::DirnameStore::instance().append_slice(s)?),
-            None => None,
-        };
-        let fs: *mut Fs::FileSystem = init_file_system(cwd)?;
+        Fs::FileSystem::init(opts.absolute_working_dir.as_deref())?;
 
         let env_loader: *mut dot_env::Loader = match env_loader_ {
             Some(l) => l,
@@ -962,7 +949,7 @@ impl<'a> Transpiler<'a> {
                     // PORTING.md §Forbidden bars `Box::leak` even for
                     // process-lifetime singletons. Transfer ownership into the
                     // global singleton via `heap::alloc` (the AtomicPtr becomes
-                    // the owner; matches `MiniEventLoop::init_global`).
+                    // the owner).
                     bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
                 }
             },
@@ -973,11 +960,10 @@ impl<'a> Transpiler<'a> {
         }
 
         // hide elapsed time when loglevel is warn or error
-        // SAFETY: caller contract — `log` is caller-owned,
-        // `env_loader` is either caller-owned or the
-        // leak above; no other live `&mut` to either at this point.
+        // SAFETY: caller contract — `env_loader` is either caller-owned or the
+        // leak above; no other live `&mut` to it at this point.
         unsafe {
-            (*env_loader).quiet = !log_nn.as_ref().level.at_least(bun_ast::Level::Info);
+            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
         }
 
         // var pool = try arena.create(ThreadPool);
@@ -985,11 +971,6 @@ impl<'a> Transpiler<'a> {
         //     .arena = arena,
         // });
 
-        // `log` stays raw — `from_api` stores it in `BundleOptions.log: *mut`
-        // and the same pointer is aliased into `Resolver::init1` / `Linker`
-        // / the struct field below. No `&'a
-        // mut Log` is materialized here, so the sibling raw pointers don't
-        // invalidate a long-lived unique borrow under stacked borrows.
         let bundle_options = options::BundleOptions::from_api(log, opts)?;
 
         // `Resolver.opts` is the resolver-crate subset
@@ -1004,19 +985,17 @@ impl<'a> Transpiler<'a> {
 
         Ok(Transpiler {
             options: bundle_options,
-            log: log_nn.as_ptr(),
             arena,
             result: options::TransformResult {
                 outbase,
                 ..Default::default()
             },
-            resolver: Resolver::init1(log_nn, fs, resolver_opts),
+            resolver: Resolver::init1(log, resolver_opts),
             output_files: Vec::new(),
             resolve_results,
             resolve_queue: ResolveQueue::default(),
             elapsed: 0,
             // .thread_pool = pool,
-            linker: crate::linker::Linker::init(log),
             env: env_loader,
         })
     }
@@ -1035,25 +1014,7 @@ impl<'a> Transpiler<'a> {
         this_parse: ParseOptions<'p, '_>,
         client_entry_point_: Option<&mut EntryPoints::ClientEntryPoint<'p>>,
     ) -> Option<ParseResult<'p>> {
-        self.parse_maybe_return_file_only_allow_shared_buffer::<RETURN_FILE_ONLY, false>(
-            this_parse,
-            client_entry_point_,
-        )
-    }
-
-    pub fn parse_maybe_return_file_only_allow_shared_buffer<
-        'p,
-        const RETURN_FILE_ONLY: bool,
-        const USE_SHARED_BUFFER: bool,
-    >(
-        &mut self,
-        this_parse: ParseOptions<'p, '_>,
-        client_entry_point_: Option<&mut EntryPoints::ClientEntryPoint<'p>>,
-    ) -> Option<ParseResult<'p>> {
-        self.parse_internal::<RETURN_FILE_ONLY, USE_SHARED_BUFFER, false>(
-            this_parse,
-            client_entry_point_,
-        )
+        self.parse_internal::<RETURN_FILE_ONLY, false>(this_parse, client_entry_point_)
     }
 
     /// References no JavaScript parser, so `--trim` can remove the parser and keep this.
@@ -1061,15 +1022,10 @@ impl<'a> Transpiler<'a> {
         &mut self,
         this_parse: ParseOptions<'p, '_>,
     ) -> Option<ParseResult<'p>> {
-        self.parse_internal::<RETURN_FILE_ONLY, false, true>(this_parse, None)
+        self.parse_internal::<RETURN_FILE_ONLY, true>(this_parse, None)
     }
 
-    fn parse_internal<
-        'p,
-        const RETURN_FILE_ONLY: bool,
-        const USE_SHARED_BUFFER: bool,
-        const DATA_ONLY: bool,
-    >(
+    fn parse_internal<'p, const RETURN_FILE_ONLY: bool, const DATA_ONLY: bool>(
         &mut self,
         this_parse: ParseOptions<'p, '_>,
         // The only caller passes `EntryPoints::ClientEntryPoint`, so the
@@ -1081,19 +1037,7 @@ impl<'a> Transpiler<'a> {
         let file_descriptor = this_parse.file_descriptor;
         let path = this_parse.path;
         let loader = this_parse.loader;
-        // Every `Log` access in this function body goes through the `log`
-        // binding below (the resolver fs/js caches reached via
-        // `self.resolver.caches.*` do not touch `resolver.log`), so this is
-        // the unique live `&mut Log` for the duration of the parse.
-        let log: &mut bun_ast::Log = self.log_mut();
-
-        // Owns the heap allocation backing `source.contents` for the
-        // non-shared-buffer file-read and `data:` URL paths. Threaded into the
-        // returned `ParseResult` so it drops with the result instead of being
-        // `mem::forget`-ed (PORTING.md §Forbidden patterns). For virtual /
-        // client-entry / `node:` / shared-buffer paths it stays `Empty`
-        // (`Drop` is a no-op).
-        let mut source_backing: resolver::cache::Contents = resolver::cache::Contents::Empty;
+        let log = this_parse.log;
 
         let source: &'p bun_ast::Source<'p> = arena.alloc('brk: {
             if let Some(virtual_source) = this_parse.virtual_source {
@@ -1112,11 +1056,9 @@ impl<'a> Transpiler<'a> {
                 break 'brk bun_ast::Source::init_path_string(path.text, b"");
             }
 
-            // The decoded body is owned in
-            // `source_backing` (below) so `source.contents` re-borrows it
-            // without leaking; never falls through to `read_file_with_allocator`
-            // (which would try to open `data:...` as a filesystem path).
-            if strings::has_prefix_comptime(path.text, b"data:") {
+            if let Some(body) = this_parse.data_url_body
+                && strings::has_prefix_comptime(path.text, b"data:")
+            {
                 use bun_resolver::data_url::DataURL;
                 let data_url = match DataURL::parse_without_check(path.text) {
                     Ok(u) => u,
@@ -1125,38 +1067,30 @@ impl<'a> Transpiler<'a> {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} parsing data url \"{}\"",
-                                bstr::BStr::new(err.name()),
+                                "Could not parse the data URL \"{}\": {}",
                                 bstr::BStr::new(path.text),
+                                bstr::BStr::new(err.name()),
                             ),
                         );
                         return None;
                     }
                 };
-                let body = match data_url.decode_data() {
+                *body = match data_url.decode_data() {
                     Ok(b) => b,
                     Err(err) => {
                         let _ = log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "{} decoding data \"{}\"",
-                                bstr::BStr::new(err.name()),
+                                "Could not decode the data URL \"{}\": {}",
                                 bstr::BStr::new(path.text),
+                                bstr::BStr::new(err.name()),
                             ),
                         );
                         return None;
                     }
                 };
-                source_backing = resolver::cache::Contents::from(body);
-                // SAFETY: `source_backing` is moved into the returned
-                // `ParseResult` (or drops on `return None`); the re-borrow is
-                // sound for the lifetime of `source.contents`' consumers, which
-                // never outlive the `ParseResult`. A real lifetime can be
-                // threaded once `bun_ast::Source.contents` becomes `Cow`.
-                let contents: &'static [u8] =
-                    unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(source_backing.as_slice()) };
-                break 'brk bun_ast::Source::init_path_string(path.text, contents);
+                break 'brk bun_ast::Source::init_path_string(path.text, &**body);
             }
 
             // Thread
@@ -1164,12 +1098,12 @@ impl<'a> Transpiler<'a> {
             // `RuntimeTranspilerStore`) so the source bytes land in the
             // job-scoped heap that `TranspilerJob::run` `mi_heap_destroy`s on
             // return — not the worker thread's default mimalloc heap.
-            let entry = match self.resolver.caches.fs.read_file_with_allocator(
+            let entry = match resolver::cache::Fs::read_file_into_arena(
                 path.text,
                 dirname_fd,
-                USE_SHARED_BUFFER,
                 file_descriptor,
-                if USE_SHARED_BUFFER { None } else { Some(arena) },
+                arena,
+                Fs::ByteOrderMark::Converted,
             ) {
                 Ok(e) => e,
                 Err(err) => {
@@ -1177,9 +1111,9 @@ impl<'a> Transpiler<'a> {
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} reading \"{}\"",
-                            bstr::BStr::new(err.name()),
+                            "Could not read \"{}\": {}",
                             bstr::BStr::new(path.text),
+                            bun_core::coreutils_error_map::Described(err.name()),
                         ),
                     );
                     return None;
@@ -1190,49 +1124,25 @@ impl<'a> Transpiler<'a> {
             {
                 *opened_file = Some(file);
             }
-            // The bytes live either in the per-thread shared
-            // buffer (`USE_SHARED_BUFFER`) or in `this_parse.arena` (no-op drop —
-            // bulk-freed by `mi_heap_destroy` when the per-call arena is
-            // recycled). Thread the
-            // provenance-tagged backing alongside the `ParseResult` so it
-            // drops when the result is recycled — no `mem::forget`
-            // (PORTING.md §Forbidden patterns).
-            source_backing = entry.contents;
-            // SAFETY: `source_backing` outlives every read through
-            // `source.contents` (it is moved into the returned `ParseResult`,
-            // and the only consumers are the parser/printer which run before
-            // the result drops).
-            let contents: &'static [u8] =
-                unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(source_backing.as_slice()) };
             bun_ast::Source {
                 path: bun_paths::fs::Path {
                     namespace: b"file",
                     ..path
                 },
-                contents: std::borrow::Cow::Borrowed(contents),
+                contents: std::borrow::Cow::Borrowed(entry.contents),
                 ..Default::default()
             }
         });
 
         if RETURN_FILE_ONLY {
-            return Some(ParseResult::empty_with(
-                arena,
-                source.clone(),
-                loader,
-                source_backing,
-            ));
+            return Some(ParseResult::empty_with(arena, source.clone(), loader));
         }
 
         if source.contents.is_empty()
             || (source.contents.len() < 33 && strings::trim(&source.contents, b"\n\r ").is_empty())
         {
             if !loader.handles_empty_file() {
-                return Some(ParseResult::empty_with(
-                    arena,
-                    source.clone(),
-                    loader,
-                    source_backing,
-                ));
+                return Some(ParseResult::empty_with(arena, source.clone(), loader));
             }
         }
 
@@ -1249,7 +1159,6 @@ impl<'a> Transpiler<'a> {
                         arena,
                         source.clone(),
                         options::Loader::Wasm,
-                        source_backing,
                     ));
                 }
 
@@ -1260,7 +1169,7 @@ impl<'a> Transpiler<'a> {
                 let _ = &this_parse.macro_remappings;
 
                 use js_ast::parser::options as p_opts;
-                let mut opts = js_ast::ParserOptions::<'_> {
+                let mut opts = js_ast::ParserOptions {
                     ts: loader.is_typescript(),
                     jsx: to_parser_jsx_pragma(jsx),
                     keep_names: true,
@@ -1274,7 +1183,6 @@ impl<'a> Transpiler<'a> {
                     bundle: false,
                     code_splitting: false,
                     package_version: b"",
-                    macro_context: None,
                     macro_remap: None,
                     warn_about_unbundled_modules: !target.is_bun(),
                     allow_unresolved: &p_opts::AllowUnresolved::DEFAULT,
@@ -1282,7 +1190,8 @@ impl<'a> Transpiler<'a> {
                     jsc_builtin_syntax: false,
                     output_format: p_opts::Format::Esm,
                     transform_only: self.options.transform_only,
-                    import_meta_glob: None,
+                    // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
+                    expand_import_meta_glob: this_parse.allow_commonjs,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1324,9 +1233,8 @@ impl<'a> Transpiler<'a> {
                 opts.features.lower_using = !target.is_bun();
                 opts.features.ascii_only = target.is_bun();
 
-                opts.features.inject_jest_globals = this_parse.inject_jest_globals;
-                opts.features.is_test_entry_point = this_parse.is_test_entry_point;
-                if !this_parse.is_test_entry_point
+                opts.features.test_role = this_parse.test_role;
+                if this_parse.test_role != bun_ast::runtime::TestRunRole::EntryPoint
                     && !source.path.is_node_module()
                     && self
                         .options
@@ -1367,30 +1275,19 @@ impl<'a> Transpiler<'a> {
                     entries: this_parse.replace_exports,
                 };
 
+                let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.
-                let define: &'p js_ast::defines::Define;
-                let transpiler = core::ptr::from_mut(self);
-                // SAFETY: `self` is not used again until the parser returns, and neither table is
-                // replaced while a parse is in flight. Erased to `'p` so the returned `Ast<'p>`
-                // is not pinned to the `&mut self` borrow.
-                unsafe {
-                    define = &*(*transpiler).options.define;
-                    opts.macro_remap = Some(&(*transpiler).options.macro_remap);
-                    opts.macro_context = Some(Self::macro_context(
-                        transpiler,
-                        this_parse.macro_load_states,
-                        this_parse.macro_js_ctx,
-                    ));
-                }
-                // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                if this_parse.allow_commonjs {
-                    // SAFETY: the resolver outlives the parse, which only calls it from this thread.
-                    opts.import_meta_glob = Some(unsafe {
-                        Resolver::import_meta_glob_host(&raw mut (*transpiler).resolver)
-                    });
-                }
+                // SAFETY: neither table is replaced while the returned `Ast<'p>`, which borrows names
+                // from them, is alive.
+                let (define, macro_remap) = unsafe {
+                    (
+                        bun_ptr::detach_lifetime_ref(&*host.options.define),
+                        bun_ptr::detach_lifetime_ref(&host.options.macro_remap),
+                    )
+                };
+                opts.macro_remap = Some(macro_remap);
 
                 // spec calls `transpiler.resolver.caches.js.parse`.
                 // The resolver-side `cache::JavaScript` is a fieldless
@@ -1404,19 +1301,19 @@ impl<'a> Transpiler<'a> {
                     define,
                     log,
                     source,
+                    &mut host,
                     this_parse.runtime_transpiler_cache,
                 ) {
                     Ok(Some(r)) => r,
                     Ok(None) | Err(_) => return None,
                 };
-                return Some(match parsed {
+                Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
                         source: source.clone(),
                         loader,
                         already_bundled: AlreadyBundled::None,
                         empty: false,
-                        source_contents_backing: source_backing,
                     },
                     js_ast::Result::Cached => ParseResult {
                         ast: bun_ast::Ast::empty_in(arena),
@@ -1424,7 +1321,6 @@ impl<'a> Transpiler<'a> {
                         loader,
                         already_bundled: AlreadyBundled::None,
                         empty: false,
-                        source_contents_backing: source_backing,
                     },
                     js_ast::Result::AlreadyBundled(already_bundled) => ParseResult {
                         ast: bun_ast::Ast::empty_in(arena),
@@ -1484,78 +1380,39 @@ impl<'a> Transpiler<'a> {
                         source: source.clone(),
                         loader,
                         empty: false,
-                        source_contents_backing: source_backing,
                     },
-                });
+                })
             }
-            // TODO: use lazy export AST
-            options::Loader::Toml
-            | options::Loader::Yaml
-            | options::Loader::Json
-            | options::Loader::Jsonc
-            | options::Loader::Json5
-            | options::Loader::Xml => {
-                return parse_data_loader(
-                    source,
-                    loader,
-                    source_backing,
-                    arena,
-                    log,
-                    this_parse.keep_json_and_toml_as_one_statement,
-                );
-            }
-            options::Loader::Text => {
-                return parse_text_loader(source, loader, source_backing, arena);
-            }
-            options::Loader::Md if !DATA_ONLY => {
-                return parse_md_loader(source, loader, source_backing, arena, log);
-            }
-            options::Loader::Wasm => {
-                return parse_wasm_loader(
-                    source,
-                    loader,
-                    source_backing,
-                    arena,
-                    &path,
-                    self.options.target,
-                    log,
-                );
-            }
-            options::Loader::Css => {}
-            options::Loader::Js
-            | options::Loader::Jsx
-            | options::Loader::Ts
-            | options::Loader::Tsx
-            | options::Loader::Md
-            | options::Loader::File
-            | options::Loader::Napi
-            | options::Loader::Base64
-            | options::Loader::Dataurl
-            | options::Loader::Bunsh
-            | options::Loader::Sqlite
-            | options::Loader::SqliteEmbedded
-            | options::Loader::Html => parse_unsupported_loader(loader, &path),
+            options::Loader::Md if !DATA_ONLY => parse_md_loader(source, loader, arena, log),
+            _ => parse_other_loader(
+                source,
+                loader,
+                arena,
+                &path,
+                self.options.target,
+                log,
+                this_parse.keep_json_and_toml_as_one_statement,
+            ),
         }
-
-        None
     }
 }
 
 // ---------------------------------------------------------------------------
 // Cold rare-loader parse paths, split out of
-// `Transpiler::parse_maybe_return_file_only_allow_shared_buffer` so the
+// `Transpiler::parse_internal` so the
 // data-format / markdown / wasm code they pull in lands in `.text.unlikely`
 // instead of being interleaved (post-LTO) with the hot JS/TS parse path.
 // ---------------------------------------------------------------------------
 
 #[cold]
 #[inline(never)]
-fn parse_data_loader<'a>(
+fn parse_other_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
-    log: &mut bun_ast::Log,
+    path: &bun_paths::fs::Path<'_>,
+    target: options::Target,
+    log: &bun_ast::Log,
     keep_json_and_toml_as_one_statement: bool,
 ) -> Option<ParseResult<'a>> {
     // `bun_parsers::*` parse into the T2 value AST
@@ -1607,9 +1464,26 @@ fn parse_data_loader<'a>(
                 Err(_) => return None,
             }
         }
-        // SAFETY: outer match arm guarantees one of the six.
-        _ => unsafe { core::hint::unreachable_unchecked() },
+        options::Loader::Text => return parse_text_loader(source, loader, arena),
+        options::Loader::Wasm => {
+            return parse_wasm_loader(source, loader, arena, path, target, log);
+        }
+        options::Loader::Css => return None,
+        options::Loader::Js
+        | options::Loader::Jsx
+        | options::Loader::Ts
+        | options::Loader::Tsx
+        | options::Loader::Md
+        | options::Loader::File
+        | options::Loader::Napi
+        | options::Loader::Base64
+        | options::Loader::Dataurl
+        | options::Loader::Bunsh
+        | options::Loader::Sqlite
+        | options::Loader::SqliteEmbedded
+        | options::Loader::Html => parse_unsupported_loader(loader, path),
     };
+    // TODO: use lazy export AST
     let mut expr = value_expr;
 
     if !keep_json_and_toml_as_one_statement
@@ -1703,21 +1577,13 @@ fn parse_data_loader<'a>(
                     symbols[count] = bun_ast::Symbol {
                         original_name: match bun_core::MutableString::ensure_valid_identifier(name)
                         {
-                            // The identifier lives in the
-                            // per-parse arena. Arena-copy the
-                            // owned `Box<[u8]>` so it is freed
-                            // with the arena instead of leaking
-                            // (PORTING.md §Forbidden patterns
-                            // bars `heap::alloc` for `&'static`).
-                            // SAFETY: ARENA — `arena` outlives
-                            // the returned `ParseResult.ast`.
-                            Ok(boxed) => bun_ast::StoreStr::new(arena.alloc_slice_copy(&boxed)),
+                            Ok(boxed) => arena.alloc_slice_copy(&boxed),
                             Err(_) => return None,
                         },
                         ..Default::default()
                     };
 
-                    let ref_ = bun_ast::Ref::init(count as u32, 0, false);
+                    let ref_ = bun_ast::Ref::new(count as u32, 0, bun_ast::RefTag::AllocatedName);
                     decls[count] = bun_ast::G::Decl {
                         binding: bun_ast::Binding::alloc(
                             arena,
@@ -1807,7 +1673,6 @@ fn parse_data_loader<'a>(
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
-        source_contents_backing: source_backing,
     });
 }
 
@@ -1816,7 +1681,6 @@ fn parse_data_loader<'a>(
 fn parse_text_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
 ) -> Option<ParseResult<'a>> {
     let expr = bun_ast::Expr::init(
@@ -1845,7 +1709,6 @@ fn parse_text_loader<'a>(
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
-        source_contents_backing: source_backing,
     });
 }
 
@@ -1854,9 +1717,8 @@ fn parse_text_loader<'a>(
 fn parse_md_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> Option<ParseResult<'a>> {
     let html: &[u8] = match bun_md::root::render_to_html(&source.contents) {
         // The rendered HTML is allocated via
@@ -1896,7 +1758,6 @@ fn parse_md_loader<'a>(
         loader,
         already_bundled: AlreadyBundled::None,
         empty: false,
-        source_contents_backing: source_backing,
     });
 }
 
@@ -1905,11 +1766,10 @@ fn parse_md_loader<'a>(
 fn parse_wasm_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    source_backing: resolver::cache::Contents,
     arena: &'a Arena,
     path: &bun_paths::fs::Path<'_>,
     target: options::Target,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> Option<ParseResult<'a>> {
     if target.is_bun() {
         if !source.is_web_assembly() {
@@ -1930,7 +1790,6 @@ fn parse_wasm_loader<'a>(
             loader,
             already_bundled: AlreadyBundled::None,
             empty: false,
-            source_contents_backing: source_backing,
         });
     }
     None
@@ -1955,10 +1814,7 @@ fn parse_unsupported_loader(loader: options::Loader, path: &bun_paths::fs::Path<
 //
 // `format` is a runtime arg rather than a const generic —
 // `bun_js_printer::Format` doesn't derive `ConstParamTy` (and can't be added
-// from this crate). All callers pass a literal anyway; the inner
-// `print_ast::<ASCII_ONLY, ENABLE_SOURCE_MAP>` keeps both const-generic
-// bools, so codegen monomorphizes the printer body identically.
-// PERF: outer `match format` is one extra branch — profile if hot.
+// from this crate).
 // ══════════════════════════════════════════════════════════════════════════
 
 use bun_js_printer as js_printer;
@@ -1992,7 +1848,7 @@ pub use js_printer::Format as PrintFormat;
 // JSTranspiler.rs, and the in-crate `transform()` path) passes the same concrete
 // `&mut BufferPrinter`. Leaving the public entry points generic forced each
 // downstream crate (bun_runtime / bun_jsc / bun_install / bun_bundler) to stamp
-// out its own copy of the 109-fn `Printer<W,A,B,C,D>` recursion tree —
+// out its own copy of the 109-fn `Printer<W>` recursion tree —
 // `llvm-nm --print-size` showed `bun_js_printer` .text at 1,367 KB,
 // with both the `_11bun_runtime` and `_7bun_jsc` copies of
 // `print_expr<…>` live in `perf` and thrashing icache against each other
@@ -2000,8 +1856,9 @@ pub use js_printer::Format as PrintFormat;
 // to the one concrete type and marking the public entry points
 // `#[inline(never)]` makes LTO emit exactly one copy in `bun_bundler`.
 impl<'a> Transpiler<'a> {
-    fn print_with_source_map_maybe<const ENABLE_SOURCE_MAP: bool>(
+    fn print_with_source_map_maybe(
         &self,
+        enable_source_map: bool,
         print_arena: &Arena,
         mut ast: bun_ast::Ast,
         source: &bun_ast::Source,
@@ -2013,7 +1870,7 @@ impl<'a> Transpiler<'a> {
         // Routed through the T0 ftrace subset like the
         // other bundler spans (`Bundler.computeChunks` etc.) —
         // `bun_perf::PerfEvent` has no JSPrinter variants yet.
-        let _trace = bun_core::perf::trace(if ENABLE_SOURCE_MAP {
+        let _trace = bun_core::perf::trace(if enable_source_map {
             "JSPrinter.printWithSourceMap"
         } else {
             "JSPrinter.print"
@@ -2040,15 +1897,6 @@ impl<'a> Transpiler<'a> {
 
         let exports_kind = ast.exports_kind;
 
-        // PERF: each `js_printer::print_*::<W, …>` call below stamps out a full
-        // `__gated_printer::Printer<W,A,B,C,D>` instantiation tree (~35 kB of
-        // .text per leaf method, 109 fns total). For `bun run` only the
-        // `EsmAscii + is_bun=true` arm executes, but rustc lays the Esm /
-        // `is_bun=false` trees out adjacent in .text, so the live variant
-        // shares 64 kB faultaround windows with dead code. Hoist the cold arms
-        // behind `#[cold] #[inline(never)]` thunks so their instantiation trees
-        // land in `.text.unlikely` instead.
-        //
         // `print_arena` is the same per-call arena that built `ast` (the one
         // passed in `ParseOptions.arena`). Do NOT use `self.arena` here: on the
         // runtime per-import path that is the VM's handle on the main heap
@@ -2056,7 +1904,8 @@ impl<'a> Transpiler<'a> {
         // printer's rope/template-string flattening (`Str::resolve_rope_if_needed`)
         // would strand its bytes in `mi_heap_main` on every print.
         match format {
-            js_printer::Format::Esm => self.print_esm_cold::<ENABLE_SOURCE_MAP>(
+            js_printer::Format::Esm => self.print_esm_cold(
+                enable_source_map,
                 print_arena,
                 writer,
                 &ast,
@@ -2065,45 +1914,26 @@ impl<'a> Transpiler<'a> {
                 source_map_context,
             ),
 
-            js_printer::Format::EsmAscii => {
-                // Runtime `target.is_bun()` bool → const-generic dispatch,
-                // hoisted into the `print_ast_esm_ascii` helper so the
-                // const-generic IS_BUN can also drive `module_type`.
-                if self.options.target.is_bun() {
-                    self.print_ast_esm_ascii::<ENABLE_SOURCE_MAP, true>(
-                        print_arena,
-                        writer,
-                        &ast,
-                        symbols,
-                        source,
-                        source_map_context,
-                        exports_kind,
-                        module_info,
-                    )
-                } else {
-                    self.print_ast_esm_ascii_not_bun_cold::<ENABLE_SOURCE_MAP>(
-                        print_arena,
-                        writer,
-                        &ast,
-                        symbols,
-                        source,
-                        source_map_context,
-                        exports_kind,
-                        module_info,
-                    )
-                }
-            }
+            js_printer::Format::EsmAscii => self.print_ast_esm_ascii(
+                enable_source_map,
+                print_arena,
+                writer,
+                &ast,
+                symbols,
+                source,
+                source_map_context,
+                exports_kind,
+                module_info,
+            ),
         }
     }
 
-    // PERF: cold thunk — see `print_with_source_map_maybe` comment. Body is
-    // verbatim from the former `Format::Esm` match arm; `#[cold]` moves the
-    // `print_ast::<false,SM>` Printer<…> tree to `.text.unlikely`.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn print_esm_cold<const ENABLE_SOURCE_MAP: bool>(
+    fn print_esm_cold(
         &self,
+        enable_source_map: bool,
         print_arena: &Arena,
         writer: &mut js_printer::BufferPrinter,
         ast: &bun_ast::Ast,
@@ -2124,26 +1954,23 @@ impl<'a> Transpiler<'a> {
             mangled_props: None,
             ..Default::default()
         };
-        js_printer::print_ast::<false, ENABLE_SOURCE_MAP>(
+        js_printer::print_ast(
             writer,
             print_arena,
             ast,
             symbols,
             source,
             opts,
+            false,
+            enable_source_map,
         )
         .map_err(Into::into)
     }
 
-    // PERF: cold thunk — see `print_with_source_map_maybe` comment. Wraps the
-    // `IS_BUN=false` instantiation so its Printer<…> tree (which `bun run`
-    // never executes) is laid out in `.text.unlikely` instead of interleaved
-    // with the hot `IS_BUN=true` tree.
-    #[cold]
-    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn print_ast_esm_ascii_not_bun_cold<const ENABLE_SOURCE_MAP: bool>(
+    fn print_ast_esm_ascii(
         &self,
+        enable_source_map: bool,
         print_arena: &Arena,
         writer: &mut js_printer::BufferPrinter,
         ast: &bun_ast::Ast,
@@ -2153,32 +1980,7 @@ impl<'a> Transpiler<'a> {
         exports_kind: bun_ast::ExportsKind,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<usize> {
-        self.print_ast_esm_ascii::<ENABLE_SOURCE_MAP, false>(
-            print_arena,
-            writer,
-            ast,
-            symbols,
-            source,
-            source_map_context,
-            exports_kind,
-            module_info,
-        )
-    }
-
-    // hoisted out of print_with_source_map_maybe to express the
-    // is-bun bool dispatch as a const generic.
-    #[allow(clippy::too_many_arguments)]
-    fn print_ast_esm_ascii<const ENABLE_SOURCE_MAP: bool, const IS_BUN: bool>(
-        &self,
-        print_arena: &Arena,
-        writer: &mut js_printer::BufferPrinter,
-        ast: &bun_ast::Ast,
-        symbols: bun_ast::symbol::Map,
-        source: &bun_ast::Source,
-        source_map_context: Option<js_printer::SourceMapHandler<'_>>,
-        exports_kind: bun_ast::ExportsKind,
-        module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-    ) -> crate::Result<usize> {
+        let is_bun = self.options.target.is_bun();
         let opts = js_printer::Options {
             bundling: false,
             require_ref: Some(ast.require_ref),
@@ -2187,7 +1989,7 @@ impl<'a> Transpiler<'a> {
             minify_syntax: self.options.minify_syntax,
             minify_identifiers: self.options.minify_identifiers,
             code_coverage: self.options.code_coverage,
-            module_type: if IS_BUN && self.options.transform_only {
+            module_type: if is_bun && self.options.transform_only {
                 // this is for when using `bun build --no-bundle`
                 // it should copy what was passed for the cli
                 self.options.output_format
@@ -2209,13 +2011,15 @@ impl<'a> Transpiler<'a> {
             target: to_bundle_enums_target(self.options.target),
             ..Default::default()
         };
-        js_printer::print_ast::<IS_BUN, ENABLE_SOURCE_MAP>(
+        js_printer::print_ast(
             writer,
             print_arena,
             ast,
             symbols,
             source,
             opts,
+            is_bun,
+            enable_source_map,
         )
         .map_err(Into::into)
     }
@@ -2237,7 +2041,8 @@ impl<'a> Transpiler<'a> {
         writer: &mut js_printer::BufferPrinter,
         format: js_printer::Format,
     ) -> crate::Result<usize> {
-        self.print_with_source_map_maybe::<false>(
+        self.print_with_source_map_maybe(
+            false,
             print_arena,
             result.ast,
             &result.source,
@@ -2269,7 +2074,8 @@ impl<'a> Transpiler<'a> {
             .get()
             .unwrap_or(false)
         {
-            return self.print_with_source_map_maybe::<false>(
+            return self.print_with_source_map_maybe(
+                false,
                 print_arena,
                 result.ast,
                 &result.source,
@@ -2279,7 +2085,8 @@ impl<'a> Transpiler<'a> {
                 module_info,
             );
         }
-        self.print_with_source_map_maybe::<true>(
+        self.print_with_source_map_maybe(
+            true,
             print_arena,
             result.ast,
             &result.source,
@@ -2347,9 +2154,11 @@ impl<'a> Transpiler<'a> {
                 Ok(r) => r,
                 Err(err) => {
                     bun_core::pretty_error!(
-                        "Error resolving \"{}\": {}\n",
-                        bstr::BStr::new(entry),
-                        err.name(),
+                        "{}\n",
+                        EntryPointFailure {
+                            err: err.into(),
+                            entry_point: entry,
+                        },
                     );
                     continue;
                 }
@@ -2357,7 +2166,7 @@ impl<'a> Transpiler<'a> {
 
             if result.path_const().is_none() {
                 bun_core::pretty_error!(
-                    "\"{}\" is disabled due to \"browser\" field in package.json.\n",
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it\n",
                     bstr::BStr::new(entry),
                 );
                 continue;
@@ -2379,34 +2188,18 @@ impl<'a> Transpiler<'a> {
 
     pub fn transform(
         &mut self,
-        log: *mut bun_ast::Log,
         _opts: api::TransformOptions,
     ) -> crate::Result<options::TransformResult> {
         let _ = self.enqueue_entry_points();
 
-        // `log` is the same `*mut Log` stored on `self.log`; caller
-        // (`BuildCommand::exec`) holds it for the process lifetime.
-        let _ = log;
-        if self.log().level.at_least(bun_ast::Level::Debug) {
+        if self.log().level.get().at_least(bun_ast::Level::Debug) {
             self.resolver.debug_logs = Some(resolver::DebugLogs::init()?);
         }
         self.options.transform_only = true;
 
-        // Only the main-thread transpiler reaches here; worker option clones
-        // carry `output_dir_handle: None` and would route output to stdout.
-        let outstream = match self
-            .options
-            .output_dir_handle
-            .as_ref()
-            .map(bun_sys::Dir::fd)
-        {
-            None => TransformOutstream::Stdout,
-            Some(output_dir) => TransformOutstream::Dir(output_dir),
-        };
-        self.process_resolve_queue(self.options.import_path_format, outstream)?;
+        self.process_resolve_queue(self.options.import_path_format)?;
 
-        if bun_core::FeatureFlags::TRACING
-            && self.options.log().level.at_least(bun_ast::Level::Info)
+        if bun_core::FeatureFlags::TRACING && self.log().level.get().at_least(bun_ast::Level::Info)
         {
             bun_core::pretty_errorln!(
                 "<r><d>\n---Tracing---\nResolve time:      {}\nParsing time:      {}\n---Tracing--\n\n<r>",
@@ -2420,9 +2213,7 @@ impl<'a> Transpiler<'a> {
         let outbase: Box<[u8]> = self.result.outbase.clone();
         let output_files: Box<[options::OutputFile]> =
             std::mem::take(&mut self.output_files).into_boxed_slice();
-        // SAFETY: see above (`self.log` is the same pointer as `log`).
-        let final_result =
-            options::TransformResult::init(outbase, output_files, unsafe { &mut *self.log })?;
+        let final_result = options::TransformResult::init(outbase, output_files, self.log())?;
         Ok(final_result)
     }
 
@@ -2431,27 +2222,21 @@ impl<'a> Transpiler<'a> {
     fn process_resolve_queue(
         &mut self,
         import_path_format: options::ImportPathFormat,
-        outstream: TransformOutstream,
     ) -> crate::Result<()> {
-        let macro_load_states = MacroLoadStates::default();
         while let Some(item) = self.resolve_queue.pop_front() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
             bun_ast::store_ast_alloc_heap::reset();
 
-            let errors_before = self.log().errors;
-            let output_file = match self.build_with_resolve_result_eager(
-                &item,
-                import_path_format,
-                outstream,
-                &macro_load_states,
-            ) {
+            let errors_before = self.log().errors.get();
+            let output_file = match self.build_with_resolve_result_eager(&item, import_path_format)
+            {
                 Ok(Some(f)) => f,
                 Ok(None) => continue,
                 Err(err) => {
                     // Print errors (unlike parse errors) add nothing to the
                     // log, and an unlogged failure exits 0 with no output.
-                    if self.log().errors == errors_before {
+                    if self.log().errors.get() == errors_before {
                         let path: &[u8] = item.path_const().map(|p| p.text).unwrap_or(b"");
                         let message: &str = match err {
                             crate::Error::JsPrinter(js_printer::Error::StackOverflow) => {
@@ -2459,7 +2244,7 @@ impl<'a> Transpiler<'a> {
                             }
                             _ => "Failed to generate code for",
                         };
-                        self.log_mut().add_error_fmt(
+                        self.log().add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!("{} \"{}\"", message, bstr::BStr::new(path)),
@@ -2513,7 +2298,7 @@ impl<'a> Transpiler<'a> {
             "entry naming is '{}', consider adding '[hash]' to make filenames unique",
             bstr::BStr::new(&self.entry_naming_template().data),
         )?;
-        self.log_mut().add_range_error_with_notes(
+        self.log().add_range_error_with_notes(
             None,
             Default::default(),
             msg,
@@ -2529,8 +2314,6 @@ impl<'a> Transpiler<'a> {
         &mut self,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
-        _outstream: TransformOutstream,
-        macro_load_states: &MacroLoadStates,
     ) -> crate::Result<Option<options::OutputFile>> {
         if resolve_result.flags.is_external() {
             return Ok(None);
@@ -2595,24 +2378,25 @@ impl<'a> Transpiler<'a> {
                     m
                 };
 
+                let mut data_url_body = Vec::new();
                 let parse_opts = ParseOptions {
                     arena: self.arena,
+                    log: self.log(),
                     path: bun_paths::fs::Path::init(file_path_text),
                     loader,
                     dirname_fd,
                     file_descriptor: None,
                     opened_file: None,
                     macro_remappings,
-                    macro_js_ctx: default_macro_js_value(),
-                    macro_load_states,
+                    macro_last_argument: None,
                     jsx,
                     emit_decorator_metadata,
                     experimental_decorators,
                     use_define_for_class_fields,
                     virtual_source: None,
+                    data_url_body: Some(&mut data_url_body),
                     replace_exports: Default::default(),
-                    inject_jest_globals: false,
-                    is_test_entry_point: false,
+                    test_role: bun_ast::runtime::TestRunRole::None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
                     dont_bundle_twice: false,
@@ -2630,7 +2414,8 @@ impl<'a> Transpiler<'a> {
                 if !self.options.transform_only {
                     let origin = self.options.origin.url();
                     if !self.options.target.is_bun() {
-                        self.linker.link::<false, false>(
+                        crate::Linker::link::<false, false>(
+                            self.log(),
                             &self.options,
                             &file_path,
                             &mut result,
@@ -2638,7 +2423,8 @@ impl<'a> Transpiler<'a> {
                             import_path_format,
                         )?;
                     } else {
-                        self.linker.link::<false, true>(
+                        crate::Linker::link::<false, true>(
+                            self.log(),
                             &self.options,
                             &file_path,
                             &mut result,
@@ -2668,12 +2454,13 @@ impl<'a> Transpiler<'a> {
                         js_printer::Format::EsmAscii,
                     )?,
                 };
+                drop(data_url_body);
                 output_file.value = crate::output_file::Value::Buffer {
                     bytes: writer.ctx.written().to_vec().into_boxed_slice(),
                 };
             }
             options::Loader::Dataurl | options::Loader::Base64 => {
-                self.log_mut().add_error_fmt(
+                self.log().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
@@ -2779,29 +2566,23 @@ impl<'a> Transpiler<'a> {
     ) -> Option<crate::output_file::Value> {
         use crate::bun_css;
 
-        let entry = match self.resolver.caches.fs.read_file_with_allocator(
-            file_path_text,
-            dirname_fd,
-            false,
-            None,
-            None,
-        ) {
+        let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.log_mut().add_error_fmt(
+                let _ = self.log().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "{} reading \"{}\"",
-                        err.name(),
+                        "Could not read \"{}\": {}",
                         bstr::BStr::new(file_path_pretty),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     ),
                 );
                 return None;
             }
         };
 
-        let mut opts = bun_css::ParserOptions::default(Some(self.log_mut()));
+        let mut opts = bun_css::ParserOptions::default(Some(self.log()));
         const CSS_MODULE_SUFFIX: &[u8] = b".module.css";
         let enable_css_modules = file_path_text.len() > CSS_MODULE_SUFFIX.len()
             && strings::eql_comptime(
@@ -2817,26 +2598,34 @@ impl<'a> Transpiler<'a> {
 
         let (mut sheet, extra) = match bun_css::StyleSheet::<bun_css::DefaultAtRule>::parse(
             alloc,
-            entry.contents(),
+            &contents,
             opts,
             None,
             bun_ast::Index::source(0u32),
         ) {
             Ok(v) => v,
             Err(e) => {
-                let _ = self.log_mut().add_error_fmt(
+                let _ = self.log().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{} parsing", e),
+                    format_args!(
+                        "Could not parse \"{}\": {}",
+                        bstr::BStr::new(file_path_pretty),
+                        e
+                    ),
                 );
                 return None;
             }
         };
         if let Err(e) = sheet.minify(alloc, &bun_css::MinifyOptions::default(), &extra) {
-            self.log_mut().add_error_fmt(
+            self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
-                format_args!("{} while minifying", e.kind),
+                format_args!(
+                    "Could not minify \"{}\": {}",
+                    bstr::BStr::new(file_path_pretty),
+                    e.kind
+                ),
             );
             return None;
         }
@@ -2854,10 +2643,14 @@ impl<'a> Transpiler<'a> {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.log_mut().add_error_fmt(
+                self.log().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{} while printing", e),
+                    format_args!(
+                        "Could not generate CSS for \"{}\": {}",
+                        bstr::BStr::new(file_path_pretty),
+                        e
+                    ),
                 );
                 return None;
             }
@@ -2877,9 +2670,8 @@ impl<'a> Transpiler<'a> {
         file_path_text: &'static [u8],
         file_path_ext: &[u8],
     ) -> crate::Result<crate::output_file::Value> {
-        let hashed_name = self
-            .linker
-            .get_hashed_filename(&bun_paths::fs::Path::init(file_path_text), None)?;
+        let hashed_name =
+            crate::Linker::get_hashed_filename(&bun_paths::fs::Path::init(file_path_text), None)?;
         let mut pathname = Vec::with_capacity(hashed_name.len() + file_path_ext.len());
         pathname.extend_from_slice(hashed_name);
         pathname.extend_from_slice(file_path_ext);
@@ -2889,13 +2681,4 @@ impl<'a> Transpiler<'a> {
             },
         ))
     }
-}
-
-/// Outstream selector for `process_resolve_queue` /
-/// `build_with_resolve_result_eager` — a runtime enum since the only
-/// behavioural difference is unused (`_ = outstream`).
-#[derive(Clone, Copy)]
-enum TransformOutstream {
-    Stdout,
-    Dir(#[expect(dead_code)] bun_sys::Fd),
 }

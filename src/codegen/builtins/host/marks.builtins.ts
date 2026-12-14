@@ -143,7 +143,7 @@ export default b.declarations(
   // RequestContext.rs render_missing_invalid_response(): an answer that is no Response.
   marked("PrintsWhatHandlersAnswer", [
     "Bun.serve",
-    ...["HTTPServer", "HTTPSServer", "DebugHTTPServer", "DebugHTTPSServer"].map(name => `%${name}%.prototype.reload`),
+    ...["HTTPServer", "HTTPSServer"].map(name => `%${name}%.prototype.reload`),
   ]),
   // RequestContext.rs: an answer that is a Response is sent, and nobody prints it.
   marked("InstancesAreAnswersThatHostTakes", ["Response"]),

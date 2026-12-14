@@ -7,7 +7,7 @@ use bun_collections::{DynamicBitSet, index_sort};
 use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 
 use crate::lockfile::override_map::OverrideRule;
-use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile::package::{PackageColumns as _, PackageKind};
 use crate::lockfile::{LoadResult, Lockfile, Package, PackageIndexEntry, print_log_errors};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::{
@@ -575,7 +575,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
                 lockfile,
                 &lockfile.buffers.resolutions,
                 core::slice::from_ref(&v),
-                true,
+                crate::lockfile::reachable::Skip::Nothing,
                 crate::lockfile::reachable::Options::all(0),
             );
             let needed: Vec<PackageID> = orphaned
@@ -597,7 +597,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         }
     };
 
-    index_sort::sort_vec_by(&mut kept, |(a, _), (b, _)| {
+    index_sort::sort_slice_by(&mut kept, |(a, _), (b, _)| {
         order_by_name_then_version(lockfile, *a, *b)
     });
     let kept: Vec<Box<[u8]>> = kept
@@ -666,7 +666,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
             let mut from: Vec<u8> = Vec::new();
             let _ = write!(from, "{}", from_version.fmt(buf));
             let mut survivors: Vec<PackageID> = moved_to.clone();
-            index_sort::sort_vec_by(&mut survivors, |&a, &b| {
+            index_sort::sort_slice_by(&mut survivors, |&a, &b| {
                 pkg_res[a as usize]
                     .npm()
                     .version
@@ -789,7 +789,7 @@ pub fn dedupe_before_install(
         }
         LoadResult::Err(cause) => {
             if !quiet {
-                cause.report(manager.log_mut());
+                cause.report(manager.log);
             }
             Global::exit(1);
         }
@@ -817,7 +817,7 @@ pub fn dedupe_before_install(
 
 fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Result<bool> {
     let quiet = manager.options.log_level == LogLevel::Silent;
-    let log = manager.log_mut();
+    let log = manager.log;
     let path: &[u8] = manager.root_package_json_path.as_bytes();
     let (source, json) =
         match manager
@@ -837,13 +837,15 @@ fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Re
     let mut lockfile = Lockfile::default();
     let mut root = Package::default();
     let mut resolver: () = ();
+    let (root_ctx, ctx) = manager.root_parse_context();
     if let Err(err) = root.parse_with_json(
         &mut lockfile,
-        manager,
+        ctx,
         log,
         &source,
         json,
         &mut resolver,
+        PackageKind::Main(root_ctx),
         Features::main(),
     ) {
         if !quiet {

@@ -20,7 +20,19 @@ pub enum Value {
 }
 
 impl Value {
-    bun_core::enum_unwrap!(pub Value, Manifest => fn manifest / manifest_mut -> npm::PackageManifest);
+    fn with_freshness(&mut self) -> Option<(&mut npm::PackageManifest, Freshness)> {
+        match self {
+            Value::Manifest(m) => Some((m, Freshness::Fresh)),
+            Value::Expired(m) => Some((m, Freshness::Expired)),
+            Value::NotFound => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    Expired,
 }
 
 type ManifestHashMap =
@@ -40,11 +52,9 @@ type ManifestHashMap =
 /// Construct via `PackageManager::manifest_disk_cache_ctx`.
 #[derive(Clone, Copy)]
 pub struct DiskCacheCtx {
-    pub(crate) enable_manifest_cache: bool,
     pub(crate) enable_manifest_cache_control: bool,
     /// `pm.getCacheDirectory()` — pre-opened so the lookup never needs `&mut
-    /// PackageManager`. `None` iff `enable_manifest_cache` is false (the only
-    /// branch that reads it is gated on that flag).
+    /// PackageManager`. `None` when the manifest cache is off.
     pub(crate) cache_directory: Option<Fd>,
     pub(crate) timestamp_for_manifest_cache_control: u32,
     /// `--prefer-offline` / `--offline`: a cached manifest counts as fresh regardless of
@@ -88,7 +98,16 @@ impl PackageManifestMap {
         name_hash: PackageNameHash,
         needs_extended_manifest: bool,
     ) -> Option<&mut npm::PackageManifest> {
-        self.by_name_hash_allow_expired(ctx, scope, name, name_hash, None, needs_extended_manifest)
+        match self.by_name_hash_allow_expired(
+            ctx,
+            scope,
+            name,
+            name_hash,
+            needs_extended_manifest,
+        )? {
+            (m, Freshness::Fresh) => Some(m),
+            (_, Freshness::Expired) => None,
+        }
     }
 
     /// `by_name_hash` without the disk fallback, so callers holding
@@ -109,15 +128,13 @@ impl PackageManifestMap {
         ctx: DiskCacheCtx,
         scope: &npm::registry::Scope,
         name: &[u8],
-        is_expired: Option<&mut bool>,
         needs_extended_manifest: bool,
-    ) -> Option<&mut npm::PackageManifest> {
+    ) -> Option<(&mut npm::PackageManifest, Freshness)> {
         self.by_name_hash_allow_expired(
             ctx,
             scope,
             name,
             StringBuilder::string_hash(name),
-            is_expired,
             needs_extended_manifest,
         )
     }
@@ -133,9 +150,8 @@ impl PackageManifestMap {
         scope: &npm::registry::Scope,
         name: &[u8],
         name_hash: PackageNameHash,
-        is_expired: Option<&mut bool>,
         needs_extended_manifest: bool,
-    ) -> Option<&mut npm::PackageManifest> {
+    ) -> Option<(&mut npm::PackageManifest, Freshness)> {
         match self.hash_map.entry(name_hash) {
             Entry::Occupied(occ) => {
                 let value_ptr = occ.into_mut();
@@ -156,66 +172,31 @@ impl PackageManifestMap {
                         unreachable!()
                     };
                     *value_ptr = Value::Expired(m);
-                } else if let Value::Manifest(m) = value_ptr {
-                    return Some(m);
                 }
-
-                if let Some(expiry) = is_expired {
-                    if let Value::Expired(m) = value_ptr {
-                        *expiry = true;
-                        return Some(m);
-                    }
-                }
-
-                None
+                value_ptr.with_freshness()
             }
             Entry::Vacant(vac) => {
-                if ctx.enable_manifest_cache {
-                    // `ctx.cache_directory` is `Some` iff `enable_manifest_cache`
-                    // (see `manifest_disk_cache_ctx`).
-                    let cache_fd = ctx.cache_directory.expect("cache_directory");
+                if let Some(cache_fd) = ctx.cache_directory {
                     if let Some(manifest) = npm::package_manifest::Serializer::load_by_file_id(
                         scope, cache_fd, name, name_hash,
                     ) {
-                        if needs_extended_manifest && !manifest.pkg.has_extended_manifest() {
-                            let value_ptr = vac.insert(Value::Expired(manifest));
-                            if let Some(expiry) = is_expired {
-                                *expiry = true;
-                                let Value::Expired(m) = value_ptr else {
-                                    unreachable!()
-                                };
-                                return Some(m);
-                            }
-                            return None;
-                        }
-
-                        if ctx.accept_expired
-                            || (ctx.enable_manifest_cache_control
-                                && manifest.pkg.public_max_age
-                                    > ctx.timestamp_for_manifest_cache_control
-                                && !npm::registry::expires_too_late(
-                                    manifest.pkg.public_max_age,
-                                    ctx.timestamp_for_manifest_cache_control,
-                                ))
-                        {
-                            let value_ptr = vac.insert(Value::Manifest(manifest));
-                            let Value::Manifest(m) = value_ptr else {
-                                unreachable!()
+                        let value =
+                            if needs_extended_manifest && !manifest.pkg.has_extended_manifest() {
+                                Value::Expired(manifest)
+                            } else if ctx.accept_expired
+                                || (ctx.enable_manifest_cache_control
+                                    && manifest.pkg.public_max_age
+                                        > ctx.timestamp_for_manifest_cache_control
+                                    && !npm::registry::expires_too_late(
+                                        manifest.pkg.public_max_age,
+                                        ctx.timestamp_for_manifest_cache_control,
+                                    ))
+                            {
+                                Value::Manifest(manifest)
+                            } else {
+                                Value::Expired(manifest)
                             };
-                            return Some(m);
-                        } else {
-                            let value_ptr = vac.insert(Value::Expired(manifest));
-
-                            if let Some(expiry) = is_expired {
-                                *expiry = true;
-                                let Value::Expired(m) = value_ptr else {
-                                    unreachable!()
-                                };
-                                return Some(m);
-                            }
-
-                            return None;
-                        }
+                        return vac.insert(value).with_freshness();
                     }
                 }
 

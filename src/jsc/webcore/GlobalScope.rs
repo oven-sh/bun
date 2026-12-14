@@ -1,0 +1,198 @@
+//! https://html.spec.whatwg.org/multipage/workers.html#the-global-scope
+
+use core::cell::Cell;
+
+use super::event::{Event, EventType};
+use super::event_target::{Change, EventTarget, Overrides, Target};
+use super::message_port::MessagePortRef;
+use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
+use crate::generated_bindgen::event::EventName;
+use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
+use crate::generated_bindgen::global_scope::js_GlobalScope as js;
+use crate::js_object::Writable;
+use crate::{JSObject, Stopped, WeakDomContext};
+
+#[derive(Default)]
+pub struct GlobalScope {
+    has_entry_settled: Cell<bool>,
+}
+
+type Object<'a> = JsWrapper<'a, GlobalScope>;
+
+static OVERRIDES: Overrides = Overrides {
+    did_change_listeners: Some(did_change_listeners),
+    is_global_scope: true,
+    ..Overrides::NONE
+};
+
+fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>) {
+    let target = target.payload_guard();
+    if let Some(context) = target.context() {
+        context.set_global_scope_awaits_messages(target.has_listeners(heap, EventName::Message));
+    }
+}
+
+impl GlobalScope {
+    fn existing<'a>(heap: &JsHeap<'a>) -> Option<Object<'a>> {
+        heap.global_scope_object()?.as_wrapper()
+    }
+
+    fn of<'a>(heap: &JsHeap<'a>) -> Object<'a> {
+        Self::existing(heap).unwrap_or_else(|| {
+            let this = Self::default().into_js(heap);
+            heap.set_global_scope_object(this.as_value());
+            this
+        })
+    }
+
+    // ── events ──
+
+    /// `None` if it has never had a listener.
+    pub(super) fn existing_target<'a>(heap: &JsHeap<'a>) -> Option<Target<'a>> {
+        js::event_target(Self::existing(heap)?, heap)
+    }
+
+    pub(super) fn target<'a>(heap: &JsHeap<'a>) -> Target<'a> {
+        let this = Self::of(heap);
+        js::event_target(this, heap).unwrap_or_else(|| {
+            let target = EventTarget::new(WeakDomContext::of_realm(heap), &OVERRIDES);
+            let target = target.into_js(heap);
+            js::set_event_target(this, heap, target);
+            target
+        })
+    }
+
+    fn event_handler<'a>(heap: &JsHeap<'a>, name: EventName) -> JsLocal<'a> {
+        let handler = |target| EventTarget::event_handler(target, heap, name);
+        Self::existing_target(heap).map_or(JsLocal::NULL, handler)
+    }
+
+    pub(crate) fn onmessage<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
+        Self::event_handler(heap, EventName::Message)
+    }
+
+    pub(crate) fn set_onmessage<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, ()> {
+        EventTarget::set_event_handler(Self::target(heap), heap, EventName::Message, value)
+    }
+
+    pub(crate) fn onerror<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
+        Self::event_handler(heap, EventName::Error)
+    }
+
+    pub(crate) fn set_onerror<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, ()> {
+        EventTarget::set_event_handler(Self::target(heap), heap, EventName::Error, value)
+    }
+
+    pub(super) fn remove_all_event_listeners(heap: &JsHeap<'_>) {
+        if let Some(target) = Self::existing_target(heap) {
+            EventTarget::remove_all_listeners(target, heap);
+        }
+    }
+
+    // ── Bun.serve() ──
+
+    /// What `request.params` inherits from. No name of a parameter is found there.
+    pub fn request_params_prototype<'a>(heap: &JsHeap<'a>) -> JsLocal<'a, JSObject> {
+        let realm = heap.default_realm();
+        let this = Self::of(realm);
+        js::request_params_prototype(this, realm).unwrap_or_else(|| {
+            let root = realm.create_object_without_prototype();
+            (root.upcast()).put_to_string_tag(realm, "RequestParams", Writable::Yes);
+            let prototype = realm.create_object_with_prototype(root.as_seen().upcast());
+            js::set_request_params_prototype(this, realm, prototype.as_seen().upcast());
+            prototype.as_seen().upcast()
+        })
+    }
+
+    // ── node:worker_threads ──
+
+    /// The `Map` of `setEnvironmentData()`, of which a new worker gets a clone.
+    pub(super) fn environment_data<'a>(heap: &JsHeap<'a>) -> Option<JsLocal<'a>> {
+        js::environment_data(Self::existing(heap)?, heap)
+    }
+
+    pub(super) fn set_environment_data<'a>(heap: &JsHeap<'a>, data: JsLocal<'a>) {
+        js::set_environment_data(Self::of(heap), heap, data);
+    }
+
+    pub(crate) fn stdio_ports<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
+        let ports = Self::existing(heap).and_then(|this| js::stdio_ports(this, heap));
+        ports.map_or(JsLocal::UNDEFINED, JsLocal::as_value)
+    }
+
+    pub(super) fn set_stdio_ports<'a>(heap: &JsHeap<'a>, ports: JsLocal<'a, JSObject>) {
+        js::set_stdio_ports(Self::of(heap), heap, ports);
+    }
+
+    pub(super) fn set_parent_port<'a>(heap: &JsHeap<'a>, port: JsWrapper<'a, MessagePortRef>) {
+        js::set_parent_port(Self::of(heap), heap, port);
+    }
+
+    pub(super) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {
+        js::set_entry_evaluated_hook(Self::of(heap), heap, hook);
+    }
+
+    /// As in Node, `parentPort` delivers nothing while the module that handles its messages is loading.
+    pub(super) fn holds_back<'a>(heap: &JsHeap<'a>, port: JsWrapper<'a, MessagePortRef>) -> bool {
+        Self::existing(heap).is_some_and(|this| {
+            !this.payload_guard().has_entry_settled.get()
+                && js::parent_port(this, heap).is_some_and(|it| it.to_js() == port.to_js())
+        })
+    }
+
+    /// The entry module of the worker has been evaluated, or has failed. What it has thrown is dropped.
+    pub(crate) fn entry_settled(cx: &mut JsScope<'_>) -> core::result::Result<(), Stopped> {
+        let (heap, this) = (&cx.heap, Self::of(&cx.heap));
+        this.payload_guard().has_entry_settled.set(true);
+        if let Some(port) = js::parent_port(this, heap) {
+            port.payload_guard().start_if_held_back(port, heap);
+        }
+        let Some(hook) = js::entry_evaluated_hook(this, heap) else {
+            return Ok(());
+        };
+        js::clear_entry_evaluated_hook(this);
+        cx.catch(crate::JsError::Thrown)?;
+        let Some(hook) = hook.as_value().as_callable() else {
+            return Ok(());
+        };
+        match hook.call(cx, hook, &[]) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let error = error.into_js_error(cx.global());
+                cx.catch(error)
+            }
+        }
+    }
+}
+
+pub(crate) fn add_event_listener<'a>(
+    heap: &JsHeap<'a>,
+    kind: EventType<'a>,
+    listener: Option<JsLocal<'a, JSObject>>,
+    options: OptionsToAdd<'a>,
+) -> Result<'a, ()> {
+    let Some(listener) = listener else {
+        return Ok(());
+    };
+    let target = GlobalScope::target(heap);
+    (target.payload_guard()).add_with_options(target, heap, kind, listener, options)
+}
+
+pub(crate) fn remove_event_listener<'a>(
+    heap: &JsHeap<'a>,
+    kind: EventType<'a>,
+    listener: Option<JsLocal<'a, JSObject>>,
+    options: OptionsToRemove,
+) {
+    if let Some(target) = GlobalScope::existing_target(heap) {
+        (target.payload_guard()).remove_event_listener(target, heap, kind, listener, options);
+    }
+}
+
+pub(crate) fn dispatch_event<'a>(
+    cx: &mut JsScope<'a>,
+    event: JsWrapper<'a, Event>,
+) -> Result<'a, bool> {
+    let target = GlobalScope::target(&cx.heap);
+    target.payload_guard().dispatch_event(target, cx, event)
+}

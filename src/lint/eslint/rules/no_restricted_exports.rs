@@ -44,7 +44,7 @@ impl NoRestrictedExports {
     /// statement.
     fn check_declared_name<'a>(&self, name: Name<'a>, at: Span, statement: Stmt<'a>, cx: &Cx<'a, Self>) {
         if self.is_restricted_name(name) {
-            let location = if cx.language().is_oxlint { statement.span() } else { at };
+            let location = if cx.language().is_oxlint() { statement.span() } else { at };
             cx.report(location, RESTRICTED_NAMED).data("name", name);
         }
     }
@@ -58,11 +58,11 @@ impl NoRestrictedExports {
         statement: Stmt<'a>,
         cx: &Cx<'a, Self>,
     ) {
-        let location = if cx.language().is_oxlint { statement.span() } else { exported.span() };
+        let location = if cx.language().is_oxlint() { statement.span() } else { exported.span() };
         if self.is_restricted_name(exported.name()) {
             cx.report(location, RESTRICTED_NAMED).data("name", exported);
         } else if restricts_default && exported.name().is("default") {
-            cx.report(location, if cx.language().is_oxlint { oxlint_message } else { RESTRICTED_DEFAULT });
+            cx.report(location, if cx.language().is_oxlint() { oxlint_message } else { RESTRICTED_DEFAULT });
         }
     }
 
@@ -132,7 +132,7 @@ impl NoRestrictedExports {
                             true => declaration.binding_span(),
                             false => binding.span(),
                         };
-                        let location = if cx.language().is_oxlint { statement.span() } else { at };
+                        let location = if cx.language().is_oxlint() { statement.span() } else { at };
                         cx.report(location, RESTRICTED_NAMED).data("name", name);
                     });
                 }

@@ -3,7 +3,7 @@ use bun_sema::bind::{Binding, CodeUnit, Parent};
 use bun_sema::check::aot::{IndexKey, IndexSignature, MemberLookup, PositionTypes, ShapeKind};
 use bun_sema::hir::{
     BinOp, Branches, ExprId, ExprKind, File, FnId, MemberKey, PatKind, Prop, PropId, PropKey,
-    PropKind, VarKind, is_proto_setter,
+    PropKind, Span, VarKind, is_proto_setter,
 };
 use rustc_hash::FxHashSet;
 use smallvec::{SmallVec, smallvec};
@@ -540,6 +540,12 @@ fn get_method_function(hir: &File<'_>, prop: &Prop) -> FnId {
     function
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Enter,
+    Leave,
+}
+
 pub(in crate::lower) fn is_born_level_by_level(
     lowering: &FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
@@ -556,15 +562,15 @@ pub(in crate::lower) fn is_born_level_by_level(
     if !known.contains_key(&literal) && is_laid_out_in_line_by_the_walk(hir, literal) {
         known.insert(literal, ListsInside::None);
     }
-    let mut pending: SmallVec<[(ExprId, bool); 8]> = smallvec![(literal, false)];
-    while let Some((expression, is_left)) = pending.pop() {
+    let mut pending: SmallVec<[(ExprId, Step); 8]> = smallvec![(literal, Step::Enter)];
+    while let Some((expression, step)) = pending.pop() {
         if known.contains_key(&expression) {
             continue;
         }
         let inside = find_literals_inside(hir, expression);
-        if !is_left && !inside.is_empty() {
-            pending.push((expression, true));
-            pending.extend(inside.iter().map(|&inner| (inner, false)));
+        if step == Step::Enter && !inside.is_empty() {
+            pending.push((expression, Step::Leave));
+            pending.extend(inside.iter().map(|&inner| (inner, Step::Enter)));
             continue;
         }
         let is_filled_list =
@@ -651,11 +657,9 @@ pub(in crate::lower) fn is_empty_without_prototype(hir: &File<'_>, literal: Expr
 pub(crate) fn lower_object_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
+    props: Span<PropId>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::Object(props) = hir[literal].kind else {
-        unreachable!("lower_object_literal takes an Object expression");
-    };
     if is_empty_without_prototype(hir, literal) {
         lowering.set_position(hir[literal].pos);
         if let Some(made) = lowering.lower_literal_below_null_for_maker(literal) {

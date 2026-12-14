@@ -1,7 +1,7 @@
 //! ConPTY.
 
 use core::ptr;
-use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsHandle as _, OwnedHandle};
 
 use bun_windows_sys::externs;
 
@@ -24,11 +24,9 @@ unsafe impl Send for PseudoConsole {}
 impl PseudoConsole {
     /// It duplicates both handles.
     pub fn new(size: COORD, input: &OwnedHandle, output: &OwnedHandle) -> Option<Self> {
-        let (input, output) = (input.as_raw_handle(), output.as_raw_handle());
+        let (input, output) = (input.as_handle(), output.as_handle());
         let mut console = ptr::null_mut();
-        // SAFETY: it writes `console`.
-        let result =
-            unsafe { externs::CreatePseudoConsole(size, input, output, 0, &raw mut console) };
+        let result = super::kernel32::CreatePseudoConsole(size, input, output, 0, &mut console);
         (result >= 0).then_some(Self(console))
     }
 

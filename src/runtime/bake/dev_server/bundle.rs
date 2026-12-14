@@ -1,6 +1,7 @@
 //! Starting bundles: choosing entry points, the bundle queue, and plugin loading.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 use bun_ptr::detach_lifetime_mut;
 
 impl DevServer {
@@ -402,8 +403,6 @@ impl DevServer {
             heap_ref,
         );
         bv2.bun_watcher = Some(Arc::clone(&self.bun_watcher));
-        bv2.asynchronous = true;
-        bv2.dev_server = Some(self.bundler_handle());
 
         {
             let _g = self.graph_safety_lock.guard();
@@ -415,7 +414,7 @@ impl DevServer {
         // mirror of this file's `EntryPointList` (moved down so `bun_bundler`
         // can name it without depending on `bun_runtime`). Convert by value —
         // both `Flags` are `#[repr(transparent)] u8` with identical bit layout.
-        let start_data = bv2.start_from_bake_dev_server(&{
+        let start_data = bv2.start_from_bake_dev_server(self.bundler_handle(), &{
             let mut bt = bundler::bake_types::EntryPointList::empty();
             for (k, v) in entry_points.set.iter() {
                 bun_core::handle_oom(
@@ -429,7 +428,7 @@ impl DevServer {
         // End the AST scope and move its state into the bundle so the small
         // `AstVec`s built during setup stay alive until the bundle completes.
         drop(ast_scope);
-        let ast_alloc_state = ast_memory_store.take_ast_state();
+        let ast_alloc_state = ast_memory_store.into_ast_state();
         self.current_bundle = Some(CurrentBundle {
             _bv2: bv2,
             _heap: heap,
@@ -460,8 +459,7 @@ impl DevServer {
         }
 
         self.start_async_bundle(batch.entry_points, true, Instant::now())
-            // bun.handleOom(err) — Rust aborts on OOM by default
-            .expect("OOM");
+            .unwrap_or_oom();
     }
 
     pub(super) fn start_next_bundle_if_present(&mut self) {
@@ -519,7 +517,7 @@ impl DevServer {
 
             if !entry_points.set.is_empty() {
                 self.start_async_bundle(entry_points, is_reload, timer)
-                    .expect("oom");
+                    .unwrap_or_oom();
             }
 
             self.next_bundle.route_queue.clear_retaining_capacity();

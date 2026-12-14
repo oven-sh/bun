@@ -1,0 +1,12 @@
+{
+  "why": "the first file leaves a call in flight: on a busy machine `bun test` now and then reads all three files before it undoes the mocks",
+  "printed": [
+    "the test ends",
+    "the file below runs",
+    "the file between runs: its own",
+    "the body of the file begins: between its own",
+    "the call came: opening between its own undefined"
+  ],
+  "tests": ["(pass) the test ends in front of the call", "(pass) the call of the file before comes"],
+  "exitCode": 0
+}

@@ -6,27 +6,32 @@
 //! and `node::types::{PathLike, PathOrFileDescriptor}` — all `bun_runtime`
 //! types. `bun_runtime` already depends on `bun_bundler`, so there is no cycle.
 
-use bun_jsc::{JSGlobalObject, JSValue, JsClass as _};
+use core::cell::Cell;
+
+use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsClass as _};
 
 use bun_bundler::options_impl::LoaderExt as _;
 use bun_bundler::output_file::{OutputFile, Value as OutputFileValue};
 use bun_core::Output;
 use bun_http_types::MimeType::MimeType;
+use bun_ptr::RefPtr;
 
 use crate::api::js_bundler::BuildArtifact;
 use crate::node::types::{PathLike, PathOrFileDescriptor};
 use crate::webcore::Blob;
-use crate::webcore::blob::store::StoreExt as _;
-use crate::webcore::blob::{SizeType as BlobSizeType, Store as BlobStore};
+use crate::webcore::blob::store::{Bytes, Data, StoreExt as _};
+use crate::webcore::blob::{BlobContentType, SizeType as BlobSizeType, Store as BlobStore};
 
 #[inline]
-fn set_blob_mime(blob: &mut Blob, mime: MimeType) {
-    blob.content_type
-        .set(crate::webcore::blob::BlobContentType::from_mime(&mime));
-    if let Some(store) = blob.store.get().as_ref() {
-        // SAFETY: `store` is the freshly-allocated backing store uniquely owned
-        // by `blob`; no other borrow exists yet.
-        unsafe { (*store.as_ptr()).mime_type = mime };
+fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType) -> Blob {
+    Blob {
+        size: Cell::new(bytes.len() as BlobSizeType),
+        content_type: JsCell::new(BlobContentType::from_mime(&mime)),
+        store: JsCell::new((!bytes.is_empty()).then(|| {
+            let data = Data::Bytes(Bytes::init(bytes.into_vec()));
+            RefPtr::new(BlobStore::new(data, mime))
+        })),
+        ..Blob::default()
     }
 }
 
@@ -34,15 +39,11 @@ fn set_blob_mime(blob: &mut Blob, mime: MimeType) {
 /// `bun_bundler` crate (the base `bun_bundler` crate has no JSC dep).
 pub(crate) trait OutputFileJsc {
     fn to_js(&mut self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue;
-    fn to_blob(&mut self, global_this: &JSGlobalObject) -> Result<Blob, crate::Error>;
+    fn to_blob(&mut self) -> Result<Blob, crate::Error>;
 }
 
 impl OutputFileJsc for OutputFile {
     fn to_js(&mut self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue {
-        if let OutputFileValue::Noop = &self.value {
-            return JSValue::UNDEFINED;
-        }
-
         // Taking the value out up-front avoids the borrowck conflict between
         // `&mut self.value` (match scrutinee) and `self.{hash,loader,...}`
         // reads inside the arms.
@@ -70,7 +71,7 @@ impl OutputFileJsc for OutputFile {
                 };
 
                 BuildArtifact {
-                    blob: Blob::init_with_store(file_blob, global_object),
+                    blob: Blob::init_with_store(file_blob),
                     hash: self.hash,
                     loader: self.input_loader,
                     output_kind: self.output_kind,
@@ -93,7 +94,7 @@ impl OutputFileJsc for OutputFile {
                 };
 
                 BuildArtifact {
-                    blob: Blob::init_with_store(file_blob, global_object),
+                    blob: Blob::init_with_store(file_blob),
                     hash: self.hash,
                     loader: self.input_loader,
                     output_kind: self.output_kind,
@@ -102,10 +103,7 @@ impl OutputFileJsc for OutputFile {
                 .to_js(global_object)
             }
             OutputFileValue::Buffer { bytes } => {
-                let bytes_len = bytes.len();
-                let mut blob = Blob::init(bytes.into_vec(), global_object);
-                set_blob_mime(&mut blob, mime);
-                blob.size.set(bytes_len as BlobSizeType);
+                let blob = init_blob_with_mime(bytes, mime);
 
                 let path: Box<[u8]> = match owned_pathname {
                     Some(p) => Box::from(p),
@@ -122,17 +120,13 @@ impl OutputFileJsc for OutputFile {
                 .to_js(global_object)
             }
             OutputFileValue::Noop => {
-                // SAFETY: filtered out by the early-out match above.
-                unreachable!()
+                self.value = OutputFileValue::Noop;
+                JSValue::UNDEFINED
             }
         }
     }
 
-    fn to_blob(&mut self, global_this: &JSGlobalObject) -> Result<Blob, crate::Error> {
-        if let OutputFileValue::Noop = &self.value {
-            panic!("Cannot convert noop output file to blob");
-        }
-
+    fn to_blob(&mut self) -> Result<Blob, crate::Error> {
         let value = core::mem::replace(
             &mut self.value,
             OutputFileValue::Buffer {
@@ -150,26 +144,17 @@ impl OutputFileJsc for OutputFile {
                     PathOrFileDescriptor::Path(PathLike::owned(copy.pathname.to_vec())),
                     Some(mime),
                 )?;
-                Ok(Blob::init_with_store(file_blob, global_this))
+                Ok(Blob::init_with_store(file_blob))
             }
             OutputFileValue::Saved(_) => {
                 let file_blob = BlobStore::init_file(
                     PathOrFileDescriptor::Path(PathLike::owned(self.src_path.to_vec())),
                     Some(mime),
                 )?;
-                Ok(Blob::init_with_store(file_blob, global_this))
+                Ok(Blob::init_with_store(file_blob))
             }
-            OutputFileValue::Buffer { bytes } => {
-                let bytes_len = bytes.len();
-                let mut blob = Blob::init(bytes.into_vec(), global_this);
-                set_blob_mime(&mut blob, mime);
-                blob.size.set(bytes_len as BlobSizeType);
-                Ok(blob)
-            }
-            OutputFileValue::Noop => {
-                // SAFETY: filtered out by the early-out match above.
-                unreachable!()
-            }
+            OutputFileValue::Buffer { bytes } => Ok(init_blob_with_mime(bytes, mime)),
+            OutputFileValue::Noop => panic!("Cannot convert noop output file to blob"),
         }
     }
 }

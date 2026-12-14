@@ -8,52 +8,58 @@ import {
   isWindows,
   makeTreeSync,
   MAX_PATH_BYTES,
+  reservePids,
   runBunInstall,
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { constants } from "os";
 import { join } from "path";
 
 const { parseLockfile } = install_test_helpers;
 
+// Goes on only when both scripts have started.
+const meet = (name: string) => `
+  await Bun.write("../${name}.started", "");
+  const both = () => ["x", "y"].every(name => require("fs").existsSync("../" + name + ".started"));
+  for (const deadline = Date.now() + 20_000; !both() && Date.now() < deadline; ) await Bun.sleep(5);
+  console.log("${name}", both() ? "met the other" : "was alone");
+`;
+
 const cwd_root = tempDirWithFiles("testworkspace", {
   packages: {
     pkga: {
       "index.js": "console.log('pkga');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('x'); }",
+      "meet.js": meet("x"),
       "package.json": JSON.stringify({
         name: "pkga",
         scripts: {
           present: "echo scripta",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
     scoped: {
       "index.js": "console.log('pkga');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('x'); }",
+      "meet.js": meet("x"),
       "package.json": JSON.stringify({
         name: "@scoped/scoped",
         scripts: {
           present: "echo scriptd",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
     pkgb: {
       "index.js": "console.log('pkgb');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('y'); }",
+      "meet.js": meet("y"),
       "package.json": JSON.stringify({
         name: "pkgb",
         scripts: {
           present: "echo scriptb",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
@@ -297,10 +303,11 @@ describe("bun", () => {
   });
 
   test("run in parallel", () => {
+    for (const name of ["x", "y"]) rmSync(join(cwd_packages, `${name}.started`), { force: true });
     runInCwdSuccess({
       cwd: cwd_root,
       pattern: "pkg*",
-      target_pattern: [/x[\s\S]*y[\s\S]*x/],
+      target_pattern: [/x met the other/, /y met the other/],
       antipattern: [/scripta/, /scriptb/, /scriptc/],
       command: ["long"],
     });
@@ -711,7 +718,7 @@ describe("bun", () => {
   test("respects --elide-lines argument", () => {
     runElideLinesTest({
       elideLines: 15,
-      target_pattern: [/\[5 lines elided\]/, /(?:log_line[\s\S]*?){20}/],
+      target_pattern: [/\[5 lines elided\](?:[^\n]*\n[^\n]*log_line){15}/],
     });
   });
 
@@ -1194,9 +1201,9 @@ describe.concurrent("a '!' entry in \"workspaces\"", () => {
 
 // #20319: on Windows, `bun --filter` / `bun run --parallel` spawn each script
 // as `bun exec "<script>"` with CREATE_NO_WINDOW, so the user's Ctrl+C never
-// reaches the scripts and cleanup is entirely on the parent. libuv's global
+// reaches the scripts and cleanup is entirely on the parent. The global
 // spawn Job is KILL_ON_CLOSE | SILENT_BREAKAWAY_OK, so membership only
-// propagates one hop: as soon as the tree contains a non-libuv spawner
+// propagates one hop: as soon as the tree contains a non-Bun spawner
 // (cmd.exe, a `.cmd` bin shim, node.exe), everything below it escapes and keeps
 // its port bound after the parent exits.
 //
@@ -1277,6 +1284,7 @@ describe.skipIf(!isWindows).each([
           throw new Error(`leaf never wrote pidfile; stderr:\n${stderr}`);
         }
         expect(isAlive(leafPid)).toBe(true);
+        reservePids(leafPid);
 
         // TerminateProcess on the parent — same effect as the second Ctrl+C
         // (default handler) or the first Ctrl+C's abort() path once the direct
@@ -1411,13 +1419,13 @@ describe("output timing", () => {
       }),
       "packages/late/late.js": `
         const child = Bun.spawn({
-          cmd: [process.execPath, "-e", "await Bun.sleep(30_000); console.log('late-line')"],
+          // 30 s, or until the test removes the folder.
+          cmd: [process.execPath, "-e", "for (let i = 0; i < 1500 && fs.existsSync('late.js'); i++) await Bun.sleep(20); console.log('late-line')"],
           stdio: ["ignore", "inherit", "inherit"],
           // Windows: keep the child out of this process's kill-on-close job.
           detached: true,
         });
         child.unref();
-        await Bun.write("pid.txt", String(child.pid));
         console.log("early-line");
       `,
     });
@@ -1432,12 +1440,6 @@ describe("output timing", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
-    try {
-      const pid = Number(await Bun.file(join(String(dir), "packages", "late", "pid.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
-    } catch {}
     expect(stdout).toContain("early-line");
     expect(stdout).toContain("Exited with code 0");
     // The run ends when the script exits; the child's much later write goes to

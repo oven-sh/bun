@@ -204,6 +204,13 @@ pub const fn read_prefix<T: AnyBitPattern>(bytes: &[u8]) -> Option<T> {
     Some(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
 }
 
+/// Copies `bytes[at..at + N]`. Panics if that is out of bounds.
+#[inline(always)]
+#[track_caller]
+pub fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    bytes[at..at + N].try_into().expect("N bytes")
+}
+
 /// The bytes of `slice`. Cannot fail: `u8` has alignment 1 and size 1.
 #[inline(always)]
 pub const fn slice_as_bytes<T: NoUninit>(slice: &[T]) -> &[u8] {

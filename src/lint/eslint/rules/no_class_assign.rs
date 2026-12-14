@@ -19,7 +19,7 @@ impl Rule for NoClassAssign {
             return;
         };
         // oxlint reports at the declaration.
-        let declared = class.name().filter(|_| cx.language().is_oxlint).map(|it| it.span());
+        let declared = class.name().filter(|_| cx.language().is_oxlint()).map(|it| it.span());
         for reference in ast_utils::get_modifying_references(symbol.references()) {
             let report = cx.report(declared.unwrap_or_else(|| reference.span()), CLASS).data("name", reference.name());
             let report = report.hint_with(|| {

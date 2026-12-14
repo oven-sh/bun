@@ -68,8 +68,6 @@ pub enum Error {
     HTTPError,
     #[error("Failed")]
     Failed,
-    #[error("UnrecognizedDependencyFormat")]
-    UnrecognizedDependencyFormat,
     #[error("InvalidDependencyName")]
     InvalidDependencyName,
     #[error("No global directory found")]
@@ -269,7 +267,6 @@ impl Error {
             Self::InstallFailed => "InstallFailed",
             Self::HTTPError => "HTTPError",
             Self::Failed => "Failed",
-            Self::UnrecognizedDependencyFormat => "UnrecognizedDependencyFormat",
             Self::InvalidDependencyName => "InvalidDependencyName",
             Self::NoGlobalDirectoryFound => "No global directory found",
             Self::RelativeBunInstall => "$BUN_INSTALL is not an absolute path",
@@ -399,8 +396,6 @@ impl From<bun_archive::Error> for Error {
             bun_archive::Error::Fail => Self::Fail,
             bun_archive::Error::Sys(s) => Self::Sys(s),
             bun_archive::Error::Alloc(a) => Self::Alloc(a),
-            bun_archive::Error::MakeLibUvOwned(_) => Self::SystemFdQuotaExceeded,
-            bun_archive::Error::LeavesDestination(e) => Self::Sys(e.into()),
         }
     }
 }

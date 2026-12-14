@@ -1,11 +1,11 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bstr::BStr;
 
 use bun_collections::ArrayHashMap;
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Output, ZBox, fmt as bun_fmt, handle_oom};
 use bun_core::{ZStr, strings};
 use bun_paths::{EnvPath, Path};
@@ -21,7 +21,7 @@ use crate::lifecycle_script_runner::{
     InstallCtx, LifecycleScriptSubprocess as RealLifecycleScriptSubprocess,
 };
 use crate::lockfile_real::package::scripts::List as ScriptsList;
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::lockfile::{Lockfile, Package};
 use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_package_id};
 
@@ -91,8 +91,7 @@ impl PackageManager {
                         break 'brk None;
                     }
                     let mut name_and_version: Vec<u8> = Vec::new();
-                    write!(
-                        &mut name_and_version,
+                    name_and_version.push_fmt(format_args!(
                         "{}@{}",
                         BStr::new(
                             pkg.name
@@ -102,8 +101,7 @@ impl PackageManager {
                             self.lockfile.buffers.string_bytes.as_slice(),
                             PathSep::Posix
                         ),
-                    )
-                    .expect("unreachable");
+                    ));
                     let name_and_version_hash = SemverStringBuilder::string_hash(&name_and_version);
                     let Some(patched_dep) = self
                         .lockfile
@@ -113,32 +111,26 @@ impl PackageManager {
                     else {
                         break 'brk None;
                     };
-                    // `*out_name_and_version_hash` is set on every exit path after this point.
-                    if patched_dep.patchfile_hash_is_null {
-                        *out_name_and_version_hash = Some(name_and_version_hash);
+                    *out_name_and_version_hash = Some(name_and_version_hash);
+                    let Some(patchfile_hash) = patched_dep.patchfile_hash() else {
                         self.set_preinstall_state(pkg.meta.id, PreinstallState::CalcPatchHash);
                         return PreinstallState::CalcPatchHash;
-                    }
-                    *out_patchfile_hash = Some(patched_dep.patchfile_hash().unwrap());
-                    *out_name_and_version_hash = Some(name_and_version_hash);
-                    break 'brk Some(patched_dep.patchfile_hash().unwrap());
+                    };
+                    *out_patchfile_hash = Some(patchfile_hash);
+                    break 'brk Some(patchfile_hash);
                 };
 
                 let mut buf = bun_paths::path_buffer_pool::get();
-                let folder_path: &ZStr = match pkg.resolution.tag {
-                    ResolutionTag::Git => directories::cached_git_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.git(),
-                        patch_hash,
+                let folder_path: &ZStr = match pkg.resolution.kind() {
+                    ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
+                        self, &mut buf, git, patch_hash,
                     ),
-                    ResolutionTag::Github => directories::cached_github_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.github(),
-                        patch_hash,
-                    ),
-                    ResolutionTag::Npm => {
+                    ResolutionKind::Github(github) => {
+                        directories::cached_github_folder_name_print_auto(
+                            self, &mut buf, github, patch_hash,
+                        )
+                    }
+                    ResolutionKind::Npm(npm) => {
                         let name = pkg
                             .name
                             .slice(self.lockfile.buffers.string_bytes.as_slice());
@@ -146,11 +138,11 @@ impl PackageManager {
                             self,
                             &mut buf,
                             name,
-                            pkg.resolution.npm().version,
+                            npm.version,
                             patch_hash,
                         )
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         directories::cached_tarball_folder_name(
                             self,
                             &mut buf,
@@ -448,11 +440,11 @@ fn put_npm_package_env(
     };
     let json_src =
         bun_ast::Source::init_path_string(package_json_path.as_bytes(), json_buf.as_slice());
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
 
     initialize_store();
 
-    let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &mut log) else {
+    let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &log) else {
         return Ok(());
     };
     let own: [(&[u8], &[u8]); 2] = [

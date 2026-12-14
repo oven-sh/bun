@@ -11,7 +11,7 @@ use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
 use crate::program::{HostLoader, HostModuleId};
-use crate::resolve::{join_unrooted, normalize_slashes, parent_directory};
+use crate::resolve::{JsDocComments, join_unrooted, normalize_slashes, parent_directory};
 use crate::session::Arena;
 use std::any::Any;
 use std::borrow::Cow;
@@ -79,6 +79,9 @@ pub trait CodeHost: Host {
         _needs_extension: bool,
     ) {
     }
+
+    /// A file, of data or of code, is brought by the type that the load writes, and its path names no folder.
+    fn note_typed_file(&self, _request: &ComputedCodeRequest<'_>, _path: &[u8]) {}
 
     fn stands_for_text_that_cannot_be_read(&self, _payload: &HostPayload) -> bool {
         false
@@ -415,7 +418,7 @@ pub struct CodeParseRequest<'a> {
     pub path: &'a [u8],
     pub loader: HostLoader,
     pub options: ParseOptions,
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     pub settings: &'a TranspileSettings,
     pub declared_module_type: DeclaredModuleType,
 }

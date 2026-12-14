@@ -9,7 +9,7 @@ use bun_alloc::{AllocError, Arena as Bump};
 use bun_collections::VecExt;
 use bun_core::{self};
 
-use crate::{DebugOnlyDisabler, E, G, Op, Ref};
+use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
 use bun_alloc::ArenaVecExt as _;
 // Re-export so downstream crates can name `ast::expr::StoreRef` (some callers
 // route through `expr::`).
@@ -159,6 +159,36 @@ impl Expr {
         matches!(self.data, Data::EString(_))
     }
 
+    /// Calls `is_match` with every expression that is in tail position when `self` is the value of a `return`.
+    pub fn any_in_tail_position(&self, is_match: &mut impl FnMut(&Expr) -> bool) -> bool {
+        match &self.data {
+            Data::EIf(either) => {
+                either.yes.any_in_tail_position(is_match) | either.no.any_in_tail_position(is_match)
+            }
+            Data::EBinary(binary)
+                if matches!(
+                    binary.op,
+                    crate::OpCode::BinComma
+                        | crate::OpCode::BinLogicalAnd
+                        | crate::OpCode::BinLogicalOr
+                        | crate::OpCode::BinNullishCoalescing
+                ) =>
+            {
+                binary.right.any_in_tail_position(is_match)
+            }
+            _ => is_match(self),
+        }
+    }
+
+    /// Whether `return self` makes a tail call.
+    pub fn ends_in_call(&self) -> bool {
+        self.any_in_tail_position(&mut |last| match &last.data {
+            Data::ECall(_) | Data::ERequireString(_) | Data::ERequireResolveString(_) => true,
+            Data::ETemplate(template) => template.tag.is_some(),
+            _ => false,
+        })
+    }
+
     /// Materialize an immutable JSON leaf/container value as an `Expr`.
     pub fn from_json_value(value: &E::JsonValue, loc: Loc) -> Expr {
         match value {
@@ -303,7 +333,7 @@ impl Expr {
         None
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
             Data::EString(str) => Some(str.string(bump).expect("OOM")),
@@ -1846,6 +1876,7 @@ impl Data {
                         .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     close_parens_loc: el.close_parens_loc,
+                    is_in_tail_position: el.is_in_tail_position,
                 });
                 Ok(Data::ENew(StoreRef::from_bump(item)))
             }
@@ -2012,8 +2043,7 @@ impl Data {
                     next: el.next,
                     end: el.end,
                     rope_len: el.rope_len,
-                    is_utf16: el.is_utf16,
-                    toml_datetime: el.toml_datetime,
+                    content: el.content,
                 });
                 Ok(Data::EString(StoreRef::from_bump(item)))
             }
@@ -2036,22 +2066,20 @@ impl Data {
     /// Hashes each scalar individually so the output is deterministic — no
     /// padding bytes are fed to the hasher (this is only consumed by React
     /// Refresh signature generation; only stability is required).
-    pub fn write_to_hasher<H, S>(&self, hasher: &mut H, symbol_table: &mut S)
+    pub fn write_to_hasher<H>(&self, hasher: &mut H, symbol_table: &[Symbol])
     where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
         self.write_to_hasher_with_check(hasher, symbol_table, bun_core::StackCheck::init());
     }
 
-    fn write_to_hasher_with_check<H, S>(
+    fn write_to_hasher_with_check<H>(
         &self,
         hasher: &mut H,
-        symbol_table: &mut S,
+        symbol_table: &[Symbol],
         stack_check: bun_core::StackCheck,
     ) where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
         if !stack_check.is_safe_to_recurse() {
             return;
@@ -2059,15 +2087,8 @@ impl Data {
 
         use bun_core::write_any_to_hasher as raw;
         #[inline(always)]
-        fn name_of<H: bun_core::Hasher + ?Sized, S: crate::base::SymbolTable + ?Sized>(
-            h: &mut H,
-            symbol_table: &mut S,
-            r: Ref,
-        ) {
-            let sym = r.get_symbol(symbol_table);
-            // SAFETY: `original_name` is an arena-owned slice valid for the
-            // parser/AST arena that `symbol_table` borrows from.
-            h.update(sym.original_name.slice());
+        fn name_of<H: bun_core::Hasher + ?Sized>(h: &mut H, symbol_table: &[Symbol], r: Ref) {
+            h.update(symbol_table[r.inner_index() as usize].original_name);
         }
 
         raw(hasher, self.tag() as u8);

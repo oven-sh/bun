@@ -15,6 +15,8 @@ use bun_resolver::fs::FileSystem;
 use bun_sys::Fd;
 use bun_test_schedule::{Schedule, Steal, TestFile};
 
+use bun_uws_sys::thunk::ExtSlot;
+
 use super::aggregate;
 use super::channel::Channel;
 use super::coordinator::{Coordinator, abort_handler};
@@ -165,7 +167,6 @@ pub(crate) fn run_as_coordinator(
 
     let abort_guard = abort_handler::install();
 
-    vm.event_loop().ensure_waker();
     crate::cli::run_compiled::log_step_of_test_run(format_args!("the coordinator is set up"));
     vm.run_with_api_lock(|| coord.drive(&abort_guard));
     reporter.timings.set(coord.timings.take());
@@ -370,6 +371,13 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.option(
+        "--dns-result-order",
+        Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
+    );
+    opts.flags_for_workers
+        .iter()
+        .for_each(|flag| argv.push(flag));
     argv.flag("--no-addons", args.allow_addons == Some(false));
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
@@ -419,7 +427,7 @@ fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> &'stat
 /// through, async dispose, etc.) gets to run, and on macOS — where there's no
 /// PDEATHSIG — coordinator death surfaces as channel close. Same `Channel`
 /// abstraction as the coordinator side: usockets over the socketpair on POSIX,
-/// `uv.Pipe` over the inherited duplex named-pipe on Windows.
+/// the inherited duplex pipe on Windows.
 #[derive(Default)]
 pub(crate) struct CoordinatorLink {
     channel: Channel,
@@ -536,10 +544,10 @@ impl RunningFile {
 fn run_files(
     reporter: &'static CommandLineReporter,
     vm: &VirtualMachine,
-    link: &CoordinatorLink,
+    link: &'static CoordinatorLink,
 ) -> u32 {
-    let end = bun_sys::File::from_fd(Fd::from_uv(3));
-    if !link.channel.adopt(vm, end) {
+    let end = bun_sys::File::from_fd(Fd::from_crt(3));
+    if !Channel::adopt(ExtSlot::from(&link.channel), vm, end) {
         bun_core::pretty_errorln!("<red>error<r>: test worker failed to adopt IPC fd");
         Global::exit(1);
     }
@@ -596,6 +604,7 @@ fn run_files(
                 .bun_test_root
                 .reset_preload_for_test_isolation();
             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
         } else {
             Global::mimalloc_cleanup(false);
         }
@@ -729,8 +738,6 @@ pub(crate) fn run_as_worker(
         .shares_global
         .set(crate::cli::run_compiled::test_files_share_global(ctx));
     vm.auto_killer.enabled.set(ctx.test_options.isolate);
-
-    vm.event_loop().ensure_waker();
 
     let link = reporter.worker.get_or_init(CoordinatorLink::default);
     let files_run = vm.run_with_api_lock(|| run_files(reporter, vm, link));

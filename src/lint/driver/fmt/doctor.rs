@@ -199,7 +199,7 @@ pub(super) fn report(
     }
 
     let colors = how.colors;
-    match (&file, configs.flavor) {
+    match (&file, configs.flavor()) {
         (Some(file), _) => {
             let kind = if is_oxfmt {
                 "oxfmt config"

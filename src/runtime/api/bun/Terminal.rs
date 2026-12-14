@@ -12,31 +12,27 @@
 use core::cell::Cell;
 #[cfg(not(windows))]
 use core::ffi::c_int;
-#[cfg(windows)]
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::node::StringOrBuffer;
 use bun_core::EncodedSlice;
 use bun_core::SignalCode;
-#[cfg(unix)]
-use bun_io::pipe_reader::PosixFlags;
+use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{
     BufferedReader, IoEvent, Owner, PollTag, ReadResult, StreamingWriter, WriteHandler, WriteStatus,
 };
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{
-    self as jsc, EventLoopHandle, JSGlobalObject, JSValue, JsCell, JsRef, JsResult,
-    MarkedArrayBuffer, SysErrorJsc,
-};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, SysErrorJsc};
+#[cfg(unix)]
+use bun_ptr::CellExt as _;
 use bun_ptr::OptionCellExt as _;
-use bun_sys::{self as sys, Fd, File};
+#[cfg(unix)]
+use bun_sys::Fd;
+use bun_sys::{self as sys, File};
 
 #[cfg(windows)]
 use bun_sys::windows;
-#[cfg(windows)]
-use std::os::windows::io::{IntoRawHandle as _, OwnedHandle};
 
 bun_output::declare_scope!(Terminal, hidden);
 
@@ -54,14 +50,13 @@ pub(crate) struct Terminal {
 
     /// The master side of the PTY (original fd, used for ioctl operations)
     #[cfg(unix)]
-    master: JsCell<Option<File>>,
+    master: Cell<Option<File>>,
 
     /// The slave side of the PTY (used by child processes).
     #[cfg(unix)]
-    slave: JsCell<Option<File>>,
+    slave: Cell<Option<File>>,
 
-    /// Windows ConPTY handle. Used for resize and passed to uv_spawn via
-    /// uv_process_options_t.pseudoconsole.
+    /// Windows ConPTY handle. Used for resize and passed to spawn.
     #[cfg(windows)]
     hpcon: JsCell<Option<windows::PseudoConsole>>,
 
@@ -69,8 +64,7 @@ pub(crate) struct Terminal {
     cols: Cell<u16>,
     rows: Cell<u16>,
 
-    /// Event loop handle for callbacks. Read-only after construction.
-    event_loop_handle: EventLoopHandle,
+    vm: &'static jsc::virtual_machine::VirtualMachine,
 
     /// Global object reference. Read-only after construction.
     global_this: bun_ptr::BackRef<JSGlobalObject>,
@@ -108,7 +102,7 @@ pub(crate) struct Terminal {
     tty_state: Cell<bun_core::tty::State>,
 
     /// Armed while open, for a terminal that script of a `Bun.ModuleGraph` opened: it closes with the graph.
-    abort_handle: jsc::AbortHandle,
+    abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 jsc::impl_abort_handle_owner!(Terminal, abort_handle, |this, _cause| {
@@ -190,16 +184,16 @@ impl Options {
     ) -> JsResult<Options> {
         let mut options = Options::default();
 
-        if let Some(n) = js_options.get_optional_i32(global_object, b"cols")? {
-            if n > 0 && n <= 65535 {
-                options.cols = u16::try_from(n).expect("int cast");
-            }
+        if let Some(n) = js_options.get_optional_i32(global_object, b"cols")?
+            && let Ok(cols @ 1..) = u16::try_from(n)
+        {
+            options.cols = cols;
         }
 
-        if let Some(n) = js_options.get_optional_i32(global_object, b"rows")? {
-            if n > 0 && n <= 65535 {
-                options.rows = u16::try_from(n).expect("int cast");
-            }
+        if let Some(n) = js_options.get_optional_i32(global_object, b"rows")?
+            && let Ok(rows @ 1..) = u16::try_from(n)
+        {
+            options.rows = rows;
         }
 
         // `name` is a documented option (bun.d.ts) that nothing consumes yet;
@@ -293,12 +287,6 @@ impl Terminal {
         self.writer_ref.is_none()
     }
 
-    /// Hold a ref on `self` for the guard's lifetime (across re-entrant JS).
-    fn ref_guard(&self) -> bun_ptr::RefPtr<Self> {
-        // SAFETY: the writer's owner is the allocation that holds `self`.
-        unsafe { bun_ptr::RefPtr::init_ref(self.writer.owner().ptr().cast()) }
-    }
-
     /// Opens the PTY and starts reading. The caller gives the returned ref to the JS wrapper, then calls [`attach`](Self::attach).
     fn open(
         global_object: &JSGlobalObject,
@@ -311,22 +299,14 @@ impl Terminal {
         let terminal = bun_ptr::RefPtr::new(Terminal {
             ref_count: bun_ptr::RefCount::init(),
             #[cfg(unix)]
-            master: JsCell::new(Some(pty_result.master)),
+            master: Cell::new(Some(pty_result.master)),
             #[cfg(unix)]
-            slave: JsCell::new(Some(pty_result.slave)),
+            slave: Cell::new(Some(pty_result.slave)),
             #[cfg(windows)]
             hpcon: JsCell::new(Some(pty_result.hpcon)),
-            cols: Cell::new(if cfg!(windows) {
-                u16::try_from(clamp_to_coord(options.cols)).expect("int cast")
-            } else {
-                options.cols
-            }),
-            rows: Cell::new(if cfg!(windows) {
-                u16::try_from(clamp_to_coord(options.rows)).expect("int cast")
-            } else {
-                options.rows
-            }),
-            event_loop_handle: EventLoopHandle::init(global_object.bun_vm().event_loop_ptr()),
+            cols: Cell::new(granted_size(options.cols)),
+            rows: Cell::new(granted_size(options.rows)),
+            vm: global_object.bun_vm(),
             global_this: bun_ptr::BackRef::new(global_object),
             writer: StreamingWriter::default(),
             reader: BufferedReader::init(),
@@ -347,12 +327,12 @@ impl Terminal {
             terminal.reader.set_owner(owner(PollTag::TerminalReader));
             terminal.writer.set_owner(owner(PollTag::TerminalWriter));
         }
-        let event_loop = terminal.event_loop_handle.as_event_loop_ctx();
+        let event_loop = terminal.vm.loop_ctx();
 
         // Start writer with the write fd - adds a ref.
         match terminal
             .writer
-            .start(&*terminal, event_loop, pty_result.write, true)
+            .start_exclusive_pipe(&*terminal, event_loop, pty_result.write)
         {
             sys::Result::Ok(()) => terminal.writer_ref.set(Some(terminal.clone())),
             sys::Result::Err(_) => {
@@ -366,7 +346,7 @@ impl Terminal {
         // Start reader with the read fd - adds a ref.
         let Ok(result) = terminal
             .reader
-            .start(event_loop, pty_result.read.into(), true)
+            .start_exclusive_pipe(event_loop, pty_result.read)
         else {
             return Err(terminal.fail_reader_start());
         };
@@ -376,10 +356,9 @@ impl Terminal {
             return Err(terminal.fail_reader_start());
         }
         // PTY behaves like a pipe, not a socket
-        #[cfg(unix)]
         terminal
             .reader
-            .update_flags(|f| f.insert(PosixFlags::NONBLOCKING));
+            .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING));
         terminal.update_flags(|f| f.insert(Flags::READER_STARTED));
 
         // Start reading data
@@ -484,12 +463,14 @@ impl Terminal {
     /// Get the slave fd for subprocess to use
     #[cfg(unix)]
     pub(crate) fn get_slave_fd(&self) -> Fd {
-        self.slave.get().as_ref().map_or(Fd::INVALID, File::fd)
+        self.slave
+            .read(|slave| slave.as_ref().map_or(Fd::INVALID, File::fd))
     }
 
     #[cfg(unix)]
     fn master_fd(&self) -> Fd {
-        self.master.get().as_ref().map_or(Fd::INVALID, File::fd)
+        self.master
+            .read(|master| master.as_ref().map_or(Fd::INVALID, File::fd))
     }
 
     /// `flags.closed` — read by `Bun.spawn` arg validation.
@@ -518,14 +499,10 @@ impl Terminal {
         self.close_internal();
     }
 
-    /// Windows: get the ConPTY handle to pass to uv_spawn via
-    /// uv_process_options_t.pseudoconsole.
+    /// Windows: get the ConPTY handle to pass to spawn.
     #[cfg(windows)]
-    pub(crate) fn get_pseudoconsole(&self) -> Option<windows::HPCON> {
-        self.hpcon
-            .get()
-            .as_ref()
-            .map(windows::PseudoConsole::as_raw)
+    pub(crate) fn get_pseudoconsole(&self) -> Option<&windows::PseudoConsole> {
+        self.hpcon.get().as_ref()
     }
 
     /// Mark a terminal created inline by `Bun.spawn` so it cannot be reused
@@ -548,14 +525,12 @@ impl Terminal {
     /// the output queue on last slave close; holding ours until
     /// Subprocess::on_process_exit keeps a fast child's writes.
     #[cfg(unix)]
-    pub(crate) fn drain_and_close_slave_fd(&self) {
+    pub(crate) fn drain_and_close_slave_fd(self: &jsc::WrapperGuard<'_, Self>) {
+        // The guard keeps the wrapper's ref alive while the reader callbacks run script.
         let flags = self.flags.get();
         if flags.contains(Flags::CLOSED) {
             return;
         }
-        // Both reader callbacks below re-enter user JS and may deref; hold a
-        // +1 so `self` stays live for the trailing field accesses.
-        let guard = self.ref_guard();
         if flags.contains(Flags::READER_STARTED) && !self.is_reader_done() {
             self.read(None);
             if self.flags.get().contains(Flags::CLOSED) {
@@ -576,7 +551,6 @@ impl Terminal {
         if !self.flags.get().contains(Flags::CLOSED) {
             self.update_ref(false);
         }
-        drop(guard);
     }
 
     /// Windows analogue of `drain_and_close_slave_fd`'s tail: once the direct
@@ -621,10 +595,7 @@ impl Terminal {
             Err(_) => {
                 // CreateThread failed — the process is in a bad state. Close the
                 // reader so `on_read_result` runs (releasing the reader
-                // ref) instead of hanging on an EOF that will never come. Leak hpcon;
-                // calling ClosePseudoConsole here would deadlock since reader.close()
-                // is async (uv_close) and the pipe HANDLE is still open. Conhost sees
-                // broken-pipe once libuv's deferred close runs.
+                // ref) instead of hanging on an EOF that will never come, and leak hpcon.
                 let flags = self.flags.get();
                 if flags.contains(Flags::READER_STARTED) && !self.is_reader_done() {
                     self.on_read_result(self.reader.close());
@@ -895,82 +866,43 @@ fn create_pty_posix(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError> {
 }
 
 #[cfg(windows)]
-struct PipePair {
-    /// Has a libuv fd, for `uv_pipe_open`.
-    pub server: File,
-    pub client: OwnedHandle,
-}
-
-/// Create one end of a pipe pair as an overlapped named pipe (server) and the
-/// other as a synchronous client. The "server" end is suitable for libuv (uv_pipe_open) and
-/// the "client" end is suitable for ConPTY (which uses synchronous I/O).
-#[cfg(windows)]
-fn create_overlapped_pipe_pair(
-    // PIPE_ACCESS_INBOUND: server reads, client writes.
-    // PIPE_ACCESS_OUTBOUND: server writes, client reads.
-    server_access: u32,
-) -> Result<PipePair, CreatePtyError> {
-    let pid: u32 = windows::GetCurrentProcessId();
-    let counter = PIPE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    // An AppContainer may only create server pipes under `\\.\pipe\LOCAL\` (libuv's uv__unique_pipe_name).
-    let local = if windows::is_app_container() {
-        r"LOCAL\"
-    } else {
-        ""
-    };
-    let mut name_w = bun_paths::OSPath::new();
-    write!(name_w, r"\\.\pipe\{local}bun-conpty-{pid}-{counter}");
-
-    let server = windows::CreateNamedPipeW(
-        &name_w,
-        server_access | windows::FILE_FLAG_OVERLAPPED,
-        65536,
-    )
-    .map_err(|_| CreatePtyError::OpenPtyFailed)?;
-
-    let client_access: u32 = if server_access == windows::PIPE_ACCESS_INBOUND {
-        windows::GENERIC_WRITE
-    } else {
-        windows::GENERIC_READ
-    };
-
-    let client = windows::CreateFileW(&name_w, client_access, 0, windows::OPEN_EXISTING, 0)
-        .map_err(|_| CreatePtyError::OpenPtyFailed)?;
-
-    let server = File::from_fd(Fd::from_system(server.into_raw_handle()))
-        .make_lib_uv_owned()
-        .map_err(|_| CreatePtyError::DupFailed)?;
-    Ok(PipePair { server, client })
-}
-
-#[cfg(windows)]
-static PIPE_SERIAL: AtomicU32 = AtomicU32::new(0);
-
-#[cfg(windows)]
 fn create_pty_windows(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError> {
-    // Output pipe: ConPTY writes (client), we read (overlapped server).
-    let output = create_overlapped_pipe_pair(windows::PIPE_ACCESS_INBOUND)?;
-    // Input pipe: we write (overlapped server), ConPTY reads (client).
-    let input = create_overlapped_pipe_pair(windows::PIPE_ACCESS_OUTBOUND)?;
+    use windows::{PipeDirection, PipeMode};
+    // ConPTY uses synchronous I/O.
+    let create_pipe = |direction| {
+        windows::create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
+            .map_err(|_| CreatePtyError::OpenPtyFailed)
+    };
+    let output = create_pipe(PipeDirection::Inbound)?;
+    let input = create_pipe(PipeDirection::Outbound)?;
 
     let size = windows::COORD {
         X: clamp_to_coord(cols),
         Y: clamp_to_coord(rows),
     };
-    let hpcon = windows::PseudoConsole::new(size, &input.client, &output.client)
+    let hpcon = windows::PseudoConsole::new(size, &input.theirs, &output.theirs)
         .ok_or(CreatePtyError::OpenPtyFailed)?;
 
     Ok(PtyResult {
-        read: output.server,
-        write: input.server,
+        read: output.ours.into(),
+        write: input.ours.into(),
         hpcon,
     })
 }
 
 /// COORD.X/Y are i16; clamp the u16 cols/rows to its range.
-#[inline]
+#[cfg(windows)]
 fn clamp_to_coord(v: u16) -> i16 {
-    i16::try_from(v.min(u16::try_from(i16::MAX).expect("int cast"))).unwrap()
+    i16::try_from(v).unwrap_or(i16::MAX)
+}
+
+/// The cols or rows that a terminal has after `v` were asked for.
+fn granted_size(v: u16) -> u16 {
+    if cfg!(windows) {
+        v.min(i16::MAX as u16)
+    } else {
+        v
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -997,7 +929,7 @@ impl Terminal {
         }
         #[cfg(unix)]
         {
-            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
+            if self.flags.get().contains(Flags::CLOSED) || self.master.is_none() {
                 return bindgen::to_js::f64(heap, 0.0);
             }
             let Some(termios_data) = get_termios(self.master_fd()) else {
@@ -1025,7 +957,7 @@ impl Terminal {
         }
         #[cfg(unix)]
         {
-            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
+            if self.flags.get().contains(Flags::CLOSED) || self.master.is_none() {
                 return Ok(());
             }
             let num = value.to_js().coerce_f64(cx.global())?;
@@ -1043,7 +975,9 @@ impl Terminal {
                 TermiosField::Lflag => termios_data.c_lflag = bits,
                 TermiosField::Cflag => termios_data.c_cflag = bits,
             }
-            let _ = set_termios(self.master_fd(), &termios_data);
+            // Like a closed terminal, one that refuses the flags keeps its own, which the getter shows.
+            let fd = self.master_fd().native();
+            let _ = sys::posix::tcsetattr(fd, sys::posix::TCSA::Now, &termios_data);
             Ok(())
         }
     }
@@ -1172,21 +1106,19 @@ impl Terminal {
         }
 
         let new_cols: u16 = 'blk: {
-            if cols.to_js().is_number() {
-                let n = cols.to_js().to_int32();
-                if n > 0 && n <= 65535 {
-                    break 'blk u16::try_from(n).expect("int cast");
-                }
+            if cols.to_js().is_number()
+                && let Ok(n @ 1..) = u16::try_from(cols.to_js().to_int32())
+            {
+                break 'blk n;
             }
             return Err(heap.error(format_args!("resize() requires valid cols argument")));
         };
 
         let new_rows: u16 = 'blk: {
-            if rows.to_js().is_number() {
-                let n = rows.to_js().to_int32();
-                if n > 0 && n <= 65535 {
-                    break 'blk u16::try_from(n).expect("int cast");
-                }
+            if rows.to_js().is_number()
+                && let Ok(n @ 1..) = u16::try_from(rows.to_js().to_int32())
+            {
+                break 'blk n;
             }
             return Err(heap.error(format_args!("resize() requires valid rows argument")));
         };
@@ -1227,16 +1159,8 @@ impl Terminal {
             }
         }
 
-        self.cols.set(if cfg!(windows) {
-            u16::try_from(clamp_to_coord(new_cols)).expect("int cast")
-        } else {
-            new_cols
-        });
-        self.rows.set(if cfg!(windows) {
-            u16::try_from(clamp_to_coord(new_rows)).expect("int cast")
-        } else {
-            new_rows
-        });
+        self.cols.set(granted_size(new_cols));
+        self.rows.set(granted_size(new_rows));
 
         Ok(())
     }
@@ -1287,12 +1211,6 @@ type Termios = sys::posix::Termios;
 #[cfg(unix)]
 fn get_termios(fd: Fd) -> Option<Termios> {
     sys::posix::tcgetattr(fd.native()).ok()
-}
-
-/// Set terminal attributes using tcsetattr (TCSANOW = immediate)
-#[cfg(unix)]
-fn set_termios(fd: Fd, termios_p: &Termios) -> bool {
-    sys::posix::tcsetattr(fd.native(), sys::posix::TCSA::Now, termios_p).is_ok()
 }
 
 impl Terminal {
@@ -1383,7 +1301,7 @@ impl Terminal {
     }
 
     pub(crate) fn read(&self, event: Option<IoEvent>) {
-        let event_loop = self.event_loop_handle.as_event_loop_ctx();
+        let event_loop = self.vm.loop_ctx();
         let result = self.reader.read_chunks(event_loop, event, |chunk, _| {
             self.on_read_chunk(&chunk);
             true
@@ -1511,13 +1429,10 @@ impl Terminal {
             return;
         }
         v.extend_from_slice(chunk);
-        let bytes = v.into_boxed_slice();
         // This is the pipe reader's landing frame: a buffer that cannot be
         // built (allocation failure, a terminating VM) is folded here and
         // reading goes on.
-        let data = match MarkedArrayBuffer::from_bytes(bytes, jsc::JSType::Uint8Array)
-            .to_node_buffer(global_this)
-        {
+        let data = match JSValue::create_buffer(global_this, v) {
             Ok(data) => data,
             Err(err) => {
                 crate::dispatch::fold(Err(err));
@@ -1599,6 +1514,7 @@ impl WriteHandler for Terminal {
 
     #[cfg(windows)]
     fn set_has_inflight_write(&self, value: bool) {
-        self.inflight_write_ref.set(value.then(|| self.ref_guard()));
+        use bun_ptr::RefPtrCellExt as _;
+        (self.inflight_write_ref).set(value.then(|| self.writer_ref.cloned()).flatten());
     }
 }

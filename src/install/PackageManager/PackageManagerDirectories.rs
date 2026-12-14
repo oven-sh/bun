@@ -9,12 +9,10 @@ use bun_core::ZStr;
 use bun_core::{Global, Output, ZBox, env_var, fmt as bun_fmt, strings};
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_install::lockfile::{Format as LockfileFormat, LoadResult, Lockfile};
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{Dependency, Integrity, PackageID, Resolution};
 use bun_paths::{self as path, Path, PathBuffer};
 use bun_semver as Semver;
-#[cfg(windows)]
-use bun_sys::FdDirExt;
 use bun_sys::{self as sys, Dir, Fd, File};
 
 use super::options::{self, Enable, LogLevel};
@@ -43,7 +41,6 @@ impl PackageManager {
     pub fn manifest_disk_cache_ctx(&mut self) -> crate::package_manifest_map::DiskCacheCtx {
         let enable_manifest_cache = self.options.enable.manifest_cache();
         crate::package_manifest_map::DiskCacheCtx {
-            enable_manifest_cache,
             enable_manifest_cache_control: self.options.enable.manifest_cache_control(),
             cache_directory: enable_manifest_cache.then(|| get_cache_directory(self).handle.fd()),
             timestamp_for_manifest_cache_control: self.timestamp_for_manifest_cache_control,
@@ -73,7 +70,7 @@ impl PackageManager {
             Output::err_generic("{}", (why,));
             Global::exit(1);
         }
-        self.log_mut()
+        self.log
             .add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{why}"));
     }
 }
@@ -97,16 +94,6 @@ pub enum DirectoryError {
         bun_fmt::s(.err.name())
     )]
     WriteCache { cache: Box<[u8]>, err: sys::Error },
-    #[cfg(windows)]
-    #[error(
-        "{}: failed to read temporary directory path: '{}'",
-        bun_fmt::s(.err.name()),
-        bun_fmt::s(.path)
-    )]
-    TemporaryPath {
-        path: &'static [u8],
-        err: sys::Error,
-    },
     #[error("failed to find a global directory for package caching and global link directories")]
     NoGlobal,
     #[error("{}: failed to open global directory", .0.name())]
@@ -167,20 +154,16 @@ pub fn get_temporary_directory(this: &mut PackageManager) -> &'static TemporaryD
 pub fn try_get_temporary_directory(
     this: &mut PackageManager,
 ) -> Result<&'static TemporaryDirectory, DirectoryError> {
-    // Split get/set so the closure doesn't need to capture `this`.
     if let Some(td) = GET_TEMPORARY_DIRECTORY_ONCE.get() {
         return Ok(td);
     }
     let td = get_temporary_directory_run(this)?;
-    let _ = GET_TEMPORARY_DIRECTORY_ONCE.set(td);
-    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get().expect("just set"))
+    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get_or_init(|| td))
 }
 
 pub struct TemporaryDirectory {
     pub(crate) handle: Dir,
-    #[cfg(windows)]
     pub(crate) path: ZBox,
-    pub(crate) name: &'static [u8],
     /// On the same filesystem as `handle`.
     pub(crate) cache: &'static CacheDirectory,
 }
@@ -202,22 +185,26 @@ fn get_temporary_directory_run(
     // This makes renameat() work
     let temp_dir_name = FileSystem::get_default_temp_dir();
 
+    let mut path = Path::resolve_as_os(FileSystem::get().top_level_dir(), temp_dir_name);
+
     let mut tried_dot_tmp = false;
-    let mut tempdir: Dir =
-        match sys::make_path::make_open_path(&Dir::cwd(), temp_dir_name, Default::default()) {
-            Ok(d) => d,
-            Err(_) => {
-                tried_dot_tmp = true;
-                match sys::make_path::make_open_path(
-                    cache_directory,
-                    bun_paths::path_literal!(".tmp"),
-                    Default::default(),
-                ) {
-                    Ok(d) => d,
-                    Err(err) => return Err(DirectoryError::OpenTemporary(err)),
-                }
+    // An empty name would resolve to the project directory.
+    let mut tempdir: Dir = match (!temp_dir_name.is_empty())
+        .then(|| Dir::cwd().make_open_path(&path, Default::default()))
+    {
+        Some(Ok(d)) => d,
+        _ => {
+            tried_dot_tmp = true;
+            match sys::make_path::make_open_path(
+                cache_directory,
+                bun_paths::path_literal!(".tmp"),
+                Default::default(),
+            ) {
+                Ok(d) => d,
+                Err(err) => return Err(DirectoryError::OpenTemporary(err)),
             }
-        };
+        }
+    };
 
     let mut tmpbuf = bun_paths::path_buffer_pool::get();
     let tmpname =
@@ -298,46 +285,21 @@ fn get_temporary_directory_run(
     if let Some(timer) = timer.as_mut() {
         let elapsed = timer.read();
         if elapsed > bun_core::time::NS_PER_MS * 100 {
-            let mut path_buf = bun_paths::path_buffer_pool::get();
-            let cache_dir_path: &[u8] = match sys::get_fd_path(cache_directory.fd(), &mut path_buf)
-            {
-                Ok(p) => &p[..],
-                Err(_) => b"it",
-            };
             bun_core::pretty_errorln!(
                 "<r><yellow>warn<r>: Slow filesystem detected. If {} is a network drive, consider setting $BUN_INSTALL_CACHE_DIR to a local folder.",
-                bun_fmt::s(cache_dir_path)
+                bun_fmt::s(path::without_trailing_sep(&cache.path))
             );
         }
     }
 
-    #[cfg(windows)]
-    let mut buf = bun_paths::path_buffer_pool::get();
-    #[cfg(windows)]
-    let temp_dir_path = match sys::get_fd_path_z(Fd::from_std_dir(&tempdir), &mut buf) {
-        Ok(p) => p,
-        Err(err) => {
-            return Err(DirectoryError::TemporaryPath {
-                path: temp_dir_name,
-                err,
-            });
-        }
-    };
-
-    // The node-gyp shim is written via `handle` and put on PATH via `name`.
-    let name: &'static [u8] = if tried_dot_tmp {
-        let joined = path::Path::join(&[&cache.path, b".tmp"]);
-        bun_core::handle_oom(FileSystem::get().dirname_store().append(&joined))
-    } else {
-        temp_dir_name
-    };
+    if tried_dot_tmp {
+        path = Path::join(&[&cache.path, b".tmp"]);
+    }
 
     Ok(TemporaryDirectory {
         handle: tempdir,
-        name,
+        path: path.to_zbox(),
         cache,
-        #[cfg(windows)]
-        path: temp_dir_path.to_zbox(),
     })
 }
 
@@ -811,8 +773,8 @@ pub fn cached_tarball_folder_name<'a>(
     if !integrity.tag.is_supported() && this.pins_tarballs() {
         return ZStr::EMPTY;
     }
-    let url = match resolution.tag {
-        ResolutionTag::LocalTarball => resolution.local_tarball(),
+    let url = match resolution.kind() {
+        ResolutionKind::LocalTarball(tarball) => tarball,
         _ => resolution.remote_tarball(),
     };
     let (tag, url) = (resolution.tag, this.lockfile.str(url));
@@ -996,9 +958,8 @@ pub(crate) fn path_for_resolution(
     resolution: &Resolution,
 ) -> Result<Path, Error> {
     // const folder_name = this.cachedNPMPackageFolderName(name, version);
-    match resolution.tag {
-        ResolutionTag::Npm => {
-            let npm = *resolution.npm();
+    match resolution.kind() {
+        ResolutionKind::Npm(&npm) => {
             let package_name_ = this.lockfile.packages.items_name()[package_id as usize];
             // borrowck — `path_for_cached_npm_path` reborrows `this`
             // mutably (for `get_cache_directory`), so the `&this.lockfile`
@@ -1007,13 +968,12 @@ pub(crate) fn path_for_resolution(
 
             path_for_cached_npm_path(this, &package_name, npm.version)
         }
-        ResolutionTag::Github => {
+        ResolutionKind::Github(github) => {
             let mut name_buf = bun_paths::path_buffer_pool::get();
-            let folder_name =
-                cached_github_folder_name(this, &mut name_buf, resolution.github(), None);
+            let folder_name = cached_github_folder_name(this, &mut name_buf, github, None);
             path_for_cached_folder(this, folder_name, resolution.tag)
         }
-        ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+        ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
             let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
             let mut name_buf = bun_paths::path_buffer_pool::get();
             let folder_name =
@@ -1058,33 +1018,31 @@ pub fn compute_cache_dir_and_subpath<'a>(
     let too_long = |_| {
         Output::err(
             "ENAMETOOLONG",
-            "folder path for package <b>{}<r> is too long",
+            bun_core::pretty_str!(stderr, "folder path for package <b>{}<r> is too long"),
             (bun_fmt::s(name),),
         );
         Global::exit(1)
     };
 
-    match resolution.tag {
-        ResolutionTag::Npm => {
-            let version = resolution.npm().version;
+    match resolution.kind() {
+        ResolutionKind::Npm(npm) => {
+            let version = npm.version;
             cache_dir_subpath =
                 cached_npm_package_folder_name(manager, folder_path_buf, name, version, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
-        ResolutionTag::Git => {
-            let git = resolution.git();
+        ResolutionKind::Git(git) => {
             cache_dir_subpath = cached_git_folder_name(manager, folder_path_buf, git, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
-        ResolutionTag::Github => {
-            let github = resolution.github();
+        ResolutionKind::Github(github) => {
             cache_dir_subpath =
                 cached_github_folder_name(manager, folder_path_buf, github, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
-        ResolutionTag::Folder => {
+        ResolutionKind::Folder(folder) => {
             let buf = manager.lockfile.buffers.string_bytes.as_slice();
-            let folder = resolution.folder().slice(buf);
+            let folder = folder.slice(buf);
             // Handle when a package depends on itself via file:
             // example:
             //   "mineflayer": "file:."
@@ -1096,7 +1054,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
             }
             cache_dir = Fd::cwd();
         }
-        ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+        ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
             // Open it first, because with `--no-verify` the name depends on what's in the cache.
             cache_dir = get_cache_directory(manager).handle.fd();
             cache_dir_subpath = cached_tarball_folder_name(
@@ -1108,7 +1066,10 @@ pub fn compute_cache_dir_and_subpath<'a>(
             );
             if cache_dir_subpath.is_empty() {
                 Output::err_generic(
-                    "no integrity in lockfile for <b>{}@{}<r>, run <cyan>bun install<r> first",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "no integrity in lockfile for <b>{}@{}<r>, run <cyan>bun install<r> first"
+                    ),
                     (
                         bun_fmt::s(name),
                         bun_fmt::for_terminal(resolution.fmt(
@@ -1120,9 +1081,9 @@ pub fn compute_cache_dir_and_subpath<'a>(
                 Global::exit(1);
             }
         }
-        ResolutionTag::Workspace => {
+        ResolutionKind::Workspace(workspace) => {
             let buf = manager.lockfile.buffers.string_bytes.as_slice();
-            let folder = resolution.workspace().slice(buf);
+            let folder = workspace.slice(buf);
             // Handle when a package depends on itself
             if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
                 cache_dir_subpath = bun_core::zstr!(".");
@@ -1132,12 +1093,11 @@ pub fn compute_cache_dir_and_subpath<'a>(
             }
             cache_dir = Fd::cwd();
         }
-        ResolutionTag::Symlink => {
+        ResolutionKind::Symlink(symlink) => {
             // borrowck — `global_link_dir_path` below reborrows
             // `manager` mutably, so copy the symlink target out of the lockfile
             // string buffer first instead of holding a slice across that call.
-            let folder = resolution
-                .symlink()
+            let folder = symlink
                 .slice(manager.lockfile.buffers.string_bytes.as_slice())
                 .to_vec();
 
@@ -1207,9 +1167,8 @@ pub fn save_lockfile(
     load_result: &LoadResult,
     save_format: LockfileFormat,
     had_any_diffs: bool,
-    // NOTE(dylan-conway): this and `packages_len_before_install` can most likely be deleted
+    // NOTE(dylan-conway): this can most likely be deleted
     // now that git dependnecies don't append to lockfile during installation.
-    lockfile_before_install: &Lockfile,
     packages_len_before_install: usize,
     log_level: LogLevel,
 ) -> Result<bool, AllocError> {
@@ -1287,11 +1246,8 @@ pub fn save_lockfile(
     if cfg!(debug_assertions) {
         if !matches!(load_result, LoadResult::NotFound) {
             if load_result.loaded_from_text_lockfile() {
-                if !Lockfile::eql(
-                    &this.lockfile,
-                    lockfile_before_install,
-                    packages_len_before_install,
-                )? {
+                // Against itself: fails only if a placement uses a package appended during the install.
+                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install)? {
                     Output::panic(format_args!("Lockfile non-deterministic after saving"));
                 }
             } else {

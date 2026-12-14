@@ -40,7 +40,13 @@ impl ScanCommand {
             match security_scanner::perform_security_scan_for_all(manager, original_cwd) {
                 Ok(v) => v,
                 Err(e) => {
-                    Output::err_generic("Could not perform security scan (<d>{s}<r>)", (e.name(),));
+                    Output::err_generic(
+                        bun_core::pretty_str!(
+                            stderr,
+                            "Could not perform security scan (<d>{s}<r>)"
+                        ),
+                        (e.name(),),
+                    );
                     Global::exit(1);
                 }
             };

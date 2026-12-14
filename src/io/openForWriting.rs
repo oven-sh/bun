@@ -29,7 +29,7 @@ impl OpenForWritingInput for crate::PathOrFileDescriptor<'_> {
                 *is_nonblocking = true;
                 bun_sys::openat_a(dir, path, input_flags, mode)
             }
-            Fd(fd_) => bun_sys::dup_with_flags(*fd_, 0),
+            Fd(fd_) => bun_sys::dup(*fd_),
         }
     }
 }
@@ -47,19 +47,35 @@ impl OpenForWritingInput for &ZStr {
     }
 }
 
-pub fn open_for_writing<P, C>(
+/// Not meaningful on Windows, where nothing reads it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteTarget {
+    File,
+    Pipe,
+    Socket,
+    Tty,
+}
+
+impl WriteTarget {
+    pub fn is_pollable(self) -> bool {
+        self != WriteTarget::File
+    }
+}
+
+pub struct OpenedForWriting {
+    pub file: File,
+    pub target: WriteTarget,
+    pub nonblocking: bool,
+}
+
+pub fn open_for_writing<P>(
     dir: Fd,
     input_path: &P,
     input_flags: i32,
     mode: Mode,
-    pollable: &mut bool,
-    is_socket: &mut bool,
     force_sync: bool,
-    out_nonblocking: &mut bool,
-    ctx: C,
-    on_tty: fn(C),
     is_pollable: fn(mode: Mode) -> bool,
-) -> bun_sys::Result<File>
+) -> bun_sys::Result<OpenedForWriting>
 where
     P: OpenForWritingInput,
 {
@@ -68,44 +84,29 @@ where
         input_path,
         input_flags,
         mode,
-        pollable,
-        is_socket,
         force_sync,
-        out_nonblocking,
-        ctx,
-        on_tty,
         is_pollable,
         bun_sys::openat,
     )
 }
 
-pub fn open_for_writing_impl<P, C>(
+pub fn open_for_writing_impl<P>(
     dir: Fd,
     input_path: &P,
     input_flags: i32,
     mode: Mode,
-    pollable: &mut bool,
-    is_socket: &mut bool,
     force_sync: bool,
-    out_nonblocking: &mut bool,
-    ctx: C,
-    on_tty: fn(C),
     is_pollable: fn(mode: Mode) -> bool,
     openat: fn(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> bun_sys::Result<Fd>,
-) -> bun_sys::Result<File>
+) -> bun_sys::Result<OpenedForWriting>
 where
     P: OpenForWritingInput,
 {
     #[cfg(windows)]
     {
-        let _ = (is_socket, out_nonblocking, ctx, on_tty, is_pollable);
+        let _ = is_pollable;
     }
-    // `O_NONBLOCK` opens an asynchronous handle, and `uv_fs_write` fails on those with EINVAL.
-    #[cfg(windows)]
-    let input_flags = input_flags & !bun_sys::O::NONBLOCK;
     // TODO: this should be concurrent.
-    #[cfg(unix)]
-    let mut isatty = false;
     let mut is_nonblocking = false;
     let result =
         input_path.open_for_writing_result(dir, input_flags, mode, &mut is_nonblocking, &openat);
@@ -115,21 +116,17 @@ where
     #[cfg(unix)]
     {
         let stat = bun_sys::fstat(fd)?;
-        *pollable = is_pollable(stat.st_mode as Mode);
-        if !*pollable {
-            isatty = bun_sys::isatty(fd);
-        }
+        let target = if bun_sys::S::ISSOCK(stat.st_mode as Mode) {
+            WriteTarget::Socket
+        } else if is_pollable(stat.st_mode as Mode) {
+            WriteTarget::Pipe
+        } else if bun_sys::isatty(fd) {
+            WriteTarget::Tty
+        } else {
+            WriteTarget::File
+        };
 
-        if isatty {
-            *pollable = true;
-        }
-
-        *is_socket = bun_sys::S::ISSOCK(stat.st_mode as Mode);
-
-        if isatty {
-            on_tty(ctx);
-        }
-        if force_sync || isatty {
+        if force_sync || target == WriteTarget::Tty {
             // As in Node: https://github.com/nodejs/node/pull/1771#issuecomment-119351671
             let _ = bun_sys::update_nonblocking(fd, false);
             is_nonblocking = false;
@@ -144,17 +141,27 @@ where
             }
         }
 
-        *out_nonblocking = is_nonblocking && *pollable;
-
-        return Ok(file);
+        return Ok(OpenedForWriting {
+            file,
+            target,
+            nonblocking: is_nonblocking && target.is_pollable(),
+        });
     }
 
     #[cfg(windows)]
     {
-        *pollable = (bun_sys::windows::GetFileType(fd.native()) & bun_sys::windows::FILE_TYPE_PIPE)
-            != 0
-            && !force_sync;
-        // The libuv writer needs a CRT fd. `Fd::uv()` panics on a HANDLE.
-        return file.make_lib_uv_owned_for_syscall(bun_sys::Tag::open);
+        let target =
+            if (bun_sys::windows::GetFileType(fd.native()) & bun_sys::windows::FILE_TYPE_PIPE) != 0
+                && !force_sync
+            {
+                WriteTarget::Pipe
+            } else {
+                WriteTarget::File
+            };
+        return Ok(OpenedForWriting {
+            file,
+            target,
+            nonblocking: false,
+        });
     }
 }

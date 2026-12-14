@@ -7,6 +7,7 @@ use bun_core::strings;
 use bun_paths::{Path, from_portable, portable, without_trailing_sep};
 use bun_semver as semver;
 use bun_semver::String;
+use bun_sort::SharedSort;
 use bun_sys::Fd;
 
 use crate::bin::Bin;
@@ -21,14 +22,16 @@ use crate::migration::{
     string_bytes, string_hash, take_appended_dependencies,
 };
 use crate::npm;
+use crate::package_manager_real::Options;
 use crate::package_manager_real::add_remove_with_filter::{
     WorkspaceTarget, root_package_json_path, workspace_package_json_path,
 };
 use crate::package_manager_real::package_json_write_back;
 use crate::package_manager_real::update_package_json_and_install::save_entry;
+use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJSONCache;
 use crate::pnpm::e_object_mut;
 use crate::repository::Repository;
-use crate::resolution::{Resolution, Tag as ResolutionTag, TaggedValue};
+use crate::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag, TaggedValue};
 use crate::versioned_url::VersionedURLType;
 use crate::{
     DependencyID, Error, GetJsonOptions, INVALID_PACKAGE_ID, PackageID, PackageManager,
@@ -45,7 +48,7 @@ macro_rules! bail {
 
 #[cold]
 #[inline(never)]
-fn invalid_lockfile(log: &mut bun_ast::Log, args: core::fmt::Arguments<'_>) -> Error {
+fn invalid_lockfile(log: &bun_ast::Log, args: core::fmt::Arguments<'_>) -> Error {
     log.add_error_fmt(None, bun_ast::Loc::EMPTY, args);
     Error::InvalidYarnBerryLockfile
 }
@@ -260,14 +263,8 @@ struct PackageExtension {
 
 /// The first value found wins: `YARN_*` variables, then the rc file of the project, of each parent
 /// folder, and of the home folder.
-fn read_yarnrc(log: &mut bun_ast::Log, manager: &PackageManager) -> Result<YarnRc, Error> {
-    let env = |key: &[u8]| -> Option<&[u8]> {
-        manager
-            .env
-            .as_ref()
-            .and_then(|env| env.get().get(key))
-            .filter(|v| !v.is_empty())
-    };
+fn read_yarnrc(log: &bun_ast::Log, manager: &PackageManager) -> Result<YarnRc, Error> {
+    let env = |key: &[u8]| -> Option<&[u8]> { manager.env().get(key).filter(|v| !v.is_empty()) };
     let mut out = YarnRc {
         registry: env(b"YARN_NPM_REGISTRY_SERVER").map(Box::from),
         transparent_workspaces: env(b"YARN_ENABLE_TRANSPARENT_WORKSPACES").and_then(yarn_bool),
@@ -330,7 +327,7 @@ fn read_yarnrc(log: &mut bun_ast::Log, manager: &PackageManager) -> Result<YarnR
 }
 
 fn read_yarnrc_file(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     out: &mut YarnRc,
     folder: &[u8],
     rc_name: &[u8],
@@ -347,10 +344,10 @@ fn read_yarnrc_file(
     let source = bun_ast::Source::init_path_string(path, data.as_slice());
     let arena = bun_alloc::Arena::new();
     // The parser's messages point into `path` and `data`, which `log` outlives.
-    let mut parse_log = bun_ast::Log::init();
+    let parse_log = bun_ast::Log::init();
     let Ok(root) = bun_parsers::yaml::YAML::parse(
         &source,
-        &mut parse_log,
+        &parse_log,
         &arena,
         bun_parsers::yaml::CyclicAliases::Reject,
     ) else {
@@ -570,25 +567,23 @@ struct Workspace {
 }
 
 fn package_json<'a>(
-    manager: &'a mut PackageManager,
-    log: &mut bun_ast::Log,
+    cache: &'a mut WorkspacePackageJSONCache,
+    log: &bun_ast::Log,
     abs_path: &[u8],
     options: GetJsonOptions,
 ) -> Result<&'a mut WorkspacePackageJsonCacheEntry, Error> {
-    manager
-        .workspace_package_json_cache
+    cache
         .get_with_path(log, abs_path, options)
         .unwrap()
         .map_err(|_| Error::InvalidPackageJSON)
 }
 
 pub(crate) fn migrate_yarn_berry_lockfile(
-    this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
 ) -> Result<LoadResult, Error> {
-    this.init_empty();
+    manager.lockfile.init_empty();
     crate::initialize_store();
     bun_core::analytics::Features::yarn_migration_inc(1);
 
@@ -640,6 +635,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     }
 
     let yarnrc = read_yarnrc(log, manager)?;
+    let this = &mut *manager.lockfile;
+    let options = &manager.options;
+    let cache = &mut manager.workspace_package_json_cache;
 
     // `catalog:` ranges must resolve while this install parses package.json.
     for (group, names) in yarnrc.catalogs.iter() {
@@ -654,7 +652,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 dep_name.hash,
                 sliced.slice,
                 &sliced,
-                Some(&mut *log),
+                Some(log),
                 None,
             ) else {
                 continue;
@@ -760,12 +758,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
     // -- 2. root + workspaces from disk ---------------------------------------
     let root_json_path = root_package_json_path();
-    let root_json = package_json(manager, log, &root_json_path, Default::default())?;
+    let root_json = package_json(cache, log, &root_json_path, Default::default())?;
     // `process_names_array` resolves globs relative to the source's directory.
     let (root_manifest, root_source) = (root_json.root, root_json.source.clone());
     let mut workspace_map = WorkspaceMap::init();
     workspace_map.process_manifest(
-        &mut manager.workspace_package_json_cache,
+        cache,
         log,
         &root_manifest,
         &root_source,
@@ -809,7 +807,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     let requested: Vec<(&[u8], Vec<u8>)> = manager
         .update_requests
         .iter()
-        .map(|r| (r.name, r.version.literal.slice(r.version_buf()).to_vec()))
+        .map(|r| (r.name, r.literal(this).to_vec()))
         .collect();
     let being_added = |name: &[u8], spec: &[u8]| -> bool {
         requested.iter().any(|(requested_name, literal)| {
@@ -862,7 +860,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
     for ws in workspaces.iter_mut() {
         let json_path = workspace_package_json_path(&ws.path);
-        let manifest = package_json(manager, log, &json_path, Default::default())?.root;
+        let manifest = package_json(cache, log, &json_path, Default::default())?.root;
         let name_hash = string_hash(&ws.name);
         let mut pkg = lockfile::Package {
             name: sbuf!(this).append_with_hash(&ws.name, name_hash)?,
@@ -903,7 +901,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             // `resolution` always has the real package's name, never an alias.
             let version_str = sbuf!(this).append(version)?;
             let parsed = semver::Version::parse(version_str.sliced(string_bytes!(this)));
-            if !parsed.valid || parsed.wildcard != semver::query::token::Wildcard::None {
+            if !parsed.is_valid() || parsed.wildcard != semver::query::token::Wildcard::None {
                 bail!(
                     log,
                     "yarn.lock entry \"{}\" has an invalid version",
@@ -914,16 +912,16 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             let url = match param(&params, b"__archiveUrl") {
                 Some(url) => {
                     let configured =
-                        registry_without_auth(manager.scope_for_package_name(name).url.href());
+                        registry_without_auth(options.scope_for_package_name(name).url.href());
                     // The integrity comes from the registry Bun is configured with. If Yarn uses a
                     // different one, report that.
                     if !lockfile::bun_lock::url_is_under_registry(url, &configured) {
-                        registry_for(manager, log, &yarnrc, name)?;
+                        registry_for(options, log, &yarnrc, name)?;
                     }
                     sbuf!(this).append(url)?
                 }
                 None => {
-                    let registry = registry_for(manager, log, &yarnrc, name)?;
+                    let registry = registry_for(options, log, &yarnrc, name)?;
                     let url = crate::extract_tarball::build_url(
                         &registry,
                         name,
@@ -1133,9 +1131,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         // this package's yarn locator, as (name, reference)
         let owner: Option<(Vec<u8>, Vec<u8>)> = {
             let res = this.packages.items_resolution()[pkg_id];
-            let ws_path: Option<&[u8]> = match res.tag {
-                ResolutionTag::Root => Some(b"."),
-                ResolutionTag::Workspace => Some(res.workspace().slice(string_bytes!(this))),
+            let ws_path: Option<&[u8]> = match res.kind() {
+                ResolutionKind::Root => Some(b"."),
+                ResolutionKind::Workspace(workspace) => Some(workspace.slice(string_bytes!(this))),
                 _ => None,
             };
             match ws_path {
@@ -1295,12 +1293,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                         if let Some(ws_path) = this.workspace_paths.get(&dep.name_hash) {
                             let ws_path = ws_path.slice(string_bytes!(this));
                             // a path to the workspace's own folder is the workspace
-                            let same_folder = match bound.tag {
-                                ResolutionTag::Folder => {
-                                    bound.folder().slice(string_bytes!(this)) == ws_path
+                            let same_folder = match bound.kind() {
+                                ResolutionKind::Folder(folder) => {
+                                    folder.slice(string_bytes!(this)) == ws_path
                                 }
-                                ResolutionTag::Symlink => {
-                                    bound.symlink().slice(string_bytes!(this))
+                                ResolutionKind::Symlink(symlink) => {
+                                    symlink.slice(string_bytes!(this))
                                         == &*dependency::link_path_for_lockfile(ws_path)
                                 }
                                 _ => false,
@@ -1331,16 +1329,19 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                                 .map(|d| d.version),
                             _ => Some(dep.version.clone()),
                         };
-                        let accepted = match (own.as_ref().map(|v| &v.value), bound.tag) {
-                            (Some(dependency::Value::Npm(range)), ResolutionTag::Npm) => {
+                        let accepted = match (own.as_ref().map(|v| &v.value), bound.kind()) {
+                            (Some(dependency::Value::Npm(range)), ResolutionKind::Npm(npm)) => {
                                 range.version.satisfies(
-                                    bound.npm().version,
+                                    npm.version,
                                     string_bytes!(this),
                                     string_bytes!(this),
                                 )
                             }
-                            (Some(dependency::Value::Workspace(_)), ResolutionTag::Workspace)
-                            | (Some(dependency::Value::DistTag(_)), ResolutionTag::Npm) => true,
+                            (
+                                Some(dependency::Value::Workspace(_)),
+                                ResolutionKind::Workspace(_),
+                            )
+                            | (Some(dependency::Value::DistTag(_)), ResolutionKind::Npm(_)) => true,
                             _ => false,
                         };
                         if !accepted {
@@ -1379,21 +1380,24 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     }
 
     // bins and os/cpu that older lockfiles did not record, and tarball integrity
-    this.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
-        manager, true, // update_os_cpu
+    manager.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
+        crate::migration::ManifestSource::Registry,
+        true, // update_os_cpu
         true, // fill_integrity
         None,
     )?;
+    let this = &mut *manager.lockfile;
+    let options = &manager.options;
     // Without an integrity, a tarball that an edge reaches would be installed unverified.
     let reached = reachable::packages(this, &this.buffers.resolutions, reachable::Options::all(0));
     for (pid, res) in this.packages.items_resolution().iter().enumerate() {
         if reached.is_set(pid)
-            && res.tag == ResolutionTag::Npm
+            && let ResolutionKind::Npm(npm) = res.kind()
             && !this.packages.items_meta()[pid].integrity.tag.is_supported()
         {
             let name = this.packages.items_name()[pid].slice(string_bytes!(this));
-            let url = res.npm().url.slice(string_bytes!(this));
-            let configured = registry_without_auth(manager.scope_for_package_name(name).url.href());
+            let url = npm.url.slice(string_bytes!(this));
+            let configured = registry_without_auth(options.scope_for_package_name(name).url.href());
             if !url.is_empty() && !lockfile::bun_lock::url_is_under_registry(url, &configured) {
                 bail!(
                     log,
@@ -1450,9 +1454,10 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         init_reset_store: false,
         ..Default::default()
     };
-    if let Ok(root_json) = package_json(manager, log, &root_json_path, keep_store) {
+    let cache = &mut manager.workspace_package_json_cache;
+    if let Ok(root_json) = package_json(cache, log, &root_json_path, keep_store) {
         let (source, json) = (root_json.source.clone(), root_json.root);
-        crate::migration::parse_root_overrides(this, manager, log, &source, json, &workspace_map)?;
+        crate::migration::parse_root_overrides(manager, log, &source, json, &workspace_map)?;
     }
 
     for (target, changed) in edited {
@@ -1468,12 +1473,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
 /// A registry that yarn's configuration names for the package has to be the one bun uses.
 fn registry_for(
-    manager: &PackageManager,
-    log: &mut bun_ast::Log,
+    options: &Options,
+    log: &bun_ast::Log,
     yarnrc: &YarnRc,
     name: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let configured = registry_without_auth(manager.scope_for_package_name(name).url.href());
+    let configured = registry_without_auth(options.scope_for_package_name(name).url.href());
     let scope = (name.first() == Some(&b'@')).then(|| npm::registry::Scope::get_name(name));
     let from_yarn: Option<&[u8]> = match scope.and_then(|s| yarnrc.scope_registries.get(s)) {
         Some(url) => Some(&**url),
@@ -1549,7 +1554,7 @@ fn is_git_reference(head: &[u8]) -> bool {
 /// locked.
 fn git_resolution(
     this: &mut Lockfile,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     name: &[u8],
     head: &[u8],
 ) -> Result<Resolution, Error> {
@@ -1693,7 +1698,7 @@ struct Extended<'a> {
 /// Returns the dependencies that were added because of `extended`.
 fn append_entry_dependencies(
     this: &mut Lockfile,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     pkg: &mut lockfile::Package,
     source: &[u8],
     entry_name: &[u8],
@@ -1802,7 +1807,7 @@ fn extensions_of<'a>(
         return extended;
     };
     let parsed = semver::Version::parse(semver::SlicedString::init(version, version));
-    if !parsed.valid {
+    if !parsed.is_valid() {
         return extended;
     }
     let matches =
@@ -1860,7 +1865,7 @@ fn extensions_of<'a>(
 /// From a package.json, with the same groups and duplicate handling as `Package::parse`.
 fn append_manifest_dependencies(
     this: &mut Lockfile,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     pkg: &mut lockfile::Package,
     manifest: &Expr,
     root_workspaces: Option<&Vec<Workspace>>,
@@ -1929,8 +1934,7 @@ fn append_manifest_dependencies(
             }
             append_dependency(this, log, name, spec, behavior)?;
             if let Some(existing) = replaces {
-                let dep = this.buffers.dependencies.pop().expect("just appended");
-                this.buffers.dependencies[existing] = dep;
+                this.buffers.dependencies.swap_remove(existing);
             }
         }
     }
@@ -2014,7 +2018,7 @@ fn range_before_rewrite(range: &[u8]) -> Option<Vec<u8>> {
 
 fn append_dependency(
     this: &mut Lockfile,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     name: &[u8],
     spec: &[u8],
     behavior: Behavior,
@@ -2027,7 +2031,7 @@ fn append_dependency(
         name.hash,
         sliced.slice,
         &sliced,
-        Some(&mut *log),
+        Some(log),
         None,
     )
     .unwrap_or_default();
@@ -2077,7 +2081,7 @@ fn object_expr_from<'a>(entries: &mut dyn Iterator<Item = (&'a [u8], Expr)>) -> 
 
 fn sorted_object(map: &StringArrayHashMap<Box<[u8]>>) -> Expr {
     let mut pairs: Vec<(&[u8], &[u8])> = map.iter().map(|(k, v)| (&**k, &**v)).collect();
-    pairs.sort_unstable();
+    pairs.shared_sort();
     object_expr(pairs.into_iter().map(|(k, v)| (k, string_expr(v))))
 }
 
@@ -2110,7 +2114,7 @@ fn extensions_object(extensions: &[PackageExtension]) -> Expr {
 /// Leaves existing keys alone. Edits the cached tree and returns what changed.
 fn edit_package_json(
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     abs_path: &[u8],
     rewrites: &Rewrites,
     patched: &[(Vec<u8>, Vec<u8>)],
@@ -2127,7 +2131,8 @@ fn edit_package_json(
         guess_indentation: true,
         init_reset_store: false,
     };
-    let Ok(entry) = package_json(manager, log, abs_path, options) else {
+    let cache = &mut manager.workspace_package_json_cache;
+    let Ok(entry) = package_json(cache, log, abs_path, options) else {
         return Ok(None);
     };
     let mut json = entry.root;
@@ -2199,12 +2204,12 @@ fn edit_package_json(
 
     if let Some(catalogs) = catalogs {
         let default = catalogs.get(b"").filter(|m| m.count() > 0);
-        let mut named: Vec<&[u8]> = catalogs
+        let mut named: Vec<(&[u8], _)> = catalogs
             .iter()
             .filter(|(k, m)| !k.is_empty() && m.count() > 0)
-            .map(|(k, _)| &**k)
+            .map(|(k, m)| (&**k, m))
             .collect();
-        named.sort_unstable();
+        named.shared_sort_by_key(|&(group, _)| group);
         let has_key = |json: &Expr, key: &[u8]| {
             json.get(key).is_some()
                 || json
@@ -2228,10 +2233,8 @@ fn edit_package_json(
                 ws_obj.put(&bump, b"catalog", sorted_object(default))?;
             }
             if want_named {
-                let groups = named.into_iter().map(|group| {
-                    let ranges = catalogs.get(group).expect("listed above");
-                    (group, sorted_object(ranges))
-                });
+                let groups =
+                    (named.into_iter()).map(|(group, ranges)| (group, sorted_object(ranges)));
                 ws_obj.put(&bump, b"catalogs", object_expr(groups))?;
             }
             e_object_mut(&mut json).put(&bump, b"workspaces", workspaces)?;

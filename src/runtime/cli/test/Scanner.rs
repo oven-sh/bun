@@ -9,9 +9,7 @@ use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
 use bun_paths::Path;
 use bun_ptr::Interned;
-use bun_resolver::fs::{
-    self as fs, DirEntryIterator, EntriesOption, EntryKindResolver, FileSystem,
-};
+use bun_resolver::fs::{self as fs, DirEntryIterator, EntriesOption, FileSystem};
 use bun_sys::{Dir, Fd};
 
 declare_scope!(jest, hidden);
@@ -28,7 +26,6 @@ pub(crate) struct Scanner<'a> {
     pub(crate) dirs_to_scan: Fifo,
     /// Paths to test files found while scanning.
     pub(crate) test_files: Vec<Interned>,
-    pub(crate) fs: *mut FileSystem,
     pub(crate) options: &'a BundleOptions<'a>,
     pub(crate) has_iterated: bool,
     pub(crate) search_count: usize,
@@ -59,8 +56,8 @@ pub(crate) enum ScanError {
 bun_core::oom_from_alloc!(ScanError);
 
 impl DirEntryIterator for Scanner<'_> {
-    fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
-        Scanner::next(self, rfs, entry)
+    fn next(&mut self, entry: &fs::Entry) {
+        Scanner::next(self, entry)
     }
 }
 
@@ -76,7 +73,6 @@ impl<'a> Scanner<'a> {
             path_ignore_patterns: &[],
             dirs_to_scan: Fifo::new(),
             options: &transpiler.options,
-            fs: transpiler.resolver.fs(),
             test_files: results,
             has_iterated: false,
             search_count: 0,
@@ -84,7 +80,6 @@ impl<'a> Scanner<'a> {
         })
     }
 
-    /// Not from `next`: it runs under `read_dir_with_name`'s `&mut RealFS`.
     #[inline]
     pub(crate) fn fs(&self) -> &'static FileSystem {
         FileSystem::get()
@@ -159,17 +154,12 @@ impl<'a> Scanner<'a> {
                 // base name so test-file discovery order is deterministic —
                 // regression/issue/26851 relies on `a_*.test` running before
                 // `b_*.test` under `--bail`.
-                let mut entry_ptrs: Vec<*mut fs::Entry> = entries.data.values().copied().collect();
-                index_sort::sort_slice_by(&mut entry_ptrs, |a, b| {
-                    // SAFETY: `EntryMap` stores `*mut Entry` into the
-                    // process-static `EntryStore`; valid for `'static`.
-                    let (an, bn) = unsafe { ((**a).base_lowercase(), (**b).base_lowercase()) };
-                    an.cmp(bn)
+                let mut entries: Vec<&fs::Entry> = entries.data.values().copied().collect();
+                index_sort::sort_slice_by(&mut entries, |a, b| {
+                    a.base_lowercase().cmp(b.base_lowercase())
                 });
-                for entry_ptr in entry_ptrs {
-                    // SAFETY: `EntryMap` stores `*mut Entry` into the
-                    // process-static `EntryStore`; valid for `'static`.
-                    self.next(&self.fs().fs, unsafe { &*entry_ptr });
+                for entry in entries {
+                    self.next(entry);
                 }
             }
         }
@@ -213,9 +203,8 @@ impl<'a> Scanner<'a> {
         name: &[u8],
         handle: Option<Fd>,
     ) -> crate::Result<&'static EntriesOption> {
-        let fs_ptr = self.fs;
-        // SAFETY: borrows only the `fs` field; re-entrant access is serialised by `RealFS.entries_mutex`.
-        unsafe { &mut (*fs_ptr).fs }
+        self.fs()
+            .fs
             .read_directory_with_iterator(name, handle, 0, false, self)
             .map_err(Into::into)
     }
@@ -302,10 +291,10 @@ impl<'a> Scanner<'a> {
             && !self.matches_path_ignore_pattern(name)
     }
 
-    fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
+    fn next(&mut self, entry: &fs::Entry) {
         let name = entry.base_lowercase();
         self.has_iterated = true;
-        match entry.kind(rfs, false) {
+        match entry.kind(&self.fs().fs, false) {
             fs::EntryKind::Dir => {
                 if (!name.is_empty() && name[0] == b'.') || name == b"node_modules" {
                     return;

@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
 import { join } from "node:path";
 
-import { evaluateCMake, parseCMake } from "../../scripts/build/cmake.ts";
+import { evaluateCMake, evaluateGeneratorExpressions, parseCMake } from "../../scripts/build/cmake.ts";
 
 const parse = (src: string) => parseCMake(src, "test.cmake");
 const texts = (src: string) => parse(src).map(i => [i.name, ...i.args.map(a => `${a.kind[0]}:${a.text}`)]);
@@ -46,16 +46,16 @@ describe("parseCMake", () => {
 });
 
 describe("evaluateCMake", () => {
-  /** Evaluates the `CMakeLists.txt` among `files`: the variable `L` as a list, and the files read. */
+  /** Evaluates the `CMakeLists.txt` among `files`: the variable `L` as a list. */
   function evaluate(files: Record<string, string>, variables: Record<string, string> = {}) {
     using dir = tempDir("build-cmake-lists", files);
     const result = evaluateCMake(join(String(dir), "CMakeLists.txt"), {
       variables,
       includeMacros: { project_include_platform_file: "Platform.cmake" },
     });
-    return { L: result.list("L"), files: result.files.map(f => f.slice(String(dir).length + 1).replaceAll("\\", "/")) };
+    return result.list("L");
   }
-  const listOf = (src: string, variables?: Record<string, string>) => evaluate({ "CMakeLists.txt": src }, variables).L;
+  const listOf = (src: string, variables?: Record<string, string>) => evaluate({ "CMakeLists.txt": src }, variables);
 
   test("set, list(APPEND), list(REMOVE_ITEM), unset", () => {
     expect(listOf(`set(L a.cpp b.cpp)\nlist(APPEND L c.cpp d.cpp)\nlist(REMOVE_ITEM L b.cpp)`)).toEqual([
@@ -152,19 +152,55 @@ describe("evaluateCMake", () => {
     ).toEqual(["kept"]);
   });
 
-  test("follows include() of a file beside it and the project's include macros, and reports every file read", () => {
+  test("follows include() of a file beside it and the project's include macros", () => {
     const run = evaluate({
       "CMakeLists.txt": `set(L a)\ninclude(sub/More.cmake)\ninclude(SomeCMakeModule)\nPROJECT_INCLUDE_PLATFORM_FILE()\nlist(APPEND L z)`,
       "sub/More.cmake": `list(APPEND L more)`,
       "Platform.cmake": `list(APPEND L platform)`,
     });
-    expect(run.L).toEqual(["a", "more", "platform", "z"]);
-    expect(run.files).toEqual(["CMakeLists.txt", "sub/More.cmake", "Platform.cmake"]);
+    expect(run).toEqual(["a", "more", "platform", "z"]);
   });
 
   test("unbalanced blocks are errors", () => {
     expect(() => listOf("if (A)\nset(L a)")).toThrow(/if\(\) without endif\(\)/);
     expect(() => listOf("endif ()")).toThrow(/stray endif/);
     expect(() => listOf("foreach (x a)\n")).toThrow(/foreach\(\) without endforeach\(\)/);
+  });
+});
+
+describe("evaluateGeneratorExpressions", () => {
+  const forCAndCxx = (item: string) => evaluateGeneratorExpressions(item, ["C", "CXX"]);
+
+  test("an item without an expression is itself", () => {
+    expect(forCAndCxx("/src/WTF/wtf/dtoa")).toBe("/src/WTF/wtf/dtoa");
+    expect(forCAndCxx("")).toBe("");
+  });
+
+  test("a value that only the compiles of another language lose", () => {
+    // Source/WTF/wtf/CMakeLists.txt, WTF_PRIVATE_INCLUDE_DIRECTORIES.
+    expect(forCAndCxx("$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:/src/WTF>")).toBe("/src/WTF");
+    expect(forCAndCxx("$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:/src/WTF/wtf>")).toBe("/src/WTF/wtf");
+    expect(evaluateGeneratorExpressions("$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:/src/WTF>", ["Swift"])).toBe("");
+  });
+
+  test("a value that only the compiles of these languages get", () => {
+    expect(forCAndCxx("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-rtti>")).toBe("-fno-rtti");
+    expect(forCAndCxx("$<$<COMPILE_LANGUAGE:Swift>:-parse-as-library>")).toBe("");
+    expect(forCAndCxx("-I$<1:/a>/b$<0:/c>")).toBe("-I/a/b");
+  });
+
+  test("a value that differs between the languages is an error", () => {
+    expect(() => forCAndCxx("$<$<COMPILE_LANGUAGE:CXX>:-std=c++23>")).toThrow(
+      /\$<COMPILE_LANGUAGE:CXX> is not the same for C and CXX/,
+    );
+  });
+
+  test("an expression it does not implement is an error", () => {
+    expect(() => forCAndCxx("$<TARGET_OBJECTS:mimalloc-obj>")).toThrow(
+      /cannot evaluate the generator expression in '\$<TARGET_OBJECTS:mimalloc-obj>': \$<TARGET_OBJECTS:...>/,
+    );
+    expect(() => forCAndCxx("$<$<CONFIG:Debug>:-O3>")).toThrow(/\$<CONFIG:...>/);
+    expect(() => forCAndCxx("$<NOT:maybe>")).toThrow(/\$<NOT:maybe>/);
+    expect(() => forCAndCxx("$<1:unterminated")).toThrow(/no closing '>'/);
   });
 });

@@ -26,7 +26,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
         // We only support ascii ropes for now
         return Some(s.rope_len);
     }
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         if !s.data.iter().all(|&b| b < 128) {
             return None;
         }
@@ -38,7 +38,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
 
 #[inline]
 fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         s.data == other
     } else {
         let s16 = s.slice16();
@@ -48,7 +48,7 @@ fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
 
 // File-split mixin pattern: a direct `impl P` block.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn maybe_relocate_vars_to_top_level(
         &mut self,
         decls: &[G::Decl],
@@ -56,23 +56,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> RelocateVars {
         let p = self;
         // Only do this when the scope is not already top-level and when we're not inside a function.
-        if p.current_scope == p.module_scope {
+        if p.is_in_module_scope() {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
             };
         }
 
-        // `StoreRef<Scope>` (Copy + safe `Deref`) lets the parent-chain walk
-        // run without raw-pointer `unsafe` and without borrowing `p`.
-        let mut scope = p.current_scope_ref();
-        while !scope.kind_stops_hoisting() {
-            let parent = scope.parent;
-            debug_assert!(parent.is_some());
-            scope = parent.unwrap();
-        }
+        let scope = p.open_scopes().find(|s| s.kind_stops_hoisting()).unwrap();
 
-        if scope != p.module_scope {
+        if scope.loc != js_parser::LOC_MODULE_SCOPE {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
@@ -106,6 +99,66 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 value.loc,
             )),
             ok: true,
+        }
+    }
+
+    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
+        if !self.options.features.is_library
+            || !self.options.bundle
+            || self.options.output_format != js_parser::options::Format::Cjs
+            || self.is_control_flow_dead
+            || self.is_revisit_for_substitution
+            || self.is_source_runtime()
+        {
+            return;
+        }
+        if !self.import_meta_ref.is_valid() {
+            self.import_meta_ref =
+                self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
+        }
+        self.record_usage(self.import_meta_ref);
+        self.import_metas.push((loc, b""));
+    }
+
+    fn note_property_of_import_meta(&mut self, loc: bun_ast::Loc, name: &'a [u8]) {
+        if matches!(name, b"main" | b"hot") {
+            self.forget_import_meta(loc);
+        } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
+            it.1 = name;
+            if is_inlined_in_commonjs(name) {
+                self.ignore_usage(self.import_meta_ref);
+            }
+        }
+    }
+
+    pub(crate) fn forget_import_meta(&mut self, loc: bun_ast::Loc) {
+        if let Some(index) = self.import_metas.iter().rposition(|it| it.0 == loc) {
+            self.import_metas.remove(index);
+            self.ignore_usage(self.import_meta_ref);
+        }
+    }
+
+    pub(crate) fn warn_about_import_metas(&self) {
+        if !js_ast::Kind::Warn.should_print(self.log().level.get()) {
+            return;
+        }
+        for &(loc, name) in &self.import_metas {
+            let (dot, value) = match name {
+                b"" => ("", "an empty object"),
+                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                _ => (".", "undefined"),
+            };
+            let note = b"Use the \"esm\" output format to keep \"import.meta\"";
+            self.log().add_range_warning_fmt_with_notes(
+                Some(self.source),
+                js_ast::Range { loc, len: 0 },
+                Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
+                format_args!(
+                    "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
+                    bstr::BStr::new(name)
+                ),
+            );
         }
     }
 
@@ -219,7 +272,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         loc: name_loc,
                                         ref_: new_ref,
                                     };
-                                    // SAFETY: module_scope is arena-owned and valid for the parser lifetime.
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
 
                                     p.import_items_for_namespace
@@ -327,7 +379,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     .expect("infallible: variant checked");
                                 let deopt =
                                     // if it's not top-level, don't do this
-                                    p.module_scope != p.current_scope
+                                    !p.is_in_module_scope()
                                     // if you do
                                     //
                                     // exports.foo = 123;
@@ -463,7 +515,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     );
                                     let new_ref =
                                         p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
-                                    // SAFETY: module_scope is arena-owned and valid for 'a.
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
                                     p.commonjs_named_exports
                                         .put(
@@ -564,6 +615,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
+                    p.note_property_of_import_meta(target.loc, name);
+
                     if name == b"main" {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
@@ -670,7 +723,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         );
                                         let new_ref =
                                             p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
-                                        // SAFETY: module_scope is arena-owned and valid for 'a.
                                         VecExt::append(
                                             &mut p.module_scope_mut().generated,
                                             new_ref,
@@ -919,4 +971,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             b"Unexpected \",\" after rest pattern",
         );
     }
+}
+
+fn is_inlined_in_commonjs(property_of_import_meta: &[u8]) -> bool {
+    matches!(
+        property_of_import_meta,
+        b"dir" | b"dirname" | b"file" | b"path" | b"url"
+    )
 }

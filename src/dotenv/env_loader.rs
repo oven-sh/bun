@@ -557,8 +557,8 @@ impl Loader {
         })
     }
 
-    /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
-    /// reads the ones `self` skipped.
+    /// Clones the loader for the VM of a macro or of a `Thread`. The clone remembers which files
+    /// `self` loaded, so it only reads the ones `self` skipped.
     pub fn clone_loaded(&self) -> Result<Loader, AllocError> {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,

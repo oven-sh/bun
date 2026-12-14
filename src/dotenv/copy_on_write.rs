@@ -9,9 +9,11 @@ use crate::HashTable;
 /// A [`HashTable`] whose clones, once it is shared, are only copied when they are changed.
 #[derive(Default)]
 pub struct CopyOnWrite {
-    /// With `shared`, this has the same bits and owns nothing, so a reader need not tell the two apart.
+    /// With `is_alias`, this has the bits of `shared` and owns nothing, so a reader need not tell the two apart.
     table: ManuallyDrop<HashTable>,
+    /// Kept after the copy: `Bun.spawn()` borrows `PATH` while script can change other variables.
     shared: Option<Arc<HashTable>>,
+    is_alias: bool,
 }
 
 impl CopyOnWrite {
@@ -24,19 +26,20 @@ impl CopyOnWrite {
                     .read()
             },
             shared: Some(shared),
+            is_alias: true,
         }
     }
 
     pub fn share(&mut self) {
-        if self.shared.is_none() {
+        if !self.is_alias {
             *self = Self::alias_of(Arc::new(core::mem::take(&mut *self.table)));
         }
     }
 
     pub(crate) fn try_clone(&self) -> Result<Self, AllocError> {
         match &self.shared {
-            Some(shared) => Ok(Self::alias_of(Arc::clone(shared))),
-            None => HashTable::clone(&self.table).map(Self::from),
+            Some(shared) if self.is_alias => Ok(Self::alias_of(Arc::clone(shared))),
+            _ => HashTable::clone(&self.table).map(Self::from),
         }
     }
 }
@@ -46,6 +49,7 @@ impl From<HashTable> for CopyOnWrite {
         Self {
             table: ManuallyDrop::new(table),
             shared: None,
+            is_alias: false,
         }
     }
 }
@@ -64,9 +68,10 @@ impl DerefMut for CopyOnWrite {
     fn deref_mut(&mut self) -> &mut HashTable {
         #[cold]
         fn copy(this: &mut CopyOnWrite) {
-            *this = bun_core::handle_oom(HashTable::clone(&this.table)).into();
+            this.table = ManuallyDrop::new(bun_core::handle_oom(HashTable::clone(&this.table)));
+            this.is_alias = false;
         }
-        if self.shared.is_some() {
+        if self.is_alias {
             copy(self);
         }
         &mut self.table
@@ -75,7 +80,7 @@ impl DerefMut for CopyOnWrite {
 
 impl Drop for CopyOnWrite {
     fn drop(&mut self) {
-        if self.shared.is_none() {
+        if !self.is_alias {
             // SAFETY: the table is this one's own, and is not used again.
             unsafe { ManuallyDrop::drop(&mut self.table) };
         }

@@ -22,6 +22,9 @@ test.concurrent.each([
   [`import("bun")`, `const { version } = await import("bun");\nconsole.log(typeof version);`, [anyClass, printer]],
   [`import("node:fs")`, `const { readFileSync } = await import("node:fs");\nconsole.log(readFileSync("x", "utf8"));`, [anyClass, printer]],
   [`import("node:fs") that is held`, `const load = async () => await import("node:fs");\nlet fs;\nconsole.log((fs ??= await load()).readFileSync("x", "utf8"));`, [anyClass, printer]],
+  [`a promise of import("node:fs") that is kept`, `let files;\nconst load = () => (files ??= import("node:fs"));\nconsole.log((await load()).readFileSync("x", "utf8"));`, [anyClass, printer]],
+  [`import("node:fs").then()`, `import("node:fs").then(fs => console.log(fs.readFileSync("x", "utf8")));`, [anyClass, printer]],
+  ["Promise.all()", `const [fs, path] = await Promise.all([import("node:fs"), import("node:path")]);\nconsole.log(fs.readFileSync(path.join("x", "y"), "utf8"));`, [anyClass, printer]],
   ["the namespace of node:fs", `import * as fs from "node:fs";\nclass Reader { constructor(files) { this.files = files; } }\nconsole.log(new Reader(process.argv[2] ? null : fs).files.readFileSync("x", "utf8"));`, [anyClass, printer]],
   [`import("bun") that is held`, `const bun = await import("bun");\nconsole.log(typeof bun.version);`, [anyClass, printer]],
 ])("%s keeps nothing that it does not need", async (_, program, unused) => {
@@ -119,6 +122,21 @@ const events = await import("node:events");
 console.log(events.default === events.EventEmitter, new events.default() instanceof events.EventEmitter, events.once === events.default.once, { ...held }.sep);
 files.existsSync = () => "patched";
 console.log(again.existsSync("/"), files.existsSync("/"), (await import("node:fs")).default.existsSync("/"));
+`,
+  "promises of import()": `
+const order = [];
+let kept;
+const load = () => (kept ??= import("node:fs"));
+Promise.resolve().then(() => order.push("job")).then(() => order.push("job"));
+load().then(fs => order.push(typeof fs.readFileSync));
+const [fs, path, again] = await Promise.all([load(), import("node:path"), load()]);
+console.log(order, fs === again, load() === kept, path.join("a", "b"), fs[process.argv[2] ?? "existsSync"]("/"), fs.nothing, kept instanceof Promise, kept);
+console.log(await import("node:fs").then(({ default: files, existsSync }) => files.existsSync === existsSync));
+console.log((await Promise.allSettled([import("node:os"), import(process.argv[2] ?? "node:nothing")])).map(it => it.status + typeof (it.value ?? it.reason)));
+console.log(typeof (await Promise.race([import("node:url")])).pathToFileURL, await import("node:events").catch(() => 1).finally(() => {}).then(it => typeof it.once));
+const held = { load: import("node:util") };
+held.load.extra = 1;
+console.log(Object.keys(held.load), (await held.load).format("%s", 1), Object.keys(await held.load).length > 20);
 `,
   "objects of the host out of async functions": `
 const find = async () => Bun;

@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { copyOfEngine, generateAgainst, hasNoPrebuiltEngine, timeLimitOfOneRun } from "./prebuilt-engine.ts";
 
-// What the generator tells the reader of a refusal to do.
+// What a refusal tells its reader to do: remedyForPrebuilt in src/codegen/builtins/index.ts.
 const remedy =
   "this WebKit was compiled with another list of the built-ins that its own code names than the one this tree declares: " +
   "a change to an entry that the engine declares or that aot/builtins/host-roles.builtins.ts lists needs a build of WebKit. " +
@@ -25,7 +25,8 @@ test.skipIf(hasNoPrebuiltEngine)(
     const { exitCode, errors, tableOfBuiltins } = await generateAgainst(generatedCopy);
     expect({
       errors: errors.split("\n").filter(line => line !== "" && !line.startsWith("builtins table:")),
-      tableOfBuiltins,
+      // A failure prints what it compares, and a table is hundreds of kilobytes of text.
+      isTableWritten: tableOfBuiltins !== "",
       exitCode,
     }).toEqual({
       // The one file that differs, with its line on both sides, and then what to do about it. Nothing is said of the engine's other files.
@@ -34,7 +35,7 @@ test.skipIf(hasNoPrebuiltEngine)(
         remedy,
       ],
       // Nothing is written for the build to compile.
-      tableOfBuiltins: "",
+      isTableWritten: false,
       exitCode: 1,
     });
   },

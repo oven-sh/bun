@@ -26,7 +26,7 @@ pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'stat
 pub struct ParserHost<'host, 'a> {
     pub resolver: &'host mut Resolver<'a>,
     /// Replaces `resolver` for globs.
-    pub(crate) glob_resolver: Option<&'host mut Resolver<'a>>,
+    glob_resolver: Option<&'host mut Resolver<'a>>,
     /// Receives the messages of the resolvers.
     pub resolver_log: &'host bun_ast::Log,
     /// [`Transpiler::env`] of a transpiler that is borrowed for `'host`.
@@ -38,14 +38,19 @@ pub struct ParserHost<'host, 'a> {
 }
 
 impl<'host, 'a> ParserHost<'host, 'a> {
-    pub fn new(transpiler: &'host mut Transpiler<'a>, resolver_log: &'host bun_ast::Log) -> Self {
+    pub fn new(
+        transpiler: &'host mut Transpiler<'a>,
+        glob_resolver: Option<&'host mut Resolver<'a>>,
+        resolver_log: &'host bun_ast::Log,
+        macro_last_argument: Option<&'host [u8]>,
+    ) -> Self {
         Self {
             resolver: &mut transpiler.resolver,
-            glob_resolver: None,
+            glob_resolver,
             resolver_log,
             env: transpiler.env,
             options: &transpiler.options,
-            macro_last_argument: None,
+            macro_last_argument,
         }
     }
 
@@ -1270,8 +1275,7 @@ impl<'a> Transpiler<'a> {
                     entries: this_parse.replace_exports,
                 };
 
-                let mut host = ParserHost::new(self, log);
-                host.macro_last_argument = this_parse.macro_last_argument;
+                let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.

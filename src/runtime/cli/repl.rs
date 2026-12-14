@@ -1980,7 +1980,7 @@ impl<'a> Repl<'a> {
 
         // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
         let transpiler = unsafe { vm.transpiler.get_mut() };
-        let mut host = ParserHost::new(transpiler, vm.log);
+        let mut host = ParserHost::new(transpiler, None, vm.log, None);
         let options = host.options;
 
         // Set up parser options with repl_mode enabled

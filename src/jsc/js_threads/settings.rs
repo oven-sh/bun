@@ -15,8 +15,14 @@ pub(crate) struct SharedSettings {
     overridden_main_lock: SharedStateLock,
 }
 
+struct EntryPath(bun_ptr::RawSlice<u8>);
+
+// SAFETY: immutable bytes, not VM state. They outlive the root (see `VirtualMachine::main`), which
+// outlives its threads.
+unsafe impl Send for EntryPath {}
+
 struct Settings {
-    main: Option<bun_ptr::RawSlice<u8>>,
+    main: Option<EntryPath>,
     proxy_env: ProxyEnvSnapshot,
     tls_reject_unauthorized: Option<bool>,
     verbose_fetch: Option<u8>,
@@ -44,7 +50,7 @@ impl SharedSettings {
 impl Settings {
     fn of(vm: &VirtualMachine) -> Self {
         Self {
-            main: vm.main().map(bun_ptr::RawSlice::new),
+            main: vm.main().map(bun_ptr::RawSlice::new).map(EntryPath),
             proxy_env: ProxyEnvSnapshot::capture(&vm.env_loader().map),
             tls_reject_unauthorized: vm.default_tls_reject_unauthorized.get(),
             verbose_fetch: vm.default_verbose_fetch.get(),
@@ -60,7 +66,7 @@ impl Settings {
 
     fn copy_to(&self, vm: &VirtualMachine) {
         self.copy_flags_to(vm);
-        let main = self.main.as_ref().map(|main| main.slice());
+        let main = self.main.as_ref().map(|main| main.0.slice());
         if vm.main() != main {
             vm.set_main_of_this_thread(main);
             vm.main_resolved_path.set(bun_core::String::EMPTY);

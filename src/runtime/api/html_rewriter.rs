@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, CommonAbortReason, CommonAbortReasonExt as _, GlobalRef, JSGlobalObject,
-    JSPromise, JSValue, JsCell, JsCellRefExt as _, JsRef, JsResult, SystemError, bun_string_jsc,
+    JSPromise, JSValue, JsCell, JsRef, JsResult, SystemError, bun_string_jsc,
 };
 
 use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink};
@@ -379,7 +379,7 @@ impl bun_event_loop::Taskable for RewriterPipeBackgroundPull {
 pub struct RewriterPipe {
     global: GlobalRef,
     /// Its slots root the response, both streams and the handlers. Weak: other owners of the pipe outlive it.
-    pub(crate) cell: JsCell<JsRef>,
+    pub(crate) cell: JsRef,
     /// The context of the script that called `transform()`.
     script_context: bun_jsc::ContextId,
     /// What `transform()` has to return synchronously, so no handler may suspend.
@@ -399,7 +399,7 @@ pub struct RewriterPipe {
     /// What lol-html has emitted and `output` has not been given yet.
     output_buffer: OutputBuffer,
     /// Reaches the output body after the `Response` wrapper is swept along with the cell.
-    response: JsCell<Option<RefPtr<Response>>>,
+    response: RefPtr<Response>,
     /// Slots whose callback has run. Reused, so the array grows with the open elements only.
     free_end_tag_slots: JsCell<Vec<EndTagSlot>>,
     /// The `flush(true)` promise of a JS source.
@@ -526,7 +526,7 @@ impl RewriterPipe {
         }
         // A body-mixin collector grows `buffered` deliberately until Done.
         if staged + out.buffered.held_len() as BlobSizeType <= Self::HIGH_WATER_MARK
-            || out.buffer_action.get().is_some()
+            || out.buffer_action.is_some()
         {
             return Demand::More;
         }
@@ -557,9 +557,10 @@ impl RewriterPipe {
         // https://github.com/oven-sh/bun/issues/3334
         let headers = original.clone_init_headers();
 
+        let result = RefPtr::new(Response::default());
         let pipe = RefPtr::new(RewriterPipe {
             global: GlobalRef::from(cx.global()),
-            cell: JsCell::new(JsRef::empty()),
+            cell: JsRef::empty(),
             script_context: cx.context().id(),
             sync_return_type,
             state: JsCell::new(State::Done),
@@ -570,7 +571,7 @@ impl RewriterPipe {
             background_pull_armed: Cell::new(false),
             output: Cell::new(Output::Unread),
             output_buffer: OutputBuffer::default(),
-            response: JsCell::new(None),
+            response: result.clone(),
             free_end_tag_slots: JsCell::new(Vec::new()),
             pending_flush: WritablePending::default(),
             ref_count: Cell::new(1),
@@ -580,30 +581,19 @@ impl RewriterPipe {
         this.state.set(State::Idle(rewriter.lol_rewriter(this)));
 
         // The output stream is created when something reads `.body`.
-        let result = RefPtr::new(Response::init(
-            webcore::response::Init {
-                status_code: 200,
-                ..Default::default()
-            },
-            webcore::Body::new({
-                let mut pv = webcore::body::PendingValue::new(cx.global());
-                pv.task = Some(pipe.as_non_null().cast::<c_void>());
-                pv.on_start_buffering = Some(RewriterPipe::on_start_buffering);
-                pv.on_start_streaming = Some(RewriterPipe::on_start_streaming);
-                pv.on_readable_stream_available = Some(RewriterPipe::on_readable_stream_available);
-                pv.producer = SourceHandle::HTMLRewriter(this);
-                // The output is as decoded as the input. It isn't the string the input may have been.
-                pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
-                // An input without a header list still has its type with its body.
-                if original.get_init_headers().is_none() {
-                    pv.set_content_type(original.get_body_value().content_type().clone());
-                }
-                webcore::body::Value::Locked(pv)
-            }),
-            BunString::EMPTY,
-            false,
-        ));
-        this.response.set(Some(result.clone()));
+        let mut pv = webcore::body::PendingValue::new(cx.global());
+        pv.task = Some(pipe.as_non_null().cast::<c_void>());
+        pv.on_start_buffering = Some(RewriterPipe::on_start_buffering);
+        pv.on_start_streaming = Some(RewriterPipe::on_start_streaming);
+        pv.on_readable_stream_available = Some(RewriterPipe::on_readable_stream_available);
+        pv.producer = SourceHandle::HTMLRewriter(this);
+        // The output is as decoded as the input. It isn't the string the input may have been.
+        pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
+        // An input without a header list still has its type with its body.
+        if original.get_init_headers().is_none() {
+            pv.set_content_type(original.get_body_value().content_type().clone());
+        }
+        *result.get_body_value() = webcore::body::Value::Locked(pv);
 
         result.set_init(
             original.get_method(),
@@ -935,7 +925,7 @@ impl RewriterPipe {
                 Output::Unread | Output::Over => false,
                 Output::Buffering => true,
                 Output::Stream(out) => {
-                    out.buffer_action.get().is_some()
+                    out.buffer_action.is_some()
                         || (out.buffered.is_empty() && self.has_reader(&out))
                 }
             }
@@ -1167,9 +1157,9 @@ impl RewriterPipe {
     /// `None`: a late end or error must not bring a used body back.
     fn response_to_settle(&self) -> Option<&Response> {
         let late = matches!(self.output.replace(Output::Over), Output::Over);
-        (self.response.get().as_deref()).filter(|response| {
-            !late || !matches!(response.get_body_value(), webcore::body::Value::Used)
-        })
+        let response = &*self.response;
+        (!late || !matches!(response.get_body_value(), webcore::body::Value::Used))
+            .then_some(response)
     }
 
     fn finish(&self) {

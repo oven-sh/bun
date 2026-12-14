@@ -10,8 +10,7 @@ use bun_http_jsc::headers_jsc::from_fetch_headers;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsError, JsRef, JsResult,
-    URLJsc as _,
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsError, JsRef, JsResult, URLJsc as _,
 };
 use bun_ptr::RefPtr;
 use bun_uws::TlsRole;
@@ -175,7 +174,7 @@ pub(crate) struct FetchSession {
     used: Cell<bool>,
     /// The wrapper. Strong while a `SessionHold` exists: a request parks its
     /// socket in this session's pool, and collecting the session closes the pool.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     /// The wrapper and each `SessionHold` hold a ref.
     ref_count: Cell<u32>,
     /// Armed in the context whose script made the session: the connections its pool keeps
@@ -203,7 +202,7 @@ impl SessionHold {
         };
         session.used.set(true);
         if session.is_only_hold() {
-            session.this_value.with_mut(|r| r.upgrade(global));
+            session.this_value.upgrade(global);
         }
         Ok(SessionHold(session))
     }
@@ -249,7 +248,7 @@ impl Drop for SessionHold {
     fn drop(&mut self) {
         let session = self.session();
         if session.is_only_hold() {
-            session.this_value.with_mut(JsRef::downgrade);
+            session.this_value.downgrade();
         }
     }
 }
@@ -278,7 +277,7 @@ impl FetchSession {
             proxy: None,
             unix: Box::default(),
             used: Cell::new(false),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             ref_count: Cell::new(1),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FetchSession>(),
         });

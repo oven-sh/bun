@@ -633,7 +633,7 @@ fn transpile(
         use_define_for_class_fields: options.use_define_for_class_fields,
         virtual_source,
         data_url_body: Some(&mut data_url_body),
-        replace_exports: Default::default(),
+        replace_exports: None,
         dont_bundle_twice: true,
         allow_commonjs: true,
         test_role: bun_ast::runtime::TestRunRole::None,

@@ -187,12 +187,6 @@ impl<T: core::fmt::Debug> core::fmt::Debug for RawSlice<T> {
         self.slice().fmt(f)
     }
 }
-// SAFETY: `RawSlice<T>` only ever vends `&[T]` (never `&mut [T]` / owned `T`),
-// so its auto-trait bounds follow `&[T]` exactly: `&[T]: Send ⇔ T: Sync` and
-// `&[T]: Sync ⇔ T: Sync`. The wrapped raw pointer carries no ownership.
-unsafe impl<T: Sync> Send for RawSlice<T> {}
-// SAFETY: same reasoning as the `Send` impl above — `&[T]: Sync ⇔ T: Sync`.
-unsafe impl<T: Sync> Sync for RawSlice<T> {}
 
 /// The WTF-8 envp that `bun_sys::windows::env::convert_env_to_wtf8` sets at startup.
 #[cfg(windows)]

@@ -159,6 +159,9 @@ impl SocketAddress {
             let from_chars = input.latin1();
             let (str, to_chars) =
                 BunString::create_uninitialized_latin1(from_chars.len() + PREFIX.len());
+            if str.is_dead() {
+                return None;
+            }
             to_chars[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
             to_chars[PREFIX.len()..].copy_from_slice(from_chars);
             str
@@ -166,6 +169,9 @@ impl SocketAddress {
             let from_chars = input.utf16();
             let (str, to_chars) =
                 BunString::create_uninitialized_utf16(from_chars.len() + PREFIX.len());
+            if str.is_dead() {
+                return None;
+            }
             // bun.strings.literal(u16, "http://")
             to_chars[..PREFIX.len()].copy_from_slice(bun_core::w!("http://"));
             to_chars[PREFIX.len()..].copy_from_slice(from_chars);

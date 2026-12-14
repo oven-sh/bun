@@ -93,7 +93,7 @@ impl Optional {
         self.handle.swap(&other.handle);
     }
 
-    fn take(&self) -> Optional {
+    pub fn take(&self) -> Optional {
         Optional {
             handle: Cell::new(self.handle.take()),
         }
@@ -123,6 +123,10 @@ impl Optional {
         self.get().is_some()
     }
 
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.handle.get().is_some()
+    }
+
     pub fn try_swap(&self) -> Option<JSValue> {
         let result = self.swap();
         if result.is_empty() {
@@ -146,13 +150,13 @@ impl Optional {
 impl Drop for Optional {
     /// Frees memory for the underlying Strong reference.
     fn drop(&mut self) {
-        let Some(r) = self.handle.take() else { return };
+        let Some(r) = self.handle.get() else { return };
         // SAFETY: the last use of `r`. No copy outlives a method call.
         unsafe { r.destroy() };
     }
 }
 
-/// As [`Optional`], but `is_some` does not read the slot.
+/// As [`Optional`], but an allocated slot always has a value.
 #[derive(Default)]
 pub struct StrongCell(Cell<Option<Strong>>);
 

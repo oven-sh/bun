@@ -10,7 +10,7 @@ use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 /// One thread at a time waits for a line. The JavaScript heap is not used meanwhile.
 struct StdinTurn {
     // First, so that it is released before this thread can wait for a collection.
-    _lock: bun_threading::MutexGuard,
+    _lock: bun_threading::MutexGuard<'static>,
     _blocking: bun_core::js_threads::Blocking,
 }
 

@@ -503,14 +503,19 @@ impl StreamResult<'_> {
 pub(crate) struct PipeCell(::bun_jsc::strong::Optional);
 
 impl PipeCell {
-    pub(crate) fn create(
+    pub(crate) fn set(
+        &self,
         cell: JSValue,
         stream: JSValue,
         done: JSValue,
         global: &JSGlobalObject,
-    ) -> PipeCell {
+    ) {
         js::set_pipe(cell, stream, done);
-        PipeCell(::bun_jsc::strong::Optional::create(cell, global))
+        self.0.set(global, cell);
+    }
+
+    pub(crate) fn take(&self) -> PipeCell {
+        PipeCell(self.0.take())
     }
 
     pub(crate) fn cell(&self) -> Option<JSValue> {

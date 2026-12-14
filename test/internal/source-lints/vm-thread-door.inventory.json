@@ -73,6 +73,11 @@
       "InboxState"
     ]
   },
+  "src/jsc/js_threads/settings.rs": {
+    "unsafe impl Send": [
+      "EntryPath"
+    ]
+  },
   "src/jsc/js_threads/shared_cell.rs": {
     "unsafe impl Send": [
       "SharedCell"
@@ -210,12 +215,12 @@
   "src/runtime/node/node_fs.rs": {
     "WorkPool::schedule*": 3,
     "intrusive_work_task!": [
-      "NewAsyncCpTask"
+      "NewAsyncCpTask",
+      "ReaddirSubtask"
     ],
     "owned_task!": [
       "CpSingleTask",
-      "CpSingleTask",
-      "ReaddirSubtask"
+      "CpSingleTask"
     ]
   },
   "src/runtime/node/node_fs_stat_watcher.rs": {

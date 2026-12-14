@@ -1,24 +1,14 @@
+use bun_core::ZStr;
+
 /// Arg-iterator surface. Implemented by `OsIterator` and `SliceIterator`.
 pub trait ArgIter<'a> {
     fn next(&mut self) -> Option<&'a [u8]>;
-    /// Remaining unconsumed args as a slice (for `stop_after_positional_at`).
-    fn remain(&self) -> &[&'a [u8]];
+    /// Remaining unconsumed args.
+    fn remain(&self) -> impl ExactSizeIterator<Item = &'a [u8]>;
     /// Returns true if the arg that `next` returned last came from `BUN_OPTIONS`.
     fn last_is_from_bun_options(&self) -> bool {
         false
     }
-}
-
-/// Pop the first element of `remain`, advancing the slice. Shared body for
-/// `SliceIterator::next` / `OsIterator::next`.
-#[inline]
-fn pop_first<'a>(remain: &mut &'a [&'a [u8]]) -> Option<&'a [u8]> {
-    if remain.is_empty() {
-        return None;
-    }
-    let res = remain[0];
-    *remain = &remain[1..];
-    Some(res)
 }
 
 /// An argument iterator which iterates over a slice of arguments.
@@ -33,7 +23,7 @@ impl<'a> SliceIterator<'a> {
     }
 
     pub(crate) fn next(&mut self) -> Option<&'a [u8]> {
-        pop_first(&mut self.remain)
+        self.remain.split_off_first().copied()
     }
 }
 
@@ -43,8 +33,8 @@ impl<'a> ArgIter<'a> for SliceIterator<'a> {
         SliceIterator::next(self)
     }
     #[inline]
-    fn remain(&self) -> &[&'a [u8]] {
-        self.remain
+    fn remain(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+        self.remain.iter().copied()
     }
 }
 
@@ -52,19 +42,21 @@ impl<'a> ArgIter<'a> for SliceIterator<'a> {
 /// On windows, this iterator allocates.
 pub struct OsIterator {
     // `remain` borrows the process-global argv, so nothing is allocated per-call.
-    pub(crate) remain: &'static [&'static [u8]],
+    remain: &'static [&'static ZStr],
 }
 
 impl OsIterator {
     pub(crate) fn init() -> OsIterator {
-        let mut res = OsIterator { remain: os_argv() };
+        let mut res = OsIterator {
+            remain: bun_core::argv().as_slice(),
+        };
         // Consume argv[0] (the executable path).
         let _ = res.next();
         res
     }
 
     pub(crate) fn next(&mut self) -> Option<&'static [u8]> {
-        pop_first(&mut self.remain)
+        Some(self.remain.split_off_first()?.as_bytes())
     }
 }
 
@@ -74,33 +66,13 @@ impl ArgIter<'static> for OsIterator {
         OsIterator::next(self)
     }
     #[inline]
-    fn remain(&self) -> &[&'static [u8]] {
-        self.remain
+    fn remain(&self) -> impl ExactSizeIterator<Item = &'static [u8]> {
+        self.remain.iter().map(|arg| arg.as_bytes())
     }
     fn last_is_from_bun_options(&self) -> bool {
         // The order is argv[0], then the `BUN_OPTIONS` tokens, then what the user typed.
-        os_argv().len() - self.remain.len() <= 1 + bun_core::bun_options_argc()
+        bun_core::argv().len() - self.remain.len() <= 1 + bun_core::bun_options_argc()
     }
-}
-
-/// Process argv as a `&'static` slice of `&'static [u8]` — the process-global
-/// view that includes `BUN_OPTIONS` injection.
-///
-/// This used to project `&ZStr → &[u8]` through a `OnceLock<Vec<&[u8]>>`,
-/// which (a) allocated a Vec on the `--version` startup path and (b) emitted a
-/// distinct `OnceLock<Vec<&[u8]>>::initialize` / `Once::call_once_force`
-/// monomorphisation that perf showed faulting in its own 4 KB `.text` page.
-/// `bun_core::ZStr` is `#[repr(transparent)]` over `[u8]`, so `&ZStr` and
-/// `&[u8]` are layout-identical fat pointers — reinterpret the process-static
-/// `[&ZStr]` view in place: zero alloc, zero lazy-init shim, zero extra
-/// `.text`.
-#[inline]
-fn os_argv() -> &'static [&'static [u8]] {
-    let z: &'static [&'static bun_core::ZStr] = bun_core::argv().as_slice();
-    // SAFETY: `#[repr(transparent)] struct ZStr([u8])` (bun_core/util.rs) ⇒
-    // `&ZStr` and `&[u8]` have identical (ptr, len) layout, hence so do
-    // `[&ZStr]` and `[&[u8]]`. The slice is process-static.
-    unsafe { core::slice::from_raw_parts(z.as_ptr().cast::<&'static [u8]>(), z.len()) }
 }
 
 #[cfg(test)]

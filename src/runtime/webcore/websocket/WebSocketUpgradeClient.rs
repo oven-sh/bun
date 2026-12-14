@@ -649,8 +649,7 @@ where
     }
 
     pub(crate) fn is_same_socket(&self, socket: Socket<SSL>) -> bool {
-        // `InternalSocket` has no `PartialEq`; compare native handles.
-        socket.get_native_handle() == self.tcp.get().get_native_handle()
+        socket.socket == self.tcp.get().socket
     }
 
     /// Once the bytes received start with a complete response head, calls `on_head`

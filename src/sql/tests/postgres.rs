@@ -23,7 +23,7 @@ macro_rules! returns {
 
 returns! {
     0: ERR_clear_error CRYPTO_library_init ERR_load_BIO_strings OpenSSL_add_all_algorithms
-        SSL_load_error_strings SSL_get_peer_cert_chain OPENSSL_sk_value OBJ_find_sigid_algs OBJ_obj2nid
+        SSL_load_error_strings OBJ_find_sigid_algs OBJ_obj2nid
         X509_ALGOR_get0 X509_digest X509_get0_signature X509_get_signature_nid RSA_PSS_PARAMS_free
         d2i_RSA_PSS_PARAMS EVP_get_digestbynid EVP_blake2b256 EVP_blake2b512 EVP_md4 EVP_ripemd160
         EVP_sha1 EVP_sha224 EVP_sha384 EVP_sha3_224 EVP_sha3_256 EVP_sha3_384 EVP_sha3_512

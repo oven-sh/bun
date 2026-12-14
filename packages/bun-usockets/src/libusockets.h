@@ -485,7 +485,6 @@ int us_connecting_socket_get_error(struct us_connecting_socket_t *c) nonnull_fn_
  * connect failure past name resolution. Nonzero means us_connecting_socket_get_error
  * returns the same getaddrinfo code, not an errno (the two namespaces overlap). */
 int us_connecting_socket_get_dns_error(struct us_connecting_socket_t *c) nonnull_fn_decl;
-void *us_connecting_socket_get_native_handle(struct us_connecting_socket_t *c) nonnull_fn_decl;
 struct us_socket_group_t *us_connecting_socket_group(struct us_connecting_socket_t *c) nonnull_fn_decl;
 unsigned char us_connecting_socket_kind(struct us_connecting_socket_t *c) nonnull_fn_decl;
 
@@ -641,6 +640,8 @@ struct us_poll_t *us_poll_resize(us_poll_r p, us_loop_r loop, unsigned int old_e
 
 /* SSL* if TLS, else (void*)(intptr_t)fd. */
 void *us_socket_get_native_handle(us_socket_r s) nonnull_fn_decl;
+/* NULL before TLS is attached and after it is freed. */
+struct ssl_st *us_socket_ssl(us_socket_r s) nonnull_fn_decl;
 
 /* Plaintext write (TLS-encrypts if `s->ssl`). Returns bytes accepted; on
  * partial write the next on_writable will fire. */

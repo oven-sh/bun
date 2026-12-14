@@ -1855,20 +1855,11 @@ impl<const SSL: bool> NewSocket<SSL> {
             && (authorized || rejected_in_handshake)
             && !flags.contains(Flags::DEFERS_SERVER_IDENTITY)
             && !self.acts_as_tls_server()
+            && let Some(message) = self.server_identity_mismatch(rejected_in_handshake)
         {
-            // SAFETY: the socket that reports its handshake is open, and this block only reads certificates.
-            if let Some(ssl) = unsafe { self.socket.get().ssl_mut() } {
-                let hostname = self.server_identity_hostname();
-                if rejected_in_handshake || !uws::check_server_identity(ssl, hostname) {
-                    authorized = false;
-                    hostname_mismatch = true;
-                    hostname_mismatch_message = Some(
-                        bun_boringssl::server_identity_mismatch_message(ssl, hostname)
-                            .into_bytes()
-                            .into_boxed_slice(),
-                    );
-                }
-            }
+            authorized = false;
+            hostname_mismatch = true;
+            hostname_mismatch_message = Some(message.into_bytes().into_boxed_slice());
         }
 
         let verify_failed = SSL && ssl_error.error_no != 0 && !rejected_in_handshake;
@@ -3756,13 +3747,7 @@ pub(crate) fn use_psk(socket: SocketHandle<'_>, identity_hint: &[u8]) -> bool {
     let SocketHandle::Tls(this) = socket else {
         return true;
     };
-    // SAFETY: an attached socket is open, and nothing here runs JS.
-    let Some(ssl) = (unsafe { this.socket.get().ssl_mut() }) else {
-        return true;
-    };
-    let hint = bun_core::ZBox::from_bytes(identity_hint);
-    !bun_core::strings::contains_char(identity_hint, 0)
-        && tls_socket_functions::ffi::us_ssl_on_psk(ssl, hint.as_zstr().into()) != 0
+    this.use_psk(identity_hint)
 }
 
 /// node:tls over a stream that has no descriptor to adopt. Returns the TLS socket and the listeners for the stream's 'data', 'end' and 'close'.

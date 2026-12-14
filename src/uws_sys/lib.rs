@@ -187,8 +187,8 @@ pub mod ssl {
         pub safe fn us_ssl_bun_socket(ssl: &SSL) -> *mut c_void;
         /// Hands what the new-session and keylog callbacks parked to that socket. Runs JS, which must not be able to free `ssl`.
         pub fn us_ssl_flush_pending_events(ssl: &SSL);
-        /// The session the new-session callback delivered last, borrowed. Null if none.
-        pub safe fn us_ssl_latest_session(ssl: &SSL) -> *mut SSL_SESSION;
+        /// The session the new-session callback delivered last.
+        pub safe fn us_ssl_latest_session(ssl: &mut SSL) -> Option<&SSL_SESSION>;
         /// Asks `us_dispatch_server_name` for the context of this SSL's server name.
         pub safe fn us_ssl_on_server_name(ssl: &SSL);
         /// 1 if the handshake waited for this answer: drive it again.

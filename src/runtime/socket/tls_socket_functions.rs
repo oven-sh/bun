@@ -1,8 +1,9 @@
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::c_int;
 
 use crate::api::bun_secure_context::SecureContext;
-use bun_boringssl_sys as boringssl;
-use bun_core::{EncodedSlice, String as BunString, strings};
+use bun_alloc::AllocError;
+use bun_boringssl_sys::{self as boringssl, OwnedSslCtx, OwnedSslSession, OwnedX509};
+use bun_core::{EncodedSlice, String as BunString, WTFString, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
@@ -20,8 +21,10 @@ use crate::api::bun_x509 as X509;
 // ──────────────────────────────────────────────────────────────────────────
 #[allow(non_upper_case_globals)]
 pub(super) mod ffi {
-    use super::boringssl::{OwnedX509Store, SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION, X509};
-    use core::ffi::{c_char, c_int, c_void};
+    use super::boringssl::{
+        OwnedSslSession, OwnedX509Store, SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION, X509,
+    };
+    use core::ffi::{c_int, c_void};
 
     pub(crate) use bun_uws_sys::ssl::*;
 
@@ -78,14 +81,6 @@ pub(super) mod ffi {
         pub(crate) safe fn SSL_version(ssl: &SSL) -> c_int;
         pub(crate) safe fn SSL_get_negotiated_group(ssl: &SSL) -> c_int;
         pub(crate) safe fn SSL_set_max_send_fragment(ssl: &SSL, max_send_fragment: usize) -> c_int;
-        // SAFETY (unsafe fn): `buf` must be writable for `count` bytes.
-        pub(crate) fn SSL_get_finished(ssl: *const SSL, buf: *mut c_void, count: usize) -> usize;
-        // SAFETY (unsafe fn): `buf` must be writable for `count` bytes.
-        pub(crate) fn SSL_get_peer_finished(
-            ssl: *const SSL,
-            buf: *mut c_void,
-            count: usize,
-        ) -> usize;
         pub(crate) safe fn SSL_get_shared_sigalgs(
             ssl: &SSL,
             idx: c_int,
@@ -94,17 +89,6 @@ pub(super) mod ffi {
             psignhash: Option<&mut c_int>,
             rsig: Option<&mut u8>,
             rhash: Option<&mut u8>,
-        ) -> c_int;
-        // SAFETY (unsafe fn): `out`/`label`/`context` must be valid for the given lengths.
-        pub(crate) fn SSL_export_keying_material(
-            ssl: *mut SSL,
-            out: *mut u8,
-            out_len: usize,
-            label: *const c_char,
-            label_len: usize,
-            context: *const u8,
-            context_len: usize,
-            use_context: c_int,
         ) -> c_int;
         pub(crate) safe fn SSL_session_reused(ssl: &SSL) -> c_int;
         // Copies at most `min(max_out, 32)` bytes, so a 32-byte `out` leaves no precondition.
@@ -115,7 +99,7 @@ pub(super) mod ffi {
         ) -> usize;
 
         // ── SSL_SESSION ───────────────────────────────────────────────────
-        pub(crate) safe fn SSL_get_session(ssl: &SSL) -> *mut SSL_SESSION;
+        pub(crate) safe fn SSL_get1_session(ssl: &SSL) -> Option<OwnedSslSession>;
         pub(crate) safe fn SSL_SESSION_get0_ticket(
             session: &SSL_SESSION,
             out_ticket: &mut *const u8,
@@ -198,36 +182,34 @@ impl Members<'_> {
         self.0.tls_socket()
     }
 
-    fn get_servername(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return Ok(JSValue::UNDEFINED);
-        };
+    /// `f` must not close the socket or run script. `Send` rejects captures of a socket handle or the global object.
+    fn with_ssl<R>(&self, f: impl FnOnce(&mut boringssl::SSL) -> R + Send) -> Option<R> {
+        // SAFETY: only closing the socket frees the `SSL`, and no `f` does. A zero-sized `&mut` aliases nothing.
+        Some(f(unsafe { &mut *self.tls_socket().ssl()? }))
+    }
 
-        match ssl.servername() {
-            Some(servername) => bun_string_jsc::create_utf8_for_js(cx.global(), servername),
+    fn get_servername(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let servername = self.with_ssl(|ssl| ssl.servername().map(WTFString::try_from_utf8));
+        match servername.flatten() {
+            Some(servername) => Ok(cx.heap.adopt_string(servername?).to_js()),
             None => Ok(JSValue::UNDEFINED),
         }
     }
 
     fn get_peer_x509_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        match ssl.peer_certificate() {
+        match self.with_ssl(|ssl| ssl.peer_certificate()).flatten() {
             Some(cert) => X509::to_js_object(cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
     }
 
+    fn certificate(&self) -> Option<OwnedX509> {
+        self.with_ssl(|ssl| ffi::us_ssl_get_certificate(ssl).map(OwnedX509::retain))?
+    }
+
     fn get_x509_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
+        match self.certificate() {
+            Some(cert) => X509::to_js_object(cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -236,11 +218,10 @@ impl Members<'_> {
         let global = cx.global();
         jsc::mark_binding();
 
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
+        let Some(version) = self.with_ssl(|ssl| ffi::SSL_get_version(ssl)) else {
             return Ok(JSValue::NULL);
         };
-        let slice = ffi::SSL_get_version(ssl).to_cstr().to_bytes();
+        let slice = version.to_cstr().to_bytes();
         if slice.is_empty() {
             return Ok(JSValue::NULL);
         }
@@ -252,10 +233,9 @@ impl Members<'_> {
         let global = cx.global();
         let size = size.to_js();
 
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
+        if self.tls_socket().ssl().is_none() {
             return Ok(JSValue::FALSE);
-        };
+        }
         if !size.is_number() {
             return Err(global.throw(format_args!("Expected size to be a number")));
         }
@@ -263,7 +243,7 @@ impl Members<'_> {
             return Ok(JSValue::FALSE);
         };
         Ok(JSValue::from(
-            ffi::SSL_set_max_send_fragment(ssl, size) == 1,
+            self.with_ssl(|ssl| ffi::SSL_set_max_send_fragment(ssl, size)) == Some(1),
         ))
     }
 
@@ -276,86 +256,69 @@ impl Members<'_> {
         let global = cx.global();
         let abbreviated = abbreviated.to_js();
 
-        let Some(ssl_ptr) = self.tls_socket().ssl() else {
+        let abbreviated = if abbreviated.is_undefined() {
+            Some(true)
+        } else {
+            abbreviated.get_boolean()
+        };
+
+        let Some((first_cert, detailed)) = self.with_ssl(|ssl| {
+            let cert = if ffi::SSL_is_server(ssl) != 0 {
+                ssl.peer_certificate()
+            } else {
+                None
+            };
+            let chain = boringssl::SSL_get_peer_cert_chain(ssl);
+            let mut sent = (0..).map_while(|i| boringssl::sk_X509_value(chain?, i));
+            let first_cert = cert.or_else(|| sent.next().map(OwnedX509::retain));
+            if abbreviated != Some(false) {
+                return (first_cert, None);
+            }
+            let candidates: Vec<OwnedX509> = sent.map(OwnedX509::retain).collect();
+            let ssl_ctx = OwnedSslCtx::retain(boringssl::SSL_get_SSL_CTX(ssl));
+            (first_cert, Some((candidates, ssl_ctx)))
+        }) else {
             return Ok(JSValue::NULL);
         };
-
-        let abbreviated = if abbreviated.is_undefined() {
-            true
-        } else {
-            let Some(abbreviated) = abbreviated.get_boolean() else {
-                return Err(global.throw(format_args!("Expected abbreviated to be a boolean")));
-            };
-            abbreviated
-        };
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let ssl = unsafe { &mut *ssl_ptr };
-        let is_server_ssl = ffi::SSL_is_server(ssl) != 0;
-
-        if abbreviated {
-            if is_server_ssl && let Some(cert) = ssl.peer_certificate() {
-                return X509::to_js(&cert, global);
-            }
-
-            return match ssl.peer_leaf_certificate() {
-                Some(cert) => X509::to_js(cert, global),
-                None => Ok(JSValue::UNDEFINED),
-            };
+        if abbreviated.is_none() {
+            return Err(global.throw(format_args!("Expected abbreviated to be a boolean")));
         }
-
-        let cert = if is_server_ssl {
-            ssl.peer_certificate()
-        } else {
-            None
-        };
-
-        let cert_chain = boringssl::SSL_get_peer_cert_chain(ssl);
-        let Some(first_cert) = cert
-            .as_deref()
-            .or_else(|| boringssl::sk_X509_value(cert_chain?, 0))
-        else {
+        let Some(first_cert) = first_cert else {
             return Ok(JSValue::UNDEFINED);
+        };
+        let Some((mut candidates, ssl_ctx)) = detailed else {
+            return X509::to_js(&first_cert, global);
         };
 
         // The detailed form links each certificate to its issuer through
         // `issuerCertificate`, the way Node's getPeerCertificate(true) does.
         // SSL_get_peer_cert_chain includes the leaf on the client side but not on
         // the server side, where the peer certificate above is the leaf instead.
-        let first_obj = X509::to_js(first_cert, global)?;
+        let first_obj = X509::to_js(&first_cert, global)?;
         // Link each certificate to its predecessor immediately so every object in
         // the chain is reachable from the stack-rooted `first_obj` before the next
         // `X509::to_js` allocation can trigger a GC - a heap-backed Vec<JSValue>
         // is not stack-scanned.
         let mut prev_obj: JSValue = first_obj;
-        let mut last_sent = first_cert;
-        if let Some(chain) = cert_chain {
-            // The certificates the peer sent are candidates: each link is the one that
-            // X509_check_issued accepts, like Node's AddIssuerChainToObject
-            // (src/crypto/crypto_common.cc).
-            let mut candidates: Vec<&boringssl::X509> = (usize::from(cert.is_none())..)
-                .map_while(|i| boringssl::sk_X509_value(chain, i))
-                .collect();
-            while let Some(i) = candidates
-                .iter()
-                .position(|candidate| ffi::X509_check_issued(candidate, last_sent) == 0)
-            {
-                let issuer = candidates.remove(i);
-                let obj = X509::to_js(issuer, global)?;
-                prev_obj.put(global, b"issuerCertificate", obj);
-                prev_obj = obj;
-                last_sent = issuer;
-            }
+        let mut last = first_cert;
+        // Like Node's AddIssuerChainToObject: each link is the candidate that X509_check_issued accepts.
+        while let Some(i) = candidates
+            .iter()
+            .position(|candidate| ffi::X509_check_issued(candidate, &last) == 0)
+        {
+            last = candidates.remove(i);
+            let obj = X509::to_js(&last, global)?;
+            prev_obj.put(global, b"issuerCertificate", obj);
+            prev_obj = obj;
         }
 
         // Extend the chain through the local trust store until a self-issued
         // certificate is reached, the way Node's getPeerCertificate(true) walks
         // X509_STORE_CTX_get1_issuer to surface the root that completed
         // verification even though the peer never sent it.
-        // SAFETY: `ssl` holds a reference to its context. Asking for it frees nothing that `ssl` has lent.
-        let ssl_ctx = unsafe { &*boringssl::SSL_get_SSL_CTX(ssl_ptr) };
-        let ctx_store = boringssl::SSL_CTX_get_cert_store(ssl_ctx);
+        let ctx_store = boringssl::SSL_CTX_get_cert_store(&ssl_ctx);
         // Without `ca`, Node looks in the bundled roots.
-        let shared_store = if ctx_store.is_none() || ffi::us_ssl_ctx_has_user_ca(ssl_ctx) == 0 {
+        let shared_store = if ctx_store.is_none() || ffi::us_ssl_ctx_has_user_ca(&ssl_ctx) == 0 {
             ffi::us_get_shared_default_ca_store()
         } else {
             None
@@ -364,84 +327,60 @@ impl Members<'_> {
         let Some(lookup) = store.and_then(boringssl::IssuerLookup::new) else {
             return Ok(first_obj);
         };
-        let mut last_found: Option<boringssl::OwnedX509> = None;
         // Cap the walk so a cyclic store cannot loop forever.
         for _ in 0..16 {
-            let subject = last_found.as_deref().unwrap_or(last_sent);
-            if ffi::X509_check_issued(subject, subject) == 0 {
+            if ffi::X509_check_issued(&last, &last) == 0 {
                 break;
             }
-            let Some(issuer) = lookup.issuer_of(subject) else {
+            let Some(issuer) = lookup.issuer_of(&last) else {
                 break;
             };
             let obj = X509::to_js(&issuer, global)?;
             prev_obj.put(global, b"issuerCertificate", obj);
             prev_obj = obj;
-            last_found = Some(issuer);
+            last = issuer;
         }
 
         // A self-issued terminal certificate references itself, like Node.
-        let last = last_found.as_deref().unwrap_or(last_sent);
-        if ffi::X509_check_issued(last, last) == 0 {
+        if ffi::X509_check_issued(&last, &last) == 0 {
             prev_obj.put(global, b"issuerCertificate", prev_obj);
         }
         Ok(first_obj)
     }
 
     fn get_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js(cert, cx.global()),
+        match self.certificate() {
+            Some(cert) => X509::to_js(&cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
     }
 
-    fn get_tls_finished_message(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
-        let Some(ssl_ptr) = self.tls_socket().ssl() else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        // We cannot just pass nullptr to SSL_get_finished()
-        // because it would further be propagated to memcpy(),
-        // where the standard requirements as described in ISO/IEC 9899:2011
-        // sections 7.21.2.1, 7.21.1.2, and 7.1.4, would be violated.
-        // Thus, we use a dummy byte.
-        let mut dummy: [u8; 1] = [0; 1];
-        // SAFETY: ssl_ptr is a live *mut SSL; dummy is a valid 1-byte writable buffer.
-        let size = unsafe {
-            ffi::SSL_get_finished(
-                ssl_ptr,
-                dummy.as_mut_ptr().cast::<c_void>(),
-                core::mem::size_of_val(&dummy),
-            )
-        };
-        if size == 0 {
-            return Ok(JSValue::UNDEFINED);
+    fn finished_message(
+        &self,
+        cx: &mut JsScope<'_>,
+        copy: fn(&boringssl::SSL, &mut [u8]) -> usize,
+    ) -> JsResult<JSValue> {
+        // BoringSSL computes the message in a buffer of this size.
+        let mut message = [0; boringssl::EVP_MAX_MD_SIZE as usize];
+        match self.with_ssl(|ssl| copy(ssl, &mut message)) {
+            Some(size @ 1..) => jsc::ArrayBuffer::create_buffer(cx.global(), &message[..size]),
+            _ => Ok(JSValue::UNDEFINED),
         }
+    }
 
-        let buffer_size = size;
-        let buffer = JSValue::create_buffer_from_length(global, buffer_size)?;
-        let buffer_ptr = buffer.as_array_buffer(global).unwrap().ptr.cast::<c_void>();
-
-        // SAFETY: ssl_ptr is a live *mut SSL; buffer_ptr points to a buffer_size-byte JS ArrayBuffer kept alive on the stack.
-        let result_size = unsafe { ffi::SSL_get_finished(ssl_ptr, buffer_ptr, buffer_size) };
-        debug_assert!(result_size == size);
-        Ok(buffer)
+    fn get_tls_finished_message(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        self.finished_message(cx, boringssl::SSL::finished)
     }
 
     fn get_shared_sigalgs(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         jsc::mark_binding();
         let global = cx.global();
 
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
+        let Some(nsig) =
+            self.with_ssl(|ssl| ffi::SSL_get_shared_sigalgs(ssl, 0, None, None, None, None, None))
+        else {
             return Ok(JSValue::NULL);
         };
-
-        let nsig = ffi::SSL_get_shared_sigalgs(ssl, 0, None, None, None, None, None);
 
         let array = JSValue::create_empty_array(global, usize::try_from(nsig).expect("int cast"))?;
 
@@ -450,15 +389,11 @@ impl Members<'_> {
             let mut sign_nid: c_int = 0;
             let sig_with_md: &[u8];
 
-            ffi::SSL_get_shared_sigalgs(
-                ssl,
-                i,
-                Some(&mut sign_nid),
-                Some(&mut hash_nid),
-                None,
-                None,
-                None,
-            );
+            self.with_ssl(|ssl| {
+                let (sign, hash) = (Some(&mut sign_nid), Some(&mut hash_nid));
+                ffi::SSL_get_shared_sigalgs(ssl, i, sign, hash, None, None, None)
+            });
+
             match sign_nid {
                 ffi::EVP_PKEY_RSA => {
                     sig_with_md = b"RSA";
@@ -524,11 +459,9 @@ impl Members<'_> {
 
     fn get_cipher(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
+        let Some(cipher) = self.with_ssl(|ssl| boringssl::SSL_get_current_cipher(ssl)) else {
             return Ok(JSValue::UNDEFINED);
         };
-        let cipher = boringssl::SSL_get_current_cipher(ssl);
         let result = JSValue::create_empty_object(global, 0);
 
         let Some(cipher) = cipher else {
@@ -563,36 +496,7 @@ impl Members<'_> {
     }
 
     fn get_tls_peer_finished_message(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
-        let Some(ssl_ptr) = self.tls_socket().ssl() else {
-            return Ok(JSValue::UNDEFINED);
-        };
-        // We cannot just pass nullptr to SSL_get_peer_finished()
-        // because it would further be propagated to memcpy(),
-        // where the standard requirements as described in ISO/IEC 9899:2011
-        // sections 7.21.2.1, 7.21.1.2, and 7.1.4, would be violated.
-        // Thus, we use a dummy byte.
-        let mut dummy: [u8; 1] = [0; 1];
-        // SAFETY: ssl_ptr is a live *mut SSL; dummy is a valid 1-byte writable buffer.
-        let size = unsafe {
-            ffi::SSL_get_peer_finished(
-                ssl_ptr,
-                dummy.as_mut_ptr().cast::<c_void>(),
-                core::mem::size_of_val(&dummy),
-            )
-        };
-        if size == 0 {
-            return Ok(JSValue::UNDEFINED);
-        }
-
-        let buffer_size = size;
-        let buffer = JSValue::create_buffer_from_length(global, buffer_size)?;
-        let buffer_ptr = buffer.as_array_buffer(global).unwrap().ptr.cast::<c_void>();
-
-        // SAFETY: ssl_ptr is a live *mut SSL; buffer_ptr points to a buffer_size-byte JS ArrayBuffer kept alive on the stack.
-        let result_size = unsafe { ffi::SSL_get_peer_finished(ssl_ptr, buffer_ptr, buffer_size) };
-        debug_assert!(result_size == size);
-        Ok(buffer)
+        self.finished_message(cx, boringssl::SSL::peer_finished)
     }
 
     /// `tlsSocket.setKeyCert(secureContext)` - serve this connection's identity
@@ -676,33 +580,19 @@ impl Members<'_> {
         } else {
             None
         };
-        let (context_ptr, context_len, use_context) = match &context {
-            Some(sb) => (sb.slice().as_ptr(), sb.slice().len(), 1),
-            None => (core::ptr::null(), 0, 0),
-        };
+        let context = context.as_ref().map(StringOrBuffer::slice);
 
         let buffer = JSValue::create_buffer_from_length(global, buffer_size)?;
-        let buffer_ptr = buffer.as_array_buffer(global).unwrap().ptr;
+        let mut bytes = buffer.as_array_buffer(global).unwrap();
+        let bytes = bytes.slice_mut();
 
-        let Some(ssl_ptr) = self.tls_socket().ssl() else {
+        let Some(exported) = self.with_ssl(|ssl| {
+            boringssl::ERR_clear_error();
+            ssl.export_keying_material(bytes, label_slice, context)
+        }) else {
             return Ok(JSValue::UNDEFINED);
         };
-
-        boringssl::ERR_clear_error();
-        // SAFETY: ssl_ptr is a live *mut SSL; buffer_ptr/label_slice/context are valid for the lengths passed (context is null with use_context=0).
-        let result = unsafe {
-            ffi::SSL_export_keying_material(
-                ssl_ptr,
-                buffer_ptr,
-                buffer_size,
-                label_slice.as_ptr().cast::<c_char>(),
-                label_slice.len(),
-                context_ptr,
-                context_len,
-                use_context,
-            )
-        };
-        if result != 1 {
+        if !exported {
             return Err(global.throw_value(get_ssl_exception(
                 global,
                 b"Failed to export keying material",
@@ -713,28 +603,25 @@ impl Members<'_> {
 
     fn get_ephemeral_key_info(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
+        let Some(Some(group)) = self.with_ssl(|ssl| {
+            (ffi::SSL_is_server(ssl) == 0).then(|| {
+                // A resumed TLS <= 1.2 handshake has no key exchange, but its session still names the original group.
+                let has_key_exchange = ffi::SSL_session_reused(ssl) == 0
+                    || ffi::SSL_version(ssl) >= c_int::from(ffi::TLS1_3_VERSION);
+                has_key_exchange.then(|| ffi::SSL_get_negotiated_group(ssl))
+            })
+        }) else {
             return Ok(JSValue::NULL);
         };
-        if ffi::SSL_is_server(ssl) != 0 {
-            return Ok(JSValue::NULL);
-        }
         let result = JSValue::create_empty_object(global, 0);
 
-        // A resumed TLS <= 1.2 handshake has no key exchange, but its session still names the original group.
-        if ffi::SSL_session_reused(ssl) != 0
-            && ffi::SSL_version(ssl) < c_int::from(ffi::TLS1_3_VERSION)
-        {
-            return Ok(result);
-        }
-        let (kind, name, size) = match ffi::SSL_get_negotiated_group(ssl) {
-            ffi::NID_X25519 => ("ECDH", "X25519", Some(253)),
-            ffi::NID_X9_62_prime256v1 => ("ECDH", "prime256v1", Some(256)),
-            ffi::NID_secp384r1 => ("ECDH", "secp384r1", Some(384)),
-            ffi::NID_secp521r1 => ("ECDH", "secp521r1", Some(521)),
-            ffi::NID_X25519MLKEM768 => ("TLSGroup", "X25519MLKEM768", None),
-            ffi::NID_ML_KEM_1024 => ("TLSGroup", "MLKEM1024", None),
+        let (kind, name, size) = match group {
+            Some(ffi::NID_X25519) => ("ECDH", "X25519", Some(253)),
+            Some(ffi::NID_X9_62_prime256v1) => ("ECDH", "prime256v1", Some(256)),
+            Some(ffi::NID_secp384r1) => ("ECDH", "secp384r1", Some(384)),
+            Some(ffi::NID_secp521r1) => ("ECDH", "secp521r1", Some(521)),
+            Some(ffi::NID_X25519MLKEM768) => ("TLSGroup", "X25519MLKEM768", None),
+            Some(ffi::NID_ML_KEM_1024) => ("TLSGroup", "MLKEM1024", None),
             _ => return Ok(result),
         };
         result.put(global, b"type", BunString::static_(kind).to_js(global)?);
@@ -746,32 +633,36 @@ impl Members<'_> {
     }
 
     fn get_alpn_protocol(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        enum Alpn {
+            H2,
+            Http11,
+            Other(Result<WTFString, AllocError>),
+        }
         let global = cx.global();
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return Ok(JSValue::FALSE);
-        };
+        let protocol = self.with_ssl(|ssl| match ssl.alpn_selected() {
+            b"" => None,
+            b"h2" => Some(Alpn::H2),
+            b"http/1.1" => Some(Alpn::Http11),
+            other => Some(Alpn::Other(WTFString::try_from_utf8(other))),
+        });
+        match protocol.flatten() {
+            None => Ok(JSValue::FALSE),
+            Some(Alpn::H2) => Ok(global.common_strings().alpn_h2()),
+            Some(Alpn::Http11) => Ok(global.common_strings().alpn_http11()),
+            Some(Alpn::Other(name)) => Ok(cx.heap.adopt_string(name?).to_js()),
+        }
+    }
 
-        let slice = ssl.alpn_selected();
-        if slice.is_empty() {
-            return Ok(JSValue::FALSE);
-        }
-        if strings::eql(slice, b"h2") {
-            return Ok(global.common_strings().alpn_h2());
-        }
-        if strings::eql(slice, b"http/1.1") {
-            return Ok(global.common_strings().alpn_http11());
-        }
-        bun_string_jsc::create_utf8_for_js(global, slice)
+    /// What `getSession()` and `getTLSTicket()` read: the newest delivered session (a TLS 1.3 client gets its tickets only there), or else the SSL's own.
+    fn current_session(&self) -> Option<OwnedSslSession> {
+        self.with_ssl(|ssl| match ffi::us_ssl_latest_session(ssl) {
+            Some(latest) => Some(OwnedSslSession::retain(latest)),
+            None => ffi::SSL_get1_session(ssl),
+        })?
     }
 
     fn get_session(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        // SAFETY: an attached socket is open, and nothing replaces the session before it is encoded.
-        let session = unsafe {
-            let ssl = self.tls_socket().ssl_mut();
-            ssl.and_then(|ssl| current_session(ssl).as_ref())
-        };
-        match session.and_then(boringssl::SSL_SESSION::to_der) {
+        match self.current_session().and_then(|session| session.to_der()) {
             Some(der) => jsc::ArrayBuffer::create_buffer(cx.global(), &der),
             None => Ok(JSValue::UNDEFINED),
         }
@@ -785,19 +676,17 @@ impl Members<'_> {
 
         if let Some(sb) = StringOrBuffer::from_js(global, session.to_js())? {
             let session_slice = sb.slice();
-            // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-            let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-                return Ok(());
-            };
-            // SSL_set_session abort()s once the ClientHello is built, which is when the client random is filled.
-            let mut client_random = [0u8; 32];
-            ffi::SSL_get_client_random(ssl, &mut client_random, 32);
-            if ffi::SSL_is_server(ssl) != 0 || client_random != [0u8; 32] {
-                return Ok(());
-            }
-            if let Some(session) = boringssl::OwnedSslSession::from_der(session_slice) {
-                boringssl::SSL_set_session(ssl, &session);
-            }
+            self.with_ssl(|ssl| {
+                // SSL_set_session abort()s once the ClientHello is built, which is when the client random is filled.
+                let mut client_random = [0u8; 32];
+                ffi::SSL_get_client_random(ssl, &mut client_random, 32);
+                if ffi::SSL_is_server(ssl) == 0
+                    && client_random == [0u8; 32]
+                    && let Some(session) = OwnedSslSession::from_der(session_slice)
+                {
+                    boringssl::SSL_set_session(ssl, &session);
+                }
+            });
             Ok(())
         } else {
             Err(global.throw(format_args!(
@@ -807,18 +696,12 @@ impl Members<'_> {
     }
 
     fn get_tls_ticket(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        // SAFETY: an attached socket is open, and nothing replaces the session before the copy below.
-        let session = unsafe {
-            let ssl = self.tls_socket().ssl_mut();
-            ssl.and_then(|ssl| current_session(ssl).as_ref())
-        };
-        let Some(session) = session else {
+        let Some(session) = self.current_session() else {
             return Ok(JSValue::UNDEFINED);
         };
         let mut ticket: *const u8 = core::ptr::null();
         let mut length: usize = 0;
-        // The pointer is only valid while the connection is in use so we need to copy it
-        ffi::SSL_SESSION_get0_ticket(session, &mut ticket, &mut length);
+        ffi::SSL_SESSION_get0_ticket(&session, &mut ticket, &mut length);
 
         if ticket.is_null() || length == 0 {
             return Ok(JSValue::UNDEFINED);
@@ -831,31 +714,24 @@ impl Members<'_> {
 
     fn renegotiate(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
         let global = cx.global();
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return Ok(());
-        };
-        boringssl::ERR_clear_error();
-        if boringssl::SSL_renegotiate(ssl) != 1 {
+        let result = self.with_ssl(|ssl| {
+            boringssl::ERR_clear_error();
+            boringssl::SSL_renegotiate(ssl)
+        });
+        if result.is_some_and(|result| result != 1) {
             return Err(global.throw_value(get_ssl_exception(global, b"SSL_renegotiate error")));
         }
         Ok(())
     }
 
     fn disable_renegotiation(&self) {
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return;
-        };
-        boringssl::SSL_set_renegotiate_mode(ssl, boringssl::ssl_renegotiate_never);
+        self.with_ssl(|ssl| {
+            boringssl::SSL_set_renegotiate_mode(ssl, boringssl::ssl_renegotiate_never);
+        });
     }
 
     fn is_session_reused(&self) -> bool {
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
-            return false;
-        };
-        ffi::SSL_session_reused(ssl) == 1
+        self.with_ssl(|ssl| ffi::SSL_session_reused(ssl)) == Some(1)
     }
 
     /// Resumes the handshake that an asynchronous SNICallback suspended. `None` keeps the listener's context.
@@ -867,15 +743,6 @@ impl Members<'_> {
         };
         self.tls_socket().sni_resolve(answer);
     }
-}
-
-/// What `getSession()` and `getTLSTicket()` read: the newest delivered session (a TLS 1.3 client gets its tickets only there), or else the SSL's own.
-fn current_session(ssl: &boringssl::SSL) -> *mut boringssl::SSL_SESSION {
-    let latest = ffi::us_ssl_latest_session(ssl).cast::<boringssl::SSL_SESSION>();
-    if !latest.is_null() {
-        return latest;
-    }
-    ffi::SSL_get_session(ssl)
 }
 
 impl<const SSL: bool> TlsHandle for NewSocket<SSL> {
@@ -915,16 +782,17 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         let host = self.server_name.get().as_deref().unwrap();
         if !host.is_empty() {
-            // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-            let Some(ssl) = (unsafe { self.socket.get().ssl_mut() }) else {
-                return Ok(());
-            };
-
-            if boringssl::SSL_is_init_finished(ssl) != 0 {
+            let is_init_finished = Members(self).with_ssl(|ssl| {
+                let is_init_finished = boringssl::SSL_is_init_finished(ssl) != 0;
+                if !is_init_finished {
+                    ssl.set_servername(&bun_core::ZBox::from_bytes(host));
+                }
+                is_init_finished
+            });
+            if is_init_finished == Some(true) {
                 // match node.js exceptions
                 return Err(global.throw(format_args!("Already started.")));
             }
-            ssl.set_servername(&bun_core::ZBox::from_bytes(host));
         }
 
         Ok(())
@@ -959,22 +827,40 @@ impl<const SSL: bool> NewSocket<SSL> {
                 reject_unauthorized && (!acts_as_server || request_cert),
             );
         });
-        // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
-        let Some(ssl) = (unsafe { self.socket.get().ssl_mut() }) else {
-            return Ok(());
-        };
-        if !acts_as_server && reject_unauthorized && boringssl::SSL_is_init_finished(ssl) == 0 {
-            // The same in-handshake chain check as for a client that rejects from the start.
-            self.socket.get().set_inline_reject();
-        } else {
-            // we always allow and check the SSL certificate after the handshake or renegotiation
-            ffi::us_ssl_set_verify_mode(
-                ssl,
-                c_int::from(acts_as_server && request_cert),
-                c_int::from(reject_unauthorized),
-            );
-        }
+        Members(self).with_ssl(|ssl| {
+            if !acts_as_server && reject_unauthorized && boringssl::SSL_is_init_finished(ssl) == 0 {
+                // The same in-handshake chain check as for a client that rejects from the start.
+                ffi::us_ssl_set_inline_reject(ssl);
+            } else {
+                // we always allow and check the SSL certificate after the handshake or renegotiation
+                ffi::us_ssl_set_verify_mode(
+                    ssl,
+                    c_int::from(acts_as_server && request_cert),
+                    c_int::from(reject_unauthorized),
+                );
+            }
+        });
         Ok(())
+    }
+}
+
+impl<const SSL: bool> NewSocket<SSL> {
+    /// Node's `ERR_TLS_CERT_ALTNAME_INVALID` message if the certificate does not match the hostname.
+    pub(super) fn server_identity_mismatch(&self, rejected_in_handshake: bool) -> Option<String> {
+        let hostname = self.server_identity_hostname();
+        Members(self).with_ssl(|ssl| {
+            (rejected_in_handshake || !uws::check_server_identity(ssl, hostname))
+                .then(|| bun_boringssl::server_identity_mismatch_message(ssl, hostname))
+        })?
+    }
+
+    pub(super) fn use_psk(&self, identity_hint: &[u8]) -> bool {
+        let accepted = Members(self).with_ssl(|ssl| {
+            let hint = bun_core::ZBox::from_bytes(identity_hint);
+            !strings::contains_char(identity_hint, 0)
+                && ffi::us_ssl_on_psk(ssl, hint.as_zstr().into()) != 0
+        });
+        accepted.unwrap_or(true)
     }
 }
 

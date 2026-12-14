@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use bstr::BStr;
-use bun_boringssl::c::{self as boringssl, SSL};
+use bun_boringssl::c::{self as boringssl, X509};
 use bun_core::fmt::bytes_to_hex_lower_string as hex;
 use bun_sha_hmac::hmac::EVP_MAX_MD_SIZE;
 use bun_sha_hmac::{Algorithm, MD5, SHA256};
@@ -272,11 +272,11 @@ impl Handshake {
         self.phase = Phase::Closed { in_sasl };
     }
 
-    /// `body`: of an Authentication message. `true`: `out` has the reply.
+    /// `body`: of an Authentication message. `tls`: `Some(None)` without a certificate. `true`: `out` has the reply.
     pub fn authenticate(
         &mut self,
         body: &[u8],
-        tls: Option<&mut SSL>,
+        tls: Option<Option<&X509>>,
         out: &mut Vec<u8>,
     ) -> Result<bool, Refusal> {
         let auth = match &self.phase {
@@ -385,7 +385,7 @@ impl Gs2 {
     fn choose(
         mechanisms: &[u8],
         binding: ChannelBinding,
-        tls: Option<&mut SSL>,
+        tls: Option<Option<&X509>>,
         asked_for_tls: bool,
     ) -> Result<Gs2, Refusal> {
         let offers = |name: &[u8]| bun_core::split(mechanisms, b"\0").any(|offer| offer == name);
@@ -402,9 +402,8 @@ impl Gs2 {
                 "server offered SCRAM-SHA-256-PLUS authentication over a non-SSL connection. channelBinding: \"disable\" connects without channel binding",
             ),
             // No fallback: who terminates TLS picks the certificate, and `n` is never refused.
-            Some(tls) if plus => {
+            Some(certificate) if plus => {
                 let mut hash = [0; EVP_MAX_MD_SIZE];
-                let certificate = tls.peer_leaf_certificate();
                 match certificate.and_then(|it| it.tls_server_end_point_hash(&mut hash)) {
                     Some(len) => Ok(Gs2::TlsServerEndPoint(hash[..len].to_vec())),
                     None => refuse(

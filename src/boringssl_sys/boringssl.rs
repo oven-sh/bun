@@ -739,6 +739,42 @@ impl SSL {
     pub fn peer_leaf_certificate(&mut self) -> Option<&X509> {
         sk_X509_value(SSL_get_peer_cert_chain(self)?, 0)
     }
+
+    /// Copies what fits of the last Finished message that was sent. Returns its whole length, 0 if there is none.
+    pub fn finished(&self, out: &mut [u8]) -> usize {
+        // SAFETY: BoringSSL writes at most `out.len()` bytes.
+        unsafe { SSL_get_finished(self, out.as_mut_ptr().cast(), out.len()) }
+    }
+
+    /// As [`finished`](Self::finished), of the last one that was received.
+    pub fn peer_finished(&self, out: &mut [u8]) -> usize {
+        // SAFETY: BoringSSL writes at most `out.len()` bytes.
+        unsafe { SSL_get_peer_finished(self, out.as_mut_ptr().cast(), out.len()) }
+    }
+
+    /// RFC 5705. `false` if BoringSSL refuses, with the reason in its error queue.
+    pub fn export_keying_material(
+        &self,
+        out: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> bool {
+        let use_context = c_int::from(context.is_some());
+        let context = context.unwrap_or_default();
+        // SAFETY: each pointer is valid for the length that follows it, and BoringSSL keeps none.
+        unsafe {
+            SSL_export_keying_material(
+                self,
+                out.as_mut_ptr(),
+                out.len(),
+                label.as_ptr().cast(),
+                label.len(),
+                context.as_ptr(),
+                context.len(),
+                use_context,
+            ) == 1
+        }
+    }
 }
 
 impl Drop for GeneralNames {
@@ -1079,7 +1115,7 @@ unsafe extern "C" {
         cb: Option<unsafe extern "C" fn(client_hello: *const SSL_CLIENT_HELLO) -> c_int>,
     );
     pub fn SSL_CTX_set_early_data_enabled(ctx: *mut SSL_CTX, enabled: c_int);
-    pub fn SSL_get_SSL_CTX(ssl: *const SSL) -> *mut SSL_CTX;
+    pub safe fn SSL_get_SSL_CTX(ssl: &mut SSL) -> &SSL_CTX;
     pub safe fn SSL_set_tlsext_host_name(ssl: &SSL, name: CStrRef<'_>) -> c_int;
     fn SSL_set_alpn_protos(ssl: &SSL, protos: *const u8, protos_len: usize) -> c_int;
     safe fn SSL_get0_alpn_selected(ssl: &SSL, out_data: &mut *const u8, out_len: &mut c_uint);
@@ -1318,6 +1354,18 @@ unsafe extern "C" {
 
     /// `None` when the peer sent no certificate.
     safe fn SSL_get_peer_certificate(ssl: &SSL) -> Option<OwnedX509>;
+    fn SSL_get_finished(ssl: &SSL, buf: *mut c_void, count: usize) -> usize;
+    fn SSL_get_peer_finished(ssl: &SSL, buf: *mut c_void, count: usize) -> usize;
+    fn SSL_export_keying_material(
+        ssl: &SSL,
+        out: *mut u8,
+        out_len: usize,
+        label: *const c_char,
+        label_len: usize,
+        context: *const u8,
+        context_len: usize,
+        use_context: c_int,
+    ) -> c_int;
 
     /// `abort()`s once the handshake has begun.
     pub safe fn SSL_set_session(ssl: &SSL, session: &SSL_SESSION) -> c_int;

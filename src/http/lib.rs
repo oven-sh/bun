@@ -894,7 +894,7 @@ use bun_core::{BoundedArray, FeatureFlags, Global, Output};
 use bun_core::{StringView, strings};
 use bun_http_types::ETag::{Header, StringPointer};
 use bun_http1::HeadOptions;
-use bun_uws as uws;
+use bun_uws::{self as uws, ClientTls};
 // the std Wyhash algorithm, not Wyhash11.
 use bun_wyhash::Wyhash;
 
@@ -1082,7 +1082,7 @@ mod scratch {
 }
 pub(crate) use scratch::temp_hostname;
 
-pub use bun_boringssl::{AlpnOffer, configure_http_client_with_alpn};
+pub use bun_boringssl::AlpnOffer;
 
 // ── EntryList column accessors ──────────────────────────────────────────
 use bun_http_types::ETag::HeaderEntryColumns;
@@ -1625,52 +1625,27 @@ impl<'a> HTTPClient<'a> {
     pub(crate) fn check_server_identity<const IS_SSL: bool>(
         &mut self,
         socket: HttpSocket<IS_SSL>,
-        ssl: &mut boringssl::c::SSL,
+        tls: &dyn ClientTls,
         allow_proxy_url: bool,
     ) -> ControlFlow<NextStep> {
         if self.wants_server_identity_check() {
             let enforce = self.flags.reject_unauthorized;
-            if let Some(cert_chain) = boringssl::c::SSL_get_peer_cert_chain(ssl) {
-                if let Some(x509) = boringssl::c::sk_X509_value(cert_chain, 0) {
-                    let hostname = get_tls_hostname(self, allow_proxy_url);
+            let hostname = get_tls_hostname(self, allow_proxy_url);
 
-                    // check if we need to report the error (probably to `checkServerIdentity` was informed from JS side)
-                    // this is the slow path
-                    //
-                    // The JS callback only applies to the *target's* certificate
-                    // (Node semantics). For the HTTPS proxy's own handshake, use
-                    // the native SAN check — a pinning callback written for the
-                    // target would reject the proxy's certificate.
-                    let is_proxy_certificate = allow_proxy_url && self.http_proxy().is_some();
-                    if !is_proxy_certificate && self.signals.get(signals::Field::CertErrors) {
-                        // clone the relevant data
-                        let cert = Box::<[u8]>::from(&*x509.to_der().expect("i2d_X509"));
-                        self.state.certificate_info = Some(CertificateInfo {
-                            cert,
-                            hostname: Box::<[u8]>::from(hostname),
-                        });
-
-                        // Park the connection until the JS-side
-                        // `checkServerIdentity` callback approves this
-                        // certificate (gates `on_writable`/`on_data`; see the
-                        // variant's doc comment). The JS thread resumes via
-                        // `HTTPThread::schedule_cert_check_resume` on success,
-                        // or schedules a shutdown on failure.
-                        self.state.flags.waiting_for = Some(WaitingFor::CertCheck);
-
-                        // we inform the user that the cert is invalid
-                        // continue until we are aborted or not
-                        return self.progress_update::<IS_SSL>(socket);
-                    } else if !enforce {
-                        return Continue(());
-                    } else {
-                        // we check with native code if the cert is valid
-                        // fast path
-                        if uws::check_server_identity(ssl, hostname) {
-                            return Continue(());
-                        }
-                    }
+            // As in Node, the JS callback checks only the target: a pinning callback would reject the proxy.
+            let is_proxy_certificate = allow_proxy_url && self.http_proxy().is_some();
+            if !is_proxy_certificate && self.signals.get(signals::Field::CertErrors) {
+                if let Some(x509) = tls.peer_certificate() {
+                    let cert = Box::<[u8]>::from(&*x509.to_der().expect("i2d_X509"));
+                    self.state.certificate_info = Some(CertificateInfo {
+                        cert,
+                        hostname: Box::<[u8]>::from(hostname),
+                    });
+                    self.state.flags.waiting_for = Some(WaitingFor::CertCheck);
+                    return self.progress_update::<IS_SSL>(socket);
                 }
+            } else if enforce && tls.peer_is(hostname) {
+                return Continue(());
             }
             if !enforce {
                 return Continue(());
@@ -1758,9 +1733,9 @@ impl<'a> HTTPClient<'a> {
     /// Valid only before the handshake starts, so [`Self::on_connect`] is the only caller.
     fn configure_tls<const IS_SSL: bool>(&mut self, socket: HttpSocket<IS_SSL>) {
         if IS_SSL {
-            if let Some(ssl) = socket.get_native_handle() {
-                // SAFETY: a TLS socket's handle is its `SSL`; it has just opened, and nothing in this block closes it.
-                let ssl = unsafe { &*ssl.cast::<boringssl::c::SSL>() };
+            if let Some(ssl) = socket.ssl() {
+                // SAFETY: nothing in this block closes the socket.
+                let ssl = unsafe { &*ssl };
                 let raw_hostname = get_tls_hostname(self, self.http_proxy().is_some());
 
                 // Build a NUL-terminated SNI string only when the hostname is not an
@@ -1782,7 +1757,7 @@ impl<'a> HTTPClient<'a> {
                     None
                 };
 
-                configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
+                boringssl::configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
 
                 if self.flags.reject_unauthorized {
                     socket.set_inline_reject();
@@ -1965,9 +1940,7 @@ impl<'a> HTTPClient<'a> {
         }
 
         if IS_SSL {
-            // SAFETY: the socket is open, and `ssl` is used for this one comparison.
-            let ssl = unsafe { socket.ssl_mut() };
-            if ssl.is_some_and(|ssl| ssl.alpn_selected() == b"h2") {
+            if socket.alpn_is_h2() {
                 bun_core::scoped_log!(
                     fetch,
                     "ALPN negotiated h2 {}",

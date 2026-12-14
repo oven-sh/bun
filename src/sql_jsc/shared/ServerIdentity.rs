@@ -1,9 +1,9 @@
 //! `tls.checkServerIdentity(hostname, cert)` for the SQL drivers and the Redis client.
 
 use crate::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine, bun_string_jsc};
-use bun_boringssl_sys::{SSL, X509};
+use bun_boringssl_sys::{OwnedX509, X509};
 use bun_jsc::ErrorCode;
-use bun_uws::AnySocket;
+use bun_uws::{AnySocket, ClientTls as _};
 
 unsafe extern "C" {
     // Also declared in `bun_runtime::api::bun::x509`, which is above this crate.
@@ -25,16 +25,16 @@ pub fn callback_of(global: &JSGlobalObject, tls: JSValue) -> JsResult<Option<JSV
     }
 }
 
-/// `Err` is what the connection fails with. Last uses `ssl`, which is `socket`'s, before it runs user code, which can close the connection.
+/// `Err` is what the connection fails with. Runs user code, which can close `socket`.
 pub fn check(
     global: &JSGlobalObject,
     callback: JSValue,
     socket: AnySocket,
-    ssl: Option<&mut SSL>,
     hostname: &[u8],
 ) -> Result<(), JSValue> {
     let _entered = VirtualMachine::get().enter_event_loop_scope();
-    let reason = match verdict(global, callback, ssl, hostname) {
+    let cert = socket.as_tls().and_then(|tls| tls.peer_certificate());
+    let reason = match verdict(global, callback, cert, hostname) {
         Ok(None) => return Ok(()),
         Ok(Some(reason)) => reason,
         Err(thrown) => global.take_error(thrown),
@@ -48,13 +48,13 @@ pub fn check(
 fn verdict(
     global: &JSGlobalObject,
     callback: JSValue,
-    ssl: Option<&mut SSL>,
+    cert: Option<OwnedX509>,
     hostname: &[u8],
 ) -> JsResult<Option<JSValue>> {
-    let Some(cert) = ssl.and_then(SSL::peer_leaf_certificate) else {
+    let Some(cert) = cert else {
         return Ok(Some(no_verdict(global)));
     };
-    let cert = bun_jsc::from_js_host_call(global, || Bun__X509__toJSLegacyEncoding(cert, global))?;
+    let cert = bun_jsc::from_js_host_call(global, || Bun__X509__toJSLegacyEncoding(&cert, global))?;
     let hostname = bun_string_jsc::create_utf8_for_js(global, hostname)?;
     let result = callback.call(global, JSValue::UNDEFINED, &[hostname, cert])?;
     if callback.call_may_have_been_dropped(global) {

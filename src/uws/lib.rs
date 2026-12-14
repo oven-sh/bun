@@ -117,7 +117,7 @@ mod client_tls {
         fn live_ssl(&self) -> Option<NonNull<SSL>>;
     }
 
-    // SAFETY: an open TLS socket has its `SSL`.
+    // SAFETY: only closing the socket frees the `SSL`.
     unsafe impl<const IS_SSL: bool> HasSsl for SocketHandler<'_, IS_SSL> {
         fn live_ssl(&self) -> Option<NonNull<SSL>> {
             NonNull::new(self.ssl().filter(|_| !self.is_closed())?)
@@ -143,6 +143,16 @@ mod client_tls {
             with_ssl(self, |ssl| {
                 configure_http_client_with_alpn(ssl, hostname, offer);
             });
+        }
+
+        fn set_servername(&self, hostname: &[u8]) {
+            with_ssl(self, |ssl| {
+                ssl.set_servername(&bun_core::ZBox::from_bytes(hostname))
+            });
+        }
+
+        fn alpn_is_h2(&self) -> bool {
+            with_ssl(self, |ssl| ssl.alpn_selected() == b"h2").unwrap_or(false)
         }
 
         fn servername(&self) -> Option<Vec<u8>> {

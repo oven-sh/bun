@@ -11,7 +11,7 @@
 use core::cell::Cell;
 #[cfg(not(windows))]
 use core::ffi::c_int;
-use core::ffi::{c_uint, c_void};
+use core::ffi::c_uint;
 use core::mem::size_of;
 use core::net::SocketAddr;
 use core::ptr::NonNull;
@@ -206,9 +206,7 @@ macro_rules! on_socket {
 // NewSocketHandler<IS_SSL>
 // ──────────────────────────────────────────────────────────────────────────
 
-/// The const generic only
-/// selects `*SSL` vs fd for `get_native_handle`; it is NOT forwarded to C —
-/// TLS is per-socket there.
+/// `IS_SSL` is not forwarded to C, where TLS is per socket.
 #[derive(Copy, Clone, Default)]
 pub struct NewSocketHandler<'a, const IS_SSL: bool> {
     pub socket: InternalSocket<'a>,
@@ -617,45 +615,24 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
-    /// `SSL*` if this is a TLS socket, else `None`.
+    /// `None` unless this is a TLS socket that has its `SSL`.
     #[inline]
     pub fn ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
-        // A connecting socket has no `SSL` yet (its native handle is a
-        // sentinel, not a pointer).
-        if !IS_SSL || matches!(self.socket, InternalSocket::Connecting(_)) {
-            return None;
+        match self.socket {
+            _ if !IS_SSL => None,
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
+                s.ssl().map(NonNull::as_ptr)
+            }
+            InternalSocket::Transport(t) => t.get().ssl(),
+            InternalSocket::Connecting(_) | InternalSocket::Detached => None,
         }
-        self.get_native_handle().map(|h| h.cast())
-    }
-
-    /// SAFETY: the socket is detached, connecting, or open with TLS attached. The borrow is last used before it closes or anything else touches its `SSL`.
-    #[inline]
-    pub unsafe fn ssl_mut<'b>(&self) -> Option<&'b mut bun_boringssl_sys::SSL> {
-        // SAFETY: fn contract; every transport reports a null handle as `None`.
-        self.ssl().map(|ssl| unsafe { &mut *ssl })
     }
 
     /// For an `f` that neither closes the socket nor runs script.
     fn with_open_ssl<R>(&self, f: impl FnOnce(&bun_boringssl_sys::SSL) -> R) -> Option<R> {
         let ssl = self.ssl().filter(|_| !self.is_closed())?;
-        // SAFETY: an open TLS socket has its `SSL`.
+        // SAFETY: only closing the socket frees the `SSL`.
         Some(f(unsafe { &*ssl }))
-    }
-
-    /// `*SSL` when `IS_SSL`, raw fd-as-ptr otherwise. Type-erased to
-    /// `*mut c_void` here because const-generic type dispatch
-    /// (`NativeSocketHandleType(is_ssl)`) is unsupported in stable Rust;
-    /// callers `cast()` immediately anyway.
-    pub fn get_native_handle(&self) -> Option<*mut c_void> {
-        match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.get_native_handle(),
-            InternalSocket::Connecting(s) => {
-                let h = s.get_native_handle();
-                if h.is_null() { None } else { Some(h) }
-            }
-            InternalSocket::Transport(t) => t.get().ssl().map(|p| p.cast()),
-            InternalSocket::Detached => None,
-        }
     }
 
     // ── ext / fd ────────────────────────────────────────────────────────────

@@ -29,7 +29,7 @@ use bun_sql::mysql::protocol::packet_reader::PacketReader;
 use bun_sql::mysql::session::{Command, Event, Failure, Login, Packet, ReplyEvent, Session, State};
 use bun_sql::postgres::socket_monitor as SocketMonitor;
 use bun_sql::shared::SSLMode;
-use bun_uws::{self as uws, AnySocket, AnySocketCell, NewSocketHandler};
+use bun_uws::{self as uws, AnySocket, AnySocketCell, ClientTls as _, NewSocketHandler};
 
 use super::js_my_sql_query::JSMySQLQuery;
 use super::my_sql_request_queue::MySQLRequestQueue;
@@ -857,13 +857,8 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
             return;
         }
         let socket = self.socket.get();
-        // SAFETY: the close event detaches the socket, and `ssl` is last used before anything closes it.
-        let mut ssl = socket.as_tls().and_then(|tls| unsafe { tls.ssl_mut() });
         let name_matches = |hostname: &[u8]| {
-            !hostname.is_empty()
-                && ssl
-                    .as_deref_mut()
-                    .is_some_and(|ssl| uws::check_server_identity(ssl, hostname))
+            !hostname.is_empty() && socket.as_tls().is_some_and(|tls| tls.peer_is(hostname))
         };
         if success != 1
             || (ssl_error.error_no != 0 && self.verifies_certificate())
@@ -875,7 +870,7 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
             if let Err(reason) =
-                server_identity::check(&self.global_object, callback, socket, ssl, hostname)
+                server_identity::check(&self.global_object, callback, socket, hostname)
             {
                 return self.fail_with_js_value(reason);
             }

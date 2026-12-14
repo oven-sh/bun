@@ -17,7 +17,7 @@ use bun_jsc::{
 use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sql_jsc::shared::server_identity;
 use bun_uws as uws;
-use bun_uws::TlsRole;
+use bun_uws::{ClientTls as _, TlsRole};
 
 use super::hold::{Dial, Hold, Object, SocketDial};
 use super::protocol_jsc::{
@@ -1211,12 +1211,8 @@ impl<const SSL: bool> SocketHandler<SSL> {
             }
             // RFC 6066 section 3: an IP literal is not sent as SNI.
             let sni = Self::configured_hostname(this);
-            if !sni.is_empty()
-                && !bun_core::ip_address::is_ip_host(sni)
-                // SAFETY: the socket has just opened, and `ssl` is used for one call.
-                && let Some(ssl) = unsafe { socket.ssl_mut() }
-            {
-                ssl.set_servername(&bun_core::ZBox::from_bytes(sni));
+            if !sni.is_empty() && !bun_core::ip_address::is_ip_host(sni) {
+                socket.set_servername(sni);
             }
         }
         if !SSL {
@@ -1300,16 +1296,12 @@ impl<const SSL: bool> SocketHandler<SSL> {
                 // Certificate chain is valid; verify the hostname matches the
                 // certificate.
                 let hostname = Self::configured_hostname(this);
-                // SAFETY: the socket that reports its handshake is open, and both checks last use `ssl` before user code runs.
-                let ssl = unsafe { socket.ssl_mut() };
                 if let Some(callback) = js::check_server_identity_get_cached(hold.object().to_js())
                 {
-                    return Self::ask_about_identity(hold, callback, socket, ssl, hostname);
+                    return Self::ask_about_identity(hold, callback, socket, hostname);
                 }
                 // With no `SSL*` there is no certificate to match: fail closed.
-                let identity_ok = hostname.is_empty()
-                    || ssl.is_some_and(|ssl| uws::check_server_identity(ssl, hostname));
-                if !identity_ok {
+                if !hostname.is_empty() && !socket.peer_is(hostname) {
                     return Self::fail_handshake_with_altname_error(this, hostname);
                 }
             }
@@ -1343,7 +1335,6 @@ impl<const SSL: bool> SocketHandler<SSL> {
         hold: &Hold,
         callback: JSValue,
         socket: SocketType<SSL>,
-        ssl: Option<&mut boringssl::c::SSL>,
         hostname: &[u8],
     ) -> JsResult<()> {
         let this = &hold.client;
@@ -1358,7 +1349,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
             hostname
         };
         let socket = socket.into();
-        let verdict = server_identity::check(&this.global_object, callback, socket, ssl, hostname);
+        let verdict = server_identity::check(&this.global_object, callback, socket, hostname);
         // It closed this socket, and may have dialed the next.
         if this.dial.hold() != Some(hold.into()) {
             return Ok(());

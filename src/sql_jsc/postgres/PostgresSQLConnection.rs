@@ -19,7 +19,7 @@ use bun_core::{self};
 use bun_io::KeepAlive;
 use bun_jsc::rare_data::SocketGroups;
 use bun_ptr::{BackRef, ParentRef, RefPtr};
-use bun_uws as uws;
+use bun_uws::{self as uws, ClientTls as _};
 use std::rc::Rc;
 
 use crate::jsc::EventLoopTimerTag;
@@ -548,13 +548,9 @@ impl PostgresSQLConnection {
         }
 
         let socket = self.socket.get();
-        // SAFETY: the close event detaches the socket, and both checks last use `ssl` before user code runs.
-        let ssl = socket.as_tls().and_then(|tls| unsafe { tls.ssl_mut() });
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
-            if let Err(reason) =
-                server_identity::check(self.global(), callback, socket, ssl, hostname)
-            {
+            if let Err(reason) = server_identity::check(self.global(), callback, socket, hostname) {
                 self.fail_with_js_value(reason);
                 return;
             }
@@ -562,9 +558,7 @@ impl PostgresSQLConnection {
                 return;
             }
         } else if let Some(hostname) = self.native_identity_hostname() {
-            if hostname.is_empty()
-                || !ssl.is_some_and(|ssl| uws::check_server_identity(ssl, hostname))
-            {
+            if hostname.is_empty() || !socket.as_tls().is_some_and(|tls| tls.peer_is(hostname)) {
                 let v = verify_error_to_js(&ssl_error, self.global());
                 self.fail_with_js_value(v);
                 return;
@@ -1422,9 +1416,8 @@ impl PostgresSQLConnection {
             b'R' => {
                 let body = reader.body()?;
                 let socket = self.socket.get();
-                let tls = socket.as_tls();
-                // SAFETY: the close event detaches the socket, and `authenticate` only reads its certificate.
-                let tls = tls.and_then(|tls| unsafe { tls.ssl_mut() });
+                let tls = socket.as_tls().map(|tls| tls.peer_certificate());
+                let tls = tls.as_ref().map(Option::as_deref);
                 let replied = self.write(|out| {
                     self.handshake
                         .with_mut(|it| it.authenticate(body, tls, out))

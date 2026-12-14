@@ -3,7 +3,7 @@ use core::marker::PhantomData;
 use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
 
-use bun_boringssl_sys::OwnedSslCtx;
+use bun_boringssl_sys::{OwnedSslCtx, SSL};
 use bun_core::Fd;
 
 use crate::udp::SocketBuffer;
@@ -291,12 +291,8 @@ impl us_socket_t {
         c::us_socket_sni_resolve(self, ctx, error);
     }
 
-    /// Node-compat `_handle` shape: `SSL*` for TLS sockets, fd-as-pointer for
-    /// plain TCP. Consumers that want one or the other should call `ssl()` /
-    /// `get_fd()` directly; this is the round-trip-to-JS form.
-    pub(crate) fn get_native_handle(&self) -> Option<*mut c_void> {
-        let p = c::us_socket_get_native_handle(self);
-        if p.is_null() { None } else { Some(p) }
+    pub(crate) fn ssl(&self) -> Option<NonNull<SSL>> {
+        c::us_socket_ssl(self)
     }
 
     /// The `LIBUS_EXT_ALIGNMENT`-aligned bytes immediately after the C struct.
@@ -519,7 +515,7 @@ pub(crate) mod c {
     // Shims that take a (ptr,len) pair, nullable raw, or transfer ownership
     // stay unsafe.
     unsafe extern "C" {
-        pub(super) safe fn us_socket_get_native_handle(s: &us_socket_t) -> *mut c_void;
+        pub(super) safe fn us_socket_ssl(s: &us_socket_t) -> Option<NonNull<SSL>>;
 
         pub(super) safe fn us_socket_local_port(s: &us_socket_t) -> i32;
         pub(super) safe fn us_socket_remote_port(s: &us_socket_t) -> i32;

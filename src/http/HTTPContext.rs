@@ -1338,15 +1338,7 @@ impl<const SSL: bool> Handler<SSL> {
                     return Continue(());
                 }
                 if client.wants_server_identity_check() {
-                    // SAFETY: the native handle on a TLS socket is `*mut SSL`,
-                    // live and non-null after the handshake completes.
-                    let ssl = unsafe {
-                        &mut *socket
-                            .get_native_handle()
-                            .expect("TLS socket has native handle after handshake")
-                            .cast::<bun_boringssl_sys::SSL>()
-                    };
-                    client.check_server_identity::<SSL>(socket, ssl, true)?;
+                    client.check_server_identity::<SSL>(socket, &socket, true)?;
                     if client.flags.reject_unauthorized {
                         // Peer chain + hostname verified: let the session sink
                         // flush its pending TLS 1.2 ticket (parked before this

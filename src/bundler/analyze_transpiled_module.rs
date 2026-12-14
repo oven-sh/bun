@@ -32,12 +32,14 @@ pub struct RecordKind(pub u8);
 
 impl RecordKind {
     /// module_name, import_name, local_name, fetch_parameters
+    /// (import_name = `STAR_SOURCE`: a source phase import)
     pub(crate) const IMPORT_INFO_SINGLE: Self = Self(0);
     /// module_name, import_name, local_name, fetch_parameters
     pub(crate) const IMPORT_INFO_SINGLE_TYPE_SCRIPT: Self = Self(1);
     /// module_name, import_name = '*', local_name, fetch_parameters
     pub(crate) const IMPORT_INFO_NAMESPACE: Self = Self(2);
     /// export_name, import_name, module_name, fetch_parameters
+    /// (import_name = `STAR_NAMESPACE` / `STAR_SOURCE`: a namespace / source export)
     pub(crate) const EXPORT_INFO_INDIRECT: Self = Self(3);
     /// export_name, local_name, padding, fetch_parameters (for local => indirect conversion)
     pub(crate) const EXPORT_INFO_LOCAL: Self = Self(4);
@@ -160,10 +162,17 @@ pub struct Body<'a> {
     pub id_width: u8,
     /// `kind | fetch-kind << 3 | same-name << 6` per record.
     pub record_tags: &'a [u8],
-    /// `phase | fetch-kind << 1` per requested module.
+    /// `phase | fetch-kind << 2` per requested module; [`requested_tag`] splits one.
     pub requested_tags: &'a [u8],
     /// Requested-module ids, then record ids, at `id_width` bytes each.
     pub ids: &'a [u8],
+}
+
+/// The phase and the fetch-parameter kind (for [`IdCursor::next_fetch`]) of a requested-module tag.
+#[inline]
+pub fn requested_tag(tag: u8) -> Result<(ModulePhase, u8), ModuleInfoError> {
+    let phase = ModulePhase::from_repr(tag & 0b11).ok_or(ModuleInfoError::BadModuleInfo)?;
+    Ok((phase, tag >> 2))
 }
 
 impl<'a> Body<'a> {
@@ -192,8 +201,9 @@ impl<'a> Body<'a> {
     }
 }
 
-/// Reads ids off a [`Body`] in order, mapping the two sentinels back to
-/// `STAR_NAMESPACE` / `STAR_DEFAULT` and rejecting anything else out of range.
+/// Reads ids off a [`Body`] in order, mapping the three sentinels back to
+/// `STAR_NAMESPACE` / `STAR_DEFAULT` / `STAR_SOURCE` and rejecting anything
+/// else out of range.
 pub struct IdCursor<'a> {
     rem: &'a [u8],
     width: usize,
@@ -211,6 +221,7 @@ impl IdCursor<'_> {
             None => Ok(StringID(v)),
             Some(0) => Ok(StringID::STAR_NAMESPACE),
             Some(1) => Ok(StringID::STAR_DEFAULT),
+            Some(2) => Ok(StringID::STAR_SOURCE),
             Some(_) => Err(ModuleInfoError::BadModuleInfo),
         }
     }

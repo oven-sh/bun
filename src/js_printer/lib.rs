@@ -75,18 +75,26 @@ pub mod analyze_transpiled_module {
     use bun_ast::Loader;
     use bun_collections::HashMap;
 
+    /// The phase of a requested module. The numbers are `JSC::ModulePhase`.
+    pub use bun_ast::ImportPhase as ModulePhase;
+
     /// Every record kind carries one trailing bitcast-`FetchParameters` slot
     /// after its `StringID` payload.
     #[repr(u8)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum RecordKind {
         /// module_name, import_name, local_name, fetch_parameters
+        ///
+        /// `import_name = STAR_SOURCE` is `import source local_name from "mod"`.
         ImportInfoSingle,
         /// module_name, import_name, local_name, fetch_parameters
         ImportInfoSingleTypeScript,
         /// module_name, import_name = '*', local_name, fetch_parameters
         ImportInfoNamespace,
         /// export_name, import_name, module_name, fetch_parameters
+        ///
+        /// `import_name = STAR_NAMESPACE` / `STAR_SOURCE` is `export { x }` of
+        /// a namespace import / of a source phase import.
         ExportInfoIndirect,
         /// export_name, local_name, padding, fetch_parameters (for local => indirect conversion)
         ExportInfoLocal,
@@ -134,13 +142,15 @@ pub mod analyze_transpiled_module {
         }
     }
 
-    /// Index into `ModuleInfo`'s interned-string table. Two reserved sentinels.
+    /// Index into `ModuleInfo`'s interned-string table. Three reserved sentinels.
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub struct StringID(pub u32);
     impl StringID {
         pub const STAR_DEFAULT: Self = Self(u32::MAX);
         pub const STAR_NAMESPACE: Self = Self(u32::MAX - 1);
+        /// The import name of a source phase import (JSC's `*source*`).
+        pub const STAR_SOURCE: Self = Self(u32::MAX - 2);
     }
 
     /// Open `u32` range — non-reserved values bitcast to `StringID`.
@@ -171,16 +181,6 @@ pub mod analyze_transpiled_module {
                 _ => 5,
             }
         }
-    }
-
-    /// `AbstractModuleRecord::ModulePhase` — only `Evaluation` and `Defer`
-    /// exist. Stored as a `u8` parallel to `requested_modules_keys` so the
-    /// serialized format stays dense.
-    #[repr(u8)]
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub enum ModulePhase {
-        Evaluation = 0,
-        Defer = 1,
     }
 
     /// Borrowing view over a finalized/serialized `ModuleInfo`.
@@ -288,21 +288,23 @@ pub mod analyze_transpiled_module {
         ///
         /// ```text
         /// u8   flags
-        /// u8   id width W ∈ {1,2,4}, sized for table_count + 2 sentinels
+        /// u8   id width W ∈ {1,2,4}, sized for table_count + 3 sentinels
         /// u8   0, 0
         /// u32  requested-module count, u32 record count
         /// u8   × records:    kind | fetch-kind << 3 | same-name << 6
-        /// u8   × requested:  phase | fetch-kind << 1
+        /// u8   × requested:  phase | fetch-kind << 2
         /// uW…  per requested module: specifier [, host-defined type]
         /// uW…  per record: its string ids [, host-defined type]
         /// ```
         ///
-        /// fetch-kind 0..=3 is None / JavaScript / WebAssembly / JSON and 4 means
-        /// a host-defined type id follows. `STAR_NAMESPACE` / `STAR_DEFAULT` are
-        /// written as `table_count` / `table_count + 1`. Slots the kind implies
-        /// (`*` for a namespace import, `ExportInfoLocal`'s padding, the fetch
-        /// parameter itself) are not written; `same-name` elides an import's
-        /// local name when it equals the import name.
+        /// phase is a `ModulePhase` in two bits. fetch-kind 0..=3 is None /
+        /// JavaScript / WebAssembly / JSON and 4 means a host-defined type id
+        /// follows. `STAR_NAMESPACE` / `STAR_DEFAULT` / `STAR_SOURCE` are
+        /// written as `table_count` / `table_count + 1` / `table_count + 2`.
+        /// Slots the kind implies (`*` for a namespace import,
+        /// `ExportInfoLocal`'s padding, the fetch parameter itself) are not
+        /// written; `same-name` elides an import's local name when it equals
+        /// the import name.
         /// `bun_bundler::analyze_transpiled_module` (`Body` / `IdCursor`) reads
         /// this in place when building the `JSModuleRecord`.
         pub fn serialize_body<W: std::io::Write>(
@@ -311,7 +313,7 @@ pub mod analyze_transpiled_module {
             table_count: u32,
             table_id: impl Fn(u32) -> u32,
         ) -> std::io::Result<()> {
-            let id_width = int_width(table_count + 1);
+            let id_width = int_width(table_count + 2);
             let id = |w: &mut W, s: StringID| {
                 put(
                     w,
@@ -319,6 +321,7 @@ pub mod analyze_transpiled_module {
                     match s {
                         StringID::STAR_NAMESPACE => table_count,
                         StringID::STAR_DEFAULT => table_count + 1,
+                        StringID::STAR_SOURCE => table_count + 2,
                         s => table_id(s.0),
                     },
                 )
@@ -382,7 +385,7 @@ pub mod analyze_transpiled_module {
                 .iter()
                 .zip(self.requested_modules_phases)
             {
-                w.write_all(&[(phase as u8) | (fetch_kind(value) << 1)])?;
+                w.write_all(&[(phase as u8) | (fetch_kind(value) << 2)])?;
             }
             for (&key, &value) in self
                 .requested_modules_keys
@@ -419,7 +422,8 @@ pub mod analyze_transpiled_module {
         keys: Vec<StringID>,
         values: Vec<FetchParameters>,
         phases: Vec<ModulePhase>,
-        index: HashMap<(StringID, u8, ModulePhase), usize>,
+        /// (specifier, `ScriptFetchParameters::Type`, phase)
+        index: HashMap<(StringID, u8, u8), usize>,
     }
     impl RequestedModules {
         fn keys(&self) -> &[StringID] {
@@ -438,11 +442,11 @@ pub mod analyze_transpiled_module {
             value: FetchParameters,
             phase: ModulePhase,
         ) -> bool {
-            let type_key = value.to_script_fetch_parameters_type();
-            if self.index.contains_key(&(key, type_key, phase)) {
+            let index_key = (key, value.to_script_fetch_parameters_type(), phase as u8);
+            if self.index.contains_key(&index_key) {
                 return true;
             }
-            self.index.insert((key, type_key, phase), self.keys.len());
+            self.index.insert(index_key, self.keys.len());
             self.keys.push(key);
             self.values.push(value);
             self.phases.push(phase);
@@ -555,6 +559,23 @@ pub mod analyze_transpiled_module {
                 &[
                     module_name,
                     StringID::STAR_NAMESPACE,
+                    local_name,
+                    StringID(fetch_parameters.0),
+                ],
+            );
+        }
+        /// `import source local_name from "module_name"`.
+        pub(crate) fn add_import_info_source(
+            &mut self,
+            module_name: StringID,
+            local_name: StringID,
+            fetch_parameters: FetchParameters,
+        ) {
+            self.add_record(
+                RecordKind::ImportInfoSingle,
+                &[
+                    module_name,
+                    StringID::STAR_SOURCE,
                     local_name,
                     StringID(fetch_parameters.0),
                 ],
@@ -725,11 +746,11 @@ pub mod analyze_transpiled_module {
                 ids.push(self.str(&other.strings_buf[offset..offset + len]));
                 offset += len;
             }
-            // Record slots also hold `STAR_DEFAULT` / `STAR_NAMESPACE`, the
-            // `ExportInfoLocal` padding word, and bitcast `FetchParameters`
-            // (a string ID for host-defined loaders, otherwise a sentinel);
-            // everything that is not an index into `other`'s string table is
-            // copied through unchanged.
+            // Record slots also hold `STAR_DEFAULT` / `STAR_NAMESPACE` /
+            // `STAR_SOURCE`, the `ExportInfoLocal` padding word, and bitcast
+            // `FetchParameters` (a string ID for host-defined loaders,
+            // otherwise a sentinel); everything that is not an index into
+            // `other`'s string table is copied through unchanged.
             let map = |raw: u32| -> u32 { ids.get(raw as usize).map_or(raw, |id| id.0) };
 
             let (keys, values, phases) = (
@@ -774,6 +795,7 @@ pub mod analyze_transpiled_module {
             #[derive(Clone, Copy)]
             enum Imported {
                 Namespace,
+                Source,
                 Single {
                     name: StringID,
                     record_kinds_idx: usize,
@@ -798,9 +820,13 @@ pub mod analyze_transpiled_module {
                             LocalImport {
                                 module_name: self.buffer[i],
                                 fetch_parameters: self.buffer[i + 3],
-                                imported: Imported::Single {
-                                    name: self.buffer[i + 1],
-                                    record_kinds_idx: idx,
+                                imported: if self.buffer[i + 1] == StringID::STAR_SOURCE {
+                                    Imported::Source
+                                } else {
+                                    Imported::Single {
+                                        name: self.buffer[i + 1],
+                                        record_kinds_idx: idx,
+                                    }
                                 },
                             },
                         );
@@ -830,17 +856,21 @@ pub mod analyze_transpiled_module {
                             // `import * as z from M; export { z }` is a Namespace export per
                             // spec; encode it as indirect with import_name = STAR_NAMESPACE
                             // so the record stays the same length and toJSModuleRecord
-                            // dispatches to addNamespaceExport.
+                            // dispatches to addNamespaceExport. `import source s from M;
+                            // export { s }` is a Source export: import_name = STAR_SOURCE,
+                            // dispatched to addSourceExport.
                             *k = RecordKind::ExportInfoIndirect;
                             self.buffer[i + 1] = match ip.imported {
                                 Imported::Namespace => StringID::STAR_NAMESPACE,
+                                Imported::Source => StringID::STAR_SOURCE,
                                 Imported::Single { name, .. } => name,
                             };
                             self.buffer[i + 2] = ip.module_name;
                             self.buffer[i + 3] = ip.fetch_parameters;
                             // In TypeScript, the re-exported import may target a type-only
                             // export that was elided. Convert the import to SingleTypeScript
-                            // so JSC tolerates it being NotFound during linking.
+                            // so JSC tolerates it being NotFound during linking. A source
+                            // phase import binds the module source and is never a type.
                             if let Imported::Single {
                                 record_kinds_idx, ..
                             } = ip.imported
@@ -6272,12 +6302,7 @@ pub(crate) mod __gated_printer {
                             } else {
                                 FP::None
                             };
-                            let phase = if record.phase == ImportPhase::Defer {
-                                analyze_transpiled_module::ModulePhase::Defer
-                            } else {
-                                analyze_transpiled_module::ModulePhase::Evaluation
-                            };
-                            mi.request_module_with_phase(irp_id, fetch_parameters, phase);
+                            mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
                             (irp_id, fetch_parameters)
                         };
 
@@ -6285,14 +6310,19 @@ pub(crate) mod __gated_printer {
                             let local_name = self.name_for_symbol(name.ref_);
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let local_name_id = mi.str(local_name);
-                            let default_id = mi.str(b"default");
-                            mi.add_import_info_single(
-                                irp_id,
-                                default_id,
-                                local_name_id,
-                                fetch_parameters,
-                                false,
-                            );
+                            if record.phase == ImportPhase::Source {
+                                // `import source x from "mod"` binds the module source, not the default export.
+                                mi.add_import_info_source(irp_id, local_name_id, fetch_parameters);
+                            } else {
+                                let default_id = mi.str(b"default");
+                                mi.add_import_info_single(
+                                    irp_id,
+                                    default_id,
+                                    local_name_id,
+                                    fetch_parameters,
+                                    false,
+                                );
+                            }
                         }
 
                         for item in slice_of(s.items).iter() {

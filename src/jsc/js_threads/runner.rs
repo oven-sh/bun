@@ -537,6 +537,7 @@ fn configure(vm: &VirtualMachine) {
         let _ = vm.worker.set(Arc::clone(worker));
     }
     vm.hot_reload.set(root.hot_reload.get());
+    (vm.may_have_retired_realms).set(root.may_have_retired_realms.get());
     vm.dns_result_order.set(root.dns_result_order.get());
     let (from, to) = (&root.module_loader, &vm.module_loader);
     (to.interactive_eval_script).set(from.interactive_eval_script.get());
@@ -570,6 +571,10 @@ pub fn context_identifier(vm: &VirtualMachine) -> u32 {
 // HOST_EXPORT(Bun__JSThreads__attachGlobal, c)
 pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
     vm.attach_global(core::ptr::from_ref(global).cast_mut());
+    // As the root does in `swap_global_for_test_isolation`.
+    if let Some(rare) = vm.rare_data.get() {
+        rare.node_quic_callbacks.set(Default::default());
+    }
 }
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)

@@ -433,7 +433,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             return;
         }
         let decisions = self.decisions();
-        let mut invalid: Vec<(ExprId, Vec<u8>)> = Vec::new();
+        let mut invalid: Vec<(ExprId, &[u8])> = Vec::new();
         for (index, expression) in self.hir.exprs.iter().enumerate() {
             let ExprKind::Regex { pattern, flags } = expression.kind else {
                 continue;
@@ -465,7 +465,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             } else {
                 let span = self.span_of(NodeData::Expr(literal));
                 self.diagnostics
-                    .report(Code::InvalidRegExp, span, &[&sentence]);
+                    .report(Code::InvalidRegExp, span, &[sentence]);
             }
         }
     }

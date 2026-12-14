@@ -223,7 +223,7 @@ pub(crate) fn filter<'a>(
             // One file under two `with { type }` loaders is two modules. An entry point is enqueued first.
             continue;
         }
-        *first.value_ptr = u32::try_from(idx).unwrap();
+        *first.value_ptr = index.get();
         // Copy out of the bundler's arena so the caller can use these paths
         // after the BundleV2 heap is gone.
         graph_files.push(Box::<[u8]>::from(path_text));

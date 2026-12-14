@@ -157,13 +157,13 @@ impl<const SIZE: usize> IntegerBitSet<SIZE> {
             return;
         }
 
-        let start_bit = u32::try_from(range.start).expect("int cast");
+        let start_bit = range.start;
 
         let mut mask = bool_mask_usize(true) << start_bit;
         if range.end != Self::BIT_LENGTH {
-            let end_bit = u32::try_from(range.end).expect("int cast");
+            let end_bit = range.end;
             // `~0 >> (usize::BITS - end_bit)` yields the low `end_bit` bits.
-            mask &= bool_mask_usize(true) >> (usize::BITS - end_bit);
+            mask &= bool_mask_usize(true) >> (usize::BITS as usize - end_bit);
         }
         // also clear bits above SIZE since the backing `usize` may be wider than SIZE bits
         mask &= Self::FULL_MASK;
@@ -171,8 +171,8 @@ impl<const SIZE: usize> IntegerBitSet<SIZE> {
 
         let mut mask = bool_mask_usize(value) << start_bit;
         if range.end != Self::BIT_LENGTH {
-            let end_bit = u32::try_from(range.end).expect("int cast");
-            mask &= bool_mask_usize(value) >> (usize::BITS - end_bit);
+            let end_bit = range.end;
+            mask &= bool_mask_usize(value) >> (usize::BITS as usize - end_bit);
         }
         mask &= Self::FULL_MASK;
         self.mask |= mask;
@@ -491,6 +491,16 @@ impl DynamicBitSet {
             bit_length: self.bit_length,
             masks: masks.into_boxed_slice(),
         })
+    }
+}
+
+impl<Masks: FromIterator<usize>> DynamicBitSet<Masks> {
+    /// `init_empty` for masks that are not boxed, such as a `SmallVec`.
+    pub fn collect_empty(bit_length: usize) -> Self {
+        Self {
+            bit_length,
+            masks: core::iter::repeat_n(0, num_masks_for(bit_length)).collect(),
+        }
     }
 }
 

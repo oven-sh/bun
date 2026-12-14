@@ -149,7 +149,6 @@
 "bool_picks_one_of_two:src/resolver/options.rs" = 1
 "enum_collapsed_to_bool:src/resolver/resolver.rs" = 1
 "field_valid_only_when:src/resolver/result.rs" = 1
-"safe_fn_returns_shared_mut:src/resolver/lib.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/resolver/fs.rs" = 1
 
 [bun_router]
@@ -167,7 +166,6 @@
 "duplicate_body:src/runtime/test_runner/expect/addEqualityTesters.rs" = 1
 "generic_body_not_generic:src/runtime/crypto/CryptoHasher.rs" = 1
 "reimplemented_helper:src/runtime/api/MarkdownObject.rs" = 1
-"reimplemented_helper:src/runtime/api/XMLObject.rs" = 2
 "reimplemented_helper:src/runtime/api/YAMLObject.rs" = 1
 "reimplemented_helper:src/runtime/cli/pm_licenses_command.rs" = 1
 "reimplemented_helper:src/runtime/node/node_fs.rs" = 1

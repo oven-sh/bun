@@ -3,7 +3,7 @@ use bun_sema::bind::{Binding, CodeUnit, Parent};
 use bun_sema::check::aot::{IndexKey, IndexSignature, MemberLookup, PositionTypes, ShapeKind};
 use bun_sema::hir::{
     BinOp, Branches, ExprId, ExprKind, File, FnId, MemberKey, PatKind, Prop, PropId, PropKey,
-    PropKind, VarKind, is_proto_setter,
+    PropKind, Span, VarKind, is_proto_setter,
 };
 use rustc_hash::FxHashSet;
 use smallvec::{SmallVec, smallvec};
@@ -657,11 +657,9 @@ pub(in crate::lower) fn is_empty_without_prototype(hir: &File<'_>, literal: Expr
 pub(crate) fn lower_object_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
+    props: Span<PropId>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::Object(props) = hir[literal].kind else {
-        unreachable!("lower_object_literal takes an Object expression");
-    };
     if is_empty_without_prototype(hir, literal) {
         lowering.set_position(hir[literal].pos);
         if let Some(made) = lowering.lower_literal_below_null_for_maker(literal) {

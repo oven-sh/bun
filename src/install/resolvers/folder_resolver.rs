@@ -16,7 +16,7 @@ use crate::lockfile_real::package::ResolverContext;
 use crate::npm;
 use crate::package_manager_real::PackageManager;
 use crate::package_manager_real::process_dependency_list::{ListedDependencies, OnlyDependencies};
-use crate::resolution::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::resolution::{ResolutionType, TaggedValue};
 
 #[derive(Copy, Clone)]
 pub enum FolderResolution {
@@ -91,15 +91,21 @@ pub struct Entry {
     pub(crate) resolution: FolderResolution,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FolderTag {
+    Folder,
+    Symlink,
+    Workspace,
+}
+
 struct NewResolver<'a> {
-    /// `Folder`, `Symlink` or `Workspace`
-    tag: ResolutionTag,
+    tag: FolderTag,
     folder_path: &'a [u8],
 }
 
 impl ResolverContext for NewResolver<'_> {
     fn check_bundled_dependencies(&self) -> bool {
-        matches!(self.tag, ResolutionTag::Folder | ResolutionTag::Symlink)
+        matches!(self.tag, FolderTag::Folder | FolderTag::Symlink)
     }
 
     fn resolve(
@@ -109,16 +115,15 @@ impl ResolverContext for NewResolver<'_> {
     ) -> crate::Result<ResolutionType<u64>> {
         let appended = builder.append::<SemverString>(self.folder_path);
         Ok(ResolutionType::<u64>::init(match self.tag {
-            ResolutionTag::Folder => TaggedValue::Folder(appended),
-            ResolutionTag::Symlink => TaggedValue::Symlink(appended),
-            ResolutionTag::Workspace => TaggedValue::Workspace(appended),
-            _ => unreachable!(),
+            FolderTag::Folder => TaggedValue::Folder(appended),
+            FolderTag::Symlink => TaggedValue::Symlink(appended),
+            FolderTag::Workspace => TaggedValue::Workspace(appended),
         }))
     }
 
     fn fallback_name(&self) -> Option<Vec<u8>> {
         // Workspace members were registered under their package.json name by `WorkspaceMap`.
-        if self.tag == ResolutionTag::Workspace {
+        if self.tag == FolderTag::Workspace {
             return None;
         }
         Some(dependency::fallback_package_name(self.folder_path).to_vec())
@@ -186,7 +191,7 @@ fn read_package_json_from_disk(
     let log = manager.log;
     let manager_ptr: *mut PackageManager = manager;
 
-    if resolver.tag == ResolutionTag::Workspace {
+    if resolver.tag == FolderTag::Workspace {
         let _tracer =
             bun_perf::trace(bun_perf::PerfEvent::FolderResolverReadPackageJSONFromDiskWorkspace);
 
@@ -230,7 +235,7 @@ fn read_package_json_from_disk(
                 }
                 // Like in Yarn, the directory of a `link:<path>` doesn't need a package.json.
                 Err(err)
-                    if resolver.tag == ResolutionTag::Symlink
+                    if resolver.tag == FolderTag::Symlink
                         && dependency::is_link_path(resolver.folder_path)
                         && matches!(err.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR) =>
                 {
@@ -345,21 +350,19 @@ pub(crate) fn get_or_put(
 
     let link_path;
     let (tag, folder_path, features): (_, &[u8], _) = match global_or_relative {
-        GlobalOrRelative::Global(_) => {
-            (ResolutionTag::Symlink, non_normalized_path, Features::LINK)
-        }
+        GlobalOrRelative::Global(_) => (FolderTag::Symlink, non_normalized_path, Features::LINK),
         GlobalOrRelative::Relative(dependency::version::Tag::Symlink) => {
             link_path = dependency::link_path_for_lockfile(rel);
-            (ResolutionTag::Symlink, &*link_path, Features::LINK)
+            (FolderTag::Symlink, &*link_path, Features::LINK)
         }
         GlobalOrRelative::Relative(dependency::version::Tag::Folder) => {
             if is_root_above_project(rel) {
                 return FolderResolution::Err(crate::Error::MissingPackageJSON);
             }
-            (ResolutionTag::Folder, rel, Features::FOLDER)
+            (FolderTag::Folder, rel, Features::FOLDER)
         }
         GlobalOrRelative::Relative(dependency::version::Tag::Workspace) => {
-            (ResolutionTag::Workspace, rel, Features::WORKSPACE)
+            (FolderTag::Workspace, rel, Features::WORKSPACE)
         }
         GlobalOrRelative::Relative(_) => unreachable!(),
     };

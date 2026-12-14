@@ -143,6 +143,8 @@ try {
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
+    // Otherwise spawn() itself reads up to 8 MB, if the child is writing by then.
+    lazy: true,
   });
 
   // Take one chunk, then close the read end while most of the write is still pending.
@@ -178,6 +180,7 @@ try {
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
+      lazy: true,
     });
 
     const reader = proc.stdout.getReader();

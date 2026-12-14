@@ -299,30 +299,24 @@ fn lower_part_of_comma(
 
 pub(super) fn lower_comma_prefix(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
-    expression: ExprId,
+    prefix: ExprId,
     usage: ResultUsage,
-) -> ExprId {
+) {
     let hir = lowering.file.hir;
     let mut rights: SmallVec<[ExprId; 8]> = SmallVec::new();
-    let mut innermost = expression;
+    let mut innermost = prefix;
     while let ExprKind::Binary {
         op: BinOp::Comma,
         left,
         right,
     } = hir[innermost].kind
+        && !is_decided(lowering.file, innermost)
     {
-        if innermost != expression && is_decided(lowering.file, innermost) {
-            break;
-        }
         rights.push(right);
         innermost = left;
     }
-    let Some((&last, earlier)) = rights.split_first() else {
-        unreachable!("lower_comma_prefix takes a comma expression");
-    };
     lower_part_of_comma(lowering, innermost, usage);
-    for &right in earlier.iter().rev() {
+    for &right in rights.iter().rev() {
         lower_part_of_comma(lowering, right, usage);
     }
-    last
 }

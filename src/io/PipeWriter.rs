@@ -11,7 +11,7 @@ use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 
 use crate::{EventLoopHandle, IoEvent, Owner};
 #[cfg(unix)]
-use crate::{FilePoll, FilePollFlag};
+use crate::{FilePoll, FilePollFlag, PollKind};
 
 #[cfg(unix)]
 use crate::pipes::{FileType, PipeHandle};
@@ -195,7 +195,7 @@ impl PosixPipeWriter {
     }
 
     fn register_poll(&self) -> sys::Result<()> {
-        self.handle.register(FilePollFlag::Writable)
+        self.handle.register(PollKind::Writable)
     }
 
     fn start_polling(&self, ev: EventLoopHandle, file: MaybeOwnedFile) -> sys::Result<()> {

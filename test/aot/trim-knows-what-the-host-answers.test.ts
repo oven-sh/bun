@@ -3,8 +3,11 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { canTrim } from "../bundler/compile-trim-features";
 import { removedAtTheEnd, run } from "./harness/run";
-import { test } from "./supported";
+import { alwaysSkipped, test as supported } from "./supported";
+
+const test = canTrim ? supported : alwaysSkipped(supported.skip);
 
 const env = { ...bunEnv, NO_COLOR: "1" };
 const anyClass = "Bun.s3, Bun.S3Client and s3: URLs (s3)";

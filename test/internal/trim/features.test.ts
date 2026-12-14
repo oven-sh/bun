@@ -141,6 +141,12 @@ test("every trim feature has a description that ends with a period, and the size
   ).toEqual([]);
 });
 
+// Nothing else notices a Bun that the linker has left half of a compiler out of.
+test.each(["JIT", "ImageCompiler", "AotCompiler", "Check", "Lint"])("a link without %s fails", name => {
+  const { minimumBytes } = model.features.find(feature => feature.name === name)!;
+  for (const format of ["elf", "macho", "coff"] as const) expect(minimumBytes[format]).toBeGreaterThanOrEqual(3_000_000);
+});
+
 const neverOffered: Record<string, string> = {
   "part of the language: a dependency may use it without the program naming it":
     "RegExp RegExpUnicodeProperties RegExpFromString Atomics WeakReferences DataView Int8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array TypedArraySort Uint8ArrayBase64 RareArrayMethods SetMethods MapGetOrInsert PromiseAll PromiseAllSettled PromiseAny PromiseRace JSONRawJSON MathSumPrecise NumberPrecisionMethods LegacyAccessors EscapeUnescape URICoding StringLocaleCase StringNormalize StringPadding StringRepeat StringHTML StringWellFormed StringLastIndexOf Date JSONParse BuiltinFunctions",

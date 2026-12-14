@@ -48,6 +48,11 @@ test("the format workflow uses the LLVM the CI images install", () => {
   expect(workflow).toContain(`LLVM_VERSION_MAJOR: "${pins.llvm.version.split(".")[0]}"`);
 });
 
+test("the Safer C++ workflow uses the LLVM the CI images install", () => {
+  const workflow = readFileSync(join(root, ".github/workflows/safer-cpp.yml"), "utf8");
+  expect(workflow).toContain(`LLVM_VERSION_MAJOR: "${pins.llvm.version.split(".")[0]}"`);
+});
+
 test("scripts/darwin-ci, which is copied to its hosts, names the agent and the LLVM the spec pins", () => {
   const config = readFileSync(join(root, "scripts/darwin-ci/lib/config.ts"), "utf8");
   expect(config).toContain(`buildkiteAgent: { version: "${pins.buildkiteAgent.version}"`);

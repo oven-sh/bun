@@ -1,6 +1,6 @@
 name: Rust lint setup
 description: >
-  Shared setup for the jobs in rust-lints.yml: LLVM from apt.llvm.org, Bun,
+  Shared setup for the jobs in rust-lints.yml and safer-cpp.yml: LLVM from apt.llvm.org, Bun,
   an optional pinned Rust toolchain, `bun install`, and the build
   step that produces what cargo needs before it can resolve the workspace.
 

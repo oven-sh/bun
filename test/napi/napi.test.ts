@@ -580,6 +580,18 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     });
   });
 
+  it.each(["has", "delete"])("napi_%s_property keeps the key while a Proxy runs code", async operation => {
+    const output = await checkSameOutput(
+      "test_property_key_outlives_user_code",
+      [`perform_${operation}`],
+      // AddressSanitizer sees WTF's allocations only with Malloc set.
+      isASAN ? { Malloc: "1", ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0` } : {},
+    );
+    expect(output.split(/\r?\n/)).toEqual(
+      [0, 1].flatMap(i => [`10000000000000000000${i}`, `string-${i}`, `Symbol(${i})`]),
+    );
+  });
+
   describe("pending-exception gate", () => {
     it("refuses and performs no side effects while a napi exception is pending", async () => {
       const result = await checkSameOutput("test_pending_exception_gate", []);

@@ -55,7 +55,7 @@ The workflow runs all three formatters simultaneously:
 
 1. Bump `channel` in `rust-toolchain.toml`.
 2. Bump `RUSTUP_TOOLCHAIN` in the `Format Code` step's `env:` block in `format.yml` to the same value.
-3. Bump `RUSTUP_TOOLCHAIN` in the workflow-level `env:` block in `rust-lints.yml` to the same value.
+3. Bump `RUSTUP_TOOLCHAIN` in the workflow-level `env:` block in `rust-lints.yml` and `safer-cpp.yml` to the same value.
 4. `cargo fmt` formatting can change between nightlies; run `cargo fmt --all` locally on the new toolchain and include the resulting diff in the same PR.
 
 #### To update clang-format version:
@@ -144,3 +144,14 @@ Four independent jobs over the Rust workspace. They share `.github/actions/rust-
 - Locally, `bun run rust:mordant` is the same invocation and `bun run rust:mordant:baseline` regenerates the baseline. The script installs mordant's nightly, its components and the three targets' std, and builds mordant into `tools/mordant/target`. Both expect `build/debug/codegen`, `vendor/lolhtml` and `vendor/rust-argon2` to exist, which any normal `bun bd` leaves behind.
 
 To move mordant to another nightly, change `tools/mordant/rust-toolchain` and the `clippy_utils` commit in its `Cargo.toml` together. After any change to a lint, run `bun run rust:mordant`, fix what it reports or regenerate `mordant-baseline.toml` with `bun run rust:mordant:baseline`, and put the triage in the PR description.
+
+## safer-cpp.yml Workflow
+
+`bun run cpp:safer` runs clang's WebKit checkers ([Safer C++](https://github.com/WebKit/WebKit/wiki/Safer-CPP-Guidelines)) over the handwritten C++ of a debug build. They report a raw pointer or reference to a ref-counted object that nothing is known to keep alive.
+
+`scripts/safer-cpp-baseline.json` holds a count for each file and checker, for Linux x64. The job fails when a count differs. On macOS and on arm64 the script only lists the findings. It does not run on Windows.
+
+- **`NEW`:** hold the object in a `Ref` or `RefPtr`. If the code is safe as it is, use `SUPPRESS_UNCOUNTED_LOCAL`, `SUPPRESS_UNCOUNTED_ARG`, `SUPPRESS_UNCOUNTED_MEMBER` or `SUPPRESS_UNCOUNTED_LAMBDA_CAPTURE` (`wtf/Compiler.h`) and say what keeps the object alive.
+- **`FIXED`:** lower the count by hand, or run `bun run cpp:safer --baseline`.
+- Moving code, or upgrading WebKit or LLVM, can change counts in both directions. Regenerate the baseline in the same PR.
+- The checkers know nothing about the garbage collector. They trust a `const Ref` member even when the cell that has it can be collected, so making `JSDOMWrapper::m_wrapped` const would hide findings without fixing them.

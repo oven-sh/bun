@@ -211,6 +211,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let namespace_export_part_index = bun_ast::NAMESPACE_EXPORT_PART_INDEX;
 
     stmts.reset();
+    stmts.inside_wrapper_prefix.can_await = flags.can_await_at_top_level();
 
     let part_index_for_lazy_default_export: u32 = 'brk: {
         if ast.flags.contains(AstFlags::HAS_LAZY_EXPORT) {

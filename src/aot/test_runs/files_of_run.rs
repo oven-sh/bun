@@ -1,7 +1,7 @@
 use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::mem::replace;
+use std::mem::{replace, take};
 
 use bun_ast::import_record::is_test_module;
 use bun_core::strings;
@@ -650,28 +650,123 @@ fn find_importers_below_roots(
     taken_by
 }
 
-fn find_places_that_lead_to(places: Vec<usize>, imports: &[Vec<(usize, bool)>]) -> Vec<usize> {
-    let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); imports.len()];
-    for (importer, imported) in imports.iter().enumerate() {
-        for &(imported, _) in imported {
-            importers_of[imported].push(importer);
+struct Importers {
+    asked: usize,
+    asked_and_not_taken: usize,
+    imports: Vec<Vec<(usize, bool)>>,
+    importers: Vec<Vec<usize>>,
+    is_imported: Vec<bool>,
+    is_root: Vec<bool>,
+    is_taken: Vec<bool>,
+    is_explored: Vec<bool>,
+    leads_to_what_is_not_taken: Vec<bool>,
+    unexplored: Vec<usize>,
+}
+
+impl Importers {
+    fn of(asked: usize) -> Importers {
+        let mut made = Importers {
+            asked,
+            asked_and_not_taken: asked,
+            imports: Vec::new(),
+            importers: Vec::new(),
+            is_imported: Vec::new(),
+            is_root: Vec::new(),
+            is_taken: Vec::new(),
+            is_explored: Vec::new(),
+            leads_to_what_is_not_taken: Vec::new(),
+            unexplored: Vec::new(),
+        };
+        (0..asked).for_each(|_| made.add_place());
+        made
+    }
+
+    fn add_place(&mut self) {
+        self.unexplored.push(self.imports.len());
+        self.is_explored.push(false);
+        self.leads_to_what_is_not_taken.push(true);
+        self.imports.push(Vec::new());
+        self.importers.push(Vec::new());
+        self.is_imported.push(false);
+        self.is_root.push(false);
+        self.is_taken.push(false);
+    }
+
+    fn is_active(&self, place: usize) -> bool {
+        self.is_root[place] || self.is_taken[place]
+    }
+
+    fn take(&mut self, place: usize) {
+        if !replace(&mut self.is_taken[place], true) {
+            self.asked_and_not_taken -= usize::from(place < self.asked);
+            self.take_imports_of(place);
         }
     }
-    let mut is_found = vec![false; imports.len()];
-    let mut found = places;
-    for &place in &found {
-        is_found[place] = true;
-    }
-    let mut next = 0;
-    while let Some(&place) = found.get(next) {
-        next += 1;
-        for &importer in &importers_of[place] {
-            if !replace(&mut is_found[importer], true) {
-                found.push(importer);
+
+    fn take_imports_of(&mut self, importer: usize) {
+        let mut pending = vec![importer];
+        while let Some(importer) = pending.pop() {
+            for &(imported, takes_for_itself) in &self.imports[importer] {
+                if (takes_for_itself || self.is_imported[importer])
+                    && !replace(&mut self.is_taken[imported], true)
+                {
+                    self.asked_and_not_taken -= usize::from(imported < self.asked);
+                    pending.push(imported);
+                }
             }
         }
     }
-    found
+
+    fn make_root(&mut self, place: usize) {
+        if !replace(&mut self.is_root[place], true) {
+            self.take_imports_of(place);
+        }
+    }
+
+    fn note_imported(&mut self, place: usize) {
+        if !replace(&mut self.is_imported[place], true) && self.is_active(place) {
+            self.take_imports_of(place);
+        }
+    }
+
+    fn add_import(&mut self, importer: usize, imported: usize, takes_for_itself: bool) {
+        self.imports[importer].push((imported, takes_for_itself));
+        self.importers[imported].push(importer);
+        if self.is_active(importer) && (takes_for_itself || self.is_imported[importer]) {
+            self.take(imported);
+        }
+        if self.leads_to_what_is_not_taken[imported] {
+            self.note_leads_to_what_is_not_taken(importer);
+        }
+    }
+
+    fn note_leads_to_what_is_not_taken(&mut self, place: usize) {
+        let mut pending = vec![place];
+        while let Some(place) = pending.pop() {
+            if !replace(&mut self.leads_to_what_is_not_taken[place], true) {
+                if !self.is_explored[place] {
+                    self.unexplored.push(place);
+                }
+                pending.extend(&self.importers[place]);
+            }
+        }
+    }
+
+    fn leave_out_places_that_lead_nowhere(&mut self) {
+        let mut is_found: Vec<bool> = (0..self.imports.len())
+            .map(|place| place < self.asked && !self.is_taken[place])
+            .collect();
+        let mut pending: Vec<usize> = (0..self.asked).filter(|&it| is_found[it]).collect();
+        while let Some(place) = pending.pop() {
+            for &importer in &self.importers[place] {
+                if !replace(&mut is_found[importer], true) {
+                    pending.push(importer);
+                }
+            }
+        }
+        self.unexplored.retain(|&place| is_found[place]);
+        self.leads_to_what_is_not_taken = is_found;
+    }
 }
 
 fn find_importers_outside_run_in_rounds(
@@ -758,28 +853,25 @@ fn find_importers_outside_run_in_rounds(
     while !asked.is_empty() {
         asked_count += asked.len();
         let mut sought: Vec<Vec<u8>> = asked.clone();
-        let mut is_imported = vec![false; sought.len()];
-        let mut imports: Vec<Vec<(usize, bool)>> = vec![Vec::new(); sought.len()];
-        let mut place_in_sought: Vec<Option<usize>> = vec![None; unread.len()];
-        let mut is_explored = vec![false; sought.len()];
-        let taken_by = loop {
-            let is_root = |place: usize| {
-                place >= asked.len()
-                    && (is_explored[place] && !is_imported[place]
-                        || disk.ways_into_project.contains(&sought[place]))
-            };
-            let taken_by = find_importers_below_roots(&imports, &is_imported, &is_root);
-            let mut round: Vec<usize> = match search {
-                SearchForImporters::All => (0..sought.len()).collect(),
-                SearchForImporters::UntilOneIsFound => {
-                    let left = (0..asked.len()).filter(|&place| taken_by[place].is_none());
-                    find_places_that_lead_to(left.collect(), &imports)
-                }
-            };
-            round.retain(|&place| !is_explored[place]);
-            if round.is_empty() || unread.is_empty() {
-                break taken_by;
+        let mut graph = Importers::of(asked.len());
+        let mut place_in_sought: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut left_at_last_look = asked.len();
+        let mut work_since_last_look = 0;
+        loop {
+            if search == SearchForImporters::UntilOneIsFound
+                && graph.asked_and_not_taken < left_at_last_look
+                && work_since_last_look >= sought.len()
+            {
+                graph.leave_out_places_that_lead_nowhere();
+                left_at_last_look = graph.asked_and_not_taken;
+                work_since_last_look = 0;
             }
+            let is_settled = search == SearchForImporters::UntilOneIsFound
+                && graph.asked_and_not_taken == 0;
+            if graph.unexplored.is_empty() || unread.is_empty() || is_settled {
+                break;
+            }
+            let mut round = take(&mut graph.unexplored);
             if search == SearchForImporters::UntilOneIsFound {
                 let size_of = |file: &u32| match is_parsed[*file as usize] {
                     true => 0,
@@ -804,11 +896,14 @@ fn find_importers_outside_run_in_rounds(
                     total += bytes;
                     fits
                 });
-                round = first.map(|(_, place)| place).collect();
+                let chosen: FxHashSet<usize> = first.map(|(_, place)| place).collect();
+                let left = round.iter().filter(|&place| !chosen.contains(place));
+                graph.unexplored.extend(left);
+                round.retain(|place| chosen.contains(place));
             }
             let mut to_parse: Vec<u32> = Vec::new();
             for &place in &round {
-                is_explored[place] = true;
+                graph.is_explored[place] = true;
                 let file = &sought[place];
                 if let Some(&number) = numbers.get(find_last_word(file)) {
                     to_parse.append(&mut writers[number as usize]);
@@ -820,6 +915,8 @@ fn find_importers_outside_run_in_rounds(
             to_parse.sort_numbers();
             to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
             counts.parsed_later += to_parse.len();
+            let bytes_to_parse = to_parse.iter().map(|&file| size_of_text[file as usize]);
+            work_since_last_look += round.len() + bytes_to_parse.sum::<usize>();
             let parse = |file: u32| -> Option<Written> {
                 let path = &unread[file as usize];
                 let text = read_file(in_memory_files, path)?;
@@ -833,7 +930,7 @@ fn find_importers_outside_run_in_rounds(
                 }
             }
             let mut found: Vec<(usize, usize, bool)> = Vec::new();
-            for place in round {
+            for &place in &round {
                 for spelling in list_spellings(&sought[place]) {
                     let importers = importers_by_spelling.get(&spelling);
                     let importers = importers.map_or(&[][..], Vec::as_slice).iter();
@@ -844,26 +941,36 @@ fn find_importers_outside_run_in_rounds(
             for (index, &(importer, imported, takes_for_itself)) in found.iter().enumerate() {
                 let is_last_way = (found.get(index + 1))
                     .is_none_or(|next| (next.0, next.1) != (importer, imported));
-                if !is_last_way || place_in_sought[importer] == Some(imported) {
+                if !is_last_way || place_in_sought.get(&importer) == Some(&imported) {
                     continue;
                 }
-                is_imported[imported] = true;
+                graph.note_imported(imported);
                 if takes_from_test_runner[importer] {
                     continue;
                 }
-                let place = *place_in_sought[importer].get_or_insert_with(|| {
-                    sought.push(unread[importer].clone());
-                    is_imported.push(false);
-                    imports.push(Vec::new());
-                    sought.len() - 1
+                let place = *place_in_sought.entry(importer).or_insert_with(|| {
+                    let place = sought.len();
+                    let path = &unread[importer];
+                    sought.push(path.clone());
+                    graph.add_place();
+                    if disk.ways_into_project.contains(path) {
+                        graph.make_root(place);
+                    }
+                    place
                 });
-                imports[place].push((imported, takes_for_itself));
+                graph.add_import(place, imported, takes_for_itself);
             }
-            is_explored.resize(sought.len(), false);
-        };
-        for (is_importer, place) in is_importer.iter_mut().zip(&place_in_sought) {
-            *is_importer |= place.is_some();
+            for &place in &round {
+                if place >= asked.len() && !graph.is_imported[place] {
+                    graph.make_root(place);
+                }
+            }
         }
+        for &importer in place_in_sought.keys() {
+            is_importer[importer] = true;
+        }
+        let is_root = |place: usize| graph.is_root[place];
+        let taken_by = find_importers_below_roots(&graph.imports, &graph.is_imported, &is_root);
         let importers = taken_by[..asked.len()].iter();
         let importers = importers.map(|importer| importer.map(|place| sought[place].clone()));
         let next = choose_next(&asked, importers.collect());
@@ -966,6 +1073,7 @@ impl FilesByImports<'_, '_> {
         &self,
         is_unanswered: &[bool],
         files_per_group: usize,
+        mut files_beyond_first_groups: usize,
     ) -> Vec<FileId> {
         let unanswered: Vec<usize> = (0..is_unanswered.len())
             .filter(|&index| is_unanswered[index])
@@ -982,19 +1090,38 @@ impl FilesByImports<'_, '_> {
         };
         let edges: Vec<Vec<u32>> = unanswered.iter().map(imports_of).collect();
         let (group_of, groups) = strongly_connected_components(&edges);
+        let mut imported_by_group: Vec<Vec<u32>> = vec![Vec::new(); groups.len()];
         let mut is_imported_by_another = vec![false; groups.len()];
         for (node, imported) in edges.iter().enumerate() {
+            let importer = group_of[node];
             for &target in imported {
                 let group = group_of[target as usize];
-                is_imported_by_another[group as usize] |= group != group_of[node];
+                if group != importer {
+                    is_imported_by_another[group as usize] = true;
+                    imported_by_group[importer as usize].push(group);
+                }
             }
         }
-        let first_groups = groups.iter().zip(is_imported_by_another);
-        let first_groups = first_groups.filter(|(_, is_imported)| !is_imported);
-        let chosen = first_groups.flat_map(|(group, _)| group.iter().take(files_per_group));
-        chosen
-            .map(|&node| FileId(unanswered[node] as u32))
-            .collect()
+        let mut is_chosen: Vec<bool> = is_imported_by_another.iter().map(|it| !it).collect();
+        let mut chosen: Vec<usize> = (0..groups.len()).filter(|&it| is_chosen[it]).collect();
+        let mut next = 0;
+        while files_beyond_first_groups != 0
+            && let Some(&importer) = chosen.get(next)
+        {
+            next += 1;
+            for &group in &imported_by_group[importer] {
+                let group = group as usize;
+                if files_beyond_first_groups != 0 && !replace(&mut is_chosen[group], true) {
+                    let count = groups[group].len().min(files_per_group);
+                    files_beyond_first_groups = files_beyond_first_groups.saturating_sub(count);
+                    chosen.push(group);
+                }
+            }
+        }
+        let files = chosen
+            .iter()
+            .flat_map(|&group| groups[group].iter().take(files_per_group));
+        files.map(|&node| FileId(unanswered[node] as u32)).collect()
     }
 
     fn find_files_that_tests_alone_come_to(&self, stays: &[bool]) -> Vec<FileId> {
@@ -1142,14 +1269,15 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
         for &file in &asked_of {
             is_unanswered[file.idx()] = true;
         }
-        let mut files_per_group = 1usize;
+        const ROUNDS_OF_FIRST_GROUPS: u32 = 8;
+        let (mut files_per_group, mut rounds) = (1usize, 1u32);
         let list_names = |chosen: Vec<FileId>| -> Vec<Vec<u8>> {
             let mut names: Vec<Vec<u8>> = chosen.iter().map(|&it| name_of(it).to_vec()).collect();
             names.shared_sort_unstable();
             names.dedup();
             names
         };
-        let first = list_names(by_imports.choose_files_to_ask_about(&is_unanswered, 1));
+        let first = list_names(by_imports.choose_files_to_ask_about(&is_unanswered, 1, 0));
         let mut is_any_taken = false;
         let mut choose_next = |asked: &[Vec<u8>], importers: Vec<Option<Vec<u8>>>| {
             for &file in &asked_of {
@@ -1167,7 +1295,16 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
                 *is_unanswered &= !is_of_product;
             }
             files_per_group = files_per_group.saturating_mul(2);
-            list_names(by_imports.choose_files_to_ask_about(&is_unanswered, files_per_group))
+            rounds += 1;
+            let files_beyond_first_groups = match rounds.checked_sub(ROUNDS_OF_FIRST_GROUPS) {
+                Some(doublings) => 1usize.checked_shl(doublings).unwrap_or(usize::MAX),
+                None => 0,
+            };
+            list_names(by_imports.choose_files_to_ask_about(
+                &is_unanswered,
+                files_per_group,
+                files_beyond_first_groups,
+            ))
         };
         let search = SearchForImporters::UntilOneIsFound;
         find_importers_outside_run_in_rounds(&disk, search, &first, &asked, &mut choose_next);
@@ -1323,6 +1460,43 @@ mod tests {
             find_importers_outside_run_in_rounds(&disk, search, first, &asked, &mut choose_next);
             let is_found: Vec<bool> = at_once.iter().map(Option::is_some).collect();
             assert_eq!(in_rounds, is_found);
+        }
+    }
+
+    #[test]
+    fn importer_of_a_settled_file_is_looked_at_again_for_another() {
+        let texts = [
+            ("/made-up/other/both.ts", "import \"./first\";\nimport \"./upper\";\n"),
+            ("/made-up/other/first.ts", "import \"../support/left\";\n"),
+            ("/made-up/other/lower.ts", "import \"../support/right\";\n"),
+            ("/made-up/other/root.ts", "import \"../support/left\";\n"),
+            ("/made-up/other/upper.ts", "import \"./lower\";\n"),
+        ];
+        let in_memory_files: Vec<(Vec<u8>, Vec<u8>)> = texts
+            .iter()
+            .map(|(path, text)| (path.as_bytes().to_vec(), text.as_bytes().to_vec()))
+            .collect();
+        let no_ways = FxHashSet::default();
+        let disk = CodeOnDisk {
+            root: b"/made-up",
+            in_memory_files: &in_memory_files,
+            is_compiled: &|_| false,
+            ways_into_project: &no_ways,
+            in_parallel: &run_serially,
+            thread_count: 1,
+        };
+        let asked = [
+            b"/made-up/support/left.ts".to_vec(),
+            b"/made-up/support/right.ts".to_vec(),
+        ];
+        for search in [SearchForImporters::All, SearchForImporters::UntilOneIsFound] {
+            let mut is_found = Vec::new();
+            let mut note = |_: &[Vec<u8>], found: Vec<Option<Vec<u8>>>| {
+                is_found.extend(found.iter().map(Option::is_some));
+                Vec::new()
+            };
+            find_importers_outside_run_in_rounds(&disk, search, &asked, &[], &mut note);
+            assert_eq!(is_found, [true, true]);
         }
     }
 

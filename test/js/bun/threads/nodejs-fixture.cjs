@@ -934,6 +934,12 @@ const cases = {
     assert.strictEqual(getEnabledCategories(), undefined);
   },
 
+  async "vm modules get distinct default identifiers"() {
+    const { SyntheticModule } = require("node:vm");
+    const all = await race(() => Array.from({ length: 1500 }, () => new SyntheticModule([], () => {}).identifier));
+    assert.strictEqual(new Set(all.flat()).size, 6000);
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

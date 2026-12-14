@@ -319,6 +319,9 @@ class Module {
     let { identifier } = options;
     if (identifier !== undefined) {
       validateString(identifier, "options.identifier");
+    } else if (USES_THREADS && context === undefined) {
+      const id = require("internal/threads").exclusively(() => globalModuleId++);
+      identifier = `${defaultModuleName}(${id})`;
     } else if (context === undefined) {
       identifier = `${defaultModuleName}(${globalModuleId++})`;
     } else if (context[kPerContextModuleId] !== undefined) {

@@ -9,7 +9,10 @@ const headersArrived = Promise.withResolvers<void>();
 await using server = http.createServer(async (req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain", "Transfer-Encoding": "chunked" });
   res.flushHeaders();
+  // Headers that were not flushed arrive with the body, which the client reports.
+  const deadline = setTimeout(headersArrived.resolve, 5000);
   await headersArrived.promise;
+  clearTimeout(deadline);
   // send some chunks at once
   res.write("chunk 1");
   res.write("chunk 2");
@@ -33,6 +36,9 @@ const socket = connect((server.address() as AddressInfo).port as any, () => {
     `GET / HTTP/1.1\r\nHost: localhost:${(server.address() as AddressInfo).port}\r\nConnection: close\r\n\r\n`,
   );
 });
+
+socket.on("error", reject);
+socket.on("close", () => reject(new Error("closed before the end of the response")));
 
 const chunks: Buffer[] = [];
 let received_headers = false;

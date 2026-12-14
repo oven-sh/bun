@@ -14,6 +14,7 @@ import {
   substDrive,
   tempDir,
   tempDirWithFiles,
+  untilEveryThreadIs,
 } from "harness";
 import { mkfifo } from "mkfifo";
 import { EventEmitter, once } from "node:events";
@@ -1434,6 +1435,7 @@ describe("fs.watch", () => {
       makeTree(path.join(root, "mixed"), 0);
       const expected = ["mixed", ...listTree(path.join(root, "mixed"), "mixed")];
 
+      const ready = Promise.withResolvers<unknown>();
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
@@ -1442,36 +1444,35 @@ describe("fs.watch", () => {
            const watcher = fs.watch("watched", { recursive: true }, (_type, name) => {
              if (name !== "last.txt") return void events.push(name);
              watcher.close();
-             console.log(JSON.stringify(events));
+             console.log(events.join("\\n"));
            });
-           console.error("ready");`,
+           process.send("ready");
+           process.disconnect();`,
         ],
         cwd: root,
         env: bunEnv,
         stdout: "pipe",
         stderr: "pipe",
+        ipc: ready.resolve,
       });
-      await proc.stderr.getReader().read();
+      const output = Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(await Promise.race([ready.promise, output])).toBe("ready");
 
       // A watch that is added before rename() has returned gets its IN_MOVE_SELF, which is one more "mixed".
       proc.kill("SIGSTOP");
       try {
-        const tasks = `/proc/${proc.pid}/task`;
-        const runs = (task: string) => {
-          try {
-            return !/State:\s+T/.test(fs.readFileSync(`${tasks}/${task}/status`, "utf8"));
-          } catch {
-            return false; // It has ended.
-          }
-        };
-        while (fs.readdirSync(tasks).some(runs)) await new Promise(setImmediate);
+        await untilEveryThreadIs("T", proc.pid);
         fs.renameSync(path.join(root, "mixed"), path.join(root, "watched", "mixed"));
         fs.writeFileSync(path.join(root, "watched", "last.txt"), "x");
       } finally {
         proc.kill("SIGCONT");
       }
-      expect(await proc.stdout.json()).toEqual(expected);
-      expect(await proc.exited).toBe(0);
+      const [stdout, stderr, exitCode] = await output;
+      expect({ events: stdout.trimEnd().split("\n"), stderr, exitCode }).toEqual({
+        events: expected,
+        stderr: "",
+        exitCode: 0,
+      });
     },
   );
 });

@@ -12,12 +12,13 @@ function enableEcho(terminal: Bun.Terminal) {
 /** A terminal that echoes. `line()` writes one, and resolves once it is back. */
 function echoingTerminal() {
   const received: Uint8Array[] = [];
-  let next = Promise.withResolvers<{ term: Bun.Terminal; data: Uint8Array; text: string }>();
+  let next: PromiseWithResolvers<{ term: Bun.Terminal; data: Uint8Array; text: string }> | undefined;
   const terminal = new Bun.Terminal({
     data(term, data) {
       received.push(new Uint8Array(data));
-      if (data.includes(10)) next.resolve({ term, data, text: Buffer.concat(received).toString() });
+      if (data.includes(10)) next?.resolve({ term, data, text: Buffer.concat(received).toString() });
     },
+    exit: (term, code) => next?.reject(new Error(`the terminal ended with ${code}`)),
   });
   enableEcho(terminal);
   return {
@@ -625,8 +626,11 @@ describe("Bun.Terminal", () => {
     });
 
     test("handles large data in callback", async () => {
-      const { promise, resolve } = Promise.withResolvers<number>();
-      await using terminal = new Bun.Terminal({ data: (term, data) => resolve(data.length) });
+      const { promise, resolve, reject } = Promise.withResolvers<number>();
+      await using terminal = new Bun.Terminal({
+        data: (term, data) => resolve(data.length),
+        exit: (term, code) => reject(new Error(`the terminal ended with ${code}`)),
+      });
       enableEcho(terminal);
 
       terminal.write(Buffer.alloc(10000, "x").toString() + "\n");

@@ -680,31 +680,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             return;
                         }
 
-                        // this ordering incase someone wants to use a macro in a node_module conditionally
-                        if p.options.features.no_macros {
-                            p.log()
-                                .add_error(Some(p.source), tag.loc, b"Macros are disabled");
-                            *e = p.new_expr(E::Undefined {}, tag.loc);
-                            return;
-                        }
-
-                        if let Some(reason) = p.macro_denied_reason() {
-                            p.log().add_error(Some(p.source), expr.loc, reason);
-                            *e = p.new_expr(E::Undefined {}, expr.loc);
-                            return;
-                        }
-
-                        p.macro_call_count += 1;
-                        let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
-                            tag.data
-                                .e_dot()
-                                .expect("infallible: variant checked")
-                                .name
-                                .slice()
-                        });
                         // We must visit it to convert inline_identifiers and record usage
-                        let Ok(macro_result) =
-                            p.call_macro(macro_ref_data.import_record_id, expr, name)
+                        let Ok(macro_result) = p.call_macro(macro_ref_data, expr, *tag, tag.loc)
                         else {
                             return;
                         };
@@ -733,34 +710,49 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// A macro that may not run logs an error and evaluates to `undefined`.
     fn call_macro(
-        &self,
-        import_record_id: u32,
+        &mut self,
+        macro_ref_data: crate::parser::MacroRefData<'a>,
         caller: Expr,
-        name: &[u8],
+        callee: Expr,
+        loc_if_disabled: bun_ast::Loc,
     ) -> Result<Expr, crate::Error> {
-        let record = &self.import_records.items()[import_record_id as usize];
-        self.options.macro_context.expect("macro_context").call(
-            self.arena,
-            record.path.text,
-            self.source.path.source_dir(),
-            self.log(),
-            self.source,
-            record.range,
-            caller,
-            name,
-        )
-    }
-
-    fn macro_denied_reason(&self) -> Option<&'static [u8]> {
+        let log = self.log();
         let path = &self.source.path;
-        if path.is_dependency() {
-            Some(b"For security reasons, macros cannot be run from node_modules.")
-        } else if path.text.starts_with(b"data:") {
-            Some(b"Macros cannot be run from a \"data:\" URL module.")
-        } else {
-            None
-        }
+        let no_macros = self.options.features.no_macros;
+        let host = self.host.as_deref_mut().filter(|_| !no_macros);
+        let (loc, message): (_, &[u8]) = match host {
+            None => (loc_if_disabled, b"Macros are disabled"),
+            Some(_) if path.is_dependency() => (
+                caller.loc,
+                b"For security reasons, macros cannot be run from node_modules.",
+            ),
+            Some(_) if path.text.starts_with(b"data:") => (
+                caller.loc,
+                b"Macros cannot be run from a \"data:\" URL module.",
+            ),
+            Some(host) => {
+                self.macro_call_count += 1;
+                let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
+                    let dot = callee.data.e_dot();
+                    dot.expect("infallible: variant checked").name.slice()
+                });
+                let record = &self.import_records.items()[macro_ref_data.import_record_id as usize];
+                return host.call_macro(
+                    self.arena,
+                    record.path.text,
+                    path.source_dir(),
+                    log,
+                    self.source,
+                    record.range,
+                    caller,
+                    name,
+                );
+            }
+        };
+        log.add_error(Some(self.source), loc, message);
+        Ok(self.new_expr(E::Undefined {}, loc))
     }
 
     /// `` tag`é${x}` `` to `` tag(__rawTemplate(["é", ""])`\u00E9${0}`, x) ``. Escaped text would reach the tag in `strings.raw`.
@@ -2310,30 +2302,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return;
                 }
 
-                if p.options.features.no_macros {
-                    p.log()
-                        .add_error(Some(p.source), expr.loc, b"Macros are disabled");
-                    *e = p.new_expr(E::Undefined {}, expr.loc);
-                    return;
-                }
-
-                if let Some(reason) = p.macro_denied_reason() {
-                    p.log().add_error(Some(p.source), expr.loc, reason);
-                    *e = p.new_expr(E::Undefined {}, expr.loc);
-                    return;
-                }
-
-                let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
-                    e_.target
-                        .data
-                        .e_dot()
-                        .expect("infallible: variant checked")
-                        .name
-                        .slice()
-                });
                 let start_error_count = p.log().msgs.len();
-                p.macro_call_count += 1;
-                let Ok(macro_result) = p.call_macro(macro_ref_data.import_record_id, expr, name)
+                let Ok(macro_result) = p.call_macro(macro_ref_data, expr, e_.target, expr.loc)
                 else {
                     if p.log().msgs.len() == start_error_count {
                         p.log().add_error(

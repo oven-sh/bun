@@ -23,13 +23,13 @@ pub(crate) mod callbacks {
             .bun_vm()
             .rare_data()
             .node_quic_callbacks
-            .with_mut(|callbacks| callbacks.set(global, holder));
+            .set(global, holder);
     }
 
     /// Calls the callback that `setCallbacks()` got under `name`, and reports what it throws as uncaught.
     pub(crate) fn call(global: &JSGlobalObject, name: &str, this: JSValue, args: &[JSValue]) {
         let vm = global.bun_vm();
-        let Some(holder) = vm.rare_data().node_quic_callbacks.get().get() else {
+        let Some(holder) = vm.rare_data().node_quic_callbacks.get() else {
             return;
         };
         if let Ok(Some(callback)) = holder.get(global, name) {

@@ -10,6 +10,7 @@ use crate::builtins::resolve::{
 use crate::known_helpers::Quiet;
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
+use crate::modules::wrapped::is_operand_of_typeof;
 use crate::modules::{InnerModule, KnownMarker, ModuleRef, parent_of_pattern};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
@@ -724,6 +725,9 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             .is_some_and(|inner| inner.exports_parameter == Some(parameter))
         {
             return self.look_at_mention(name, Mention::ExportsName);
+        }
+        if is_operand_of_typeof(self.hir, self.bound, name) {
+            return;
         }
         match self.parent(name) {
             (_, Parent::Expr(member)) if member.is_some() => {

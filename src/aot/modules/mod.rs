@@ -657,6 +657,18 @@ fn bind_scanned_modules(
             }
         }
     }
+    for file_imports in &mut imports {
+        let called = core::mem::take(&mut file_imports.copies_called_through);
+        for (holder, module, name) in called {
+            let holders = &mut file_imports.holders;
+            if !commonjs_exports.ignores_this(module, name)
+                && let Ok(at) = holders.binary_search_by_key(&holder, |it| it.symbol)
+                && let Some(copy) = &mut holders[at].copy
+            {
+                copy.is_called_through = true;
+            }
+        }
+    }
     for &(module, _) in &replaced_names {
         commonjs_exports.look_at(module);
     }

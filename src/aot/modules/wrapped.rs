@@ -339,6 +339,27 @@ fn find_functions_around(
     Some(functions)
 }
 
+pub(super) fn is_operand_of_typeof(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    expression: ExprId,
+) -> bool {
+    let operand = find_outermost_type_assertion(hir, bound, expression);
+    match bound.parent_of_expr(operand) {
+        Parent::Expr(user) => {
+            user.is_some()
+                && matches!(
+                    hir[user].kind,
+                    ExprKind::Unary {
+                        op: UnOp::Typeof,
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    }
+}
+
 fn find_plain_call_of(hir: &hir::File<'_>, bound: &Bound<'_>, name: ExprId) -> Option<ExprId> {
     let callee = find_outermost_type_assertion(hir, bound, name);
     let Parent::Expr(call) = bound.parent_of_expr(callee) else {
@@ -861,7 +882,9 @@ impl Finder<'_, '_> {
                     candidate.module.exports_variable = candidate.other_exports;
                 }
                 Role::ModuleParameter => {
-                    if !self.is_exports_of(expression) {
+                    if !self.is_exports_of(expression)
+                        && !is_operand_of_typeof(hir, bound, expression)
+                    {
                         let can_escape = self.can_expose_module_object(index);
                         self.candidates[index].exposes_module_object |= can_escape;
                         self.candidates[index].is_refused |= !can_escape;
@@ -1894,6 +1917,13 @@ export function run() { return b(); }
             );
             assert_eq!(holders_in(&body), [""; 0], "{other_use}");
         }
+    }
+
+    #[test]
+    fn a_body_that_asks_for_the_type_of_the_module_is_wrapped() {
+        let body = "var require_a = __commonJS((exports, module) => { if (typeof module !== 'undefined') module.exports = 1; });
+require_a();";
+        assert_eq!(holders_in(body), ["require_a"]);
     }
 
     #[test]

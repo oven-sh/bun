@@ -20,7 +20,9 @@ use super::order::{FileText, SitePosition};
 use super::plan::{KnownMarker, Member, Shape};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::synthetic_exports::SyntheticExports;
-use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules, parent_of_pattern};
+use super::wrapped::{
+    InnerModule, InnerModuleKind, WrappedModules, is_operand_of_typeof, parent_of_pattern,
+};
 use super::{BindInput, DescribedPart, ModuleRef, WrittenDescriptor, find_library_files};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -116,6 +118,7 @@ pub(in crate::modules) struct ModuleEntries {
     pub is_replaced_late: bool,
     pub exports_ordinary_object: bool,
     pub exports_function: bool,
+    pub exports_ignore_this: bool,
     pub marker: Option<KnownMarker>,
     pub names: Vec<NameEntry>,
 }
@@ -379,6 +382,7 @@ struct ModuleText {
     exports_ordinary_object: bool,
     /// The body uses its exports, and ends with a function or a class in place of them.
     exports_function: bool,
+    exports_ignore_this: bool,
     replaced_by: Option<ExprId>,
     first_exports_are_unread: bool,
 }
@@ -2227,7 +2231,10 @@ impl Scan<'_, '_, '_> {
                 let copies_names = hir[call].chain == Chain::No
                     && (self.certain_helper)(hir[call].callee)
                         == Some(HelperShape::ToCommonJsCopiesOntoNewMarkedObject);
-                copies_names || !find_parts_of_object(hir, self.text.builtins, value).is_empty()
+                copies_names
+                    || !find_parts_of_object(hir, self.text.builtins, value).is_empty()
+                    || (names_followed < MAX_NAMES_FOLLOWED
+                        && self.returns_ordinary_object(hir[call].callee, names_followed))
             }
             ExprKind::Ident(_) if names_followed < MAX_NAMES_FOLLOWED => {
                 let Binding::Symbol(symbol) = bound.binding(value) else {
@@ -2243,6 +2250,37 @@ impl Scan<'_, '_, '_> {
                     }
             }
             _ => false,
+        }
+    }
+
+    fn returns_ordinary_object(&self, callee: ExprId, names_followed: u32) -> bool {
+        let (hir, bound) = (self.text.hir, self.text.bound);
+        let callee = hir.skip_type_assertions(callee);
+        let function = match (hir[callee].kind, bound.binding(callee)) {
+            (ExprKind::Fn(function), _) => function,
+            (ExprKind::Ident(_), Binding::Symbol(symbol)) if bound.is_stable_binding(symbol) => {
+                match bound.binding_initializer(hir, symbol) {
+                    BindingInitializer::Function(function) => function,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let record = hir[function];
+        if (record.flags).intersects(Flags::ASYNC | Flags::GENERATOR) {
+            return false;
+        }
+        let is_ordinary = |value| self.makes_ordinary_object(value, names_followed + 1);
+        match record.body {
+            FnBody::Expr(value) => is_ordinary(value),
+            FnBody::Block(_) => {
+                let mut returns = bound.ids(bound.fns[function.idx()].returns);
+                returns.all(|statement: StmtId| match hir[statement].kind {
+                    StmtKind::Return(value) => value.is_none() || is_ordinary(value),
+                    _ => false,
+                })
+            }
+            FnBody::None => false,
         }
     }
 
@@ -2866,6 +2904,12 @@ impl Scan<'_, '_, '_> {
                 }
                 _ => false,
             };
+        let mut replacements = self.replacements.iter();
+        self.found.exports_ignore_this = self.found.exports_ordinary_object
+            && replacements.all(|it| {
+                let stored = it.value.map(|value| self.text.classify_value(value, 0));
+                stored.is_some_and(|stored| stored != StoredValue::Unknown)
+            });
         self.found.is_half = self.found.is_half && !self.runs_nothing_else();
         let stores_of_nothing = self.find_stores_of_nothing();
         if self.found.has_names {
@@ -2946,6 +2990,7 @@ fn begin_scan<'t, 'a, 's>(
             is_replaced_late: false,
             exports_ordinary_object: false,
             exports_function: false,
+            exports_ignore_this: false,
             replaced_by: summary.replaced_by,
             first_exports_are_unread: summary.first_exports_are_unread,
         },
@@ -3010,6 +3055,9 @@ fn scan_texts_of_inner_modules(
         let index = parameters[at].1 as usize;
         if inner_modules[index].exports_parameter == Some(symbol) {
             scans[index].look_at_object(name, ExportsSpelling::FirstExports);
+            continue;
+        }
+        if is_operand_of_typeof(text.hir, text.bound, name) {
             continue;
         }
         match text.parent(name) {
@@ -3750,6 +3798,7 @@ fn create_entries(text: &ModuleText) -> ModuleEntries {
         is_replaced_late: text.is_replaced_late,
         exports_ordinary_object: text.exports_ordinary_object,
         exports_function: text.exports_function,
+        exports_ignore_this: text.exports_ignore_this,
         marker: match text.is_marker_ignored_by_imports {
             true => Some(KnownMarker::Absent),
             false => text.marker.known(),

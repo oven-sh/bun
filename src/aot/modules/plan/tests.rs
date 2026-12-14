@@ -1401,6 +1401,64 @@ fn a_copy_that_is_asked_for_more_than_the_module_surely_has_is_made_as_written()
 }
 
 #[test]
+fn a_default_that_does_not_read_this_is_called_without_the_copy() {
+    for (required, holds_answer) in [
+        ("module.exports = function () { return 1; };", true),
+        (
+            "function f() {} module.exports = f; module.exports.g = f;",
+            true,
+        ),
+        (
+            "function make() { function f() {} return f; } module.exports = make();",
+            false,
+        ),
+        ("module.exports = function () { return this; };", false),
+        ("module.exports = globalThis.made;", false),
+    ] {
+        with_copy("a.default();", required, |plan, file, a| {
+            let answer = plan.graph.holder_of_answer(file, a);
+            assert_eq!(answer.is_some(), holds_answer, "{required}");
+        });
+    }
+}
+
+#[test]
+fn the_default_is_known_where_a_function_of_the_module_makes_it() {
+    for (required, holds_answer) in [
+        (
+            "function make() { function f() {} return f; } module.exports = make();",
+            true,
+        ),
+        (
+            "const make = () => ({ x: 1 }); module.exports = make();",
+            false,
+        ),
+        ("module.exports = (() => ({ x: 1 }))();", true),
+        (
+            "function make() { return globalThis.made; } module.exports = make();",
+            false,
+        ),
+        (
+            "function make(a) { if (a) return {}; return a; } module.exports = make();",
+            false,
+        ),
+        (
+            "async function make() { return {}; } module.exports = make();",
+            false,
+        ),
+        (
+            "function make() { return make(); } module.exports = make();",
+            false,
+        ),
+    ] {
+        with_copy("console.log(a.default);", required, |plan, file, a| {
+            let answer = plan.graph.holder_of_answer(file, a);
+            assert_eq!(answer.is_some(), holds_answer, "{required}");
+        });
+    }
+}
+
+#[test]
 fn a_copy_of_what_the_text_does_not_make_is_made_as_written() {
     let used = "console.log(a.default);";
     for required in [

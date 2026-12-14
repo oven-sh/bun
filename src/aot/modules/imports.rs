@@ -80,7 +80,7 @@ pub(super) struct FileImports {
     pub holders: Vec<Holder>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,
     pub names_read_on_answers: Vec<(SymbolId, Atom)>,
-    pub copies_called_through: Vec<SymbolId>,
+    pub copies_called_through: Vec<(SymbolId, ModuleRef, Atom)>,
     pub unread_sites: Vec<(ExprId, bool)>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
     pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,

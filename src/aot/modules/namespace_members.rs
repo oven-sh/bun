@@ -267,8 +267,6 @@ impl FileBinder<'_, '_> {
     }
 
     fn settle_copies(&mut self, holders: &mut [Holder]) {
-        let mut called_through = core::mem::take(&mut self.imports.copies_called_through);
-        called_through.shared_sort_unstable();
         let members = &mut self.imports.answer_members;
         members.shared_sort_unstable_by_key(|&(member, _)| member);
         let read_whole = members.iter().filter(|it| it.1.name.is_none());
@@ -286,7 +284,6 @@ impl FileBinder<'_, '_> {
             let Some(copy) = &mut holder.copy else {
                 continue;
             };
-            copy.is_called_through = called_through.binary_search(&holder.symbol).is_ok();
             if copy.passes_marked_answer_on || read_whole.binary_search(&holder.symbol).is_ok() {
                 holder.is_needed_as_value = true;
                 let (View::Namespace(module) | View::Exports(module)) = holder.view;
@@ -850,7 +847,8 @@ impl FileBinder<'_, '_> {
         };
         let is_called = is_callee(hir, bound, member);
         if name == known::default {
-            if kind == CopyKind::Star || is_called {
+            let gets_this = is_called && !self.context.tables.commonjs.exports_ignore_this(module);
+            if kind == CopyKind::Star || gets_this {
                 return None;
             }
             let whole = AnswerMember { holder, name: None };
@@ -870,7 +868,7 @@ impl FileBinder<'_, '_> {
         };
         self.imports.answer_members.push((member, named));
         if is_called {
-            self.imports.copies_called_through.push(holder);
+            (self.imports.copies_called_through).push((holder, module, name));
         }
         Some(kind == CopyKind::Star || matches!(module, ModuleRef::Runtime(_)))
     }
@@ -1021,7 +1019,7 @@ impl FileBinder<'_, '_> {
                     && let Binding::Symbol(holder) =
                         bound.binding(hir.skip_type_assertions(reference))
                 {
-                    self.imports.copies_called_through.push(holder);
+                    (self.imports.copies_called_through).push((holder, module, name));
                 }
             }
             StandsFor::ImportedNamespace(_)

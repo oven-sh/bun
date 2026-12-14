@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { compiled, interpreted, run as runWithSchedule } from "./schedules";
 
 const fixture = join(import.meta.dir, "reflect-fixture.js");
 
@@ -46,4 +47,21 @@ describe("bun compile", () => {
   test.concurrent.each(names)("%s", async name => {
     expect(await run(executable, name)).toEqual(done);
   });
+});
+
+// In a program of their own: eval and node:vm change how the rest of a program is compiled.
+describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (_, prepare) => {
+  const command = prepare("reflect-globals-fixture.cjs");
+  const env = { STEPS: isDebug ? "100" : "1000", BUN_JSC_sleepAroundThreadLocks: "16" };
+
+  test.concurrent.each([
+    "eval declares a function while a script declares a let",
+    "eval declares a function while it is deleted",
+  ])(
+    "%s",
+    async name => {
+      expect(await runWithSchedule([...command(), name], { env })).toEqual(done);
+    },
+    120_000,
+  );
 });

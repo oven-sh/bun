@@ -1,0 +1,65 @@
+const assert = require("node:assert");
+const vm = require("node:vm");
+
+const rounds = Number(process.env.STEPS ?? 1000);
+
+/** In each round two threads call one function each at about the same time, and then this one calls check(). */
+function race(first, second, check = () => {}) {
+  const arrivals = new Int32Array(new SharedArrayBuffer(4));
+  function meet(place) {
+    Atomics.add(arrivals, 0, 1);
+    Atomics.notify(arrivals, 0);
+    for (let spins = 0, seen; (seen = Atomics.load(arrivals, 0)) < 2 * place;) {
+      if (++spins > 2000) Atomics.wait(arrivals, 0, seen);
+    }
+  }
+  function run(step, after) {
+    try {
+      for (let round = 0; round < rounds; round++) {
+        meet(2 * round + 1);
+        for (let spins = Math.random() * 2 ** (round % 10); spins > 0; spins--) Atomics.load(arrivals, 0);
+        step(round);
+        meet(2 * round + 2);
+        after(round);
+      }
+    } catch (error) {
+      console.error(error);
+      process.exit(1);
+    }
+  }
+  const other = new Thread(run, first, () => {});
+  run(second, check);
+  other.join();
+}
+
+const cases = {
+  "eval declares a function while a script declares a let"() {
+    let error;
+    const declare = round => {
+      error = undefined;
+      try {
+        (0, eval)(`function first${round}() {} function second${round}() {}`);
+      } catch (caught) {
+        error = caught;
+      }
+    };
+    const check = round => {
+      assert.deepStrictEqual(
+        [error?.name, typeof globalThis["first" + round], typeof globalThis["second" + round]],
+        error ? ["SyntaxError", "undefined", "undefined"] : [undefined, "function", "function"],
+      );
+      assert.strictEqual(vm.runInThisContext("first" + round), 1);
+    };
+    race(declare, round => vm.runInThisContext(`let first${round} = 1`), check);
+  },
+
+  "eval declares a function while it is deleted"() {
+    const remove = () => {
+      for (let i = 0; i < 20; i++) delete globalThis.deleted;
+    };
+    race(round => (0, eval)(`function deleted() { ${round % 2} }`), remove);
+  },
+};
+
+cases[process.argv[2]]();
+console.log("done");

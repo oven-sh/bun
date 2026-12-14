@@ -487,6 +487,37 @@ test.concurrent.each(["Map", "Set"])(
 );
 
 // A class is made once, and a thread that comes early waits for it. So the others aim at the end, going by how long the class before took.
+test("a var in the compiled text of an eval keeps what another thread assigns", async () => {
+  const text = `
+    const arrivals = new Int32Array(new SharedArrayBuffer(4)), rounds = 500;
+    function meet(place) {
+      Atomics.add(arrivals, 0, 1);
+      Atomics.notify(arrivals, 0);
+      for (let seen; (seen = Atomics.load(arrivals, 0)) < 2 * place; ) Atomics.wait(arrivals, 0, seen);
+    }
+    const thread = new Thread(() => {
+      for (let round = 0; round < rounds; round++) {
+        meet(2 * round + 1);
+        (0, eval)("var declared");
+        meet(2 * round + 2);
+      }
+    });
+    let lost = 0;
+    for (let round = 0; round < rounds; round++) {
+      meet(2 * round + 1);
+      globalThis.declared = round;
+      meet(2 * round + 2);
+      if (globalThis.declared !== round) lost++;
+      delete globalThis.declared;
+    }
+    thread.join();
+    console.log(lost);
+    module.exports = {}; // In an ES module the text is interpreted.
+  `;
+  const env = { BUN_JSC_sleepAroundThreadLocks: "16" };
+  expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 test("a built-in that another thread is making refuses changes", async () => {
   const views = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float16 Float32 Float64 BigInt64 BigUint64";
   const classes = [...views.split(" ").map(name => name + "Array"), "WeakSet", "Boolean", "Number"];

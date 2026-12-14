@@ -168,6 +168,21 @@ describe("bun <file.md>", () => {
     ).toMatchSnapshot();
   });
 
+  test("renders table with emoji of several codepoints", async () => {
+    // An emoji with a variation selector, a flag, a ZWJ sequence and a keycap: 2 columns each.
+    const emoji = ["\u2764\uFE0F", "\u{1F1F8}\u{1F1EA}", "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", "1\uFE0F\u20E3"];
+    const stdout = await runMd(
+      ["| Status | Label |", "|:------:|:------|", ...emoji.map(it => `| ${it} | label |`), ""].join("\n"),
+    );
+    expect(Bun.stripANSI(stdout).trimEnd().split("\n")).toEqual([
+      "┌────────┬───────┐",
+      "│ Status │ Label │",
+      "├────────┼───────┤",
+      ...emoji.map(it => `│   ${it}   │ label │`),
+      "└────────┴───────┘",
+    ]);
+  });
+
   test("renders combining characters without breaking alignment", async () => {
     // Decomposed NFD: 'e' + U+0301 combining acute, 'i' + U+0308 combining diaeresis.
     // These must be zero-width in the grapheme counter for the table to line up.
@@ -286,6 +301,20 @@ describe("bun <file.md>", () => {
     expect(out).not.toContain("\uFFFD");
     expect(maxLineWidth(out)).toBeLessThanOrEqual(30);
     expect(out).toMatchSnapshot();
+  });
+
+  test("hard-breaks an overlong word of emoji between two emoji", async () => {
+    // A flag and an emoji with a variation selector: 2 codepoints and 2 columns each.
+    const flag = "\u{1F1F8}\u{1F1EA}";
+    const heart = "\u2764\uFE0F";
+    const out = await runMd(`A ${flag.repeat(20)} wide.\n\n${heart.repeat(20)}\n`, { COLUMNS: "30" });
+    expect(Bun.stripANSI(out).trimEnd().split("\n")).toEqual([
+      `A ${flag.repeat(14)}`,
+      `${flag.repeat(6)} wide.`,
+      "",
+      heart.repeat(15),
+      heart.repeat(5),
+    ]);
   });
 
   test("shrinks table columns to fit COLUMNS and wraps cell content", async () => {

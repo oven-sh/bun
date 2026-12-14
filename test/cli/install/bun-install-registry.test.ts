@@ -13025,6 +13025,8 @@ describe.concurrent("outdated", () => {
     });
     // 14 columns in 20 bytes: a CJK character or an emoji takes 2 columns.
     const workspaceName = "工作区-文档-😀";
+    // 8 columns in 11 codepoints: an emoji with a variation selector, a flag and a ZWJ sequence take 2 columns each.
+    const clusterName = "\u2764\uFE0F-\u{1F1F8}\u{1F1EA}-\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
     using dir = tempDir("outdated-display-width", {
       "bunfig.toml": `[install]\nregistry = "http://localhost:${server.port}/"\n`,
       "package.json": JSON.stringify({
@@ -13034,7 +13036,7 @@ describe.concurrent("outdated", () => {
       "packages/a/package.json": JSON.stringify({ name: "plain", dependencies: { dep: "catalog:" } }),
       "packages/b/package.json": JSON.stringify({
         name: workspaceName,
-        dependencies: { dep: "catalog:", "日本語パッケージ": "1.0.0" },
+        dependencies: { dep: "catalog:", "日本語パッケージ": "1.0.0", [clusterName]: "1.0.0" },
       }),
     });
     const env = { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".bun-cache") };
@@ -13047,6 +13049,8 @@ describe.concurrent("outdated", () => {
       "|--------------------------------------------------------------------------------|",
       "| Package          | Current | Update | Latest | Workspace                       |",
       "|------------------|---------|--------|--------|---------------------------------|",
+      `| ${clusterName}         | 1.0.0   | 1.0.0  | 2.0.0  | 工作区-文档-😀                  |`,
+      "|------------------|---------|--------|--------|---------------------------------|",
       "| 日本語パッケージ | 1.0.0   | 1.0.0  | 2.0.0  | 工作区-文档-😀                  |",
       "|------------------|---------|--------|--------|---------------------------------|",
       "| dep              | 1.0.0   | 1.0.0  | 2.0.0  | catalog (plain, 工作区-文档-😀) |",
@@ -13058,6 +13062,8 @@ describe.concurrent("outdated", () => {
     expect(withoutCatalog).toEqual([
       "|---------------------------------------------------------------|",
       "| Package          | Current | Update | Latest | Workspace      |",
+      "|------------------|---------|--------|--------|----------------|",
+      `| ${clusterName}         | 1.0.0   | 1.0.0  | 2.0.0  | 工作区-文档-😀 |`,
       "|------------------|---------|--------|--------|----------------|",
       "| 日本語パッケージ | 1.0.0   | 1.0.0  | 2.0.0  | 工作区-文档-😀 |",
       "|---------------------------------------------------------------|",

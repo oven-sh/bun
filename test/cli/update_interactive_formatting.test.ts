@@ -549,6 +549,45 @@ describe.concurrent("bun update --interactive", () => {
     expect(exitCode).toBe(0);
   });
 
+  // An emoji with a variation selector, a ZWJ sequence and a flag are several codepoints in 2 columns. A Devanagari
+  // conjunct of three consonants is one character of 3 columns. A name is cut between two of these, not inside one.
+  it("should measure and truncate a package name by grapheme cluster", async () => {
+    const heart = "\u2764\uFE0F";
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+    const flag = "\u{1F1F8}\u{1F1EA}";
+    const conjunct = "\u0915\u094D\u0937\u094D\u092E";
+    const letters = "a".repeat(17);
+    await using server = manifestRegistry();
+    await using dir = tempDir("update-interactive-cluster-name", {
+      "bunfig.toml": `[install]\ncache = false\nregistry = "${server.url}"\n`,
+      "package.json": JSON.stringify({
+        name: "test-project",
+        version: "1.0.0",
+        dependencies: {
+          "dep": "1.0.0",
+          [`${heart}-heart`]: "1.0.0",
+          [`${family}-family`]: "1.0.0",
+          [flag.repeat(30)]: "1.0.0",
+          [letters + conjunct.repeat(10)]: "1.0.0",
+        },
+      }),
+    });
+
+    await install(dir, ["--lockfile-only"]);
+    const { stdout, exitCode } = await updateInteractive(dir, { args: ["--latest", "--dry-run"], input: "\n" });
+
+    // 35 columns for a name: 17 on each side of the ellipsis. Five conjuncts are 15 columns, and six are 18.
+    expect(tableLines(stdout)).toEqual([
+      "  dependencies                             Current  Target  Latest",
+      `  ❯ □ ${letters}…${conjunct.repeat(5)}    1.0.0    1.0.0   2.0.0`,
+      "    □ dep                                  1.0.0    1.0.0   2.0.0",
+      `    □ ${heart}-heart                             1.0.0    1.0.0   2.0.0`,
+      `    □ ${flag.repeat(8)}…${flag.repeat(8)}    1.0.0    1.0.0   2.0.0`,
+      `    □ ${family}-family                            1.0.0    1.0.0   2.0.0`,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   // Piped stdout limits a version to 15 columns. These two versions are one and two columns over.
   it("should truncate a version that is one column wider than its cell", async () => {
     await using server = manifestRegistry({ "long-version": ["1.0.0-canary.123", "2.0.0-canary.4567"] });

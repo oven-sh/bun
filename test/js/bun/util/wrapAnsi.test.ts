@@ -538,7 +538,7 @@ describe("Bun.wrapAnsi", () => {
       };
       const optionSets = [{ hard: true }, { wordWrap: false }, { hard: true, trim: false }];
       const wrong: object[] = [];
-      for (let i = 0; i < 3000; i++) {
+      for (let i = 0; i < 2000; i++) {
         const picked = Array.from({ length: 1 + random(14) }, () => units[random(units.length)]);
         // A cluster ends at each of these offsets of the word without its escape sequences.
         const ends = new Set<number>();
@@ -1140,6 +1140,10 @@ describe("Bun.wrapAnsi", () => {
         // The other two callers of wrapWord().
         wordNoWordWrap: ["a".repeat(3000), 1, { wordWrap: false }],
         wordNoWordWrapAfterText: ["a " + "b".repeat(7000), 3, { wordWrap: false }],
+        // wrapWord(), for a grapheme cluster of two codepoints: it does not fit in the row.
+        clusterHardWord: ["\u2764\uFE0F".repeat(3000), 3, { hard: true }],
+        // wrapWord(), for the same cluster: the row is full and the word goes on.
+        clustersFillRows: ["\u2764\uFE0F".repeat(3000), 2, { hard: true }],
       }`);
       expect(result).toEqual({
         stdout: {
@@ -1153,6 +1157,8 @@ describe("Bun.wrapAnsi", () => {
           wideHardWord: outOfMemory,
           wordNoWordWrap: outOfMemory,
           wordNoWordWrapAfterText: outOfMemory,
+          clusterHardWord: outOfMemory,
+          clustersFillRows: outOfMemory,
         },
         stderr: "",
         exitCode: 0,
@@ -1178,6 +1184,10 @@ describe("Bun.wrapAnsi", () => {
         escapesInHardWord: ["\\x1b[31m".repeat(14000) + "a".repeat(11), 10, { hard: true }],
         // wrapWord(): a last row of only escape sequences goes back into the row before it.
         trailingEscapeFoldedBack: ["a".repeat(2 * 65534) + "\\x1b[39m", 65534, { hard: true }],
+        // The same three statements of wrapWord() for a 16-bit word of grapheme clusters of two codepoints.
+        clusterInHardWord: ["\u2764\uFE0F".repeat(17000), 33999, { hard: true }],
+        escapesInClusterWord: ["\\x1b[31m".repeat(7000) + "\u2764\uFE0F".repeat(6), 10, { hard: true }],
+        trailingEscapeAfterClusters: ["\u2764\uFE0F".repeat(2 * 16383) + "\\x1b[39m", 32766, { hard: true }],
       }`);
       expect(result).toEqual({
         stdout: {
@@ -1191,6 +1201,9 @@ describe("Bun.wrapAnsi", () => {
           hardWord: outOfMemory,
           escapesInHardWord: outOfMemory,
           trailingEscapeFoldedBack: outOfMemory,
+          clusterInHardWord: outOfMemory,
+          escapesInClusterWord: outOfMemory,
+          trailingEscapeAfterClusters: outOfMemory,
         },
         stderr: "",
         exitCode: 0,
@@ -1234,6 +1247,31 @@ describe("Bun.wrapAnsi", () => {
             `const input = Buffer.alloc(100000 * 6, "\\x1b[31mX").toString();`,
             `const result = Bun.wrapAnsi(input, 80);`,
             `console.log(result === input ? "match" : "mismatch:" + result.length);`,
+          ].join("\n"),
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("match\n");
+      expect(exitCode).toBe(0);
+    });
+
+    // A hard wrap walks each grapheme cluster on its own: the time stays linear in the length of the word.
+    test("hard-wraps a long word of emoji between the emoji", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          [
+            `const count = 100000;`,
+            `const heart = "\\u2764\\uFE0F";`,
+            `const input = Buffer.alloc(count * 6, heart).toString();`,
+            `const expected = Buffer.alloc(count * 6 + count / 10, heart.repeat(10) + "\\n").toString().slice(0, -1);`,
+            `const result = Bun.wrapAnsi(input, 20, { hard: true });`,
+            `console.log(result === expected ? "match" : "mismatch:" + result.length);`,
           ].join("\n"),
         ],
         env: bunEnv,

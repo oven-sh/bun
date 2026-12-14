@@ -218,6 +218,25 @@ test("console.table repeat 50", () => {
   }
 });
 
+// Node.js pads a cell by the sum of the widths of its codepoints: a ZWJ sequence of three emoji takes 6 columns
+// there, and an emoji with a variation selector takes 1.
+test("console.table measures a cell one codepoint at a time", () => {
+  const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+  const heart = "\u2764\uFE0F";
+  expect(renderTable([{ a: family }, { a: heart }, { a: "ab" }])).toBe(
+    [
+      "┌───┬────────┐",
+      "│   │ a      │",
+      "├───┼────────┤",
+      `│ 0 │ ${family} │`,
+      `│ 1 │ ${heart}      │`,
+      "│ 2 │ ab     │",
+      "└───┴────────┘",
+      "",
+    ].join("\n"),
+  );
+});
+
 // Every cell must be read exactly once, matching Node. The table is built in
 // two logical passes (column sizing, then rendering); re-reading in the second
 // pass doubles getter side effects and renders the second call's value.

@@ -372,6 +372,27 @@ describe.concurrent("code frames in pretty", () => {
     ]);
   });
 
+  // A ZWJ sequence, an emoji with a variation selector, a keycap, a flag and an emoji with a skin tone. Each is
+  // several codepoints, and 2 columns in a terminal.
+  const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+  const heart = "\u2764\uFE0F";
+  const flag = "\u{1F1F8}\u{1F1EA}";
+  const clusters = [family, heart, "1\uFE0F\u20E3", flag, "\u{1F44D}\u{1F3FD}"];
+
+  test("the ^ lines up with the problem after emoji of several codepoints", async () => {
+    const call = `console.log(${clusters.map(it => `"${it}"`).join(", ")}); `;
+    expect(Bun.stringWidth(call)).toBe(43);
+    const { stdout } = await lint({ "a.js": `${call}debugger;\n` });
+    expect(stdout.split("\n\n")[0]).toBe(
+      [
+        `1 | ${call}debugger;`,
+        `${" ".repeat(4 + 43)}^`,
+        `error: Unexpected 'debugger' statement.  no-debugger`,
+        `    at a.js:1:${call.length + 1}`,
+      ].join("\n"),
+    );
+  });
+
   test("a multi-line problem is shown at its first line", async () => {
     const { stdout } = await lint({ "a.js": "function f() {\n  return 1;\n  f(\n    2,\n  );\n}\nf();\n" });
     expect(stdout).toStartWith(
@@ -401,6 +422,36 @@ describe.concurrent("code frames in pretty", () => {
         `    ^`,
         `error: Unexpected 'debugger' statement.  no-debugger`,
         `    at start.js:1:1`,
+      ].join("\n"),
+    ]);
+  });
+
+  test.skipIf(!hasTerminal)("a line wider than the terminal is cut between two grapheme clusters", async () => {
+    // The letter puts the column of each cut in the middle of a flag.
+    const files = {
+      "end.js": `console.log("${flag.repeat(80)}a"); debugger;\n`,
+      "start.js": `debugger; console.log("a${flag.repeat(80)}");\n`,
+      "wide.js": `debugger; console.log("${heart.repeat(80)}");\n`,
+    };
+    const { output } = await inTerminal(files, [], { NO_COLOR: "1" });
+    expect(output.split("\n\n").slice(0, 3)).toEqual([
+      [
+        `1 | …${flag.repeat(13)}a"); debugger;`,
+        `${" ".repeat(4 + 1 + 31)}^`,
+        `error: Unexpected 'debugger' statement.  no-debugger`,
+        `    at end.js:1:339`,
+      ].join("\n"),
+      [
+        `1 | debugger; console.log("a${flag.repeat(35)}…`,
+        `    ^`,
+        `error: Unexpected 'debugger' statement.  no-debugger`,
+        `    at start.js:1:1`,
+      ].join("\n"),
+      [
+        `1 | debugger; console.log("${heart.repeat(36)}…`,
+        `    ^`,
+        `error: Unexpected 'debugger' statement.  no-debugger`,
+        `    at wide.js:1:1`,
       ].join("\n"),
     ]);
   });

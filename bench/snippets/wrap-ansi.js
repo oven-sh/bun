@@ -30,6 +30,16 @@ const emojiText = "Hello 👋 World 🌍! Let's test 🧪 some emoji 😀 wrappi
 // Hyperlink text
 const hyperlinkText = "Check out \u001B]8;;https://bun.sh\u0007Bun\u001B]8;;\u0007, it's fast! ".repeat(10);
 
+// One long word without a space: the hard wrap places every character of it.
+const asciiWord = "abcdefghij".repeat(810);
+// The same letters in a 16-bit string.
+const asciiWord16 = `${asciiWord}\u65E5`;
+const japaneseWord = "日本語のテキストを折り返すテストです全角文字は幅2としてカウントされます".repeat(20);
+// Grapheme clusters of several codepoints: variation selector, ZWJ sequence, flag, skin tone, keycap.
+const emojiWord = "\u2764\uFE0F\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u{1F1F8}\u{1F1EA}\u{1F44D}\u{1F3FD}1\uFE0F\u20E3".repeat(
+  100,
+);
+
 // Options
 const hardOpts = { hard: true };
 const noTrimOpts = { trim: false };
@@ -75,6 +85,26 @@ summary(() => {
 summary(() => {
   bench("Hard wrap colored - npm", () => wrapAnsi(coloredLong, 80, hardOpts));
   bench("Hard wrap colored - Bun", () => Bun.wrapAnsi(coloredLong, 80, hardOpts));
+});
+
+summary(() => {
+  bench("Hard wrap ASCII word (8100 chars) - npm", () => wrapAnsi(asciiWord, 40, hardOpts));
+  bench("Hard wrap ASCII word (8100 chars) - Bun", () => Bun.wrapAnsi(asciiWord, 40, hardOpts));
+});
+
+summary(() => {
+  bench("Hard wrap ASCII word, 16-bit - npm", () => wrapAnsi(asciiWord16, 40, hardOpts));
+  bench("Hard wrap ASCII word, 16-bit - Bun", () => Bun.wrapAnsi(asciiWord16, 40, hardOpts));
+});
+
+summary(() => {
+  bench("Hard wrap Japanese word - npm", () => wrapAnsi(japaneseWord, 40, hardOpts));
+  bench("Hard wrap Japanese word - Bun", () => Bun.wrapAnsi(japaneseWord, 40, hardOpts));
+});
+
+summary(() => {
+  bench("Hard wrap emoji word - npm", () => wrapAnsi(emojiWord, 40, hardOpts));
+  bench("Hard wrap emoji word - Bun", () => Bun.wrapAnsi(emojiWord, 40, hardOpts));
 });
 
 // Unicode benchmarks

@@ -533,6 +533,23 @@ describe.concurrent("bun check", () => {
     expect(exitCode).toBe(1);
   });
 
+  // 60 kinds of errors are more than are printed in full. Of the others, 15 get one line, cut to the 80 columns of
+  // the terminal. A flag and an emoji with a variation selector are several codepoints each, and 2 columns.
+  test.skipIf(isWindows || !hasTerminal).each([
+    ["a flag", "\u{1F1F8}\u{1F1EA}"],
+    ["an emoji with a variation selector", "\u2764\uFE0F"],
+  ])("cuts a message in a terminal between two grapheme clusters: %s", async (_, cluster) => {
+    const types = Array.from({ length: 60 }, (_, i) => `${cluster.repeat(40)}${i}`);
+    const compilerOptions = { ...JSON.parse(tsconfig).compilerOptions, types };
+    using dir = project({ "tsconfig.json": JSON.stringify({ compilerOptions }), "a.ts": "" });
+    const { output, exitCode, signalCode } = await inTerminal(String(dir), ["check"]);
+    const cut = `  1  TS2688  Cannot find type definition file for '${cluster.repeat(14)}\u2026`;
+    expect(Bun.stringWidth(cut)).toBe(80);
+    expect(output.split(/\r?\n/).filter(line => line.startsWith("  1  TS2688  "))).toEqual(Array(15).fill(cut));
+    expect(signalCode).toBeNull();
+    expect(exitCode).toBe(1);
+  });
+
   test("exits 0 and prints nothing to stdout for a project without errors", async () => {
     using dir = project({
       "index.ts": `import { double } from "./math";\nconsole.log(double(2).toFixed(1));\n`,

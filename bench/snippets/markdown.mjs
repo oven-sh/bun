@@ -69,6 +69,18 @@ Some final paragraph with ~~strikethrough~~ text and more **formatting**.
 
 const large = medium.repeat(20);
 
+// Bun.markdown.ansi measures every word in terminal columns to wrap the text.
+const paragraphs = {
+  ASCII: "The quick brown fox jumped over the lazy dog and then ran away with the unicorn. ".repeat(40),
+  Japanese: "日本語のテキストを折り返すテストです。全角文字は幅2としてカウントされます。 ".repeat(40),
+  Thai: "ภาษาไทยเป็นภาษาที่มีวรรณยุกต์ และเขียนโดยไม่เว้นวรรคระหว่างคำ ".repeat(40),
+  // Grapheme clusters of several codepoints: variation selector, flag, ZWJ sequence, skin tone.
+  emoji: "Ship it \u{1F680} with \u2764\uFE0F from \u{1F1F8}\u{1F1EA}, \u{1F468}\u200D\u{1F469}\u200D\u{1F467} says \u{1F44D}\u{1F3FD}. ".repeat(
+    40,
+  ),
+};
+const table = `| Name | Value | Description |\n|------|-------|-------------|\n${"| foo  | 1     | First item  |\n".repeat(200)}`;
+
 const renderCallbacks = {
   heading: (children, { level }) => `<h${level}>${children}</h${level}>`,
   paragraph: children => `<p>${children}</p>`,
@@ -167,5 +179,23 @@ summary(() => {
     return remarkProcessor.processSync(large).toString();
   });
 });
+
+if (typeof Bun !== "undefined" && Bun.markdown?.ansi) {
+  summary(() => {
+    for (const [name, text] of Object.entries(paragraphs)) {
+      bench(`paragraph, ${name} (${text.length} chars) - Bun.markdown.ansi`, () => {
+        return Bun.markdown.ansi(text, { columns: 80 });
+      });
+    }
+
+    bench(`table (${table.length} chars) - Bun.markdown.ansi`, () => {
+      return Bun.markdown.ansi(table, { columns: 80 });
+    });
+
+    bench(`large (${large.length} chars) - Bun.markdown.ansi`, () => {
+      return Bun.markdown.ansi(large, { columns: 80 });
+    });
+  });
+}
 
 await run();

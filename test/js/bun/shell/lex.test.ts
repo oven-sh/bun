@@ -706,6 +706,93 @@ describe("lex shell", () => {
     expect(JSON.parse(result)).toEqual(expected);
   });
 
+  // A tab outside quotes separates words, as a space does.
+  test("tab: separates words", () => {
+    expect(JSON.parse(lex({ raw: ["echo\tfoo\t\tbar"] }))).toEqual([
+      { Text: "echo" },
+      { Delimit: {} },
+      { Text: "foo" },
+      { Delimit: {} },
+      { Text: "bar" },
+      { Delimit: {} },
+      { Eof: {} },
+    ]);
+  });
+
+  test.each([
+    ["between words", "echo\tfoo"],
+    ["at the start of a line", "if true; then\n\techo foo\nfi"],
+    ["at the end of a line", "echo foo\t\nls"],
+    ["in a run of blanks", "echo \t \tfoo"],
+    ["after an escaped newline", "echo a \\\n\tb"],
+    ["around an operator", "echo foo\t|\tcat"],
+    ["after a variable", "echo $FOO\tbar"],
+    ["after a closing quote", '"a"\tb'],
+    ["after a brace group", "{a,b}\tc"],
+    ["around a redirect", "echo foo\t>\tout.txt"],
+    ["inside [[ ]]", "[[\t-n a\t]]"],
+    ["after ]]", "[[ -n a ]]\t&& echo y"],
+    ["before a comment", "echo foo\t# comment"],
+    ["before a comment that ends a line", "echo a\t# c\n\techo b"],
+    ["in a command substitution", "echo $(echo\tfoo)"],
+    ["in a backtick command substitution", "echo `echo\tfoo`"],
+    ["in a command substitution in double quotes", 'echo "$(echo\tfoo)"'],
+    ["in a subshell", "(\techo foo\t)"],
+    ["in a script with a non-ascii character", "echo\tfoo é"],
+  ])("tab: %s lexes like a space", (_name, source) => {
+    expect(JSON.parse(lex({ raw: [source] }))).toEqual(JSON.parse(lex({ raw: [source.replaceAll("\t", " ")] })));
+  });
+
+  test("tab: lexes like a space between each two pieces of syntax", () => {
+    // prettier-ignore
+    const pieces = [
+      "a", "2", "é", "$A", '"q"', "'q'", "$(b)", "`b`", "(b)", "{a,b}", "*", "~", "=",
+      "|", "||", "&", "&&", ";", ">", "<", "2>", "[[", "]]", "#", "\n", "\\\n",
+    ];
+    const tokens = (source: string) => {
+      try {
+        return JSON.parse(lex({ raw: [source] }));
+      } catch (error) {
+        return String(error);
+      }
+    };
+    const different = pieces
+      .flatMap(left => pieces.map(right => [left, right]))
+      .filter(([left, right]) => !Bun.deepEquals(tokens(`${left}\t${right}`), tokens(`${left} ${right}`)))
+      .map(([left, right]) => `${left}\t${right}`);
+    expect(different).toEqual([]);
+  });
+
+  test.each([
+    ["in double quotes", 'echo "a\tb"', [{ Text: "echo" }, { Delimit: {} }, { DoubleQuotedText: "a\tb" }, { Eof: {} }]],
+    ["in single quotes", "echo 'a\tb'", [{ Text: "echo" }, { Delimit: {} }, { SingleQuotedText: "a\tb" }, { Eof: {} }]],
+    [
+      "after a backslash",
+      "echo a\\\tb",
+      [{ Text: "echo" }, { Delimit: {} }, { Text: "a\tb" }, { Delimit: {} }, { Eof: {} }],
+    ],
+    [
+      "in double quotes after a command substitution",
+      '"$(a)\tb"',
+      [
+        { CmdSubstBegin: {} },
+        { CmdSubstQuoted: {} },
+        { Text: "a" },
+        { Delimit: {} },
+        { CmdSubstEnd: {} },
+        { DoubleQuotedText: "\tb" },
+        { Eof: {} },
+      ],
+    ],
+    [
+      "in a script with a non-ascii character",
+      'echo "é\tb"',
+      [{ Text: "echo" }, { Delimit: {} }, { DoubleQuotedText: "é\tb" }, { Eof: {} }],
+    ],
+  ])("tab: %s is a literal character", (_name, source, expected) => {
+    expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
+  });
+
   // Where the lexer puts `Delimit` when a word's last part is not plain text
   // (a variable, a closing quote, a brace group), or when the word is split
   // into several tokens. Whitespace and operators delimit such a word; `;`

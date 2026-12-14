@@ -90,6 +90,29 @@ export const cases: Record<string, () => unknown> = {
     assert.deepEqual(await Promise.all(answers), [84, 84, 84]);
   },
 
+  "a thread stays for the WebAssembly that it streams"() {
+    // (module (import "e" "m" (memory 1)) (func))
+    const bytes = Buffer.from("0061736d010000000104016000000208010165016d020001030201000a040102000b", "hex");
+    const instantiate = (body: BodyInit) =>
+      WebAssembly.instantiateStreaming(new Response(body, { headers: { "content-type": "application/wasm" } }), {
+        e: { m: new WebAssembly.Memory({ initial: 1 }) },
+      });
+    const outcomeAtEnd = (body: () => BodyInit) =>
+      Bun.peek(
+        new Thread(() =>
+          instantiate(body()).then(
+            () => "ok",
+            error => error.name,
+          ),
+        ).join(),
+      );
+    const failing = () => new ReadableStream({ pull: controller => controller.error(new RangeError()) });
+    for (let round = 0; round < 20; round++) {
+      const outcomes = [() => bytes, () => bytes.subarray(0, -1), failing].map(outcomeAtEnd);
+      assert.deepEqual(outcomes, ["ok", "CompileError", "RangeError"]);
+    }
+  },
+
   "ffi: a callback runs on the thread that calls into C"() {
     const { qsort } = dlopen(process.env.LIBC!, { qsort: { args: ["ptr", "usize", "usize", "function"] } }).symbols;
     const direction = new ThreadLocal<number>();

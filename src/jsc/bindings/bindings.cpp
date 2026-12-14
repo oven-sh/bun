@@ -3833,7 +3833,7 @@ CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 
 // Returns the WebAssembly.Memory that `v` is a view of and sets `out_offset` to where `v` starts in it.
 // Returns empty if `v` isn't a view of a non-shared memory or that memory was collected.
-// A fixed-length buffer doesn't point to its memory, so this checks every live one.
+// Without threads a fixed-length buffer doesn't point to its memory, so this checks every live one.
 CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v, size_t* out_offset)
 {
 #if ENABLE(WEBASSEMBLY)
@@ -3843,6 +3843,17 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v,
         return {};
     auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value);
     *out_offset = view ? view->byteOffset() : 0;
+
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        JSC::SharedStateReadLocker locker { buf->threadLock() };
+        auto* wrapper = buf->m_wrapper.get();
+        auto* memory = wrapper ? wrapper->associatedWasmMemoryWrapper() : nullptr;
+        if (!memory || buf->isDetached())
+            return {};
+        if (&memory->owningVM() != &memory->vm())
+            memory->memory().willBeUsedByAnotherThread();
+        return JSC::JSValue::encode(memory);
+    }
 
     auto* space = value.asCell()->vm().heap.webAssemblyMemorySpace<JSC::SubspaceAccess::OnMainThread>();
     JSC::JSWebAssemblyMemory* found = nullptr;

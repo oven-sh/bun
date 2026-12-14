@@ -1,10 +1,11 @@
 #[cfg(test)]
 mod named_value_tests;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::ModuleRef;
 use super::bindings::{ExportBinding, ExportLookup, ImportBinding, SiteAnswer};
+use super::classes_passed_to_mixins::ClassesPassedToMixins;
 use super::commonjs_exports::ForwardedName;
 use super::graph::ModuleGraph;
 use super::interop::{ImportPhase, RequireResult};
@@ -41,6 +42,7 @@ pub struct LinkedProject<'a, 's> {
     pub library: Option<&'a Library<'a, 's>>,
     pub known_helpers: Option<&'a KnownHelpers>,
     pub may_replace_evaluators: bool,
+    pub classes_passed_to_mixins: Option<&'a ClassesPassedToMixins>,
 }
 
 pub struct Library<'a, 's> {
@@ -261,6 +263,15 @@ impl NamedValues for LinkedProject<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    fn find_class_passed_to_mixin(
+        &self,
+        mixin: FunctionRef,
+        index: u32,
+    ) -> Option<ClassDeclaration> {
+        self.classes_passed_to_mixins?
+            .only_class_passed(mixin, index)
     }
 
     fn find_library_export(&self, specifier: Atom, name: Atom) -> Option<ClassDeclaration> {

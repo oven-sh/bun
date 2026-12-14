@@ -1105,6 +1105,7 @@ pub struct Files<'s> {
     alias_symbol_links: ByNodeIndirect<Sym, AliasSymbolLinks, Frozen, &'s Session>,
     /// For `module_links` of a symbol that isn't a module.
     no_module_links: ModuleSymbolLinks<'s>,
+    files_referred_to_beside_imports: OnceLock<FxHashMap<FileId, Vec<FileId>>>,
     pub atoms: Interner<'s>,
     ambient_modules: ArenaHashMap<'s, Atom, Sym>,
     /// Keyed by the declared name, what `declare module "a.svg"` in a module creates from `declare module "*.svg"`.
@@ -8237,6 +8238,7 @@ impl<'s> Files<'s> {
             alias_symbol_links: ByNodeIndirect::new_in(&symbols, session),
             phase: Phase::Loaded,
             no_module_links: ModuleSymbolLinks::empty_in(arena),
+            files_referred_to_beside_imports: OnceLock::new(),
             has_symbols_to_combine: AtomicBool::new(false),
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],

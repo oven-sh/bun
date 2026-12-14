@@ -24,7 +24,8 @@ use crate::lower::{
     LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
 };
 use crate::modules::{
-    ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph, ModuleKind, ModuleRef,
+    ClassesPassedToMixins, ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph,
+    ModuleKind, ModuleRef,
 };
 use crate::report::{self, Links, ModuleOrigin, Outline};
 use crate::statistics::{Stage, StatisticId, instructions_of_all_threads, logs_stages};
@@ -1186,6 +1187,7 @@ impl Build<'_> {
                 library: None,
                 known_helpers: None,
                 may_replace_evaluators: false,
+                classes_passed_to_mixins: None,
             },
             sources: &loaded.project(ProjectId::Runtime).sources,
         };
@@ -1200,6 +1202,14 @@ impl Build<'_> {
             },
             known_helpers: Some(&bound_project.known_helpers),
             may_replace_evaluators,
+            classes_passed_to_mixins: None,
+        };
+        let mut classes_passed_to_mixins =
+            ClassesPassedToMixins::find(&linked_project, &self.parallel_runner());
+        files.refer_to_files_beside_imports(classes_passed_to_mixins.take_files_referred_to());
+        let linked_project = LinkedProject {
+            classes_passed_to_mixins: Some(&classes_passed_to_mixins),
+            ..linked_project
         };
         let unreached_files: &[FileId] = match project {
             ProjectId::Application => &[],

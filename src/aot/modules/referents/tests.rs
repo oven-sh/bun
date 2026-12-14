@@ -14,17 +14,20 @@ type Referent = StaticReferent<BuiltinId, ModuleRef>;
 const UNLINKED_IMPORT: Referent = StaticReferent::Unknown(UnknownReferent::UnlinkedImport);
 const CLASS_FILE: (&str, &str) = ("a.js", "export class A {}\n");
 
-pub(super) struct BoundProgram<'a, 'i, 's> {
-    pub(super) graph: &'a ModuleGraph,
-    pub(super) input: &'a BindInput<'i, 's>,
+pub(in crate::modules) struct BoundProgram<'a, 'i, 's> {
+    pub(in crate::modules) graph: &'a ModuleGraph,
+    pub(in crate::modules) input: &'a BindInput<'i, 's>,
 }
 
-pub(super) fn with_program(files: &[(&str, &str)], check: impl FnOnce(&BoundProgram<'_, '_, '_>)) {
+pub(in crate::modules) fn with_program(
+    files: &[(&str, &str)],
+    check: impl FnOnce(&BoundProgram<'_, '_, '_>),
+) {
     with_graph(files, |graph, input| check(&BoundProgram { graph, input }));
 }
 
 impl<'s> BoundProgram<'_, '_, 's> {
-    pub(super) fn project(&self) -> LinkedProject<'_, 's> {
+    pub(in crate::modules) fn project(&self) -> LinkedProject<'_, 's> {
         LinkedProject {
             files: self.input.files,
             graph: self.graph,
@@ -33,6 +36,7 @@ impl<'s> BoundProgram<'_, '_, 's> {
             library: None,
             known_helpers: None,
             may_replace_evaluators: false,
+            classes_passed_to_mixins: None,
         }
     }
 

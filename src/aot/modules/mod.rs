@@ -1,4 +1,5 @@
 mod bindings;
+mod classes_passed_to_mixins;
 mod commonjs_exports;
 mod deferred_exports;
 mod evicted;
@@ -45,6 +46,7 @@ pub use bindings::{
     StarExport, SyntheticExport, SyntheticExportId,
 };
 pub use bun_core::strings::order_utf16 as compare_code_units;
+pub use classes_passed_to_mixins::ClassesPassedToMixins;
 pub use commonjs_exports::CommonJsExports;
 pub(crate) use commonjs_exports::{
     find_arguments_of_assign, find_literal_exported_under_name, find_parts_of_object,

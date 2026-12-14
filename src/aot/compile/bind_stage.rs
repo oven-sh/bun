@@ -1922,6 +1922,7 @@ impl Build<'_> {
                             view.files(),
                             loaded.can_load_code_at_run_time(),
                         ),
+                        classes_passed_to_mixins: None,
                     };
                     for &(file, place) in &reached.places_that_hand_module_cache_on {
                         if !hands_module_cache_to_code_out_of_sight(&linked, file, place) {

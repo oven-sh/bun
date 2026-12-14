@@ -8740,6 +8740,20 @@ export {};
         `console.log(sum, Object.keys(o).length);\n`,
     }),
   },
+  {
+    // Each call beside a class that extends a parameter was looked up by walking all the calls in front of it in its chain: 8,000 calls in chains of 1,000 took 16.4 G instructions, and those of 5 took 0.9.
+    name: "chains of calls, beside a class that extends a parameter",
+    counted: "calls in each of 60 chains",
+    size: 100,
+    entry: "main.js",
+    write: size => ({
+      "mixin.js": `export const mixin = Base => class extends Base { own() { return 1; } };\n`,
+      "main.js":
+        `import { mixin } from "./mixin.js";\nclass Base { add(value) { this.sum = (this.sum | 0) + (value === Base ? 1 : 0); return this; } }\nconst made = new (mixin(Base))();\n` +
+        lines(60, () => `made${".add(Base)".repeat(size)};`) +
+        `console.log(made.sum, made.own());\n`,
+    }),
+  },
 ];
 
 if (import.meta.main) {

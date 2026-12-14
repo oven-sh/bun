@@ -216,6 +216,36 @@ describe("bundler", () => {
     },
     run: { stdout: "string true 5 true\nstring true -1 true", stderr: "" },
   });
+  // A source phase import that stays external is linked when the executable starts: the file is beside it, not in it.
+  for (const bytecode of [false, true]) {
+    itBundled(`compile/SourcePhaseImportExternal${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      external: ["./add.wasm"],
+      files: {
+        "/entry.mjs": /* js */ `
+          import source mod from "./add.wasm";
+          import { again } from "./lib.mjs";
+          export { mod };
+          console.log(mod instanceof WebAssembly.Module, (await import.source("./add.wasm")) === mod, again === mod);
+        `,
+        "/lib.mjs": /* js */ `
+          import source again from "./add.wasm";
+          export { again };
+        `,
+      },
+      runtimeFiles: {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "/add.wasm": Buffer.from([
+          0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+          0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+          0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ]),
+      },
+      run: { stdout: "true true true", stderr: "", setCwd: true },
+    });
+  }
   // --bytecode selects cjs output. A wrapped CommonJS file that starts with "use strict"
   // keeps the directive in its wrapper, so the embedded bytecode runs it as strict code.
   itBundled("compile/BytecodeKeepsUseStrictOfWrappedCommonJS", {

@@ -299,12 +299,9 @@ impl Stringifier {
             return Err(StringifyError::StackOverflow);
         }
 
-        if value.is_boolean() {
-            self.builder.append_latin1(if value.as_boolean() {
-                b"true"
-            } else {
-                b"false"
-            });
+        if let Some(boolean) = value.get_boolean() {
+            self.builder
+                .append_latin1(if boolean { b"true" } else { b"false" });
             return Ok(());
         }
 
@@ -435,8 +432,8 @@ impl Stringifier {
     }
 
     fn append_number(&mut self, value: JSValue) {
-        if value.is_int32() {
-            self.builder.append_int(value.as_int32());
+        if let Some(int) = value.get_int32() {
+            self.builder.append_int(int);
             return;
         }
         let num = value.as_number();

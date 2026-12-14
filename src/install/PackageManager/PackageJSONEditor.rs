@@ -960,17 +960,14 @@ pub(crate) fn edit(
     let update_to_latest = manager.subcommand == Subcommand::Update
         && manager.options.do_.contains(Do::UPDATE_TO_LATEST);
     if update_to_latest && options.before_install {
-        if let Some(request) = updates.iter().find(|request| {
-            !request
-                .version
-                .literal
-                .slice(request.version_buf())
-                .is_empty()
-        }) {
+        if let Some(request) = updates
+            .iter()
+            .find(|request| !request.literal(&manager.lockfile).is_empty())
+        {
             Output::err_generic(
                 "--latest cannot be combined with a version: {}\n",
                 (bun_core::fmt::for_terminal(bstr::BStr::new(
-                    request.version_buf(),
+                    request.version_buf(&manager.lockfile),
                 )),),
             );
             Global::crash();
@@ -981,6 +978,7 @@ pub(crate) fn edit(
 
     // `arena` is a disjoint-field borrow held across the `&mut manager.updating_packages` accesses below.
     let arena = &manager.ast_arena;
+    let lockfile = &*manager.lockfile;
 
     let mut remaining = updates.len();
     let mut replacing: usize = 0;
@@ -1013,12 +1011,16 @@ pub(crate) fn edit(
                 // `"<spec>": "<spec>"` has a name now, which the file may declare already.
                 let resolved_name = if fold_positionals
                     && !request.is_aliased()
-                    && string_entry(current_package_json, dependency_list, request.get_name())
-                        .is_some()
+                    && string_entry(
+                        current_package_json,
+                        dependency_list,
+                        request.get_name(lockfile),
+                    )
+                    .is_some()
                 {
                     request
-                        .get_name_in_lockfile(&manager.lockfile)
-                        .filter(|name| !name.is_empty() && *name != request.get_name())
+                        .get_name_in_lockfile(lockfile)
+                        .filter(|name| !name.is_empty() && *name != request.get_name(lockfile))
                         .map(|name| arena_dup(arena, name))
                 } else {
                     None
@@ -1054,7 +1056,11 @@ pub(crate) fn edit(
                         }
                     }
                     if let Some(slot) = slot {
-                        remove_entry(current_package_json, dependency_list, request.get_name());
+                        remove_entry(
+                            current_package_json,
+                            dependency_list,
+                            request.get_name(lockfile),
+                        );
                         request.e_string = Some(slot);
                         remaining -= 1;
                         changed = true;
@@ -1066,7 +1072,7 @@ pub(crate) fn edit(
                 'dependency_group: for list in lists.map(|g| g.prop) {
                     if let Some(query) = current_package_json.as_property(list) {
                         if let Some(declared) = query.expr.data.e_object() {
-                            let name = request.get_name();
+                            let name = request.get_name(lockfile);
 
                             if let Some(value) = query.expr.as_property(name) {
                                 if let Some(e_string) = value.expr.data.e_string() {
@@ -1175,10 +1181,7 @@ pub(crate) fn edit(
                                 {
                                     for item in declared.properties.slice() {
                                         if let Some(v) = &item.value {
-                                            let url = request
-                                                .version
-                                                .literal
-                                                .slice(request.version_buf());
+                                            let url = request.literal(lockfile);
                                             if let bun_ast::ExprData::EString(s) = &v.data {
                                                 if s.eql_bytes(url) {
                                                     request.e_string = Some(*s);
@@ -1237,7 +1240,7 @@ pub(crate) fn edit(
             let mut k: usize = 0;
             while k < new_dependencies.len() {
                 if let Some(key) = &new_dependencies[k].key {
-                    let name = request.get_name();
+                    let name = request.get_name(lockfile);
                     if !key
                         .data
                         .e_string()
@@ -1259,10 +1262,7 @@ pub(crate) fn edit(
 
                 new_dependencies[k].key = Some(Expr::allocate(
                     arena,
-                    E::EString::init(arena_dup(
-                        arena,
-                        request.get_resolved_name(&manager.lockfile),
-                    )),
+                    E::EString::init(arena_dup(arena, request.get_resolved_name(lockfile))),
                     bun_ast::Loc::EMPTY,
                 ));
 
@@ -1293,7 +1293,7 @@ pub(crate) fn edit(
             // with a different literal (e.g. a new commit hash), that stale entry is
             // still present, so drop it or the file ends up with a duplicate key.
             if !request.is_aliased() && k < new_dependencies.len() {
-                let resolved_name = request.get_resolved_name(&manager.lockfile);
+                let resolved_name = request.get_resolved_name(lockfile);
                 let mut j = new_dependencies.len();
                 while j > 0 {
                     j -= 1;
@@ -1389,7 +1389,7 @@ pub(crate) fn edit(
                 let existing: Option<&[u8]> = (manager.subcommand == Subcommand::Update
                     && !e_string.is_blank())
                 .then(|| e_string.data.slice());
-                let requested: &[u8] = request.version.literal.slice(request.version_buf());
+                let requested: &[u8] = request.literal(lockfile);
                 // A bare `bun update <name>` parses as an empty dist-tag; `<name>@<tag>` is an explicit request.
                 let explicit_dist_tag =
                     request.version.tag() == dependency::Tag::DistTag && !requested.is_empty();
@@ -1416,7 +1416,7 @@ pub(crate) fn edit(
             }
             let new_literal: &[u8] = match resolutions[request.package_id as usize].tag {
                 resolution::Tag::Npm => 'npm: {
-                    let installed = request.version.literal.slice(request.version_buf());
+                    let installed = request.literal(lockfile);
                     let resolved = resolutions[request.package_id as usize].npm().version;
                     let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
                     // `bun update <name>` keeps a dist-tag literal as written unless --latest, like the bare path.
@@ -1500,7 +1500,7 @@ pub(crate) fn edit(
                     _ if split_npm_alias(e_string.data.slice()).is_some() => e_string.data.slice(),
                     _ => b"workspace:*",
                 },
-                _ => arena_dup(arena, request.version.literal.slice(request.version_buf())),
+                _ => arena_dup(arena, request.literal(lockfile)),
             };
             if e_string.data.slice() != new_literal {
                 changed = true;
@@ -1510,7 +1510,7 @@ pub(crate) fn edit(
     }
     if move_to_target && dependency_list == DependencyGroup::PEER.prop {
         for request in updates.iter() {
-            let name = request.get_resolved_name(&manager.lockfile);
+            let name = request.get_resolved_name(lockfile);
             also_declared.extend(
                 string_entry(current_package_json, dependency_list, name).zip(string_entry(
                     current_package_json,
@@ -1525,7 +1525,7 @@ pub(crate) fn edit(
     if !move_to_target && manager.subcommand == Subcommand::Add {
         let features = manager.options.local_package_features;
         for request in updates.iter() {
-            let name = request.get_resolved_name(&manager.lockfile);
+            let name = request.get_resolved_name(lockfile);
             let groups = [
                 (DependencyGroup::DEPENDENCIES, true),
                 (DependencyGroup::DEV, features.dev_dependencies),

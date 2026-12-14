@@ -66,14 +66,14 @@ impl HotReloadEvent {
 
                     while let Some(index) = it {
                         let dep = &dev.directory_watchers.dependencies[index as usize];
-                        let source_file_path = dep.source_file_path;
+                        let source_file_path = dev.graphs.abs_path(dep.source_file);
                         it = dep.next;
 
                         let resolved = dev
                             .server_transpiler
                             .resolver
                             .resolve(
-                                bun_paths::dirname_or_root(source_file_path.slice()),
+                                bun_paths::dirname_or_root(source_file_path),
                                 &dep.specifier,
                                 // Like an import statement, but it takes a path.
                                 bun_ast::ImportKind::EntryPointBuild,
@@ -86,7 +86,7 @@ impl HotReloadEvent {
                             // cached, anyways.
                             // Note: inlined `append_file` body for disjoint borrow
                             // (`self.dirs.keys()` is held immutably across this loop).
-                            self.files.insert(source_file_path.slice(), ());
+                            self.files.insert(source_file_path, ());
                             dev.directory_watchers.free_dependency_index(index);
                         } else {
                             // rebuild a new linked list for unaffected files

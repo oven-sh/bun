@@ -243,8 +243,8 @@ impl<'a> New<'_, 'a> {
         value: JsLocal<'a>,
     ) -> JsResult<()> {
         let raw = value.to_js();
-        if (raw.is_int32() && self.try_put_int32(index, raw.as_int32()))
-            || (raw.is_double() && self.try_put_double(index, raw.as_double()))
+        if (raw.get_int32()).is_some_and(|it| self.try_put_int32(index, it))
+            || (raw.get_double()).is_some_and(|it| self.try_put_double(index, it))
         {
             return Ok(());
         }

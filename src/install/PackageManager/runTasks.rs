@@ -1269,7 +1269,7 @@ pub fn flush_dependency_queue(this: &mut PackageManager) {
 }
 
 pub fn schedule_tasks(manager: &mut PackageManager) -> usize {
-    let count = manager.task_batch.len
+    let count = manager.task_batch.len()
         + manager.network_resolve_batch.len()
         + manager.network_tarball_batch.len();
 

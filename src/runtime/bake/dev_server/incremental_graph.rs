@@ -32,15 +32,10 @@ pub(crate) type FileIndex<const SIDE: bake::Side> = bun_core::GenericIndex<u32, 
 pub(crate) type ServerFileIndex = FileIndex<{ bake::Side::Server }>;
 pub(crate) type ClientFileIndex = FileIndex<{ bake::Side::Client }>;
 
-/// Return shape for `IncrementalGraph::insert_empty`.
-pub(crate) struct InsertEmptyResult<const SIDE: bake::Side> {
-    pub(crate) index: FileIndex<SIDE>,
-    /// Borrow of the interned key in `bundled_files`. The key `Box<[u8]>` lives
-    /// until `disconnect_and_delete_client_file` frees it, and
-    /// `remove_dependencies_for_file` is called first — so every holder
-    /// outlives no read past that point (`RawSlice` invariant). Callers compare
-    /// it by pointer identity.
-    pub(crate) key: bun_ptr::RawSlice<u8>,
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum AnyFileIndex {
+    Client(ClientFileIndex),
+    Server(ServerFileIndex),
 }
 
 /// `bun.GenericIndex(u32, Edge)`.
@@ -327,6 +322,15 @@ pub(crate) struct Graphs {
     pub(crate) bundling_failures: ArrayHashMap<serialized_failure::OwnerPacked, SerializedFailure>,
 }
 
+impl Graphs {
+    pub(crate) fn abs_path(&self, file: AnyFileIndex) -> &[u8] {
+        match file {
+            AnyFileIndex::Client(index) => &self.client.bundled_files.keys()[index.get() as usize],
+            AnyFileIndex::Server(index) => &self.server.bundled_files.keys()[index.get() as usize],
+        }
+    }
+}
+
 impl AsMut<IncrementalGraph<{ Side::Client }>> for Graphs {
     fn as_mut(&mut self) -> &mut IncrementalGraph<{ Side::Client }> {
         &mut self.client
@@ -505,12 +509,10 @@ impl DevServer {
             graph.free_edge(edge_index);
         }
 
-        // DirectoryWatchStore.Dep.source_file_path borrows this key; remove
-        // any such dependencies before freeing it so they do not dangle.
         self.remove_dependencies_for_file(file_index);
 
         // Free the key string and tombstone the slot. Cannot swap-remove since
-        // FrameworkRouter / SerializedFailure hold FileIndices into this graph.
+        // FrameworkRouter / SerializedFailure / DirectoryWatchStore hold FileIndices into this graph.
         // Tombstoned slots are not reused; a free-list is a pending idea.
         let graph = &mut self.graphs.client;
         graph.bundled_files.keys_mut()[file_index.get() as usize] = Box::default();
@@ -988,7 +990,7 @@ impl Graphs {
                 if let Some(i) = ctx.get_cached_index(SIDE, ir_source_index).unwrap::<SIDE>() {
                     break 'brk i;
                 } else if mode == EdgeAttachmentMode::Css {
-                    let index = self.as_mut().insert_empty(key, kind)?.index;
+                    let index = self.as_mut().insert_empty(key, kind)?;
                     ctx.gts.resize(SIDE, index.get() as usize + 1)?;
                     if kind == FileKind::Css {
                         self.receive_css_child(index);
@@ -1009,6 +1011,14 @@ impl Graphs {
 
         let graph = self.as_mut();
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
+
+        // Only a root is bundled again with the files that `@import` it, and can be linked then.
+        if ir_flags.contains(bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET) {
+            let file = &graph.bundled_files.values()[imported_file_index.get() as usize];
+            if !(file.failed && matches!(file.content, Content::CssRoot(_))) {
+                return Ok(EdgeAttachmentResult::Continue);
+            }
+        }
 
         let gop = quick_lookup.get_or_put(imported_file_index)?;
         if gop.found_existing {
@@ -1419,7 +1429,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         &mut self,
         abs_path: &[u8],
         kind: FileKind,
-    ) -> Result<InsertEmptyResult<SIDE>, bun_alloc::AllocError> {
+    ) -> Result<FileIndex<SIDE>, bun_alloc::AllocError> {
         let entry = self.bundled_files.entry_ref(abs_path);
         let idx = entry.index();
         if let MapEntry::Vacant(entry) = entry {
@@ -1443,10 +1453,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             self.ensure_stale_bit_capacity(true)?;
             self.stale_files.set(idx);
         }
-        Ok(InsertEmptyResult {
-            index: FileIndex::init(idx as u32),
-            key: bun_ptr::RawSlice::new(&self.bundled_files.keys()[idx]),
-        })
+        Ok(FileIndex::init(idx as u32))
     }
 
     /// `IncrementalGraph(.server).insertCssFileOnServer` (spec :1390).

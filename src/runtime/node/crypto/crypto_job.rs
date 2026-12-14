@@ -93,7 +93,6 @@ impl<T: CryptoJob> DynJob for JobState<T> {
 
 struct BoxedJob(Box<dyn DynJob>);
 
-#[derive(bun_jsc::JsAffine)]
 struct CryptoJobJs {
     callback: Strong,
     /// The caller's global object, which may not be the thread's default one.

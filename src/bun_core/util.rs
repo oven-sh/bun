@@ -632,6 +632,11 @@ type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
 
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fd(pub FdBacking);

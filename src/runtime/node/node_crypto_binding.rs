@@ -83,7 +83,6 @@ enum RandomFillJob {
     },
 }
 
-#[derive(bun_jsc::JsAffine)]
 struct RandomFillJs {
     callback: Strong,
     /// The caller's global object, which may not be the thread's default one.

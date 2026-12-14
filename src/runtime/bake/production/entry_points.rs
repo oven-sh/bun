@@ -56,7 +56,7 @@ impl router::InsertionHandler for RouteScan<'_> {
             BStr::new(
                 bun_paths::Path::relative(
                     &self.entry_points.root,
-                    self.entry_points.files.keys()[other_id.get() as usize].abs_path()
+                    &self.entry_points.files.keys()[other_id.get() as usize].abs_path
                 )
                 .as_bytes()
             )

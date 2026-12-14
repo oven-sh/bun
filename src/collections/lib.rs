@@ -149,8 +149,6 @@ pub use string_map::StringMap;
 // (PORTING.md groups it under Collections; the impl lives in src/ptr/).
 pub use bun_ptr::tagged_pointer::{TaggedPtr, TaggedPtrUnion};
 
-pub use bun_ptr::RawSlice;
-
 // ──────────────────────────────────────────────────────────────────────────
 // SmallList
 //

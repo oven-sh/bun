@@ -1700,7 +1700,7 @@ impl PipelineTask {
                         promise.settle(global, JSValue::create_buffer(global, out))?
                     }
                     Deliver::Blob => {
-                        let blob = Blob::init(out, global);
+                        let blob = Blob::init(out);
                         blob.content_type
                             .set(crate::webcore::blob::BlobContentType::Static(
                                 format.mime().as_bytes(),

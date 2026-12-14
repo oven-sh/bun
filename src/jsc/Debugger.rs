@@ -444,7 +444,6 @@ impl Debugger {
         }
         drop(has_thread);
         scopeguard::ScopeGuard::into_inner(clear_on_error);
-        this.event_loop().ensure_waker();
 
         if dbg.wait_for_connection.get() != Wait::Off {
             dbg.poll_ref.ref_(js_vm_ctx());
@@ -485,7 +484,6 @@ impl Debugger {
         };
         let vm = VirtualMachine::init(log, options)
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
-        vm.event_loop().ensure_waker();
 
         vm.run_with_api_lock(|| Debugger::start(init))
     }

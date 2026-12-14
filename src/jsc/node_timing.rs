@@ -111,8 +111,13 @@ impl VirtualMachine {
     /// The first time counts.
     pub(crate) fn reach_milestone(&self, milestone: Milestone) {
         if !self.node_timing.is_reached(milestone) {
-            self.node_timing.milestones[milestone as usize]
-                .set(self.origin_timer.elapsed().as_nanos() as i64);
+            self.reach_milestone_at(milestone, self.origin_timer.elapsed());
+        }
+    }
+
+    pub(crate) fn reach_milestone_at(&self, milestone: Milestone, at: core::time::Duration) {
+        if !self.node_timing.is_reached(milestone) {
+            self.node_timing.milestones[milestone as usize].set(at.as_nanos() as i64);
         }
     }
 

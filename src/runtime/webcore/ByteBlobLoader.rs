@@ -2,7 +2,7 @@ use core::cell::Cell;
 
 use bun_collections::VecExt;
 use bun_core::LosslessFrom;
-use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult};
+use bun_jsc::{JSValue, JsCell, JsResult};
 use bun_ptr::RefPtr;
 
 use crate::webcore::blob::store::StoreExt as _;
@@ -118,7 +118,7 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         cx: &bun_jsc::JsThread<'_>,
         action: streams::BufferActionTag,
     ) -> JsResult<JSValue> {
-        if let Some(mut blob) = self.to_any_blob(cx.global()) {
+        if let Some(mut blob) = self.to_any_blob() {
             return blob.to_promise(cx, action);
         }
 
@@ -164,7 +164,6 @@ impl ByteBlobLoader {
         let Some(store) = self.store.get() else {
             return &[];
         };
-        let view = store.shared_view();
         let offset = self.offset.get();
         let mut remain = self.remain.get();
         if self.splits_at_parts
@@ -173,11 +172,10 @@ impl ByteBlobLoader {
         {
             remain = remain.min(end - offset);
         }
-        let view = &view[(offset as usize).min(view.len())..];
-        &view[..view.len().min(remain as usize)]
+        store.view(offset, remain)
     }
 
-    pub(crate) fn to_any_blob(self: &Source, global: &JSGlobalObject) -> Option<blob::Any> {
+    pub(crate) fn to_any_blob(self: &Source) -> Option<blob::Any> {
         // Take ownership via detach_store() up front.
         let mut store = self.detach_store()?;
         if self.offset.get() == 0
@@ -190,7 +188,7 @@ impl ByteBlobLoader {
             }
         }
 
-        let blob = Blob::init_with_store(store, global);
+        let blob = Blob::init_with_store(store);
         blob.offset.set(self.offset.get());
         blob.size.set(self.remain.get());
 

@@ -1392,7 +1392,7 @@ fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JS
         let file: &GraphFile = &unsorted_files[*index as usize];
         // `file_blob` keeps the embedded path (minus the `/$bunfs/root/` prefix)
         // as the blob name, preserving any subdirectory from the asset template.
-        let blob = crate::api::standalone_graph_jsc::file_blob(file, global_this);
+        let blob = crate::api::standalone_graph_jsc::file_blob(file);
         array.put_index(global_this, i as u32, blob.into_js(global_this))?;
     }
 
@@ -1972,7 +1972,7 @@ mod stdio_stores {
             s.get_or_insert_with(|| build_store(fd_number, is_atty))
                 .clone()
         });
-        Blob::init_with_store(store, global_this).into_js(global_this)
+        Blob::init_with_store(store).into_js(global_this)
     }
 
     pub(super) fn stdin(global_this: &JSGlobalObject) -> JSValue {

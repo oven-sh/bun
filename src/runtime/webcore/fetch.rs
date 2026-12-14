@@ -171,7 +171,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
         global_this,
     )?;
 
-    let blob = Blob::init(body, global_this);
+    let blob = Blob::init(body);
     // `Blob.type` is lowercase.
     blob.content_type
         .set(BlobContentType::owned(mime_type.to_ascii_lowercase()));
@@ -1043,7 +1043,7 @@ fn fetch_impl(
             // Support blob: urls
             if url_type == URLType::Blob {
                 if let Some(blob) =
-                    ObjectURLRegistry::singleton().resolve_and_dupe(url_path_decoded, global_this)
+                    ObjectURLRegistry::singleton().resolve_and_dupe(url_path_decoded)
                 {
                     url_string = BunString::create_format(format_args!(
                         "blob:{}",

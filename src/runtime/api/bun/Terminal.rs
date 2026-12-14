@@ -23,9 +23,7 @@ use bun_io::{
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, MarkedArrayBuffer, SysErrorJsc,
-};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, SysErrorJsc};
 use bun_ptr::OptionCellExt as _;
 #[cfg(unix)]
 use bun_sys::Fd;
@@ -1428,13 +1426,10 @@ impl Terminal {
             return;
         }
         v.extend_from_slice(chunk);
-        let bytes = v.into_boxed_slice();
         // This is the pipe reader's landing frame: a buffer that cannot be
         // built (allocation failure, a terminating VM) is folded here and
         // reading goes on.
-        let data = match MarkedArrayBuffer::from_bytes(bytes, jsc::JSType::Uint8Array)
-            .to_node_buffer(global_this)
-        {
+        let data = match JSValue::create_buffer(global_this, v) {
             Ok(data) => data,
             Err(err) => {
                 crate::dispatch::fold(Err(err));

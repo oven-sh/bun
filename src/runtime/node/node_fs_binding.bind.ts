@@ -104,7 +104,7 @@ const operations: Record<string, readonly [number, number]> = {
   writev: [4, 3],
 };
 
-/** `StringOrBuffer::into_js` of bytes that the operation owns. */
+/** `StringOrBytes::fs_to_js` of bytes that the operation owns. */
 const textOrBytes = table.union(table.string, table.instance("Buffer")).fresh;
 /** As `textOrBytes`, or a Buffer over the bytes of the view under `buffer` of the options. */
 const textOrSharedBytes = table.union(table.string, table.instance("Buffer"));

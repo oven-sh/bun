@@ -224,8 +224,6 @@ where
     ) -> Result<RefPtr<Self>, BunString> {
         let vm = VirtualMachineRef::get();
 
-        debug_assert!(vm.event_loop_handle.get().is_some());
-
         let server_name_of = |config: Option<&SSLConfig>| -> Option<Box<[u8]>> {
             config
                 .and_then(SSLConfig::server_name_bytes)

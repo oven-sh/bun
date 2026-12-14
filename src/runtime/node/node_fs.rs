@@ -669,17 +669,14 @@ fn access_in_graph(
 }
 
 /// A writable copy of `contents`.
-fn embedded_file_buffer(graph: &bun_standalone_graph::Graph, contents: &[u8]) -> Buffer {
+fn embedded_file_bytes(graph: &bun_standalone_graph::Graph, contents: &[u8]) -> OwnedBytes {
     if graph.compiled_program.is_some()
         && contents.len() >= sys::private_copy::MIN_MAPPED_BYTES
         && let Some(copy) = sys::private_copy::map(contents)
     {
-        return Buffer::from_private_copy(copy);
+        return OwnedBytes::Mapped(copy);
     }
-    Buffer::from_bytes(
-        contents.to_vec().into_boxed_slice(),
-        bun_jsc::JSType::Uint8Array,
-    )
+    OwnedBytes::Heap(contents.into())
 }
 
 /// `readFile` of what `graph` holds at `path`; `None` if it holds nothing there.
@@ -692,7 +689,7 @@ fn read_file_in_graph(
     if let Some(file) = graph.find_data(path) {
         let contents: &[u8] = file.utf8_contents();
         return Some(if encoding == Encoding::Buffer {
-            Ok(ret::ReadFileWithOptions::Buffer(embedded_file_buffer(
+            Ok(ret::ReadFileWithOptions::Bytes(embedded_file_bytes(
                 graph, contents,
             )))
         } else if string_type == ReadFileStringType::Default {
@@ -938,7 +935,6 @@ fn directory_exists_at_os_path(path: &OSPathSliceZ) -> Maybe<bool> {
 }
 
 type ReadPosition = i64;
-type Buffer = super::types::Buffer;
 
 pub(crate) const DEFAULT_PERMISSION: Mode = 0o666;
 
@@ -1128,6 +1124,10 @@ mod _async_tasks {
         }
         /// Runs on the JS thread before the result reaches JS. See [`PinnedArrayBuffer::write_back`].
         fn write_back(&mut self, _bytes_read: u64) {}
+        /// JS thread. The `buffer` option of `readFile`.
+        fn destination_view(&self) -> Option<JSValue> {
+            None
+        }
         /// JS thread, for a result that [`FsReturn::continues_on_js_thread`]. The operation is dispatched again after it.
         #[inline]
         fn continue_on_js_thread(
@@ -1272,6 +1272,14 @@ mod _async_tasks {
                 destination.write_back();
             }
         }
+        fn destination_view(&self) -> Option<JSValue> {
+            match &self.extent {
+                args::ReadFileExtent::WholeInto(destination) => {
+                    destination.view.as_ref().map(|view| view.value)
+                }
+                _ => None,
+            }
+        }
         #[inline]
         fn continue_on_js_thread(
             &mut self,
@@ -1330,10 +1338,17 @@ mod _async_tasks {
         }
     }
 
-    /// Convert an async-FS result payload to a `JSValue`.
-    /// Each `ret::*` type implements this by forwarding to its inherent method.
+    /// Converts the result of an fs operation to a `JSValue`.
     pub(crate) trait FsReturn {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue>;
+        /// For a result that is made of a JS value in `args`: a result holds none, as it comes from another thread.
+        #[inline]
+        fn fs_to_js_for(self, global: &JSGlobalObject, _args: &impl FsArgument) -> JsResult<JSValue>
+        where
+            Self: Sized,
+        {
+            self.fs_to_js(global)
+        }
         /// Returns how many bytes the job wrote into the caller's buffer.
         #[inline]
         fn bytes_read(&self) -> u64 {
@@ -1381,10 +1396,40 @@ mod _async_tasks {
             Ok(crate::node::types::FdJsc::to_js(self.into_raw(), global))
         }
     }
-    impl FsReturn for StringOrBuffer<'_> {
-        #[inline]
+    impl FsReturn for StringOrBytes {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-            self.into_js(global)
+            match self {
+                Self::String(string) => bun_jsc::Utf8WithStringJsc::into_js(string, global),
+                Self::Bytes(OwnedBytes::Heap(bytes)) => {
+                    JSValue::create_buffer_from_box(global, bytes)
+                }
+                Self::Bytes(OwnedBytes::Mapped(copy)) => {
+                    JSValue::create_buffer_from_private_copy(global, copy)
+                }
+            }
+        }
+    }
+    impl FsReturn for ret::ReadFileSync {
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Self::JsBuffer(buffer) => Ok(buffer),
+                Self::Owned(result) => result.fs_to_js(global),
+            }
+        }
+        #[inline]
+        fn fs_to_js_for(
+            self,
+            global: &JSGlobalObject,
+            args: &impl FsArgument,
+        ) -> JsResult<JSValue> {
+            match self {
+                Self::Owned(result) => result.fs_to_js_for(global, args),
+                buffer => buffer.fs_to_js(global),
+            }
+        }
+        #[inline]
+        fn continues_on_js_thread(&self) -> bool {
+            matches!(self, Self::Owned(result) if result.continues_on_js_thread())
         }
     }
     impl FsReturn for StringOrUndefined {
@@ -1397,14 +1442,27 @@ mod _async_tasks {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             match self {
-                Self::Contents(contents) => contents.into_js(global),
+                Self::Contents(contents) => contents.fs_to_js(global),
                 Self::TooLarge(size) => Err(global
                     .err(
                         bun_jsc::ErrorCode::FS_FILE_TOO_LARGE,
                         format_args!("File size ({size}) is greater than 2 GiB"),
                     )
                     .throw()),
-                into_buffer => into_buffer.into_buffer_to_js(global),
+                Self::IntoBuffer { .. } | Self::NeedsDestination => {
+                    unreachable!("converted with the arguments, which have the `buffer` option")
+                }
+            }
+        }
+        #[inline]
+        fn fs_to_js_for(
+            self,
+            global: &JSGlobalObject,
+            args: &impl FsArgument,
+        ) -> JsResult<JSValue> {
+            match (&self, args.destination_view()) {
+                (Self::IntoBuffer { .. }, Some(view)) => self.into_buffer_to_js(global, view),
+                _ => self.fs_to_js(global),
             }
         }
         #[inline]
@@ -1437,7 +1495,19 @@ mod _async_tasks {
     impl FsReturn for ret::Readdir {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-            self.to_js(global)
+            self.to_js(global, None)
+        }
+        #[inline]
+        fn fs_to_js_for(
+            self,
+            global: &JSGlobalObject,
+            args: &impl FsArgument,
+        ) -> JsResult<JSValue> {
+            let root = match args.paths()[0] {
+                Some(PathLike::Buffer(buffer)) => Some(buffer.value),
+                _ => None,
+            };
+            self.to_js(global, root)
         }
     }
     impl FsReturn for StatOrNotFound {
@@ -1452,12 +1522,6 @@ mod _async_tasks {
     pub(crate) struct AsyncFSTask<R, A, const F: NodeFSFunctionEnum> {
         pub(crate) result: Maybe<R>,
         pub args: ThreadIsolated<A>,
-    }
-    // SAFETY: results are plain data / owned buffers / WTF strings built off
-    // thread for hand-off (`ret::*`); `ThreadIsolated<A>` is Send by its contract.
-    unsafe impl<R: FsReturn, A: ThreadIsolatedArg, const F: NodeFSFunctionEnum> Send
-        for AsyncFSTask<R, A, F>
-    {
     }
 
     thread_local! {
@@ -1616,8 +1680,8 @@ mod _async_tasks {
         pub(crate) tracker: AsyncTaskTracker,
     }
 
-    impl<R: FsReturn + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum> OwnedJob
-        for AsyncFSTask<R, A, F>
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+        OwnedJob for AsyncFSTask<R, A, F>
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
     {
@@ -1676,7 +1740,7 @@ mod _async_tasks {
             let completion = &js.completion;
             let converted = match result {
                 Err(err) => completion.error_to_js(global_object, &err),
-                Ok(res) => FsReturn::fs_to_js(res, global_object),
+                Ok(res) => res.fs_to_js_for(global_object, &*args),
             };
             completion.ensure_still_alive();
 
@@ -1697,7 +1761,7 @@ mod _async_tasks {
         }
     }
 
-    impl<R: FsReturn + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
         AsyncFSTask<R, A, F>
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
@@ -2415,14 +2479,12 @@ mod _async_tasks {
                 ) {
                     ResultListEntryValue::WithFileTypes(v) => match dirent_buffers {
                         None => ret::Readdir::WithFileTypes(v.into_boxed_slice()),
-                        Some(buffers) => {
-                            ret::Readdir::WithFileTypesAndBuffers(v.into(), buffers, None)
-                        }
+                        Some(buffers) => ret::Readdir::WithFileTypesAndBuffers(v.into(), buffers),
                     },
                     ResultListEntryValue::Buffers(v) => ret::Readdir::Buffers(v.into_boxed_slice()),
                     ResultListEntryValue::Files(v) => ret::Readdir::Files(v.into_boxed_slice()),
                 };
-                res.to_js(global_object)
+                res.to_js(global_object, None)
             };
             completion.ensure_still_alive();
             let _dispatch = js.tracker.dispatch(global_object);
@@ -4745,6 +4807,26 @@ impl StringOrUndefined {
     }
 }
 
+pub(crate) enum OwnedBytes {
+    Heap(Box<[u8]>),
+    Mapped(sys::private_copy::PrivateCopy),
+}
+
+pub(crate) enum StringOrBytes {
+    String(Utf8WithString),
+    Bytes(OwnedBytes),
+}
+
+impl StringOrBytes {
+    pub(crate) fn slice(&self) -> &[u8] {
+        match self {
+            Self::String(string) => string.slice(),
+            Self::Bytes(OwnedBytes::Heap(bytes)) => bytes,
+            Self::Bytes(OwnedBytes::Mapped(copy)) => copy.as_slice(),
+        }
+    }
+}
+
 /// For use in `Return`'s definitions to act as `void` while returning `null` to JavaScript
 pub(crate) struct Null;
 
@@ -4771,7 +4853,7 @@ pub(crate) mod ret {
     pub(crate) type Link = ();
     pub(crate) type Lstat = StatOrNotFound;
     pub(crate) type Mkdir = StringOrUndefined;
-    pub(crate) type Mkdtemp = StringOrBuffer<'static>;
+    pub(crate) type Mkdtemp = StringOrBytes;
     pub(crate) type Open = sys::File;
     pub(crate) type WriteFile = ();
     pub(crate) type Readv = Read;
@@ -4805,8 +4887,7 @@ pub(crate) mod ret {
 
     pub(crate) enum Readdir {
         WithFileTypes(Box<[Dirent]>),
-        /// The value is the Buffer that the arguments root, if they are still there.
-        WithFileTypesAndBuffers(Box<[Dirent]>, DirentBuffers, Option<JSValue>),
+        WithFileTypesAndBuffers(Box<[Dirent]>, DirentBuffers),
         Buffers(Box<[Box<[u8]>]>),
         Files(Box<[BunString]>),
     }
@@ -4862,7 +4943,12 @@ pub(crate) mod ret {
     }
 
     impl Readdir {
-        pub(crate) fn to_js(self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+        /// `root` is the Buffer that the path was given as, if the arguments are still there.
+        pub(crate) fn to_js(
+            self,
+            global_object: &JSGlobalObject,
+            root: Option<JSValue>,
+        ) -> JsResult<JSValue> {
             match self {
                 Readdir::WithFileTypes(items) => {
                     let array = JSValue::create_empty_array(global_object, items.len())?;
@@ -4873,15 +4959,14 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::WithFileTypesAndBuffers(items, buffers, root) => {
+                Readdir::WithFileTypesAndBuffers(items, buffers) => {
                     buffers.to_js(global_object, items, root)
                 }
                 Readdir::Buffers(items) => {
                     // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not `Uint8Array[]`.
                     let array = JSValue::create_empty_array(global_object, items.len())?;
                     for (i, item) in items.into_iter().enumerate() {
-                        let res = Buffer::from_bytes(item, bun_jsc::JSType::Uint8Array)
-                            .to_node_buffer(global_object)?;
+                        let res = JSValue::create_buffer_from_box(global_object, item)?;
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)
@@ -4894,10 +4979,9 @@ pub(crate) mod ret {
     /// What `readFile` answers to `node:fs`.
     pub(crate) enum ReadFile {
         /// Without the `buffer` option: the bytes or the text, which the operation owns.
-        Contents(StringOrBuffer<'static>),
-        /// The `buffer` option, which the arguments root: only the JS thread reads `view`.
+        Contents(StringOrBytes),
+        /// What was read into the `buffer` option.
         IntoBuffer {
-            view: JSValue,
             from_function: bool,
             filled: ReadFileFilled,
         },
@@ -4924,16 +5008,13 @@ pub(crate) mod ret {
         },
     }
 
-    impl From<StringOrBuffer<'static>> for ReadFile {
-        #[inline]
-        fn from(contents: StringOrBuffer<'static>) -> Self {
-            Self::Contents(contents)
-        }
-    }
-
     impl ReadFile {
         #[cold]
-        pub(super) fn into_buffer_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        pub(super) fn into_buffer_to_js(
+            self,
+            global: &JSGlobalObject,
+            view: JSValue,
+        ) -> JsResult<JSValue> {
             unsafe extern "C" {
                 safe fn JSBuffer__prefixOfView(
                     global: &JSGlobalObject,
@@ -4942,7 +5023,6 @@ pub(crate) mod ret {
                 ) -> JSValue;
             }
             let Self::IntoBuffer {
-                view,
                 from_function,
                 filled,
             } = self
@@ -5018,16 +5098,22 @@ pub(crate) mod ret {
                     if text.is_dead() {
                         return Err(global.throw_out_of_memory());
                     }
-                    StringOrBuffer::String(Utf8WithString::js_only(text)).into_js(global)
+                    bun_jsc::Utf8WithStringJsc::into_js(Utf8WithString::js_only(text), global)
                 }
             }
         }
     }
 
+    pub(crate) enum ReadFileSync {
+        JsBuffer(JSValue),
+        Owned(ReadFile),
+    }
+
     pub(crate) enum ReadFileWithOptions {
         String(Box<[u8]>),
         TranscodedString(BunString),
-        Buffer(Buffer),
+        Bytes(OwnedBytes),
+        JsBuffer(JSValue),
         /// `None` if the file is empty.
         NullTerminated(Option<bun_core::SensitiveCString>),
         /// Only with `limit_size_for_javascript`.
@@ -5040,10 +5126,34 @@ pub(crate) mod ret {
                 (!bytes.is_empty()).then(|| bun_core::SensitiveCString::new(bytes)),
             )
         }
+
+        pub(super) fn into_read_file(self, args: &args::ReadFile) -> Maybe<ReadFile> {
+            match self {
+                Self::TooLarge(size) => Ok(ReadFile::TooLarge(size)),
+                read => read.into_contents(args).map(ReadFile::Contents),
+            }
+        }
+
+        pub(super) fn into_contents(self, args: &args::ReadFile) -> Maybe<StringOrBytes> {
+            let str = match self {
+                Self::Bytes(bytes) => return Ok(StringOrBytes::Bytes(bytes)),
+                Self::TranscodedString(str) => str,
+                Self::String(s) if s.is_empty() => BunString::EMPTY,
+                Self::String(s) => {
+                    webcore::encoding::to_bun_string_from_owned_slice(s.into_vec(), args.encoding)
+                }
+                Self::JsBuffer(_) | Self::NullTerminated(_) | Self::TooLarge(_) => unreachable!(),
+            };
+            if str.is_dead() {
+                let err = sys::Error::from_code(E::ENOMEM, sys::Tag::read);
+                return Err(with_path_like(err, &args.path));
+            }
+            Ok(StringOrBytes::String(Utf8WithString::js_only(str)))
+        }
     }
 
-    pub(crate) type Readlink = StringOrBuffer<'static>;
-    pub(crate) type Realpath = StringOrBuffer<'static>;
+    pub(crate) type Readlink = StringOrBytes;
+    pub(crate) type Realpath = StringOrBytes;
     pub(crate) type Rename = ();
     pub(crate) type Rmdir = ();
     pub(crate) type Stat = StatOrNotFound;
@@ -5081,15 +5191,13 @@ impl Default for NodeFS {
 /// Encode a path returned by the OS (`mkdtemp`/`readlink`/`realpath`) using the
 /// caller's `encoding` option, matching Node.js: `"buffer"` yields a `Buffer`
 /// of the raw bytes, any other encoding is `Buffer.from(bytes).toString(enc)`.
-fn encode_path_result(bytes: &[u8], encoding: Encoding) -> StringOrBuffer<'static> {
+fn encode_path_result(bytes: &[u8], encoding: Encoding) -> StringOrBytes {
     match encoding {
-        Encoding::Buffer => {
-            StringOrBuffer::Buffer(Buffer::from_string(bytes).expect("unreachable"))
-        }
+        Encoding::Buffer => StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into())),
         Encoding::Utf8 => {
-            StringOrBuffer::String(Utf8WithString::js_only(BunString::clone_utf8(bytes)))
+            StringOrBytes::String(Utf8WithString::js_only(BunString::clone_utf8(bytes)))
         }
-        enc => StringOrBuffer::String(Utf8WithString::js_only(webcore::encoding::to_bun_string(
+        enc => StringOrBytes::String(Utf8WithString::js_only(webcore::encoding::to_bun_string(
             bytes, enc,
         ))),
     }
@@ -6417,13 +6525,7 @@ impl NodeFS {
             }),
             Ok(ret::Readdir::WithFileTypes(items)) => Ok(match args.dirent_buffers() {
                 None => ret::Readdir::WithFileTypes(items),
-                Some(buffers) => {
-                    let root = match &args.path {
-                        PathLike::Buffer(buffer) => Some(buffer.value),
-                        _ => None,
-                    };
-                    ret::Readdir::WithFileTypesAndBuffers(items, buffers, root)
-                }
+                Some(buffers) => ret::Readdir::WithFileTypesAndBuffers(items, buffers),
             }),
             Ok(result) => Ok(result),
         }
@@ -6944,7 +7046,8 @@ impl NodeFS {
         if let args::ReadFileExtent::WholeInto(destination) = &args.extent {
             return self.read_file_into(args, destination, flavor);
         }
-        self.read_file_as(args, flavor, ret::ReadFile::TooLarge)
+        self.read_file_with_options(args, Flavor::Async, ReadFileStringType::Default)?
+            .into_read_file(args)
     }
 
     /// `fstat` first, and no byte past the size it reports: https://github.com/nodejs/node/blob/v26.4.0/lib/fs.js#L485-L602
@@ -6995,7 +7098,6 @@ impl NodeFS {
         }
         let args::ReadFileOpened { source, size } = opened;
         let into_buffer = |filled| ret::ReadFile::IntoBuffer {
-            view: view.value,
             from_function: destination.is_from_function(),
             filled,
         };
@@ -7121,59 +7223,21 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn read_file(
-        &mut self,
-        args: &args::ReadFile,
-        flavor: Flavor,
-    ) -> Maybe<StringOrBuffer<'static>> {
+    /// Never creates a JS value, whatever the flavor.
+    pub(crate) fn read_file(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<StringOrBytes> {
         debug_assert!(!args.limit_size_for_javascript);
-        self.read_file_as(args, flavor, |_| unreachable!())
+        self.read_file_with_options(args, Flavor::Async, ReadFileStringType::Default)?
+            .into_contents(args)
     }
 
-    /// `read_file`, which makes the contents where `T` holds them: `ret::ReadFile` costs no move.
-    #[inline]
-    fn read_file_as<T: From<StringOrBuffer<'static>>>(
-        &mut self,
-        args: &args::ReadFile,
-        flavor: Flavor,
-        too_large: impl FnOnce(u64) -> T,
-    ) -> Maybe<T> {
-        let result = self.read_file_with_options(args, flavor, ReadFileStringType::Default);
-        match result {
-            Err(err) => Err(err),
-            Ok(result) => match result {
-                ret::ReadFileWithOptions::Buffer(buffer) => {
-                    Ok(StringOrBuffer::Buffer(buffer).into())
-                }
-                ret::ReadFileWithOptions::TranscodedString(str) => {
-                    if str.is_dead() {
-                        return Err(with_path_like(
-                            sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                            &args.path,
-                        ));
-                    }
-                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)).into())
-                }
-                ret::ReadFileWithOptions::String(s) => {
-                    let str = if s.is_empty() {
-                        bun_core::String::EMPTY
-                    } else {
-                        webcore::encoding::to_bun_string_from_owned_slice(
-                            s.into_vec(),
-                            args.encoding,
-                        )
-                    };
-                    if str.is_dead() {
-                        return Err(with_path_like(
-                            sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                            &args.path,
-                        ));
-                    }
-                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)).into())
-                }
-                ret::ReadFileWithOptions::TooLarge(size) => Ok(too_large(size)),
-                _ => unreachable!(),
-            },
+    fn read_file_sync(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFileSync> {
+        if let args::ReadFileExtent::WholeInto(destination) = &args.extent {
+            return (self.read_file_into(args, destination, Flavor::Sync))
+                .map(ret::ReadFileSync::Owned);
+        }
+        match self.read_file_with_options(args, Flavor::Sync, ReadFileStringType::Default)? {
+            ret::ReadFileWithOptions::JsBuffer(buffer) => Ok(ret::ReadFileSync::JsBuffer(buffer)),
+            read => read.into_read_file(args).map(ret::ReadFileSync::Owned),
         }
     }
 
@@ -7290,27 +7354,11 @@ impl NodeFS {
                                     &args.path,
                                 ));
                             };
-                            array_buffer.ensure_still_alive();
-                            return match array_buffer.as_array_buffer(global) {
-                                Some(buffer) => Ok(ret::ReadFileWithOptions::Buffer(
-                                    bun_jsc::MarkedArrayBuffer {
-                                        buffer,
-                                        backing: bun_jsc::array_buffer::Backing::Borrowed,
-                                    },
-                                )),
-                                // This case shouldn't really happen.
-                                None => Err(with_path_like(
-                                    sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                                    &args.path,
-                                )),
-                            };
+                            return Ok(ret::ReadFileWithOptions::JsBuffer(array_buffer));
                         }
                     }
-                    Ok(ret::ReadFileWithOptions::Buffer(Buffer::from_bytes(
-                        temporary_read_buffer_before_stat_call
-                            .to_vec()
-                            .into_boxed_slice(),
-                        bun_jsc::JSType::Uint8Array,
+                    Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                        temporary_read_buffer_before_stat_call.into(),
                     )))
                 }
                 _ => {
@@ -7436,7 +7484,9 @@ impl NodeFS {
         if buf.is_empty() {
             drop(buf);
             return match args.encoding {
-                Encoding::Buffer => Ok(ret::ReadFileWithOptions::Buffer(Buffer::EMPTY)),
+                Encoding::Buffer => Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                    Box::default(),
+                ))),
                 _ => {
                     if string_type == ReadFileStringType::Default {
                         Ok(ret::ReadFileWithOptions::String(Box::<[u8]>::default()))
@@ -7448,9 +7498,8 @@ impl NodeFS {
         }
 
         match args.encoding {
-            Encoding::Buffer => Ok(ret::ReadFileWithOptions::Buffer(Buffer::from_bytes(
+            Encoding::Buffer => Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
                 buf.into_boxed_slice(),
-                bun_jsc::JSType::Uint8Array,
             ))),
             _ => {
                 if string_type == ReadFileStringType::Default {
@@ -7616,7 +7665,7 @@ impl NodeFS {
         if args.encoding == Encoding::Utf8 {
             if let PathLike::String(s) = &args.path {
                 if strings::eql_long(s.slice(), link_path) {
-                    return Ok(StringOrBuffer::String(s.clone()));
+                    return Ok(StringOrBytes::String(s.clone()));
                 }
             }
         }
@@ -7679,7 +7728,7 @@ impl NodeFS {
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
                     if strings::eql_long(s.slice(), buf) {
-                        return Ok(StringOrBuffer::String(s.clone()));
+                        return Ok(StringOrBytes::String(s.clone()));
                     }
                 }
             }
@@ -7748,7 +7797,7 @@ impl NodeFS {
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
                     if strings::eql_long(s.slice(), buf) {
-                        return Ok(StringOrBuffer::String(s.clone()));
+                        return Ok(StringOrBytes::String(s.clone()));
                     }
                 }
             }
@@ -8910,7 +8959,7 @@ impl NodeFS {
     /// `NodeFS::<method>`.
     ///
     /// The `(R, A, F)` triple is bound by [`NodeFSDispatch`] impls (one per
-    /// `NodeFSFunctionEnum` variant); the `where Op<{F}>: NodeFSDispatch<R, A>`
+    /// `NodeFSFunctionEnum` variant, two for `ReadFile`); the `where Op<{F}>: NodeFSDispatch<R, A>`
     /// bound proves `R == ret::*` / `A == args::*` for this `F` so no identity
     /// cast is needed.
     #[inline]
@@ -8981,6 +9030,7 @@ node_fs_ops! {
     Read => read, args::Read, ret::Read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
     ReadFile => read_file_for_js, args::ReadFile<'static>, ret::ReadFile;
+    ReadFile => read_file_sync, args::ReadFile<'static>, ret::ReadFileSync;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
     Readv => readv, args::Readv, ret::Readv;
     Realpath => realpath, args::Realpath<'static>, ret::Realpath;

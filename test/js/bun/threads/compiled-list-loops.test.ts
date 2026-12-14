@@ -74,11 +74,22 @@ describe.each([
 });
 
 test("a loop keeps the stores that it has made before it throws", async () => {
-  const reads = ["weightOf(item)", "late", "lateItem.weight", "Late.weight"];
+  const reads = [
+    "weightOf(item)",
+    "twice(item)",
+    "ask(item)",
+    "lengthOf(text)",
+    "late",
+    "lateItem.weight",
+    "Late.weight",
+  ];
   const loopWith = (read: string, first: number) => `(() => {
-    class Item { weight = 2; }
+    class Item { weight = 2; get() { return this.weight; } }
     function weightOf(item) { return item.weight; }
-    function step(a, b, count, at, item) {
+    function twice(item) { return 2 * weightOf(item); }
+    function ask(item) { return item.get(); }
+    function lengthOf(text) { return text.length; }
+    function step(a, b, count, at, item, text) {
       for (let i = 0; i < count; i++) {
         let weight = 1;
         a[i] += 1;
@@ -97,7 +108,7 @@ test("a loop keeps the stores that it has made before it throws", async () => {
         const a = make(4), b = make(4), at = round & 1 ? 2 : -1;
         const thread = new Thread(() => { if (process.argv.length > 9) a[0] = b[0] = ${first}; });
         try {
-          step(a, b, a.length, at, at < 0 ? new Item() : null);
+          step(a, b, a.length, at, at < 0 ? new Item() : null, at < 0 ? "ab" : null);
         } catch {
           seen.add([a, b].map(list => list.map((x, i) => x - i - ${first}).join("")).join());
         }

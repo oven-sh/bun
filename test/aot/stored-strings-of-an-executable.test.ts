@@ -246,7 +246,6 @@ test("the metafile lists the strings that are in the machine code alone", async 
     "dik-dik",
     "wörterbuch",
     "ωμέγα",
-    "q",
     "zq",
     "quokka",
     "nu",

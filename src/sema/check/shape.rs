@@ -13,6 +13,7 @@ use crate::util::{PositionSet, SharedSort};
 use bun_collections::index_sort;
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
+use std::borrow::Cow;
 
 #[path = "unlisted_intersections.rs"]
 mod unlisted;
@@ -3125,9 +3126,92 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_assignable_to_kind(ty, Self::is_number_like, TypeId::NUMBER, false)
     }
 
-    /// `SymbolName`: `#x` for a private name, and any other name unchanged.
+    /// `#x` for a private name as the source has it, and any other name unchanged. What a property with such a name
+    /// is called depends on its declarations: see `symbol_name`.
     pub(super) fn written_name(&self, name: Atom) -> &'p [u8] {
         crate::atom::written_name(self.atoms().bytes(name))
+    }
+
+    /// `prop.ValueDeclaration`, if its name is a `PrivateIdentifier`. A property made from another one can have that
+    /// one's name and declarations without its `ValueDeclaration` (`resolveReverseMappedTypeMembers`,
+    /// `getSpreadSymbol`).
+    pub(super) fn private_value_declaration(&self, prop: &Prop) -> Option<(FileId, Decl)> {
+        let (file, declaration) = self.value_declaration_of_prop(prop)?;
+        let hir = &self.trees_of_any_file(file).hir;
+        let is_private = match declaration {
+            Decl::Member(m) => matches!(hir[m].key, PropKey::Private(_)),
+            Decl::Property(p) => matches!(hir[p].key, PropKey::Private(_)),
+            Decl::EnumMember(m) => crate::hir::is_private_name_at(hir, hir[m].pos),
+            _ => false,
+        };
+        is_private.then_some((file, declaration))
+    }
+
+    /// `prop.ValueDeclaration`, if it is an `IsPrivateIdentifierClassElementDeclaration`. That tests the kind of the
+    /// node, so an accessor of an interface and a method of an object literal count, and a property of either doesn't.
+    pub(super) fn private_class_element(&self, prop: &Prop) -> Option<(FileId, Decl)> {
+        let (file, declaration) = self.private_value_declaration(prop)?;
+        let trees = self.trees_of_any_file(file);
+        let is_class_element = match declaration {
+            Decl::Member(m) => match trees.hir[m].kind {
+                MemberKind::Getter | MemberKind::Setter => true,
+                MemberKind::Property | MemberKind::Method => {
+                    matches!(trees.bound.member_owner[m.idx()], MemberOwner::Class(_))
+                }
+                _ => false,
+            },
+            Decl::Property(p) => !matches!(trees.hir[p].kind, PropKind::Init | PropKind::Shorthand),
+            _ => false,
+        };
+        is_class_element.then_some((file, declaration))
+    }
+
+    /// `prop.Declarations[0]` of a property named `#x`. The class around it has its id in `prop.Name`.
+    fn first_declaration_of_private_name(&self, prop: &Prop) -> Option<(FileId, Decl)> {
+        match super::print::first_declared(prop)?.source {
+            PropSource::Symbol(symbol) => self.files().decls_of(symbol).first().copied(),
+            PropSource::Literal(file, p) => Some((file, Decl::Property(p))),
+            _ => None,
+        }
+    }
+
+    /// `prop.Name`. For an `#x` that's `GetSymbolNameForPrivateIdentifier`, which has the id of the class's symbol.
+    pub(super) fn name_of_symbol(&self, prop: &Prop) -> Cow<'p, [u8]> {
+        let name = self.atoms().bytes(prop.name);
+        if !name.starts_with(crate::atom::PRIVATE_NAME_PREFIX) {
+            return Cow::Borrowed(name);
+        }
+        let written = crate::atom::written_name(name);
+        // A string key can have the bytes of such a name in a file that isn't UTF-8, and then no `#x` declares it.
+        let Some((file, declaration)) = self.first_declaration_of_private_name(prop) else {
+            return Cow::Borrowed(written);
+        };
+        Cow::Owned(self.symbol_name_for_private_identifier(file, declaration, written))
+    }
+
+    /// `ast.SymbolName(prop)`: the `#x` of a class element, and `prop.Name` of anything else.
+    pub(super) fn symbol_name(&self, prop: &Prop) -> Cow<'p, [u8]> {
+        let name = self.atoms().bytes(prop.name);
+        if name.starts_with(crate::atom::PRIVATE_NAME_PREFIX)
+            && self.private_class_element(prop).is_none()
+        {
+            return self.name_of_symbol(prop);
+        }
+        Cow::Borrowed(crate::atom::written_name(name))
+    }
+
+    /// `getCandidateName` of `getSpellingSuggestionForName`, before it tests the symbol's flags: `ast.SymbolName(prop)`,
+    /// unless that starts with a quote or with 0xFE, as the name of an `#x` does that no class element declares.
+    #[inline]
+    pub(super) fn spelling_candidate_name(&self, prop: &Prop) -> Option<&'p [u8]> {
+        let name = self.atoms().bytes(prop.name);
+        match name {
+            [0xFE, b'#', ..] if self.private_class_element(prop).is_some() => {
+                Some(crate::atom::written_name(name))
+            }
+            [b'"' | 0xFE, ..] => None,
+            _ => Some(name),
+        }
     }
 
     /// `isStaticPrivateIdentifierProperty`
@@ -3164,6 +3248,15 @@ impl<'p, 's> Checker<'p, 's> {
                     parts
                         .iter()
                         .for_each(|part| scan_declarations(c, &part.source, in_class, is_private))
+                }
+                // `resolveReverseMappedTypeMembers` gives the property the declarations of the one it's inferred from
+                // and the flags of a plain property, so only an `#x` of a class isn't spreadable.
+                PropSource::ReverseMapped(_, parts) => {
+                    for part in parts.iter() {
+                        if c.atoms().is_private_symbol_name(part.name) {
+                            scan_declarations(c, &part.source, in_class, is_private);
+                        }
+                    }
                 }
                 _ => {}
             }

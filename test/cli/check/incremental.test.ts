@@ -84,6 +84,19 @@ const disagreeing: Files = {
   "user2.ts": all("./equals"),
 };
 
+/** The error in `a.ts` has the id of the class `K` in it. That id counts the classes with an `#x` in the other files. */
+const suggestedPrivateName: Files = {
+  "a.ts": `class K { #abcdef = 1 }\nexport const k: K = { abcdef: 1 };`,
+  "b.ts": `export {};`,
+};
+/** The error has the id of the class `K` of `b.ts` in it. That id counts the classes with an `#x` that `b.ts` has before `K`. */
+const namesPrivateNameOfK = `import { K } from "./b";\nexport const k: K = { y: 1, abcdef: 2 };`;
+/** The length of that id decides where the type in the error of `a.ts` is cut off. */
+const longPrivateName: Files = {
+  "a.ts": `class C {\n  #c = 1;\n  m(declared: { #abc(): 1; #b(): 2; ${Array.from({ length: 40 }, (_, i) => `q${i}: 1`).join("; ")} }) {\n    const shown: never = declared;\n  }\n}`,
+  "b.ts": Array.from({ length: 8 }, (_, i) => `export class X${i} { #y = 1 }`).join("\n"),
+};
+
 describe.concurrent("an edit that changes the errors of other files", () => {
   // prettier-ignore
   const edits: [string, Files, Edit][] = [
@@ -164,6 +177,15 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a deleted file that decided whether a module has a default", disagreeing, { "user1.ts": null }],
     ["an import of a CommonJS module in another format", { ...disagreeing, "tsconfig.json": config({ module: "nodenext" }), "equals.ts": "", "package.json": `{ "type": "commonjs" }`, "user1.ts": "export {};", "user2.ts": all("./b.js"), "user0.mts": prints("x", "./b.js") }, { "user0.mts": all("./b.js") }],
     ["the last error before those of declarations", { "tsconfig.json": config({ declaration: true }), "a.ts": `export const a: 1 = 2;`, "b.ts": `export const C = class { private p = 1 };` }, { "a.ts": ["2", "1"] }],
+    ["a class in a new file that a suggested private name counts", suggestedPrivateName, { "c.ts": `export class X { #y = 1 }` }],
+    ["a class in an edited file that a suggested private name counts", suggestedPrivateName, { "b.ts": `export class X { #y = 1 }` }],
+    ["a class in a new file that the length of a printed private name counts", longPrivateName, { "c.ts": `export class X { #y = 1 }` }],
+    ["a class in an edited file that the length of a printed private name counts", longPrivateName, { "b.ts": ["export class X0", "export class X { #y = 1 }\nexport class X0"] }],
+    ["a class in an edited file that the `typeof` of a private name counts", { "a.ts": `export class C { static readonly #s: unique symbol = Symbol(); static x: number = C.#s; }`, "b.ts": `export {};` }, { "b.ts": `export class X { #y = 1 }` }],
+    ["a class that an edit moves before the one that another file names", { "a.ts": namesPrivateNameOfK, "b.ts": `export class K { #abcdef = 1; y = 2 }\nexport const h = (): void => { class Inner { #i = 1 } };\nexport function f(): void {}` }, { "b.ts": `export class K { #abcdef = 1; y = 2 }\nexport const h = (): void => {};\nexport function f(): void { class Inner { #i = 1 } }` }],
+    ["a private name that an edit moves to a class before the one that another file names", { "a.ts": namesPrivateNameOfK, "b.ts": `export class K { m(): void { class I { yy = 1 } } #abcdef = 1; y = 2; n(): void { class J { #j = 1 } } }` }, { "b.ts": `export class K { m(): void { class I { #y = 1 } } #abcdef = 1; y = 2; n(): void { class J { jj = 1 } } }` }],
+    ["a class before the one that another file names, which an edit replaces by one after it", { "a.ts": namesPrivateNameOfK, "b.ts": `class X { #x = 1 }\nclass K { #abcdef = 1; y = 2 }\nexport { K };\nexport const used = [X];` }, { "b.ts": `class K { #abcdef = 1; y = 2 }\nclass Y { #y = 1 }\nexport { K };\nexport const used = [Y];` }],
+    ["a class expression before the one that another file names, which an edit replaces by one after it", { "a.ts": `import { B } from "./b";\ndeclare const b: InstanceType<typeof B>;\nexport const v: typeof b = { y: 1, abcdef: 2 };`, "b.ts": `export const A = class { #abcdef = 1; y = 2 };\nexport const B = class { #abcdef = 1; y = 2 };` }, { "b.ts": `export const B = class { #abcdef = 1; y = 2 };\nexport const C = class { #abcdef = 1; y = 2 };` }],
   ];
   test.each(edits)("%s", async (_, files, edit) => {
     using it = project(files);
@@ -193,6 +215,17 @@ describe.concurrent("an edit that no other file is checked for", () => {
     expect(before).toMatchObject({ codes: [], checked: 3 });
     it.edit({ "a.tsx": edit });
     expect(await it.check()).toMatchObject({ codes: ["TS2304"], checked: 1, loaded: before.loaded - 1 });
+  });
+
+  // The id in the private name of `Inner` counts no class of that body, so the file that prints the id stays as it is.
+  test("a body before a class whose private name another file prints", async () => {
+    using it = project({
+      "a.ts": `import { Outer } from "./b";\nexport const k: InstanceType<typeof Outer.Inner> = { y: 1, abcdef: 2 };`,
+      "b.ts": `export class Outer {\n  method(): void { let a = 1; a; }\n  static Inner = class { #abcdef = 1; y = 2 };\n}`,
+    });
+    expect(await it.check()).toMatchObject({ codes: ["TS2561"], checked: 2 });
+    it.edit({ "b.ts": ["1; a;", "12345; a;"] });
+    expect(await it.check()).toMatchObject({ codes: ["TS2561"], checked: 1 });
   });
 });
 

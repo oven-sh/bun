@@ -17,7 +17,7 @@ use super::jsx::{JsxName, JsxReferenceKind};
 use super::relate::Relation;
 use super::symbols::IterationUse;
 use super::*;
-use crate::bind::{Parent, ScopeId};
+use crate::bind::{Decl, Parent, ScopeId};
 use crate::check::services::SignatureKind;
 use crate::resolve::{JsxEmit, Options};
 use crate::util::SharedSort;
@@ -1164,7 +1164,19 @@ impl Checker<'_, '_> {
                     // The spread starts at its `...`, or at the `{` for an attribute.
                     let spread = (file, prop.start, self.end_of_prop(file, p));
                     let spread = self.new_diagnostic(spread, 2785, &[]);
-                    self.error(file, overwritten, 2783, &[Arg::Atom(name)])
+                    // `left.Name`
+                    let name_of_symbol;
+                    let name = match self.atoms().is_private_symbol_name(name) {
+                        true => {
+                            let declaration = Decl::Property(overwritten);
+                            let written = self.written_name(name);
+                            name_of_symbol =
+                                self.symbol_name_for_private_identifier(file, declaration, written);
+                            Arg::Bytes(&name_of_symbol)
+                        }
+                        false => Arg::Atom(name),
+                    };
+                    self.error(file, overwritten, 2783, &[name])
                         .add_related_info(spread);
                 }
             }

@@ -4266,12 +4266,15 @@ impl<'p, 's> Checker<'p, 's> {
                     if is_identifier {
                         let properties = self.properties_of_type(error_target);
                         let name_bytes = self.atoms().bytes(prop.name);
+                        // `getSuggestionForNonexistentProperty` returns `symbol.Name`.
                         suggestion = self
                             .suggested_property(name_bytes, properties)
-                            .map(|i| Arg::Atom(properties[i].name));
+                            .map(|i| self.name_of_symbol(&properties[i]));
                     }
-                    match suggestion {
-                        Some(name) => self.report_error(r, 2561, &[args[0], args[1], name]),
+                    match &suggestion {
+                        Some(name) => {
+                            self.report_error(r, 2561, &[args[0], args[1], Arg::Bytes(name)])
+                        }
                         None => self.report_error(r, 2353, &args),
                     }
                 }

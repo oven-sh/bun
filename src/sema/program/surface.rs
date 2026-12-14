@@ -113,7 +113,8 @@ pub struct Surface {
     pub specifiers: u64,
     /// Hash of the top-level names, which the error about a missing export looks at.
     pub names: u64,
-    /// Hash of what makes the file another way to name a symbol (`getAlternativeContainingModules`).
+    /// Hash of what makes the file another way to name a symbol (`getAlternativeContainingModules`), and of the order of
+    /// its classes that declare an `#x`: the id in the name of such a member counts the classes before its own.
     pub aliases: u64,
     /// A distinct hash for each top-level statement, import and export specifier that an export leads to, in source order.
     pub parts: Vec<u64>,
@@ -452,7 +453,42 @@ impl<'a, 's> Builder<'a, 's> {
             }
         }
         self.add_control_flow()?;
+        self.add_order_of_private_name_classes()?;
         Some(self.finish(Detail::Parts))
+    }
+
+    /// The id in the name of an `#x` counts the classes with an `#x` that the binder reaches before its class. A
+    /// hidden body can hold such a class, so the parts don't say where a class is in that order. A class in a hidden
+    /// body only counts. Any other class is told apart by its name and by the text of its part before it.
+    fn add_order_of_private_name_classes(&mut self) -> Option<()> {
+        let hir = self.hir;
+        for &class in self.bound.classes_of_private_names.iter() {
+            let class = &hir[class];
+            let place = match self.is_hidden(class.text_start) {
+                true => 0,
+                false => {
+                    let part = self.parts[self.part_at(class.text_start)? as usize].start;
+                    let mut hasher = bun_wyhash::Wyhash::init(0);
+                    self.read_shown_text(part, class.text_start, |text| text.hash(&mut hasher))?;
+                    text_of(self.atoms, class.name).hash(&mut hasher);
+                    hasher.finish()
+                }
+            };
+            self.surface.aliases = hash_of(&(self.surface.aliases, place));
+        }
+        Some(())
+    }
+
+    /// Calls `read` for the text from `start` to `end` that is in no hidden body.
+    fn read_shown_text(&self, mut start: u32, end: u32, mut read: impl FnMut(&[u8])) -> Option<()> {
+        let mut next = self.hidden.partition_point(|it| it.0 < start);
+        while start < end {
+            let hidden = self.hidden.get(next).filter(|it| it.0 < end);
+            let (until, resumed) = hidden.copied().unwrap_or((end, end));
+            read(self.text(start, until)?);
+            (start, next) = (resumed, next + 1);
+        }
+        Some(())
     }
 
     fn text(&self, start: u32, end: u32) -> Option<&'a [u8]> {

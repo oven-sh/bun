@@ -18954,6 +18954,27 @@
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\"},\"include\":[\"*.ts\"]}\n"
     }
   },
+  "private-name-of-a-property-that-a-mapped-type-infers": {
+    "files": {
+      "a.ts": "declare function ro<T>(x: Readonly<T>): T;\ndeclare function partial<T>(x: Partial<T>): T;\ndeclare function boxed<T>(x: { [K in keyof T]: { value: T[K] } }): T;\nclass E {\n  #x = 1;\n  y = 2;\n  private hidden = 3;\n  static #s = \"\";\n  private static count = 4;\n  #m() {}\n  get #g() { return true; }\n  set #g(value) {}\n}\nclass G<T> { #v!: T; w!: T }\nconst inferred = ro(new E());\nexport const instance: never = inferred;\nexport const optional: never = partial(new E());\nexport const constructor: never = ro(E);\nexport const generic: never = boxed(null! as { [K in keyof G<string>]: { value: G<string>[K] } });\nexport const nested: never = ro({ e: ro(new G<1>()) });\nexport const missing: typeof inferred = { y: 1 };\nclass K { #abcdef = 1; y = 2; z = 3 }\nclass L { #abcdef = 1; y = 2; z = 3 }\nconst r = ro(new K());\nexport const read = r.abcdef;\nexport const indexed = r[\"abcdef\"];\nexport const written: typeof r = { y: 1, z: 2, abcdef: 3 };\nexport const other: typeof r = new L();\nexport const spread: never = { ...r };\ndeclare const Base: new () => typeof r;\nexport class D extends Base { override abcdef = 1 }\nclass Long {\n  #a = 1;\n  #b = 2;\n  res = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14, p15: 15, p16: 16, p17: 17, p18: 18, p19: 19, p20: 20, p21: 21, p22: 22, p23: 23 };\n}\nexport const long: never = ro(new Long());\n",
+      "b.ts": "export class P0 { #z = 1 }\nexport class P1 { #z = 1 }\nexport class P2 { #z = 1 }\nexport class P3 { #z = 1 }\nexport class P4 { #z = 1 }\nexport class P5 { #z = 1 }\nexport class P6 { #z = 1 }\nexport class P7 { #z = 1 }\nexport class P8 { #z = 1 }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "private-name-of-a-property-copied-by-a-const-assertion-or-an-intersection": {
+    "files": {
+      "a.ts": "class C {\n  #c = 1;\n  m(declared: { #é(): number; y: number }, other: { get #é(): string; set #é(value: string); z: number }) {\n    const copy = { ...declared };\n    const constant = { ...declared } as const;\n    const both: typeof declared & typeof other = null!;\n    const merged = { ...both };\n    const a: never = declared;\n    const b: never = copy;\n    const c: never = constant;\n    const d: never = merged;\n    const e: never = (x: typeof constant) => x;\n  }\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "private-name-of-a-class-in-a-declaration-file-in-a-suggestion": {
+    "files": {
+      "a.ts": "import { Emitter, Other } from \"lib\";\ndeclare const e: Emitter<string>;\nexport const a: never = { ...e };\nexport const b = e[\"privat\"];\nexport const c: Emitter<string> = { on: null!, size: 1, privat: 2 };\nexport const d: Emitter<string> = new Other();\nclass Local { #private = 1; z = 2 }\nexport const f: Other = new Local();\nexport const g = new Local()[\"privat\"];\ndeclare const o: Other;\nexport const h = o[\"privat\"];\nexport const i = Other[\"hidde\"];\nconst raw = JSON.rawJSON(\"1\");\nexport const j: RawJSON = { rawJSON: \"1\", isRawJSON: true };\nexport const k = raw[\"isRawJSON\"];\nexport const l = raw.isRawJSON;\nexport const m: RawJSON = { rawJSON: \"1\" };\n",
+      "node_modules/lib/index.d.ts": "export declare class Emitter<T = unknown> {\n    #private;\n    on(event: string, listener: (value: T) => void): this;\n    readonly size: number;\n}\nexport declare class Other { #private; static #hidden; z: number; }\n",
+      "node_modules/lib/package.json": "{\"name\":\"lib\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
   "import-alias-read-in-a-namespace-an-enum-or-a-function-before-the-link": {
     "files": {
       "a.ts": "import c = a.I;\nnamespace a { export interface I { x: number } }\nimport a = bbbbbbbbbbbb.I;\nnamespace Q { export const z = a; }\nlet v: c = { x: \"\" };\nexport {};\n",

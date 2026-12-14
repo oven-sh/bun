@@ -2300,7 +2300,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let name = match self.c.files().symbol(member).name {
             // `InternalSymbolNamePrefix` isn't valid UTF-8.
             known::missing => b"\xEF\xBF\xBDmissing".to_vec(),
-            name => self.text(name),
+            name => self.text_of_symbol_table_key(name, member),
         };
         if is_identifier_text(&name) {
             return Node::simple(cat!(parent_name.text, b".", name));
@@ -2842,25 +2842,41 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             ..Node::simple(text)
         }
     }
+}
+
+impl Checker<'_, '_> {
+    /// The number of classes with an `#x` in the files that are bound before `file`. In `BindSourceFiles`, a
+    /// `singleThreadedWorkGroup` runs what was queued last first.
+    fn private_name_classes_bound_before(&self, file: FileId) -> usize {
+        let files = self.files();
+        let counts = *self.p.private_name_classes_bound_before.get_or_init(|| {
+            let arena = self.p.session.arena();
+            let counts = arena.alloc_slice_fill_default::<u32>(files.modules.len());
+            let mut bound_before = 0;
+            for &later in files.order.iter().rev() {
+                counts[later.idx()] = bound_before;
+                bound_before += files.module(later).facts.private_name_class_count;
+            }
+            &*counts
+        });
+        counts[file.idx()] as usize
+    }
 
     /// `GetSymbolNameForPrivateIdentifier(containingClass.Symbol(), description)` for `declaration` of `file`.
     /// Nothing requests a symbol id before the binder does, so the classes it requests ids for are numbered from 1 in
-    /// the order they're bound. In `BindSourceFiles`, a `singleThreadedWorkGroup` runs what was queued last first.
-    fn symbol_name_for_private_identifier(
+    /// the order they're bound.
+    pub(super) fn symbol_name_for_private_identifier(
         &self,
         file: FileId,
         declaration: Decl,
         description: &[u8],
     ) -> Vec<u8> {
-        let (files, hir) = (self.c.files(), self.c.hir(file));
+        let hir = self.hir(file);
         let class = hir.class_of(hir.get_containing_class(hir.node(declaration)));
-        (self.c).note_search_of_program(self.c.task.file.unwrap_or(file));
-        let in_files_bound_before: usize = (files.order.iter())
-            .skip(files.index_in_program(file) as usize + 1)
-            .map(|&later| files.module(later).facts.private_name_class_count as usize)
-            .sum();
-        let mut in_file = self.c.bound(file).classes_of_private_names.iter();
-        let id = in_files_bound_before + in_file.position(|&it| it == class).unwrap_or(0) + 1;
+        self.note_search_of_program(self.task.file.unwrap_or(file));
+        let mut in_file = self.bound(file).classes_of_private_names.iter();
+        let in_file = in_file.position(|&it| it == class).unwrap_or(0);
+        let id = self.private_name_classes_bound_before(file) + in_file + 1;
         cat!(
             crate::atom::PRIVATE_NAME_PREFIX,
             itoa(&mut ItoaBuf::new(), id),
@@ -2868,7 +2884,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             description
         )
     }
+}
 
+impl<'p, 's> Printer<'_, 'p, 's> {
     /// Returns the text of `name`, the key of `symbol` in a symbol table. Here the name of an `#x`
     /// lacks the class's id.
     fn text_of_symbol_table_key(&self, name: Atom, symbol: Sym) -> Vec<u8> {
@@ -2876,7 +2894,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let declarations = self.c.files().decls_of(symbol);
         match declarations.first() {
             Some(&(file, declaration)) if text.starts_with(crate::atom::PRIVATE_NAME_PREFIX) => {
-                self.symbol_name_for_private_identifier(file, declaration, &text[1..])
+                (self.c).symbol_name_for_private_identifier(file, declaration, &text[1..])
             }
             _ => text.to_vec(),
         }
@@ -4529,12 +4547,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     .flags
                     .intersects(PropFlags::PRIVATE | PropFlags::PROTECTED)
                 {
-                    let name = self.text(property.name);
-                    self.report(Report::PrivateInBaseOfClassExpression(name));
+                    let name = self.c.name_of_symbol(property);
+                    self.report(Report::PrivateInBaseOfClassExpression(name.into_owned()));
                 }
                 if self.c.atoms().is_private_symbol_name(property.name) {
-                    let name = self.c.written_name(property.name);
-                    self.report(Report::PrivateInBaseOfClassExpression(name.to_vec()));
+                    let name = self.c.symbol_name(property);
+                    self.report(Report::PrivateInBaseOfClassExpression(name.into_owned()));
                 }
             }
             if self.check_truncation_length() && i + 1 + 2 < properties.len() - 1 {
@@ -4834,18 +4852,24 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         });
     }
 
-    /// `getPropertyNameNodeForSymbol`
-    fn property_name(&mut self, prop: &Prop) -> Vec<u8> {
-        if self.c.atoms().is_private_symbol_name(prop.name) {
-            return self.c.written_name(prop.name).to_vec();
+    /// `getPropertyNameNodeForSymbol` for `printed`, which has the declarations of `declared`.
+    fn property_name(&mut self, declared: &Prop, printed: &Prop) -> Vec<u8> {
+        if self.c.atoms().is_private_symbol_name(declared.name) {
+            let written = self.c.written_name(declared.name);
+            if self.c.private_value_declaration(printed).is_some() {
+                return written.to_vec();
+            }
+            // "symbol IDs are unstable - replace #nnn# with #private#". No declaration spells an `#x` as a string,
+            // so the literal has double quotes.
+            return self.string_literal(&cat!(b"__#private@", written), b'"');
         }
         // `getPropertyNameNodeForSymbolFromNameType`: the `nameType` is a `unique symbol`.
-        if self.c.atoms().is_symbol_name(prop.name) {
+        if self.c.atoms().is_symbol_name(declared.name) {
             let outer = self.enclosing_declaration;
-            if let Some(own) = self.enclosing_declaration_of_property_name(prop) {
+            if let Some(own) = self.enclosing_declaration_of_property_name(declared) {
                 self.enclosing_declaration = Some(own);
             }
-            let expression = match self.symbol_of_name_type(prop.name) {
+            let expression = match self.symbol_of_name_type(declared.name) {
                 // `trackComputedName` has tracked the name where the type is printed.
                 Ok(symbol) => self.symbol_to_expression_worker(symbol),
                 Err(description) => self.text(description),
@@ -4855,7 +4879,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
         // The `nameType` is an enum member.
         if let Some(at) = self.enclosing_declaration
-            && let name_type = self.c.name_type_of_copy(TypeId::UNRESOLVED, prop)
+            && let name_type = self.c.name_type_of_copy(TypeId::UNRESOLVED, declared)
             && let TypeData::EnumLit { member, .. } | TypeData::Enum { symbol: member, .. } =
                 *self.c.data(name_type)
         {
@@ -4865,9 +4889,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 return cat!(b"[", self.symbol_to_expression(member), b"]");
             }
         }
-        let name = self.text(prop.name);
+        let name = self.text(declared.name);
         let mut name_syntaxes = Vec::new();
-        self.property_name_syntaxes(prop, &mut name_syntaxes);
+        self.property_name_syntaxes(declared, &mut name_syntaxes);
         let is_string_named =
             !name_syntaxes.is_empty() && name_syntaxes.iter().all(|w| w.is_string);
         let quote = if !name_syntaxes.is_empty() && name_syntaxes.iter().all(|w| w.is_single_quoted)
@@ -4876,9 +4900,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         } else {
             b'"'
         };
-        let has_name_type = self.has_name_type(prop);
+        let has_name_type = self.has_name_type(declared);
         let is_identifier = is_identifier_text(&name);
-        let is_numeric = self.c.is_numeric_name(prop.name);
+        let is_numeric = self.c.is_numeric_name(declared.name);
         // `getPropertyNameNodeForSymbolFromNameType`
         if has_name_type
             && !is_identifier
@@ -4889,7 +4913,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return cat!(b"[", name, b"]");
         }
         // `classifyPropertyName`
-        let is_new_method = prop.flags.contains(PropFlags::METHOD) && name == b"new";
+        let is_new_method = declared.flags.contains(PropFlags::METHOD) && name == b"new";
         if !is_new_method
             && (is_identifier || !is_string_named && is_numeric && !name.starts_with(b"-"))
         {
@@ -5252,9 +5276,14 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     }
 
     /// `len(ast.SymbolName(propertySymbol))`
-    fn length_of_symbol_name(&mut self, name: Atom) -> usize {
-        let length = self.c.length_of_late_bound_name(name);
-        length.unwrap_or_else(|| self.c.written_name(name).len())
+    fn length_of_symbol_name(&mut self, prop: &Prop) -> usize {
+        if let Some(length) = self.c.length_of_late_bound_name(prop.name) {
+            return length;
+        }
+        match self.c.atoms().bytes(prop.name) {
+            [0xFE, b'#', ..] => self.c.symbol_name(prop).len(),
+            name => name.len(),
+        }
     }
 
     /// `addPropertyToElementList`
@@ -5291,11 +5320,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let name = match declared {
             Some(mut declared) => {
                 declared.flags.remove(PropFlags::METHOD);
-                self.property_name(&declared)
+                self.property_name(&declared, prop)
             }
-            None => self.property_name(prop),
+            None => self.property_name(prop, prop),
         };
-        self.approximate_length += self.length_of_symbol_name(prop.name) + 1;
+        self.approximate_length += self.length_of_symbol_name(prop) + 1;
         if prop.flags.contains(PropFlags::ACCESSOR) {
             let write_type = self.c.write_type_of_prop(prop, mapper);
             let declared = self.accessor_declaration(prop);

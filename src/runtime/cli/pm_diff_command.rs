@@ -12,12 +12,13 @@ use bun_collections::VecExt as _;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::strings;
-use bun_core::{Global, Output, StackCheck, pretty, prettyln};
+use bun_core::{Global, LosslessFrom, Output, StackCheck, pretty, prettyln};
 use bun_http as http;
 use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::tree;
+use bun_install::migration::ManifestSource;
 use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_install::package_manager::options::Do;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
@@ -322,29 +323,25 @@ fn resolve_sides(pm: &mut PackageManager, args: &[Vec<u8>], original_cwd: &[u8])
             }
             // Matches `2`, `^2`, `>=2 <4` and `latest`: what package.json would read as a version
             // or range. Other dist-tags do not match, because a word like `next` is also a package.
-            let is_bare_version = |s: &Spec| matches!(s, Spec::Registry { name, version } if version.is_empty() && (dependency::Tag::infer(name) == dependency::Tag::Npm || name == b"latest"));
-            let right = match (classify(b), &left) {
-                // `name@1 2` — a bare second version reuses the first name.
-                (r, Spec::Registry { name, .. }) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
+            let is_version = |word: &[u8]| {
+                dependency::Tag::infer(word) == dependency::Tag::Npm || word == b"latest"
+            };
+            let right = match classify(b) {
+                Spec::Registry {
+                    name: bare,
+                    version,
+                } if version.is_empty() && is_version(&bare) => {
                     Spec::Registry {
-                        name: name.clone(),
+                        name: match &left {
+                            // `name@1 2` — a bare second version reuses the first name.
+                            Spec::Registry { name, .. } => name.clone(),
+                            // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
+                            Spec::Dir(_) | Spec::Tarball(_) => Vec::new(),
+                        },
                         version: bare,
                     }
                 }
-                // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
-                (r, Spec::Dir(_) | Spec::Tarball(_)) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
-                    Spec::Registry {
-                        name: Vec::new(),
-                        version: bare,
-                    }
-                }
-                (other, _) => other,
+                other => other,
             };
             (left, right)
         }
@@ -428,25 +425,21 @@ fn root_package_name(pm: &PackageManager, original_cwd: &[u8]) -> Vec<u8> {
 /// Returns the npm package that `name` refers to in the folder the command was run in, and the
 /// version the lockfile resolved for it. `name` may be an alias of that package.
 fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Detach the lockfile while it loads so it and the manager are not borrowed through each other.
-    let mut lockfile = core::mem::take(&mut pm.lockfile);
     let log = bun_ast::Log::init();
     let log_level = pm.options.log_level;
-    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &log) {
-        LoadResult::Ok(_) => true,
-        LoadResult::NotFound => false,
+    let cwd = bun_core::top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    match pm.load_lockfile_from_dir(Fd::cwd(), cwd, &log, migrate) {
+        LoadResult::Ok(_) => {}
+        LoadResult::NotFound => return None,
         // A lockfile that exists but will not load is reported as that, not as "package not installed".
         broken @ LoadResult::Err(_) => {
             let _ = log.print(Output::error_writer());
             crate::cli::package_manager_command::PackageManagerCommand::handle_load_lockfile_errors_for(
                 &broken, log_level, "",
             );
-            false
+            return None;
         }
-    };
-    pm.lockfile = lockfile;
-    if !loaded {
-        return None;
     }
     let member = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
     let lockfile = &*pm.lockfile;
@@ -473,12 +466,12 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
         .map(|dep| lockfile.buffers.resolutions[dep as usize] as usize);
     // Fall back to a copy that is nested deeper, or that is only installed under an alias.
     let by_own_name = (0..names.len()).filter(|&id| names[id].slice(string_buf) == name);
-    let found = by_installed_name.chain(by_own_name).find(|&id| {
-        resolutions
-            .get(id)
-            .is_some_and(|resolved| resolved.tag == resolution::Tag::Npm)
+    let (found, version) = by_installed_name.chain(by_own_name).find_map(|id| {
+        let resolution::Kind::Npm(npm) = resolutions.get(id)?.kind() else {
+            return None;
+        };
+        Some((id, npm.version))
     })?;
-    let version = resolutions[found].npm().version;
     Some((
         names[found].slice(string_buf).to_vec(),
         version.fmt(string_buf).to_string().into_bytes(),
@@ -593,7 +586,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
             continue;
         }
         let perm = (entry.perm() & 0o777) as bun_sys::Mode;
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let rel = bun_paths::Path::from(&bun_archive::normalize_npm_entry_path(entry));
         if rel.is_empty() {
             continue;
@@ -3793,7 +3786,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }

@@ -1,9 +1,7 @@
 // `#[thread_local]` for the per-node-allocation hot-path TLS
-// (`DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::{INSTANCE,
-// MEMORY_ALLOCATOR}`, `store_ast_alloc_heap::ARENA`): bare
+// (`NODE_ARENA`, `DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::INSTANCE`): bare
 // `__thread` slot, vs the `thread_local!`
-// macro's `LocalKey` wrapper. All are `Cell<*mut _>` (no
-// destructor, const init).
+// macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
@@ -3001,7 +2999,7 @@ impl Drop for StoreResetGuard {
 /// no-op once the slab (or an `ASTMemoryAllocator` override) is installed,
 /// so no `Once` guard is needed (and a process-global `Once` would be wrong
 /// anyway: the backing `INSTANCE` is `#[thread_local]`).
-#[inline]
+#[inline(never)]
 pub fn initialize_store() {
     expr::data::Store::create();
     stmt::data::Store::create();

@@ -3086,7 +3086,7 @@ struct ModuleIndex {
 }
 
 impl ModuleIndex {
-    #[inline]
+    #[inline(never)]
     fn find(&self, module: ModuleRef) -> Option<usize> {
         match module {
             ModuleRef::File(file) => {

@@ -1,6 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::utils::ts_utils::{MemberName, MemberNameType, get_name_from_member};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::hash::Hash;
@@ -78,26 +78,35 @@ fn check_body_for_overload_methods<'a, T: Handle<'a>, M: Eq + Hash>(
     if members.len() < 3 {
         return;
     }
+    let is_long = members.len() > utils::LINEAR_SEARCH_MAX;
     let mut seen_methods: SmallVec<[M; 8]> = SmallVec::new();
+    // In place of `seen_methods`.
+    let mut index_of: FxHashMap<M, usize> = FxHashMap::default();
     // For each seen method, the last member that's in the right position.
     let mut last_members: SmallVec<[T; 8]> = SmallVec::new();
-    // The previous member's index in `seen_methods`.
+    // The previous member's index in `last_members`.
     let mut last_method = None;
     for member in members {
         let Some(method) = get_member_method(member) else {
             last_method = None;
             continue;
         };
-        let index = seen_methods.iter().position(|seen| *seen == method);
+        let index = match is_long {
+            true => index_of.get(&method).copied(),
+            false => seen_methods.iter().position(|seen| *seen == method),
+        };
         match index.and_then(|it| last_members.get_mut(it)) {
             Some(before) if index != last_method => report(member, &method, *before),
             Some(before) => *before = member,
             None => {
-                seen_methods.push(method);
+                match is_long {
+                    true => _ = index_of.insert(method, last_members.len()),
+                    false => seen_methods.push(method),
+                }
                 last_members.push(member);
             }
         }
-        last_method = index.or_else(|| seen_methods.len().checked_sub(1));
+        last_method = index.or_else(|| last_members.len().checked_sub(1));
     }
 }
 

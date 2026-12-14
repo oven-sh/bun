@@ -183,7 +183,7 @@ fn run<'h>(
         return Err(crate::Error::BuildFailed);
     }
 
-    let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
+    let output_files = crate::linker_context_mod::generate_chunks_in_parallel(
         &mut linker,
         bundle.transpiler.log(),
         &mut chunks,

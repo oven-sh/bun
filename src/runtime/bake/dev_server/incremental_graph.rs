@@ -657,12 +657,12 @@ impl DevServer {
             graph.current_chunk_len += code_len;
 
             let packed = match source_map {
-                Some(mut sm) if sm.chunk.buffer.len() > 0 && sm.escaped_source.is_some() => {
-                    packed_map::Shared::Some(packed_map::PackedMap::new_non_empty(
-                        &mut sm.chunk,
-                        sm.escaped_source.take().unwrap(),
-                    ))
-                }
+                Some(ReceiveChunkSourceMap {
+                    mut chunk,
+                    escaped_source: Some(escaped_source),
+                }) if chunk.buffer.len() > 0 => packed_map::Shared::Some(
+                    packed_map::PackedMap::new_non_empty(&mut chunk, escaped_source),
+                ),
                 _ => packed_map::Shared::LineCount(packed_map::LineCount::init(line_count)),
             };
             graph
@@ -1012,6 +1012,14 @@ impl Graphs {
 
         let graph = self.as_mut();
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
+
+        // Only a root is bundled again with the files that `@import` it, and can be linked then.
+        if ir_flags.contains(bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET) {
+            let file = &graph.bundled_files.values()[imported_file_index.get() as usize];
+            if !(file.failed && matches!(file.content, Content::CssRoot(_))) {
+                return Ok(EdgeAttachmentResult::Continue);
+            }
+        }
 
         let gop = quick_lookup.get_or_put(imported_file_index)?;
         if gop.found_existing {

@@ -89,7 +89,7 @@ sync_functions! {
     fstat_sync       => Fstat,      args::Fstat,               ret::Fstat;
     lstat_sync       => Lstat,      args::Lstat<'static>,      ret::Lstat;
     readdir_sync     => Readdir,    args::Readdir<'static>,    ret::Readdir;
-    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFileSync;
     stat_sync        => Stat,       args::Stat<'static>,       ret::Stat;
 }
 
@@ -313,18 +313,9 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
-        {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
     }
 }
 
@@ -384,7 +375,7 @@ node_fs_bindings! {
     open_sync            / open            / open_cb            => Open,              args::Open<'static>,       ret::Open;
     read_sync            / read            / read_cb            => Read,              args::Read,                ret::Read;
     write_sync           / write           / write_cb           => Write,             args::Write<'static>,      ret::Write;
-    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFileSync;
     write_file_sync      / write_file      / write_file_cb      => WriteFile,         args::WriteFile<'static>,  ret::WriteFile;
     readlink_sync        / readlink        / readlink_cb        => Readlink,          args::Readlink<'static>,   ret::Readlink;
     rm_sync              / rm              / rm_cb              => Rm,                args::Rm<'static>,         ret::Rm;

@@ -203,6 +203,43 @@ test.each([
   120_000,
 );
 
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("only the first unexpected changes of a class stop the threads, %s", (_, flags) => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled-libraries", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-unexpected-reshaping-fixture.js");
+    expect(await run([bunExe(), "compile", ...flags, fixture, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test.each([
+    "a field that becomes a getter is always there",
+    "a deleted field is read as its value or as absent",
+    "a field that is stored while it is deleted is listed if it is there",
+    "no store gets past the accessor that replaces a deleted field",
+    "no store follows a definition",
+    "no store follows a freeze",
+    "no store is lost to a definition",
+    "no addition is lost to a definition",
+    "no addition follows a freeze",
+  ])(
+    "%s",
+    async name => {
+      const { stops, ...result } = await runAndCountStops(executable, name, isASAN || isDebug ? "6000" : "30000");
+      expect(result).toEqual({ stdout: "ok\n", error: undefined, exitCode: 0 });
+      expect(stops).toBeWithin(1, 5000);
+    },
+    120_000,
+  );
+});
+
 // Under names that the compiler knows, the guards of the class answer and nothing looks at the prototype.
 test.each([
   ["unknown", `JSON.parse('["m", "g", "s"]')`, 10],

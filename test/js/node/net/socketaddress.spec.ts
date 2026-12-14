@@ -284,15 +284,11 @@ describe("SocketAddress.parse", () => {
     expect(SocketAddress.parse(invalidInput)).toBeUndefined();
   });
 
-  // The child fills 2 GiB.
-  it.skipIf(totalmem() < 10 * 1024 ** 3)(
-    "returns undefined for a string of the maximum length",
-    async () => {
-      const script = `console.log(require("node:net").SocketAddress.parse("a".repeat(2 ** 31 - 1)))`;
-      expect(await bunRun(["-e", script])).toSpawn("undefined");
-    },
-    30_000,
-  );
+  // `repeat` allocates the 2 GiB once. Buffer.alloc().toString() allocates it twice.
+  it.skipIf(totalmem() < 10 * 1024 ** 3)("returns undefined for a string of the maximum length", async () => {
+    const script = `console.log(require("node:net").SocketAddress.parse("a".repeat(2 ** 31 - 1)))`;
+    expect(await bunRun(["-e", script])).toSpawn("undefined");
+  });
 }); // </SocketAddress.parse>
 
 describe("SocketAddress.prototype.address", () => {

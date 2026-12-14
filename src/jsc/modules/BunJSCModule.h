@@ -509,7 +509,7 @@ JSC_DEFINE_HOST_FUNCTION(functionStartSamplingProfiler,
     return JSC::JSValue::encode(jsUndefined());
 }
 
-// Not by way of toJSONString(): the text of a long profile does not fit in a string.
+// toJSONString() aborts when a profile's JSON exceeds the maximum string length.
 static JSValue jsonValueToJS(JSGlobalObject* globalObject, JSON::Value& value)
 {
     auto& vm = JSC::getVM(globalObject);

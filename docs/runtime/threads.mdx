@@ -51,14 +51,21 @@ In such an executable, storing an object, a string or a symbol in a typed array 
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, usually compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
-The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Most other data keeps its speed.
+The compiler doesn't track values through `node:` modules, `globalThis`, properties that you add to built-in objects, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Most other data keeps its speed.
 
 In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
+
+Some things can have that cost even if only the main thread does them, because each could add a property to a built-in object. In small benchmarks, threads that only read a `Map` then took up to 3.5 times as long.
+
+- Storing data on a built-in object, such as `Promise.index = map`.
+- Setting a property of a value from those APIs, such as `process.env.TZ = "UTC"`.
+- Storing an object in an entry of a plain object that is used as a dictionary, such as `entries[name].index = map`. Use a `Map` for the dictionary instead.
+- Loading a Node-API addon or using `bun:ffi`.
 
 Top-level data can count as shared even if only one thread uses it. That applies to what a module changes while it loads, if a function names the variable, in two kinds of program with threads:
 
 - The program loads code from disk, such as an external package.
-- A thread uses those APIs or loads a module, and the compiler can't prove that the module starts before every thread. The proof often fails when an imported module or a listener starts a thread, or when the program has a `Worker`.
+- A thread uses those APIs or loads a module, and the compiler can't prove that the module starts before every thread. The proof often fails when an imported module or a listener starts a thread, or when the program has a `Worker` or imports modules by a computed path.
 
 In small benchmarks, loops over such a `Map` or array took 1.4 to 1.5 times as long. Loops over a number, a typed array or an object's fields took the same time.
 
@@ -351,6 +358,45 @@ Loading has these other limits. To avoid them, load the modules before you start
 - If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
+
+### A top-level `await` that ends on a thread
+
+The modules that are waiting for a top-level `await` run on the thread where it ends, like [any code after an `await`](#promises). That includes your entry point. An `await` can end on a `Thread` if that thread settles its promise, or if the thread is the first to import the module. With several, the last to end decides. A module that a thread also imports can run on that thread instead.
+
+An entry point that runs there gets a `ConcurrentAccessError` from `process.chdir()` and the other APIs of the main thread, and from a server or database that the main thread opened. It can't join the thread that it runs on, and it doesn't start until that thread returns to its event loop. In a test file, `test()` throws `Expected callee to be ScopeFunctions`. In a compiled program, the `fetch` handler of its default export still runs on the main thread, where it can't use a database that the entry point opened.
+
+To stay on the main thread, wait for a thread's result with `asyncJoin()`. That waits for the thread to end, so it never settles if the thread keeps a server or an interval running.
+
+```js config.mjs icon="/icons/javascript.svg"
+// Can continue on the new thread, and so can the importers:
+// export const config = await new Promise(resolve => new Thread(() => resolve(load())));
+
+// Continues on the thread that began this module:
+export const config = await new Thread(load).asyncJoin();
+```
+
+If the thread keeps running, or you can't change the module, or a thread may import it first, load it with `await import()` before anything that imports it. An `import()` settles on the thread that called it, except in [some runs of `bun test --aot`](#cycles-of-es-modules-and-commonjs). There, import the module before you start the threads.
+
+```js index.mjs icon="/icons/javascript.svg"
+await import("./config.mjs"); // can end on any thread
+await import("./app.mjs"); // runs on the main thread, unless a thread imports it too
+```
+
+A server or database that `config.mjs` opens while it's on another thread still belongs to that thread.
+
+### A thread that loads the entry point
+
+If a thread imports or requires the entry point before its code has started, the entry point can run on that thread. The same is true if the thread loads a module that imports it. A thread gets that chance:
+
+- When a preload or a CommonJS dependency starts it. Those run before an ES module entry point has begun.
+- Between the end of a [top-level `await`](#a-top-level-await-that-ends-on-a-thread) in one of its imports and the start of the entry point.
+- During a `--hot` reload.
+
+The entry point still runs once, unless it's a CommonJS file that throws. But it can run before that preload or CommonJS file has finished, and before the files that one requires. If the thread loads a module that is in a cycle with the entry point, the entry point can also run before that module and its other imports, as in any cycle that is entered there.
+
+The same goes for a test file, whose `test()` calls then throw, and for a thread that calls `Module.runMain(path)`.
+
+To avoid this, put what the thread needs in a module that doesn't import the entry point.
 
 ### Cycles of ES modules and CommonJS
 

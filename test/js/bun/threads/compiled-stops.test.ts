@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { badSchedules, run, type Schedule } from "./schedules";
+import { badSchedules, compiled, interpreted, run, type Schedule } from "./schedules";
 
 async function runCompiled(text: string, schedule?: Schedule) {
   using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
@@ -555,4 +555,75 @@ test.concurrent(
       function attempt(first, gate) { Promise.all([first, fail(gate)]).catch(() => {}); new Thread(gate.resolve).join(); }
       attempt(Object.assign(Promise.resolve(), { then() { throw 1; } }), Promise.withResolvers());`),
   120_000,
+);
+
+describe.each(Object.entries({ interpreted, compiled }))("a Thread stops between two jobs, %s", (_, prepare) => {
+  const command = prepare("job-polls-fixture.js");
+  const oneCarrier = { env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
+  const drains = ["native handlers", "timers with native callbacks"];
+  if (prepare === compiled) drains.push("resumed functions", "functions that resume each other");
+  test.concurrent.each([
+    ...drains.flatMap(drain => ["resize", "collection"].map(stop => [drain, stop])),
+    ["a thenable that resolves with itself", "resize"],
+    ["a thenable that resolves with itself", "resize behind a preemption"],
+    ["a loop of awaits", "resize"],
+  ])(
+    "of %s, for a %s",
+    async (drain, stop) => {
+      expect(await run([...command(), drain, stop], oneCarrier)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+    },
+    60_000,
+  );
+});
+
+test.concurrent(
+  "a Thread is terminated between two jobs with native handlers",
+  async () => {
+    using dir = tempDir("threads-terminated-jobs", {
+      "main.mjs": `
+      const worker = new Worker(new URL("./worker.mjs", import.meta.url));
+      worker.onmessage = ({ data }) => (console.log(data), worker.terminate());
+      worker.onerror = ({ message }) => console.error(message);
+      worker.addEventListener("close", () => console.log("closed"));`,
+      "worker.mjs": `
+      const begun = new Int32Array(new SharedArrayBuffer(4));
+      new Thread(() => {
+        const data = Promise.resolve(new Uint8Array(1e8));
+        data.then(() => (Atomics.store(begun, 0, 1), Atomics.notify(begun, 0)));
+        for (let i = 0; i < 3e4; i++) data.then(Bun.hash.xxHash32);
+      });
+      Atomics.wait(begun, 0, 0);
+      postMessage("begun");`,
+    });
+    const result = await run([bunExe(), "--useJSThreads", join(String(dir), "main.mjs")]);
+    expect(result).toEqual({ stdout: "begun\nclosed\n", stderr: "", exitCode: 0 });
+  },
+  60_000,
+);
+
+test.concurrent(
+  "a Thread that drains jobs in a loop gives way to one that shares its stack",
+  async () => {
+    const script = `
+    const { drainMicrotasks } = require("bun:jsc");
+    const flags = new Int32Array(new SharedArrayBuffer(12)), data = new Uint8Array(6e7);
+    const set = index => (Atomics.store(flags, index, 1), Atomics.notify(flags, index));
+    new Thread(() => (set(0), Atomics.wait(flags, 1, 0), set(2)));
+    Atomics.wait(flags, 0, 0);
+    await new Thread(() => {
+      for (set(1); !Atomics.load(flags, 2); drainMicrotasks()) Bun.hash.xxHash32(data);
+    }).asyncJoin();
+    console.log(true);`;
+    const env = {
+      BUN_JSC_jsThreadCarriers: "1",
+      BUN_JSC_jsThreadSpareCarriers: "0",
+      BUN_JSC_jsThreadStacksPerCarrier: "1",
+    };
+    expect(await run([bunExe(), "--useJSThreads", "-e", script], { env })).toEqual({
+      stdout: "true\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  60_000,
 );

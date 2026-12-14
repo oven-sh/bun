@@ -2435,29 +2435,22 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Wasm
             | options::Loader::File
             | options::Loader::Napi => {
-                let bytes = match bun_sys::File::read_from(FD::cwd(), file_path_text) {
-                    Ok(bytes) => bytes.into_boxed_slice(),
-                    Err(err) => {
-                        self.log_could_not_read(file_path.pretty, err.name());
-                        return Ok(None);
-                    }
-                };
-                output_file.output_kind = options::OutputKind::Asset;
-                output_file.size = bytes.len();
-                output_file.value = crate::output_file::Value::Buffer { bytes };
+                if let Err(err) = self.build_copied_file_output(&mut output_file) {
+                    self.log_read_error(file_path.pretty, err.name());
+                    return Ok(None);
+                }
             }
         }
 
         if let crate::output_file::Value::Buffer { bytes } = &output_file.value {
-            output_file.dest_path =
-                self.transform_only_dest_path(file_path_text, &output_file, bytes);
+            output_file.dest_path = self.transform_only_dest_path(&output_file, bytes);
         }
 
         Ok(Some(output_file))
     }
 
     #[cold]
-    fn log_could_not_read(&self, file_path_pretty: &[u8], error_name: &[u8]) {
+    fn log_read_error(&self, file_path_pretty: &[u8], error_name: &[u8]) {
         self.log().add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -2480,22 +2473,25 @@ impl<'a> Transpiler<'a> {
     /// Mirrors the entry-point naming in `computeChunks`.
     fn transform_only_dest_path(
         &self,
-        file_path_text: &[u8],
-        file: &options::OutputFile,
+        output_file: &options::OutputFile,
         output: &[u8],
     ) -> Box<[u8]> {
-        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, file_path_text);
+        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, &output_file.src_path);
         let pathname = Fs::PathName::init(&rel_to_root);
+        let is_asset = output_file.output_kind == options::OutputKind::Asset;
 
-        let ext: &[u8] = if file.output_kind == options::OutputKind::Asset {
+        let ext: &[u8] = if is_asset {
             pathname.ext_without_leading_dot()
-        } else if file.loader == options::Loader::Css {
+        } else if output_file.loader == options::Loader::Css {
             b"css"
         } else {
             b"js"
         };
 
         let mut template = self.entry_naming_template();
+        if is_asset && pathname.ext.is_empty() {
+            template.data = strings::replace_owned(&template.data, b".[ext]", b"").into();
+        }
         template.placeholder.dir = pathname.dir.into();
         if bun_paths::is_absolute(&rel_to_root) {
             template.resolve_dir(&self.options.root_dir);
@@ -2514,9 +2510,6 @@ impl<'a> Transpiler<'a> {
         template
             .print(&mut dest_path, true)
             .expect("write to Vec<u8>");
-        if pathname.ext.is_empty() {
-            dest_path.pop_if(|last| *last == b'.');
-        }
         bun_paths::to_portable_in_place::<u8>(&mut dest_path);
         dest_path.into_boxed_slice()
     }
@@ -2540,7 +2533,7 @@ impl<'a> Transpiler<'a> {
         let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
-                self.log_could_not_read(file_path_pretty, err.name().as_bytes());
+                self.log_read_error(file_path_pretty, err.name().as_bytes());
                 return None;
             }
         };
@@ -2621,5 +2614,30 @@ impl<'a> Transpiler<'a> {
         Some(crate::output_file::Value::Buffer {
             bytes: result.code.into_boxed_slice(),
         })
+    }
+
+    /// Cold path: `bun build` of a non-JS asset copied verbatim (`.html`,
+    /// `.wasm`, `.node`, sqlite, bunsh, generic `file`). Split out so it
+    /// isn't interleaved (post-LTO) with the hot JS/TS transpile path.
+    #[cold]
+    #[inline(never)]
+    fn build_copied_file_output(
+        &self,
+        output_file: &mut options::OutputFile,
+    ) -> bun_sys::Result<()> {
+        let file = bun_sys::File::openat(FD::cwd(), &output_file.src_path, bun_sys::O::RDONLY, 0)?;
+        let stat = file.stat()?;
+        let template = self.entry_naming_template();
+        let bytes_to_hash = if template.needs(options::PlaceholderField::Hash) {
+            file.read_to_end()?
+        } else {
+            Vec::new()
+        };
+        output_file.output_kind = options::OutputKind::Asset;
+        output_file.size = stat.st_size as usize;
+        output_file.is_executable = stat.st_mode as bun_sys::Mode & bun_sys::S::IXUSR != 0;
+        output_file.value = crate::output_file::Value::Copy;
+        output_file.dest_path = self.transform_only_dest_path(output_file, &bytes_to_hash);
+        Ok(())
     }
 }

@@ -58,7 +58,7 @@ impl OutputFileJsc for OutputFile {
         let mime = self.loader.to_mime_type(&[mime_hint]);
 
         match value {
-            OutputFileValue::Saved(_) => {
+            OutputFileValue::Saved(_) | OutputFileValue::Copy => {
                 let path_to_use: &[u8] = owned_pathname.unwrap_or(&self.src_path);
 
                 let file_blob = match BlobStore::init_file(
@@ -118,7 +118,7 @@ impl OutputFileJsc for OutputFile {
             .to_mime_type(&[self.dest_path.as_ref(), &self.src_path]);
 
         match value {
-            OutputFileValue::Saved(_) => {
+            OutputFileValue::Saved(_) | OutputFileValue::Copy => {
                 let file_blob = BlobStore::init_file(
                     PathOrFileDescriptor::Path(PathLike::owned(self.src_path.to_vec())),
                     Some(mime),

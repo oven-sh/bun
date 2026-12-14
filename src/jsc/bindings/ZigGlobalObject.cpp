@@ -3706,9 +3706,16 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 
 // ====================== end conditional builtin globals ======================
 
+extern "C" void Bun__JSThreads__didEndJob();
+
 ALWAYS_INLINE uint8_t GlobalObject::drainMicrotasksImpl()
 {
     auto& vm = this->vm();
+    auto didEndJob = makeScopeExit([&] {
+        // With script on the stack, as of drainMicrotasks() of bun:jsc, the job goes on.
+        if (threadsEnabled() && !vm.entryScope)
+            Bun__JSThreads__didEndJob();
+    });
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     // A stopped VM has no checkpoint to run: whether or not its termination is still pending here (the

@@ -369,8 +369,6 @@ const cases = {
       once: signal => once(new EventEmitter(), "never", { signal }).catch(() => {}),
       sleep: signal => sleep(1e9, null, { signal }).catch(() => {}),
       addAbortListener: signal => new Promise(resolve => addAbortListener(signal, resolve)),
-      any: signal => signal.aborted || listen(AbortSignal.any([new AbortController().signal, signal])),
-      "any() of any()": signal => signal.aborted || listen(AbortSignal.any([AbortSignal.any([signal])])),
       "a microtask in between": async signal => signal.aborted || (await null, listen(signal)),
     };
     const isLost = Symbol();
@@ -400,19 +398,7 @@ const cases = {
     await check(createElsewhere);
     await check(() => new AbortController());
 
-    // The first reason stays, whichever source has its event first.
-    const theirs = createElsewhere();
-    same(theirs.signal.aborted, false);
-    new Thread(() => theirs.abort("theirs")).join();
-    const own = new AbortController();
-    const any = AbortSignal.any([theirs.signal, own.signal]);
-    const heardAny = listen(any);
-    same(any.reason, "theirs");
-    own.abort("own");
-    await heardAny;
-    same(any.reason, "theirs");
-
-    // One that could know of the abort gets no event, as without threads. An event of `control` comes after one of `signal` would.
+    // An event of `control` comes after one of `signal` would.
     const isHeard = async (signal, control = new AbortController()) => {
       let heard = false;
       signal.addEventListener("abort", () => (heard = true));
@@ -421,6 +407,37 @@ const cases = {
       await last;
       return heard;
     };
+
+    // A signal that is made after the abort is aborted from the start, with the reason of the first.
+    for (const controller of [new AbortController(), createElsewhere()]) {
+      new Thread(() => controller.abort("first")).join();
+      const any = AbortSignal.any([controller.signal, AbortSignal.abort("second")]);
+      same([any.aborted, any.reason, await isHeard(AbortSignal.any([controller.signal]))], [true, "first", false]);
+    }
+
+    const told = createElsewhere();
+    same(told.signal.aborted, false);
+    new Thread(() => told.abort("reason")).join();
+    const ofAny = AbortSignal.any([AbortSignal.any([told.signal])]);
+    same([ofAny.aborted, ofAny.reason, await isHeard(ofAny)], [true, "reason", false]);
+
+    // Microtasks that run in the middle of a task do not end it.
+    const asked = createElsewhere();
+    same(asked.signal.aborted, false);
+    require("bun:jsc").drainMicrotasks();
+    new Thread(() => asked.abort()).join();
+    assert.notStrictEqual(await unlessLost(listen(asked.signal)), isLost);
+
+    // It remembers many at once.
+    const many = Array.from({ length: 500 }, createElsewhere);
+    same(
+      many.some(controller => controller.signal.aborted),
+      false,
+    );
+    new Thread(() => many.forEach(controller => controller.abort())).join();
+    assert.notStrictEqual(await unlessLost(Promise.all(many.map(controller => listen(controller.signal)))), isLost);
+
+    // One that could know of the abort gets no event, as without threads.
     const unheard = {
       "never asked": ({ abort }) => abort(),
       "was told true": ({ signal, abort }) => (same(signal.aborted, false), abort(), same(signal.aborted, true)),

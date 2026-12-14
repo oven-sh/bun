@@ -33,6 +33,11 @@ impl<K: Eq + core::hash::Hash + Copy, V: Clone, const LIMIT: usize> Latest<K, V,
         Some(found)
     }
 
+    /// It does not count as another use, which could push out others.
+    fn has(&self, key: K) -> bool {
+        self.newer.contains_key(&key) || self.older.contains_key(&key)
+    }
+
     fn add(&mut self, key: K, value: V) {
         if self.newer.len() == LIMIT {
             self.older = core::mem::take(&mut self.newer);
@@ -109,7 +114,7 @@ pub(crate) fn remember(id: u64) {
         IS_USED.store(true, Ordering::Relaxed);
     }
     with_ids_of_this_thread(true, |ids| {
-        if ids.get(id).is_none() {
+        if !ids.has(id) {
             ids.add(id, ());
         }
     });
@@ -120,7 +125,7 @@ pub(crate) fn forget(id: u64) {
 }
 
 pub(crate) fn remembers(id: u64) -> bool {
-    with_ids_of_this_thread(false, |ids| ids.get(id).is_some()).unwrap_or(false)
+    with_ids_of_this_thread(false, |ids| ids.has(id)).unwrap_or(false)
 }
 
 /// The job and its microtasks have run.

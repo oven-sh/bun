@@ -212,17 +212,6 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
     }
 }
 
-/// For `AbortSignal.any()`: the signal whose event this thread gets, and the reason if that is yet to come.
-pub(super) fn to_depend_on(value: JSValue) -> (JSValue, Option<JSValue>) {
-    if !crate::js_threads::enabled() || !js::is_instance(value) {
-        return (value, None);
-    }
-    let heap = JsHeap::from_global(VirtualMachine::get().global());
-    let own = of_this_thread(heap, value);
-    let reason = reason_of_any_thread(value).filter(|_| !own.payload_guard().aborted());
-    (own.to_js(), reason)
-}
-
 /// Brings the signal, or this thread's stand-in for it, up to date with [`State`].
 fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>) -> Outcome {
     let own = of_this_thread(&cx.heap, signal.to_js());

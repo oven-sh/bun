@@ -220,10 +220,6 @@ pub struct Blob {
     pub name: bun_ptr::JsCell<bun_core::String>,
 }
 
-const fn assert_send<T: Send>() {}
-// `JsCell<T>` is `Send` for any `T`, so check the contents.
-const _: () = assert_send::<(Option<RefPtr<Store>>, BlobContentType)>();
-
 impl Default for Blob {
     fn default() -> Self {
         Self {

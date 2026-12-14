@@ -1326,7 +1326,6 @@ pub(crate) struct PipelineTask {
 unsafe impl Send for PipelineTask {}
 
 /// The JS-thread half of a scheduled `PipelineTask`.
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct PipelineJs {
     promise: jsc::JSPromiseStrong,
     deliver: Deliver,
@@ -1337,8 +1336,6 @@ pub(crate) struct PipelineJs {
 /// An ArrayBuffer pinned by `JSC__JSValue__borrowBytesForOffThread` (mode 2)
 /// so user code cannot transfer/detach it while the pool reads; unpinned on drop.
 pub(crate) struct Pin(JSValue);
-// SAFETY: a pin on a heap cell; gone with the heap.
-unsafe impl bun_jsc::job::JsAffine for Pin {}
 impl Pin {
     const NONE: Pin = Pin(JSValue::ZERO);
 }
@@ -1353,15 +1350,13 @@ impl Drop for Pin {
 /// One pending operation's hold on its `Image`: keeps the wrapper Strong while
 /// any are pending, and lets the completion reach the `Image` (JS thread).
 pub(crate) struct PendingTask(jsc::JsPtr<Image>);
-// SAFETY: the Image is stored inline in its wrapper, which the Strong we hold keeps alive.
-unsafe impl bun_jsc::job::JsAffine for PendingTask {}
 impl PendingTask {
     fn new(image: &Image, this_value: JsWrapper<'_, Image>, global: &JSGlobalObject) -> Self {
         if image.pending_tasks.get() == 0 {
             this_value.set_js_ref_strong(global);
         }
         image.pending_tasks.set(image.pending_tasks.get() + 1);
-        // SAFETY: see the JsAffine note.
+        // SAFETY: `image` is stored inline in its wrapper, which `this_ref` roots while `pending_tasks > 0`.
         Self(unsafe { jsc::JsPtr::new(core::ptr::NonNull::from(image)) })
     }
     fn image<'s>(&'s self, _cx: &jsc::JsThread<'_>) -> &'s Image {
@@ -1406,7 +1401,6 @@ pub(crate) enum Input {
     Copied(Vec<u8>),
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) enum Deliver {
     Uint8Array,
     Buffer,

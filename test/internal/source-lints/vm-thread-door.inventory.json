@@ -187,12 +187,12 @@
   "src/runtime/node/node_fs.rs": {
     "WorkPool::schedule*": 3,
     "intrusive_work_task!": [
-      "NewAsyncCpTask"
+      "NewAsyncCpTask",
+      "ReaddirSubtask"
     ],
     "owned_task!": [
       "CpSingleTask",
-      "CpSingleTask",
-      "ReaddirSubtask"
+      "CpSingleTask"
     ]
   },
   "src/runtime/node/node_fs_stat_watcher.rs": {

@@ -25,6 +25,7 @@ pub(super) type EvalOperands = SmallVec<[ValueId; 4]>;
 struct EvalRecord<'l, 'f, 'a, 'c, 'p, 's> {
     lowering: &'l mut FunctionLowering<'f, 'a, 'c, 'p, 's>,
     context: EvalContext,
+    file_declares_arguments: bool,
     entered_from_parameters: FunctionScopes,
     bindings: Vec<EvalBinding>,
     operands: EvalOperands,
@@ -60,7 +61,8 @@ fn compute_scope_depths(file: &FileLowering<'_, '_, '_, '_>, innermost: ScopeId)
         let parameter_variables = BindingRef::Slot(scope, ScopeSlot::ParameterEvalVariables);
         depth += match file.scopes.placement(parameter_variables) {
             Some(_) => 4,
-            None => 2,
+            // Parameters may lie one deeper than their scope, and constants one less deep than theirs.
+            None => 3,
         };
     };
     while scope.is_some() {
@@ -192,6 +194,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 this_scope: None,
                 class: None,
             },
+            file_declares_arguments: false,
             entered_from_parameters: FunctionScopes::new(),
             bindings: Vec::with_capacity(listed_once.len()),
             operands: SmallVec::new(),
@@ -220,9 +223,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let depths = compute_scope_depths(self.file, eval_scope.scope);
         let entered_from_parameters =
             find_functions_entered_from_parameters(self.file.hir, bound, &depths, call);
+        let file_declares_arguments = context.this_scope.is_none()
+            && (self.file)
+                .find_name_of_file(&eval_scope, known::arguments)
+                .is_some();
         let mut record = EvalRecord {
             lowering: self,
             context,
+            file_declares_arguments,
             entered_from_parameters,
             bindings: Vec::new(),
             operands: SmallVec::new(),
@@ -559,7 +567,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             }
             return;
         }
-        if self.context.this_scope.is_none() {
+        if self.context.this_scope.is_none() && !self.file_declares_arguments {
             self.add_arguments_binding(CodeUnit::File, depth);
         }
         let scope = module::file_scope(self.lowering.file);

@@ -469,6 +469,12 @@ impl AnyRoute {
             }
         }
 
+        // Other threads may serve the same `Response`.
+        bindgen::threads::if_shared(argument, |it| StaticRoute::prepare_to_copy(global, it))
+            .transpose()?;
+        let argument = crate::webcore::body::copy_if_shared(global, argument);
+        crate::webcore::body::refuse_if_of_another_thread(global, argument)?;
+
         if let Some(file_route) = FileRoute::from_js(global, argument)? {
             return Ok(Some(AnyRoute::File(file_route)));
         }

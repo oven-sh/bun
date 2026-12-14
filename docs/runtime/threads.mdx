@@ -544,6 +544,8 @@ The read always goes ahead while the thread that has the body waits with `asyncJ
 
 A pending read of another thread's body keeps the reader and the process alive, even if its stream never ends.
 
+Threads can pass one `routes` object to `Bun.serve()`. Each server copies the static responses. If another thread has taken one, for example by reading its `.body` or by returning it from a handler, `Bun.serve()` throws a `ConcurrentAccessError`. Unless the program is compiled, it also throws for an HTML import that another thread loaded.
+
 Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
 
 ## URLs, streams and databases

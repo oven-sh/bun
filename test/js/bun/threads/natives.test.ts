@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { names } from "./natives-fixture.js";
 
@@ -11,7 +11,7 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
   await using proc = Bun.spawn({
     cmd,
     cwd: String(dir),
-    env: { ...bunEnv, STEPS: isDebug ? "10" : "100" },
+    env: { ...bunEnv, STEPS: isDebug ? "10" : "100", MAX_GROWTH_MB: isDebug || isASAN ? "200" : "100" },
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

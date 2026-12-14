@@ -2152,13 +2152,9 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                             }
                         }
 
-                        // The loader can ask for the record twice, which must not run a file again that has deleted itself.
-                        if (text && !claim.isCyclic()) [[unlikely]] {
-                            JSValue entryAfterRun = requireMap->get(globalObject, keyValue);
-                            RETURN_IF_EXCEPTION(scope, nullptr);
-                            if (entryAfterRun != entry)
-                                text = nullptr;
-                        }
+                        // The registry entry keeps this function alive, and the loader can ask for the record twice.
+                        if (text && !claim.isCyclic()) [[unlikely]]
+                            text = nullptr;
                         claim.finish(vm);
                         RETURN_IF_EXCEPTION(scope, nullptr);
                         JSValue exports = moduleObject->exportsObject();

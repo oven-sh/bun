@@ -1,0 +1,107 @@
+// What Bun prints for an error that nothing caught says where the error was made, as Node does, however often it was
+// thrown again on the way.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+async function traceOf(source: string, stdin?: string) {
+  using dir = tempDir("uncaught-trace", { "main.mjs": source });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const frames = stderr.match(/^\s+at .*$/gm) ?? [];
+  return { frames: frames.map(it => it.trim().replace(/\(?\S*main\.mjs:(\d+):\d+\)?$/, "main.mjs:$1")), exitCode };
+}
+
+const origin = `function origin() { throw new Error("made here"); }\n`;
+const made = [`at origin main.mjs:1`];
+
+const kept: [string, string][] = [
+  ["a timer", `let kept; try { origin(); } catch (e) { kept = e; }\nsetTimeout(function later() { throw kept; }, 1);`],
+  ["a tick", `try { origin(); } catch (e) { process.nextTick(function again(e) { throw e; }, e); }`],
+  ["an immediate", `try { origin(); } catch (e) { setImmediate(() => { throw e; }); }`],
+  ["a microtask", `try { origin(); } catch (e) { queueMicrotask(() => { throw e; }); }`],
+  [
+    "a listener",
+    `import { EventEmitter } from "node:events"; const it = new EventEmitter();\nit.on("error", e => { throw e; });\ntry { origin(); } catch (e) { setTimeout(() => it.emit("error", e), 1); }`,
+  ],
+];
+
+for (const [name, rest] of kept) {
+  test.concurrent(`an error thrown again in ${name}`, async () => {
+    const { frames, exitCode } = await traceOf(origin + rest);
+    expect(frames.slice(0, 1)).toEqual(made);
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent(`an error thrown again in ${name} whose stack was read`, async () => {
+    const { frames, exitCode } = await traceOf(origin + rest.replace("(e) {", "(e) { e.stack;"));
+    expect(frames.slice(0, 1)).toEqual(made);
+    expect(exitCode).toBe(1);
+  });
+}
+
+test.concurrent("an error made in a helper names the helper", async () => {
+  const { frames } = await traceOf(
+    `function make() { return new TypeError("x"); }\nfunction thrower() {\n  throw make();\n}\nsetTimeout(thrower, 1);`,
+  );
+  expect(frames.slice(0, 2)).toEqual(["at make main.mjs:1", "at thrower main.mjs:3"]);
+});
+
+test.concurrent("an error thrown where it was made lists the frames beyond Error.stackTraceLimit", async () => {
+  const { frames } = await traceOf(
+    `Error.stackTraceLimit = 2;\nfunction deep(n) { if (n) return deep(n - 1) + 1; throw new Error("x"); }\nsetTimeout(() => deep(6), 1);`,
+  );
+  expect(frames.length).toBeGreaterThanOrEqual(7);
+});
+
+test.concurrent("a stack of the program's own without frames leaves those of the throw", async () => {
+  const { frames } = await traceOf(
+    `const e = new Error("x"); e.stack = "nothing of the kind";\nsetTimeout(function later() { throw e; }, 1);`,
+  );
+  expect(frames).toEqual(["at later main.mjs:2"]);
+});
+
+test.concurrent("what is no Error has the frames of its throw", async () => {
+  const { frames } = await traceOf(`setTimeout(function later() { throw { a: 1 }; }, 1);`);
+  expect(frames).toEqual(["at later main.mjs:1"]);
+});
+
+const thrower = `function listener() { throw new Error("made here"); }\n`;
+const listeners: [string, string][] = [
+  ["data", `process.stdin.on("data", listener);`],
+  ["once data", `process.stdin.once("data", listener);`],
+  ["readable", `process.stdin.on("readable", listener);`],
+  ["end", `process.stdin.resume(); process.stdin.on("end", listener);`],
+  ["keypress", `import rl from "node:readline"; rl.emitKeypressEvents(process.stdin); process.stdin.on("keypress", listener);`],
+  ["line", `import rl from "node:readline"; rl.createInterface({ input: process.stdin }).on("line", listener);`],
+];
+for (const [name, rest] of listeners) {
+  test.concurrent(`an error of a listener of standard input: ${name}`, async () => {
+    const { frames, exitCode } = await traceOf(thrower + rest, "abc\n");
+    expect(frames.slice(0, 1)).toEqual(["at listener main.mjs:1"]);
+    expect(exitCode).toBe(1);
+  });
+}
+
+for (const [event, request] of [
+  ["upgrade", "GET / HTTP/1.1\\r\\nHost: a\\r\\nConnection: Upgrade\\r\\nUpgrade: x\\r\\n\\r\\n"],
+  ["connect", "CONNECT a:1 HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n"],
+]) {
+  test.concurrent(`an error of a listener of a server: ${event}`, async () => {
+    const { frames, exitCode } = await traceOf(
+      thrower +
+        `import http from "node:http"; import net from "node:net";
+const server = http.createServer().on("${event}", listener).listen(0, () => {
+  net.connect(server.address().port).on("error", () => {}).write("${request}");
+});`,
+    );
+    expect(frames.slice(0, 1)).toEqual(["at listener main.mjs:1"]);
+    expect(exitCode).toBe(1);
+  });
+}

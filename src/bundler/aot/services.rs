@@ -700,6 +700,16 @@ impl SourceProvider for BundlerServices {
         }
     }
 
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        match &self.plugins {
+            Some(plugins) => plugins.resolve_all(requests),
+            None => WithoutServices.resolve_all(requests),
+        }
+    }
+
     fn has_resolve_plugins(&self) -> bool {
         self.plugins.is_some()
     }

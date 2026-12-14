@@ -1334,6 +1334,40 @@ impl CodeHost for LoadHost<'_> {
         }
     }
 
+    fn prepare_to_resolve<'n>(
+        &self,
+        importer: &'n [u8],
+        imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+    ) {
+        if !self.input.provider.has_resolve_plugins() {
+            return;
+        }
+        let requests = imports.map(|(specifier, kind, form)| CodeRequest {
+            specifier,
+            importer,
+            directory: b"",
+            kind,
+            form,
+        });
+        // As `resolve_code()` asks them.
+        let is_asked_of_plugins = |request: &CodeRequest<'_>| {
+            let specifier = request.specifier;
+            let is_import = request.kind != CodeImportKind::EntryPoint;
+            let may_be_text = matches!(
+                request.form,
+                CodeImportForm::Macro | CodeImportForm::WrittenByHost
+            );
+            is_import
+                && !may_be_text
+                && !specifier.is_empty()
+                && specifier != BUNDLE_MODULE
+                && !specifier.starts_with(FOLDER_OF_DATABASE)
+                && self.runtime_resolution(specifier).is_none()
+        };
+        let requests: Vec<CodeRequest<'_>> = requests.filter(is_asked_of_plugins).collect();
+        self.plugins.resolve_all(&requests);
+    }
+
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
         let options = self.input.options;
         let in_memory_files = &options.load.in_memory_files;

@@ -439,10 +439,18 @@ inBothModes("the engine itself uses", flags => {
     const thread = new Thread(() => promise);
     promise.then(() => {}); // shared
     console.log(thread.join() === promise);`;
+  const adopting = (adopt: string) => `
+    const value = {}, promise = Promise.resolve(value);
+    const thread = new Thread(() => void ${adopt});
+    value.added = 1; // shared
+    console.log(!thread.join());`;
   const programs: Record<string, Program> = {
     "a promise that a thread returns": returning(`new Promise(() => {})`),
     "a promise of the host that a thread returns": returning(`Bun.sleep(1)`),
     "an untracked promise that a thread returns": lose + returning(`lose(new Promise(() => {}))`),
+    "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
+    "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
+    "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });

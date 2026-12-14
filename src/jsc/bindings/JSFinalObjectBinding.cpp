@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "CanStayInClone.h"
 #include "MarkedList.h"
 #include "ObjectBindings.h"
 #include "ZigGlobalObject.h"
@@ -379,18 +380,6 @@ extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* s
     ensureStillAliveHere(source);
     return JSValue::encode(copy);
 }
-
-#if ENABLE(AOT)
-static bool canStayInClone(JSValue value)
-{
-    if (!value.isCell())
-        return !value.isDouble() || !std::isnan(value.asDouble()) || !std::signbit(value.asDouble());
-    if (!value.isString())
-        return value.isHeapBigInt();
-    const StringImpl* impl = asString(value)->tryGetValueImpl();
-    return impl && !impl->isSubString();
-}
-#endif
 
 extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGlobalObject* globalObject, bool onlyIfFlat)
 {

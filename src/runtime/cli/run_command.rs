@@ -1163,11 +1163,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let options = bun_jsc::virtual_machine::Options {
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
-            graph: Some(graph),
             smol: ctx.runtime_options.smol,
             ..Default::default()
         };
-        let vm = VirtualMachine::init_with_module_graph(ctx.log, options)?;
+        let vm = VirtualMachine::init_with_module_graph(ctx.log, graph, options)?;
         vm.dns_result_order
             .set(bun_dns::Order::from_string_or_die(&ctx.runtime_options.dns_result_order) as u8);
         crate::cli::run_compiled::decode_requested_crash_report();

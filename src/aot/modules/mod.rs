@@ -367,8 +367,9 @@ fn bind_scanned_modules(
         ModuleKind::CommonJs => texts.marker(module),
         _ => None,
     };
+    let required_by_stars = texts.find_calls_required_by_stars();
     let is_required_by_star =
-        |file: FileId, required: ExprId| texts.is_required_by_star(file, required);
+        |file: FileId, required: ExprId| required_by_stars.binary_search(&(file, required)).is_ok();
     let is_holder_in_erased_getter =
         |file: FileId, holder: ExprId| texts.is_holder_in_erased_getter(file, holder);
     let (found_in_commonjs, mut imports) = run_steps_beside(

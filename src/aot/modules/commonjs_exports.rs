@@ -3285,6 +3285,7 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
         .compiled_files
         .iter()
         .filter(|file| sources.kind(**file) == SourceKind::Program && !is_library[file.idx()]);
+    let required_by_stars = texts.find_calls_required_by_stars();
     let mut taken_in_files: Vec<(FileId, TakenObjects)> = program_files
         .map(|&file| (file, TakenObjects::default()))
         .collect();
@@ -3296,7 +3297,7 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
                 scan,
                 commonjs_file_may_be_main,
                 &find_open_marker,
-                &|required| texts.is_required_by_star(*file, required),
+                &|required| required_by_stars.binary_search(&(*file, required)).is_ok(),
             );
         }
     });
@@ -3634,29 +3635,29 @@ impl CommonJsTexts {
         text.is_some_and(|text| text.has_names && text.holders_in_erased_getters.contains(&holder))
     }
 
-    pub(super) fn is_required_by_star(&self, file: FileId, required: ExprId) -> bool {
-        let own = self.index.find(ModuleRef::File(file));
-        let inner_modules = &self.index.inner_modules;
-        let first = inner_modules.partition_point(|entry| entry.0.0 < file);
-        let inner_modules = inner_modules[first..].iter();
-        let inner_modules = inner_modules.take_while(|entry| entry.0.0 == file);
-        let numbers = inner_modules.map(|entry| entry.1 as usize);
-        let mut texts = own.into_iter().chain(numbers);
-        texts.any(|number| {
-            let text = &self.modules[number];
-            let mut stars = text.stars.iter();
-            let mut spreads = text.spreads.iter();
-            let star = stars.find(|star| star.required() == Some(required));
-            match text.has_names {
-                true => star.is_some() || spreads.any(|spread| spread.required == required),
-                false => star.is_some_and(|star| {
-                    star.helper().is_none() && text.only_loads(star) && {
+    /// The calls that load the modules of stars and spreads, in order.
+    pub(super) fn find_calls_required_by_stars(&self) -> Vec<(FileId, ExprId)> {
+        let mut calls = Vec::new();
+        for text in &self.modules {
+            for star in &text.stars {
+                let Some(required) = star.required() else {
+                    continue;
+                };
+                let is_read_by_star = text.has_names
+                    || star.helper().is_none() && text.only_loads(star) && {
                         let source = self.index.find(star.module);
                         source.is_some_and(|it| self.modules[it].lists_names_without_effects())
-                    }
-                }),
+                    };
+                if is_read_by_star {
+                    calls.push((text.file, required));
+                }
             }
-        })
+            if text.has_names {
+                calls.extend(text.spreads.iter().map(|it| (text.file, it.required)));
+            }
+        }
+        calls.shared_sort_unstable();
+        calls
     }
 
     /// The modules that the literal which `module` exports spreads, where they bring it `name`.

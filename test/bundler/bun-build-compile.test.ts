@@ -20,6 +20,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -40,6 +41,9 @@ function replaceExecutable(path: string, bytes: Buffer) {
   rmSync(path);
   writeFileSync(path, bytes, { mode: 0o755 });
 }
+
+// An order file is written under a temporary name, the time XOR the pid, which two runs that end together can share.
+const orderFileBelow = (dir: string) => join(mkdtempSync(join(dir, "order-")), "app.order");
 
 describe("Bun.build compile", () => {
   test("compile with current platform target string", async () => {
@@ -1247,19 +1251,21 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
         });
         const [, , buildExit] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
         expect(buildExit).toBe(0);
-        const record = async (argv: string[], out: string) => {
+        const record = async (argv: string[]) => {
+          const out = orderFileBelow(workerCwd);
           await using proc = Bun.spawn({
             cmd: [join(workerCwd, exe("app")), ...argv],
-            env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(workerCwd, out) },
+            env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: out },
             stdout: "pipe",
             stderr: "pipe",
           });
           const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-          const lines = (await Bun.file(join(workerCwd, out)).text()).split("\n");
+          const lines = (await Bun.file(out).text()).split("\n");
           const of = (kind: string) =>
             new Set(lines.filter(line => line.startsWith(kind + " ")).map(line => line.slice(2)));
           const other = lines.filter(line => !/^(v3|[FSMNK] [0-9a-f]{16}|)$/.test(line));
           return {
+            out,
             stdout,
             exitCode,
             other,
@@ -1269,7 +1275,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             notDecoded: of("K"),
           };
         };
-        const [alone, withWorker] = await Promise.all([record([], "alone.order"), record(["worker"], "worker.order")]);
+        const [alone, withWorker] = await Promise.all([record([]), record(["worker"])]);
         expect({ stdout: alone.stdout, exitCode: alone.exitCode, other: alone.other }).toEqual({
           stdout: "MAINMAIN no worker\n",
           exitCode: 0,
@@ -1291,7 +1297,14 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
 
         // bytecodeOrderStats() counts per thread, in a Worker too.
         await using ordered = Bun.spawn({
-          cmd: [bunExe(), "build", ...workerBuildArgs, "--bytecode-order=worker.order", "--outfile", exe("ordered")],
+          cmd: [
+            bunExe(),
+            "build",
+            ...workerBuildArgs,
+            `--bytecode-order=${withWorker.out}`,
+            "--outfile",
+            exe("ordered"),
+          ],
           env: bunEnv,
           cwd: workerCwd,
           stdout: "pipe",
@@ -1748,19 +1761,13 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
           built = String(selfKillDir);
         }, 120_000);
 
-        // The file is written under a temporary name, the time XOR the pid, which two runs that end together can share.
-        function inFolderOfItsOwn(name: string) {
-          mkdirSync(join(built, name));
-          return join(built, name, "app.order");
-        }
-
         // A signal that does not end the process does not end the recording either: the file is written at the real exit.
         test.concurrent(
           "SIGWINCH: the recording goes on",
           async () => {
             const dir = built;
-            const record = async (argv: string[], name: string) => {
-              const out = inFolderOfItsOwn(name);
+            const record = async (argv: string[]) => {
+              const out = orderFileBelow(dir);
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), ...argv],
                 env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: out },
@@ -1771,10 +1778,10 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
               const lines = (await Bun.file(out).text()).split("\n");
               return { stdout, exitCode, decoded: lines.filter(line => line.startsWith("F ")).length };
             };
-            const winch = await record(["SIGWINCH"], "SIGWINCH");
+            const winch = await record(["SIGWINCH"]);
             expect({ stdout: winch.stdout, exitCode: winch.exitCode }).toEqual({ stdout: "ran\nafter\n", exitCode: 0 });
             // One more function than a run that ends at the signal: the one that ran after it.
-            const term = await record(["SIGTERM"], "SIGTERM-compared");
+            const term = await record(["SIGTERM"]);
             expect(winch.decoded).toBeGreaterThan(term.decoded);
           },
           60_000,
@@ -1787,7 +1794,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             "sent %s: the recording is there",
             async how => {
               const dir = built;
-              const out = inFolderOfItsOwn(`${signal}-${how.replaceAll(" ", "-")}`);
+              const out = orderFileBelow(dir);
               const onTerminal = how.endsWith("on a terminal");
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), signal, how],

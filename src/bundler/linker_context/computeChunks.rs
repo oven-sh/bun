@@ -6,7 +6,6 @@ use bun_alloc::Arena; // bumpalo::Bump re-export
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
 use bun_core::strings;
 use bun_paths::Path;
-use bun_sourcemap::SourceMapPieces;
 use bun_wyhash::{self, Wyhash};
 
 use crate::bun_fs;
@@ -101,6 +100,8 @@ pub(crate) fn compute_chunks<'a>(
     let could_be_browser_target_from_server_build =
         this.options.target.is_server_side() && this.graph.html_source_indices.len() > 0;
     let has_server_html_imports = parse_graph.html_imports.len() > 0;
+    let hashbangs = this.graph.ast.items_hashbang();
+    let banner_has_hashbang = this.options.banner.starts_with(b"#!");
 
     // Create chunks for entry points
     for (entry_id_, &source_index) in entry_source_indices.iter().enumerate() {
@@ -145,7 +146,6 @@ pub(crate) fn compute_chunks<'a>(
                     entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
                     entry_bits: entry_point_chunk_bits.clone()?,
                     content: chunk::Content::Html,
-                    output_source_map: SourceMapPieces::init(),
                     flags: make_flags(
                         false,
                         could_be_browser_target_from_server_build
@@ -181,7 +181,6 @@ pub(crate) fn compute_chunks<'a>(
                     content: chunk::Content::Css(chunk::CssChunk {
                         imports_in_chunk_in_order: order,
                     }),
-                    output_source_map: SourceMapPieces::init(),
                     flags: make_flags(
                         has_html_chunk,
                         could_be_browser_target_from_server_build
@@ -204,7 +203,6 @@ pub(crate) fn compute_chunks<'a>(
             entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
             entry_bits: entry_point_chunk_bits,
             content: chunk::Content::Javascript(chunk::JavaScriptChunk::default()),
-            output_source_map: SourceMapPieces::init(),
             flags: make_flags(
                 has_html_chunk,
                 could_be_browser_target_from_server_build
@@ -212,6 +210,10 @@ pub(crate) fn compute_chunks<'a>(
             ),
             ..Default::default()
         };
+        js_chunk_entry.value_ptr.flags.set(
+            chunk::Flags::IS_EXECUTABLE,
+            banner_has_hashbang || !hashbangs[source_index as usize].is_empty(),
+        );
 
         {
             // If this JS entry point has an associated CSS entry point, generate it
@@ -269,7 +271,6 @@ pub(crate) fn compute_chunks<'a>(
                             imports_in_chunk_in_order: order,
                         }),
                         files_with_parts_in_chunk: css_files_with_parts_in_chunk,
-                        output_source_map: SourceMapPieces::init(),
                         flags: make_flags(
                             has_html_chunk,
                             could_be_browser_target_from_server_build
@@ -342,7 +343,6 @@ pub(crate) fn compute_chunks<'a>(
                                 content: chunk::Content::Javascript(
                                     chunk::JavaScriptChunk::default(),
                                 ),
-                                output_source_map: SourceMapPieces::init(),
                                 flags: make_flags(false, is_browser_chunk_from_server_build),
                                 ..Default::default()
                             };
@@ -617,9 +617,8 @@ pub(crate) fn compute_chunks<'a>(
             }
         }
 
-        let pathname = bun_fs::PathName::init(
-            output_paths[chunk.entry_point.entry_point_id() as usize].slice(),
-        );
+        let pathname =
+            bun_fs::PathName::init(output_paths[chunk.entry_point.entry_point_id() as usize]);
         chunk.template.placeholder.name = pathname.base.to_vec().into_boxed_slice();
         chunk.template.placeholder.ext = chunk.content.ext().to_vec().into_boxed_slice();
 

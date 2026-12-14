@@ -1,3 +1,4 @@
+import { readSync } from "node:fs";
 const which: string = process.argv[2] ?? "";
 const rounds: number = Number(process.argv[3] ?? "64");
 
@@ -70,5 +71,12 @@ const loops: Record<string, (n: number) => number> = {
   },
 };
 
-if (which) console.log(which, loops[which](rounds));
-else for (const name in loops) console.log(name, loops[name](rounds), loops[name](3));
+if (which) {
+  const answer = new Uint8Array(1);
+  // No collection is under way from here on.
+  Bun.gc(true);
+  console.log("ready");
+  readSync(0, answer);
+  console.log(which, loops[which](rounds));
+  readSync(0, answer);
+} else for (const name in loops) console.log(name, loops[name](rounds), loops[name](3));

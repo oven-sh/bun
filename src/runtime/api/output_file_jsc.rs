@@ -23,7 +23,7 @@ use crate::webcore::blob::store::{Bytes, Data, StoreExt as _};
 use crate::webcore::blob::{BlobContentType, SizeType as BlobSizeType, Store as BlobStore};
 
 #[inline]
-fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType, global_this: &JSGlobalObject) -> Blob {
+fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType) -> Blob {
     Blob {
         size: Cell::new(bytes.len() as BlobSizeType),
         content_type: JsCell::new(BlobContentType::from_mime(&mime)),
@@ -31,7 +31,7 @@ fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType, global_this: &JSGlobalO
             let data = Data::Bytes(Bytes::init(bytes.into_vec()));
             RefPtr::new(BlobStore::new(data, mime))
         })),
-        ..Blob::init_empty(global_this)
+        ..Blob::default()
     }
 }
 
@@ -39,7 +39,7 @@ fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType, global_this: &JSGlobalO
 /// `bun_bundler` crate (the base `bun_bundler` crate has no JSC dep).
 pub(crate) trait OutputFileJsc {
     fn to_js(&mut self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue;
-    fn to_blob(&mut self, global_this: &JSGlobalObject) -> Result<Blob, crate::Error>;
+    fn to_blob(&mut self) -> Result<Blob, crate::Error>;
 }
 
 impl OutputFileJsc for OutputFile {
@@ -71,7 +71,7 @@ impl OutputFileJsc for OutputFile {
                 };
 
                 BuildArtifact {
-                    blob: Blob::init_with_store(file_blob, global_object),
+                    blob: Blob::init_with_store(file_blob),
                     hash: self.hash,
                     loader: self.input_loader,
                     output_kind: self.output_kind,
@@ -94,7 +94,7 @@ impl OutputFileJsc for OutputFile {
                 };
 
                 BuildArtifact {
-                    blob: Blob::init_with_store(file_blob, global_object),
+                    blob: Blob::init_with_store(file_blob),
                     hash: self.hash,
                     loader: self.input_loader,
                     output_kind: self.output_kind,
@@ -103,7 +103,7 @@ impl OutputFileJsc for OutputFile {
                 .to_js(global_object)
             }
             OutputFileValue::Buffer { bytes } => {
-                let blob = init_blob_with_mime(bytes, mime, global_object);
+                let blob = init_blob_with_mime(bytes, mime);
 
                 let path: Box<[u8]> = match owned_pathname {
                     Some(p) => Box::from(p),
@@ -126,7 +126,7 @@ impl OutputFileJsc for OutputFile {
         }
     }
 
-    fn to_blob(&mut self, global_this: &JSGlobalObject) -> Result<Blob, crate::Error> {
+    fn to_blob(&mut self) -> Result<Blob, crate::Error> {
         let value = core::mem::replace(
             &mut self.value,
             OutputFileValue::Buffer {
@@ -144,16 +144,16 @@ impl OutputFileJsc for OutputFile {
                     PathOrFileDescriptor::Path(PathLike::owned(copy.pathname.to_vec())),
                     Some(mime),
                 )?;
-                Ok(Blob::init_with_store(file_blob, global_this))
+                Ok(Blob::init_with_store(file_blob))
             }
             OutputFileValue::Saved(_) => {
                 let file_blob = BlobStore::init_file(
                     PathOrFileDescriptor::Path(PathLike::owned(self.src_path.to_vec())),
                     Some(mime),
                 )?;
-                Ok(Blob::init_with_store(file_blob, global_this))
+                Ok(Blob::init_with_store(file_blob))
             }
-            OutputFileValue::Buffer { bytes } => Ok(init_blob_with_mime(bytes, mime, global_this)),
+            OutputFileValue::Buffer { bytes } => Ok(init_blob_with_mime(bytes, mime)),
             OutputFileValue::Noop => panic!("Cannot convert noop output file to blob"),
         }
     }

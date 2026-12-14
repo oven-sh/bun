@@ -428,9 +428,7 @@ fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -
     let console = vm_console(global);
     let default_indent = console.default_indent.get();
     let mut writer = console.writer_for(stream);
-    if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-        (hooks.console_on_before_print)();
-    }
+    (crate::virtual_machine::runtime_hooks().console_on_before_print)();
     if formatter::write_indent_n(u32::from(default_indent), &mut writer).is_err() {
         return Ok(());
     }
@@ -522,10 +520,8 @@ fn print_message(
     // LAYERING: `Jest::runner()` lives in `bun_runtime::test_runner` (forward
     // dep on the high tier). Dispatch through `RuntimeHooks` instead — the
     // high-tier hook checks `Jest.runner` and calls `onBeforePrint()`; no-op
-    // when `bun test` isn't running or hooks aren't installed.
-    if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-        (hooks.console_on_before_print)();
-    }
+    // when `bun test` isn't running.
+    (crate::virtual_machine::runtime_hooks().console_on_before_print)();
 
     let mut print_length = vals.len();
 
@@ -3306,16 +3302,9 @@ pub mod formatter {
                 Tag::Boolean => self.print_boolean::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::GlobalObject => self.print_global_object::<ENABLE_ANSI_COLORS>(writer_),
                 Tag::Map => self.print_map_like::<ENABLE_ANSI_COLORS, false>(writer_, value),
-                Tag::MapIterator => self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(
-                    writer_,
-                    value,
-                    "MapIterator",
-                ),
-                Tag::SetIterator => self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(
-                    writer_,
-                    value,
-                    "SetIterator",
-                ),
+                Tag::MapIterator | Tag::SetIterator => {
+                    self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(writer_, value, format)
+                }
                 Tag::Set => self.print_set::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::ToJSON => self.print_to_json::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::JSON => self.print_json::<ENABLE_ANSI_COLORS>(writer_, value, js_type),
@@ -4479,11 +4468,9 @@ pub mod formatter {
             // the high tier owns the downcasts. Hook returns `true` when it
             // formatted `value`; otherwise we fall through to the generic
             // object printer below.
-            if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-                let handled = (hooks.console_print_runtime_object)(self, writer_, value, C)?;
-                if handled {
-                    return Ok(());
-                }
+            let hooks = crate::virtual_machine::runtime_hooks();
+            if (hooks.console_print_runtime_object)(self, writer_, value, C)? {
+                return Ok(());
             }
 
             if js_type != jsc::JSType::DOMWrapper {
@@ -4575,8 +4562,9 @@ pub mod formatter {
             &mut self,
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
-            label: &'static str,
+            tag: Tag,
         ) -> JsResult<()> {
+            let label: &'static str = tag.into();
             if self.depth > self.max_depth {
                 return self.print_depth_exceeded_marker::<C>(writer_, label);
             }
@@ -4603,7 +4591,7 @@ pub mod formatter {
                         return Ok(());
                     }
                     // Only the MapIterator case writes a trailing space.
-                    if count > 0 && label == "MapIterator" {
+                    if count > 0 && tag == Tag::MapIterator {
                         let _ = writer_.write_all(b" ");
                     }
                 } else {

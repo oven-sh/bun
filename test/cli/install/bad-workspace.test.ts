@@ -6,6 +6,7 @@ import { open } from "fs/promises";
 import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import { dirname, join } from "path";
+import { TestRegistry } from "registry";
 
 let cwd: string;
 
@@ -204,7 +205,8 @@ test.concurrent.each([
   expect(exitCode).toBe(1);
 });
 
-test("workspace with ./ should not crash", () => {
+test("workspace with ./ should not crash", async () => {
+  using registry = new TestRegistry().start();
   writeFileSync(
     `${cwd}/package.json`,
     JSON.stringify(
@@ -213,7 +215,7 @@ test("workspace with ./ should not crash", () => {
         version: "1.0.0",
         workspaces: ["./", "some-workspace"],
         devDependencies: {
-          "@eslint/js": "^9.28.0",
+          "no-deps": "^1.0.0",
         },
       },
       null,
@@ -232,14 +234,14 @@ test("workspace with ./ should not crash", () => {
       2,
     ),
   );
-  const { stderr, exitCode } = spawnSync({
+  await using proc = spawn({
     cmd: [bunExe(), "install"],
     cwd,
-    env: bunEnv,
+    env: { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url },
     stderr: "pipe",
-    stdout: "pipe",
+    stdout: "ignore",
   });
-  const text = stderr!.toString();
+  const [text, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
   // Should not crash, should succeed
   expect(exitCode).toBe(0);
@@ -247,7 +249,8 @@ test("workspace with ./ should not crash", () => {
   expect(text).not.toContain("Internal assertion failure");
 });
 
-test("workspace with .\\ should not crash", () => {
+test("workspace with .\\ should not crash", async () => {
+  using registry = new TestRegistry().start();
   writeFileSync(
     `${cwd}/package.json`,
     JSON.stringify(
@@ -256,7 +259,7 @@ test("workspace with .\\ should not crash", () => {
         version: "1.0.0",
         workspaces: [".\\", "some-workspace"],
         devDependencies: {
-          "@eslint/js": "^9.28.0",
+          "no-deps": "^1.0.0",
         },
       },
       null,
@@ -275,14 +278,14 @@ test("workspace with .\\ should not crash", () => {
       2,
     ),
   );
-  const { stderr, exitCode } = spawnSync({
+  await using proc = spawn({
     cmd: [bunExe(), "install"],
     cwd,
-    env: bunEnv,
+    env: { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url },
     stderr: "pipe",
-    stdout: "pipe",
+    stdout: "ignore",
   });
-  const text = stderr!.toString();
+  const [text, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
   // Should not crash, should succeed
   expect(exitCode).toBe(0);

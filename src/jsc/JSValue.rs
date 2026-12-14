@@ -10,7 +10,6 @@ use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 
-use crate::array_buffer::MarkedArrayBuffer_deallocator;
 use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope};
 use crate::webcore::structured_clone;
 use crate::{
@@ -503,7 +502,7 @@ impl JSValue {
         JSC__JSValue__jsEmptyString(global)
     }
     pub fn create_empty_object(global: &JSGlobalObject, len: usize) -> JSValue {
-        JSC__JSValue__createEmptyObject(global, len)
+        JSObject::create_empty(global, len).to_js()
     }
     pub fn create_empty_object_with_null_prototype(global: &JSGlobalObject) -> JSValue {
         JSC__JSValue__createEmptyObjectWithNullPrototype(global)
@@ -575,7 +574,7 @@ impl JSValue {
                 bytes.len(),
                 core::ptr::null_mut(),
                 if is_allocated {
-                    Some(MarkedArrayBuffer_deallocator)
+                    Some(bun_alloc::c_thunks::mi_free_bytes)
                 } else {
                     None
                 },
@@ -585,30 +584,19 @@ impl JSValue {
     pub fn create_buffer_from_box(global: &JSGlobalObject, bytes: Box<[u8]>) -> JsResult<JSValue> {
         Self::create_buffer(global, bytes.into_vec())
     }
-    /// `JSValue.createBufferWithCtx` — wrap a foreign-owned byte
-    /// range in a Node `Buffer`, transferring ownership to JS. `free(ptr, ctx)`
-    /// runs exactly once: when the Buffer's backing store is collected, or
-    /// before this returns `Err`.
-    ///
-    /// # Safety
-    /// `bytes` must describe a valid allocation whose ownership transfers to
-    /// JSC; `ctx` must remain valid until `free` runs.
-    pub unsafe fn create_buffer_with_ctx(
+    pub fn create_buffer_from_private_copy(
         global: &JSGlobalObject,
-        bytes: core::ptr::NonNull<[u8]>,
-        ctx: *mut c_void,
-        free: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        copy: bun_sys::private_copy::PrivateCopy,
     ) -> JsResult<JSValue> {
-        let len = bytes.len();
-        // SAFETY: `global` is live; `bytes` describes a valid range whose
-        // ownership transfers to JSC and is released via `free` on collection.
+        let bytes = copy.into_raw();
+        // SAFETY: the mapping is live, and only the deallocator unmaps it.
         host_fn::from_js_host_call(global, || unsafe {
             JSBuffer__bufferFromPointerAndLengthAndDeinit(
                 global,
                 bytes.as_ptr().cast::<u8>(),
-                len,
-                ctx,
-                Some(free),
+                bytes.len(),
+                core::ptr::without_provenance_mut(bytes.len()),
+                Some(bun_sys::Mmap::unmap_raw),
             )
         })
     }
@@ -1888,7 +1876,6 @@ unsafe extern "C" {
     safe fn JSC__JSValue__isAnyInt(this: JSValue) -> bool;
     safe fn JSC__JSValue__jsNumberFromDouble(n: f64) -> JSValue;
     safe fn JSC__JSValue__jsEmptyString(global: &JSGlobalObject) -> JSValue;
-    safe fn JSC__JSValue__createEmptyObject(global: &JSGlobalObject, len: usize) -> JSValue;
     safe fn JSC__JSValue__createEmptyObjectWithNullPrototype(global: &JSGlobalObject) -> JSValue;
     safe fn JSC__JSValue__createObject2(
         global: &JSGlobalObject,

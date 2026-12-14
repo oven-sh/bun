@@ -412,13 +412,19 @@ fn type_predicates<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Loop {
+    ForIn,
+    ForOf,
+}
+
 /// A declaration in a `for-in` or `for-of` head that has an initializer or a type annotation.
 fn loop_heads<'a>(file: &'a File<'a>, has_scopes: bool, all: &mut Vec<SyntaxError>) {
     let hir = &file.hir;
     for (i, raw) in hir.stmts.iter().enumerate() {
-        let (left, word) = match raw.kind {
-            StmtKind::ForIn { left, .. } => (left, "in"),
-            StmtKind::ForOf { left, .. } => (left, "of"),
+        let (left, kind) = match raw.kind {
+            StmtKind::ForIn { left, .. } => (left, Loop::ForIn),
+            StmtKind::ForOf { left, .. } => (left, Loop::ForOf),
             _ => continue,
         };
         let Some(head) = hir.stmts.get(left.idx()) else {
@@ -443,36 +449,44 @@ fn loop_heads<'a>(file: &'a File<'a>, has_scopes: bool, all: &mut Vec<SyntaxErro
         if only.init.is_some() {
             let is_lexical = only.kind != VarKind::Var;
             // Annex B allows `for (var a = 1 in b)` in sloppy mode.
-            let is_accepted = word == "in"
+            let is_accepted = kind == Loop::ForIn
                 && !is_lexical
                 && matches!(name.kind, PatKind::Ident(_))
                 && (!has_scopes
                     || !is_strict_mode(Node::Stmt(Stmt::from_raw(file, i as u32)).scope(), file));
             if !is_accepted {
-                let message =
-                    format!("for-{word} loop variable declaration may not have an initializer");
-                let stage = match word == "in" && is_lexical {
+                let message = match kind {
+                    Loop::ForIn => "for-in loop variable declaration may not have an initializer",
+                    Loop::ForOf => "for-of loop variable declaration may not have an initializer",
+                };
+                let stage = match kind == Loop::ForIn && is_lexical {
                     true => Stage::Parser,
                     false => Stage::Semantic,
                 };
                 all.push(error(
                     0,
                     Span::new(head.start, head.loc.end),
-                    &message,
+                    message,
                     stage,
                 ));
             }
         }
         if only.ty.is_some() {
-            let code = if word == "in" { 2404 } else { 2483 };
-            let message = format!(
-                "The left-hand side of a 'for...{word}' statement cannot use a type annotation."
-            );
+            let (code, message) = match kind {
+                Loop::ForIn => (
+                    2404,
+                    "The left-hand side of a 'for...in' statement cannot use a type annotation.",
+                ),
+                Loop::ForOf => (
+                    2483,
+                    "The left-hand side of a 'for...of' statement cannot use a type annotation.",
+                ),
+            };
             let help = "This iterator's type will be inferred from the iterable. You can safely remove the type annotation.";
             let found = error(
                 code,
                 Span::new(name.pos, name.end),
-                &message,
+                message,
                 Stage::Semantic,
             );
             all.push(found.help(Cow::Borrowed(help)));

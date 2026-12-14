@@ -8,7 +8,7 @@ use crate::span::Span;
 use crate::tokens::skip_trivia;
 use bun_collections::ByteSet;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner};
-use bun_sema::hir::{self, NameKind};
+use bun_sema::hir::{self, ImportPhase, NameKind};
 
 // ───────────────────────────── functions ─────────────────────────────
 
@@ -1615,12 +1615,12 @@ impl<'a> Import<'a> {
     /// `import source ..`
     #[inline]
     pub fn is_source_phase(self) -> bool {
-        self.raw().phase == hir::ImportPhase::Source
+        self.phase() == ImportPhase::Source
     }
 
-    /// `"defer"` for `import defer ..`, `"source"` for `import source ..`.
-    pub fn phase(self) -> Option<&'static str> {
-        super::expr::phase_name(self.raw().phase)
+    #[inline]
+    pub fn phase(self) -> ImportPhase {
+        self.raw().phase
     }
 
     /// `import "spec"`

@@ -2363,8 +2363,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // ts_namespace is set for the enum scope (push_scope_for_visit_pass populated it
         // during the parse pass); exported_members is an arena-backed `StoreRef`.
-        let mut exported_members: js_ast::StoreRef<js_ast::TSNamespaceMemberMap> =
-            p.current_scope.ts_namespace.unwrap().exported_members;
+        let ts_namespace = p.current_scope.ts_namespace.as_ref().unwrap();
+        let mut exported_members = ts_namespace.exported_members;
 
         // We normally don't fold numeric constants because they might increase code
         // size, but it's important to fold numeric constants inside enums since

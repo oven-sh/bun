@@ -68,6 +68,14 @@ impl Constant {
     }
 }
 
+/// Not in upstream: what is folded is printed at each use, and each `s += s` doubles it. A longer string stays a variable.
+/// In bytes or in UTF-16 units: it only bounds the output.
+const MAX_FOLDED_STRING_LEN: usize = 4096;
+
+fn is_long_string(value: &PrimitiveValue) -> bool {
+    matches!(value, PrimitiveValue::String(s) if s.estring().len() > MAX_FOLDED_STRING_LEN)
+}
+
 /// Map of known constant values. Iteration order does not affect correctness —
 /// this map is only used for lookups.
 type Constants = IdMap<IdentifierId, Constant>;
@@ -301,7 +309,10 @@ fn evaluate_instruction(
             let prop_value = read(constants, property);
             if let Some(Constant::Primitive { value: prim, .. }) = prop_value {
                 match prim {
-                    PrimitiveValue::String(s) if s.as_bytes().is_some_and(is_valid_identifier) => {
+                    PrimitiveValue::String(s)
+                        if !is_long_string(prim)
+                            && s.as_bytes().is_some_and(is_valid_identifier) =>
+                    {
                         let object = object.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::String(crate::hir::StoreStr::new(
@@ -340,7 +351,10 @@ fn evaluate_instruction(
             let prop_value = read(constants, property);
             if let Some(Constant::Primitive { value: prim, .. }) = prop_value {
                 match prim {
-                    PrimitiveValue::String(s) if s.as_bytes().is_some_and(is_valid_identifier) => {
+                    PrimitiveValue::String(s)
+                        if !is_long_string(prim)
+                            && s.as_bytes().is_some_and(is_valid_identifier) =>
+                    {
                         let object = object.clone();
                         let store_value = value.clone();
                         let loc = *loc;
@@ -591,8 +605,8 @@ fn evaluate_instruction(
                         ))
                     }
                     PrimitiveValue::String(s) => match s.as_bytes() {
-                        Some(b) => result.extend_from_slice(b),
-                        None => return None,
+                        Some(b) if !is_long_string(sub_prim) => result.extend_from_slice(b),
+                        _ => return None,
                     },
                     // TS rejects undefined subexpression values
                     PrimitiveValue::Undefined => return None,
@@ -600,6 +614,9 @@ fn evaluate_instruction(
 
                 result.extend_from_slice(quasis[quasi_index].cooked.unwrap().slice());
                 quasi_index += 1;
+                if result.len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
             }
 
             let loc = *loc;
@@ -612,6 +629,10 @@ fn evaluate_instruction(
         }
         InstructionValue::LoadLocal { place, .. } => {
             let constant = read(constants, place)?.clone();
+            // `if (s)`, `s.length` and `s === t` still fold.
+            if matches!(&constant, Constant::Primitive { value, .. } if is_long_string(value)) {
+                return Some(constant);
+            }
             // Replace the LoadLocal with the constant value (including the constant's original loc)
             instr.value = constant.clone().into_instruction_value();
             Some(constant)
@@ -859,6 +880,9 @@ fn evaluate_binary_op(
                 FloatValue::new(l.value() + r.value()),
             )),
             (PrimitiveValue::String(l), PrimitiveValue::String(r)) => {
+                if l.estring().len() + r.estring().len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
                 match (l.as_bytes(), r.as_bytes()) {
                     (Some(lb), Some(rb)) => {
                         let mut joined = Vec::with_capacity(lb.len() + rb.len());

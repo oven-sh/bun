@@ -147,11 +147,19 @@ describe.concurrent("a module that is taken to start before any thread does not 
       "first.mjs": `new Thread(() => {}).join(); console.log("first");`,
     });
     const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
-    const flag = `--aot-testing=AssumeModulesStartAlone${more}`;
+    const flag = `--aot-testing=AnalyzeSharing,AssumeModulesStartAlone${more}`;
     expect(await spawn(bunExe(), "compile", "main.mjs", flag, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
     const { stdout, stderr, exitCode } = await spawn(...commandThatMayStop(String(dir)));
     expect(stdout).toBe("first\n");
     expect(stderr).toMatch(/check failed in \S*main.mjs.*\s+a module that was compiled to start before any Thread/);
     expect(exitCode).not.toBe(0);
   });
+});
+
+test.concurrent("everything counts as shared by default", async () => {
+  using dir = tempDir("shared-by-default", { "main.mjs": `new Thread(() => {}).join();` });
+  const cmd = [bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe"];
+  const { stdout, stderr, exitCode } = await slot(() => spawned(cmd, String(dir), bunEnv));
+  expect(stdout + stderr).toContain("sharing: not analyzed, so everything counts as shared");
+  expect(exitCode).toBe(0);
 });

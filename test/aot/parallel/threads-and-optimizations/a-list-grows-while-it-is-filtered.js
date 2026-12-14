@@ -1,4 +1,5 @@
 // The stubs that run a simple callback in place of filter() and its like may go over the list twice. They are not for one that other threads change.
+// Flags: --aot-testing=AnalyzeSharing
 // Env: BUN_JSC_useJSThreads=1
 // STATISTIC: ArrayCallbacksRunByStubs = 0
 let current = [];

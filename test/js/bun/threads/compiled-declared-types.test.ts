@@ -64,7 +64,7 @@ test.concurrent.each(["constructor", "getter"])(
 );
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with everything shared", validatedAndShared],
   ["with proof checks", ["--aot-harden=proof-checks"]],
 ])("%s", (_, flags) => {

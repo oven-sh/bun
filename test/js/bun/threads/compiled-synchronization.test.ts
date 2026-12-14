@@ -13,7 +13,7 @@ const printing = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
 const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("%s", (_, flags) => {
   function compiled(fixture: string) {

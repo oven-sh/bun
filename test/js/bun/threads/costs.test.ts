@@ -31,7 +31,15 @@ const sum = (text: string, pattern: RegExp) => text.matchAll(pattern).reduce((to
 test("only the accesses that can race are compiled as shared", async () => {
   using dir = tempDir("threads-costs", {});
   const source = join(import.meta.dir, fixture);
-  const build = await run([bunExe(), "compile", "--explain=sharing", source, "--outfile", join(String(dir), "a.exe")]);
+  const build = await run([
+    bunExe(),
+    "compile",
+    "--aot-testing=AnalyzeSharing",
+    "--explain=sharing",
+    source,
+    "--outfile",
+    join(String(dir), "a.exe"),
+  ]);
   expect(build).toMatchObject({ exitCode: 0 });
   const lines = readFileSync(source, "utf8").split("\n");
   const found = Object.fromEntries(workloads.map(name => [name, 0]));
@@ -44,7 +52,7 @@ test("only the accesses that can race are compiled as shared", async () => {
 }, 120_000);
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("%s", (_, flags) => {
   const command = compiled(fixture, ...flags);

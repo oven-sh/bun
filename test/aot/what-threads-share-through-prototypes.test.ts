@@ -250,7 +250,14 @@ describe.concurrent("what can reach any object", () => {
     [`import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`, true],
   ])("%s is analyzed: %p", async (head, isAnalyzed) => {
     using dir = tempDir("reaches-any-object", { "main.mjs": `${head} new Thread(() => {}).join();` });
-    const cmd = [bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe"];
+    const cmd = [
+      bunExe(),
+      "compile",
+      "main.mjs",
+      "--aot-testing=AnalyzeSharing",
+      "--explain=sharing",
+      "--outfile=main.exe",
+    ];
     const { stdout, stderr, exitCode } = await slot(() => spawned(cmd, String(dir), bunEnv));
     expect(stdout + stderr).toContain(isAnalyzed ? "sharing: none" : "sharing: not analyzed");
     expect(exitCode).toBe(0);

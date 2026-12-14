@@ -1,5 +1,5 @@
 // Lock, Atomics, a bounded queue and a shared Map in compiled code, against Go and Rust. Linux only.
-//   bun run.mjs --dir <scratch> [--bun <compiler> [--testing ShareEverything]] [--cores 1,2,4,8] [--runs 5] [--scale 1] [filter]
+//   bun run.mjs --dir <scratch> [--bun <compiler> [--testing AnalyzeSharing]] [--cores 1,2,4,8] [--runs 5] [--scale 1] [filter]
 // Without --bun it runs the executables that are in the directory.
 // Times are nanoseconds of wall time for one operation of any task: median (range). Go is the fastest of its variants.
 import { readFileSync } from "node:fs";

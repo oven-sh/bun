@@ -46,7 +46,7 @@ describe("bun --useJSThreads", () => {
 });
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("bun compile, %s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;

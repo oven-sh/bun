@@ -38,13 +38,17 @@ async function compileAndRun(text: string, args: string[] = [], flags: string[] 
   return await runWith(env, executable, ...args);
 }
 
-test("random operations race", async () => {
-  const seeds = Array.from({ length: 24 }, (_, index) => index + 1);
-  const { stderr, exitCode } = await compileAndRun(generateRaces(kindNames, seeds), ["500"]);
-  const lastRound = stderr.slice(stderr.lastIndexOf("seed "));
-  expect(lastRound).toMatch(/^seed 24,.*(\n {4}.*)+\n$/);
-  expect(exitCode).toBe(0);
-}, 120_000);
+test.each([[[]], [["--aot-testing=AnalyzeSharing"]]])(
+  "random operations race %j",
+  async flags => {
+    const seeds = Array.from({ length: 24 }, (_, index) => index + 1);
+    const { stderr, exitCode } = await compileAndRun(generateRaces(kindNames, seeds), ["500"], flags);
+    const lastRound = stderr.slice(stderr.lastIndexOf("seed "));
+    expect(lastRound).toMatch(/^seed 24,.*(\n {4}.*)+\n$/);
+    expect(exitCode).toBe(0);
+  },
+  120_000,
+);
 
 describe("rare paths of owners and bursts", () => {
   const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });
@@ -337,6 +341,7 @@ test.concurrent(
     const { stdout, stderr, exitCode } = await run(
       bunExe(),
       "compile",
+      "--aot-testing=AnalyzeSharing",
       "--explain=sharing",
       join(String(dir), "races.js"),
       "--outfile",
@@ -476,7 +481,11 @@ test.concurrent.each(["Map", "Set"])(
     console.log(reader.join());
   `;
     const env = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
-    expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "true\n0\n", stderr: "", exitCode: 0 });
+    expect(await compileAndRun(text, [], ["--aot-testing=AnalyzeSharing"], env)).toEqual({
+      stdout: "true\n0\n",
+      stderr: "",
+      exitCode: 0,
+    });
   },
   120_000,
 );
@@ -926,7 +935,16 @@ describe.concurrent("what Link assumes of races", () => {
     using dir = await dirForExecutable("threads-link-assumptions", { "main.cjs": text });
     const executable = join(String(dir), isWindows ? "main.exe" : "main");
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "compile", "main.cjs", "--explain=statistics", ...flags, "--outfile", executable],
+      cmd: [
+        bunExe(),
+        "compile",
+        "main.cjs",
+        "--aot-testing=AnalyzeSharing",
+        "--explain=statistics",
+        ...flags,
+        "--outfile",
+        executable,
+      ],
       cwd: String(dir),
       env: { ...bunEnv, BUN_JSC_logAOTPhaseTimes: "1" },
       stderr: "pipe",

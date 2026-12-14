@@ -1,7 +1,7 @@
 // What threads cost a compiled program: its instructions over those of the same work with a Thread that is only a call.
 // Needs Linux, `perf`, and `bun install` at the root of the repository.
 //
-//   bun bench/threads/overhead/run.mjs [regex] [--bun=path] [--share-everything] [--workload=file]... [--keep]
+//   bun bench/threads/overhead/run.mjs [regex] [--bun=path] [--analyze] [--workload=file]... [--keep]
 //
 //   a-*   a workload beside `new Thread(() => 1)`
 //   a2-*  a workload beside a thread that uses node:fs and node:crypto
@@ -9,7 +9,7 @@
 //   c-*   threads that share their input
 //   d-*   pools and servers
 //
-// A workload is a module whose default export does the work. --share-everything turns the sharing analysis off.
+// A workload is a module whose default export does the work. --analyze turns the sharing analysis on.
 // --keep leaves the sources and what `--explain=sharing` said of each. Quote only the numbers of a release build.
 import fs from "node:fs";
 import os from "node:os";
@@ -20,7 +20,7 @@ const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     "bun": { type: "string", default: process.execPath },
-    "share-everything": { type: "boolean" },
+    "analyze": { type: "boolean" },
     "workload": { type: "string", multiple: true, default: [] },
     "keep": { type: "boolean" },
   },
@@ -107,7 +107,7 @@ try {
     const threads = measure(
       `${out}/threads/${file}`,
       "--explain=sharing",
-      ...(options["share-everything"] ? ["--aot-testing=ShareEverything"] : []),
+      ...(options.analyze ? ["--aot-testing=AnalyzeSharing"] : []),
     );
     if (threads.printed !== serial.printed) throw new Error(`${file} prints ${threads.printed}, not ${serial.printed}`);
     const ratio = threads.count / serial.count;

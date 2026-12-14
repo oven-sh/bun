@@ -19,7 +19,7 @@ async function runAndCountStops(...cmd: string[]) {
 }
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("%s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;

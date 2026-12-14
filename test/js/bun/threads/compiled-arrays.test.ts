@@ -45,7 +45,7 @@ async function run(...cmd: string[]) {
 }
 
 describe.each([
-  ["as written", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with proof checks", ["--aot-harden=proof-checks"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("shared arrays and collections, compiled %s", (_, flags) => {

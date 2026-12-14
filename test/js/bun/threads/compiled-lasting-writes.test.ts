@@ -406,7 +406,15 @@ test.concurrent.each([
 async function statisticOf(name: string, text: string) {
   using dir = tempDir("threads-compiled-lasting-writes", { "main.mjs": text });
   const [main, executable] = ["main.mjs", "main.exe"].map(file => join(String(dir), file));
-  const compiled = await run([bunExe(), "compile", main, "--explain=statistics", "--outfile", executable]);
+  const compiled = await run([
+    bunExe(),
+    "compile",
+    main,
+    "--aot-testing=AnalyzeSharing",
+    "--explain=statistics",
+    "--outfile",
+    executable,
+  ]);
   expect(compiled).toMatchObject({ exitCode: 0 });
   return Number((compiled.stdout + compiled.stderr).match(new RegExp(`^${name} (\\d+)`, "m"))![1]);
 }

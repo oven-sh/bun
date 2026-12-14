@@ -6,7 +6,7 @@ import { run } from "./schedules";
 const fixture = join(import.meta.dir, "compiled-direct-loads-fixture.ts");
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-testing=AnalyzeSharing"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
   ["with proofs checked", ["--aot-harden=proof-checks"]],
 ])("%s", (_, flags) => {

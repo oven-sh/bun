@@ -1,4 +1,5 @@
 // A stub takes a getter that only reads a field for that field. It would count the elements to keep, and then keep more.
+// Flags: --aot-testing=AnalyzeSharing
 // Env: BUN_JSC_useJSThreads=1
 // STATISTIC: ArrayCallbacksRunByStubs = 0
 class Job {

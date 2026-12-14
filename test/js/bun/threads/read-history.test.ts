@@ -19,7 +19,7 @@ const nothingWrong = { stdout: "0\n", stderr: "", exitCode: 0 };
 
 describe.each([
   ["interpreted", null, allGroups],
-  ["compiled", [], allGroups],
+  ["compiled", ["--aot-testing=AnalyzeSharing"], allGroups],
   ["compiled with everything shared", ["--aot-testing=ShareEverything"], allGroups],
   ["compiled straight", ["--aot-testing=ForceStraightCompilation"], ["steps of for-in"]],
 ])("readers see the history of a place in order, %s", (_, flags, groupsToRun) => {

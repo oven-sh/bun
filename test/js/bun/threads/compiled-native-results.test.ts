@@ -30,6 +30,7 @@ test.concurrent.each(["readFileSync", "fs.readFileSync"])(
     const measure = words => words[0].length + words[1].charCodeAt(0);
     const words = ${read}("words.txt", "latin1").split(" ");
     console.log(new Thread(() => measure(words)).join());`,
+      "--aot-testing=AnalyzeSharing",
       "--explain=sharing",
     );
     expect(report).not.toContain("main.mjs:2:");
@@ -71,7 +72,11 @@ test.concurrent.each([
   120_000,
 );
 
-test.concurrent.each([[[]], [["--aot-testing=ShareEverything"]], [["--aot-testing=CheckSharingAtRunTime"]]])(
+test.concurrent.each([
+  [["--aot-testing=AnalyzeSharing"]],
+  [["--aot-testing=ShareEverything"]],
+  [["--aot-testing=CheckSharingAtRunTime"]],
+])(
   "a result is returned field by field in front of a shared store to it, with %j",
   async flags => {
     await compareWithInterpreter(

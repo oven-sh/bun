@@ -1,4 +1,5 @@
 // A function that touches nothing shared keeps the stubs of filter() and map(), though another calls them on a shared list.
+// Flags: --aot-testing=AnalyzeSharing
 // Env: BUN_JSC_useJSThreads=1
 // STATISTIC: ArrayCallbacksRunByStubs >= 2
 const shared = [];

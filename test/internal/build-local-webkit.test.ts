@@ -481,11 +481,20 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
         typeof s !== "string" && short(s.path).startsWith("JSC/othercpu/") ? [{ ...s, path: short(s.path) }] : [],
       ),
     ).toEqual([
-      { path: "JSC/othercpu/OtherCPUAssembler.cpp", noPch: true },
+      {
+        path: "JSC/othercpu/OtherCPUAssembler.cpp",
+        noPch: true,
+        cflags: ["-Xclang=-funique-internal-linkage-names"],
+      },
       {
         path: "JSC/othercpu/OtherCPUAOTEncoder.cpp",
         noPch: true,
-        cflags: ["-mllvm=-unroll-runtime=false", "-Werror=switch", "-Werror=dangling"],
+        cflags: [
+          "-mllvm=-unroll-runtime=false",
+          "-Werror=switch",
+          "-Werror=dangling",
+          "-Xclang=-funique-internal-linkage-names",
+        ],
       },
     ]);
   });

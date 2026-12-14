@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-preview-pr-1130-92f3e775";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1130-da42629f";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -1968,15 +1968,22 @@ function jscGroup(
     }
     return extra.length > 0 ? { path, cflags: extra } : path;
   };
+  // Keeps the order file of an ELF or COFF link from naming the other CPU's copy of a local function (aot/AOT.cmake).
+  const uniqueLocalNames = "-Xclang=-funique-internal-linkage-names";
   return {
     name: "JavaScriptCore",
     sources: [
       ...sources.filter(path => !forSize.has(path)).map(withFlags),
       // Each defines what it is compiled for in front of its first header.
-      ...otherCpu.map(path => ({ path, noPch: true })),
+      ...otherCpu.map(path => ({ path, cflags: [uniqueLocalNames], noPch: true })),
       ...otherCpuAot.map(path => ({
         path,
-        cflags: [...(cfg.release ? ["-mllvm=-unroll-runtime=false"] : []), "-Werror=switch", "-Werror=dangling"],
+        cflags: [
+          ...(cfg.release ? ["-mllvm=-unroll-runtime=false"] : []),
+          "-Werror=switch",
+          "-Werror=dangling",
+          uniqueLocalNames,
+        ],
         noPch: true,
       })),
       // Last, so that a function several sources instantiate is linked from one that is compiled for speed.

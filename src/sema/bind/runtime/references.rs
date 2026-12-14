@@ -519,6 +519,15 @@ impl ReferencePass<'_, '_> {
         self.references
             .initialized_bindings
             .dedup_by_key(|entry| entry.0);
+        let exported = self.references.exported_bindings.iter().map(|it| it.1);
+        let roots = self.references.entity_root_bindings.iter().map(|it| it.1);
+        let mut symbols = Vec::new();
+        for binding in exported.chain(roots) {
+            if let Binding::Symbol(symbol) = binding {
+                insert_bit(&mut symbols, symbol.idx());
+            }
+        }
+        self.references.symbols_named_by_exports = symbols;
     }
 }
 

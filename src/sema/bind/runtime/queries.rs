@@ -486,10 +486,10 @@ impl Bound<'_> {
 
     /// Whether an export specifier or an import-equals declaration names `symbol`.
     pub fn is_named_by_export(&self, symbol: SymbolId) -> bool {
-        let binding = Binding::Symbol(symbol);
-        let references = &self.runtime.references;
-        (references.exported_bindings.iter()).any(|entry| entry.1 == binding)
-            || (references.entity_root_bindings.iter()).any(|entry| entry.1 == binding)
+        has_bit(
+            &self.runtime.references.symbols_named_by_exports,
+            symbol.idx(),
+        )
     }
 
     pub fn exports_value(&self, statement: StmtId) -> bool {

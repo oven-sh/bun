@@ -828,6 +828,14 @@ describe.concurrent("metafile outputs", () => {
     expect((await build(files, "a.js")).json.match(/"\.\/x\.png":/g)).toHaveLength(1);
   });
 
+  test.each(["file", "copy"])("--no-bundle lists an asset of the %s loader", async loader => {
+    const { inputs, outputs } = await build({ "a.png": "abc" }, "a.png", "--no-bundle", `--loader=.png:${loader}`);
+    expect(inputs).toEqual({ "a.png": { bytes: 3, imports: [] } });
+    expect(outputs).toEqual({
+      "./a.png": { bytes: 3, inputs: { "a.png": { bytesInOutput: 3 } }, imports: [], exports: [], entryPoint: "a.png" },
+    });
+  });
+
   test("--no-bundle", async () => {
     const files = { "a.js": `import a from "./x";\nexport let b = import("y");\n`, "b.css": `@import "z";\n` };
     const { inputs, outputs } = await build(files, "a.js", "b.css", "--no-bundle");

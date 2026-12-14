@@ -160,15 +160,16 @@ fn append_lines(code: &mut Vec<u8>, lines: &[u8]) {
 pub(crate) fn post_process(
     options: &BundleOptions,
     file: &mut OutputFile,
-    info: FileInfo,
+    mut info: FileInfo,
     dest_path_for: impl FnOnce(&OutputFile, &[u8]) -> Box<[u8]>,
     others: &mut OtherOutputs,
 ) -> crate::Result<()> {
     let OutputFileValue::Buffer { bytes: printed } = &file.value else {
-        return Ok(());
+        info.input_bytes = file.size;
+        return add_to_metafile(options, file, &info, file.size, others);
     };
     let is_css = file.loader.is_css();
-    let is_js = !is_css && file.loader != Loader::Copy;
+    let is_js = !is_css;
 
     let mut code = Vec::new();
     if is_js {
@@ -189,14 +190,14 @@ pub(crate) fn post_process(
 
     let mut comments = Vec::new();
     let link = SidecarLink::new(&options.public_path, &file.dest_path);
-    let external = info.legal_comments.external;
+    let external = core::mem::take(&mut info.legal_comments.external);
     legal_comments::append_link(&mut comments, options.legal_comments(), &external, &link);
     others
         .files
         .extend(legal_comments::output_file(&file.dest_path, external));
 
     let option = options.source_map_that_fits_destination();
-    if option != SourceMapOption::None && (is_js || is_css) {
+    if option != SourceMapOption::None {
         let chunk = info.source_map_chunk.take();
         let mut results = CompileResultsForSourceMap::default();
         results.push(&mut offset, printed, chunk.as_ref(), 0);
@@ -242,35 +243,46 @@ pub(crate) fn post_process(
     }
     append_lines(&mut code, &comments);
 
-    if options.metafile {
-        let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
-        let output_dir = options.metafile_output_dir();
-        let input_path = match output_dir {
-            Some(_) => Path::from(&file.src_path),
-            None => Path::relative(cwd, &file.src_path).into_portable(),
-        };
-        let imports = info.imports.iter();
-        let output = Output {
-            path: &file.dest_path,
-            bytes: code.len(),
-            inputs: vec![(&input_path, printed.len())],
-            imports: imports
-                .map(|(path, kind)| Import {
-                    path,
-                    kind,
-                    is_external: true,
-                })
-                .collect(),
-            exports: info.exports.iter().map(|alias| &**alias).collect(),
-            entry_point: Some(&input_path),
-            css_bundle: None,
-        };
-        others
-            .metafile
-            .add(&input_path, info.input_bytes, &output, output_dir.as_ref())?;
-    }
-
     file.size = code.len();
+    add_to_metafile(options, file, &info, printed.len(), others)?;
     file.value = OutputFileValue::Buffer { bytes: code.into() };
+    Ok(())
+}
+
+fn add_to_metafile(
+    options: &BundleOptions,
+    file: &OutputFile,
+    info: &FileInfo,
+    bytes_in_output: usize,
+    others: &mut OtherOutputs,
+) -> crate::Result<()> {
+    if !options.metafile {
+        return Ok(());
+    }
+    let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+    let output_dir = options.metafile_output_dir();
+    let input_path = match output_dir {
+        Some(_) => Path::from(&file.src_path),
+        None => Path::relative(cwd, &file.src_path).into_portable(),
+    };
+    let imports = info.imports.iter();
+    let output = Output {
+        path: &file.dest_path,
+        bytes: file.size,
+        inputs: vec![(&input_path, bytes_in_output)],
+        imports: imports
+            .map(|(path, kind)| Import {
+                path,
+                kind,
+                is_external: true,
+            })
+            .collect(),
+        exports: info.exports.iter().map(|alias| &**alias).collect(),
+        entry_point: Some(&input_path),
+        css_bundle: None,
+    };
+    others
+        .metafile
+        .add(&input_path, info.input_bytes, &output, output_dir.as_ref())?;
     Ok(())
 }

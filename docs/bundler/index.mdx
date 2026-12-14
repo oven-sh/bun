@@ -339,7 +339,7 @@ When `outdir` is set, the `path` property on a `BuildArtifact` is the absolute p
 
 Allows an output file to overwrite an input file. The CLI flag is `--allow-overwrite`.
 
-Without it, the build fails and writes nothing. A file that a plugin loads is the exception: Bun overwrites it and logs a warning.
+Without it, the build fails and writes nothing. There are two exceptions. Bun overwrites a file that a plugin loads, and logs a warning. With `--no-bundle`, an asset can overwrite another asset, which Bun reads first.
 
 ### target
 

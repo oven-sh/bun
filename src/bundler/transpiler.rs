@@ -2256,22 +2256,37 @@ impl<'a> Transpiler<'a> {
             );
         }
 
+        let entry_point_count = self.output_files.len();
+        self.output_files.append(&mut others.files);
+
         self.reject_duplicate_output_paths()?;
         if let Some(dir) = self.options.destination_dir(false) {
-            let files = self.output_files.iter();
-            let outputs = &mut files.clone().map(|file| &*file.dest_path);
-            // The source of an asset is not lost: see `copy_to` and `buffer_overwritten_sources`.
-            let transpiled =
-                files.filter(|file| !matches!(file.value, crate::output_file::Value::Copy));
-            let inputs = &mut transpiled.map(|file| crate::overwrite::Input {
-                path: &file.src_path,
-                is_loaded_by_plugin: false,
-            });
-            // The caller finds the error in the log.
-            let _ = crate::overwrite::check(self.log(), &self.options, dir, outputs, inputs);
+            let is_asset =
+                |file: &options::OutputFile| matches!(file.value, crate::output_file::Value::Copy);
+            // An asset can replace an asset: see `copy_to` and `buffer_overwritten_sources`.
+            for inputs_are_assets in [false, true] {
+                let mut inputs = (self.output_files.iter().take(entry_point_count))
+                    .filter(|file| is_asset(file) == inputs_are_assets)
+                    .map(|file| crate::overwrite::Input {
+                        path: &file.src_path,
+                        is_loaded_by_plugin: false,
+                    })
+                    .peekable();
+                let outputs = &mut (self.output_files.iter())
+                    .filter(|file| !(inputs_are_assets && is_asset(file)))
+                    .map(|file| &*file.dest_path);
+                if inputs.peek().is_some() {
+                    // The caller finds the error in the log.
+                    let _ = crate::overwrite::check(
+                        self.log(),
+                        &self.options,
+                        dir,
+                        outputs,
+                        &mut inputs,
+                    );
+                }
+            }
         }
-
-        self.output_files.append(&mut others.files);
 
         let outbase: Box<[u8]> = self.result.outbase.clone();
         let output_files: Box<[options::OutputFile]> =
@@ -2545,19 +2560,11 @@ impl<'a> Transpiler<'a> {
             options::Loader::Dataurl
             | options::Loader::Base64
             | options::Loader::Binary
-            | options::Loader::Empty
-            | options::Loader::Copy => {
+            | options::Loader::Empty => {
                 let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), file_path_text) {
                     Ok(contents) => contents,
                     Err(err) => {
-                        self.log().add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "Could not read {}: {err}",
-                                bun_core::fmt::quote(file_path_text)
-                            ),
-                        );
+                        self.log_read_error(file_path.pretty, err.name());
                         return Ok(None);
                     }
                 };
@@ -2566,7 +2573,7 @@ impl<'a> Transpiler<'a> {
                     loader,
                     self.options.target,
                     file_path_text,
-                    contents,
+                    &contents,
                 );
                 output_file.value = crate::output_file::Value::Buffer {
                     bytes: bytes.into(),
@@ -2589,6 +2596,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Sqlite
             | options::Loader::Wasm
             | options::Loader::File
+            | options::Loader::Copy
             | options::Loader::Napi => {
                 if let Err(err) = self.build_copied_file_output(&mut output_file) {
                     self.log_read_error(file_path.pretty, err.name());
@@ -2633,8 +2641,7 @@ impl<'a> Transpiler<'a> {
     ) -> Box<[u8]> {
         let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, &output_file.src_path);
         let pathname = Fs::PathName::init(&rel_to_root);
-        let is_asset = output_file.output_kind == options::OutputKind::Asset
-            || output_file.loader == options::Loader::Copy;
+        let is_asset = output_file.output_kind == options::OutputKind::Asset;
 
         let ext: &[u8] = if is_asset {
             pathname.ext_without_leading_dot()

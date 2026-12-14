@@ -1126,6 +1126,7 @@ describe.concurrent("--no-bundle with --outdir", () => {
     test.each([
       [["a.png", "--outdir=dist"], ["dist/a.png"]],
       [["LICENSE", "--outdir=dist"], ["dist/LICENSE"]],
+      [["LICENSE", "--outdir=dist", "--loader=:copy"], ["dist/LICENSE"]],
       [["a.png", "--outfile=dist/renamed.bin"], ["dist/renamed.bin"]],
       [["a.png", "--outdir=dist", "--entry-naming=img/[name].[ext]"], ["dist/img/a.png"]],
       [["LICENSE", "--outdir=dist", "--entry-naming=[name].[ext].bak"], ["dist/LICENSE.bak"]],
@@ -1155,6 +1156,7 @@ describe.concurrent("--no-bundle with --outdir", () => {
     test.each([
       [["--outdir=."]],
       [["--outfile=a.png"]],
+      [["--outdir=.", "--loader=.png:copy"]],
       [["--outdir=symlink"]],
       [["--outdir=symlink", "--entry-naming=missing/../[name].[ext]"]],
     ])("%j does not rewrite the source", async flags => {
@@ -1254,6 +1256,25 @@ describe.concurrent("--no-bundle with --outdir", () => {
         files: ["a.png"],
         exitCode: 1,
       });
+    });
+
+    test.each([
+      ["a.js.map", ["--outdir=.", "--sourcemap"], "Multiple files share the same output path"],
+      ["dist/a.js.map", ["--outdir=dist", "--sourcemap"], `Refusing to overwrite input file "dist/a.js.map"`],
+      ["dist/a.js", ["--outdir=dist", "--loader=.js:copy"], `Refusing to overwrite input file "dist/a.js"`],
+    ])("%s is not replaced by a generated file", async (asset, flags, error) => {
+      using dir = tempDir("no-bundle-copy-generated", { "a.ts": "f()", [asset]: "mine" });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.ts", asset, ...flags],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(error);
+      expect(fs.readFileSync(join(String(dir), asset), "utf8")).toBe("mine");
+      expect(exitCode).toBe(1);
     });
 
     test("writes to stdout without --outdir or --outfile", async () => {

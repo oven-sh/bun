@@ -123,12 +123,11 @@ pub(crate) fn transform(
     loader: Loader,
     target: bun_ast::Target,
     path: &[u8],
-    contents: Vec<u8>,
+    contents: &[u8],
 ) -> Vec<u8> {
     let encoded = match loader {
         Loader::Empty => return Vec::new(),
-        Loader::Copy => return contents,
-        _ => encode(loader, path, &contents),
+        _ => encode(loader, path, contents),
     };
     let quoted = bun_core::fmt::format_json_string_utf8(&encoded, Default::default());
     match loader {

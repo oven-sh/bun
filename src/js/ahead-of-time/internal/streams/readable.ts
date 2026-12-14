@@ -1486,6 +1486,7 @@ const removingAllMethod = (Readable.prototype.removeAllListeners = function (
   this: $Node.Readable,
   ev?: $Node.EventName,
 ) {
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable")) checkOwner(this, "A stream");
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {

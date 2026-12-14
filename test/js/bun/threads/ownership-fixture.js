@@ -13,8 +13,9 @@ import { devNull } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { Duplex, PassThrough, Readable, Writable } from "node:stream";
+import tls from "node:tls";
 import zlib from "node:zlib";
-import { WebSocket as WS } from "ws";
+import { WebSocket as WS, WebSocketServer } from "ws";
 
 function barrier(count) {
   const gate = { left: count };
@@ -142,13 +143,186 @@ async function isRefused(use, object) {
   return false;
 }
 
+function isRefusedNow(call) {
+  try {
+    call();
+  } catch (error) {
+    return error instanceof ConcurrentAccessError;
+  }
+  return false;
+}
+
 async function expectAllRefused(attempt) {
   const allowed = [];
   for (const [name, kind] of Object.entries(keptToOneThread)) if (!(await attempt(...kind))) allowed.push(name);
   assert.deepStrictEqual(allowed, []);
 }
 
+async function connected(server) {
+  const socket = quiet(net.connect((await listening(server)).address().port, "127.0.0.1"));
+  const [[peer]] = await Promise.all([once(server, "connection"), once(socket, "connect")]);
+  return { socket, peer };
+}
+
+async function http2Session() {
+  const server = http2.createServer().on("stream", stream => quiet(stream).respond());
+  const session = quiet(http2.connect(`http://127.0.0.1:${(await listening(server)).address().port}`));
+  const [[peer]] = await Promise.all([once(server, "session"), once(session, "connect")]);
+  server.on("stream", stream => stream.end("text"));
+  return { server, session, peer };
+}
+
+async function textOver(session) {
+  let text = "";
+  for await (const chunk of session.request()) text += chunk;
+  return text;
+}
+
+const valuesOf = object => Reflect.ownKeys(object).map(key => Object.getOwnPropertyDescriptor(object, key).value);
+
+// What another Thread calls, and then what its owner does with the same object.
+const refusedCalls = {
+  async "request.abort()"(refuse) {
+    const server = await listening(http.createServer((request, response) => request.pipe(response)));
+    const request = quiet(http.request({ port: server.address().port, host: "127.0.0.1", method: "POST" }));
+    request.flushHeaders();
+    refuse(() => request.abort());
+    const [response] = await once(request.end("text"), "response");
+    assert.strictEqual(String(await response.toArray()), "text");
+  },
+
+  async "session.close() of a client"(refuse) {
+    const { session } = await http2Session();
+    refuse(() => session.close());
+    assert.strictEqual(await textOver(session), "text");
+    session.close();
+    await once(session, "close");
+  },
+
+  async "session.close() of a server"(refuse) {
+    const { session, peer } = await http2Session();
+    refuse(() => peer.close());
+    assert.strictEqual(await textOver(session), "text");
+    session.destroy();
+  },
+
+  async "session.destroy()"(refuse) {
+    const { session, peer } = await http2Session();
+    for (const end of [session, peer]) {
+      const { promise, resolve } = Promise.withResolvers();
+      end.ping(resolve);
+      refuse(() => end.destroy());
+      assert.strictEqual(await promise, null);
+    }
+    session.destroy();
+  },
+
+  async "session.setTimeout()"(refuse) {
+    const { session } = await http2Session();
+    const timeout = once(session.setTimeout(20), "timeout");
+    refuse(() => session.setTimeout(1e6));
+    await timeout;
+    session.destroy();
+  },
+
+  async "stream.close()"(refuse) {
+    const { session } = await http2Session();
+    const stream = quiet(session.request());
+    const { rstCode } = stream;
+    refuse(() => stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR));
+    assert.strictEqual(stream.rstCode, rstCode);
+    assert.strictEqual(String(await stream.toArray()), "text");
+    session.destroy();
+  },
+
+  async "response.destroy() of HTTP/2"(refuse) {
+    const server = await listening(http2.createServer());
+    const session = quiet(http2.connect(`http://127.0.0.1:${server.address().port}`));
+    const text = textOver(session);
+    const [, response] = await once(server, "request");
+    refuse(() => response.destroy());
+    response.end("text");
+    assert.strictEqual(await text, "text");
+    session.destroy();
+  },
+
+  async "webSocketServer.close()"(refuse) {
+    const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await once(server, "listening");
+    refuse(() => server.close());
+    const client = quiet(new WS(`ws://127.0.0.1:${server.address().port}`));
+    await once(client, "open");
+    client.terminate();
+    server.close();
+    await once(server, "close");
+  },
+
+  async "stream.removeAllListeners()"(refuse) {
+    const stream = new Readable({ read: ignore });
+    let text = "";
+    stream.on("data", chunk => (text += chunk));
+    for (const names of [[], ["data"], ["readable"]]) refuse(() => stream.removeAllListeners(...names));
+    stream.push("text");
+    stream.push(null);
+    await once(stream, "end");
+    assert.strictEqual(text, "text");
+  },
+
+  async "socket.resetAndDestroy()"(refuse) {
+    const { socket, peer } = await connected(net.createServer());
+    refuse(() => socket.resetAndDestroy());
+    socket.destroy();
+    // A reset would be an 'error'.
+    await once(peer.resume(), "close");
+  },
+
+  async "the settings of a socket or server"(refuse) {
+    const { socket } = await connected(net.createServer());
+    for (const call of [it => it.ref(), it => it.unref(), it => it.setNoDelay(), it => it.setKeepAlive(true)]) {
+      const before = valuesOf(socket);
+      refuse(() => call(socket));
+      assert.deepStrictEqual(valuesOf(socket), before);
+    }
+    socket.destroy();
+    for (const { createServer } of [net, http]) {
+      const server = await listening(createServer());
+      server.ref();
+      refuse(() => server.unref());
+      assert.strictEqual(server._unref, false);
+      server.unref();
+      refuse(() => server.ref());
+      assert.strictEqual(server._unref, true);
+      server.close();
+    }
+    const secure = new tls.TLSSocket();
+    const { servername } = secure;
+    const calls = [it => it.setServername("a"), it => it.setSession("a"), it => it.disableRenegotiation()];
+    for (const call of calls) {
+      const before = valuesOf(secure);
+      refuse(() => call(secure));
+      assert.deepStrictEqual(valuesOf(secure), before);
+    }
+    assert.strictEqual(secure.servername, servername);
+    secure.destroy();
+  },
+};
+
 const cases = {
+  async "a refused call leaves the object as it was"() {
+    const refuse = call => assert.ok(new Thread(isRefusedNow, call).join(), String(call));
+    const failed = [];
+    const attempt = async ([name, run]) => {
+      const { promise, resolve } = Promise.withResolvers();
+      const timer = setTimeout(resolve, 10_000, "The owner waits for ever");
+      onThread(() => run(refuse).then(() => resolve(), resolve));
+      const error = await promise;
+      clearTimeout(timer);
+      if (error) failed.push(`${name}: ${error.message ?? error}`);
+    };
+    await Promise.all(Object.entries(refusedCalls).map(attempt));
+    assert.deepStrictEqual(failed, []);
+  },
+
   "a Thread cannot use the objects of its joiner": () =>
     expectAllRefused((make, use, end = ignore) =>
       onThread(async () => {

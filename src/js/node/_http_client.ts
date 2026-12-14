@@ -528,6 +528,7 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader() {
 };
 
 ClientRequest.prototype.abort = function abort() {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.aborted) {
     return;
   }

@@ -1158,6 +1158,7 @@ class Http2ServerResponse extends Stream {
 
   destroy(err) {
     if (this[kState].destroyed) return;
+    if (USES_THREADS) require("internal/threads").checkOwner(this[kStream], "A stream");
 
     this[kState].destroyed = true;
     this[kStream].destroy(err);
@@ -2645,6 +2646,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     );
   }
   close(code?, callback?) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
       const session = this[bunHTTP2Session];
       assertSession(session);
@@ -4612,6 +4614,7 @@ class ServerHttp2Session extends Http2Session {
 
   constructor(socket: TLSSocket | Socket, options?: Http2ConnectOptions, server?: Http2Server) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
     // node: a socket can only ever be bound to a single Http2Session
     // (ERR_HTTP2_SOCKET_BOUND is not in the native error-code registry; construct it directly).
     if (socket[kBoundSession] !== undefined) {
@@ -4814,6 +4817,7 @@ class ServerHttp2Session extends Http2Session {
   // Gracefully closes the Http2Session, allowing any existing streams to complete on their own and preventing new Http2Stream instances from being created. Once closed, http2session.destroy() might be called if there are no open Http2Stream instances.
   // If specified, the callback function is registered as a handler for the 'close' event.
   close(callback?: (...args: any[]) => void) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     if (this.#closed || this.destroyed) return;
     this.#closed = true;
     this.#closeCalled = true;
@@ -4843,6 +4847,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   destroy(error: Error | number | undefined = NGHTTP2_NO_ERROR, code?: number) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     this.#finishClosingStreams();
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
@@ -4964,6 +4969,7 @@ function hasPendingWrite(parser: { forEachStream(callback: (stream: Http2Stream)
 // timer stored under kTimeout; activity (inbound frames, writes) refreshes it.
 function setIdleTimeout(this: any, msecs, callback, session, onExpired) {
   if (this.destroyed) return this;
+  if (USES_THREADS) require("internal/threads").checkOwner(session, "An HTTP/2 session");
   this.timeout = msecs;
   msecs = getTimerDuration(msecs, "msecs");
   clearTimeout(this[kTimeout]);
@@ -5921,6 +5927,7 @@ class ClientHttp2Session extends Http2Session {
   // Gracefully closes the Http2Session, allowing any existing streams to complete on their own and preventing new Http2Stream instances from being created. Once closed, http2session.destroy() might be called if there are no open Http2Stream instances.
   // If specified, the callback function is registered as a handler for the 'close' event.
   close(callback?: (...args: any[]) => void) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     if (this.#closed || this.destroyed) return;
     this.#closed = true;
     this.#closeCalled = true;
@@ -6000,6 +6007,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   destroy(error?: Error | number | null, code?: number) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
     if (this.#destroying) {

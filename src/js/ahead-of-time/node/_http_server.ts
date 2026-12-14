@@ -1098,6 +1098,7 @@ function onRequestTimeout(socket: $Node.HttpSocket) {
 }
 
 Server.prototype.ref = function (this: $Node.HttpServer) {
+  if (USES_THREADS) checkOwner(this[serverSymbol], "A listening socket");
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
   if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
@@ -1107,6 +1108,7 @@ Server.prototype.ref = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.unref = function (this: $Node.HttpServer) {
+  if (USES_THREADS) checkOwner(this[serverSymbol], "A listening socket");
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];

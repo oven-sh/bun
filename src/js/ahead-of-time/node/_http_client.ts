@@ -647,6 +647,7 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.C
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.aborted) {
     return;
   }

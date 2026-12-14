@@ -977,6 +977,7 @@ TLSSocket.prototype.renegotiate = function renegotiate(
 };
 
 TLSSocket.prototype.disableRenegotiation = function disableRenegotiation(this: $Node.TLSSocket) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   this[krenegotiationDisabled] = true;
   // disable renegotiation on the socket
   return this._handle?.disableRenegotiation?.();
@@ -1031,6 +1032,7 @@ TLSSocket.prototype.enableTrace = function enableTrace(this: $Node.TLSSocket) {
 };
 
 TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket, name: string) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   validateString(name, "name");
   if (this.isServer) {
     throw $ERR_TLS_SNI_FROM_SERVER();
@@ -1041,6 +1043,7 @@ TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket
 };
 
 TLSSocket.prototype.setSession = function setSession(this: $Node.TLSSocket, session: string | Uint8Array) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   this[ksession] = session;
   if (typeof session === "string") session = Buffer.from(session, "latin1");
   return this._handle?.setSession?.(session);

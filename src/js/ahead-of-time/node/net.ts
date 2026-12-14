@@ -2861,6 +2861,7 @@ Object.defineProperty(Socket.prototype, "readyState", {
 });
 
 Socket.prototype.ref = function ref(this: $Node.Socket) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   this[kUserUnrefed] = false;
   // An explicit ref() supersedes the hold a pause dropped on the user's behalf;
   // unrefAfterDrain must not give it up again.
@@ -2897,6 +2898,7 @@ Object.defineProperty(Socket.prototype, "remoteFamily", {
 });
 
 Socket.prototype.resetAndDestroy = function resetAndDestroy(this: $Node.Socket) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   if (this._handle) {
     if (this.connecting) {
       this.once("connect", () => this._reset());
@@ -2916,6 +2918,7 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(this: $Node.Socket, enable = false, initialDelayMsecs = 0) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2939,6 +2942,7 @@ Socket.prototype.setKeepAlive = function setKeepAlive(this: $Node.Socket, enable
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(this: $Node.Socket, enable = true) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 
@@ -3040,6 +3044,7 @@ Socket.prototype._unrefTimer = function _unrefTimer(this: $Node.Socket) {
 };
 
 Socket.prototype.unref = function unref(this: $Node.Socket) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   this[kUserUnrefed] = true;
   const socket = this._handle;
   if (!socket) {
@@ -3851,12 +3856,14 @@ Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure
 };
 
 Server.prototype.ref = function ref(this: $Node.NetServer) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
   this._unref = false;
   this._handle?.ref();
   return this;
 };
 
 Server.prototype.unref = function unref(this: $Node.NetServer) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
   this._unref = true;
   this._handle?.unref();
   return this;

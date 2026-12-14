@@ -653,6 +653,7 @@ function onRequestTimeout(socket) {
 }
 
 Server.prototype.ref = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
   if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
@@ -662,6 +663,7 @@ Server.prototype.ref = function () {
 };
 
 Server.prototype.unref = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];

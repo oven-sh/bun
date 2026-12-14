@@ -11,6 +11,7 @@ async function run(cmd: string[], env = {}) {
 }
 
 const cases = [
+  "a refused call leaves the object as it was",
   "a Thread cannot use the objects of its joiner",
   "a Thread cannot use the objects of one that has ended",
   "objects that take the place of another Thread's garbage are their maker's",
@@ -53,6 +54,15 @@ function testCases(command: () => string[]) {
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
+
+test("a refused call leaves a QUIC object as it was", async () => {
+  const result = await run([bunExe(), "--useJSThreads", join(import.meta.dir, "ownership-quic-fixture.js")]);
+  expect(result).toEqual({
+    stdout: "ok\n",
+    stderr: expect.stringContaining("quic is an experimental feature"),
+    exitCode: 0,
+  });
+});
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;

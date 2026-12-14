@@ -3160,6 +3160,7 @@ class WebSocketServer extends EventEmitter {
     }
 
     if (port != null) {
+      if (USES_THREADS) require("internal/threads").takeOwnership(this);
       const http = lazyHttp();
       server = http.createServer((req, res) => {
         const body = http.STATUS_CODES[426]!;
@@ -3206,6 +3207,8 @@ class WebSocketServer extends EventEmitter {
   }
 
   close(cb?: (err?: Error) => void): void {
+    // A server that the program made has an owner of its own.
+    if (USES_THREADS && this.options.port != null) require("internal/threads").checkOwner(this, "A WebSocketServer");
     if (this._state === SERVER_CLOSED) {
       if (cb) {
         this.once("close", () => {

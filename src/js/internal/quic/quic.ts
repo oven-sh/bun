@@ -2146,6 +2146,7 @@ class QuicStream {
    */
   destroy(error?, options: QuicStreamDestroyOptions = kEmptyObject) {
     assertIsQuicStream(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC stream");
     const inner = this.#inner;
     if (inner.destroying || this.destroyed) return;
     validateObject(options, "options");
@@ -2495,6 +2496,7 @@ class QuicStream {
    */
   setBody(body) {
     assertIsQuicStream(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC stream");
     if (this.destroyed) {
       throw $ERR_INVALID_STATE("Stream is destroyed");
     }
@@ -3615,6 +3617,7 @@ class QuicSession {
    */
   close(options: SessionCloseOptions = kEmptyObject) {
     assertIsQuicSession(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC session");
     options = validateCloseOptions(options);
     const inner = this.#inner;
     if (!this.#isClosedOrClosing) {
@@ -3680,6 +3683,7 @@ class QuicSession {
    */
   destroy(error?, options?: SessionCloseOptions) {
     assertIsQuicSession(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC session");
     const inner = this.#inner;
     if (inner.destroying || this.destroyed) return;
 
@@ -4656,6 +4660,7 @@ class QuicEndpoint {
    */
   set busy(val) {
     assertIsQuicEndpoint(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
     assertEndpointNotClosedOrClosing(this);
     const inner = this.#inner;
     if (!!val !== inner.busy) {
@@ -4821,6 +4826,7 @@ class QuicEndpoint {
    */
   close() {
     assertIsQuicEndpoint(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
     if (!this.#isClosedOrClosing) {
       debug("gracefully closing the endpoint");
       const inner = this.#inner;
@@ -4879,6 +4885,7 @@ class QuicEndpoint {
    */
   destroy(error?) {
     assertIsQuicEndpoint(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
     debug("destroying the endpoint");
     const inner = this.#inner;
     if (error !== undefined) inner.pendingError ??= error;

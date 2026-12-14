@@ -1371,10 +1371,12 @@ _powf_special
 # out of the garbage. offlineasm's x86 backend emits SSE2 cvttsd2si (not VEX),
 # and the Intel SDE Nehalem emulation step in this same job exercises the LLInt
 # and passes, so any single-digit hit here is decode noise. Ceiling [AVX] so a
-# multi-feature leak still fails.
-# (1 symbol)
+# multi-feature leak still fails. The bytecode handlers are in a section of
+# their own, behind llint_bytecode_entry.
+# (2 symbols)
 # ----------------------------------------------------------------------------
-llint_entry  [AVX]
+llint_bytecode_entry  [AVX]
+llint_entry           [AVX]
 
 
 # ----------------------------------------------------------------------------

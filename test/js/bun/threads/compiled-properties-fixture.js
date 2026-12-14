@@ -76,6 +76,14 @@ const fill = (object, keys) => (keys.forEach(key => put(object, key, String(key)
 const parsed = () => JSON.parse('{"x":"x","y":"y"}');
 const literal = () => hide({ x: "x", y: "y" });
 
+// An ArrayStorage this long is shifted by moving its start, with the named properties in front of it.
+function lengthen(array) {
+  array.length = 2 ** 30;
+  array.length = 0;
+  for (let i = 0; i < 1100; i++) array.push(i);
+  return array;
+}
+
 function Point(hasY) {
   this.x = "x";
   if (hasY) this.y = "y";
@@ -642,6 +650,32 @@ const cases = {
       check(isInstance(staying, own[i & 1]), true);
     }
     writer.join();
+  },
+
+  arrayWithPrivateFieldsIsShifted() {
+    class Queue extends Array {
+      #a = "a";
+      #b = names;
+      #c = 3;
+      isWhole() {
+        return this.#a === "a" && this.#b === names && this.#c === 3;
+      }
+    }
+    meet(
+      () => lengthen(new Queue()),
+      queue => check(queue.isWhole(), true),
+      queue => queue.shift(),
+    );
+  },
+
+  arrayThatIsPrototypeIsShifted() {
+    const array = lengthen(fill([], ["x", "y", "z"]));
+    array.shift();
+    const heir = hide(Object.create(array));
+    race(
+      () => check(heir.y, "y"),
+      () => array.unshift(array.shift()),
+    );
   },
 };
 

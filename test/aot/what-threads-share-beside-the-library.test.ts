@@ -1,6 +1,18 @@
 // What the library on a thread shares by itself. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, apart, besideMain, inBothModes, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import {
+  analyze,
+  analyzeAsIs,
+  apart,
+  besideMain,
+  inBothModes,
+  isExact,
+  needlessly,
+  nothingAdded,
+  passed,
+  withLog,
+  type HeadsAndBodies,
+} from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -81,16 +93,24 @@ inBothModes("the library on a thread", flags => {
     ],
   };
   const isApart = flags.includes(apart);
-  const expected = isApart
-    ? { missed: [], needless: [], untracked: [], run: passed }
-    : {
-        missed: [],
-        untracked: expect.arrayContaining([expect.stringContaining("may run untracked code")]),
-        run: passed,
-      };
-  test.each(Object.keys(programs))(isApart ? "shares nothing: %s" : "is untracked code by default: %s", async name => {
-    expect(await analyze(besideMain(...programs[name]), ...flags)).toMatchObject(expected);
-  });
+  const expected = (name: string) =>
+    isApart
+      ? { missed: [], ...needlessly(`apart: ${name}`), run: passed }
+      : {
+          missed: [],
+          untracked: expect.arrayContaining([expect.stringContaining("may run untracked code")]),
+          run: passed,
+        };
+  async function check(name: string, program: string) {
+    expect(await analyzeAsIs(program, ...flags)).toMatchObject(expected(name));
+    expect(await analyzeAsIs(program, nothingAdded, ...flags)).toMatchObject(isApart ? isExact : expected(name));
+  }
+  test.each(Object.keys(programs))(
+    isApart ? "shares only what is listed: %s" : "is untracked code by default: %s",
+    async name => {
+      await check(name, besideMain(...programs[name]));
+    },
+  );
 
   const narrow: typeof programs = {
     "a listener for warnings": [
@@ -114,7 +134,7 @@ inBothModes("the library on a thread", flags => {
     ],
   };
   test.each(Object.keys(narrow))(`shares ${isApart ? "only" : "also"} what goes through %s`, async name => {
-    expect(await analyze(withLog(narrow[name]), ...flags)).toMatchObject(expected);
+    await check(name, withLog(narrow[name]));
   });
 
   // The next thread gets the VM of the one that has ended.

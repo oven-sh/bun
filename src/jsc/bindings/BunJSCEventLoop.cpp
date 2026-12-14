@@ -27,6 +27,11 @@ static NEVER_INLINE bool tryWaitForLoopOfThread(void* _Nonnull loop, const times
 // it as an atomic rather than through a plain `int`.
 extern "C" std::atomic<int32_t> Bun__defaultRemainingRunsUntilSkipReleaseAccess;
 
+extern "C" void JSC__VM__sanitizeStack(JSC::VM* _Nonnull vm)
+{
+    JSC::sanitizeStackForVM(*vm);
+}
+
 extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 {
     vm->heap.acquireAccess();

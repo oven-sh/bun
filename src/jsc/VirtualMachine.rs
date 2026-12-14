@@ -199,6 +199,16 @@ fn used_before_init() -> ! {
     panic!("VirtualMachine used before init() finished");
 }
 
+bitflags::bitflags! {
+    /// What [`VirtualMachine::on_after_event_loop`] has to do.
+    #[derive(Clone, Copy)]
+    struct AfterTick: u8 {
+        /// Where Threads share this VM, it is the stack of whichever ends a tick first.
+        const SANITIZE_STACK = 1 << 0;
+        const FREE_FILE_POLLS = 1 << 1;
+    }
+}
+
 pub struct VirtualMachine {
     pub global: EnginePtr<JSGlobalObject>,
     // allocator dropped per §Allocators (global mimalloc)
@@ -313,8 +323,7 @@ pub struct VirtualMachine {
 
     pub transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore,
 
-    #[cfg(not(windows))]
-    has_file_polls_to_free: Cell<bool>,
+    after_tick: Cell<AfterTick>,
 
     pub(crate) remap_stack_frames_mutex: bun_threading::Mutex,
 
@@ -444,6 +453,8 @@ pub struct VirtualMachine {
     pub(crate) entered_context: Cell<Option<crate::ContextId>>,
     pub(crate) is_in_on_resolve: Cell<bool>,
     pub test_isolation_enabled: Cell<bool>,
+    /// The same, but also set in the VMs of Threads, which have no test files of their own to clean up after.
+    pub may_have_retired_realms: Cell<bool>,
     /// Counts `bun test --isolate` file swaps. The realm's context keeps its identifier across
     /// them, so a timer or pool job of the realm's remembers the count it was made under: one
     /// made under an earlier count is the finished file's, and is dropped.
@@ -1535,13 +1546,27 @@ impl VirtualMachine {
         self.event_loop().set_uws_loop(loop_);
     }
 
+    #[inline]
     pub fn on_after_event_loop(&self) {
+        if !self.after_tick.get().is_empty() {
+            self.run_after_tick();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_after_tick(&self) {
+        let due = self.after_tick.get();
+        if due.contains(AfterTick::SANITIZE_STACK) {
+            self.after_tick.set(due - AfterTick::SANITIZE_STACK);
+            self.jsc_vm().sanitize_stack();
+        }
         #[cfg(not(windows))]
-        if self.has_file_polls_to_free.get()
+        if due.contains(AfterTick::FREE_FILE_POLLS)
             && !(self.is_js_thread && crate::js_threads::seats::is_dispatch_suspended())
             && let Some(polls) = self.rare_data.get().and_then(|rare| rare.file_polls.get())
         {
-            self.has_file_polls_to_free.set(false);
+            self.after_tick.set(AfterTick::empty());
             // SAFETY: called after the tick has dispatched its events.
             unsafe { polls.process_deferred_frees() };
         }
@@ -1685,6 +1710,10 @@ impl VirtualMachine {
         let size = self.garbage_collect(sync);
         if sync {
             bun_core::Global::mimalloc_cleanup(true);
+            // The frames between the event loop and here have slots that they never write, and every tick puts them in
+            // the same place. An address that an earlier callback left in one would outlast any number of these calls.
+            self.after_tick
+                .update(|due| due | AfterTick::SANITIZE_STACK);
         }
         size
     }
@@ -2759,7 +2788,7 @@ bun_io::link_impl_EventLoopCtx! {
                 .pending_unref_counter
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         },
-        free_file_polls_after_tick() => this.has_file_polls_to_free.set(true),
+        free_file_polls_after_tick() => this.after_tick.update(|due| due | AfterTick::FREE_FILE_POLLS),
         pipe_read_scratch() => &this.rare_data().pipe_read_scratch,
     }
 }
@@ -2990,8 +3019,7 @@ impl VirtualMachine {
             preloads_kept_for_reload: Cell::new(false),
             has_patched_run_main: Cell::new(false),
             transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore::init(),
-            #[cfg(not(windows))]
-            has_file_polls_to_free: Cell::new(false),
+            after_tick: Cell::new(AfterTick::empty()),
             remap_stack_frames_mutex: bun_threading::Mutex::new(),
             argv: root.map_or(opts.argv, |root| root.argv),
             origin_timer,
@@ -3058,6 +3086,7 @@ impl VirtualMachine {
             entered_context: Cell::new(None),
             is_in_on_resolve: Cell::new(false),
             test_isolation_enabled: Cell::new(false),
+            may_have_retired_realms: Cell::new(false),
             test_isolation_generation: Cell::new(0),
             test_isolation_state: Default::default(),
             _pin: core::marker::PhantomPinned,

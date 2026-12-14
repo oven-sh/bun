@@ -143,7 +143,7 @@ impl From<EventLoopHandle> for OwnerLoop {
         match handle {
             EventLoopHandle::Js { owner } => Self::Js {
                 owner,
-                poster: owner.js_poster(),
+                poster: owner.poster_to_owner(),
             },
             EventLoopHandle::Mini(mini) => Self::Mini(mini),
         }

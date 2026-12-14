@@ -28,20 +28,39 @@ const workloads = Object.keys(budgets);
 
 const sum = (text: string, pattern: RegExp) => text.matchAll(pattern).reduce((total, match) => total + +match[1], 0);
 
-test("only the accesses that can race are compiled as shared", async () => {
-  using dir = tempDir("threads-costs", {});
-  const source = join(import.meta.dir, fixture);
-  const build = await run([bunExe(), "compile", "--explain=sharing", source, "--outfile", join(String(dir), "a.exe")]);
-  expect(build).toMatchObject({ exitCode: 0 });
-  const lines = readFileSync(source, "utf8").split("\n");
-  const found = Object.fromEntries(workloads.map(name => [name, 0]));
-  for (const [, line] of (build.stdout + build.stderr).matchAll(/^aot: sharing: [^,\n]*costs-fixture\.js:(\d+)/gm)) {
-    const heads = lines.slice(0, +line).map(text => /^(?:function|class) (\w+)/.exec(text)?.[1]);
-    const name = heads.findLast(Boolean)!;
-    found[name] = (found[name] ?? 0) + 1;
-  }
-  expect(found).toEqual(Object.fromEntries(workloads.map(name => [name, budgets[name].sharedAccesses])));
-}, 120_000);
+test.each([
+  [["--aot-testing=AssumeNothingAdded"], {}],
+  // The read of `id` in readOnlyTables may find what untracked code has added to a built-in.
+  [[], { readOnlyTables: 2, sharedElements: 6, run: 3 }],
+])(
+  "only the accesses that can race are compiled as shared %j",
+  async (flags, overBudget) => {
+    using dir = tempDir("threads-costs", {});
+    const source = join(import.meta.dir, fixture);
+    const build = await run([
+      bunExe(),
+      "compile",
+      "--explain=sharing",
+      ...flags,
+      source,
+      "--outfile",
+      join(String(dir), "a.exe"),
+    ]);
+    expect(build).toMatchObject({ exitCode: 0 });
+    const lines = readFileSync(source, "utf8").split("\n");
+    const found = Object.fromEntries(workloads.map(name => [name, 0]));
+    for (const [, line] of (build.stdout + build.stderr).matchAll(/^aot: sharing: [^,\n]*costs-fixture\.js:(\d+)/gm)) {
+      const heads = lines.slice(0, +line).map(text => /^(?:function|class) (\w+)/.exec(text)?.[1]);
+      const name = heads.findLast(Boolean)!;
+      found[name] = (found[name] ?? 0) + 1;
+    }
+    expect(found).toEqual({
+      ...Object.fromEntries(workloads.map(name => [name, budgets[name].sharedAccesses])),
+      ...overBudget,
+    });
+  },
+  120_000,
+);
 
 describe.each([
   ["as analyzed", []],

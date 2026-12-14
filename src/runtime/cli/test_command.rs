@@ -2806,6 +2806,7 @@ impl TestCommand {
 
         if ctx.test_options.isolate {
             vm.test_isolation_enabled.set(true);
+            vm.may_have_retired_realms.set(true);
             vm.auto_killer.enabled.set(true);
         }
         vm.test_isolation_state

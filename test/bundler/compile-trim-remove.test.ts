@@ -150,8 +150,9 @@ for (const serialization of ["advanced", "json"] as const) {
 for (const use of [() => Bun.s3.file("a"), () => new Bun.S3Client(), () => Bun.file("s3://a/b")]) {
   try { console.log(typeof use()); } catch (error) { (${told})(error); }
 }
-await Bun.write("written.txt", new Response(new Blob(["written"]).stream()));
-console.log(await new Response(Bun.file("written.txt")).text());`,
+const ownFile = "written-" + process.pid + ".txt";
+await Bun.write(ownFile, new Response(new Blob(["written"]).stream()));
+console.log(await new Response(Bun.file(ownFile)).text());`,
     whole: "object true true\n" + "object\n".repeat(3) + "written\n",
     cut: "object true true\n" + "ERR_FEATURE_REMOVED true\n".repeat(3) + "written\n",
   },

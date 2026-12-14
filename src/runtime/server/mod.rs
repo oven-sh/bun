@@ -1217,7 +1217,6 @@ impl<const SSL: bool> NewServer<SSL> {
             self.base_url_string_for_joining
                 .set(self.config.get().base_url_string_for_joining(Some(port)));
         }
-        self.vm().event_loop_handle.set(Some(bun_uws::Loop::get()));
         if !SSL {
             self.vm().add_listening_socket_for_watch_mode(listener.fd());
         }
@@ -1380,6 +1379,7 @@ impl<const SSL: bool> NewServer<SSL> {
     fn register_static_route<'r, T: server_config::StaticRouteLike>(
         &'r self,
         router: Router<'r, Self>,
+        app: &'r uws_sys::NewApp<SSL>,
         route: &'r bun_ptr::RefPtr<T>,
         entry: &server_config::StaticRouteEntry,
         path_has_user_head_route: bool,
@@ -1387,8 +1387,6 @@ impl<const SSL: bool> NewServer<SSL> {
     ) {
         let server = AnyServer::from(std::ptr::from_ref(self));
         let (path, method) = (&entry.path[..], entry.method);
-        // `listen()` set it.
-        let app = self.app().unwrap();
         if runs_after_pages {
             server_config::StaticRouteLike::set_server(&**route, server);
         } else {
@@ -1621,6 +1619,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 AnyRoute::Static(r) => {
                     self.register_static_route(
                         router,
+                        h1_app,
                         r,
                         entry,
                         path_has_user_head_route,
@@ -1630,6 +1629,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 AnyRoute::File(r) => {
                     self.register_static_route(
                         router,
+                        h1_app,
                         r,
                         entry,
                         path_has_user_head_route,
@@ -1639,6 +1639,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 AnyRoute::Directory(r) => {
                     self.register_static_route(
                         router,
+                        h1_app,
                         r,
                         entry,
                         path_has_user_head_route,
@@ -1648,6 +1649,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 AnyRoute::Html(r) => {
                     self.register_static_route(
                         router,
+                        h1_app,
                         r,
                         entry,
                         path_has_user_head_route,
@@ -1681,7 +1683,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 .clone()
                 .unwrap_or_default();
             // `load_and_resolve_plugins` adds the plugins of `bake.config.ts`.
-            if !names.is_empty() || vm.bake_config_plugins.get().has() {
+            if !names.is_empty() || vm.bake_config_plugins.has() {
                 let _ = self.plugins.set(ServePlugins::init(names));
             }
         }
@@ -2153,11 +2155,6 @@ impl<const SSL: bool> NewServer<SSL> {
                                         "Failed to listen on UDP port {h3_port} for HTTP/3"
                                     ));
                                 }
-                            }
-                            if !tcp {
-                                jsc::VirtualMachine::get()
-                                    .event_loop_handle
-                                    .set(Some(bun_uws::Loop::get()));
                             }
                         }
                     }

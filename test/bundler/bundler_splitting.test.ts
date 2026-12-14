@@ -2165,6 +2165,534 @@ describe("bundler", () => {
     ],
   });
 
+  // A file runs after the files it imports. So a chunk imports the chunks that hold
+  // what its own files load. It does not depend on where the chunk that loads it
+  // lists them.
+  describe("a chunk imports the chunks that its files load", () => {
+    // src/lazy.ts never calls its require(), but the call gives lib/impl.js an `__esm`
+    // wrapper. lib/ns.js has no wrapper: its chunk holds the top-level `init_impl()`.
+    // src/mcp.ts puts lib/impl.js in a chunk apart from lib/ns.js.
+    const wrapped = (ns: string, use: string): Record<string, string> => ({
+      "/lib/impl.js": /* js */ `
+        export const Metrics = { create: 0 };
+        export function Create() {
+          Metrics.create += 1;
+          return { type: "object" };
+        }
+      `,
+      "/lib/type.js": `export * from "./impl.js";`,
+      "/lib/ns.js": ns,
+      "/src/lazy.ts": `export const loadLazily = () => require("../lib/type.js");`,
+      "/src/valuation.ts": `${use} export const Valuation = Create();`,
+      "/src/detail.ts": `${use} export const detail = () => Create();`,
+      "/src/mcp.ts": /* js */ `
+        import { Metrics } from "../lib/impl.js";
+        export const count = () => Metrics.create;
+      `,
+      "/src/page.ts": /* js */ `
+        import { Valuation } from "./valuation";
+        import { loadLazily } from "./lazy";
+        export const page = () => ({ schema: Valuation, lazy: typeof loadLazily });
+        export const loadMcp = () => import("./mcp");
+        export const loadDetail = () => import("./detail");
+        console.log("page", page().schema.type, page().lazy);
+      `,
+      "/src/index.ts": /* js */ `
+        import { page } from "./page";
+        console.log("index", page().schema.type);
+      `,
+      "/src/signin.ts": /* js */ `
+        export const openDetail = () => import("./detail");
+        export const openMcp = () => import("./mcp");
+        console.log("signin");
+      `,
+    });
+    const named = wrapped(`export { Create } from "./impl.js";`, `import { Create } from "../lib/ns.js";`);
+    const entries = {
+      entryPoints: ["/src/index.ts", "/src/page.ts", "/src/signin.ts"],
+      splitting: true,
+      outdir: "/out",
+      target: "browser",
+      format: "esm",
+    } as const;
+    const runEachEntry = [
+      { file: "/out/index.js", stdout: "page object function\nindex object" },
+      { file: "/out/page.js", stdout: "page object function" },
+      { file: "/out/signin.js", stdout: "signin" },
+    ];
+
+    itBundled("splitting/ChunkImportsInitOfNamedReExport", { files: named, ...entries, run: runEachEntry });
+    itBundled("splitting/ChunkImportsInitOfExportStar", {
+      files: wrapped(`export * from "./impl.js";`, `import { Create } from "../lib/ns.js";`),
+      ...entries,
+      run: runEachEntry,
+    });
+    itBundled("splitting/ChunkImportsInitOfNamespaceExportClause", {
+      files: wrapped(
+        `import * as ns from "./impl.js"; export { ns };`,
+        `import { ns } from "../lib/ns.js"; const Create = () => ns.Create();`,
+      ),
+      ...entries,
+      run: runEachEntry,
+    });
+
+    // lib is a "sideEffects": false package and src/valuation.ts gets Create through two
+    // of its files. lib/ns.js still has the top-level `init_impl()`.
+    itBundled("splitting/ChunkImportsInitOfReExportInSideEffectFreePackage", {
+      files: {
+        "/node_modules/lib/package.json": JSON.stringify({ name: "lib", main: "index.js", sideEffects: false }),
+        "/node_modules/lib/impl.js": named["/lib/impl.js"],
+        "/node_modules/lib/type.js": `export * from "./impl.js";`,
+        "/node_modules/lib/ns.js": `export { Create } from "./impl.js";`,
+        "/node_modules/lib/index.js": `export { Create } from "./ns.js";`,
+        "/src/lazy.ts": `export const loadLazily = () => require("lib/type.js");`,
+        "/src/valuation.ts": `import { Create } from "lib"; export const Valuation = Create();`,
+        "/src/detail.ts": `import { Create } from "lib"; export const detail = () => Create();`,
+        "/src/mcp.ts": `import { Metrics } from "lib/impl.js"; export const count = () => Metrics.create;`,
+        "/src/page.ts": named["/src/page.ts"],
+        "/src/index.ts": named["/src/index.ts"],
+        "/src/signin.ts": named["/src/signin.ts"],
+      },
+      ...entries,
+      run: runEachEntry,
+    });
+
+    // pkg is a "sideEffects": false package. src/b.ts gets x through src/a.ts, which
+    // only re-exports it from pkg/p.js, and pkg/p.js imports src/setup.js. The chunk of
+    // src/b.ts imports the chunk of src/setup.js, in either order of its own files.
+    for (const [name, entryPoints] of Object.entries({
+      "": ["/src/index.ts", "/src/page.ts", "/src/signin.ts", "/src/q.ts"],
+      "EntriesSwapped": ["/src/q.ts", "/src/signin.ts", "/src/page.ts", "/src/index.ts"],
+    })) {
+      itBundled("splitting/ChunkImportsWhatSideEffectFreeReExportLoads" + name, {
+        files: {
+          "/node_modules/pkg/package.json": JSON.stringify({ name: "pkg", sideEffects: false }),
+          "/node_modules/pkg/p.js": `import "../../src/setup.js"; export { x } from "./q.js";`,
+          "/node_modules/pkg/q.js": `export const x = 1;`,
+          "/src/setup.js": `globalThis.setup = "setup";`,
+          "/src/a.ts": `export * from "pkg/p.js";`,
+          "/src/b.ts": `import { x } from "./a"; export const seen = [globalThis.setup, x].join();`,
+          "/src/page.ts": `import { seen } from "./b"; export const page = () => seen; console.log("page", seen);`,
+          "/src/index.ts": `import { page } from "./page"; console.log("index", page());`,
+          "/src/signin.ts": `import "./setup.js"; console.log("signin", globalThis.setup);`,
+          "/src/q.ts": `import { x } from "pkg/q.js"; console.log("q", x);`,
+        },
+        ...entries,
+        entryPoints,
+        run: [
+          { file: "/out/index.js", stdout: "page setup,1\nindex setup,1" },
+          { file: "/out/page.js", stdout: "page setup,1" },
+        ],
+      });
+    }
+
+    // src/a.js runs nothing and is in a chunk of its own. It re-exports x from pkg/s.js,
+    // which imports src/y.js. src/a.js does not use x itself, so its chunk does not
+    // import the chunk of src/y.js: the chunk of src/b.ts does.
+    itBundled("splitting/ChunkImportsWhatItUsesBehindChunkOfReExporter", {
+      files: {
+        "/node_modules/pkg/package.json": JSON.stringify({ name: "pkg", sideEffects: false }),
+        "/node_modules/pkg/s.js": `export { x } from "./t.js"; import "../../src/y.js";`,
+        "/node_modules/pkg/t.js": `export const x = 1;`,
+        "/src/y.js": `globalThis.y = "y";`,
+        "/src/a.js": `export { x } from "pkg/s.js"; export function helper() { return "helper"; }`,
+        "/src/b.ts": `import { x } from "./a.js"; export const seen = [globalThis.y, x].join();`,
+        "/src/page.ts": `import { seen } from "./b"; export const page = () => seen; console.log("page", seen);`,
+        "/src/index.ts": `import { page } from "./page"; console.log("index", page());`,
+        "/src/e3.ts": `import { helper } from "./a.js"; console.log("e3", helper());`,
+        "/src/e5.ts": `import { x } from "pkg/t.js"; console.log("e5", x);`,
+        "/src/e6.ts": `import "./y.js"; console.log("e6", globalThis.y);`,
+      },
+      ...entries,
+      entryPoints: ["/src/index.ts", "/src/page.ts", "/src/e3.ts", "/src/e5.ts", "/src/e6.ts"],
+      onAfterBundle(api) {
+        const y = chunkContaining(api, "globalThis.y =");
+        expect(chunkImportsIn(api, chunkContaining(api, "seen ="))).toContain(y);
+        expect(chunkImportsIn(api, chunkContaining(api, "function helper"))).not.toContain(y);
+      },
+      run: [
+        { file: "/out/index.js", stdout: "page y,1\nindex y,1" },
+        { file: "/out/page.js", stdout: "page y,1" },
+        { file: "/out/e3.js", stdout: "e3 helper" },
+      ],
+    });
+
+    // The chunk of src/valuation.ts has a file with a side effect ahead of it.
+    itBundled("splitting/ChunkImportsInitBehindEarlierFile", {
+      files: {
+        ...named,
+        "/src/first.ts": `globalThis.first = 1; export const first = 1;`,
+        "/src/page.ts": /* js */ `
+          import { first } from "./first";
+          import { Valuation } from "./valuation";
+          import { loadLazily } from "./lazy";
+          export const page = () => ({ schema: Valuation, lazy: typeof loadLazily, first });
+          export const loadMcp = () => import("./mcp");
+          export const loadDetail = () => import("./detail");
+          console.log("page", page().schema.type, page().lazy);
+        `,
+      },
+      ...entries,
+      run: runEachEntry,
+    });
+
+    // The chunk of src/page.ts is loaded by an import() only: the chunk that loads
+    // it has no file of its own.
+    itBundled("splitting/ChunkImportsInitWhenLoadedByDynamicImport", {
+      files: {
+        ...named,
+        "/src/signin.ts": /* js */ `
+          export const openDetail = () => import("./detail");
+          export const openMcp = () => import("./mcp");
+          export const openPage = () => import("./page");
+          console.log("signin");
+          await openPage();
+        `,
+      },
+      ...entries,
+      entryPoints: ["/src/index.ts", "/src/signin.ts"],
+      run: [
+        { file: "/out/index.js", stdout: "page object function\nindex object" },
+        { file: "/out/signin.js", stdout: "signin\npage object function" },
+      ],
+    });
+
+    // src/mid.ts is in a chunk between the chunk of src/valuation.ts and the chunk of
+    // lib/ns.js. Each chunk imports the next one only.
+    itBundled("splitting/ChunkImportsInitThroughChunkBetween", {
+      files: {
+        ...wrapped(`export { Create } from "./impl.js";`, `import { Create } from "./mid";`),
+        "/src/detail.ts": `import { Create } from "../lib/ns.js"; export const detail = () => Create();`,
+        "/src/mid.ts": /* js */ `
+          export { Create } from "../lib/ns.js";
+          globalThis.mid = (globalThis.mid ?? 0) + 1;
+        `,
+        "/src/extra.ts": `import "./mid"; console.log("extra", globalThis.mid);`,
+      },
+      ...entries,
+      entryPoints: [...entries.entryPoints, "/src/extra.ts"],
+      onAfterBundle(api) {
+        const init = chunkContaining(api, "\ninit_impl();");
+        expect(chunkImportsIn(api, chunkContaining(api, "globalThis.mid ="))).toContain(init);
+        expect(chunkImportsIn(api, chunkContaining(api, "Valuation ="))).not.toContain(init);
+      },
+      run: [...runEachEntry, { file: "/out/extra.js", stdout: "extra 1" }],
+    });
+
+    // src/detail.ts is loaded by src/main.ts only, so the chunk of lib/ns.js folds into
+    // the chunk that src/main.ts and src/page.ts share, and its key loses src/detail.ts.
+    // The chunk of src/valuation.ts, which src/detail.ts can load too, still imports it.
+    itBundled("splitting/ChunkImportsInitInChunkFoldedIntoItsLoader", {
+      files: {
+        ...named,
+        "/lib/shared.js": `globalThis.shared = 1; export const s = 1;`,
+        "/src/first.ts": `globalThis.first = 1;`,
+        "/src/valuation.ts": /* js */ `
+          import "./first";
+          import { Create } from "../lib/ns.js";
+          export const Valuation = Create();
+        `,
+        "/src/detail.ts": `import { Valuation } from "./valuation"; export const detail = () => Valuation;`,
+        "/src/main.ts": /* js */ `
+          import { Create } from "../lib/ns.js";
+          import { s } from "../lib/shared.js";
+          console.log("main", s, typeof Create);
+          import("./detail").then(m => console.log("detail", m.detail().type));
+        `,
+        "/src/page.ts": /* js */ `
+          import { Valuation } from "./valuation";
+          import { s } from "../lib/shared.js";
+          import { loadLazily } from "./lazy";
+          console.log("page", Valuation.type, s, typeof loadLazily);
+        `,
+        "/src/other.ts": `import { Metrics } from "../lib/impl.js"; console.log("other", Metrics.create);`,
+      },
+      ...entries,
+      entryPoints: ["/src/main.ts", "/src/page.ts", "/src/other.ts"],
+      onAfterBundle(api) {
+        // lib/ns.js and lib/shared.js are in one chunk.
+        expect(chunkContaining(api, "\ninit_impl();")).toBe(chunkContaining(api, "globalThis.shared = 1"));
+      },
+      run: [
+        { file: "/out/main.js", stdout: "main 1 function\ndetail object" },
+        { file: "/out/page.js", stdout: "page object 1 function" },
+        { file: "/out/other.js", stdout: "other 0" },
+      ],
+    });
+
+    // With minChunkSize, lib/ns.js folds into the chunk of lib/g.js: that chunk makes the
+    // same `init_w()` call. The file that reads `Type.Create` at load imports that chunk.
+    itBundled("splitting/ChunkImportsChunkThatTookInitOfWrappedModule", {
+      files: {
+        "/lib/impl.js": named["/lib/impl.js"],
+        "/lib/w.js": `export { Create, Metrics } from "./impl.js";`,
+        "/lib/type.js": `export * from "./w.js";`,
+        "/lib/ns.js": `export { Create } from "./w.js"; export { t } from "./t.js";`,
+        "/lib/g.js": `export { Create as C2 } from "./w.js";`,
+        "/lib/index.js": `export * as Type from "./ns.js";`,
+        "/lib/t.js": `export const pad = ${JSON.stringify(Buffer.alloc(20000, "x").toString())}; export const t = () => pad.length;`,
+        "/src/lazy.ts": `export const loadLazily = () => require("../lib/type.js");`,
+        "/src/first.ts": `globalThis.first = 1; export const first = 1;`,
+        "/src/r.ts": `import { Type } from "../lib/index.js"; export const Valuation = Type.Create();`,
+        "/src/e1.ts": /* js */ `
+          import { first } from "./first";
+          import { Valuation } from "./r";
+          import { C2 } from "../lib/g.js";
+          console.log("e1", first, Valuation.type, typeof C2);
+        `,
+        "/src/e2.ts": /* js */ `
+          import { first } from "./first";
+          import { Valuation } from "./r";
+          import { C2 } from "../lib/g.js";
+          console.log("e2", first, Valuation.type, typeof C2);
+        `,
+        "/src/e3.ts": /* js */ `
+          import { C2 } from "../lib/g.js";
+          import { Type } from "../lib/index.js";
+          console.log("e3", typeof C2, Type.Create().type, Type.t());
+        `,
+        "/src/e4.ts": `import { C2 } from "../lib/g.js"; import { t } from "../lib/t.js"; console.log("e4", typeof C2, t());`,
+        "/src/e5.ts": `import { C2 } from "../lib/g.js"; import { loadLazily } from "./lazy"; console.log("e5", typeof C2, typeof loadLazily);`,
+        "/src/e6.ts": `import { Metrics } from "../lib/impl.js"; console.log("e6", Metrics.create);`,
+      },
+      entryPoints: [1, 2, 3, 4, 5, 6].map(i => `/src/e${i}.ts`),
+      splitting: true,
+      outdir: "/out",
+      target: "browser",
+      format: "esm",
+      minChunkSize: 16384,
+      run: [
+        { file: "/out/e1.js", stdout: "e1 1 object function" },
+        { file: "/out/e2.js", stdout: "e2 1 object function" },
+        { file: "/out/e3.js", stdout: "e3 function object 20000" },
+        { file: "/out/e4.js", stdout: "e4 function 20000" },
+        { file: "/out/e5.js", stdout: "e5 function function" },
+        { file: "/out/e6.js", stdout: "e6 0" },
+      ],
+    });
+
+    // No wrapper and no require(): a file of a shared chunk reads at load what a
+    // file of another shared chunk sets.
+    for (const [name, options] of Object.entries<Partial<Parameters<typeof itBundled>[1]>>({
+      "": {},
+      "Bun": { target: "bun" },
+      "Node": { target: "node" },
+      "Minified": { minifyIdentifiers: true, minifySyntax: true, minifyWhitespace: true },
+    })) {
+      itBundled("splitting/ChunkImportsSideEffectOfOtherSharedChunk" + name, {
+        files: {
+          "/lib/setup.js": `globalThis.reg = { n: 1 };`,
+          "/src/c1.ts": `globalThis.c1 = true; export const one = 1;`,
+          "/src/c2.ts": `import "../lib/setup.js"; export const V = globalThis.reg.n;`,
+          "/src/index.ts": `import { one } from "./c1"; import { V } from "./c2"; console.log("index", one, V);`,
+          "/src/page.ts": `import { one } from "./c1"; import { V } from "./c2"; console.log("page", one, V);`,
+          "/src/signin.ts": `import "../lib/setup.js"; console.log("signin", globalThis.reg.n);`,
+        },
+        ...entries,
+        ...options,
+        run: [
+          { file: "/out/index.js", stdout: "index 1 1" },
+          { file: "/out/page.js", stdout: "page 1 1" },
+          { file: "/out/signin.js", stdout: "signin 1" },
+        ],
+      });
+    }
+    itBundled("splitting/ChunkImportsSideEffectOfChunkOfDynamicImport", {
+      files: {
+        "/lib/setup.js": `globalThis.reg = { n: 1 };`,
+        "/src/valuation.ts": `import "../lib/setup.js"; export const Valuation = globalThis.reg.n;`,
+        "/src/detail.ts": `import "../lib/setup.js"; export const detail = () => globalThis.reg.n;`,
+        "/src/page.ts": /* js */ `
+          import { Valuation } from "./valuation";
+          export const page = () => Valuation;
+          export const loadDetail = () => import("./detail");
+          console.log("page", page());
+        `,
+        "/src/index.ts": `import { page } from "./page"; console.log("index", page());`,
+        "/src/signin.ts": `export const openDetail = () => import("./detail"); console.log("signin");`,
+      },
+      ...entries,
+      onAfterBundle(api) {
+        // The chunk graph that page.js registers for modulepreload has the import too.
+        const [, nodes] = /__chunks\(import\.meta\.url,\[[^\]]*\],(\[\[.*\]\]),\d+\)/.exec(
+          api.readFile("/out/page.js"),
+        )!;
+        const graph: [string, ...number[]][] = JSON.parse(nodes);
+        const [, ...imports] = graph.find(([file]) => file === "./" + chunkContaining(api, "Valuation ="))!;
+        expect(imports.map(i => graph[i][0])).toContain("./" + chunkContaining(api, "globalThis.reg ="));
+      },
+      run: [
+        { file: "/out/index.js", stdout: "page 1\nindex 1" },
+        { file: "/out/page.js", stdout: "page 1" },
+        { file: "/out/signin.js", stdout: "signin" },
+      ],
+    });
+
+    // lib/mid.js is in a chunk between the chunk of src/c2.ts and the chunk of
+    // lib/setup.js. Each chunk imports the next one only.
+    itBundled("splitting/ChunkImportsOnlyTheChunkOfTheFileItLoads", {
+      files: {
+        "/lib/setup.js": `globalThis.reg = { n: 1 };`,
+        "/lib/mid.js": `import "./setup.js"; globalThis.mid = globalThis.reg.n + 1;`,
+        "/src/c1.ts": `globalThis.c1 = true; export const one = 1;`,
+        "/src/c2.ts": `import "../lib/mid.js"; export const V = globalThis.mid;`,
+        "/src/index.ts": `import { one } from "./c1"; import { V } from "./c2"; console.log("index", one, V);`,
+        "/src/page.ts": `import { one } from "./c1"; import { V } from "./c2"; console.log("page", one, V);`,
+        "/src/signin.ts": `import "../lib/setup.js"; console.log("signin", globalThis.reg.n);`,
+        "/src/extra.ts": `import "../lib/mid.js"; console.log("extra", globalThis.mid);`,
+      },
+      ...entries,
+      entryPoints: [...entries.entryPoints, "/src/extra.ts"],
+      onAfterBundle(api) {
+        const mid = chunkContaining(api, "globalThis.mid =");
+        expect(chunkImportsIn(api, chunkContaining(api, "globalThis.c1 ="))).toEqual([mid]);
+        expect(chunkImportsIn(api, mid)).toEqual([chunkContaining(api, "globalThis.reg =")]);
+      },
+      run: [
+        { file: "/out/index.js", stdout: "index 1 2" },
+        { file: "/out/page.js", stdout: "page 1 2" },
+        { file: "/out/signin.js", stdout: "signin 1" },
+        { file: "/out/extra.js", stdout: "extra 2" },
+      ],
+    });
+
+    // lib/barrel.js runs nothing itself and has a chunk of its own. A chunk that loads it
+    // imports that chunk, which imports the chunks of lib/leaf*.js. It does not list them
+    // itself.
+    itBundled("splitting/ChunkImportsChunkOfBarrelInPlaceOfItsLeaves", {
+      files: {
+        "/lib/barrel.js": /* js */ `
+          export * from "./leaf1.js";
+          export * from "./leaf2.js";
+          export function helper() { return "helper"; }
+        `,
+        "/lib/leaf1.js": `(globalThis.leaves ??= []).push(1); export const leaf1 = 1;`,
+        "/lib/leaf2.js": `(globalThis.leaves ??= []).push(2); export const leaf2 = 2;`,
+        "/src/first.ts": `globalThis.first = 1;`,
+        "/src/reader.ts": /* js */ `
+          import "./first";
+          import "../lib/barrel.js";
+          export const seen = globalThis.leaves.join();
+        `,
+        "/src/a.ts": `import { seen } from "./reader"; console.log("a", seen);`,
+        "/src/b.ts": `import { seen } from "./reader"; console.log("b", seen);`,
+        "/src/c.ts": `import { helper, leaf1 } from "../lib/barrel.js"; console.log("c", helper(), leaf1);`,
+        "/src/l1.ts": `import { leaf1 } from "../lib/leaf1.js"; console.log("l1", leaf1);`,
+        "/src/l2.ts": `import { leaf2 } from "../lib/leaf2.js"; console.log("l2", leaf2);`,
+      },
+      ...entries,
+      entryPoints: ["/src/a.ts", "/src/b.ts", "/src/c.ts", "/src/l1.ts", "/src/l2.ts"],
+      onAfterBundle(api) {
+        const barrel = chunkContaining(api, "function helper");
+        const leaves = [chunkContaining(api, ".push(1)"), chunkContaining(api, ".push(2)")];
+        expect(new Set([barrel, ...leaves]).size).toBe(3);
+        expect(chunkImportsIn(api, chunkContaining(api, "globalThis.first = 1"))).toEqual([barrel]);
+        expect(chunkImportsIn(api, barrel)).toEqual(leaves);
+      },
+      run: [
+        { file: "/out/a.js", stdout: "a 1,2" },
+        { file: "/out/b.js", stdout: "b 1,2" },
+        { file: "/out/c.js", stdout: "c helper 1" },
+        { file: "/out/l1.js", stdout: "l1 1" },
+        { file: "/out/l2.js", stdout: "l2 2" },
+      ],
+    });
+
+    // lib/x.js imports a "sideEffects": false file that it does not use, and that file
+    // imports lib/d.js. src/e3.ts loads lib/x.js and must not run lib/d.js.
+    itBundled("splitting/ChunkDoesNotImportThroughUnusedImport", {
+      files: {
+        "/lib/d.js": `globalThis.d = (globalThis.d ?? 0) + 1;`,
+        "/node_modules/pure/package.json": JSON.stringify({ name: "pure", main: "index.js", sideEffects: false }),
+        "/node_modules/pure/index.js": `import "../../lib/d.js"; export const unused = 1;`,
+        "/lib/x.js": `import { unused } from "pure"; globalThis.x = (globalThis.x ?? 0) + 1;`,
+        "/src/e3.ts": `import "../lib/x.js"; console.log("e3", globalThis.x, globalThis.d);`,
+        "/src/e4.ts": `import "../lib/d.js"; console.log("e4", globalThis.d);`,
+        "/src/page.ts": `import "../lib/x.js"; import "../lib/d.js"; export const V = globalThis.d;`,
+        "/src/index.ts": `import { V } from "./page"; console.log("index", V);`,
+      },
+      ...entries,
+      entryPoints: ["/src/index.ts", "/src/page.ts", "/src/e3.ts", "/src/e4.ts"],
+      run: [
+        { file: "/out/index.js", stdout: "index 1" },
+        { file: "/out/e3.js", stdout: "e3 1 undefined" },
+        { file: "/out/e4.js", stdout: "e4 1" },
+      ],
+    });
+
+    // src/x.ts is loaded by src/main.ts only. Through an import that it does not use, it
+    // leads to a file of the chunk of src/main.ts. A host can load that chunk as
+    // "main.js?v=1", so no chunk imports it (#42290).
+    for (const load of [`import("./x");`, `await import("./x");`, `export const load = () => import("./x"); load();`]) {
+      itBundled("splitting/ChunkDoesNotImportEntryPointChunkThroughUnusedImport/" + load.split("(")[0].trim(), {
+        files: {
+          "/lib/only-main.js": `console.log("only-main");`,
+          "/node_modules/pure/package.json": JSON.stringify({ name: "pure", main: "index.js", sideEffects: false }),
+          "/node_modules/pure/index.js": `import "../../lib/only-main.js"; export const unused = 1;`,
+          "/src/x.ts": `import { unused } from "pure"; console.log("x");`,
+          "/src/main.ts": `import "../lib/only-main.js"; console.log("main"); ${load}`,
+        },
+        ...entries,
+        entryPoints: ["/src/main.ts"],
+        runtimeFiles: { "/versioned.mjs": `await import("./out/main.js?v=1");` },
+        onAfterBundle(api) {
+          for (const file of jsFilesIn(api)) expect(chunkImportsIn(api, file)).not.toContain("main.js");
+        },
+        run: { file: "/versioned.mjs", stdout: "only-main\nmain\nx" },
+      });
+    }
+
+    // y.js loads x.js with a require() while main.js waits for y.js. The chunk of
+    // x.js and main.js has to run before that call, so it does not import the chunk
+    // of y.js.
+    itBundled("splitting/ChunkNeededBySplitRequireKeepsItsImports", {
+      files: {
+        "/main.js": `import "./y.js"; import "./x.js"; console.log("main");`,
+        "/other.js": `import "./y.js"; console.log("other");`,
+        "/x.js": `import "./main.js"; console.log("x"); export const Metrics = { create: 10 };`,
+        "/y.js": `export const load = () => require("./x.js"); console.log("y sees", load().Metrics.create);`,
+      },
+      entryPoints: ["/main.js", "/other.js"],
+      splitting: true,
+      outdir: "/out",
+      target: "bun",
+      format: "esm",
+      run: { file: "/out/main.js", stdout: "x\nmain\ny sees 10" },
+    });
+
+    // A limit: all the imports of a chunk run before its own files. src/polyfill.ts is
+    // ahead of lib/needs.js in the source and behind it in the output, as it is for a
+    // file of an entry point's chunk (#50184).
+    const setupFirst = {
+      "/lib/needs.js": `globalThis.seen = globalThis.polyfill ?? "no polyfill";`,
+      "/src/polyfill.ts": `globalThis.polyfill = "polyfill";`,
+      "/src/reader.ts": `import "./polyfill"; import "../lib/needs.js"; export const seen = globalThis.seen;`,
+      "/src/a.ts": `import { seen } from "./reader"; console.log("a", seen);`,
+      "/src/b.ts": `import { seen } from "./reader"; console.log("b", seen);`,
+      "/src/c.ts": `import "../lib/needs.js"; console.log("c", globalThis.seen);`,
+    };
+    itBundled("splitting/ImportOfSharedChunkRunsAheadOfItsEarlierFile", {
+      files: setupFirst,
+      ...entries,
+      entryPoints: ["/src/a.ts", "/src/b.ts", "/src/c.ts"],
+      run: [
+        { file: "/out/a.js", stdout: "a no polyfill" },
+        { file: "/out/c.js", stdout: "c no polyfill" },
+      ],
+    });
+    // The same files with src/polyfill.ts as an entry point: it gets a chunk of its own,
+    // and that chunk runs first.
+    itBundled("splitting/EntryPointFileRunsAheadOfImportOfSharedChunk", {
+      files: setupFirst,
+      ...entries,
+      entryPoints: ["/src/a.ts", "/src/b.ts", "/src/c.ts", "/src/polyfill.ts"],
+      run: [
+        { file: "/out/a.js", stdout: "a polyfill" },
+        { file: "/out/c.js", stdout: "c no polyfill" },
+      ],
+    });
+  });
+
   describe.each([true, false])("import order in one file, splitting: %p", splitting => {
     // An import of a wrapped file prints as a call in the importer. The call keeps its
     // place among the files that the other imports of the importer print.

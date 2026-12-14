@@ -748,6 +748,10 @@ The renamed symbols are then used during final code generation to produce output
 **Key functions**:
 
 - Analyzes imports between chunks
+- Makes an entry point's chunk import every chunk with side effects that the entry point loads
+- Makes every chunk import the chunks that hold what its own files load (`LoadedFilesWalk`), with or without a binding: a file runs after the files it imports, wherever the chunk that loads it lists its imports. The walk follows `for_each_file_loaded_by`. It stops at a file of another chunk that runs something and imports that chunk. It looks through a file that runs nothing, and imports the chunk of such a file in place of what it finds behind it
+- All the imports of a chunk run before its own files. A file that comes earlier in the chunk than the file with the import runs after the imported chunk
+- A chunk that an entry point of a split `require()` needs gets no such import: it has to run before the call, and the chunk it would import can be the one that makes the call
 - Sets up cross-chunk binding code
 - Handles dynamic imports across chunks
 - Manages chunk metadata for dependency resolution

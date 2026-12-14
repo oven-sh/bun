@@ -172,7 +172,7 @@ impl Linker {
                         if strings::starts_with(import_record.path.text, b"node:") {
                             if has_module_hooks
                                 || (import_record.path.text.starts_with(b"node:internal/")
-                                    && bun_options_types::node_module_flags::EXPOSE_INTERNALS
+                                    && bun_core::node_module_flags::EXPOSE_INTERNALS
                                         .load(core::sync::atomic::Ordering::Relaxed))
                             {
                                 continue;

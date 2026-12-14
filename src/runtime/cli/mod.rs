@@ -1483,7 +1483,7 @@ pub(crate) mod command {
         }
 
         if tag == Tag::AutoCommand {
-            use bun_options_types::node_module_flags::{HAS_PRELOAD, INPUT_TYPE};
+            use bun_core::node_module_flags::{HAS_PRELOAD, INPUT_TYPE};
             if (INPUT_TYPE.get().is_some()
                 || HAS_PRELOAD.load(core::sync::atomic::Ordering::Relaxed))
                 && !Output::is_stdin_tty()

@@ -8,7 +8,7 @@ use bun_jsc::{
     JsResult,
 };
 
-pub(crate) use bun_options_types::node_module_flags::pretends_to_be_node as is_on;
+pub(crate) use bun_core::node_module_flags::pretends_to_be_node as is_on;
 
 /// What `src/js/thirdparty/undici.ts` makes of a dispatcher.
 pub(crate) struct Route {

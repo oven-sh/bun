@@ -924,9 +924,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if no mapper changes `ty`.
+    /// True if no mapper changes `ty`, and `instantiateType` has nothing to do in it. False for a type without type
+    /// variables that has `ObjectFlags::HAS_OTHER_INSTANTIATION`.
     #[inline]
-    fn is_closed_type(&self, ty: TypeId) -> bool {
+    pub(super) fn is_closed_type(&self, ty: TypeId) -> bool {
         self.types().instantiation_class(ty) == InstantiationClass::Unchanged
     }
 
@@ -984,7 +985,10 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> (TypeId, MapperId) {
         let (from, middle, to) = self.type_parameters_in(t);
         if from == middle {
-            return (t, MapperId::IDENTITY);
+            // tsgo's mapper maps nothing in `t`, and `instantiateType` still gets to what has
+            // `ObjectFlags::HAS_OTHER_INSTANTIATION`.
+            let mapper = self.mapper_of_context_not_mentioned_in(t);
+            return (self.instantiate(t, mapper), MapperId::IDENTITY);
         }
         let pool = &self.type_parameters_in.pool;
         let mentioned = &pool[from as usize..middle as usize];
@@ -1002,7 +1006,10 @@ impl<'p, 's> Checker<'p, 's> {
         if pairs.is_empty() {
             let instantiated = match self.data(t) {
                 TypeData::Cond { .. } => self.non_distributed_conditional_type(t),
-                _ => t,
+                _ => {
+                    let mapper = self.mapper_of_context_not_mentioned_in(t);
+                    self.instantiate(t, mapper)
+                }
             };
             return (instantiated, MapperId::IDENTITY);
         }
@@ -1872,9 +1879,14 @@ impl<'p, 's> Checker<'p, 's> {
                             crate::bind::FnOwner::Type(node)
                                 if self.resolves_names_at_first_instantiation(file, node) =>
                             {
-                                self.instantiate_below_import_type_arguments(
+                                let new = self.instantiate_below_import_type_arguments(
                                     file, node, *own, mapper,
-                                )
+                                );
+                                // Its key alone isn't the declared type (`intern_type_of_node`).
+                                if *own == MapperId::IDENTITY && new == *own {
+                                    return ty;
+                                }
+                                new
                             }
                             _ => self.map_mapper(*own, mapper),
                         }
@@ -2018,7 +2030,9 @@ impl<'p, 's> Checker<'p, 's> {
                 self.conditional_type(*file, *node, new)
             }
             // `instantiateReverseMappedType`
-            TypeData::ReverseMapped { source, mapped, of } => {
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
                 let (source, mapped, of) = (*source, *mapped, *of);
                 let mapped = self.instantiate(mapped, mapper);
                 if self.mapped_origin(mapped).is_none() {
@@ -2538,7 +2552,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // is mapped, which is never if the signature has no reference to it.
                 None => {
                     if let Some(mut actual) = self.types().map(own, declared) {
-                        if self.has_type_variables(actual)
+                        if !self.is_closed_type(actual)
                             && self.is_own_type_parameter_possibly_referenced(file, func, tp)
                         {
                             actual = self.instantiate(actual, second);

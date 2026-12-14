@@ -9,6 +9,7 @@ use ::core::sync::atomic::{AtomicBool, Ordering};
 use bun_ast::Loader;
 use bun_bundler::Transpiler;
 use bun_collections::{ArrayHashMap, StringHashMap};
+use bun_core::node_module_flags;
 use bun_core::strings;
 use bun_core::{self as core, Global, Output, ZStr};
 use bun_core::{pretty, pretty_errorln, prettyln};
@@ -19,7 +20,6 @@ use bun_jsc::virtual_machine::{
 };
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
-use bun_options_types::node_module_flags;
 use bun_options_types::schema::api;
 use bun_paths::{self as paths, DELIMITER, Path};
 use bun_resolver::package_json::PackageJSON;
@@ -1129,7 +1129,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             vm.transpiler.with_mut(|b| {
                 b.options.minify_syntax = false;
                 if !cli::node_options::process().flag("--strip-types") {
-                    (bun_options_types::node_module_flags::NO_STRIP_TYPES)
+                    (bun_core::node_module_flags::NO_STRIP_TYPES)
                         .store(true, ::core::sync::atomic::Ordering::Relaxed);
                     for extension in [&b".ts"[..], b".mts", b".cts"] {
                         bun_core::handle_oom(b.options.loaders.put(extension, Loader::Js));
@@ -3050,7 +3050,7 @@ impl RunCommand {
 
         // https://github.com/nodejs/node/blob/v26.12.1/src/node.cc, `StartExecution`
         let options = cli::node_options::process();
-        bun_options_types::node_module_flags::NO_EXTRA_INFO_ON_FATAL_EXCEPTION.store(
+        bun_core::node_module_flags::NO_EXTRA_INFO_ON_FATAL_EXCEPTION.store(
             !options.flag("--extra-info-on-fatal-exception"),
             Ordering::Relaxed,
         );

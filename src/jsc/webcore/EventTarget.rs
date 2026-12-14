@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use bun_collections::smallvec::SmallVec;
 use bun_core::WTFString;
-use bun_options_types::node_module_flags::pretends_to_be_node;
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_ptr::CellExt as _;
 
 use super::abort_signal::{AbortSignalRef, ListenerRemoval};

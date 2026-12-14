@@ -1161,9 +1161,7 @@ impl<'a> Transpiler<'a> {
                 if !DATA_ONLY =>
             {
                 // wasm magic number
-                if source.is_web_assembly()
-                    && !bun_options_types::node_module_flags::pretends_to_be_node()
-                {
+                if source.is_web_assembly() && !bun_core::node_module_flags::pretends_to_be_node() {
                     return Some(ParseResult::empty_with(
                         arena,
                         source.clone(),

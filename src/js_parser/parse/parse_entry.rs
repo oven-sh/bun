@@ -1,6 +1,6 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
-use bun_options_types::node_module_flags::pretends_to_be_node;
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_sort::SharedSort;
 
 use crate::Error;

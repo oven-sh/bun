@@ -53,7 +53,7 @@ impl NodeOption {
     }
 }
 
-pub(crate) use bun_options_types::node_module_flags::pretends_to_be_node as is_node;
+pub(crate) use bun_core::node_module_flags::pretends_to_be_node as is_node;
 pub(crate) use help::print_help;
 
 pub(crate) fn all() -> &'static [NodeOption] {

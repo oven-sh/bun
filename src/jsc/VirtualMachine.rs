@@ -9,9 +9,9 @@ use core::ptr::NonNull;
 
 use bun_bundler::Transpiler;
 use bun_core::StringView;
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
-use bun_options_types::node_module_flags::pretends_to_be_node;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_resolver::node_error::NodeError;
 use bun_uws as uws;
@@ -2299,7 +2299,7 @@ impl VirtualMachine {
     }
 
     pub fn print_version_after_fatal_report() {
-        use bun_options_types::node_module_flags::NO_EXTRA_INFO_ON_FATAL_EXCEPTION;
+        use bun_core::node_module_flags::NO_EXTRA_INFO_ON_FATAL_EXCEPTION;
         if pretends_to_be_node() {
             if !NO_EXTRA_INFO_ON_FATAL_EXCEPTION.load(core::sync::atomic::Ordering::Relaxed) {
                 bun_core::pretty_errorln!(
@@ -3306,7 +3306,7 @@ impl VirtualMachine {
         transpiler.resolver.opts.preserve_symlinks = preserve_symlinks;
         transpiler.resolver.prefer_module_field = false;
         transpiler.resolver.is_for_runtime = true;
-        if bun_options_types::node_module_flags::RequireModule::LikeNode.is_set() {
+        if bun_core::node_module_flags::RequireModule::LikeNode.is_set() {
             transpiler.resolver.opts.require_adds_extensions_like_node();
         }
         if pretends_to_be_node() {
@@ -3591,7 +3591,7 @@ impl VirtualMachine {
             crate::cpp::Bun__enumerateGlobalsLikeNode(self.global());
         }
         {
-            use bun_options_types::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
+            use bun_core::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
             use core::sync::atomic::Ordering::Relaxed;
             if WEB_STORAGE.load(Relaxed)
                 && crate::compiled_program::can_load_unused_library_modules()
@@ -3799,7 +3799,7 @@ impl VirtualMachine {
         }
 
         // After the preloads, which can be polyfills.
-        if bun_options_types::node_module_flags::FROZEN_INTRINSICS
+        if bun_core::node_module_flags::FROZEN_INTRINSICS
             .load(core::sync::atomic::Ordering::Relaxed)
             || (self.worker_ref()).is_some_and(|worker| worker.limits.freezes_intrinsics)
         {
@@ -5288,8 +5288,8 @@ impl VirtualMachine {
         is_a_file_path: bool,
         global_cache: bun_resolver::GlobalCache,
     ) -> crate::CrateResult<()> {
+        use bun_core::node_module_flags;
         use bun_js_parser::Macro;
-        use bun_options_types::node_module_flags;
         use bun_resolver::{ResultUnion, node_fallbacks};
 
         // `Runtime.Runtime.Imports.{alt_name, Name}` are both `"bun:wrap"`
@@ -5713,7 +5713,7 @@ impl VirtualMachine {
             return Ok(Ok(specifier.clone()));
         }
         if let Some(id) = specifier_utf8.strip_prefix(b"node:")
-            && bun_options_types::node_module_flags::EXPOSE_INTERNALS
+            && bun_core::node_module_flags::EXPOSE_INTERNALS
                 .load(core::sync::atomic::Ordering::Relaxed)
             && ModuleLoader::exposed_internal_tag(id).is_some()
         {
@@ -5729,7 +5729,7 @@ impl VirtualMachine {
             return Ok(Ok(specifier.clone()));
         }
 
-        if let Some(map) = bun_options_types::node_module_flags::PACKAGE_MAP.get()
+        if let Some(map) = bun_core::node_module_flags::PACKAGE_MAP.get()
             && IS_A_FILE_PATH
             && bun_resolver::is_package_path(&specifier_utf8)
             && !specifier_utf8.starts_with(b"#")
@@ -5841,7 +5841,7 @@ impl VirtualMachine {
             }
             msg.notes = notes.into_boxed_slice();
             let is_entry_url = source_utf8.slice() == MAIN_FILE_NAME
-                && bun_options_types::node_module_flags::ENTRY_URL
+                && bun_core::node_module_flags::ENTRY_URL
                     .load(core::sync::atomic::Ordering::Relaxed);
             use bun_resolver::package_json::Status;
             let node_may_know_more = IS_A_FILE_PATH

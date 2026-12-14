@@ -1724,7 +1724,7 @@ impl<'a> Resolver<'a> {
                 let is_preserved = match kind.is_entry_point() {
                     true => {
                         !self.ignores_preserve_symlinks_main
-                            && bun_options_types::node_module_flags::PRESERVE_SYMLINKS_MAIN
+                            && bun_core::node_module_flags::PRESERVE_SYMLINKS_MAIN
                                 .load(core::sync::atomic::Ordering::Relaxed)
                     }
                     false => self.opts.preserve_symlinks,

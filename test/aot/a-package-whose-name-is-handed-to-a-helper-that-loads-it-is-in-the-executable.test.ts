@@ -13,11 +13,13 @@ const packages = (...kinds: string[]) =>
 const tries = `name => { try { return require(name); } catch { return null; } }`;
 const show = `const show = it => (it ? it.kind : "none");\n`;
 const sloppyOrStrict = `console.log((function () { return typeof this; })());\n`;
-// In the last two programs each package holds a text of its own. The texts that stand in an executable say which packages it holds.
+// In the last two programs each package prints a text of its own when it is loaded. A build without --aot-allow-code-from-disk leaves
+// out a text that nothing reads, but no build leaves out one that a file of the executable prints: so the texts that stand in an
+// executable say which of the two packages it holds.
 const marked = ["tools", "fake-big"];
 const markOf = (name: string) => `made-up mark of the package ${name}`;
 const withMark = (name: string, code = "") => ({
-  [`node_modules/${name}/index.js`]: `${code}exports.text = "${markOf(name)}";\n`,
+  [`node_modules/${name}/index.js`]: `${code}console.log("${markOf(name)}");\n`,
 });
 
 /** `said`: what the program prints. `holds`: of the marked packages, those that the executable holds. */
@@ -128,7 +130,7 @@ const cases: Record<string, { files: Record<string, string>; said: string; holds
       ...withMark("tools", `exports.basename = name => require(name);\n`),
       ...withMark("fake-big"),
     },
-    said: "fake-big function",
+    said: `${markOf("tools")}\nfake-big function`,
     holds: ["tools"],
   },
   "a function taken out of an object of the file's own that only shares the helper's name: its text brings no package":
@@ -138,7 +140,7 @@ const cases: Record<string, { files: Record<string, string>; said: string; holds
         ...withMark("tools", `exports.get = name => require(name);\n`),
         ...withMark("fake-big"),
       },
-      said: "8 function",
+      said: `${markOf("tools")}\n8 function`,
       holds: ["tools"],
     },
 };
@@ -162,11 +164,11 @@ const inBothForms = <Answer>(answer: Answer) => Object.fromEntries(bothForms.map
 
 // The builds are nearly all of the time. So the cases run beside one another, and so do the commands of a case that don't wait
 // for one another. Each command takes a slot: no more of them run at once than the machine has processors.
-// A debug build of Bun is more than a GB, and so is every executable that it builds: there the cases run one by one.
+// A debug build of Bun holds a GB of memory while it builds, and writes an executable of nearly two: there the cases run one by one.
 const declare = isDebug ? testOneByOne : test.concurrent;
 const limitOfACase = 600_000;
-// A command that hangs is killed at its limit, and gives its slot back. On a debug build one build takes minutes: there a
-// command has as long as its case.
+// A command that hangs is killed at its limit, and gives its slot back. A debug build of Bun on a busy machine takes minutes
+// for one build: there a command has as long as its case.
 const limit = isDebug ? limitOfACase : isASAN ? limitWithASAN : limitOfARun;
 
 /** What a run prints that ends well: its lines on stdout, nothing on stderr, exit code 0. */

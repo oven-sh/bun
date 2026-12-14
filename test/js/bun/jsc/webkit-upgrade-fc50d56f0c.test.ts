@@ -565,8 +565,13 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
     let finished = false;
     async function failWith(what: string) {
       if (finished) return;
+      finished = true;
+      // A process that waits for the debugger, or stands at a pause, does not end without it.
+      const ended = proc.exitCode !== null || proc.signalCode !== null;
+      proc.kill();
       await Promise.allSettled([stderrDone, proc.exited]);
-      fail(new Error(`${what} (inspected process: ${proc.signalCode ?? proc.exitCode})\n${stderr}`));
+      const how = ended ? (proc.signalCode ?? proc.exitCode) : "it still ran";
+      fail(new Error(`${what} (inspected process: ${how})\n${stderr}`));
     }
     ws.addEventListener("error", () => failWith("WebSocket error"));
     ws.addEventListener("close", () => failWith("WebSocket closed"));
@@ -601,11 +606,14 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
     send("Inspector.initialized").catch(() => {});
 
     let stdout = "";
-    const decoder = new TextDecoder();
-    for await (const chunk of proc.stdout) {
-      stdout += decoder.decode(chunk, { stream: true });
-      if (stdout.includes("done\n")) break;
-    }
+    const ran = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of proc.stdout) {
+        stdout += decoder.decode(chunk, { stream: true });
+        if (stdout.includes("done\n")) break;
+      }
+    })();
+    await Promise.race([ran, failed]);
     // The inspector keeps the process alive while its socket is open.
     finished = true;
     ws.close();

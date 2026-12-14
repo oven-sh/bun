@@ -1719,6 +1719,13 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         OnceResult { hash, slot }
     }
 
+    /// Look up an already-checked slot without inserting a placeholder.
+    pub fn get(&self, denormalized_key: &[u8]) -> Option<OnceResult<ValueType>> {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let slot = *self.0.lock().index.get(&hash)?;
+        Some(OnceResult { hash, slot })
+    }
+
     pub fn mark_not_found(&self, result: &OnceResult<ValueType>) {
         self.0.lock().index.insert(result.hash, None);
     }

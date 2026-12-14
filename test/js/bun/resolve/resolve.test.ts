@@ -3141,3 +3141,115 @@ test.concurrent(
     expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("missing\nfound");
   },
 );
+
+test.concurrent("finds a node_modules directory created in an ancestor after earlier resolution", async () => {
+  using dir = tempDir("resolve-late-node-modules", {
+    "node_modules/realpkg/package.json": JSON.stringify({ name: "realpkg", main: "index.js" }),
+    "node_modules/realpkg/index.js": `module.exports = 1;`,
+    "pkg/package.json": JSON.stringify({ name: "pkg", type: "module", main: "index.js" }),
+    "pkg/index.js": `import h from "./helper.js"; export default h;`,
+    "pkg/helper.js": `export default "ok";`,
+    "dist/server/chunks/runtime.cjs": `
+      const { mkdirSync, symlinkSync } = require("fs");
+      const { join } = require("path");
+      const root = join(__dirname, "..", "..", "..");
+      require("realpkg");
+      mkdirSync(join(root, "dist", "node_modules"), { recursive: true });
+      symlinkSync(join(root, "pkg"), join(root, "dist", "node_modules", "pkg-abc123"), "junction");
+      const resolved = require.resolve("pkg-abc123");
+      const bunResolved = Bun.resolveSync("pkg-abc123", __dirname);
+      import("pkg-abc123").then(
+        m => console.log("OK", m.default, resolved === bunResolved),
+        e => {
+          console.error("FAIL", e.message);
+          process.exitCode = 1;
+        },
+      );
+    `,
+  });
+  expect(await bunRun(join(String(dir), "dist", "server", "chunks", "runtime.cjs"))).toSpawn("OK ok true");
+});
+
+test.concurrent("finds a scoped package in node_modules created after a failed resolution", async () => {
+  using dir = tempDir("resolve-late-scoped-package", {
+    "node_modules/realpkg/package.json": JSON.stringify({ name: "realpkg", main: "index.js" }),
+    "node_modules/realpkg/index.js": `module.exports = 1;`,
+    "pkg1/package.json": JSON.stringify({ name: "pkg1", type: "module", main: "index.js" }),
+    "pkg1/index.js": `export default "first";`,
+    "pkg2/package.json": JSON.stringify({ name: "pkg2", type: "module", main: "index.js" }),
+    "pkg2/index.js": `export default "second";`,
+    "dist/server/chunks/runtime.mjs": `
+      import { mkdirSync, symlinkSync } from "fs";
+      import { createRequire } from "module";
+      import { join } from "path";
+      const require = createRequire(import.meta.url);
+      const root = join(import.meta.dir, "..", "..", "..");
+      require("realpkg");
+
+      try {
+        await import("@aws-sdk/client-s3-ecbef8e33fd0b8f0");
+        throw new Error("should have failed initially");
+      } catch (e) {
+        if (!String(e.message).includes("Cannot find")) throw e;
+      }
+
+      mkdirSync(join(root, "dist", "node_modules", "@aws-sdk"), { recursive: true });
+      symlinkSync(join(root, "pkg1"), join(root, "dist", "node_modules", "@aws-sdk", "client-s3-ecbef8e33fd0b8f0"), "junction");
+      const first = await import("@aws-sdk/client-s3-ecbef8e33fd0b8f0");
+
+      try {
+        await import("@aws-sdk/second-ecbef8e33fd0b8f0");
+        throw new Error("should have failed before creating second link");
+      } catch (e) {
+        if (!String(e.message).includes("Cannot find")) throw e;
+      }
+
+      symlinkSync(join(root, "pkg2"), join(root, "dist", "node_modules", "@aws-sdk", "second-ecbef8e33fd0b8f0"), "junction");
+      const second = await import("@aws-sdk/second-ecbef8e33fd0b8f0");
+      console.log(first.default, second.default);
+    `,
+  });
+  expect(await bunRun(join(String(dir), "dist", "server", "chunks", "runtime.mjs"))).toSpawn("first second");
+});
+
+test.concurrent("finds a file module added to an already-cached node_modules directory", async () => {
+  using dir = tempDir("resolve-late-file-in-node-modules", {
+    "node_modules/realpkg/package.json": JSON.stringify({ name: "realpkg", main: "index.js" }),
+    "node_modules/realpkg/index.js": `module.exports = 1;`,
+    "dist/node_modules/.keep": "",
+    "dist/server/chunks/runtime.cjs": `
+      const { writeFileSync } = require("fs");
+      const { join } = require("path");
+      const root = join(__dirname, "..", "..", "..");
+      require("realpkg");
+      writeFileSync(join(root, "dist", "node_modules", "filepkg.js"), "module.exports = 'file-ok';");
+      writeFileSync(join(root, "dist", "node_modules", "tspkg.ts"), "export default 'ts-ok';");
+      const a = require("filepkg");
+      import("tspkg.js").then(m => console.log(a, m.default));
+    `,
+  });
+  expect(await bunRun(join(String(dir), "dist", "server", "chunks", "runtime.cjs"))).toSpawn("file-ok ts-ok");
+});
+
+test.concurrent("finds a package created later with require.resolve({ paths })", async () => {
+  using dir = tempDir("resolve-late-custom-paths", {
+    "custom/empty.txt": "",
+    "pkg/package.json": JSON.stringify({ name: "later-pkg", main: "index.js" }),
+    "pkg/index.js": `module.exports = 42;`,
+    "entry.cjs": `
+      const { mkdirSync, symlinkSync } = require("fs");
+      const { join } = require("path");
+      const customDir = join(__dirname, "custom");
+      try {
+        require.resolve("later-pkg", { paths: [customDir] });
+        throw new Error("should have failed initially");
+      } catch (e) {
+        if (e.code !== "MODULE_NOT_FOUND") throw e;
+      }
+      mkdirSync(join(customDir, "node_modules"), { recursive: true });
+      symlinkSync(join(__dirname, "pkg"), join(customDir, "node_modules", "later-pkg"), "junction");
+      console.log(require(require.resolve("later-pkg", { paths: [customDir] })));
+    `,
+  });
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn("42");
+});

@@ -363,7 +363,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if self.options.features.react_fast_refresh {
                     // When hooks are immediately assigned to something, we need to hash the binding.
                     if let Some(last_hook) = self.react_refresh.last_hook_seen {
-                        if let Some(call) = decl.value.unwrap().data.e_call() {
+                        if let Some(call) = val.data.e_call() {
                             if core::ptr::eq(last_hook, &raw const *call) {
                                 // disjoint field borrows — `react_refresh.hook_ctx_storage`
                                 // points at caller-frame stack storage (detached lifetime via
@@ -824,7 +824,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // Arena-owned B::Array valid for 'a; exclusive during visit pass.
                 for item in bind.items_mut() {
                     self.visit_binding(item.binding, duplicate_arg_check.as_deref_mut());
-                    if let Some(default_value) = item.default_value {
+                    if let Some(default_value) = &mut item.default_value {
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
                         let prev_decorator_class_name2 = self.decorator_class_name;
                         if was_anonymous_named_expr {
@@ -840,18 +840,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 }
                             }
                         }
-                        self.visit_expr(item.default_value.as_mut().unwrap());
+                        self.visit_expr(default_value);
                         self.decorator_class_name = prev_decorator_class_name2;
 
                         if let BData::BIdentifier(bind_) = item.binding.data {
                             let bind_ = bind_.get();
                             let name =
                                 self.symbols[bind_.r#ref.inner_index() as usize].original_name;
-                            item.default_value = Some(self.maybe_keep_expr_symbol_name(
-                                item.default_value.expect("unreachable"),
+                            *default_value = self.maybe_keep_expr_symbol_name(
+                                *default_value,
                                 name,
                                 was_anonymous_named_expr,
-                            ));
+                            );
                         }
                     }
                 }
@@ -864,7 +864,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     self.visit_binding(property.value, duplicate_arg_check.as_deref_mut());
-                    if let Some(default_value) = property.default_value {
+                    if let Some(default_value) = &mut property.default_value {
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
                         let prev_decorator_class_name3 = self.decorator_class_name;
                         if was_anonymous_named_expr {
@@ -880,18 +880,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 }
                             }
                         }
-                        self.visit_expr(property.default_value.as_mut().unwrap());
+                        self.visit_expr(default_value);
                         self.decorator_class_name = prev_decorator_class_name3;
 
                         if let BData::BIdentifier(bind_) = property.value.data {
                             let bind_ = bind_.get();
                             let name =
                                 self.symbols[bind_.r#ref.inner_index() as usize].original_name;
-                            property.default_value = Some(self.maybe_keep_expr_symbol_name(
-                                property.default_value.expect("unreachable"),
+                            *default_value = self.maybe_keep_expr_symbol_name(
+                                *default_value,
                                 name,
                                 was_anonymous_named_expr,
-                            ));
+                            );
                         }
                     }
                 }

@@ -241,7 +241,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) jsx_transform: JSXTransformType,
     pub(crate) macro_: MacroState<'a>,
     pub(crate) arena: &'a Bump,
-    pub(crate) options: ParserOptions<'a>,
+    pub(crate) options: ParserOptions<'a, 'log>,
+    pub(crate) host: Option<&'log mut dyn crate::Host>,
     pub(crate) define: &'a Define,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub lexer: js_lexer::Lexer<'a, 'log>,
@@ -9206,7 +9207,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
         mut lexer: js_lexer::Lexer<'a, 'log>,
-        mut opts: ParserOptions<'a>,
+        mut opts: ParserOptions<'a, 'log>,
     ) -> Self {
         // Pre-size the parser's per-file name/ref-keyed symbol maps so the
         // common case never re-hashes while it grows. Profiling the runtime
@@ -9311,6 +9312,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
                 has_catch: false,
             },
             source,
+            host: None,
             macro_: MacroState::init(),
             current_scope: scope,
             outer_scopes: BumpVec::new_in(arena),

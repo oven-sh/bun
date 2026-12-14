@@ -298,8 +298,8 @@ impl Config {
                 if macros.is_undefined_or_null() {
                     break 'macros;
                 }
-                if macros.is_boolean() {
-                    self.no_macros = !macros.as_boolean();
+                if let Some(enabled) = macros.get_boolean() {
+                    self.no_macros = !enabled;
                     break 'macros;
                 }
                 let kind = macros.js_type();
@@ -808,18 +808,16 @@ fn export_replacement_value(
     global: &JSGlobalObject,
     arena: &Arena,
 ) -> JsResult<Option<bun_ast::Expr>> {
-    if value.is_boolean() {
+    if let Some(boolean) = value.get_boolean() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean {
-                value: value.to_boolean(),
-            }),
+            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean { value: boolean }),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
 
-    if value.is_number() {
+    if let Some(number) = value.get_number() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(value.as_number())),
+            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(number)),
             loc: bun_ast::Loc::EMPTY,
         }));
     }

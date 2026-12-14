@@ -265,28 +265,42 @@ test("a stop in a way that is not compared fails it all the same", async () => {
 });
 
 // Some thirty thousand files. Where they are not in the page cache their reads take seconds, and one behind another several times as long.
-// So the scan begins before the first test, reads them beside one another, and goes on beside the starts of the driver: its test waits for what is left of it.
-// Not in a Bun with assertions. There an awaited read costs the one thread of the tests many times what the read takes, and the test reads the files one by one.
+// So the scan begins before the first test and goes on beside the starts of the driver: its test waits for what is left of it.
 const stored = join(import.meta.dir, "parallel");
 const storedPrograms = new Bun.Glob("**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}");
 const linesIn = (file: string, text: string) =>
   Array.from(text.matchAll(lineThatLeavesOut), ([, what]) => `${file.replaceAll("\\", "/")}: ${what}`);
-let scannedAhead: Promise<string[]> | undefined;
+/** Every file is read beside the others. */
+async function readBesideOneAnother() {
+  const files = await Array.fromAsync(storedPrograms.scan(stored));
+  return (await Promise.all(files.map(async file => linesIn(file, await Bun.file(join(stored, file)).text())))).flat();
+}
+const turnOfTheLoop = () => new Promise<void>(resolve => setImmediate(resolve));
+/**
+ * For a Bun with assertions, where an awaited read costs the one thread of the tests many times what the read takes: one file is read after another.
+ * Behind every thousand the loop takes a turn, so that the tests beside this one hear of what they started.
+ */
+async function readInTurns() {
+  // The names come in one step, half a second long in a debug build. The first tests begin in front of it.
+  await turnOfTheLoop();
+  const files = Array.from(storedPrograms.scanSync(stored));
+  const found: string[] = [];
+  for (let from = 0; from < files.length; from += 1000) {
+    for (const file of files.slice(from, from + 1000))
+      found.push(...linesIn(file, readFileSync(join(stored, file), "utf8")));
+    await turnOfTheLoop();
+  }
+  return found;
+}
+let scanned: Promise<string[]>;
 beforeAll(() => {
-  if (isASAN || isDebug) return;
-  scannedAhead = Array.fromAsync(storedPrograms.scan(stored))
-    .then(files => Promise.all(files.map(async file => linesIn(file, await Bun.file(join(stored, file)).text()))))
-    .then(found => found.flat());
+  scanned = isASAN || isDebug ? readInTurns() : readBesideOneAnother();
   // A rejection is for its test to report, and not for whichever test runs at that moment.
-  scannedAhead.catch(() => {});
+  scanned.catch(() => {});
 });
 
 test("the lines by which something of a stored program is not compared or not built are these, and a new one is written here too", async () => {
-  const found =
-    (await scannedAhead) ??
-    Array.from(storedPrograms.scanSync(stored)).flatMap(file =>
-      linesIn(file, readFileSync(join(stored, file), "utf8")),
-    );
+  const found = await scanned;
   expect(found.sort()).toEqual([
     "async/await-direct-call-function-tests-args.ts: Prints what the compiler saves",
     "async/await-direct-call-untyped-version/main.ts: Prints what the compiler saves",

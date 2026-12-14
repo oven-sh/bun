@@ -587,7 +587,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 - `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`.
 - `process.stdout` and `process.stderr`. No other thread's output lands inside a write. When a pipe is full, writes are queued in order, and `console.log()` waits for that queue. If another thread emits their `'error'` event, a `Duplex.from()` that wraps them throws a `ConcurrentAccessError` on that thread and isn't destroyed, `finished()` from `node:stream/promises` with `cleanup: true` can throw there and never settle, and `finished()` with a `signal` leaves its abort listener behind.
 - `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread.
-- `FileHandle`. Its streams are closed by their own threads, so `close()` waits while one of those is blocked.
+- `FileHandle`. Its streams are closed by their own threads, so `close()` waits while one of those is blocked. `close()` settles on the thread that called it, so it can't settle while that thread is blocked. Waiting for another thread's operation doesn't keep a `Thread` alive. If it ends first, `close()` settles on another thread.
 - The channels of `node:diagnostics_channel`.
 
 **One for each thread.** The queue of `process.nextTick()`, the connections of an `http.Agent` (so `maxSockets` counts for each thread), the connections of `Bun.sql`, the watchers of `fs.watchFile()` and the active domain.

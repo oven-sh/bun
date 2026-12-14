@@ -851,7 +851,11 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
 
     async close() {
-      if (USES_THREADS) return closeSharedHandle(this);
+      if (USES_THREADS) {
+        // The thread that ends the last operation closes the descriptor.
+        const closing = closeSharedHandle(this);
+        return closing && require("internal/threads").settleOnThisThread(closing);
+      }
       const fd = this[kFd];
       if (fd === -1) {
         return Promise.$resolve();

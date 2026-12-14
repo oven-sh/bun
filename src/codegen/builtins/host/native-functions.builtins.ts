@@ -384,6 +384,12 @@ export default b.declarations(
     uses: { value: b.inspected, owningThread: b.inspected },
     reads: externalState,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsIsOfEndedThread"), {
+    ...testsKindOfCell,
+    args: { value: b.any.optional },
+    uses: { value: b.inspected },
+    reads: externalState,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsBecomeOwner"), {
     returns: b.f64,
     capability: "heap",

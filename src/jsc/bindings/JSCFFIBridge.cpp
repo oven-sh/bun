@@ -16,6 +16,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <wtf/text/MakeString.h>
 
+#include "SharedNative.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 
@@ -99,6 +100,10 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
 
 static void Bun__jscFFIThreadsafeDispatch(JSC::FFI::ThreadsafeInvocation& invocation)
 {
+    if (JSC::threadsEnabled() && invocation.callback()->owningVM().isThreadVM()) [[unlikely]] {
+        Bun::Bindgen::Owner owner { invocation.callback()->owningVM(), reinterpret_cast<uintptr_t>(invocation.embedderContext()) };
+        return Bun::postToOwner(owner, [protectedInvocation = Ref { invocation }] { JSC::FFI::runThreadsafeInvocation(protectedInvocation.get()); });
+    }
     static_assert(sizeof(WebCore::ScriptExecutionContextIdentifier) <= sizeof(void*));
     auto contextId = static_cast<WebCore::ScriptExecutionContextIdentifier>(reinterpret_cast<uintptr_t>(invocation.embedderContext()));
     WebCore::ScriptExecutionContext::postTaskTo(contextId, [protectedInvocation = Ref { invocation }](WebCore::ScriptExecutionContext&) mutable { JSC::FFI::runThreadsafeInvocation(protectedInvocation.get()); });
@@ -140,7 +145,10 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
     }
 
     void* embedderContext = nullptr;
-    if (threadsafe) {
+    if (threadsafe && vm.isThreadVM()) {
+        // The context of a Thread goes on to the next one.
+        embedderContext = reinterpret_cast<void*>(Bun::Bindgen::becomeOwnerThatTakesTasks(vm));
+    } else if (threadsafe) {
         auto* scriptExecutionContext = globalObject->scriptExecutionContext();
         if (!scriptExecutionContext) [[unlikely]] {
             JSC::throwTypeError(globalObject, scope, "bun:ffi: no script execution context for a threadsafe JSCallback"_s);

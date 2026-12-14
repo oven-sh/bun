@@ -108,7 +108,7 @@ fn server<const SSL: bool>(server: &NewServer<SSL>) -> Option<OwnedSocket> {
 }
 
 #[optimize(size)]
-fn channel_to_child(child: &Subprocess<'static>) -> Option<OwnedSocket> {
+fn channel_to_child(child: &Subprocess) -> Option<OwnedSocket> {
     Some(OwnedSocket {
         fd: child.ipc()?.fd()?.native(),
         is_referenced: child.process.keeps_event_loop_alive(),
@@ -128,7 +128,7 @@ fn owned_socket(object: JSValue) -> Option<OwnedSocket> {
         .or_else(|| of::<Listener, _>(object, listener))
         .or_else(|| of::<HTTPServer, _>(object, server))
         .or_else(|| of::<HTTPSServer, _>(object, server))
-        .or_else(|| of::<Subprocess<'static>, _>(object, channel_to_child))
+        .or_else(|| of::<Subprocess, _>(object, channel_to_child))
 }
 
 #[optimize(size)]
@@ -140,7 +140,7 @@ fn handle(object: JSValue) -> Option<Handle> {
             ..Handle::new(Kind::Datagram, socket, socket.poll_ref.is_active())
         })
     };
-    let process = |child: &Subprocess<'static>| {
+    let process = |child: &Subprocess| {
         (!child.has_exited()).then(|| Handle {
             fd_or_pid: child.pid(),
             ..Handle::new(Kind::Process, child, child.process.keeps_event_loop_alive())

@@ -1590,6 +1590,38 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       }
     });
 
+    describe.skipIf(process.platform !== "linux")("a direct stream that catches a write error", () => {
+      const write = onError => {
+        const body = new ReadableStream({
+          type: "direct",
+          async pull(controller) {
+            try {
+              controller.write("buffered");
+              await controller.flush();
+            } catch (error) {
+              await onError(error, controller);
+            }
+            controller.end();
+          },
+        });
+        return Bun.write("/dev/full", new Response(body)).catch(error => error);
+      };
+
+      it("rejects if it then ends", async () => {
+        const caught = [];
+        expect(await write(error => void caught.push(error.code))).toMatchObject({ code: "ENOSPC" });
+        expect(caught).toEqual(["ENOSPC"]);
+      });
+
+      it.each([
+        ["throws", error => Promise.reject(error)],
+        ["calls close(error)", (error, controller) => controller.close(error)],
+      ])("rejects with the stream's own error if it %s", async (_, fail) => {
+        const own = new Error("own");
+        expect(await write((_, controller) => fail(own, controller))).toBe(own);
+      });
+    });
+
     // The write error also closes an async-iterable body: return(), and nothing is thrown into it.
     // The body has an end, so a body that was not closed fails on its calls and does not run for ever.
     describe.skipIf(process.platform !== "linux").each(asyncIterableBodyShapes)(

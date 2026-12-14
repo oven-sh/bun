@@ -3344,16 +3344,9 @@ pub mod formatter {
                 Tag::Boolean => self.print_boolean::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::GlobalObject => self.print_global_object::<ENABLE_ANSI_COLORS>(writer_),
                 Tag::Map => self.print_map_like::<ENABLE_ANSI_COLORS, false>(writer_, value),
-                Tag::MapIterator => self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(
-                    writer_,
-                    value,
-                    "MapIterator",
-                ),
-                Tag::SetIterator => self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(
-                    writer_,
-                    value,
-                    "SetIterator",
-                ),
+                Tag::MapIterator | Tag::SetIterator => {
+                    self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(writer_, value, format)
+                }
                 Tag::Set => self.print_set::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::ToJSON => self.print_to_json::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::JSON => self.print_json::<ENABLE_ANSI_COLORS>(writer_, value, js_type),
@@ -4613,8 +4606,9 @@ pub mod formatter {
             &mut self,
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
-            label: &'static str,
+            tag: Tag,
         ) -> JsResult<()> {
+            let label: &'static str = tag.into();
             if self.depth > self.max_depth {
                 return self.print_depth_exceeded_marker::<C>(writer_, label);
             }
@@ -4641,7 +4635,7 @@ pub mod formatter {
                         return Ok(());
                     }
                     // Only the MapIterator case writes a trailing space.
-                    if count > 0 && label == "MapIterator" {
+                    if count > 0 && tag == Tag::MapIterator {
                         let _ = writer_.write_all(b" ");
                     }
                 } else {

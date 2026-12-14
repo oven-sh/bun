@@ -1012,8 +1012,7 @@ impl<C: SourceContext> NewSource<C> {
         }
         self.cancelled.set(true);
         C::on_cancel(self);
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     fn is_reader_live(&self) -> bool {

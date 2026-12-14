@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isMacOS, tempDir } from "harness";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./harness/run";
 import { test } from "./supported";
@@ -41,8 +41,9 @@ if (name) console.log(require(name));
     const at = bytes.indexOf(Buffer.from("/node_modules/aaa-store/$bunfs"));
     expect(at).toBeGreaterThan(0);
     bytes.write("zzz", at + "/node_modules/".length);
-    writeFileSync(outfile, bytes);
-    chmodSync(outfile, 0o755);
+    // Linux 6.18 refuses to write to the executable of a process with threads for some milliseconds after its end.
+    rmSync(outfile);
+    writeFileSync(outfile, bytes, { mode: 0o755 });
     const started = await run([outfile], String(dir), bunEnv);
     expect({ stdout: started.stdout, exitCode: started.exitCode }).toEqual({ stdout: "started\n", exitCode: 0 });
     const damaged = await run([outfile, "bbb-store"], String(dir), bunEnv);

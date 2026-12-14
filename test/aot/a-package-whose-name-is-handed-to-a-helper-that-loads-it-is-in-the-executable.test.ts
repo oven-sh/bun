@@ -146,33 +146,16 @@ const cases: Record<string, { files: Record<string, string>; said: string; holds
 };
 
 const forms = { closed: [], withCodeFromDisk: ["--aot-allow-code-from-disk"] };
-type Form = keyof typeof forms;
-const bothForms = Object.keys(forms) as Form[];
-/**
- * As `Promise.all`, but it waits for all of them before it throws what one of them threw. `run()` throws where the commands
- * of the file hold too much memory together, and a case that ends removes its folder: by then no command of it is left there.
- */
-async function allOf<Asked extends readonly unknown[] | []>(asked: Asked) {
-  const thrown = (await Promise.allSettled(asked)).find(one => one.status === "rejected");
-  if (thrown) throw (thrown as PromiseRejectedResult).reason;
-  return Promise.all(asked);
-}
-/** What `ask` answers for each form of the executable. Both are asked at once. */
-const ofEachForm = async <Answer>(ask: (form: Form) => Answer | Promise<Answer>) =>
-  Object.fromEntries(await allOf(bothForms.map(async form => [form, await ask(form)] as const)));
-const inBothForms = <Answer>(answer: Answer) => Object.fromEntries(bothForms.map(form => [form, answer]));
 
-// The builds are nearly all of the time. So the cases run beside one another, and so do the commands of a case that don't wait
-// for one another. Each command takes a slot: no more of them run at once than the machine has processors.
+// The builds are nearly all of the time. So the cases run beside one another, each in a slot: no more of them at once than the
+// machine has processors, whatever --max-concurrency is. A case holds its two executables until it ends.
 // A debug build of Bun holds a GB of memory while it builds, and writes an executable of nearly two: there the cases run one by one.
 const declare = isDebug ? testOneByOne : test.concurrent;
 const limitOfACase = 600_000;
-// A command that hangs is killed at its limit, and gives its slot back. A debug build of Bun on a busy machine takes minutes
+// A command that hangs is killed at its limit, and fails its case. A debug build of Bun on a busy machine takes minutes
 // for one build: there a command has as long as its case.
 const limit = isDebug ? limitOfACase : isASAN ? limitWithASAN : limitOfARun;
 
-/** What a run prints that ends well: its lines on stdout, nothing on stderr, exit code 0. */
-const prints = (said: string) => ({ stdout: said + "\n", stderr: "", exitCode: 0 });
 /** The marked packages whose text stands in the file. */
 function markedPackagesIn(executable: string) {
   const bytes = readFileSync(executable);
@@ -181,29 +164,29 @@ function markedPackagesIn(executable: string) {
 
 declare.each(Object.entries(cases))(
   "%s",
-  async (_, { files, said, holds }) => {
-    using dir = tempDir("aot-a-name-handed-to-a-helper", files);
-    const folder = String(dir);
-    const main = Object.keys(files).find(name => name.startsWith("main."))!;
-    const executableOf = (form: Form) => join(folder, "bin", form + (isWindows ? ".exe" : ""));
-    const start = (...command: string[]) => slot(() => run(command, folder, bunEnv, limit));
-    // A build that succeeds still warns where a require() takes a name that is no constant (TS100064): its stderr is shown only if it fails.
-    async function build(form: Form) {
-      const flags = ["--compile", "--aot", ...forms[form]];
-      const outfile = join("bin", form);
-      const { stderr, exitCode } = await start(bunExe(), "build", ...flags, `./${main}`, "--outfile", outfile);
-      return { stderr: exitCode === 0 ? "" : stderr, exitCode };
-    }
-
-    // Plain Bun and the two builds only read the folder, and each build writes a file of its own.
-    const [plain, built] = await allOf([start(bunExe(), main), ofEachForm(build)]);
-    expect(plain).toEqual(prints(said));
-    expect(built).toEqual(inBothForms({ stderr: "", exitCode: 0 }));
-
-    // The packages leave the disk before an executable starts: what it loads, it holds.
-    if (existsSync(join(folder, "node_modules"))) renameSync(join(folder, "node_modules"), join(folder, "gone"));
-    expect(await ofEachForm(form => start(executableOf(form)))).toEqual(inBothForms(prints(said)));
-    if (holds) expect(await ofEachForm(form => markedPackagesIn(executableOf(form)))).toEqual(inBothForms(holds));
-  },
+  (_, { files, said, holds }) =>
+    slot(async () => {
+      using dir = tempDir("aot-a-name-handed-to-a-helper", files);
+      const folder = String(dir);
+      const main = Object.keys(files).find(name => name.startsWith("main."))!;
+      const start = (command: string[]) => run(command, folder, bunEnv, limit);
+      // A run that ends well: its lines on stdout, nothing on stderr, exit code 0.
+      const printed = { stdout: said + "\n", stderr: "", exitCode: 0 };
+      expect(await start([bunExe(), main])).toEqual(printed);
+      for (const [form, flags] of Object.entries(forms)) {
+        const outfile = join("bin", form);
+        const command = [bunExe(), "build", "--compile", "--aot", ...flags, `./${main}`, "--outfile", outfile];
+        // A build that succeeds still warns where a require() takes a name that is no constant (TS100064): its stderr is shown only if it fails.
+        const { stderr, exitCode } = await start(command);
+        expect({ form, stderr: exitCode === 0 ? "" : stderr, exitCode }).toEqual({ form, stderr: "", exitCode: 0 });
+      }
+      // The packages leave the disk before an executable starts: what it loads, it holds.
+      if (existsSync(join(folder, "node_modules"))) renameSync(join(folder, "node_modules"), join(folder, "gone"));
+      for (const form of Object.keys(forms)) {
+        const executable = join(folder, "bin", form + (isWindows ? ".exe" : ""));
+        expect({ form, ...(await start([executable])) }).toEqual({ form, ...printed });
+        if (holds) expect({ form, holds: markedPackagesIn(executable) }).toEqual({ form, holds });
+      }
+    }),
   limitOfACase,
 );

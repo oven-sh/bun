@@ -272,6 +272,10 @@
     "default": 1200,
     "asan": 4800
   },
+  "aot/standard-streams-beside-run-time-code-in-a-trimmed-executable.test.ts": {
+    "default": 6500,
+    "asan": 26000
+  },
   "aot/promise-all-and-await-of-thenables.test.ts": {
     "default": 1100,
     "asan": 4400

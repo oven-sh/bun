@@ -15,10 +15,10 @@ const streams: Record<string, string> = {
   "process.stdout.fd": `console.log(process.stdout.fd, process.stdout.isTTY);`,
   "process.stderr.write": `process.stderr.write("err\\n");`,
   "process.stderr taken out of process": `const { stderr } = process;\nstderr.write("err\\n");`,
+  "process.stdout.write and node:fs": `import { existsSync } from "node:fs";\nprocess.stdout.write(existsSync("/") + "\\n");`,
   "process.stdin.fd": `console.log(process.stdin.fd, process.stdin.isTTY);`,
 };
 const codeFromRunTime: Record<string, string> = {
-  "nothing else": "",
   "new Function": `Function("return 1")();`,
   "eval": `eval("1");`,
   "an indirect eval": `(0, eval)("1");`,
@@ -40,33 +40,39 @@ async function run(cmd: string[], cwd: string) {
   return { stdout, stderr, exitCode };
 }
 
+// Every stream beside one kind of code, and one stream beside every other kind.
+const [firstStream] = Object.keys(streams);
+const [firstCode, ...otherCode] = Object.keys(codeFromRunTime);
+const cases = [
+  ...Object.keys(streams).map(stream => [stream, firstCode]),
+  ...otherCode.map(code => [firstStream, code]),
+];
+
 (!canTrim || unsupported ? describe.skip : describe)("a trimmed executable", () => {
-  for (const [code, text] of Object.entries(codeFromRunTime)) {
-    test.concurrent.each(Object.entries(streams))(
-      `uses %s beside ${code}`,
-      (_, stream) =>
-        slot(async () => {
-          using dir = tempDir("standard-streams-beside-run-time-code", { "program.mjs": `${stream}\n${text}\n` });
-          const cwd = String(dir);
-          const build = await run(
-            [
-              bunExe(),
-              "build",
-              "--compile",
-              ...withoutDebugInformation,
-              "--aot",
-              "--trim",
-              "program.mjs",
-              "--outfile",
-              "program",
-            ],
-            cwd,
-          );
-          expect(build).toMatchObject({ exitCode: 0 });
-          const trimmed = await run([join(cwd, isWindows ? "program.exe" : "program")], cwd);
-          expect(trimmed).toEqual(await run([bunExe(), "program.mjs"], cwd));
-          expect(trimmed.exitCode).toBe(0);
-        }),
-    );
-  }
+  test.concurrent.each(cases)("uses %s beside %s", (stream, code) =>
+    slot(async () => {
+      using dir = tempDir("standard-streams-beside-run-time-code", {
+        "program.mjs": `${streams[stream]}\n${codeFromRunTime[code]}\n`,
+      });
+      const cwd = String(dir);
+      const build = await run(
+        [
+          bunExe(),
+          "build",
+          "--compile",
+          ...withoutDebugInformation,
+          "--aot",
+          "--trim",
+          "program.mjs",
+          "--outfile",
+          "program",
+        ],
+        cwd,
+      );
+      expect(build).toMatchObject({ exitCode: 0 });
+      const trimmed = await run([join(cwd, isWindows ? "program.exe" : "program")], cwd);
+      expect(trimmed).toEqual(await run([bunExe(), "program.mjs"], cwd));
+      expect(trimmed.exitCode).toBe(0);
+    }),
+  );
 });

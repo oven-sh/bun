@@ -4369,12 +4369,17 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
         }
     }
 
+    RELEASE_AND_RETURN(scope, importModuleWithoutNodeVM(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin));
+}
+
+JSC::JSPromise* GlobalObject::importModuleWithoutNodeVM(GlobalObject* globalObject, JSModuleLoader* loader, JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters>&& parameters, const SourceOrigin& sourceOrigin)
+{
     if (JSObject* hook = globalObject->diagnosticsHook(Bun::DiagnosticsHook::ModuleImport)) [[unlikely]] {
-        RELEASE_AND_RETURN(scope, Bun::traceImportCall(globalObject, hook, moduleNameValue, sourceOrigin, [&] {
+        return Bun::traceImportCall(globalObject, hook, moduleNameValue, sourceOrigin, [&] {
             return importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin);
-        }));
+        });
     }
-    RELEASE_AND_RETURN(scope, importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin));
+    return importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin);
 }
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)

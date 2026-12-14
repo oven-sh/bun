@@ -76,6 +76,8 @@
 namespace Bun {
 using namespace WebCore;
 
+void noteImportCallForLint(Zig::GlobalObject*); // LintNodes.cpp
+
 static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin);
 
 namespace NodeVM {
@@ -349,17 +351,12 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     }
 
     auto* fetcher = static_cast<NodeVMScriptFetcher*>(sourceOrigin.fetcher());
-
-    if (fetcher->isUsingDefaultLoader()) {
-        return nullptr;
-    }
-
     JSValue dynamicImportCallback = fetcher->dynamicImportCallback();
 
     if (isUseMainContextDefaultLoaderConstant(globalObject, dynamicImportCallback)) {
-        auto defer = fetcher->temporarilyUseDefaultLoader();
         Zig::GlobalObject* zigGlobalObject = defaultGlobalObject(globalObject);
-        RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, false));
+        noteImportCallForLint(zigGlobalObject);
+        RELEASE_AND_RETURN(scope, Zig::GlobalObject::importModuleWithoutNodeVM(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin));
     } else if (!dynamicImportCallback || !dynamicImportCallback.isCallable()) {
         throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
         return nullptr;

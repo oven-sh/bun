@@ -225,7 +225,7 @@ const cases = {
       const write = round => {
         const object = Atomics.store(state, "object", objects[round]);
         // Threads share the lock of an object once they have met at it.
-        for (let i = 100 + (round % 200); i--; ) object[1] = box(1);
+        for (let i = 100 + (round % 200); i--;) object[1] = box(1);
         object[early] = box(early);
         Atomics.add(state, "fence", 1);
         object[late] = box(late);

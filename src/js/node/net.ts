@@ -904,14 +904,18 @@ function onReadEnd(self, err?) {
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
-      if (self.readableLength !== 0) self.emit("readable");
-      else if (self[kPausedUnref] && self[kOnreadBuffer] !== undefined) self.read();
-      else
-        require("internal/threads").failCutOff(
-          self,
-          new ConnResetException("The thread of this socket has ended"),
-          false,
-        );
+      const hadBytes = self.readableLength !== 0;
+      if (hadBytes) {
+        self.emit("readable");
+        // node:http is about to destroy an upgraded socket that is not being read.
+        const keepsBytes = self[kHandleClosed] === undefined || self.readableFlowing;
+        if (self.destroyed || (self.readableLength !== 0 && keepsBytes)) return;
+      } else if (self[kPausedUnref] && self[kOnreadBuffer] !== undefined) return void self.read();
+      require("internal/threads").failCutOff(
+        self,
+        new ConnResetException("The thread of this socket has ended"),
+        hadBytes,
+      );
       return;
     }
   }

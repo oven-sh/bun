@@ -682,6 +682,21 @@ fn helpers_of_esbuild_are_recognized() {
         shapes_in("/a.cjs", shortened),
         [Shape::ExportDefinesGetters]
     );
+    for (pattern, is_known) in [
+        ("{defineProperty:a}=Object", true),
+        ("{Object:{defineProperty:a}}=globalThis", false),
+        ("{defineProperties:a}=Object", false),
+        ("{defineProperty:a}=Reflect", false),
+        ("{...a}=Object", false),
+    ] {
+        let taken = shortened.replace("a=Object.defineProperty", pattern);
+        let found = shapes_in("/a.cjs", &taken);
+        assert_eq!(
+            found == [Shape::ExportDefinesGetters],
+            is_known,
+            "{pattern}"
+        );
+    }
 }
 
 const ESBUILD_IMPORT_HELPERS: &str = r#"var __create = Object.create;

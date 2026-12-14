@@ -212,6 +212,7 @@ struct Definition {
     value: ExprId,
     statement: Option<StmtId>,
     is_stored_again: bool,
+    is_taken_apart: bool,
 }
 
 struct Finder<'a, 's> {
@@ -587,8 +588,24 @@ impl<'a, 's> Finder<'a, 's> {
         definition.is_some_and(|definition| {
             !definition.is_stored_again
                 && recorded == BindingStability::Stable
-                && names_global(self.file, definition.value, path)
+                && self.takes_global(symbol, definition.value, path)
         })
+    }
+
+    fn takes_global(&self, symbol: SymbolId, value: ExprId, path: &[&str]) -> bool {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let BindingInitializer::PatternProperty { path: taken, .. } =
+            bound.binding_initializer(hir, symbol)
+        else {
+            return names_global(self.file, value, path);
+        };
+        let Some(count) = path.len().checked_sub(taken.len()) else {
+            return false;
+        };
+        let (holder, members) = path.split_at(count);
+        let mut pairs = members.iter().zip(&taken);
+        pairs.all(|(member, &name)| self.file.atoms.bytes(name) == member.as_bytes())
+            && names_global(self.file, value, holder)
     }
 
     fn find_owner(&self, function: FnId) -> Option<SymbolId> {
@@ -667,6 +684,13 @@ impl<'a, 's> Finder<'a, 's> {
                 value,
                 statement: bound.statement_of_expr(value),
                 is_stored_again: stores.iter().any(|store| is_live(store.target)),
+                is_taken_apart: false,
+            }),
+            BindingInitializer::PatternProperty { source, .. } => Some(Definition {
+                value: source,
+                statement: bound.statement_of_expr(source),
+                is_stored_again: stores.iter().any(|store| is_live(store.target)),
+                is_taken_apart: true,
             }),
             BindingInitializer::Opaque if bound.binding_kind(symbol) == BindingKind::Var => {
                 let mut live = stores.iter().filter(|store| is_live(store.target));
@@ -694,6 +718,7 @@ impl<'a, 's> Finder<'a, 's> {
                     value,
                     statement: Some(statement),
                     is_stored_again: false,
+                    is_taken_apart: false,
                 })
             }
             _ => None,
@@ -940,7 +965,7 @@ impl<'a, 's> Finder<'a, 's> {
                 defined_by: None,
             };
         }
-        let Some(definition) = self.find_definition(symbol) else {
+        let Some(definition) = self.find_definition(symbol).filter(|it| !it.is_taken_apart) else {
             return BindingValues::default();
         };
         let mut alternatives = SmallVec::new();

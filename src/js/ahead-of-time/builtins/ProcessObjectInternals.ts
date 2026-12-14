@@ -642,9 +642,11 @@ export function windowsEnv(
   function writeEnvVar(p: string, k: string, value: unknown) {
     // Node's EnvSetter semantics (DEP0104 + ToString) and the TZ side effect;
     // name-matching TZ here survives a prior `delete process.env.TZ`.
-    const coerced = coerceForWrite(k, value);
+    const coerced = coerceForWrite(USES_THREADS ? "" : k, value);
     if (USES_THREADS) require("internal/threads").lock(envMapList);
     try {
+      // The side effect belongs under the lock, and toString() does not.
+      if (USES_THREADS) coerceForWrite(k, coerced);
       // Track the key for enumeration if it isn't already there. Don't gate on
       // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
       // always exist as DontEnum CustomAccessors even when the variable was never set.

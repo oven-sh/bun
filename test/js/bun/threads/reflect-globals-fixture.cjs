@@ -120,6 +120,18 @@ const cases = {
       assert.deepStrictEqual([sandbox.key, delete global.key, sandbox.key], [1, true, undefined]);
     }
   },
+
+  "dates are in the zone that process.env.TZ ends up with"() {
+    function raceOn(env) {
+      const set = () => (env.TZ = "Pacific/Marquesas");
+      const check = () => assert.strictEqual(new Date(0).getTimezoneOffset() === 570, env.TZ === "Pacific/Marquesas");
+      race(set, round => (round % 2 ? (env.TZ = "UTC") : delete env.TZ), check);
+    }
+    raceOn(process.env);
+    const { Worker, SHARE_ENV } = require("node:worker_threads");
+    new Worker("", { eval: true, env: SHARE_ENV });
+    raceOn(process.env);
+  },
 };
 
 cases[process.argv[2]]();

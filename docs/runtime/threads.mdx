@@ -279,6 +279,7 @@ A few operations pause all other threads while they run. That's harmless now and
 | `RegExp.prototype.compile()`                                               | Create a new `RegExp`.                                                                      |
 | `Atomics` on the `lastIndex` of a `RegExp` or on an element of `arguments` | Keep the value in a plain object.                                                           |
 | Changing the prototype of `globalThis`                                     | Change it before you start threads.                                                         |
+| Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
 | Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
 
 In a compiled executable the following can pause too, even on an object that only one thread uses:

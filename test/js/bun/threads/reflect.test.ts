@@ -61,6 +61,7 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
     "no prototype cycle goes through a globalThis",
     "a context and its object agree after a deletion",
     "a context does not delete from an object of another thread",
+    "dates are in the zone that process.env.TZ ends up with",
   ])(
     "%s",
     async name => {

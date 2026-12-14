@@ -17,17 +17,22 @@ const program = `function sum(list: number[]) {
 console.log(sum([1, 2, 3.5]), sum([4, 5, 6]));
 `;
 
+/** By itself the driver ends with 0, or with 1 where a program failed or it refused its arguments. */
+const endedByItself = (exitCode: number) => exitCode === 0 || exitCode === 1;
 async function start(words: string[], environment: Record<string, string>, programs: Record<string, string>) {
   using folder = tempDir("where-guesses-fail", { "tsconfig.json": "{}", ...programs });
   const root = String(folder);
   // One of these programs stops on purpose. A crash report that a passing test file leaves behind is laid on the next file that fails, which then gets no second try.
   const { BUILDKITE_BUILD_NUMBER: _, BUN_CRASH_REPORT_URL: __, ...env } = bunEnv;
   const files = Object.keys(programs).map(name => join(root, name));
+  // A job for each of the four builds of a program: none of them waits for a slot that another holds.
   const { stdout, stderr, exitCode } = await run(
-    [bunExe(), join(import.meta.dir, "run-parallel.ts"), `--root=${root}`, "--jobs=3", ...words, ...files],
+    [bunExe(), join(import.meta.dir, "run-parallel.ts"), `--root=${root}`, "--jobs=4", ...words, ...files],
     root,
     { ...env, ...environment },
   );
+  // Where the driver died or was ended, no line of its stdout says why.
+  if (!endedByItself(exitCode)) console.error(stderr);
   const lines = stdout
     .split(/\r?\n/)
     .filter(Boolean)
@@ -45,10 +50,10 @@ async function started(
   const key = JSON.stringify([words, environment, programs]);
   const begun = runs.get(key);
   if (!begun) return runs.getOrInsertComputed(key, () => start(words, environment, programs));
-  // By itself the driver ends with 0 or 1. A run that was ended, as where its test ran out of time and bun:test killed what it had started, has not said everything.
+  // A run that was ended, as where its test ran out of time and bun:test killed what it had started, has not said everything.
   // Only the test that began it reads it. Another test that asks for it begins a run of its own, as if nothing were shared.
   const ran = await begun.catch(() => undefined);
-  if (ran?.exitCode === 0 || ran?.exitCode === 1) return ran;
+  if (ran && endedByItself(ran.exitCode)) return ran;
   if (runs.get(key) === begun) runs.delete(key);
   return started(words, environment, programs);
 }

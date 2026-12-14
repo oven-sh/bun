@@ -336,6 +336,23 @@ fn callback_of_an_inner_module_is_a_body() {
 }
 
 #[test]
+fn literal_that_an_inner_module_exports_under_a_name_is_walked() {
+    let source = "var __commonJS = (cb, mod) => () => \
+        (mod || cb((mod = { exports: {} }).exports, mod), mod.exports); \
+        var require_a = __commonJS((exports, module) => { \
+            var count = 41; var held = { f: function () { return count; } }; \
+            module.exports = held; }); \
+        export default require_a().f;";
+    with_walk(&[("main.mjs", source)], |hir, bound, walk| {
+        let callback = walked(walk, functions_of_kind(hir, FnKind::Arrow)[2]);
+        let function = walked(walk, only_function(hir, FnKind::Expr));
+        assert_eq!(creator_of(walk, function), Some(callback));
+        let count = symbol_named(hir, bound, "count");
+        assert!(has_symbol_use(walk, function, count));
+    });
+}
+
+#[test]
 fn export_assignment_uses_module_variable() {
     let uses_module = |source: &str| {
         with_walk(&[("main.cts", source)], |hir, bound, walk| {

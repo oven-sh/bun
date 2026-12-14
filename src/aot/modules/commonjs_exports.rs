@@ -4586,7 +4586,7 @@ impl CommonJsExports {
         if !self.statements_of_inner_modules.is_empty()
             && let Some(number) = find(&self.statements_of_inner_modules, (file, statement))
         {
-            return self.keeps_names(number as usize);
+            return self.is_erased_in(number as usize, statement);
         }
         self.number_of(ModuleRef::File(file))
             .is_some_and(|number| self.is_erased_in(number, statement))
@@ -4602,7 +4602,12 @@ impl CommonJsExports {
 
     #[inline]
     pub fn is_evaluated_at_store(&self, file: FileId, statement: StmtId) -> bool {
-        self.number_of(ModuleRef::File(file)).is_some_and(|number| {
+        let inner = find(&self.statements_of_inner_modules, (file, statement));
+        let number = match inner {
+            Some(number) => Some(number as usize),
+            None => self.number_of(ModuleRef::File(file)),
+        };
+        number.is_some_and(|number| {
             self.keeps_names(number) && self.modules[number].evaluated_at_store == Some(statement)
         })
     }

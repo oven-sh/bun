@@ -8909,7 +8909,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             self.claim_member_assignments(
                 parts.as_mut_slice(),
-                &mut top_level_symbols_to_parts,
+                &top_level_symbols_to_parts,
                 &member_assignments,
             );
 

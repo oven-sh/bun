@@ -1,4 +1,5 @@
 //! A top-level `X.y = v` on a local, never reassigned class, function, or object literal lives exactly when `X` does.
+//! The part that declares `X` depends on it, so no part keeps it but `X` itself.
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
@@ -45,11 +46,17 @@ enum OwnerShape {
     Object(Expr),
 }
 
-/// `None` caches "does not qualify".
-type ShapeCache = HashMap<Ref, Option<OwnerShape>>;
+#[derive(Clone, Copy)]
+struct Owner {
+    declaring_part: u32,
+    shape: OwnerShape,
+}
 
-/// Per parent class, whether no part can mutate it at run time.
-type ParentCache = HashMap<Ref, bool>;
+/// A part to remove with its owner, and the part that declares the owner.
+struct Claimed {
+    part_index: u32,
+    declaring_part: u32,
+}
 
 const MAX_EXTENDS_DEPTH: usize = 32;
 
@@ -57,12 +64,78 @@ fn key_bytes<'b>(s: &E::EString, arena: &'b Bump) -> &'b [u8] {
     bun_core::handle_oom(s.flattened(arena).string(arena))
 }
 
-fn is_proper_prefix(short: &[&[u8]], long: &[&[u8]]) -> bool {
-    short.len() < long.len() && short.iter().zip(long).all(|(a, b)| a == b)
+/// `X.y = v` as a statement, judged by node tags alone.
+fn member_assignment_stmt(stmt: &Stmt) -> Option<StoreRef<E::Binary>> {
+    let StmtData::SExpr(s_expr) = &stmt.data else {
+        return None;
+    };
+    let ExprData::EBinary(bin) = s_expr.value.data else {
+        return None;
+    };
+    (!s_expr.does_not_affect_tree_shaking
+        && bin.op == js_ast::op::Code::BinAssign
+        && matches!(bin.left.data, ExprData::EDot(_) | ExprData::EIndex(_)))
+    .then_some(bin)
 }
 
-/// `X.a['b'].c` to `X` and `[a, b, c]`; a `__proto__` key is never owned.
-fn member_chain<'a>(target: Expr, arena: &'a Bump) -> Option<(E::Identifier, &'a [&'a [u8]])> {
+fn chain_root(mut expr: Expr) -> Option<E::Identifier> {
+    loop {
+        match expr.data {
+            ExprData::EDot(dot) => expr = dot.target,
+            ExprData::EIndex(index) => expr = index.target,
+            ExprData::EIdentifier(id) => return Some(id),
+            _ => return None,
+        }
+    }
+}
+
+/// A binding that is declared in this file and never written again.
+fn can_own(symbol: &js_ast::Symbol) -> bool {
+    !symbol.has_been_assigned_to()
+        && matches!(
+            symbol.kind,
+            js_ast::symbol::Kind::Hoisted
+                | js_ast::symbol::Kind::HoistedFunction
+                | js_ast::symbol::Kind::GeneratorOrAsyncFunction
+                | js_ast::symbol::Kind::Class
+                | js_ast::symbol::Kind::Constant
+                | js_ast::symbol::Kind::Other
+        )
+}
+
+/// Calls `f` with the identifier that each class declared by `stmt` extends.
+fn each_extended_class(stmt: &Stmt, f: &mut impl FnMut(Ref)) {
+    let mut visit = |class: &G::Class| {
+        if let Some(extends) = class.extends
+            && let ExprData::EIdentifier(id) = extends.data
+        {
+            f(id.ref_);
+        }
+    };
+    match &stmt.data {
+        StmtData::SClass(class) => visit(&class.class),
+        StmtData::SLocal(local) => {
+            for decl in local.decls.slice() {
+                if let Some(value) = decl.value
+                    && let ExprData::EClass(class) = value.data
+                {
+                    visit(&class);
+                }
+            }
+        }
+        StmtData::SExportDefault(export_default) => {
+            if let StmtOrExpr::Stmt(inner) = &export_default.value
+                && let StmtData::SClass(class) = &inner.data
+            {
+                visit(&class.class);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `X.a['b'].c` to `[a, b, c]`; a `__proto__` key is never owned.
+fn member_chain_keys<'a>(target: Expr, arena: &'a Bump) -> Option<&'a [&'a [u8]]> {
     let mut keys: BumpVec<'a, &'a [u8]> = BumpVec::new_in(arena);
     let mut cur = target;
     loop {
@@ -84,12 +157,9 @@ fn member_chain<'a>(target: Expr, arena: &'a Bump) -> Option<(E::Identifier, &'a
                 cur = index.target;
                 key_bytes(&s, arena)
             }
-            ExprData::EIdentifier(id) => {
-                if keys.is_empty() {
-                    return None;
-                }
+            ExprData::EIdentifier(_) => {
                 keys.reverse();
-                return Some((id, keys.into_bump_slice()));
+                return Some(keys.into_bump_slice());
             }
             _ => return None,
         };
@@ -179,6 +249,282 @@ fn object_literal_owns_path(object: Expr, keys: &[&[u8]], arena: &Bump) -> bool 
     }
     true
 }
+
+/// The claim step's view of one file, and what it learns about it.
+struct Claim<'p, 'a> {
+    symbols: &'p [js_ast::Symbol<'p>],
+    parts: &'p [js_ast::Part],
+    top_level_symbols_to_parts: &'p TopLevelSymbolToParts,
+    /// In part order, at most one per part.
+    candidates: &'p [Candidate<'a>],
+    arena: &'a Bump,
+    stack_check: bun_core::StackCheck,
+    /// `None` caches "does not qualify".
+    owners: HashMap<Ref, Option<Owner>>,
+    /// Per parent class, whether no part can mutate it at run time.
+    parents: HashMap<Ref, bool>,
+    /// Per class that a local class extends, the parts that use it. Built on the first parent query.
+    parent_uses: Option<HashMap<Ref, Vec<u32>>>,
+}
+
+impl<'a> Claim<'_, 'a> {
+    fn follow(&self, ref_: Ref) -> Ref {
+        js_ast::symbol::follow_symbols(self.symbols, ref_)
+    }
+
+    /// The candidates whose write stays inside what their owner created.
+    fn run(&mut self) -> BumpVec<'a, Claimed> {
+        let candidates = self.candidates;
+        debug_assert!(candidates.is_sorted_by_key(|c| c.part_index));
+        let mut written: HashMap<(Ref, &[&[u8]]), ()> = HashMap::new();
+        for candidate in candidates {
+            written.insert((candidate.owner, candidate.keys), ());
+        }
+        let mut claimed = BumpVec::new_in(self.arena);
+        for candidate in candidates {
+            let Some(owner) = self.owner(candidate.owner) else {
+                continue;
+            };
+            let keys = candidate.keys;
+            // `X.a = other; X.a.b = v` writes through to `other`.
+            if (1..keys.len()).any(|n| written.contains(&(candidate.owner, &keys[..n]))) {
+                continue;
+            }
+            if self.chain_is_owned(owner.shape, keys) {
+                claimed.push(Claimed {
+                    part_index: candidate.part_index,
+                    declaring_part: owner.declaring_part,
+                });
+            }
+        }
+        claimed
+    }
+
+    fn owner(&mut self, ref_: Ref) -> Option<Owner> {
+        let ref_ = self.follow(ref_);
+        if let Some(cached) = self.owners.get(&ref_) {
+            return *cached;
+        }
+        let owner = self.find_owner(ref_);
+        self.owners.insert(ref_, owner);
+        owner
+    }
+
+    fn find_owner(&self, ref_: Ref) -> Option<Owner> {
+        if !can_own(&self.symbols[ref_.inner_index() as usize]) {
+            return None;
+        }
+        let declaring_parts = self.top_level_symbols_to_parts.get(&ref_)?;
+        let &[declaring_part] = declaring_parts.as_slice() else {
+            return None;
+        };
+        let part = &self.parts[declaring_part as usize];
+        // A static block or initializer with side effects can install accessors.
+        if !part.can_be_removed_if_unused {
+            return None;
+        }
+        let mut shape: Option<OwnerShape> = None;
+        for stmt in part.stmts.slice() {
+            let Some(found) = self.declaration_shape(stmt, ref_) else {
+                continue;
+            };
+            if shape.is_some() {
+                return None;
+            }
+            shape = Some(found);
+        }
+        Some(Owner {
+            declaring_part,
+            shape: shape?,
+        })
+    }
+
+    /// The shape `stmt` gives `owner`, if `stmt` declares it.
+    fn declaration_shape(&self, stmt: &Stmt, owner: Ref) -> Option<OwnerShape> {
+        match &stmt.data {
+            StmtData::SFunction(func) => {
+                let name = func.func.name?;
+                (self.follow(name.ref_) == owner)
+                    .then_some(OwnerShape::Function { is_arrow: false })
+            }
+            StmtData::SClass(class) => {
+                let name = class.class.class_name?;
+                (self.follow(name.ref_) == owner)
+                    .then_some(OwnerShape::Class(ClassSource::Stmt(*class)))
+            }
+            StmtData::SLocal(local) => {
+                for decl in local.decls.slice() {
+                    let js_ast::b::B::BIdentifier(id) = decl.binding.data else {
+                        continue;
+                    };
+                    if self.follow(id.r#ref) != owner {
+                        continue;
+                    }
+                    return initializer_shape(decl.value?);
+                }
+                None
+            }
+            StmtData::SExportDefault(export_default) => match &export_default.value {
+                StmtOrExpr::Stmt(inner) => self.declaration_shape(inner, owner),
+                StmtOrExpr::Expr(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The write reaches only objects the owner created and runs no accessor.
+    fn chain_is_owned(&mut self, shape: OwnerShape, keys: &[&[u8]]) -> bool {
+        match shape {
+            OwnerShape::Function { is_arrow } => function_owns_path(is_arrow, keys),
+            OwnerShape::Class(source) => class_member_name(keys)
+                .is_some_and(|name| self.class_chain_declares_no_accessor(source, name)),
+            OwnerShape::Object(object) => object_literal_owns_path(object, keys, self.arena),
+        }
+    }
+
+    /// Static or not, on the class or any local class it extends.
+    fn class_chain_declares_no_accessor(&mut self, source: ClassSource, name: &[u8]) -> bool {
+        let mut current = source;
+        for _ in 0..MAX_EXTENDS_DEPTH {
+            let class = current.class();
+            for property in class.properties.iter() {
+                if !matches!(
+                    property.kind,
+                    PropertyKind::Get | PropertyKind::Set | PropertyKind::AutoAccessor
+                ) {
+                    continue;
+                }
+                let Some(key) = property.key else {
+                    return false;
+                };
+                match key.data {
+                    ExprData::EString(s) => {
+                        if key_bytes(&s, self.arena) == name {
+                            return false;
+                        }
+                    }
+                    // `#name` never collides with a public key.
+                    ExprData::EPrivateIdentifier(_) => {}
+                    _ => return false,
+                }
+            }
+            let Some(extends) = class.extends else {
+                return true;
+            };
+            let ExprData::EIdentifier(parent) = extends.data else {
+                return false;
+            };
+            let parent = self.follow(parent.ref_);
+            let Some(Owner {
+                shape: OwnerShape::Class(parent_source),
+                ..
+            }) = self.owner(parent)
+            else {
+                return false;
+            };
+            if !self.class_is_only_extended(parent, parent_source) {
+                return false;
+            }
+            current = parent_source;
+        }
+        false
+    }
+
+    /// Any other use (a call argument, its own methods) may install an accessor a subclass inherits.
+    fn class_is_only_extended(&mut self, class_ref: Ref, source: ClassSource) -> bool {
+        if let Some(&known) = self.parents.get(&class_ref) {
+            return known;
+        }
+        // A long `extends` chain with a write at each level recurses once per class.
+        if !self.stack_check.is_safe_to_recurse() {
+            return false;
+        }
+        // A cyclic `extends` chain re-enters here and reads this placeholder.
+        self.parents.insert(class_ref, false);
+        let Some(uses) = self.parent_uses().remove(&class_ref) else {
+            return false;
+        };
+        let only_extended = uses
+            .iter()
+            .all(|&part_index| self.use_is_inert(class_ref, source, part_index));
+        self.parents.insert(class_ref, only_extended);
+        only_extended
+    }
+
+    /// The part's use of the class neither mutates it nor hands it to code that could.
+    fn use_is_inert(&mut self, class_ref: Ref, source: ClassSource, part_index: u32) -> bool {
+        let part = &self.parts[part_index as usize];
+        let candidates = self.candidates;
+        if let Ok(index) = candidates.binary_search_by_key(&part_index, |c| c.part_index)
+            && candidates[index].owner == class_ref
+        {
+            // A write that runs a setter is live code that can mutate the class.
+            return class_member_name(candidates[index].keys)
+                .is_some_and(|name| self.class_chain_declares_no_accessor(source, name));
+        }
+        // A subclass with a static block or initializer can reach this class through `this`.
+        if part.can_be_removed_if_unused
+            && part
+                .symbol_uses
+                .get(&class_ref)
+                .is_some_and(|use_| use_.count_estimate() == 1)
+            && self.part_extends(part, class_ref)
+        {
+            return true;
+        }
+        part.stmts
+            .slice()
+            .iter()
+            .all(|stmt| matches!(stmt.data, StmtData::SExportClause(_)))
+    }
+
+    fn part_extends(&self, part: &js_ast::Part, class_ref: Ref) -> bool {
+        let mut extends = false;
+        for stmt in part.stmts.slice() {
+            each_extended_class(stmt, &mut |parent| {
+                extends |= self.follow(parent) == class_ref
+            });
+        }
+        extends
+    }
+
+    fn parent_uses(&mut self) -> &mut HashMap<Ref, Vec<u32>> {
+        let (symbols, parts) = (self.symbols, self.parts);
+        self.parent_uses.get_or_insert_with(|| {
+            let mut uses: HashMap<Ref, Vec<u32>> = HashMap::new();
+            for part in parts {
+                for stmt in part.stmts.slice() {
+                    each_extended_class(stmt, &mut |parent| {
+                        uses.entry(js_ast::symbol::follow_symbols(symbols, parent))
+                            .or_default();
+                    });
+                }
+            }
+            for (part_index, part) in parts.iter().enumerate() {
+                for ref_ in part.symbol_uses.keys() {
+                    if let Some(list) = uses.get_mut(ref_) {
+                        list.push(part_index as u32);
+                    }
+                }
+            }
+            uses
+        })
+    }
+}
+
+/// Each claimed part becomes removable, and live with the part that declares its owner.
+fn register_claims(parts: &mut [js_ast::Part], source_index: js_ast::Index, claimed: &[Claimed]) {
+    for claim in claimed {
+        parts[claim.part_index as usize].can_be_removed_if_unused = true;
+        parts[claim.declaring_part as usize]
+            .dependencies
+            .push(js_ast::Dependency {
+                source_index,
+                part_index: claim.part_index,
+            });
+    }
+}
+
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// The member assignment that alone keeps `part` from being removable.
     pub(crate) fn member_assignment_candidate(
@@ -189,11 +535,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if part.can_be_removed_if_unused || part.tag != js_ast::PartTag::None {
             return None;
         }
+        let stmts = part.stmts.slice();
+        if !stmts
+            .iter()
+            .any(|stmt| member_assignment_stmt(stmt).is_some())
+        {
+            return None;
+        }
         let mut found: Option<Candidate<'a>> = None;
-        for stmt in part.stmts.slice() {
-            if let StmtData::SExpr(s_expr) = &stmt.data
-                && !s_expr.does_not_affect_tree_shaking
-                && let Some(candidate) = self.member_assignment(s_expr.value, part_index)
+        for stmt in stmts {
+            if let Some(bin) = member_assignment_stmt(stmt)
+                && let Some(candidate) = self.member_assignment(&bin, part_index)
             {
                 if found.is_some() {
                     return None;
@@ -212,366 +564,48 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn claim_member_assignments(
         &self,
         parts: &mut [js_ast::Part],
-        top_level_symbols_to_parts: &mut TopLevelSymbolToParts,
+        top_level_symbols_to_parts: &TopLevelSymbolToParts,
         candidates: &[Candidate<'a>],
     ) {
         if candidates.is_empty() {
             return;
         }
-        let mut shapes = ShapeCache::new();
-        let mut parents = ParentCache::new();
-        let mut claimed: BumpVec<'a, Candidate<'a>> = BumpVec::new_in(self.arena);
-        for candidate in candidates {
-            let Some(shape) = self.owner_shape(
-                candidate.owner,
-                parts,
-                top_level_symbols_to_parts,
-                &mut shapes,
-            ) else {
-                continue;
-            };
-            let keys = candidate.keys;
-            // `X.a = other; X.a.b = v` writes through to `other`.
-            let prefix_rewritten = candidates
-                .iter()
-                .any(|other| other.owner == candidate.owner && is_proper_prefix(other.keys, keys));
-            if prefix_rewritten {
-                continue;
-            }
-            if !self.chain_is_owned(
-                shape,
-                keys,
-                parts,
-                top_level_symbols_to_parts,
-                candidates,
-                &mut shapes,
-                &mut parents,
-            ) {
-                continue;
-            }
-            claimed.push(*candidate);
+        let claimed = Claim {
+            symbols: &self.symbols,
+            parts,
+            top_level_symbols_to_parts,
+            candidates,
+            arena: self.arena,
+            stack_check: self.stack_check,
+            owners: HashMap::new(),
+            parents: HashMap::new(),
+            parent_uses: None,
         }
-
-        for candidate in claimed.iter() {
-            parts[candidate.part_index as usize].can_be_removed_if_unused = true;
-            let list = top_level_symbols_to_parts
-                .entry(candidate.owner)
-                .or_insert_with(bun_alloc::AstAlloc::vec);
-            if !list.contains(&candidate.part_index) {
-                list.push(candidate.part_index);
-            }
-        }
+        .run();
+        register_claims(parts, self.source.index, &claimed);
     }
 
-    fn follow_symbol_link(&self, ref_: Ref) -> Ref {
-        js_ast::symbol::follow_symbols(&self.symbols, ref_)
-    }
-
-    /// `X.a.b = v` with a side-effect-free `v`, rooted at a local identifier.
-    fn member_assignment(&mut self, value: Expr, part_index: u32) -> Option<Candidate<'a>> {
-        let ExprData::EBinary(bin) = value.data else {
-            return None;
-        };
-        if bin.op != js_ast::op::Code::BinAssign {
-            return None;
-        }
-        let (root, keys) = member_chain(bin.left, self.arena)?;
+    /// `X.a.b = v` with a side-effect-free `v`, rooted at a binding that can own it.
+    fn member_assignment(&mut self, bin: &E::Binary, part_index: u32) -> Option<Candidate<'a>> {
+        let root = chain_root(bin.left)?;
         if root.must_keep_due_to_with_stmt() {
             return None;
         }
+        let owner = js_ast::symbol::follow_symbols(&self.symbols, root.ref_);
+        if owner == self.exports_ref
+            || owner == self.module_ref
+            || !can_own(&self.symbols[owner.inner_index() as usize])
+        {
+            return None;
+        }
+        let keys = member_chain_keys(bin.left, self.arena)?;
         if !self.expr_can_be_removed_if_unused_without_dce_check(&bin.right) {
             return None;
         }
         Some(Candidate {
             part_index,
-            owner: self.follow_symbol_link(root.ref_),
+            owner,
             keys,
         })
-    }
-
-    fn owner_shape(
-        &self,
-        owner: Ref,
-        parts: &[js_ast::Part],
-        top_level_symbols_to_parts: &TopLevelSymbolToParts,
-        shapes: &mut ShapeCache,
-    ) -> Option<OwnerShape> {
-        let owner = self.follow_symbol_link(owner);
-        if let Some(cached) = shapes.get(&owner) {
-            return *cached;
-        }
-        let shape = self.compute_owner_shape(owner, parts, top_level_symbols_to_parts);
-        shapes.insert(owner, shape);
-        shape
-    }
-
-    fn compute_owner_shape(
-        &self,
-        owner: Ref,
-        parts: &[js_ast::Part],
-        top_level_symbols_to_parts: &TopLevelSymbolToParts,
-    ) -> Option<OwnerShape> {
-        let symbol = &self.symbols[owner.inner_index() as usize];
-        if symbol.has_been_assigned_to() {
-            return None;
-        }
-        match symbol.kind {
-            js_ast::symbol::Kind::Hoisted
-            | js_ast::symbol::Kind::HoistedFunction
-            | js_ast::symbol::Kind::GeneratorOrAsyncFunction
-            | js_ast::symbol::Kind::Class
-            | js_ast::symbol::Kind::Constant
-            | js_ast::symbol::Kind::Other => {}
-            _ => return None,
-        }
-        let declaring_parts = top_level_symbols_to_parts.get(&owner)?;
-        let [declaring_part] = declaring_parts.as_slice() else {
-            return None;
-        };
-        let declaring_part = &parts[*declaring_part as usize];
-        // A static block or initializer with side effects can install accessors.
-        if !declaring_part.can_be_removed_if_unused {
-            return None;
-        }
-        let mut shape: Option<OwnerShape> = None;
-        for stmt in declaring_part.stmts.slice() {
-            let Some(found) = self.declaration_shape(stmt, owner) else {
-                continue;
-            };
-            if shape.is_some() {
-                return None;
-            }
-            shape = Some(found);
-        }
-        shape
-    }
-
-    /// The shape `stmt` gives `owner`, if `stmt` declares it.
-    fn declaration_shape(&self, stmt: &Stmt, owner: Ref) -> Option<OwnerShape> {
-        match &stmt.data {
-            StmtData::SFunction(func) => {
-                let name = func.func.name?;
-                (self.follow_symbol_link(name.ref_) == owner)
-                    .then_some(OwnerShape::Function { is_arrow: false })
-            }
-            StmtData::SClass(class) => {
-                let name = class.class.class_name?;
-                (self.follow_symbol_link(name.ref_) == owner)
-                    .then_some(OwnerShape::Class(ClassSource::Stmt(*class)))
-            }
-            StmtData::SLocal(local) => {
-                for decl in local.decls.slice() {
-                    let js_ast::b::B::BIdentifier(id) = decl.binding.data else {
-                        continue;
-                    };
-                    if self.follow_symbol_link(id.r#ref) != owner {
-                        continue;
-                    }
-                    return initializer_shape(decl.value?);
-                }
-                None
-            }
-            StmtData::SExportDefault(export_default) => match &export_default.value {
-                StmtOrExpr::Stmt(inner) => self.declaration_shape(inner, owner),
-                StmtOrExpr::Expr(_) => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// The write reaches only objects the owner created and runs no accessor.
-    #[allow(clippy::too_many_arguments)]
-    fn chain_is_owned(
-        &self,
-        shape: OwnerShape,
-        keys: &[&[u8]],
-        parts: &[js_ast::Part],
-        top_level_symbols_to_parts: &TopLevelSymbolToParts,
-        candidates: &[Candidate<'a>],
-        shapes: &mut ShapeCache,
-        parents: &mut ParentCache,
-    ) -> bool {
-        match shape {
-            OwnerShape::Function { is_arrow } => function_owns_path(is_arrow, keys),
-            OwnerShape::Class(source) => {
-                let Some(name) = class_member_name(keys) else {
-                    return false;
-                };
-                self.class_chain_declares_no_accessor(
-                    source,
-                    name,
-                    parts,
-                    top_level_symbols_to_parts,
-                    candidates,
-                    shapes,
-                    parents,
-                )
-            }
-            OwnerShape::Object(object) => object_literal_owns_path(object, keys, self.arena),
-        }
-    }
-
-    /// Static or not, on the class or any local class it extends.
-    #[allow(clippy::too_many_arguments)]
-    fn class_chain_declares_no_accessor(
-        &self,
-        source: ClassSource,
-        name: &[u8],
-        parts: &[js_ast::Part],
-        top_level_symbols_to_parts: &TopLevelSymbolToParts,
-        candidates: &[Candidate<'a>],
-        shapes: &mut ShapeCache,
-        parents: &mut ParentCache,
-    ) -> bool {
-        let arena = self.arena;
-        let mut current = source;
-        for _ in 0..MAX_EXTENDS_DEPTH {
-            let class = current.class();
-            for property in class.properties.iter() {
-                if !matches!(
-                    property.kind,
-                    PropertyKind::Get | PropertyKind::Set | PropertyKind::AutoAccessor
-                ) {
-                    continue;
-                }
-                let Some(key) = property.key else {
-                    return false;
-                };
-                match key.data {
-                    ExprData::EString(s) => {
-                        if key_bytes(&s, arena) == name {
-                            return false;
-                        }
-                    }
-                    // `#name` never collides with a public key.
-                    ExprData::EPrivateIdentifier(_) => {}
-                    _ => return false,
-                }
-            }
-            let Some(extends) = class.extends else {
-                return true;
-            };
-            let ExprData::EIdentifier(parent) = extends.data else {
-                return false;
-            };
-            let parent = self.follow_symbol_link(parent.ref_);
-            let Some(OwnerShape::Class(parent_source)) =
-                self.owner_shape(parent, parts, top_level_symbols_to_parts, shapes)
-            else {
-                return false;
-            };
-            if !self.class_is_only_extended(
-                parent,
-                parent_source,
-                parts,
-                top_level_symbols_to_parts,
-                candidates,
-                shapes,
-                parents,
-            ) {
-                return false;
-            }
-            current = parent_source;
-        }
-        false
-    }
-
-    /// Any other use (a call argument, its own methods) may install an accessor a subclass inherits.
-    #[allow(clippy::too_many_arguments)]
-    fn class_is_only_extended(
-        &self,
-        class_ref: Ref,
-        source: ClassSource,
-        parts: &[js_ast::Part],
-        top_level_symbols_to_parts: &TopLevelSymbolToParts,
-        candidates: &[Candidate<'a>],
-        shapes: &mut ShapeCache,
-        parents: &mut ParentCache,
-    ) -> bool {
-        if let Some(&known) = parents.get(&class_ref) {
-            return known;
-        }
-        // A long `extends` chain with a write at each level recurses once per class.
-        if !self.stack_check.is_safe_to_recurse() {
-            return false;
-        }
-        // A cyclic `extends` chain re-enters here and reads this placeholder.
-        parents.insert(class_ref, false);
-        let only_extended = parts.iter().enumerate().all(|(part_index, part)| {
-            let Some(use_) = part.symbol_uses.get(&class_ref) else {
-                return true;
-            };
-            if let Some(candidate) = candidates
-                .iter()
-                .find(|c| c.part_index as usize == part_index && c.owner == class_ref)
-            {
-                // A write that runs a setter is live code that can mutate the class.
-                return class_member_name(candidate.keys).is_some_and(|name| {
-                    self.class_chain_declares_no_accessor(
-                        source,
-                        name,
-                        parts,
-                        top_level_symbols_to_parts,
-                        candidates,
-                        shapes,
-                        parents,
-                    )
-                });
-            }
-            // A subclass with a static block or initializer can reach this class through `this`.
-            if part.can_be_removed_if_unused
-                && use_.count_estimate() == 1
-                && self.class_declaration_parent(part) == Some(class_ref)
-            {
-                return true;
-            }
-            part.stmts
-                .slice()
-                .iter()
-                .all(|stmt| matches!(stmt.data, StmtData::SExportClause(_)))
-        });
-        parents.insert(class_ref, only_extended);
-        only_extended
-    }
-
-    /// The local class a class declaration in `part` extends, if any.
-    fn class_declaration_parent(&self, part: &js_ast::Part) -> Option<Ref> {
-        let mut parent: Option<Ref> = None;
-        for stmt in part.stmts.slice() {
-            let extends: Option<Expr> = match &stmt.data {
-                StmtData::SClass(class) => class.class.extends,
-                StmtData::SLocal(local) => {
-                    let [decl] = local.decls.slice() else {
-                        continue;
-                    };
-                    let Some(value) = decl.value else {
-                        continue;
-                    };
-                    let ExprData::EClass(class) = value.data else {
-                        continue;
-                    };
-                    class.extends
-                }
-                StmtData::SExportDefault(export_default) => match &export_default.value {
-                    StmtOrExpr::Stmt(inner) => match &inner.data {
-                        StmtData::SClass(class) => class.class.extends,
-                        _ => continue,
-                    },
-                    StmtOrExpr::Expr(_) => continue,
-                },
-                _ => continue,
-            };
-            let Some(extends) = extends else {
-                continue;
-            };
-            let ExprData::EIdentifier(id) = extends.data else {
-                continue;
-            };
-            if parent.is_some() {
-                return None;
-            }
-            parent = Some(self.follow_symbol_link(id.ref_));
-        }
-        parent
     }
 }

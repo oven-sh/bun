@@ -2756,6 +2756,50 @@ describe("bundler", () => {
       { file: "/out/b.js", stdout: "used" },
     ],
   });
+  // `require()` reaches every binding of the module through its namespace.
+  itBundled("edgecase/MemberAssignmentKeptForRequire", {
+    files: {
+      "/entry.js": `
+        const lib = require('./lib');
+        console.log(lib.Selection.prototype.visible, lib.Fn.tag, lib.ShaderLib.physical.v, lib.ShaderLib.basic.f);
+      `,
+      "/lib.js": `
+        export class Selection {}
+        Selection.prototype.visible = true;
+        export function Fn() {}
+        Fn.tag = 'tag';
+        export const ShaderLib = { basic: {} };
+        ShaderLib.physical = { v: 'v' };
+        ShaderLib.basic.f = 'f';
+      `,
+    },
+    run: {
+      stdout: "true tag v f",
+    },
+  });
+  // An `import()` that reads one export keeps that binding's assignments only.
+  itBundled("edgecase/MemberAssignmentDynamicImportOneExport", {
+    files: {
+      "/entry.js": `
+        const { Fn } = await import('./lib');
+        console.log(Fn.prototype.big, Fn.tag);
+      `,
+      "/lib.js": `
+        export function Fn() {}
+        Fn.prototype.big = 'big';
+        Fn.tag = 'tag';
+        export class SelectionREMOVE {}
+        SelectionREMOVE.prototype.visibleREMOVE = true;
+        export const ShaderLibREMOVE = { basic: {} };
+        ShaderLibREMOVE.physicalREMOVE = { v: 'vREMOVE' };
+      `,
+    },
+    dce: true,
+    dceKeepMarkerCount: false,
+    run: {
+      stdout: "big tag",
+    },
+  });
   itBundled("edgecase/ImportMetaMain", {
     files: {
       "/entry.ts": /* js */ `

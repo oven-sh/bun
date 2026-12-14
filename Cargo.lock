@@ -1954,7 +1954,6 @@ dependencies = [
  "bun_opaque",
  "bun_parsers",
  "bun_paths",
- "bun_ptr",
  "bun_semver",
  "bun_sort",
  "bun_sys",

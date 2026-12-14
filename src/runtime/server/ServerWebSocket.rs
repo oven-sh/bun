@@ -260,10 +260,10 @@ fn compress_from_js(
     if value.is_undefined() {
         return Ok(false);
     }
-    if !value.is_boolean() {
+    let Some(compress) = value.get_boolean() else {
         return Err(global_this.throw(format_args!("{fn_name} expects compress to be a boolean")));
-    }
-    Ok(value.to_boolean())
+    };
+    Ok(compress)
 }
 
 /// Runs when `on_close` returns.

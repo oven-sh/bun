@@ -97,7 +97,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
                             // if the symbol is not used, we don't need to preserve
                             // a binding in this scope. we can move it to the exports object.
-                            if is_unused(p, id_ref) && value.can_be_moved() {
+                            if is_unused(p, id_ref)
+                                && !can_be_assigned(p, id_ref)
+                                && value.can_be_moved()
+                            {
                                 let name = E::EString::init(symbol.original_name);
                                 let key = Expr::init(name, binding.loc);
                                 self.move_to_namespace(key, value, Some(binding));

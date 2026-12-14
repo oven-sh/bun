@@ -984,7 +984,7 @@ devTest("an exported var that a nested var assigns", {
     }),
     "index.ts": `
       import * as ns from './vars';
-      console.log([ns.block, ns.braceless, ns.loop, ns.of, ns.key, ns.pattern, ns.default].join(' '));
+      console.log([ns.block, ns.braceless, ns.loop, ns.of, ns.key, ns.pattern, ns.inline, ns.default].join(' '));
     `,
     "vars.js": `
       const yes = Number('1') === 1;
@@ -1000,6 +1000,8 @@ devTest("an exported var that a nested var assigns", {
       for (var key in { key: 1 }) {}
       var pattern = 'top';
       { var [{ pattern }] = [{ pattern: 'pattern' }]; }
+      export var inline = 'top';
+      if (yes) var inline = 'inline';
       var last = 'top';
       try { var last = 'default'; } catch {}
       export { block, braceless, loop, of, key, pattern };
@@ -1008,7 +1010,7 @@ devTest("an exported var that a nested var assigns", {
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("block braceless 2 of key pattern default");
+    await c.expectMessage("block braceless 2 of key pattern inline default");
   },
 });
 devTest("a default export of a name that a direct eval assigned", {

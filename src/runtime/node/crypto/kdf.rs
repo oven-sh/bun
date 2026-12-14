@@ -193,8 +193,9 @@ fn copy_input<'a>(
             Ok(utf8)
         }
         StringOrJsBytes::Bytes(bytes) => {
-            check_size_int32(heap, bytes.get(heap).len(), size_error)?;
-            Ok(SensitiveBytes::try_copy(bytes.get(heap))?)
+            let bytes = bytes.get(heap);
+            check_size_int32(heap, bytes.len(), size_error)?;
+            Ok(SensitiveBytes::try_copy(bytes)?)
         }
     }
 }

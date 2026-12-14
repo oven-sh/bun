@@ -167,20 +167,27 @@ impl Cipher {
 
     fn update_into(
         &self,
-        ctx: &mut CipherCtx,
+        heap: &JsHeap<'_>,
         data: RacyBytes<'_>,
         mut out: BorrowedCursor<'_, u8>,
     ) -> bool {
         let (AuthTagState::Unknown | AuthTagState::Set, CipherDirection::Decrypt) =
             (self.auth_tag_state.get(), self.direction)
         else {
-            return ctx.update(data, out);
+            return self.ctx.with_mut(heap, |it| it.update(data, out)) == Some(true);
         };
         // GCM reads each byte twice: for the tag, and to decrypt it.
-        let mut ok = true;
-        for_each_copied_chunk(data, |it| {
-            ok &= ctx.update(it.into(), out.reborrow());
-        });
+        let ok = self.ctx.with_mut(heap, |ctx| {
+            let mut ok = true;
+            for_each_copied_chunk(data, |it| {
+                ok &= ctx.update(it.into(), out.reborrow());
+            });
+            ok
+        }) == Some(true);
+        if !ok {
+            // The tag would cover chunks that the caller does not get.
+            drop(self.ctx.take());
+        }
         ok
     }
 
@@ -196,10 +203,7 @@ impl Cipher {
         else {
             return Ok(None);
         };
-        heap.create_sensitive_buffer_with(capacity, |out| {
-            let ok = (self.ctx).with_mut(heap, |it| self.update_into(it, data, out));
-            ok == Some(true)
-        })
+        heap.create_sensitive_buffer_with(capacity, |out| self.update_into(heap, data, out))
     }
 
     pub(crate) fn update<'a>(

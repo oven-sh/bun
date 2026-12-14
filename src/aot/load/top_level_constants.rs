@@ -1,7 +1,7 @@
 use bun_sema::bind::{Binding, Bound, Decl, SymbolId};
 use bun_sema::hir::{
     BinOp, ClassId, ExportSpecId, ExprId, ExprKind, File, Flags, FnId, MemberKind, PatId, PatKind,
-    StmtKind, VarDeclId, VarKind, is_moved_to_file_start, may_name_lexical_binding,
+    PropKey, StmtKind, VarDeclId, VarKind, is_moved_to_file_start, may_name_lexical_binding,
 };
 use bun_sema::resolve::TreeChange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -64,6 +64,26 @@ impl Finder<'_, '_> {
             && !bound.is_exported_by_container(Decl::Var(pattern))
             && !self.seen_outside.contains(&symbol))
         .then_some(symbol)
+    }
+
+    /// A name, or `{ a, b: c }`: names read off an object, and nothing in between.
+    fn may_all_be_constants(&self, pattern: PatId) -> Option<Vec<SymbolId>> {
+        let hir = self.hir;
+        let PatKind::Object(properties) = hir[pattern].kind else {
+            return self.may_be_constant(pattern).map(|symbol| vec![symbol]);
+        };
+        let mut symbols = Vec::new();
+        for property in properties.iter() {
+            let property = &hir[property];
+            let reads_a_name = matches!(property.key, PropKey::Name(_))
+                && !property.is_rest
+                && property.default.is_none();
+            if !reads_a_name {
+                return None;
+            }
+            symbols.push(self.may_be_constant(property.value)?);
+        }
+        (!symbols.is_empty()).then_some(symbols)
     }
 
     fn prefers_member_of_this(&self, value: ExprId) -> bool {
@@ -150,32 +170,41 @@ impl Finder<'_, '_> {
                 }
                 StmtKind::Var(declarations) => {
                     let mut constants = Vec::new();
+                    let mut are_all_constants = true;
                     for declaration in declarations.iter() {
                         let written = hir[declaration];
-                        let Some(symbol) = self.may_be_constant(written.pat) else {
-                            continue;
+                        let symbols = match self.may_all_be_constants(written.pat) {
+                            Some(symbols) if written.init != ExprId::NONE => symbols,
+                            _ => {
+                                are_all_constants = false;
+                                continue;
+                            }
                         };
-                        if written.init == ExprId::NONE {
-                            continue;
-                        }
+                        let symbol = match hir[written.pat].kind {
+                            PatKind::Ident(_) => symbols.first().copied(),
+                            _ => None,
+                        };
                         let value = hir[written.init];
                         match value.kind {
                             ExprKind::Fn(_) => self.add_function(Function {
-                                symbol: Some(symbol),
+                                symbol,
                                 created_by: index,
                                 runs_at_once: false,
                                 start: value.pos,
                                 end: value.end,
                             }),
-                            ExprKind::Class(class) => self.add_class(index, class, Some(symbol)),
+                            ExprKind::Class(class) => self.add_class(index, class, symbol),
                             _ => {}
                         }
                         let is_plain = written.kind == VarKind::Var && written.ty.is_none();
                         if is_plain && !self.prefers_member_of_this(written.init) {
-                            constants.push((symbol, declaration, written.loc.end));
+                            let names = symbols.into_iter();
+                            constants.extend(names.map(|it| (it, declaration, written.loc.end)));
+                        } else {
+                            are_all_constants = false;
                         }
                     }
-                    if constants.len() == declarations.iter().count() {
+                    if are_all_constants {
                         for (symbol, declaration, end) in constants {
                             let variable = Variable {
                                 declaration,

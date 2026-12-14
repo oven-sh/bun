@@ -88,4 +88,28 @@ var two = 2;
 export var { three } = {};
 var three = 3;
 said.push(shown, one + two + three);
+
+said.push(attempt(() => defined({}, { a: 1 })), attempt(() => readBeforehand()));
+var { defineProperty: define, keys } = Object, marked = 'marked';
+function defined(target, all) { for (var name in all) define(target, name, { get: () => all[name], enumerable: true }); return keys(target).join() + marked; }
+said.push(attempt(() => defined({}, { b: 2, c: 3 })));
+function readBeforehand() { return String(beforehand) + typeof beside; }
+var { beforehand, beside } = { beforehand: 1, beside: 2 };
+said.push(readBeforehand());
+var { isArray: asks, of: lists } = Array, stands = 'beside';
+function askOfLists(value) { return String(asks(value)) + asks(lists(value)) + stands; }
+said.push(askOfLists(1));
+var source = { get first() { return typeof second; }, second: 2 };
+var { first, second } = source;
+said.push(first, second);
+var { length: stored } = 'four', { changed } = { changed: 1 };
+changed++;
+said.push(stored, changed);
+var { none = 'default', ...others } = { other: 1 };
+said.push(none, Object.keys(others).join());
+var { shared } = { shared: 1 };
+var { shared } = { shared: 2 };
+said.push((() => shared)());
+export var { exported } = { exported: 'exported' };
+said.push((() => exported)());
 console.log(said.join(' | '));

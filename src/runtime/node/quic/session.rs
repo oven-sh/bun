@@ -1865,7 +1865,7 @@ impl QuicSession {
         }
         let direction = direction.to_js();
         let body = body.to_js();
-        let unidirectional = direction.is_number() && direction.as_number() == 1.0;
+        let unidirectional = direction.get_number() == Some(1.0);
         let (qs, handle) = self.create_stream(global, this_value.to_js())?;
         let key = qs.key;
         if unidirectional {

@@ -1125,7 +1125,7 @@ pub(crate) enum ServerNameAnswer {
 
 impl ServerNameAnswer {
     pub(crate) fn from_js(result: JSValue) -> Self {
-        if result.is_boolean() && result.to_boolean() {
+        if result.get_boolean() == Some(true) {
             return Self::Pending;
         }
         if result.to_error().is_some() {

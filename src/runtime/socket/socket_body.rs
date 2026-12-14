@@ -222,7 +222,7 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
                 fold(handlers.call_error_handler(this_value, &[this_value, err_value]));
                 return refuse();
             }
-            if !result.is_boolean() || result.to_boolean() {
+            if result.get_boolean() != Some(false) {
                 // The server has an ALPNCallback and it answered: a string
                 // selects that protocol for this connection; anything else
                 // refuses it.
@@ -1047,7 +1047,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = cx.global();
         let arg = tos.to_js();
         // node:net rejects NaN with ERR_INVALID_ARG_TYPE, but `validate_integer_range` maps it to the default.
-        if arg.is_number() && arg.as_number().is_nan() {
+        if arg.get_number().is_some_and(f64::is_nan) {
             return Err(global.throw_invalid_property_type_value(b"tos", b"integer", arg));
         }
         let tos: i32 = global.validate_integer_range(
@@ -3696,9 +3696,9 @@ struct UpgradeOptions {
 impl UpgradeOptions {
     /// An explicit `isServer` wins over how the wrapped socket was created, as in Node.
     fn from_js(global: &JSGlobalObject, opts: JSValue, default_role: TlsRole) -> JsResult<Self> {
-        if !opts.is_object() {
+        let Some(object) = opts.get_object() else {
             return Err(global.throw(format_args!("Expected options object")));
-        }
+        };
         let role = match opts.get_truthy(global, "isServer")? {
             Some(value) if value.to_boolean() => TlsRole::Server,
             Some(_) => TlsRole::Client,
@@ -3752,7 +3752,7 @@ impl UpgradeOptions {
             return Err(global.throw(format_args!("Expected \"tls\" option")));
         };
 
-        let data = opts
+        let data = object
             .fast_get(global, jsc::BuiltinName::Data)?
             .unwrap_or_default();
         Ok(Self {

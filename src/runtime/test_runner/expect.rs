@@ -1279,11 +1279,11 @@ impl Expect {
 
         // Parse and validate the custom matcher result, which should conform to: { pass: boolean, message?: () => string }
         let is_valid = 'valid: {
-            if result.is_object() {
+            if let Some(object) = result.get_object() {
                 if let Some(pass_value) = result.get(global_this, "pass")? {
                     pass = pass_value.to_boolean();
 
-                    if let Some(message_value) = result.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
+                    if let Some(message_value) = object.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
                         if !message_value.is_string() && !message_value.is_callable() {
                             break 'valid false;
                         }

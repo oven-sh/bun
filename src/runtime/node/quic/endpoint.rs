@@ -554,7 +554,7 @@ pub(super) fn read_u64_option(
         .get(global, name)?
         .filter(|v| v.is_number() || v.is_big_int())
     {
-        Some(v) if v.is_number() => Ok(Some(v.as_number().max(0.0) as u64)),
+        Some(v) if let Some(number) = v.get_number() => Ok(Some(number.max(0.0) as u64)),
         Some(v) => Ok(Some(v.to_uint64_no_truncate())),
         None => Ok(None),
     }
@@ -787,9 +787,9 @@ impl QuicEndpoint {
             }
             if let Some(v) = options
                 .get(global, "disableStatelessReset")?
-                .filter(|v| v.is_boolean())
+                .and_then(JSValue::get_boolean)
             {
-                disable_stateless_reset = v.to_boolean();
+                disable_stateless_reset = v;
             }
             if let Some(v) = options.get(global, "statelessResetBurst")? {
                 stateless_reset_burst = v.as_number() as u32;

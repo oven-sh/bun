@@ -349,29 +349,29 @@ impl<'a> Arguments<'a> {
         let mut verbose = false;
         if let Some(options_or_callable) = arguments.next_eat() {
             // options
-            if options_or_callable.is_object() {
+            if let Some(options) = options_or_callable.get_object() {
                 if let Some(persistent_) =
                     options_or_callable.get_truthy(cx.global(), "persistent")?
                 {
-                    if !persistent_.is_boolean() {
+                    let Some(persistent_) = persistent_.get_boolean() else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "persistent must be a boolean"
                         )));
-                    }
-                    persistent = persistent_.to_boolean();
+                    };
+                    persistent = persistent_;
                 }
 
                 if let Some(verbose_) = options_or_callable.get_truthy(cx.global(), "verbose")? {
-                    if !verbose_.is_boolean() {
+                    let Some(verbose_) = verbose_.get_boolean() else {
                         return Err(cx
                             .global()
                             .throw_invalid_arguments(format_args!("verbose must be a boolean")));
-                    }
-                    verbose = verbose_.to_boolean();
+                    };
+                    verbose = verbose_;
                 }
 
                 if let Some(encoding_) =
-                    options_or_callable.fast_get(cx.global(), jsc::BuiltinName::encoding)?
+                    options.fast_get(cx.global(), jsc::BuiltinName::encoding)?
                 {
                     encoding = Encoding::assert(encoding_, cx.global(), encoding)?;
                 }
@@ -379,12 +379,12 @@ impl<'a> Arguments<'a> {
                 if let Some(recursive_) =
                     options_or_callable.get_truthy(cx.global(), "recursive")?
                 {
-                    if !recursive_.is_boolean() {
+                    let Some(recursive_) = recursive_.get_boolean() else {
                         return Err(cx
                             .global()
                             .throw_invalid_arguments(format_args!("recursive must be a boolean")));
-                    }
-                    recursive = recursive_.to_boolean();
+                    };
+                    recursive = recursive_;
                 }
 
                 // abort signal

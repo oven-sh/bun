@@ -191,10 +191,9 @@ mod _impl {
             let message = format_args!("pledgedSrcSize must be {must_be}");
             Err(global.err(code, message).throw())
         };
-        if !value.is_number() {
+        let Some(size) = value.get_number() else {
             return throw(jsc::ErrorCode::INVALID_ARG_TYPE, "a number");
-        }
-        let size = value.as_number();
+        };
         if !value.is_integer() || size.abs() > jsc::MAX_SAFE_INTEGER as f64 {
             return throw(jsc::ErrorCode::OUT_OF_RANGE, "a safe integer");
         }

@@ -46,6 +46,16 @@ impl JSObject {
         JSValue::from_cell(self)
     }
 
+    /// [`JSValue::fast_get`], which is only for objects.
+    #[inline]
+    pub fn fast_get(
+        &self,
+        global: &JSGlobalObject,
+        builtin_name: BuiltinName,
+    ) -> JsResult<Option<JSValue>> {
+        self.to_js().fast_get(global, builtin_name)
+    }
+
     pub fn create_empty(global: &JSGlobalObject, len: usize) -> &JSObject {
         JSC__JSValue__createEmptyObject(global, len)
     }

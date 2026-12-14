@@ -31,13 +31,13 @@ pub(crate) trait FdArgExt: FdJsc {
     fn from_js_required(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
         let fd_value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
         Self::from_js_validated(fd_value, ctx)?.ok_or_else(|| {
-            if fd_value.is_number() {
+            if let Some(number) = fd_value.get_number() {
                 return ctx
                     .err(
                         jsc::ErrorCode::OUT_OF_RANGE,
                         format_args!(
                             "The value of \"fd\" is out of range. It must be an integer. Received {}",
-                            bun_fmt::double(fd_value.as_number())
+                            bun_fmt::double(number)
                         ),
                     )
                     .throw();
@@ -1540,7 +1540,7 @@ impl FileSystemFlags {
         kind: FileSystemFlagsKind,
     ) -> JsResult<FileSystemFlags> {
         // Allow only int32 or null/undefined values.
-        if !value.is_number() {
+        let Some(float) = value.get_number() else {
             if value.is_undefined_or_null() {
                 return Ok(FileSystemFlags(match kind {
                     FileSystemFlagsKind::Access => 0,   // F_OK
@@ -1553,11 +1553,10 @@ impl FileSystemFlags {
                     format_args!("mode must be int32 or null/undefined"),
                 )
                 .throw());
-        }
+        };
         const MIN: i32 = 0;
         const MAX: i32 = 7;
-        if value.is_int32() {
-            let int: i32 = value.as_int32();
+        if let Some(int) = value.get_int32() {
             if int < MIN || int > MAX {
                 return Err(global
                     .err(
@@ -1568,7 +1567,6 @@ impl FileSystemFlags {
             }
             Ok(FileSystemFlags(int))
         } else {
-            let float = value.as_number();
             if float.is_nan() || float.is_infinite() || float < MIN as f64 || float > MAX as f64 {
                 return Err(global
                     .err(

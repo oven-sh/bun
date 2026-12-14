@@ -816,11 +816,11 @@ impl UpgradeOptions {
         if options.is_undefined_or_null() {
             return Ok(this);
         }
-        if !options.is_object() {
+        let Some(options) = options.get_object() else {
             return Err(
                 global.throw_invalid_arguments(format_args!("upgrade options must be an object"))
             );
-        }
+        };
         if let Some(data) = options.fast_get(global, jsc::BuiltinName::Data)? {
             this.data = data;
         }
@@ -1643,7 +1643,7 @@ impl<const SSL: bool> NewServer<SSL> {
             url = URL::parse(&owned_url_buf);
 
             let init = init.to_js();
-            if init.is_object() {
+            if let Some(init) = init.get_object() {
                 if let Some(method_) = init.fast_get(global, jsc::BuiltinName::Method)? {
                     method = method_jsc::request_method_from_js(global, method_)?;
                 }

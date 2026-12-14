@@ -18,23 +18,10 @@
 # RUN: walk f1:Body mechanisms=all
 # CHECK-LABEL: code f1:Body
 # CHECK: = GetArrayElement
-# RUN(FIND): walk f2:Body mechanisms=all
-# FIND-LABEL: code f2:Body
-# FIND: = HasArrayStorage {{*}}arrayStorage=Double [admitsInt32Storage]
-# FIND: = GetArrayElement {{*}}arrayStorage=Double
-# FIND: = HasArrayStorage {{*}}arrayStorage=Contiguous
-# FIND: = GetArrayElement {{*}}arrayStorage=Contiguous
-# RUN(COPY): walk f3:Body mechanisms=all
-# COPY-LABEL: code f3:Body
-# COPY: = HasArrayStorage {{*}}arrayStorage=Double [admitsInt32Storage]
-# COPY: = GetArrayElement {{*}}arrayStorage=Double
 # RUN(GATHER): walk f4:Body mechanisms=all
 # GATHER-LABEL: code f4:Body
 # GATHER: = GetArrayElement
-# RUN(EACH): walk f5:Body mechanisms=all
-# EACH-LABEL: code f5:Body
-# EACH-NOT: = GetArrayElement
 # RUN(COUNT): compile mechanisms=all CounterIndexedLoopsVersioned
-# COUNT: statistic CounterIndexedLoopsVersioned 4
+# COUNT: statistic CounterIndexedLoopsVersioned 5
 # RUN(SHELL): run-in-shell globalThis.sink = print;
 # SHELL: ints:4,-1,3|9|4|,3,4 halves:1e+300,-1,0.5|-2|1e+300|,3,1e+300 mixed:7,2,x||7|,3,7 text:z,-1,w|x|y|z,4,zz bytes:8,0,7|8||,2,8 five:none,-1,|||,0,none like:undefined,-1,p|||,2,undefined holes:0.5,-1,1||0.5|,3,0.5

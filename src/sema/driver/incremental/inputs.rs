@@ -124,7 +124,7 @@ impl Query<'_> {
 
 #[derive(Default)]
 pub(super) struct Queries {
-    /// A bit for each `QueryKind`.
+    /// A bit for each `QueryKind`, and one for a read without a stamp, which may have failed after another succeeded.
     asked: ShardedMap<Vec<u8>, AtomicU8>,
     all: Guarded<Vec<Query<'static>>>,
 }
@@ -171,7 +171,10 @@ impl IncrementalHost<'_> {
             Some(known) => known,
             None => queries.asked.insert_ref(path.to_vec(), AtomicU8::new(0)),
         };
-        let bit = 1 << kind as u8;
+        let bit = match (kind, stamp) {
+            (QueryKind::Read, NO_STAMP) => 1 << QueryKind::ALL.len(),
+            _ => 1 << kind as u8,
+        };
         if asked.load(Ordering::Relaxed) & bit == 0
             && asked.fetch_or(bit, Ordering::Relaxed) & bit == 0
         {
@@ -199,6 +202,8 @@ impl Host for IncrementalHost<'_> {
         let stamp = self.stamps.of(self.host, path);
         let text = self.host.read(path);
         if stamp != STAMP_OF_BUNDLED {
+            // The next read can succeed without a change to the file.
+            let stamp = if text.is_some() { stamp } else { NO_STAMP };
             self.record(QueryKind::Read, path, stamp, &|| {
                 text.as_deref().map_or(0, hash_of_bytes)
             });
@@ -284,5 +289,37 @@ impl Host for IncrementalHost<'_> {
         fn loaded();
         fn threads() -> usize;
         fn io_pool() -> Option<&bun_threading::ThreadPool>;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_failed_read_is_repeated_although_the_file_has_the_same_stamp() {
+        let (root, path) = (b"/no-such-directory", b"/no-such-directory/package.json");
+        let files = host::AlreadyRead::from_iter([(path.to_vec(), b"{}".to_vec())]);
+        let works = host::Disk::with_already_read(1, files, root);
+        let fails = host::Disk::with_already_read(1, Default::default(), root);
+        let stamps = Stamps::new();
+        stamps.by_path.insert_ref(path.to_vec(), 7);
+        let holds_after = |hosts: &[&dyn Host]| {
+            let (queries, parked) = (Queries::default(), Guarded::default());
+            for &host in hosts {
+                let recording = IncrementalHost {
+                    host,
+                    stamps: &stamps,
+                    view: View::Whole(&queries),
+                    parked: &parked,
+                };
+                recording.read(path);
+            }
+            (queries.into_sorted(|_| true).iter()).all(|it| it.holds(&works, &stamps))
+        };
+        assert!(holds_after(&[&works]));
+        assert!(!holds_after(&[&fails]));
+        assert!(!holds_after(&[&works, &fails]));
     }
 }

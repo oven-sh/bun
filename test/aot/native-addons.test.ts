@@ -136,8 +136,13 @@ describe.skipIf(!systemCC || !!unsupported)("compile/aot/native-addons", () => {
       "Thread.current",
       `const list = (Thread.current.list = []), alias = addon.read(addon.readGlobal("Thread"), "current").list;`,
     ],
+    ["a static that it reads", `const list = (Map.pool = []), alias = addon.read(addon.readGlobal("Map"), "pool");`],
+    [
+      "a static that it stores",
+      `const alias = []; Map.pool = []; addon.storeIntoGlobal("Map", "pool", alias); const list = Map.pool;`,
+    ],
   ])(
-    "threads lose no write to a list that the addon finds through %s",
+    "threads lose no write to a list that the addon passes on through %s",
     async (_, setUp) => {
       const program = `
         const loaded = { exports: {} };

@@ -2114,6 +2114,29 @@ mod index_tests {
     }
 
     #[test]
+    fn entry_ref_copies_the_key_once() {
+        let mut ordered = StringArrayHashMap::<u32>::new();
+        assert!(matches!(ordered.entry_ref(b"a"), MapEntry::Vacant(_)));
+        assert_eq!(ordered.count(), 0);
+        assert_eq!(*ordered.entry_ref(b"a").or_insert(1), 1);
+        assert_eq!(ordered.entry_ref(b"b").index(), 1);
+        let key = ordered.keys()[0].as_ptr();
+        assert_eq!(*ordered.entry_ref(b"a").or_insert(2), 1);
+        assert_eq!(*ordered.entry_ref(b"a").insert(3), 3);
+        assert_eq!((ordered.count(), ordered.keys()[0].as_ptr()), (1, key));
+
+        let mut unordered = StringHashMap::<u32>::new();
+        assert!(matches!(unordered.entry_ref(b"a"), EntryRef::Vacant(_)));
+        assert_eq!(unordered.count(), 0);
+        assert_eq!(*unordered.entry_ref(b"a").or_default(), 0);
+        assert_eq!(*unordered.entry_ref(b"a").or_insert(1), 0);
+        assert_eq!(*unordered.entry_ref(b"a").insert(2), 2);
+        assert_eq!(unordered.fetch_put(b"a", 3), Some(2));
+        assert_eq!(unordered.fetch_put(b"b", 4), None);
+        assert_eq!(unordered.count(), 2);
+    }
+
+    #[test]
     fn string_hash_map_no_alloc_on_hit() {
         let mut m: StringHashMap<u32, CountingAlloc> = StringHashMap::new();
         // Pre-size so the table itself does not reallocate during the test.

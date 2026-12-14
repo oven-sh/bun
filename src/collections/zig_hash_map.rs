@@ -724,3 +724,68 @@ mod retain_tests {
         check(&[2, 10, 3], &[]);
     }
 }
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    // The home slot is `key & 7`, so 2, 10 and 18 share a run.
+    type Map = HashMap<u64, u32, IdentityContext<u64>>;
+
+    fn keys(map: &Map) -> Vec<u64> {
+        map.keys().copied().collect()
+    }
+
+    #[test]
+    fn dropped_vacant_entry_inserts_nothing() {
+        let mut map = Map::new();
+        map.insert(2, 0);
+        let available = map.available;
+        assert!(matches!(map.entry(10), MapEntry::Vacant(_)));
+        assert_eq!((map.len(), map.available), (1, available));
+        assert_eq!(map.get(&10), None);
+    }
+
+    #[test]
+    fn vacant_entry_takes_the_first_tombstone_of_the_run() {
+        let mut map = Map::new();
+        map.insert(2, 0);
+        map.insert(10, 1);
+        map.remove(&2);
+        assert!(matches!(map.entry(10), MapEntry::Occupied(_)));
+        assert_eq!(*map.entry(18).or_insert(2), 2);
+        assert_eq!(keys(&map), [18, 10]);
+        assert_eq!((map.get(&10), map.get(&18)), (Some(&1), Some(&2)));
+    }
+
+    #[test]
+    fn entries_agree_with_std() {
+        let mut map = Map::new();
+        let mut model = std::collections::BTreeMap::new();
+        let mut state = 1u64;
+        for step in 0..600 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = (state >> 33) % 48 * 4;
+            match (state >> 50) % 5 {
+                0 => assert_eq!(map.remove(&key), model.remove(&key)),
+                1 => assert_eq!(map.insert(key, step), model.insert(key, step)),
+                2 => assert_eq!(
+                    map.entry(key).or_insert(step),
+                    model.entry(key).or_insert(step)
+                ),
+                3 => {
+                    map.entry(key).insert(step);
+                    model.insert(key, step);
+                }
+                _ => assert_eq!(
+                    matches!(map.entry(key), MapEntry::Occupied(_)),
+                    model.contains_key(&key)
+                ),
+            }
+            assert_eq!(map.len(), model.len());
+        }
+        for (key, value) in &model {
+            assert_eq!(map.get(key), Some(value));
+        }
+    }
+}

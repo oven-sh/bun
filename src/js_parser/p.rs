@@ -3908,20 +3908,37 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn new_symbol(&mut self, kind: js_ast::symbol::Kind, identifier: &'a [u8]) -> Ref {
-        let inner_index = self.symbols.len() as js_ast::base::RefInt; // @truncate
-        self.symbols.push(Symbol {
+        Self::push_symbol(
+            &mut self.symbols,
+            &mut self.ts_use_counts,
+            self.source,
+            kind,
+            identifier,
+        )
+    }
+
+    /// [`Self::new_symbol`] for a caller that borrows another field.
+    pub(crate) fn push_symbol(
+        symbols: &mut ListManaged<'a, Symbol<'a>>,
+        ts_use_counts: &mut List<'a, u32>,
+        source: &bun_ast::Source<'_>,
+        kind: js_ast::symbol::Kind,
+        identifier: &'a [u8],
+    ) -> Ref {
+        let inner_index = symbols.len() as js_ast::base::RefInt; // @truncate
+        symbols.push(Symbol {
             kind,
             original_name: identifier,
             ..Default::default()
         });
 
         if TYPESCRIPT {
-            self.ts_use_counts.push(0);
+            ts_use_counts.push(0);
         }
 
         Ref::new(
             inner_index,
-            self.source.index.0 as js_ast::base::RefInt,
+            source.index.0 as js_ast::base::RefInt,
             js_ast::base::RefTag::Symbol,
         )
     }
@@ -4063,43 +4080,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &self,
         name: &[u8],
         is_export: bool,
-        is_enum_scope: bool,
-    ) -> js_ast::StoreRef<js_ast::TSNamespaceScope> {
-        let map: Option<js_ast::StoreRef<js_ast::TSNamespaceMemberMap>> = 'brk: {
-            // Merge with a sibling namespace from the same scope
-            if let Some(existing_member) = self.current_scope.members.get(name) {
-                if let Some(member_data) =
-                    self.ref_to_ts_namespace_member.get(&existing_member.ref_)
-                {
-                    if let js_ast::ts::Data::Namespace(ns) = *member_data {
-                        break 'brk Some(ns);
+    ) -> js_ast::StoreRef<js_ast::TSNamespaceMemberMap> {
+        // Merge with a sibling namespace from the same scope
+        if let Some(existing_member) = self.current_scope.members.get(name) {
+            if let Some(member_data) = self.ref_to_ts_namespace_member.get(&existing_member.ref_) {
+                if let js_ast::ts::Data::Namespace(ns) = *member_data {
+                    return ns;
+                }
+            }
+        }
+
+        // Merge with a sibling namespace from a different scope
+        if is_export {
+            if let Some(ns) = &self.current_scope.ts_namespace {
+                let exported: &js_ast::TSNamespaceMemberMap = &ns.exported_members;
+                if let Some(member) = exported.get(name) {
+                    if let js_ast::ts::Data::Namespace(m) = member.data {
+                        return m;
                     }
                 }
             }
+        }
 
-            // Merge with a sibling namespace from a different scope
-            if is_export {
-                if let Some(ns) = self.current_scope.ts_namespace {
-                    let exported: &js_ast::TSNamespaceMemberMap = &ns.exported_members;
-                    if let Some(member) = exported.get(name) {
-                        if let js_ast::ts::Data::Namespace(m) = member.data {
-                            break 'brk Some(m);
-                        }
-                    }
-                }
-            }
-
-            None
-        };
-
-        let exported_members = map
-            .unwrap_or_else(|| js_ast::StoreRef::from_bump(self.arena.alloc(Default::default())));
-        js_ast::StoreRef::from_bump(self.arena.alloc(js_ast::TSNamespaceScope {
-            exported_members,
-            is_enum_scope,
-            arg_ref: Ref::NONE,
-            property_accesses: Default::default(),
-        }))
+        js_ast::StoreRef::from_bump(self.arena.alloc(Default::default()))
     }
 
     // TODO:

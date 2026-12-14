@@ -1,7 +1,6 @@
 use bun_alloc::{AstAlloc, AstVec};
 
 use crate::base::Ref;
-use crate::nodes::StoreRef;
 use crate::symbol::{self, Symbol};
 use crate::ts::TSNamespaceScope;
 use crate::{Loc, StrictModeKind, prefetch_after};
@@ -354,9 +353,7 @@ pub struct Scope<'a> {
     pub is_after_const_local_prefix: bool,
 
     // This will be non-null if this is a TypeScript "namespace" or "enum"
-    // ARENA: allocated from p.arena, never freed per-field. `StoreRef` so
-    // callers read `scope.ts_namespace?.exported_members` safely.
-    pub ts_namespace: Option<StoreRef<TSNamespaceScope>>,
+    pub ts_namespace: Option<&'a mut TSNamespaceScope>,
 }
 
 impl Default for Scope<'_> {

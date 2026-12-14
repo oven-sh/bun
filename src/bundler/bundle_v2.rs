@@ -2530,6 +2530,11 @@ pub mod bv2_impl {
             }
         }
 
+        pub(crate) fn pretty_path_ending(key_loader: Loader, ignored_suffix: &[u8]) -> Vec<u8> {
+            let name = key_loader.type_attribute().as_bytes();
+            [b" with { type: '", name, b"' }", ignored_suffix].concat()
+        }
+
         /// Like esbuild: when one pretty path is in the build under two key loaders, the modules with a key loader become `d.json with { type: 'text' }`.
         pub(crate) fn disambiguate_pretty_paths(&mut self) {
             if !self.graph.has_any_key_loaders {
@@ -2578,10 +2583,7 @@ pub mod bv2_impl {
                 let suffix = source.path.ignored_suffix();
                 let mut pretty: Vec<u8> = source.path.pretty.to_vec();
                 pretty.truncate(pretty.len() - suffix.len());
-                pretty.extend_from_slice(b" with { type: '");
-                pretty.extend_from_slice(loader.type_attribute().as_bytes());
-                pretty.extend_from_slice(b"' }");
-                pretty.extend_from_slice(suffix);
+                pretty.extend_from_slice(&Self::pretty_path_ending(loader, suffix));
                 source.path.pretty = heap.alloc_slice_copy(&pretty);
             }
         }

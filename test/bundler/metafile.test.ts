@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
 import { statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 
 // Type definitions for metafile structure
 interface MetafileImport {
@@ -876,6 +876,37 @@ describe.concurrent("metafile outputs", () => {
     expect(() => Bun.build({ ...options, absPaths: ["x" as any] })).toThrow(
       `absPaths can only contain "code", "log", "metafile"`,
     );
+  });
+
+  test("absPaths keeps modules apart that differ by a suffix", async () => {
+    using dir = tempDir("metafile-abs-suffix", { "a.js": `import "./b.js?v=1"; import "./b.js?v=2";`, "b.js": `f()` });
+    const [a, ...b] = ["a.js", "b.js?v=1", "b.js?v=2"].map(path => join(String(dir), path));
+    const { inputs, outputs } = (await Bun.build({ entrypoints: [a], metafile: true, absPaths: ["metafile"] }))
+      .metafile!;
+    expect(Object.keys(inputs).sort()).toEqual([a, ...b]);
+    expect(inputs[a].imports.map(it => it.path)).toEqual(b);
+    expect(Object.keys(Object.values(outputs)[0].inputs).sort()).toEqual([a, ...b]);
+  });
+
+  test("--abs-paths keeps modules apart that differ by their type", async () => {
+    const files = {
+      "a.js": `
+        import b from "./b.json";
+        import text from "./b.json" with { type: "text" };
+        import c from "./c.json" with { type: "text" };
+        f(b, text, c, import("./d.js#x"));`,
+      "b.json": `1`,
+      "c.json": `2`,
+      "d.js": `f()`,
+    };
+    const { inputs, outputs } = await build(files, "a.js", "--abs-paths=metafile", "--splitting");
+    const names = (paths: string[]) =>
+      paths
+        .filter(isAbsolute)
+        .map(path => basename(path))
+        .sort();
+    expect(names(Object.keys(inputs))).toEqual(["a.js", "b.json", "b.json with { type: 'text' }", "c.json", "d.js#x"]);
+    expect(names(Object.values(outputs).flatMap(it => it.entryPoint ?? []))).toEqual(["a.js", "d.js#x"]);
   });
 
   test.each([[[]], [["--no-bundle"]]])("--abs-paths %j", async flags => {

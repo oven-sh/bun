@@ -49,7 +49,7 @@ use crate::chunk::{
     SourceMapShiftTracking,
 };
 use crate::options::{Loader, OutputFile};
-use crate::{AdditionalFile, Chunk, CompileResult, Index, LinkerContext};
+use crate::{AdditionalFile, BundleV2, Chunk, CompileResult, Index, LinkerContext};
 
 #[inline]
 fn fmt_size(bytes: u64) -> bfmt::SizeFormatter {
@@ -213,8 +213,21 @@ fn input_path<'c>(c: &'c LinkerContext, source_index: u32) -> Option<&'c [u8]> {
         .path;
     let is_generated =
         source_index == Index::RUNTIME.get() || path.text.is_empty() || path.pretty.is_empty();
-    let is_absolute = c.options.abs_paths.metafile && path.is_file();
-    (!is_generated).then_some(if is_absolute { path.text } else { path.pretty })
+    if is_generated {
+        return None;
+    }
+    if !(c.options.abs_paths.metafile && path.is_file()) {
+        return Some(path.pretty);
+    }
+    // The end of `pretty` tells the modules of one file apart: see `disambiguate_pretty_paths`.
+    let suffix = path.ignored_suffix();
+    let typed = c.parse_graph().input_files.items_key_loader()[source_index as usize]
+        .map(|loader| BundleV2::pretty_path_ending(loader, suffix))
+        .filter(|ending| path.pretty.ends_with(ending));
+    Some(match typed.as_deref().unwrap_or(suffix) {
+        [] => path.text,
+        ending => c.arena().alloc_slice_copy(&[path.text, ending].concat()),
+    })
 }
 
 /// `--compile` embeds them.

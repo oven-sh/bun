@@ -932,6 +932,25 @@ for (const job of jobs) await fetch(job.url);
 `,
     },
   },
+  "a field that a type in another file has too": {
+    hasNote: true,
+    files: {
+      "mail.ts": `export interface Mail { to: string; retry: number }
+export function send(mail: Mail) {
+  setTimeout(console.log, 0, mail);
+}
+`,
+      "main.ts": `import { send } from "./mail";
+const tasks: { name: string; retry: number }[] = [];
+for (let i = 0; i < 100; i++) tasks.push({ name: "a", retry: i });
+send({ to: "b", retry: 1 });
+setTimeout(console.log, 0, tasks);
+let total = 0;
+for (let round = 0; round < 100; round++) for (const task of tasks) total += task.retry;
+console.log(total);
+`,
+    },
+  },
   "a loop that prints": {
     hasNote: false,
     files: {
@@ -1284,6 +1303,43 @@ console.log(total);
       "main.ts": `import { Parser } from "./parser";
 ${words}const parser = new Parser();
 parser.read(words);
+console.log(parser);
+`,
+    },
+    entry: "main.ts:5 exposed-object",
+    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+  },
+  "a printed object of a class that a function finds": {
+    files: {
+      "main.ts": `${words}class Parser {
+  stack: number[] = [];
+}
+const parsers = [new Parser(), new Parser()];
+function longest(limit: number): Parser | undefined {
+  if (limit > 99) return undefined;
+  return parsers.find(parser => parser.stack.length > limit);
+}
+const parser = parsers[0]!;
+for (const word of words) parser.stack.push(word.length);
+console.log(parser);
+console.log(longest(3)?.stack.length);
+`,
+    },
+    entry: "main.ts:12 exposed-object",
+    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+  },
+  "a printed object that a function in another file makes": {
+    files: {
+      "parser.ts": `export class Parser {
+  stack: number[] = [];
+}
+export function makeParser(): Parser {
+  return new Parser();
+}
+`,
+      "main.ts": `import { makeParser, type Parser } from "./parser";
+${words}const parser: Parser = makeParser();
+for (const word of words) parser.stack.push(word.length);
 console.log(parser);
 `,
     },

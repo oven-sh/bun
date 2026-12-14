@@ -175,6 +175,8 @@ pub(super) struct Cause {
     pub is_in_package: bool,
     pub origin: Option<TypeOriginRecord>,
     pub exposure: Exposure,
+    /// The program passes such objects to a function that it imports from elsewhere.
+    pub goes_to_import: bool,
     /// They do what the place does, so the fix has to cover them too.
     pub similar_places: Vec<Position>,
     /// Where the operations are, if that is another place.
@@ -707,8 +709,10 @@ fn exposure_at(place: Option<Position>, known: &KnownPlaces<'_>, names: Names<'_
 struct Handovers<'a> {
     by_type: FxHashMap<&'a [u8], Vec<Departure>>,
     types_by_field: FxHashMap<&'a [u8], Vec<&'a [u8]>>,
-    of_literals_by_field: FxHashMap<&'a [u8], Vec<Departure>>,
+    types_in_files: FxHashSet<(ModuleId, &'a [u8])>,
+    of_literals_by_field: FxHashMap<ModuleId, FxHashMap<&'a [u8], Vec<Departure>>>,
     of_arrays: FxHashMap<Position, Vec<Departure>>,
+    calls_of_imports: FxHashSet<Position>,
     calls_that_change_shapes: BTreeSet<Position>,
 }
 
@@ -743,6 +747,9 @@ impl<'a> Handovers<'a> {
                     module: handover.to.module_of_operation.unwrap_or(module),
                     offset: handover.to.operation_at,
                 };
+                if handover.to.kind == HandoverKind::Import {
+                    handovers.calls_of_imports.insert(operation);
+                }
                 let kind = match handover.to.kind {
                     _ if known.calls_on_exposed_objects.contains(&operation) => continue,
                     _ if known.calls_of_unseen_code.contains(&operation) => HandoverKind::Call,
@@ -783,7 +790,8 @@ impl<'a> Handovers<'a> {
                 departures.shared_sort_unstable();
                 departures.truncate(MAX_LISTED_USES);
                 for name in outline.fields_of_literal(start) {
-                    let with_field = handovers.of_literals_by_field.entry(word_at(name));
+                    let in_file = handovers.of_literals_by_field.entry(module).or_default();
+                    let with_field = in_file.entry(word_at(name));
                     with_field.or_default().extend(&departures);
                 }
             }
@@ -791,13 +799,17 @@ impl<'a> Handovers<'a> {
         for (module, outline) in names.outlines_of_program() {
             let word_at = |offset| names.word_at(Position { module, offset });
             for &(holder, field) in outline.fields_of_types() {
-                if handovers.by_type.contains_key(word_at(holder)) {
-                    let types = handovers.types_by_field.entry(word_at(field)).or_default();
+                let types = handovers.types_by_field.entry(word_at(field)).or_default();
+                if types.len() < 2 && !types.contains(&word_at(holder)) {
                     types.push(word_at(holder));
                 }
             }
+            let types = outline.names_of_types().iter().map(|&it| word_at(it));
+            let types = types.filter(|it| handovers.by_type.contains_key(it));
+            (handovers.types_in_files).extend(types.map(|it| (module, it)));
         }
         let by_field = handovers.of_literals_by_field.values_mut();
+        let by_field = by_field.flat_map(|it| it.values_mut());
         for departures in handovers.by_type.values_mut().chain(by_field) {
             let direct = departures.iter().filter(|it| !it.is_behind_relay);
             let direct: FxHashSet<_> = direct.map(|it| it.operation).collect();
@@ -812,11 +824,14 @@ impl<'a> Handovers<'a> {
         if !class.is_empty() {
             return Some(self.by_type.get(class)?);
         }
-        let field = names.member_at(access)?.0;
+        // Objects of any type can have a field of that name, unless the file says which ones it's about.
+        let (field, module) = (names.member_at(access)?.0, access.module);
         match self.types_by_field.get(field).map(|it| &it[..]) {
-            Some([only]) => Some(self.by_type.get(only)?),
+            Some(&[only]) if self.types_in_files.contains(&(module, only)) => {
+                Some(self.by_type.get(only)?)
+            }
             Some(_) => None,
-            None => Some(self.of_literals_by_field.get(field)?),
+            None => Some(self.of_literals_by_field.get(&module)?.get(field)?),
         }
     }
 
@@ -867,6 +882,15 @@ impl<'a> Handovers<'a> {
         });
         slow.handovers = handovers;
         Some(())
+    }
+
+    fn go_to_import(&self, slow: &SlowRecord<'_>, names: Names<'_>) -> bool {
+        let departures = slow
+            .origin
+            .zip(slow.position())
+            .and_then(|(origin, access)| self.of_objects(names.text(origin.name), access, names));
+        let mut departures = departures.unwrap_or_default().iter();
+        departures.any(|it| self.calls_of_imports.contains(&it.operation))
     }
 
     /// The engine names one of the places that have the same effect.
@@ -1449,7 +1473,7 @@ fn is_passed_to_package(cause: &Cause, names: Names<'_>) -> bool {
 fn fix_is_a_guess(cause: &Cause, names: Names<'_>) -> bool {
     use TypeOriginReason::{
         BuiltinResult, CallResult, CaughtException, ComputedName, ExposedObject, ManyShapes,
-        OutsideCaller, PropertyRead,
+        OtherBuiltin, OtherValue, OutsideCaller, PropertyRead,
     };
     let worst = cause.worst();
     let place = cause.origin.and_then(|it| place_of(&it, names));
@@ -1461,10 +1485,21 @@ fn fix_is_a_guess(cause: &Cause, names: Names<'_>) -> bool {
         Topic::Origin(ComputedName) if is_access_by_key => true,
         Topic::Origin(ManyShapes) => place.is_none(),
         Topic::Origin(ExposedObject) if cause.exposure == Exposure::Unknown => true,
+        // The program can't pass a package less than its own objects, or than what it reads.
+        Topic::Origin(ExposedObject)
+            if !worst.is_in_program()
+                || class_origin(cause, names) == Some(ModuleOrigin::Dependency) =>
+        {
+            true
+        }
+        // The package may only change objects of its own.
+        _ if is_passed_to_package(cause, names) => !cause.goes_to_import,
         // An error can have a field of that name too.
         Topic::Origin(CaughtException) if worst.is_lookup() => true,
         // These can be consequences of the other causes.
-        Topic::Origin(CallResult | OutsideCaller | PropertyRead) => worst.has_other_causes(),
+        Topic::Origin(CallResult | OtherBuiltin | OtherValue | OutsideCaller | PropertyRead) => {
+            worst.has_other_causes()
+        }
         Topic::Origin(BuiltinResult) if cause.origin.iter().any(is_result_of_method) => {
             worst.has_other_causes()
         }
@@ -1572,6 +1607,7 @@ fn cause_of(
         is_in_package: place.is_some_and(|place| is_package(place.module)),
         origin: first.origin,
         exposure: first.exposure(known, names),
+        goes_to_import: handovers.go_to_import(first, names),
         similar_places: (handovers.places_like(first, known, names)).unwrap_or_default(),
         uses: Vec::new(),
         affected: Vec::with_capacity(group.len()),

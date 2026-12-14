@@ -927,7 +927,6 @@ impl<'a, 'log> Parser<'a, 'log> {
     ) -> Result<crate::Result<'a>, Error> {
         let mut options = core::mem::replace(options, options.clone_for_lazy_export());
         options.reassigns_annotated_function = true;
-        options.suppress_warnings_about_weird_code = true;
         Self::init(options, log, source, define, bump)?.parse_with(host, None)
     }
 
@@ -949,6 +948,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let p = &mut P::<TS>::init(bump, source, define, lexer, options);
         p.host = host;
+        let log_at_start = p.log_position();
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);
@@ -1332,6 +1332,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             .any(|it| p.symbols[it.inner_index() as usize].has_been_assigned_to())
             && p.infers_pure_calls()
         {
+            p.restore_log(log_at_start);
             let (host, log) = (p.host.take(), p.log());
             return Self::parse_again_keeping_calls(
                 &mut p.options,

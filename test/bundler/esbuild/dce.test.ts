@@ -1,4 +1,5 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { tempDir } from "harness";
 import { type BundlerTestInput, dedent, itBundled } from "../expectBundled";
 
 // Tests ported from:
@@ -3977,6 +3978,30 @@ describe("bundler", () => {
       run: { stdout: "1\n2" },
     });
   }
+  itBundled("dce/NoSideEffectsCommentOnReassignedFunctionWithRemappedMacro", {
+    backend: "cli",
+    files: {
+      "/entry.js": /* js */ `
+        /* @__NO_SIDE_EFFECTS__ */ function f() {}
+        import { next } from "pkg";
+        f = console.log;
+        f(next());
+      `,
+      "/counter.js": `let n = 0; export const next = () => ++n;`,
+      "/bunfig.toml": `[macros]\npkg = { next = "./counter.js" }`,
+    },
+    minifySyntax: true,
+    run: { stdout: "1" },
+  });
+  test("a file that reassigns a @__NO_SIDE_EFFECTS__ function warns once", async () => {
+    using dir = tempDir("dce-reassigned", {
+      "entry.js": `/* @__NO_SIDE_EFFECTS__ */ function f() {} f = g; f(import.meta.glob(pattern));`,
+    });
+    const { logs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], minify: true });
+    expect(logs.map(log => log.message)).toEqual([
+      "Expected a glob pattern to be a string literal, but got identifier",
+    ]);
+  });
   // Such a file is parsed twice.
   itBundled("dce/NoSideEffectsCommentOnReassignedFunctionWithGlobAlias", {
     files: {

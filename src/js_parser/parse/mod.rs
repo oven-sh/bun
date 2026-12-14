@@ -170,8 +170,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // "eval" can assign to it, and parsing again would run a macro twice.
                     let has =
                         |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
-                    self.options.reassigns_annotated_function =
-                        has(b"eval(") || has(b"\"macro") || has(b"'macro");
+                    self.options.reassigns_annotated_function = has(b"eval(")
+                        || has(b"\"macro")
+                        || has(b"'macro")
+                        || (self.options.macro_remap)
+                            .is_some_and(|remap| remap.keys().iter().any(|path| has(path)));
                 }
                 if let Some(name) = s.func.name
                     && !self.options.reassigns_annotated_function

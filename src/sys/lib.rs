@@ -3176,6 +3176,7 @@ mod posix_impl {
             let flags = fcntl(fd, Fcntl::GetFd, 0).ok()?;
             set_close_on_exec(fd).ok().map(|()| (fd, flags))
         });
+        let restore_stderr = clear_close_on_exec(Fd::stderr()).unwrap_or(false);
         let (actions, attributes) = (core::ptr::null(), core::ptr::null());
         let environment = bun_core::c_environ().cast();
         // SAFETY: caller contract, and `environment` is the process's own.
@@ -3190,9 +3191,22 @@ mod posix_impl {
             )
         };
         // The process may yet reload itself.
+        if restore_stderr {
+            let _ = set_close_on_exec(Fd::stderr());
+        }
         for (fd, flags) in old_flags.into_iter().flatten() {
             let _ = fcntl(fd, Fcntl::SetFd, flags);
         }
+    }
+
+    /// Clear CLOEXEC and return whether it was previously set.
+    pub fn clear_close_on_exec(fd: Fd) -> Maybe<bool> {
+        let flags = fcntl(fd, Fcntl::GetFd, 0)?;
+        let was_set = flags & libc::FD_CLOEXEC as isize != 0;
+        if was_set {
+            fcntl(fd, Fcntl::SetFd, flags & !(libc::FD_CLOEXEC as isize))?;
+        }
+        Ok(was_set)
     }
 
     /// `socketpair_impl(.., for_shell = false)`.

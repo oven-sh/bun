@@ -644,6 +644,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
+            p.called_binary = tag.expr.data.e_binary();
             p.visit_callee(&mut tag.expr, UsedAs::TemplateTag);
         }
 
@@ -1526,7 +1527,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // "(1 ? fn : 2)()" => "fn()"
             // "(1 ? this.fn : 2)" => "this.fn"
             // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
-            if used_as == UsedAs::CallTarget && e_.yes.has_value_for_this_in_call() {
+            if used_as.is_callee() && e_.yes.has_value_for_this_in_call() {
                 *e = p
                     .new_expr(E::Number::new(0.0), e_.test.loc)
                     .join_with_comma(e_.yes);
@@ -1553,7 +1554,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // "(1 ? fn : 2)()" => "fn()"
             // "(1 ? this.fn : 2)" => "this.fn"
             // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
-            if used_as == UsedAs::CallTarget && e_.no.has_value_for_this_in_call() {
+            if used_as.is_callee() && e_.no.has_value_for_this_in_call() {
                 *e = p
                     .new_expr(E::Number::new(0.0), e_.test.loc)
                     .join_with_comma(e_.no);
@@ -1586,6 +1587,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Data::EBinary(e2) => {
                     if used_as.is_assigned() && e2.op == Op::BinAssign {
                         let was_anonymous_named_expr = e2.right.is_anonymous_named();
+                        let was_function_or_class = e2.right.is_function_or_class();
                         // Propagate name for anonymous decorated class expressions
                         if was_anonymous_named_expr
                             && matches!(e2.right.data, Data::EClass(..))
@@ -1624,7 +1626,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             e2.right = p.maybe_keep_expr_symbol_name(
                                 e2.right,
                                 name,
-                                was_anonymous_named_expr,
+                                was_function_or_class,
                             );
                         }
                     } else {
@@ -1729,12 +1731,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         None
                     };
                 }
+                let was_function_or_class = value.is_function_or_class();
                 p.visit_expr_as(value, used_as.of_item());
                 p.decorator_class_name = None;
+                if property.kind == G::PropertyKind::Normal
+                    && !property.flags.contains(Flags::Property::IsMethod)
+                    && !used_as.is_assigned()
+                {
+                    let name = js_ast::ClauseItem::DEFAULT_ALIAS;
+                    *value = p.maybe_keep_expr_symbol_name(*value, name, was_function_or_class);
+                }
             }
 
             if property.initializer.is_some() {
                 let was_anonymous_named_expr = property.initializer.unwrap().is_anonymous_named();
+                let was_function_or_class = property.initializer.unwrap().is_function_or_class();
                 if was_anonymous_named_expr
                     && matches!(property.initializer.unwrap().data, Data::EClass(..))
                     && property
@@ -1773,7 +1784,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         property.initializer = Some(p.maybe_keep_expr_symbol_name(
                             property.initializer.expect("unreachable"),
                             name,
-                            was_anonymous_named_expr,
+                            was_function_or_class,
                         ));
                     }
                 }

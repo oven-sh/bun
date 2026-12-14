@@ -50,6 +50,13 @@ impl Expr {
         }
     }
 
+    pub fn is_function_or_class(&self) -> bool {
+        matches!(
+            self.data,
+            Data::EArrow(_) | Data::EFunction(_) | Data::EClass(_)
+        )
+    }
+
     pub fn can_be_inlined_from_property_access(&self) -> bool {
         match self.data {
             // if the array has a spread we must keep it

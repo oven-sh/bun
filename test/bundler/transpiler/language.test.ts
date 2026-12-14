@@ -1,0 +1,173 @@
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+const programs: Record<string, { code: string; output: string; file?: string; runs?: string[] }> = {
+  "a function in a block of sloppy code": {
+    code: `
+      console.log(typeof inBlock, typeof inIf, typeof inSwitch);
+      { function inBlock() {} }
+      if (true) function inIf() {}
+      switch (2) { case 1: function inSwitch() {} case 2: console.log(typeof inSwitch); }
+      console.log(typeof inBlock, typeof inIf);
+      (function () {
+        { function nested() { return 1; } nested = 2; }
+        console.log(typeof nested);
+      })();`,
+    output: "undefined undefined undefined\nfunction\nfunction function\nfunction",
+  },
+  "a function in a block below a catch parameter of its name": {
+    code: `
+      function test() {
+        try { throw 1; } catch (f) { { function f() { return 2; } } console.log(f); }
+        console.log(f());
+      }
+      test();`,
+    output: "1\n2",
+  },
+  "a function in a block of strict code": {
+    code: `
+      "use strict";
+      { function inBlock() {} }
+      switch (2) { case 1: function inSwitch() { return 1; } case 2: console.log(typeof inSwitch, inSwitch()); }
+      console.log(typeof inBlock, typeof inSwitch);`,
+    output: "function 1\nundefined undefined",
+  },
+  "a function that gets no name": {
+    code: `
+      var a = (0, function () {}), { b = (0, () => {}) } = {}, c, d = { e: (0, class {}) }, f = true ? (0, () => {}) : 1, g;
+      c = (0, () => {});
+      g ??= (0, () => {});
+      class K { x = (0, () => {}); static y = (0, () => {}); }
+      let [h = (0, () => {})] = [];
+      let i; [i = (0, () => {})] = [];
+      let j; ({ j = (0, () => {}) } = {});
+      for (var k = (0, () => {}); false; );
+      console.log(JSON.stringify([a, b, c, d.e, f, g, new K().x, K.y, h, i, j, k].map(it => it.name)));`,
+    output: JSON.stringify(Array(12).fill("")),
+  },
+  "a function that has the name of its property": {
+    code: `const x = { property: () => {} }.property; console.log(x.name);`,
+    output: "property",
+    runs: ["run"],
+  },
+  "a template tag that is the last of a list": {
+    code: `
+      "use strict";
+      const o = { f() { return this === o; } };
+      console.log((0, o.f)\`\`, (true ? o.f : 0)\`\`, (null ?? o.f)\`\`, (false || o.f)\`\`, (true && o.f)\`\`, o.f\`\`);`,
+    output: "false false false false false true",
+  },
+  "the length of a constant string": {
+    code: `
+      "use strict";
+      const errors = [() => delete "abc".length, () => ("abc".length = 1), () => ("abc".length += 1), () => "abc".length++].map(f => {
+        try { f(); return "none"; } catch (e) { return e.name; }
+      });
+      console.log("abc".length, errors.join());`,
+    output: "3 TypeError,TypeError,TypeError,TypeError",
+  },
+  "return undefined in an async generator": {
+    code: `
+      const log = [];
+      const generators = [
+        async function* () { return undefined; },
+        async function* () { return void 0; },
+        async function* () { return; },
+      ];
+      generators.forEach((g, i) => g().next().then(() => log.push(i)));
+      Promise.resolve().then(() => log.push("first")).then(() => log.push("second")).then(() => {}).then(() => console.log(log.join()));`,
+    output: "2,first,0,1,second",
+  },
+  "this before super()": {
+    code: `
+      class A { constructor() { this; } }
+      class B extends A { constructor() { this; super(); } }
+      class C extends A { constructor() { super(); this; } }
+      console.log([A, B, C].map(K => { try { new K(); return "none"; } catch (e) { return e.name; } }).join());`,
+    output: "none,ReferenceError,none",
+  },
+  "Symbol.for of an object that throws": {
+    code: `
+      const key = { toString() { throw new Error("thrown"); } };
+      try { Symbol.for(key); console.log("none"); } catch (e) { console.log(e.message); }`,
+    output: "thrown",
+  },
+  "eval and arguments as variables": {
+    code: `
+      function f() { arguments = 1; arguments++; [arguments] = [arguments + 1]; return arguments; }
+      console.log(f());`,
+    output: "3",
+    runs: ["run", "--format=cjs"],
+  },
+  "two parameters of one name": {
+    code: `function f(a, b, a) { return a; } console.log(f(1, 2, 3));`,
+    output: "3",
+    runs: ["run", "--format=cjs"],
+  },
+  "await as a name": {
+    file: "entry.cjs",
+    code: `var await = 1; function f() { return await; } console.log(await, f(), [await].length, { await }.await); await = 2; console.log(await);`,
+    output: "1 1 1 1\n2",
+    runs: ["run"],
+  },
+  "await called as a function": {
+    file: "entry.cjs",
+    code: `function await(x) { return x + 1; } console.log(await(1), [await(2)].length);`,
+    output: "2 1",
+    runs: ["run"],
+  },
+  "await in the field of a class in an async function": {
+    file: "entry.cjs",
+    code: `var await = 1; async function f() { return class { x = await; }; } f().then(C => console.log(new C().x));`,
+    output: "1",
+    runs: ["run"],
+  },
+  "a labeled function that is declared again": {
+    code: `{ function f() { return 1; } label: function f() { return 2; } console.log(f()); } console.log(f());`,
+    output: "2\n2",
+  },
+  "a backslash before a letter that is not ASCII": {
+    code: `console.log(JSON.stringify((x => [x[0], x.raw[0]])\`\\é\\\\é\\\u2028\`));`,
+    output: JSON.stringify(["é\\é", "\\é\\\\é\\\u2028"]),
+  },
+  "for await (async of x)": {
+    code: `let async; (async () => { for await (async of [7]); console.log(async); })();`,
+    output: "7",
+  },
+  "keys that are BigInts": {
+    code: `class A { 1n = "a"; static 2n = "b"; 3n() { return "c"; } } console.log(new A()[1], A[2], new A()[3]());`,
+    output: "a b c",
+  },
+  "names with letters of Unicode 17": {
+    code: "var \u088f = 1, _\u30fb = 2; console.log(\u088f, _\u30fb);",
+    output: "1 2",
+  },
+  "the name of an anonymous default export": {
+    file: "entry.mjs",
+    code: `import it from "./entry.mjs"; console.log(it(), it.name); export default function () { return 1; }`,
+    output: "1 default",
+    runs: ["run"],
+  },
+};
+
+describe.concurrent.each(Object.entries(programs))("%s", (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"] }) => {
+  test.each(runs)("%s", async mode => {
+    using dir = tempDir("language", { [file]: code });
+    async function run(...args: string[]) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr, exitCode };
+    }
+    if (mode !== "run") {
+      const built = await run("build", "--target=bun", mode, file, "--outfile=built.js");
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    }
+    expect(await run("run", mode === "run" ? file : "built.js")).toEqual({ stdout: output, stderr: "", exitCode: 0 });
+  });
+});

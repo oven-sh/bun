@@ -3142,12 +3142,24 @@ pub(crate) mod __gated_printer {
                         }
                     }
                     _ => {
+                        let mut is_line_continuation = false;
                         if is_ascii {
-                            self.print(&bytes[ascii_start..(cursor.i as usize)]);
+                            let mut ascii = &bytes[ascii_start..(cursor.i as usize)];
+                            let backslashes = ascii
+                                .iter()
+                                .rev()
+                                .take_while(|&&byte| byte == b'\\')
+                                .count();
+                            if backslashes % 2 == 1 {
+                                ascii = &ascii[..ascii.len() - 1];
+                                is_line_continuation = matches!(cursor.c, 0x2028 | 0x2029);
+                            }
+                            self.print(ascii);
                             is_ascii = false;
                         }
 
                         match cursor.c as u32 {
+                            _ if is_line_continuation => {}
                             c @ 0..=0xFFFF => self.print(&bmp_escape(c)[..]),
                             _ => {
                                 self.print(b"\\u{");

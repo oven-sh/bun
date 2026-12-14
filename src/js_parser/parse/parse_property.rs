@@ -348,6 +348,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 p.lexer.token,
                                 T::TOpenBracket
                                     | T::TNumericLiteral
+                                    | T::TBigIntegerLiteral
                                     | T::TStringLiteral
                                     | T::TPrivateIdentifier
                             )
@@ -561,8 +562,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && js_lexer::keyword(name).is_none();
 
                     if is_shorthand_property {
-                        if (p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                            && name == b"await")
+                        if (p.is_await_reserved() && name == b"await")
                             || (p.fn_or_arrow_data_parse.allow_yield != AwaitOrYield::AllowIdent
                                 && name == b"yield")
                         {
@@ -700,8 +700,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let old_allow_super_property = p.fn_or_arrow_data_parse.allow_super_property;
                     p.fn_or_arrow_data_parse.is_this_disallowed = false;
                     p.fn_or_arrow_data_parse.allow_super_property = true;
+                    let old_is_field_initializer = core::mem::replace(
+                        &mut p.fn_or_arrow_data_parse.is_field_initializer,
+                        true,
+                    );
 
                     initializer = Some(p.parse_expr(Level::Comma)?);
+
+                    p.fn_or_arrow_data_parse.is_field_initializer = old_is_field_initializer;
 
                     p.fn_or_arrow_data_parse.is_this_disallowed = old_is_this_disallowed;
                     p.fn_or_arrow_data_parse.allow_super_property = old_allow_super_property;

@@ -20,6 +20,7 @@ use crate::defines::{Define, DefineData};
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
+use crate::parser::prefill;
 use crate::renamer;
 use crate::{
     ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
@@ -519,6 +520,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) stmt_expr_value: js_ast::ExprData,
     /// The target of the call that was entered last, if it is a binary expression.
     pub(crate) called_binary: Option<js_ast::StoreRef<E::Binary>>,
+    pub(crate) derived_constructor: Option<bun_ast::Loc>,
+    pub(crate) has_await_binding: bool,
     pub(crate) loop_body: js_ast::StmtData,
     pub(crate) is_control_flow_dead: bool,
     /// Visiting an export that `replace_exports` deletes. Its uses are not counted (the code is
@@ -3345,7 +3348,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.runtime_imports.put(b"__require", ref_);
     }
 
-    fn will_use_renamer(&self) -> bool {
+    pub(crate) fn will_use_renamer(&self) -> bool {
         self.options.bundle || self.options.features.minify_identifiers
     }
 
@@ -3555,8 +3558,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             // If this is a catch identifier, silently merge the existing symbol
                             // into this symbol but continue hoisting past this catch scope
-                            self.symbols[existing_idx].link.set(value.ref_);
-                            *members.get_or_put_hashed(hash.unwrap(), name).value_ptr = value;
+                            if !is_sloppy_mode_block_level_fn_stmt {
+                                self.symbols[existing_idx].link.set(value.ref_);
+                                *members.get_or_put_hashed(hash.unwrap(), name).value_ptr = value;
+                            }
                         }
 
                         if scope_kind.stops_hoisting() {
@@ -4657,6 +4662,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.current_scope.strict_mode != js_ast::StrictModeKind::SloppyMode
     }
 
+    pub(crate) fn is_await_reserved(&self) -> bool {
+        let data = &self.fn_or_arrow_data_parse;
+        data.allow_await != crate::AwaitOrYield::AllowIdent
+            && (self.is_strict_mode_output_format()
+                || !(data.is_field_initializer || data.is_top_level && !self.is_strict_mode()))
+    }
+
+    pub(crate) fn is_await_before_operand(&self, token: js_lexer::T) -> bool {
+        self.is_await_reserved()
+            || crate::parse::parse_prefix::can_start_operand(token)
+                && !(self.has_await_binding && self.fn_or_arrow_data_parse.is_top_level)
+    }
+
+    pub(crate) fn record_await_binding(&mut self, name: &[u8]) {
+        if name == b"await" && self.fn_or_arrow_data_parse.is_top_level {
+            self.has_await_binding = true;
+        }
+    }
+
     #[inline]
     pub(crate) fn is_strict_mode_output_format(&self) -> bool {
         self.options.bundle && self.options.output_format.is_esm()
@@ -5675,10 +5699,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         expr: Expr,
         original_name: &'a [u8],
-        was_anonymous_named_expr: bool,
+        was_function_or_class: bool,
     ) -> Expr {
-        if was_anonymous_named_expr {
+        if was_function_or_class {
             self.keep_expr_symbol_name(expr, original_name)
+        } else if expr.is_anonymous_named() {
+            Expr {
+                loc: expr.loc,
+                data: prefill::data::ZERO,
+            }
+            .join_with_comma(expr)
         } else {
             expr
         }
@@ -5729,6 +5759,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &expr.data {
             js_ast::ExprData::EIdentifier(ident) => {
                 !is_eval_or_arguments(self.load_name_from_ref(ident.ref_))
+                    || !(self.is_strict_mode() || self.is_strict_mode_output_format())
             }
             js_ast::ExprData::EDot(e) => e.optional_chain.is_none(),
             js_ast::ExprData::EIndex(e) => e.optional_chain.is_none(),
@@ -5903,11 +5934,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             | js_ast::ExprData::ENumber(_)
             | js_ast::ExprData::EBigInt(_)
             | js_ast::ExprData::EString(_)
-            | js_ast::ExprData::EThis(_)
             | js_ast::ExprData::ERegExp(_)
             | js_ast::ExprData::EFunction(_)
             | js_ast::ExprData::EArrow(_)
             | js_ast::ExprData::EImportMeta(_) => return true,
+
+            js_ast::ExprData::EThis(_) => {
+                return !self.fn_only_data_visit.is_this_possibly_uninitialized;
+            }
 
             js_ast::ExprData::EInlinedEnum(e) => {
                 return self.expr_can_be_removed_if_unused_without_dce_check(&e.value);
@@ -6012,11 +6046,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // can be removed. The annotation causes us to ignore the target.
                 if ex.can_be_unwrapped_if_unused != js_ast::CanBeUnwrapped::Never {
                     for arg in ex.args.slice() {
-                        if !(self.expr_can_be_removed_if_unused_without_dce_check(arg)
-                            || (ex.can_be_unwrapped_if_unused
-                                == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
-                                && arg.data.is_safe_to_string()))
+                        let can_be_removed = if ex.can_be_unwrapped_if_unused
+                            == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
                         {
+                            arg.data.is_safe_to_string()
+                        } else {
+                            self.expr_can_be_removed_if_unused_without_dce_check(arg)
+                        };
+                        if !can_be_removed {
                             return false;
                         }
                     }
@@ -6028,11 +6065,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // can be removed. The annotation causes us to ignore the target.
                 if ex.can_be_unwrapped_if_unused != js_ast::CanBeUnwrapped::Never {
                     for arg in ex.args.slice() {
-                        if !(self.expr_can_be_removed_if_unused_without_dce_check(arg)
-                            || (ex.can_be_unwrapped_if_unused
-                                == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
-                                && arg.data.is_safe_to_string()))
+                        let can_be_removed = if ex.can_be_unwrapped_if_unused
+                            == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
                         {
+                            arg.data.is_safe_to_string()
+                        } else {
+                            self.expr_can_be_removed_if_unused_without_dce_check(arg)
+                        };
+                        if !can_be_removed {
                             return false;
                         }
                     }
@@ -9262,6 +9302,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_in: true,
 
             called_binary: None,
+            derived_constructor: None,
+            has_await_binding: false,
             stmt_expr_value: null_expr_data(),
             loop_body: null_stmt_data(),
             define,

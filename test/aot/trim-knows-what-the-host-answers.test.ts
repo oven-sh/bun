@@ -20,6 +20,9 @@ test.concurrent.each([
   ["process.stdout", `process.stdout.write("x\\n");`, [anyClass, buffers]],
   ["process.stdin", `console.log(process.stdin.isTTY);`, [anyClass, buffers]],
   [`import("bun")`, `const { version } = await import("bun");\nconsole.log(typeof version);`, [anyClass, printer]],
+  [`import("node:fs")`, `const { readFileSync } = await import("node:fs");\nconsole.log(readFileSync("x", "utf8"));`, [anyClass, printer]],
+  [`import("node:fs") that is held`, `const load = async () => await import("node:fs");\nlet fs;\nconsole.log((fs ??= await load()).readFileSync("x", "utf8"));`, [anyClass, printer]],
+  ["the namespace of node:fs", `import * as fs from "node:fs";\nclass Reader { constructor(files) { this.files = files; } }\nconsole.log(new Reader(process.argv[2] ? null : fs).files.readFileSync("x", "utf8"));`, [anyClass, printer]],
   [`import("bun") that is held`, `const bun = await import("bun");\nconsole.log(typeof bun.version);`, [anyClass, printer]],
 ])("%s keeps nothing that it does not need", async (_, program, unused) => {
   using dir = tempDir("aot-what-the-host-answers", { "program.mjs": program });
@@ -97,6 +100,39 @@ process.stdout.on("drain", () => {});
 const { stdout } = process;
 console.log(stdout.fd, String(stdout), Object.prototype.toString.call(process.stdin));
 console.log(require("node:util").inspect(stdout).split("\\n")[0], require("node:util").inspect(process.stdin).split("\\n")[0]);
+`,
+  "import() of a library module": `
+import * as path from "node:path";
+const order = [];
+Promise.resolve().then(() => order.push("job")).then(() => order.push("job")).then(() => order.push("job"));
+const { readFileSync, default: files, nothing } = await import("node:fs");
+order.push("import");
+const again = await import("node:fs");
+console.log(order, readFileSync === files.readFileSync, nothing, again.default === files, again === await import("node:fs"));
+const lazy = { path: null, get() { return (this.path ??= path); } };
+const held = lazy.get();
+console.log(held.join("a", "b"), held.default.join("a", "b"), held.then, held.__esModule, held.nothing, held.sep, held === path, path === await import("node:path"));
+console.log(held[process.argv[2] ?? "basename"]("/a/b"), Object.keys(held).length === Object.keys(path).length, "join" in held, Object.prototype.toString.call(held));
+try { held.join = 1; } catch (error) { console.log(error.constructor.name); }
+try { await import(process.argv[2] ?? "node:nothing"); } catch (error) { console.log(error.code); }
+const events = await import("node:events");
+console.log(events.default === events.EventEmitter, new events.default() instanceof events.EventEmitter, events.once === events.default.once, { ...held }.sep);
+files.existsSync = () => "patched";
+console.log(again.existsSync("/"), files.existsSync("/"), (await import("node:fs")).default.existsSync("/"));
+`,
+  "objects of the host out of async functions": `
+const find = async () => Bun;
+const bun = await find();
+console.log(typeof bun.version, bun === Bun, typeof (await find()).file);
+Bun.then = function (resolve) { resolve(this === Bun ? "thenable" : "other"); };
+console.log(await find());
+delete Bun.then;
+console.log(await find() === Bun);
+`,
+  "a key that nobody knows on an object of the host": `
+const find = async () => Bun;
+Bun[process.argv[2] ?? "then"] = resolve => resolve("thenable");
+console.log(await find());
 `,
   "import() of bun": `
 const order = [];

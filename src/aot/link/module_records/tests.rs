@@ -551,6 +551,28 @@ fn awaited_import_call_of_replaced_namespace_makes_no_promise() {
 }
 
 #[test]
+fn awaited_import_call_of_library_module_names_its_namespace() {
+    let print = |awaited: &str| {
+        let main = format!("export const loaded = await {awaited};\n");
+        let program = link_program(&[("main.js", main.as_str())]);
+        print_functions_of(&program, module_named(&program, "main.js"))
+    };
+    for awaited in ["import('node:buffer')", "import('node:' + 'buffer')"] {
+        let printed = print(awaited);
+        assert!(printed.contains(" = ImportModule "), "{printed}");
+        assert!(printed.contains(" = ModuleNamespace "), "{printed}");
+    }
+    for awaited in [
+        "import('node:buffer').then(it => it)",
+        "import('node:buffer', {})",
+        "[import('node:buffer')]",
+    ] {
+        let printed = print(awaited);
+        assert!(!printed.contains(" = ModuleNamespace "), "{printed}");
+    }
+}
+
+#[test]
 fn external_record_has_kind_and_referrer() {
     let kinds = [
         (PLUGIN_URL, generated::ExternalKind::UncompiledCode),

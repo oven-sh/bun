@@ -166,6 +166,7 @@ const followed = [
   "named on what a function returns",
   "named on what a function returns that looks for Bun first",
   "named on what a function returns that a list calls",
+  "named on what an async function returns",
 ];
 
 const members = Reflect.ownKeys(Bun).filter(

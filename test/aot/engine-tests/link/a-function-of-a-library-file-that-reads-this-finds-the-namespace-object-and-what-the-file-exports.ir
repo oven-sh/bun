@@ -1,10 +1,10 @@
 # import * as path from "node:path";  path.join("a");   where join is  function join(a) { return this.basename; }
-# The object arrives as `this`, and here the function looks into it.
+# The object arrives as `this`, and here the function reads a name off it.
 # LIBRARY: own
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: link fields variables functions modules mechanisms=all
-# CHECK-NOT: function f2 unreached
-# CHECK-NOT: module m1 value-stays-with-compiled-code
+# CHECK-NOT: function f3 unreached
+# CHECK: module m1 value-stays-with-compiled-code
 
 layout L0 module=m1 fields=[{key="basename" declared={type=anything} flags=[IsRequired]}, {key="join" declared={type=anything} flags=[IsRequired]}]
 variable g0 name="join" module=m1 declared={type=anything}

@@ -1,11 +1,11 @@
-# import * as path from "node:path";  const lib = path;  lib.basename;
-# The layout of that namespace object lists no name: the object holds every key of the record, and Link knows none of them. Whoever reads a name off it may find any function of the file.
+# import * as path from "node:path";  const lib = path;  lib.basename("a");
+# A call under a name through that object enters the function under the name, and no other.
 # LIBRARY: own
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: link fields variables functions modules mechanisms=all
 # CHECK-NOT: function f2 unreached
-# CHECK-NOT: function f3 callers-known
-# CHECK-NOT: module m1 value-stays-with-compiled-code
+# CHECK: function f3 unreached
+# CHECK: module m1 value-stays-with-compiled-code
 
 layout L0 module=m1 fields=[{key="basename" declared={type=anything} flags=[IsRequired]}, {key="join" declared={type=anything} flags=[IsRequired]}]
 variable g0 name="join" module=m1 declared={type=anything}
@@ -17,8 +17,10 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v0 = GetModuleVariable variable=g0
     v1 = ModuleNamespace module=m1
     v2 = PropGet v1 key="basename"
-    v3 = Undefined
-    Return v3
+    v3 = String string="a"
+    v4 = Call v2, v1, v3 calleeKey="basename" calleeName="lib.basename"
+    v5 = Undefined
+    Return v5
 }
 function f1 module=m1 kind=Module role=Library thisType={type=anything} results=[{type=anything}] {
   b0():

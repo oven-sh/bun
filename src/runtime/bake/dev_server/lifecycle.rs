@@ -559,9 +559,6 @@ impl DevServer {
             &mut self.server_transpiler.resolver,
             router::InsertionContext::wrap(&mut self.graphs),
         )?;
-
-        self.graphs.server.ensure_stale_bit_capacity(true)?;
-        self.graphs.client.ensure_stale_bit_capacity(true)?;
         Ok(())
     }
 

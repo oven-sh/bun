@@ -632,9 +632,6 @@ fn finalize_bundle_inner(
     }
     dev.index_failures()?;
 
-    dev.graphs.client.ensure_stale_bit_capacity(false)?;
-    dev.graphs.server.ensure_stale_bit_capacity(false)?;
-
     dev.generation = dev.generation.wrapping_add(1);
     if Environment::ENABLE_LOGS {
         debug_log!(

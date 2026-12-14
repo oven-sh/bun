@@ -766,15 +766,16 @@ impl Arena {
         if due == 0 {
             return;
         }
-        if STRETCHES.get() >= os::max_stretches() {
-            return LEFT_MAPPED.set(true);
-        }
         let taken = due & !group.used.fetch_or(due, SeqCst);
         {
             let _guard = MAP_LOCK.lock();
             for run in bits::runs(bits::whole_groups(taken & idle(), GRANULE)) {
                 let (first, size) = (index * 64 + run.start, run.len() * SLICE);
                 let stretches = self.count_stretches(first, run.len());
+                if stretches > STRETCHES.get().max(os::max_stretches()) {
+                    LEFT_MAPPED.set(true);
+                    continue;
+                }
                 // SAFETY: the slices are in the arena, and only the caller can hand them out.
                 if !unsafe { os::unmap(self.start + first * SLICE, size) } {
                     LEFT_MAPPED.set(true);
@@ -1116,10 +1117,12 @@ pub(crate) fn purge(everything: bool) {
     for arena in all().filter(|arena| !arena.is_pinned) {
         arena.purge(everything, granule / SLICE);
     }
-    if LEFT_MAPPED.get() && STRETCHES.get() < os::max_stretches() {
+    if LEFT_MAPPED.get() {
         LEFT_MAPPED.set(false);
         for arena in all().filter(|arena| arena.sparse_in.is_some()) {
-            for group in 0..arena.groups.len() {
+            // Up and down: where no stretch may be split, one shrinks only from its ends.
+            let groups = 0..arena.groups.len();
+            for group in groups.clone().chain(groups.rev()) {
                 drop(GROW_LOCK.lock());
                 let _guard = PURGE_LOCK.lock();
                 arena.unmap_idle(group);

@@ -109,6 +109,20 @@ fn limit_address_space(bytes: usize) {
     unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
 }
 
+/// Returns the limit that there was.
+fn limit_open_files(count: libc::rlim_t) -> libc::rlim_t {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer outlives the call.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    let before = core::mem::replace(&mut limit.rlim_cur, count);
+    // SAFETY: the pointer outlives the call.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+    before
+}
+
 fn mapped_bytes() -> usize {
     let text = std::fs::read_to_string("/proc/self/statm").unwrap();
     let pages: usize = text.split(' ').next().unwrap().parse().unwrap();
@@ -488,12 +502,7 @@ fn a_full_domain_leaves_room_for_the_others() {
             let left = in_child(|| {
                 limit_address_space(mapped_bytes() + gib * GIB);
                 if !can_read_proc {
-                    let none = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    // SAFETY: the pointer outlives the call.
-                    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const none) };
+                    limit_open_files(0);
                     assert!(std::fs::File::open("/proc/self/statm").is_err());
                 }
                 let buffers = mi_heap_new_in_domain(full).unwrap();
@@ -726,6 +735,44 @@ fn holes_do_not_use_up_the_mappings_that_the_system_allows() {
             let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").unwrap();
             let limit: usize = limit.trim().parse().unwrap();
             assert!(is_usable && count < limit / 2, "{count} of {limit}");
+        },
+    );
+}
+
+#[test]
+fn with_all_the_holes_allowed_what_needs_no_other_is_unmapped() {
+    alone(
+        "with_all_the_holes_allowed_what_needs_no_other_is_unmapped",
+        || {
+            // An allocator that cannot read `vm.max_map_count` takes 65,530, whatever this machine has.
+            let files = limit_open_files(0);
+            let heap = mi_heap_new_in_domain(OF_HOLES).unwrap();
+            let allocate = |_| {
+                let block = mi_heap_malloc(heap, 600 * KIB);
+                assert!(!block.is_null());
+                // SAFETY: the block is live.
+                unsafe { block.write_bytes(1, 1) };
+                block
+            };
+            let mut blocks: Vec<_> = (0..50_000).map(allocate).collect();
+            limit_open_files(files);
+            blocks.sort_unstable();
+            let (scattered, last) = blocks.split_at(49_000);
+            let mapped_without = |blocks: &[*mut c_void], step| {
+                blocks.iter().copied().step_by(step).for_each(free);
+                mi_heap_collect(heap, true);
+                bytes_in(OF_HOLES) / MIB
+            };
+            let with_holes = mapped_without(scattered, 2);
+            let stretches = mappings_in(OF_HOLES).len();
+            assert!(stretches.abs_diff(65_530 / 4) < 100, "{stretches}");
+            // These have a live block below them, so their stretch can only shrink from its end.
+            let without_last = mapped_without(last, 1);
+            let without_any = mapped_without(&scattered[1..], 2);
+            assert!(
+                without_last + 550 < with_holes && without_any < 16,
+                "{with_holes}, {without_last}, {without_any} MiB"
+            );
         },
     );
 }

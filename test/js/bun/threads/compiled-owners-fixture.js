@@ -46,6 +46,23 @@ function intrude(rounds, make, step, visits, check) {
   );
   if (box.failure) throw box.failure;
 }
+// The visits are far enough apart for the maker to go on without locks. On one core, each stops it at an arbitrary instruction.
+function interrupt(work, visit, check) {
+  for (let round = 0; round < 20; round++) {
+    const word = new Int32Array(new SharedArrayBuffer(256));
+    const box = { object: undefined };
+    const publish = object => {
+      box.object = object;
+      Atomics.store(word, 0, 1);
+    };
+    const maker = new Thread(() => work(publish, () => Atomics.load(word, 32)));
+    do Atomics.wait(word, 32, 0, 6);
+    while (!Atomics.load(word, 0));
+    const result = visit(box.object);
+    Atomics.store(word, 32, 1);
+    check(maker.join(), result);
+  }
+}
 const times = (count, fn) => object => {
   for (let i = 0; i < count; i++) fn(object, i);
 };
@@ -350,6 +367,74 @@ const cases = {
     };
     together(work, work, work);
     for (const x of list) same(x, passes);
+  },
+  spreadKeepsPushOfOther() {
+    interrupt(
+      (publish, isVisited) => {
+        const row = Array.from({ length: 64 }, (_, i) => i + 0.5);
+        const list = [null];
+        publish(list);
+        let hasSeenPush = false;
+        for (let isLast = false; !isLast; list.length = 1) {
+          isLast = isVisited();
+          list.push(...row);
+          hasSeenPush ||= list.length === 66;
+        }
+        return hasSeenPush;
+      },
+      list => list.push("text"),
+      (hasSeenPush, length) => same(hasSeenPush || length === 66, true),
+    );
+  },
+  concatSeesNoHalfClearedList() {
+    for (const clearsFirst of [true, false]) {
+      interrupt(
+        (publish, isVisited) => {
+          const [first, second] = [0, 1].map(() => Array.from({ length: 12 }, (_, i) => i));
+          publish(clearsFirst ? first : second);
+          let isWhole = true;
+          while (!isVisited()) {
+            const both = first.concat(second);
+            isWhole &&= both[11] === 11 && both[both.length - 1] === 11;
+          }
+          return isWhole;
+        },
+        list => (list.length = 0),
+        isWhole => same(isWhole, true),
+      );
+    }
+  },
+  writerDoesNotWaitForSpreadsOfOthers() {
+    const word = new Int32Array(new SharedArrayBuffer(256));
+    const lists = [];
+    const spread = () => {
+      const row = Array.from({ length: 64 }, (_, i) => i + 0.5);
+      const list = [null];
+      lists.push(list);
+      Atomics.add(word, 0, 1);
+      while (!Atomics.load(word, 32)) {
+        list.length = 1;
+        list.push(...row);
+      }
+    };
+    const tables = Array.from({ length: 8 * scale }, () => new Map([[1, 0]]));
+    const spreaders = Array.from({ length: 12 }, () => new Thread(spread));
+    until(word, 0, spreaders.length);
+    const writer = new Thread(() => {
+      for (const table of tables) {
+        // The reads open the table to all threads, and the write has to close it.
+        for (let i = 0; i < 5000; i++) same(table.get(i), i === 1 ? 0 : undefined);
+        table.set(1, 1);
+      }
+      const wasStopped = Atomics.exchange(word, 32, 1);
+      Atomics.notify(word, 32);
+      return wasStopped ? "writes after the spreads" : "writes during the spreads";
+    });
+    Atomics.wait(word, 32, 0, 20_000);
+    Atomics.store(word, 32, 1);
+    for (const spreader of spreaders) spreader.join();
+    same(writer.join(), "writes during the spreads");
+    for (const list of lists) list.pop();
   },
 };
 

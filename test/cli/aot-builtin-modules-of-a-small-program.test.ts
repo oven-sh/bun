@@ -34,7 +34,8 @@ const inExecutablesOnly: Record<string, string> = {
 // How large compiled code is follows from how Bun was built, so the plain program is the measure. A built-in module is larger than all of it.
 // An image grows by whole pages, and how large a page is and how many the plain program takes follows from the platform. The bound leaves room
 // for four pages on Linux, where it was measured, and is asked there. Every platform is asked for the modules by name.
-const grows = (bytes: number, plain: number) => !(bytes - plain <= plain / 8);
+// One more page is for rounding: whether larger tables take another page follows from where those of the plain program end.
+const grows = (bytes: number, plain: number) => !(bytes - plain <= plain / 8 + 16 * 1024);
 
 // The goal is not met for these yet: what they reach of Bun's library is not cut down to what they use. The number is the size of the image in
 // sizes of the plain program's image, measured on Linux x64. Each of their cases runs every time and fails once the bound is met: the entry

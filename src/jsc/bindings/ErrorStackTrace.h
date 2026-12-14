@@ -183,7 +183,7 @@ public:
 
     size_t size() const { return m_frames.size(); }
     bool isEmpty() const { return m_frames.isEmpty(); }
-    JSCStackFrame& at(size_t i) { return m_frames.at(i); }
+    JSCStackFrame& at(size_t i) LIFETIME_BOUND { return m_frames.at(i); }
 
     WTF::Vector<JSCStackFrame>&& frames() { return WTF::move(m_frames); }
 

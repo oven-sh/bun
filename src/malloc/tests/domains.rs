@@ -766,6 +766,9 @@ fn with_all_the_holes_allowed_what_needs_no_other_is_unmapped() {
             let with_holes = mapped_without(scattered, 2);
             let stretches = mappings_in(OF_HOLES).len();
             assert!(stretches.abs_diff(65_530 / 4) < 100, "{stretches}");
+            // Mapping has no cap: the first block of another domain makes one stretch too many.
+            assert!(mappings_in(ORDINARY[0]).is_empty());
+            assert!(!mi_heap_malloc(mi_heap_new_in_domain(ORDINARY[0]).unwrap(), 8).is_null());
             // These have a live block below them, so their stretch can only shrink from its end.
             let without_last = mapped_without(last, 1);
             let without_any = mapped_without(&scattered[1..], 2);

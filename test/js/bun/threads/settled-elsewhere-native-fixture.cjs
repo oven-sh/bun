@@ -254,6 +254,18 @@ both("Bun.build(): onEnd()", async ({ later, rejects }) => {
   else assert.match(await (await built).outputs[0].text(), /console/);
 });
 
+const buildWith = setup =>
+  Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "1" }, plugins: [{ name: "only", setup }] });
+both("Bun.build(): onStart() on an idle Thread", async ({ later, check }) => {
+  const thread = new Thread(async () => (await buildWith(build => void build.onStart(() => later()))).success);
+  const built = thread.join();
+  assert.notStrictEqual(Bun.peek.status(built), "pending");
+  await check(built, true);
+});
+rows["Bun.build(): setup() that waits for the joiner"] = async () => {
+  await assert.rejects(new Thread(buildWith, () => new Promise(() => {})).join(), /Deadlock/);
+};
+
 // The module says which thread evaluated it.
 const threadModule = { contents: "export default Thread.current.id", loader: "js" };
 const importDefault = async specifier => (await import(specifier)).default;

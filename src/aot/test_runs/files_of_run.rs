@@ -8,6 +8,7 @@ use bun_core::strings;
 use bun_js_parser::Jest;
 use bun_sema::atom::{Atom, Interner, InternerPerThread, known};
 use bun_sema::bind::{BindOptions, Binding, Bound, RuntimeBindOptions};
+use bun_sema::components::strongly_connected_components;
 use bun_sema::file_analysis::{analyze_file, bind_file};
 use bun_sema::fold::{FoldInputs, FoldOptions};
 use bun_sema::hir::{Expr, ExprId, ExprKind, File, FileKind, MemberKey, PropKey, StmtId, StmtKind};
@@ -587,6 +588,7 @@ fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWr
     Some(WordsWritten {
         numbers: written,
         levels_of_index_files,
+        size_of_text: text.len(),
     })
 }
 
@@ -594,6 +596,7 @@ fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWr
 struct WordsWritten {
     numbers: Vec<u32>,
     levels_of_index_files: Vec<u32>,
+    size_of_text: usize,
 }
 
 enum FirstReading {
@@ -611,22 +614,86 @@ fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written:
 }
 
 fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
+    let mut found = Vec::new();
+    let search = SearchForImporters::All;
+    find_importers_outside_run_in_rounds(disk, search, asked, &[], &mut |_, importers| {
+        found = importers;
+        Vec::new()
+    });
+    found
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SearchForImporters {
+    All,
+    UntilOneIsFound,
+}
+
+const BYTES_PARSED_IN_A_ROUND: usize = 1 << 20;
+
+fn find_importers_below_roots(
+    imports: &[Vec<(usize, bool)>],
+    is_imported: &[bool],
+    is_root: &dyn Fn(usize) -> bool,
+) -> Vec<Option<usize>> {
+    let mut taken_by: Vec<Option<usize>> = vec![None; imports.len()];
+    let mut pending: Vec<usize> = (0..imports.len()).filter(|&it| is_root(it)).collect();
+    while let Some(importer) = pending.pop() {
+        for &(imported, takes_for_itself) in &imports[importer] {
+            if (takes_for_itself || is_imported[importer]) && taken_by[imported].is_none() {
+                let through = taken_by[importer].filter(|_| !takes_for_itself);
+                taken_by[imported] = Some(through.unwrap_or(importer));
+                pending.push(imported);
+            }
+        }
+    }
+    taken_by
+}
+
+fn find_places_that_lead_to(places: Vec<usize>, imports: &[Vec<(usize, bool)>]) -> Vec<usize> {
+    let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); imports.len()];
+    for (importer, imported) in imports.iter().enumerate() {
+        for &(imported, _) in imported {
+            importers_of[imported].push(importer);
+        }
+    }
+    let mut is_found = vec![false; imports.len()];
+    let mut found = places;
+    for &place in &found {
+        is_found[place] = true;
+    }
+    let mut next = 0;
+    while let Some(&place) = found.get(next) {
+        next += 1;
+        for &importer in &importers_of[place] {
+            if !replace(&mut is_found[importer], true) {
+                found.push(importer);
+            }
+        }
+    }
+    found
+}
+
+fn find_importers_outside_run_in_rounds(
+    disk: &CodeOnDisk<'_>,
+    search: SearchForImporters,
+    asked_first: &[Vec<u8>],
+    may_be_asked: &[Vec<u8>],
+    choose_next: &mut dyn FnMut(&[Vec<u8>], Vec<Option<Vec<u8>>>) -> Vec<Vec<u8>>,
+) {
     let unread = list_code_that_run_does_not_reach(disk);
     let in_memory_files = disk.in_memory_files;
-    let mut sought: Vec<Vec<u8>> = asked.to_vec();
-    let mut is_imported = vec![false; sought.len()];
-    let mut imports: Vec<Vec<(usize, bool)>> = vec![Vec::new(); sought.len()];
-    let mut place_in_sought: Vec<Option<usize>> = vec![None; unread.len()];
     let mut words = LastWords {
         numbers: FxHashMap::default(),
         longest: 0,
         number_asked: 0,
     };
-    for (place, file) in asked.iter().chain(&unread).enumerate() {
+    let files = asked_first.iter().chain(&unread).chain(may_be_asked);
+    for (place, file) in files.enumerate() {
         let (number, word) = (words.numbers.len() as u32, find_last_word(file));
         words.numbers.entry(word).or_insert(number);
         words.longest = words.longest.max(word.len());
-        if place < asked.len() {
+        if place < asked_first.len() && search == SearchForImporters::All {
             words.number_asked = words.numbers.len() as u32;
         }
     }
@@ -644,12 +711,14 @@ fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<O
     let mut writers: Vec<Vec<u32>> = vec![Vec::new(); numbers.len()];
     let mut writers_of_index_files: FxHashMap<Vec<u8>, Vec<u32>> = FxHashMap::default();
     let mut is_parsed = vec![false; unread.len()];
+    let mut size_of_text = vec![0; unread.len()];
     let mut takes_from_test_runner = vec![false; unread.len()];
     let mut importers_by_spelling: ImportersBySpelling = FxHashMap::default();
     let mut texts_to_parse: Vec<(u32, Vec<u8>)> = Vec::new();
     for (file, reading) in first_readings.into_iter().enumerate() {
         match reading {
             FirstReading::Words(written) => {
+                size_of_text[file] = written.size_of_text;
                 for word in written.numbers {
                     writers[word as usize].push(file as u32);
                 }
@@ -683,83 +752,126 @@ fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<O
         takes_from_test_runner[file as usize] = written.takes_from_test_runner;
         note_paths_written(&mut importers_by_spelling, file as usize, written);
     }
-    let mut first_unread = 0;
-    while first_unread < sought.len() && !unread.is_empty() {
-        let round = first_unread..sought.len();
-        first_unread = sought.len();
-        let mut to_parse: Vec<u32> = Vec::new();
-        for file in &sought[round.clone()] {
-            if let Some(&number) = numbers.get(find_last_word(file)) {
-                to_parse.append(&mut writers[number as usize]);
+    let mut is_importer = vec![false; unread.len()];
+    let mut asked_count = 0;
+    let mut asked = asked_first.to_vec();
+    while !asked.is_empty() {
+        asked_count += asked.len();
+        let mut sought: Vec<Vec<u8>> = asked.clone();
+        let mut is_imported = vec![false; sought.len()];
+        let mut imports: Vec<Vec<(usize, bool)>> = vec![Vec::new(); sought.len()];
+        let mut place_in_sought: Vec<Option<usize>> = vec![None; unread.len()];
+        let mut is_explored = vec![false; sought.len()];
+        let taken_by = loop {
+            let is_root = |place: usize| {
+                place >= asked.len()
+                    && (is_explored[place] && !is_imported[place]
+                        || disk.ways_into_project.contains(&sought[place]))
+            };
+            let taken_by = find_importers_below_roots(&imports, &is_imported, &is_root);
+            let mut round: Vec<usize> = match search {
+                SearchForImporters::All => (0..sought.len()).collect(),
+                SearchForImporters::UntilOneIsFound => {
+                    let left = (0..asked.len()).filter(|&place| taken_by[place].is_none());
+                    find_places_that_lead_to(left.collect(), &imports)
+                }
+            };
+            round.retain(|&place| !is_explored[place]);
+            if round.is_empty() || unread.is_empty() {
+                break taken_by;
             }
-            if let Some(mut writers) = writers_of_index_files.remove(without_extension(file)) {
-                to_parse.append(&mut writers);
+            if search == SearchForImporters::UntilOneIsFound {
+                let size_of = |file: &u32| match is_parsed[*file as usize] {
+                    true => 0,
+                    false => size_of_text[*file as usize],
+                };
+                let count_bytes = |place: usize| -> usize {
+                    let file = &sought[place];
+                    let number = numbers.get(find_last_word(file));
+                    let of_word = number.map_or(&[][..], |&number| &writers[number as usize]);
+                    let of_folder = writers_of_index_files.get(without_extension(file));
+                    let of_folder = of_folder.map_or(&[][..], Vec::as_slice);
+                    of_word.iter().chain(of_folder).map(size_of).sum()
+                };
+                let mut by_size: Vec<(usize, usize)> = round
+                    .iter()
+                    .map(|&place| (count_bytes(place), place))
+                    .collect();
+                by_size.shared_sort_unstable();
+                let mut total = 0;
+                let first = by_size.into_iter().take_while(|&(bytes, _)| {
+                    let fits = total == 0 || total + bytes <= BYTES_PARSED_IN_A_ROUND;
+                    total += bytes;
+                    fits
+                });
+                round = first.map(|(_, place)| place).collect();
             }
-        }
-        to_parse.sort_numbers();
-        to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
-        counts.parsed_later += to_parse.len();
-        let parse = |file: u32| -> Option<Written> {
-            let path = &unread[file as usize];
-            let text = read_file(in_memory_files, path)?;
-            Some(read_what_file_writes(path, &text, atoms.own()))
+            let mut to_parse: Vec<u32> = Vec::new();
+            for &place in &round {
+                is_explored[place] = true;
+                let file = &sought[place];
+                if let Some(&number) = numbers.get(find_last_word(file)) {
+                    to_parse.append(&mut writers[number as usize]);
+                }
+                if let Some(mut writers) = writers_of_index_files.remove(without_extension(file)) {
+                    to_parse.append(&mut writers);
+                }
+            }
+            to_parse.sort_numbers();
+            to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
+            counts.parsed_later += to_parse.len();
+            let parse = |file: u32| -> Option<Written> {
+                let path = &unread[file as usize];
+                let text = read_file(in_memory_files, path)?;
+                Some(read_what_file_writes(path, &text, atoms.own()))
+            };
+            let parsed = map_each(to_parse.clone(), disk.in_parallel, &parse);
+            for (file, written) in to_parse.into_iter().zip(parsed) {
+                if let Some(written) = written {
+                    takes_from_test_runner[file as usize] = written.takes_from_test_runner;
+                    note_paths_written(&mut importers_by_spelling, file as usize, written);
+                }
+            }
+            let mut found: Vec<(usize, usize, bool)> = Vec::new();
+            for place in round {
+                for spelling in list_spellings(&sought[place]) {
+                    let importers = importers_by_spelling.get(&spelling);
+                    let importers = importers.map_or(&[][..], Vec::as_slice).iter();
+                    found.extend(importers.map(|&(importer, takes)| (importer, place, takes)));
+                }
+            }
+            found.shared_sort_unstable();
+            for (index, &(importer, imported, takes_for_itself)) in found.iter().enumerate() {
+                let is_last_way = (found.get(index + 1))
+                    .is_none_or(|next| (next.0, next.1) != (importer, imported));
+                if !is_last_way || place_in_sought[importer] == Some(imported) {
+                    continue;
+                }
+                is_imported[imported] = true;
+                if takes_from_test_runner[importer] {
+                    continue;
+                }
+                let place = *place_in_sought[importer].get_or_insert_with(|| {
+                    sought.push(unread[importer].clone());
+                    is_imported.push(false);
+                    imports.push(Vec::new());
+                    sought.len() - 1
+                });
+                imports[place].push((imported, takes_for_itself));
+            }
+            is_explored.resize(sought.len(), false);
         };
-        let parsed = map_each(to_parse.clone(), disk.in_parallel, &parse);
-        for (file, written) in to_parse.into_iter().zip(parsed) {
-            if let Some(written) = written {
-                takes_from_test_runner[file as usize] = written.takes_from_test_runner;
-                note_paths_written(&mut importers_by_spelling, file as usize, written);
-            }
+        for (is_importer, place) in is_importer.iter_mut().zip(&place_in_sought) {
+            *is_importer |= place.is_some();
         }
-        let mut found: Vec<(usize, usize, bool)> = Vec::new();
-        for place in round {
-            for spelling in list_spellings(&sought[place]) {
-                let importers = importers_by_spelling.get(&spelling);
-                let importers = importers.map_or(&[][..], Vec::as_slice).iter();
-                found.extend(importers.map(|&(importer, takes)| (importer, place, takes)));
-            }
-        }
-        found.shared_sort_unstable();
-        for (index, &(importer, imported, takes_for_itself)) in found.iter().enumerate() {
-            let is_last_way =
-                (found.get(index + 1)).is_none_or(|next| (next.0, next.1) != (importer, imported));
-            if !is_last_way || place_in_sought[importer] == Some(imported) {
-                continue;
-            }
-            is_imported[imported] = true;
-            if takes_from_test_runner[importer] {
-                continue;
-            }
-            let place = *place_in_sought[importer].get_or_insert_with(|| {
-                sought.push(unread[importer].clone());
-                is_imported.push(false);
-                imports.push(Vec::new());
-                sought.len() - 1
-            });
-            imports[place].push((imported, takes_for_itself));
-        }
+        let importers = taken_by[..asked.len()].iter();
+        let importers = importers.map(|importer| importer.map(|place| sought[place].clone()));
+        let next = choose_next(&asked, importers.collect());
+        asked = next;
     }
-    let is_importer = |file: &usize| place_in_sought[*file].is_some();
-    counts.import_what_is_sought = (0..unread.len()).filter(is_importer).count();
+    counts.import_what_is_sought = is_importer.iter().filter(|it| **it).count();
     counts.take_from_test_runner = takes_from_test_runner.iter().filter(|it| **it).count();
-    say_code_outside_run(asked.len(), &counts);
-    let mut taken_by: Vec<Option<usize>> = vec![None; sought.len()];
-    let roots = (asked.len()..sought.len())
-        .filter(|&place| !is_imported[place] || disk.ways_into_project.contains(&sought[place]));
-    let mut pending: Vec<usize> = roots.collect();
-    while let Some(importer) = pending.pop() {
-        for &(imported, takes_for_itself) in &imports[importer] {
-            if (takes_for_itself || is_imported[importer]) && taken_by[imported].is_none() {
-                let through = taken_by[importer].filter(|_| !takes_for_itself);
-                taken_by[imported] = Some(through.unwrap_or(importer));
-                pending.push(imported);
-            }
-        }
-    }
-    let importers = taken_by[..asked.len()].iter();
-    importers
-        .map(|importer| importer.map(|place| sought[place].clone()))
-        .collect()
+    say_code_outside_run(asked_count, &counts);
 }
 
 #[cfg(not(test))]
@@ -849,6 +961,42 @@ impl FilesByImports<'_, '_> {
         }
         is_come_to
     }
+
+    fn choose_files_to_ask_about(
+        &self,
+        is_unanswered: &[bool],
+        files_per_group: usize,
+    ) -> Vec<FileId> {
+        let unanswered: Vec<usize> = (0..is_unanswered.len())
+            .filter(|&index| is_unanswered[index])
+            .collect();
+        let mut node_of: Vec<Option<u32>> = vec![None; is_unanswered.len()];
+        for (node, &index) in (0u32..).zip(&unanswered) {
+            node_of[index] = Some(node);
+        }
+        let imports_of = |&index: &usize| -> Vec<u32> {
+            let imported = self.files.module(FileId(index as u32)).code_edges.iter();
+            imported
+                .filter_map(|target| node_of[target.idx()])
+                .collect()
+        };
+        let edges: Vec<Vec<u32>> = unanswered.iter().map(imports_of).collect();
+        let (group_of, groups) = strongly_connected_components(&edges);
+        let mut is_imported_by_another = vec![false; groups.len()];
+        for (node, imported) in edges.iter().enumerate() {
+            for &target in imported {
+                let group = group_of[target as usize];
+                is_imported_by_another[group as usize] |= group != group_of[node];
+            }
+        }
+        let first_groups = groups.iter().zip(is_imported_by_another);
+        let first_groups = first_groups.filter(|(_, is_imported)| !is_imported);
+        let chosen = first_groups.flat_map(|(group, _)| group.iter().take(files_per_group));
+        chosen
+            .map(|&node| FileId(unanswered[node] as u32))
+            .collect()
+    }
+
     fn find_files_that_tests_alone_come_to(&self, stays: &[bool]) -> Vec<FileId> {
         let files = self.files;
         let count = self.referrers.len();
@@ -990,21 +1138,41 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
             in_parallel: input.in_parallel,
             thread_count: options.thread_count().get(),
         };
-        let importers = find_importers_outside_run(&disk, &asked);
-        let is_imported_outside_run = |file: &FileId| {
-            let position = asked.binary_search_by(|it| it[..].cmp(name_of(*file)));
-            position.is_ok_and(|position| importers[position].is_some())
+        let mut is_unanswered = vec![false; count];
+        for &file in &asked_of {
+            is_unanswered[file.idx()] = true;
+        }
+        let mut files_per_group = 1usize;
+        let list_names = |chosen: Vec<FileId>| -> Vec<Vec<u8>> {
+            let mut names: Vec<Vec<u8>> = chosen.iter().map(|&it| name_of(it).to_vec()).collect();
+            names.shared_sort_unstable();
+            names.dedup();
+            names
         };
-        let taken: Vec<FileId> = asked_of
-            .into_iter()
-            .filter(is_imported_outside_run)
-            .collect();
-        if !taken.is_empty() {
-            for file in taken {
-                is_of_product_for_sure[file.idx()] = true;
+        let first = list_names(by_imports.choose_files_to_ask_about(&is_unanswered, 1));
+        let mut is_any_taken = false;
+        let mut choose_next = |asked: &[Vec<u8>], importers: Vec<Option<Vec<u8>>>| {
+            for &file in &asked_of {
+                let Ok(position) = asked.binary_search_by(|it| it[..].cmp(name_of(file))) else {
+                    continue;
+                };
+                is_unanswered[file.idx()] = false;
+                if importers[position].is_some() {
+                    is_of_product_for_sure[file.idx()] = true;
+                    is_any_taken = true;
+                }
             }
-            helpers = by_imports.find_files_that_tests_alone_come_to(&is_of_product_for_sure);
             product_comes_to = by_imports.find_files_that_product_comes_to(&is_of_product_for_sure);
+            for (is_unanswered, &is_of_product) in is_unanswered.iter_mut().zip(&product_comes_to) {
+                *is_unanswered &= !is_of_product;
+            }
+            files_per_group = files_per_group.saturating_mul(2);
+            list_names(by_imports.choose_files_to_ask_about(&is_unanswered, files_per_group))
+        };
+        let search = SearchForImporters::UntilOneIsFound;
+        find_importers_outside_run_in_rounds(&disk, search, &first, &asked, &mut choose_next);
+        if is_any_taken {
+            helpers = by_imports.find_files_that_tests_alone_come_to(&is_of_product_for_sure);
         }
     }
     let mut is_behind_helper = vec![false; count];
@@ -1077,9 +1245,10 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeOnDisk, FindSites, LastWords, find_importers_outside_run, find_last_words_written,
-        find_sites_by_analysis, find_sites_of_file, list_spellings, read_what_file_writes,
-        read_what_file_writes_by, without_extension,
+        CodeOnDisk, FindSites, LastWords, SearchForImporters, find_importers_outside_run,
+        find_importers_outside_run_in_rounds, find_last_words_written, find_sites_by_analysis,
+        find_sites_of_file, list_spellings, read_what_file_writes, read_what_file_writes_by,
+        without_extension,
     };
     use crate::ir::parallel::run_serially;
     use bun_sema::atom::Interner;
@@ -1141,6 +1310,18 @@ mod tests {
                 None,
             ]
         );
+        let at_once = find_importers_outside_run(&disk, &asked);
+        for search in [SearchForImporters::All, SearchForImporters::UntilOneIsFound] {
+            let mut in_rounds = Vec::new();
+            let mut choose_next = |_: &[Vec<u8>], found: Vec<Option<Vec<u8>>>| {
+                in_rounds.extend(found.into_iter().map(|it| it.is_some()));
+                asked.get(in_rounds.len()).cloned().into_iter().collect()
+            };
+            let first = &asked[..1];
+            find_importers_outside_run_in_rounds(&disk, search, first, &asked, &mut choose_next);
+            let is_found: Vec<bool> = at_once.iter().map(Option::is_some).collect();
+            assert_eq!(in_rounds, is_found);
+        }
     }
 
     #[test]

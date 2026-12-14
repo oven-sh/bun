@@ -161,6 +161,47 @@ fn a_file_that_the_runner_starts_is_of_the_tests_whoever_else_imports_it() {
 }
 
 #[test]
+fn files_that_import_each_other_are_the_products_where_it_imports_any_of_them() {
+    let of_run = [
+        (
+            "a.test.ts",
+            "import { test } from 'bun:test';\nimport { one } from './one';\ntest('a', () => { one(); });\n",
+        ),
+        (
+            "one.ts",
+            "import { two } from './two';\nexport const one = () => two;\n",
+        ),
+        (
+            "two.ts",
+            "import { three } from './three';\nexport const two = () => three;\n",
+        ),
+        (
+            "three.ts",
+            "import { one } from './one';\nimport { below } from './below';\nexport const three = () => [one, below];\n",
+        ),
+        ("below.ts", "export const below = 1;\n"),
+        MANIFEST,
+    ];
+    for imported in ["one", "two", "three"] {
+        for (importer, is_of_product) in [("main.ts", true), ("b.test.ts", false)] {
+            let text = format!("import './{imported}';\nimport 'bun:test';\n");
+            let text = match is_of_product {
+                true => text.lines().next().unwrap(),
+                false => &text,
+            };
+            let mut files = of_run.to_vec();
+            files.push((importer, text));
+            with_run(&files, (1, 0), |files, run| {
+                for name in ["one.ts", "two.ts", "three.ts", "below.ts"] {
+                    let is_found = whose(files, run, name) == WhoseFile::OfProduct;
+                    assert_eq!(is_found, is_of_product, "{name} {imported} {importer}");
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn what_a_preload_imports_goes_by_the_rule_for_every_file_of_the_tests() {
     let files = [
         (

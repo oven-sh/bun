@@ -1172,6 +1172,8 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     }
 
     auto* sandbox = thisObject->m_sandbox.get();
+    // Makes one step of the changes to the sandbox and to the global, as in defineOwnProperty() and deleteProperty().
+    JSC::CellLocker locker { cell };
 
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1333,6 +1335,7 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
     }
 
     auto* contextifiedObject = thisObject->m_sandbox.get();
+    JSC::CellLocker locker { cell };
     if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
         return false;
 
@@ -1570,9 +1573,10 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     auto* sandbox = thisObject->m_sandbox.get();
+    JSC::CellLocker locker { cell };
     // Objects and functions of compiled code have properties that only their own method table finds. All other objects, including Proxies, take the same path as in bun run.
     bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType;
-    bool deleted = isCompiled ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
+    bool deleted = isCompiled || JSC::isRestrictedToThread(sandbox) ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!deleted) {
         return false;
@@ -1583,6 +1587,10 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
 
 bool NodeVMGlobalObject::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {
+    // Base makes the same check and the same two stores, as one step.
+    if (threadsEnabled()) [[unlikely]]
+        return Base::setPrototype(object, globalObject, prototype, shouldThrowIfCantSet);
+
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* globalThis = uncheckedDowncast<NodeVMGlobalObject>(object)->globalThis();

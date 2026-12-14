@@ -465,7 +465,8 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     }
   });
 
-  test.skipIf(!isLinux)("--isolate loses no heir on a carrier that goes idle while it terminates others", async () => {
+  const repeatedOnLinux = test.skipIf(!isLinux).each(isDebug || isASAN ? [1] : [1, 2, 3, 4, 5]);
+  repeatedOnLinux("--isolate loses no heir on a carrier that goes idle while it terminates others (%d)", async () => {
     const carriers = 128;
     const header = `${prelude}
       import { test } from "bun:test";
@@ -511,6 +512,32 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       BUN_GARBAGE_COLLECTOR_LEVEL: "0",
     };
     expect(await run(cmd, env)).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
+  });
+
+  test("--isolate does not wait for a late task on a carrier that was idle when the file ended", async () => {
+    const file = `
+      require("bun:test").test("leaves a task for a Thread that has ended, and a Thread that has not started", async () => {
+        const { promise, resolve } = Promise.withResolvers();
+        new Thread(() => {
+          const rewriter = new HTMLRewriter()
+            .on("a", { async element() { await promise; } })
+            .on("b", { element() { setInterval(() => {}, 500); } });
+          rewriter.transform(new Response("<a></a><b></b>")).text().catch(() => {});
+        }).join();
+        // Its carrier goes idle. No result depends on that.
+        await Bun.sleep(5);
+        resolve();
+        // Until the rewriter has sent its task.
+        for (let i = 0; i < 3; i++) await 0;
+        new Thread(() => {});
+      });`;
+    const count = isDebug || isASAN ? 4 : 24;
+    const files = Array.from({ length: count }, (_, index) => [index + ".test.js", file]);
+    using dir = tempDir("threads-isolated-late", Object.fromEntries(files));
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate"];
+    for (const result of await Promise.all(Array.from({ length: 4 }, () => run(cmd)))) {
+      expect(result).toMatchObject({ stderr: expect.stringContaining(` ${count} pass\n 0 fail`), exitCode: 0 });
+    }
   });
 
   test.skipIf(isWindows)("--isolate keeps an heir from calling into a file that has finished", async () => {

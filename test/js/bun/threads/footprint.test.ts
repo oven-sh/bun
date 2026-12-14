@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "footprint-fixture.ts");
@@ -16,11 +16,33 @@ async function run(...cmd: string[]) {
 
 const ok = { stdout: "ok\n", stderr: "", exitCode: 0 };
 
+// Kills at mincore() and process_madvise(), as SystemCallFilter=@system-service of an older systemd does.
+function runUnderFilter(...cmd: string[]) {
+  const script = `
+    import { dlopen, ptr } from "bun:ffi";
+    const signature = { args: ["i32", "usize", "usize", "usize", "usize"], returns: "i32" };
+    const { prctl } = dlopen(${JSON.stringify(libcPathForDlopen())}, { prctl: signature }).symbols;
+    const [LOAD, SKIP_UNLESS, RETURN, KILL, ALLOW] = [0x20, 0x01000015, 6, 0x80000000, 0x7fff0000];
+    const rules = [process.arch === "x64" ? 27 : 232, 440].flatMap(call => [SKIP_UNLESS, call, RETURN, KILL]);
+    globalThis.filter = Uint32Array.of(LOAD, 0, ...rules, RETURN, ALLOW);
+    globalThis.program = BigUint64Array.from([filter.length / 2, ptr(filter)], BigInt);
+    const [PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP] = [38, 22];
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, 2, ptr(program), 0, 0)) throw new Error("no filter");
+    process.exitCode = await Bun.spawn(${JSON.stringify(cmd)}, { stdout: "inherit" }).exited;
+  `;
+  return run(bunExe(), "-e", script);
+}
+
 function testLimits(command: () => string[], limits: Record<string, number>) {
   for (const [history, limit] of Object.entries(limits)) {
     test.concurrent.each(["blocked", "in its event loop", "ended"])(
       `a thread that ${history} and is %s takes less than ${limit} KB`,
       async where => expect(await run(...command(), where, history, String(limit))).toEqual(ok),
+      60_000,
+    );
+    test.concurrent(
+      `a thread that ${history} takes less than ${limit} KB under a seccomp filter`,
+      async () => expect(await runUnderFilter(...command(), "blocked", history, String(limit))).toEqual(ok),
       60_000,
     );
   }
@@ -45,6 +67,21 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
 
     testLimits(() => [executable()], { "has done nothing": 520, "has worked": 750 });
   });
+});
+
+test.concurrent.skipIf(!isLinux)("the stacks of many threads are released under a seccomp filter", async () => {
+  const script = `
+    const state = { waiting: 0, mayEnd: 0 };
+    const wait = () => (Atomics.add(state, "waiting", 1), Atomics.wait(state, "mayEnd", 0));
+    const threads = Array.from({ length: 1000 }, () => new Thread(wait));
+    while (Atomics.load(state, "waiting") < threads.length) await Bun.sleep(1);
+    Atomics.store(state, "mayEnd", 1);
+    Atomics.notify(state, "mayEnd");
+    for (const thread of threads) thread.join();
+    console.log("ok");
+  `;
+  const oneCarrier = ["env", "BUN_JSC_jsThreadCarriers=1", "BUN_JSC_jsThreadSpareCarriers=0"];
+  expect(await runUnderFilter(...oneCarrier, bunExe(), "--useJSThreads", "-e", script)).toEqual(ok);
 });
 
 test.concurrent("a thread that waits for long in a request handler keeps the request", async () => {

@@ -24,6 +24,13 @@ describe.each(
   test("on a thread", () => new Thread(async () => void (await check())).asyncJoin());
 });
 
+test("a thread that deletes process.env.TZ restores the zone of the run", () => {
+  const offset = new Date(0).getTimezoneOffset();
+  process.env.TZ = "Pacific/Marquesas";
+  new Thread(() => delete process.env.TZ).join();
+  expect(new Date(0).getTimezoneOffset()).toBe(offset);
+});
+
 const events = [];
 
 describe("hooks and fixtures", () => {

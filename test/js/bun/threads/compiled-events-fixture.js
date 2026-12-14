@@ -367,6 +367,35 @@ const cases = {
     }
     await Promise.all([serve(4), onThreads(4, serve)]);
   },
+
+  // The table is filled when it is first looked at, by code that can be preempted.
+  async eachThreadFindsTheTableOfHeaders() {
+    const arrived = [0];
+    await onThreads(2, async () => {
+      const responses = [];
+      const { promise: hasAll, resolve } = Promise.withResolvers();
+      const server = createServer((request, response) => {
+        for (let i = 0; i < 6; i++) response.setHeader(`X-${i}`, "a");
+        if (responses.push(response) === 20) resolve();
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const request = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+      const answers = times(20, () => exchange(server.address().port, request));
+      await hasAll;
+      const key = Object.getOwnPropertySymbols(responses[0]).find(symbol => symbol.description === "kOutHeaders");
+      let found = 0;
+      for (const [turn, response] of responses.entries()) {
+        Atomics.add(arrived, 0, 1);
+        // Only threads that can both run take turns.
+        while (Atomics.load(arrived, 0) < 2 * (turn + 1));
+        if (response[key]?.["x-5"]) found++;
+      }
+      for (const response of responses) response.end();
+      await Promise.all(answers);
+      server.close();
+      check(found, 20);
+    });
+  },
 };
 
 await cases[process.argv[2]]();

@@ -2586,7 +2586,7 @@ bool Bun__deepMatch(
 
     PropertyNameArrayBuilder subsetProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
 #if ENABLE(AOT)
-    bool mayHavePrivateFieldsOfCompiledClasses = vm.aotState().someClassHasPrivateNames;
+    bool mayHavePrivateFieldsOfCompiledClasses = vm.rootVM().aotState().someClassHasPrivateNames;
     JSC::AOT::PropertyWalk::ObjectsOnChain chainOfSubset;
     if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
         JSC::AOT::PropertyWalk::getPropertyNames(globalObject, subsetObj, subsetProps, DontEnumPropertiesMode::Exclude, chainOfSubset);

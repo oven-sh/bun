@@ -32,6 +32,7 @@ const cycle = isDebug || isASAN ? 200 : 3000;
 // The time to compile it grows faster than its square.
 const commonJSCycle = Math.min(cycle, 1000);
 const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
+const attempts = Array.from({ length: 48 }, (_, index) => index);
 
 /** The default export of main.mjs is compared. Every file has the helpers. */
 const cases: [name: string, files: Record<string, string>, expected: unknown][] = [
@@ -44,6 +45,45 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "lib.cjs": `ran("lib"); until("all", 4); exports.value = 1;`,
     },
     [four(1), { lib: 1 }],
+  ],
+  [
+    "a CommonJS file keeps the namespace that a thread gets while a nested require() takes its exports again",
+    {
+      "main.mjs": `
+        const loads = [${attempts.map(i => `[() => require("./outer${i}.mjs"), () => import("./lib${i}.cjs")]`)}];
+        const counts = [];
+        for (const [index, [requireOuter, importLib]] of loads.entries()) {
+          const arrived = [0];
+          globalThis.meet = () => {
+            signal(index);
+            until(index, 4);
+            Atomics.add(arrived, 0, 1);
+            for (const end = performance.now() + 10; Atomics.load(arrived, 0) < 4 && performance.now() < end; );
+          };
+          const threads = Array.from({ length: 3 }, () => new Thread(() => {
+            meet();
+            // No code of the program runs in the window, so the attempts start 0.25 to 50 microseconds into the require().
+            for (const end = performance.now() + 1.12 ** index / 4000; performance.now() < end; );
+            return importLib();
+          }));
+          requireOuter();
+          counts.push(new Set(await Promise.all(threads.map(thread => thread.asyncJoin()))).add(await importLib()).size);
+        }
+        export default counts;`,
+      ...Object.fromEntries(
+        attempts.flatMap(i => [
+          [`lib${i}.cjs`, `exports[["i", "d"].join("")] = 1;`],
+          // With the third import, the nested require() hands the outer load to the loader.
+          [
+            `outer${i}.mjs`,
+            `import "./lib${i}.cjs"; import "./nested${i}.cjs"; ${i & 1 ? `import "./inner${i}.mjs";` : ""}`,
+          ],
+          [`nested${i}.cjs`, `meet(); require("./inner${i}.mjs");`],
+          [`inner${i}.mjs`, `export { id } from "./lib${i}.cjs";`],
+        ]),
+      ),
+    },
+    attempts.map(() => 1),
   ],
   [
     "a thread that waits for an unrelated module does not make one run early",

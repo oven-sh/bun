@@ -57,4 +57,20 @@ describe.each([
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
+
+  test("eachThreadFindsTheTableOfHeaders, on one carrier", async () => {
+    const name = "eachThreadFindsTheTableOfHeaders";
+    await using proc = Bun.spawn({
+      cmd: [executable, name],
+      env: {
+        ...bunEnv,
+        BUN_JSC_jsThreadCarriers: "1",
+        BUN_JSC_jsThreadSpareCarriers: "0",
+        BUN_JSC_jsThreadTimeSlice: "50",
+        BUN_JSC_jsThreadsPreemptAtPolls: "1000",
+      },
+      stderr: "pipe",
+    });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([name + "\n", "", 0]);
+  });
 });

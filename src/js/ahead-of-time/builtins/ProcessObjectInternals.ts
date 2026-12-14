@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ac7509d04cf5f69a34fb9cd7097dd203d2322097b7748edefe5a384ddc799a10.
+// Written against that file with the SHA-256 34d4126b488417932f3cd8b6471a37fa649745e7a1e74dd2d1696482cd3691c7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -642,9 +642,11 @@ export function windowsEnv(
   function writeEnvVar(p: string, k: string, value: unknown) {
     // Node's EnvSetter semantics (DEP0104 + ToString) and the TZ side effect;
     // name-matching TZ here survives a prior `delete process.env.TZ`.
-    const coerced = coerceForWrite(k, value);
+    const coerced = coerceForWrite(USES_THREADS ? "" : k, value);
     if (USES_THREADS) require("internal/threads").lock(envMapList);
     try {
+      // The side effect belongs under the lock, and toString() does not.
+      if (USES_THREADS) coerceForWrite(k, coerced);
       // Track the key for enumeration if it isn't already there. Don't gate on
       // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
       // always exist as DontEnum CustomAccessors even when the variable was never set.

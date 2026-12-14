@@ -238,6 +238,7 @@ pub struct AnnexBFunction {
     pub function: FnId,
     pub block_symbol: SymbolId,
     pub var_symbol: SymbolId,
+    pub arguments_of: Option<CodeUnit>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]

@@ -120,10 +120,14 @@ impl Walker<'_, '_> {
         let found = annex_b_functions.binary_search_by_key(&function, |entry| entry.function);
         if let Ok(index) = found {
             let entry = annex_b_functions[index];
-            self.record_store(context, BindingRef::Symbol(entry.var_symbol));
             self.record_symbol_use(context, entry.block_symbol);
-            self.record_symbol_use(context, entry.var_symbol);
-            self.push_initialization(entry.var_symbol, context);
+            if let Some(owner) = entry.arguments_of {
+                self.use_arguments_binding(owner, Access::Store, context);
+            } else {
+                self.record_store(context, BindingRef::Symbol(entry.var_symbol));
+                self.record_symbol_use(context, entry.var_symbol);
+                self.push_initialization(entry.var_symbol, context);
+            }
         }
         self.push_function(function, id);
     }

@@ -181,7 +181,7 @@ impl<'a, const N: usize> Ambiguity<'a, N> {
             if !states.iter().any(|it| self.can_fork(*it, &leads_to_cycle)) {
                 continue;
             }
-            let pairs = self.pairs(states, &leads_to_cycle, &mut failing, budget)?;
+            let pairs = self.pairs(states, wanted, &leads_to_cycle, &mut failing, budget)?;
             if let Some((pair, letter, state, place)) = pairs.join {
                 // Two paths that have not parted get from any state of the component to any other.
                 let start = states.iter().position(|it| *it == state)?;
@@ -254,6 +254,7 @@ impl<'a, const N: usize> Ambiguity<'a, N> {
     fn pairs(
         &self,
         component: &[u32],
+        wanted: Wanted,
         matters: &impl Fn(u32) -> bool,
         failing: &mut Option<Failing<N>>,
         budget: &Budget,
@@ -269,6 +270,11 @@ impl<'a, const N: usize> Ambiguity<'a, N> {
             states.intern((state, state, None));
         }
         while let Some(&(p, q, set)) = states.items.get(graph.len()) {
+            // Nothing is worse than an EDA. Its pump only needs the pairs so far, and those that have not parted.
+            if wanted == Wanted::Worst && join.is_some() && graph.len() >= component.len() {
+                graph.finish_state();
+                continue;
+            }
             budget.spend(1 + single.edges(p).len() / 4)?;
             for first in single
                 .edges(p)

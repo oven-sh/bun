@@ -98,7 +98,7 @@ const leadingWords = /^(\w+\s?)*/;
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `maxComplexity` | `"linear"` | The slowest growth to allow: `"linear"`, `"quadratic"` or `"polynomial"`. With `"polynomial"`, the rule only reports exponential time |
+| `maxComplexity` | `"linear"` | The fastest growth to allow: `"linear"`, `"quadratic"` or `"polynomial"`. With `"polynomial"`, the rule only reports exponential time |
 | `reportUnknown` | `false` | Also report a pattern when the rule can neither find a slow input nor rule one out |
 
 Quadratic patterns are common, and they only get slow on inputs of tens of thousands of characters. If your inputs are short, allow them:
@@ -118,8 +118,9 @@ const emoji = /^\p{RGI_Emoji}+$/v;
 ## Limits
 
 - The rule doesn't know where the input comes from. It also reports a pattern that only ever sees your own strings.
-- It skips `RegExp()` with an argument that isn't a constant, and a fragment like `/\d+px/.source`.
+- It skips `RegExp()` with an argument that isn't a constant, and a fragment like `/\d+px/.source`. It checks a regular expression in a variable even if you only use its `source`.
+- It reports a copy like `new RegExp(pattern.source, "i")` only if the new flags make it slower than `pattern`.
 - It checks one search from the start of the input. It doesn't add up the searches of `replaceAll()` or `split()`.
-- A pattern can be slower than the report says. With a backreference, the input may be slow for only some values of `n`.
+- A pattern can be slower than the report says. With a backreference or a count, the input may be slow for only some values of `n`.
 - It assumes an engine that backtracks as the specification describes. An engine may optimize a reported pattern.
-- A count below 5,000, as in `.{0,1000}`, counts as a constant. The rule reports counts that explode on a short input, like `/^(\w+\s?){1,50}$/`, but not a pattern that is linear with a large constant, like `/(.{1,3}){1,10}$/`.
+- A count below 5,000, as in `.{0,1000}`, counts as a constant. The rule reports counts that explode on a short input, like `/^(\w+\s?){1,50}$/`, but not a pattern that is linear with a large constant, like `/(.{1,3}){1,10}$/`. That constant can be seconds: the rule doesn't report `/^.{0,1000}.{0,1000}.{0,1000}.{0,1000}x/`.

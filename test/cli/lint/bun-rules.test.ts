@@ -334,7 +334,40 @@ const rules: Record<string, Case[]> = {
     `«new RegExp(/a+/.source + "$")»;`,
     `«new RegExp(/^(a|A)*$/, "i")»;`,
     `new RegExp(«/a+$/»);`,
-    `new RegExp(«/a+$/», "g");`,
+    `«new RegExp(/a+$/, "g")»;`,
+    `new RegExp(/a+$/, "y");`,
+    `new RegExp(/a+$/ as RegExp, "y");`,
+    `new RegExp(«/a+$/», undefined);`,
+    `new RegExp(«/a+$/», flags);`,
+    `let flags = "y";\nflags = "";\nnew RegExp(«/a+$/», flags);`,
+    `function f(RegExp) {\n  new RegExp(«/a+$/», "y");\n}`,
+    { code: `«new RegExp(/(a|A)*$/, "i")»;`, ids: ["exponential"] },
+    `«new RegExp(/a+$/.source, "g")»;`,
+    `«new RegExp((/a+$/ as RegExp).source!)»;`,
+    `«new RegExp(new RegExp("a+$").source)»;`,
+    `«new RegExp(new RegExp("a+$"), "g")»;`,
+    `const re = «/a+$/»;\nnew RegExp(re, "g");\nnew RegExp(re.source, "g");\nnew RegExp(re.source!);`,
+    `const re = «/a+$/»;\n«new RegExp(re.source + "|b")»;`,
+    `const re = /a+$/y;\nnew RegExp(re);\n«new RegExp(re.source)»;`,
+    {
+      code: `const re = «/(a|A)*$/»;\n«new RegExp(re, "i")»;\n«new RegExp(re.source, "i")»;`,
+      ids: ["polynomial", "exponential", "exponential"],
+    },
+    {
+      code: `const re = «/[\\q{ab}]+$/v»;\nnew RegExp(re, "gv");\n«new RegExp(re, "")»;`,
+      options: [{ reportUnknown: true }],
+      ids: ["unknown", "polynomial"],
+    },
+    {
+      code: `const re = /^[\\q{ab}]+$/;\n«new RegExp(re, "v")»;`,
+      options: [{ reportUnknown: true }],
+      ids: ["unknown"],
+    },
+    `«(RegExp)("a+$")»;`,
+    `«new (RegExp as any)("a+$")»;`,
+    `interface RegExp {}\n«new RegExp("a+$")»;`,
+    `function f(RegExp) {\n  new (RegExp as any)("a+$");\n}`,
+    `new RegExp("^" + (/a+$/ as RegExp).source);`,
     `new RegExp("a+$").source;`,
     `new Pattern("a+$", RegExp);`,
     `new RegExp("^" + /a+$/.source);`,
@@ -2566,6 +2599,17 @@ describe.concurrent("bun/no-redos", () => {
       "linear": [/(?<!(\+)\1)/, /(?<!([*])\1)/],
       "O(n^2)": [/\[+$/, /\\+$/, /[[]+$/, /[\]]+$/, /[\\]+$/, /[^]+a/, /[[a]b]+$/v],
     },
+    "many alternatives in a loop": {
+      exponential: [
+        new RegExp(
+          `^(?:${Array.from({ length: 200 }, (_, i) => `${(i % 36).toString(36)}word${i}`).join("|")}|\\w+)*$`,
+        ),
+      ],
+    },
+    "too much work in a class": {
+      "O(n^2)": [/[\p{Zs}\p{Zs}]+$/u],
+      "unknown": [new RegExp(`[${Array(500).fill("\\p{Zs}").join("")}]+$`, "u")],
+    },
     "too much work in a loop": {
       unknown: [/(?:(?:a{1000}){1000}b*)+$/],
     },
@@ -2609,9 +2653,37 @@ describe.concurrent("bun/no-redos", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("many references to a group that is nested too deeply", async () => {
+    const times = (text: string, count: number) => Buffer.alloc(text.length * count, text);
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { reportUnknown: true }] } }),
+      "a.js": `/${times("(?:", 400)}(a)${times("\\1", 20_000)}${times(")", 400)}b+$/;`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ messageId: "unknown" }]);
+    expect(exitCode).toBe(1);
+  });
+
+  const doubled = (name: string, length: number) =>
+    Array.from({ length }, (_, i) => `const ${name}${i + 1} = ${name}${i} + ${name}${i};`).join(" ");
+
+  test.each(["bun/no-redos", "no-misleading-character-class"])("%s gives up on constants that double", async rule => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules: { [rule]: 2 } }),
+      "a.js": [
+        `const a0 = ""; ${doubled("a", 40)}`,
+        // At the limit of 2 ** 14 variables, and one more.
+        `RegExp(a13 + a0 + "[👍]+$");`,
+        `RegExp(a13 + a0 + a0 + "[👍]+$");`,
+        `RegExp(a40 + "[👍]+$");`,
+      ].join("\n"),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual([`2 ${rule}`]);
+    expect(exitCode).toBe(1);
+  });
+
   test("a variable that is modified has no value", async () => {
-    const doubled = (name: string, length: number) =>
-      Array.from({ length }, (_, i) => `const ${name}${i + 1} = ${name}${i} + ${name}${i};`).join(" ");
     const code = [
       `var a = "a+$"; RegExp(a);`,
       `var b = "a+$"; b = "b"; RegExp(b);`,

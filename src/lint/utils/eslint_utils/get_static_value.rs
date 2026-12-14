@@ -30,24 +30,23 @@ use std::borrow::Cow;
 /// Upstream's `optional`, which marks the value as the `undefined` of a `?.` that short-circuited, is only used
 /// internally. No rule reads it.
 pub fn get_static_value<'a>(expr: Expr<'a>, scope: Option<Scope<'a>>) -> Option<StaticValue<'a>> {
-    evaluate(expr, scope.map_or(Names::Unknown, |_| Names::Constant))
+    evaluate(expr, scope.map(|_| Names::Constant))
 }
 
 /// [`get_static_value`] with a scope, but it may assume that no variable is modified, which doesn't need the file's
 /// references. Where that has a value, this has the same.
 pub fn get_static_value_if_unmodified(expr: Expr<'_>) -> Option<StaticValue<'_>> {
-    evaluate(expr, Names::Initialized)
+    evaluate(expr, Some(Names::Initialized))
 }
 
 /// Which identifiers have a value.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Names {
-    Unknown,
     Constant,
     Initialized,
 }
 
-fn evaluate(expr: Expr<'_>, names: Names) -> Option<StaticValue<'_>> {
+fn evaluate(expr: Expr<'_>, names: Option<Names>) -> Option<StaticValue<'_>> {
     match expr.tag() {
         // ESTree has a pattern there, which has no value.
         ExprTag::Array | ExprTag::Object | ExprTag::Assign if is_assignment_target(expr) => {
@@ -65,24 +64,24 @@ fn evaluate(expr: Expr<'_>, names: Names) -> Option<StaticValue<'_>> {
         _ => {}
     }
     let mut evaluator = Evaluator {
-        names,
-        assumptions: 0,
+        resolver: names.map(|names| Resolver { names, lookups: 0 }),
         symbols: SmallVec::new(),
     };
-    let value = evaluator.eval(expr).ok();
-    if evaluator.assumptions > MAX_ASSUMPTIONS {
-        return evaluate(expr, Names::Constant);
-    }
-    value
+    evaluator.eval(expr).ok()
 }
 
-/// `b = a + a, c = b + b, ..` takes exponential time, unless it's seen that `a` is modified.
-const MAX_ASSUMPTIONS: u32 = 1024;
+/// `b = a + a, c = b + b, ..` takes exponential time. Upstream has no limit.
+const MAX_LOOKUPS: u32 = 1 << 14;
+
+struct Resolver {
+    names: Names,
+    /// How many times the initializer of a variable was evaluated.
+    lookups: u32,
+}
 
 struct Evaluator<'a> {
-    names: Names,
-    /// How many times a variable was assumed to be unmodified.
-    assumptions: u32,
+    /// `None` if identifiers aren't resolved.
+    resolver: Option<Resolver>,
     /// The variables currently being evaluated.
     symbols: SmallVec<[Symbol<'a>; 4]>,
 }
@@ -223,9 +222,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn identifier(&mut self, e: Expr<'a>) -> Eval<StaticValue<'a>> {
-        if self.names == Names::Unknown {
-            return Err(Stop::NotStatic);
-        }
+        let resolver = self.resolver.as_mut().ok_or(Stop::NotStatic)?;
+        let names = resolver.names;
         let Some(symbol) = find_variable_of(e) else {
             let name = e.as_ident().map_or(&b""[..], |name| name.bytes());
             return match global_value(name) {
@@ -243,15 +241,15 @@ impl<'a> Evaluator<'a> {
         if !matches!(
             declaration.parent().as_stmt().map(Stmt::kind),
             Some(StmtKind::Var(_))
-        ) || (self.names == Names::Constant
+        ) || (names == Names::Constant
             && declaration.var_kind() != VarKind::Const
             && !is_effectively_const(symbol))
         {
             return Err(Stop::NotStatic);
         }
         let init = declaration.init().ok_or(Stop::NotStatic)?;
-        self.assumptions += u32::from(self.names == Names::Initialized);
-        if self.assumptions > MAX_ASSUMPTIONS {
+        resolver.lookups += 1;
+        if resolver.lookups > MAX_LOOKUPS {
             return Err(Stop::Abort);
         }
         // Upstream recurses until the stack overflows, and catches that.
@@ -262,7 +260,7 @@ impl<'a> Evaluator<'a> {
         let result = self.eval(init).and_then(|value| {
             match value.is_object()
                 && !value.is_callable()
-                && self.names == Names::Constant
+                && names == Names::Constant
                 && self.has_mutation_in_property(symbol)?
             {
                 true => Err(Stop::NotStatic),

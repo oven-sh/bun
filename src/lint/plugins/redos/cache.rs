@@ -29,8 +29,8 @@ pub(super) fn get_or_insert_with(
 ) -> Cow<'static, Verdict> {
     if source.len() + flags.len() <= MAX_LENGTH {
         let first = FxBuildHasher.hash_one(source) as usize % SLOTS;
-        for slot in ENTRIES[first..].iter().take(MAX_PROBES) {
-            let entry = slot.get_or_init(|| {
+        for slot in first..first + MAX_PROBES {
+            let entry = ENTRIES[slot % SLOTS].get_or_init(|| {
                 Box::new(Entry {
                     source: source.into(),
                     flags: flags.into(),

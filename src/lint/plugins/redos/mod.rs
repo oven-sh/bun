@@ -71,6 +71,16 @@ pub(crate) enum Verdict {
     Unknown,
 }
 
+impl Verdict {
+    pub(crate) fn is_worse_than(&self, other: &Verdict) -> bool {
+        match (self, other) {
+            (Verdict::Vulnerable(a), Verdict::Vulnerable(b)) => a.complexity > b.complexity,
+            (Verdict::Vulnerable(_), _) | (Verdict::Unknown, Verdict::Safe) => true,
+            (Verdict::Unknown | Verdict::Safe, _) => false,
+        }
+    }
+}
+
 /// How much work a stage may still do. A unit is about one edge of a graph, so this bounds the memory too.
 struct Budget(Cell<usize>);
 
@@ -419,9 +429,9 @@ impl Analysis<'_> {
                 && let Some(paths) = automaton.allowed_paths(&Budget::small())
                 && upper_bound(&paths, Counted::Any) <= self.to_beat()
             {
-                let most = self.to_beat();
+                let (goal, most) = (bound, self.to_beat());
                 // That says nothing about the constant, which can still explode.
-                self.measure(all_paths, bound, most, false);
+                self.measure(all_paths, goal, most, false);
                 return most;
             }
             // If a few letters make too many paths, so do all.

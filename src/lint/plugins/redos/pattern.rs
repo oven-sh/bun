@@ -103,6 +103,13 @@ impl Pattern {
             .capturing_groups()
             .filter(|it| is_referenced(*it))
             .collect();
+        // `is_local` walks the ancestors of a group for each reference.
+        if referenced
+            .iter()
+            .any(|it| it.ancestors().nth(MAX_DEPTH as usize).is_some())
+        {
+            return None;
+        }
         let copies = referenced.iter().try_fold(1usize, |all, it| {
             Some(all * texts_of(*it)?.len()).filter(|it| *it <= MAX_TEXTS)
         });
@@ -293,6 +300,19 @@ fn fold_ascii(ranges: &mut Ranges, flags: Flags) {
     normalize(ranges);
 }
 
+/// About how many ranges it takes to resolve a class, even if none is left, as in `[\p{L}--\p{L}]`.
+fn work_to_resolve(class: Node, flags: Flags) -> usize {
+    class
+        .descendants()
+        .map(|it| match it.kind() {
+            Kind::CharacterSet(CharacterSet::Property(_)) => 1000,
+            Kind::CharacterSet(_) => 10,
+            Kind::CharacterClassRange { .. } if flags.ignore_case => 10,
+            _ => 1,
+        })
+        .sum()
+}
+
 struct Lowering<'a> {
     referenced: Vec<Node<'a>>,
     /// If all of them have [`texts_of`], the text of each in the copy that is being made.
@@ -473,10 +493,10 @@ impl<'a> Lowering<'a> {
                 Term::Read(self.ascii_sets[slot])
             }
             _ => {
+                self.budget.spend(work_to_resolve(node, flags))?;
                 let ranges = self
                     .plain_set(node, flags)
                     .or_else(|| self.unicode_set(node, flags))?;
-                self.budget.spend(ranges.len())?;
                 Term::Read(self.sets.intern(ranges))
             }
         })

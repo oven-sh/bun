@@ -95,9 +95,9 @@ impl<const N: usize> Graph<N> {
             .find(|it| components.of[it.to as usize] == components.of[state as usize])
     }
 
-    /// A shortest word that leads from `from` to `to`.
-    pub(super) fn path(&self, from: u32, to: u32, budget: &Budget) -> Option<Word> {
-        Search::new(self, from..from + 1).path(to, budget)
+    /// A shortest word that leads from `source` to `target`.
+    pub(super) fn path(&self, source: u32, target: u32, budget: &Budget) -> Option<Word> {
+        Search::new(self, source..source + 1).path(target, budget)
     }
 
     /// Tarjan's algorithm.

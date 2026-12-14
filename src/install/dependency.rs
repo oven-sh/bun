@@ -5,16 +5,10 @@ use bun_core::strings;
 use bun_semver as Semver;
 use bun_semver::{SlicedString, String};
 
+use crate::PackageNameHash;
 use crate::hosted_git_info;
+use crate::package_manager_real::NpmAliasMap;
 use crate::repository::Repository;
-use crate::{PackageManager, PackageNameHash};
-
-// ──────────────────────────────────────────────────────────────────────────
-// NpmAliasRegistry — exposes only the one `PackageManager` method `parse`
-// actually touches (`known_npm_aliases.put`) so `parse_with_tag` can take an
-// `Option<&mut dyn NpmAliasRegistry>` and stay decoupled from the full
-// `PackageManager` surface.
-// ──────────────────────────────────────────────────────────────────────────
 
 pub trait NpmAliasRegistry {
     /// Takes the alias's text, because a parsed `Version` is only valid together with the buffer it
@@ -22,19 +16,7 @@ pub trait NpmAliasRegistry {
     fn record_npm_alias(&mut self, hash: PackageNameHash, specifier: &[u8]);
 }
 
-impl NpmAliasRegistry for PackageManager {
-    #[inline]
-    fn record_npm_alias(&mut self, hash: PackageNameHash, specifier: &[u8]) {
-        self.known_npm_aliases.record_npm_alias(hash, specifier);
-    }
-}
-
-/// Field-level impl so callers that have already split-borrowed
-/// `PackageManager` (e.g. they hold `&mut manager.lockfile` for a
-/// `StringBuilder`) can pass `&mut manager.known_npm_aliases` directly to
-/// `Dependency::clone_in` / `OverrideMap::clone` instead of a full
-/// `&mut PackageManager`.
-impl NpmAliasRegistry for crate::package_manager_real::NpmAliasMap {
+impl NpmAliasRegistry for NpmAliasMap {
     #[inline]
     fn record_npm_alias(&mut self, hash: PackageNameHash, specifier: &[u8]) {
         // An install parses the same alias several times. Skip the allocation if it is unchanged.
@@ -76,17 +58,17 @@ pub trait DependencyExt {
         tag: Option<version::Tag>,
         sliced: &SlicedString,
         log: impl Into<Option<&'a bun_ast::Log>>,
-        package_manager: impl Into<Option<&'b mut PackageManager>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version>;
-    fn clone_in<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_in<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         buf: &[u8],
         builder: &mut SB,
     ) -> Result<Dependency, crate::Error>;
-    fn clone_with_different_buffers<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_with_different_buffers<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         name_buf: &[u8],
         version_buf: &[u8],
         builder: &mut SB,
@@ -100,7 +82,7 @@ pub trait DependencyExt {
         dependency: &[u8],
         sliced: &SlicedString,
         log: impl Into<Option<&'a bun_ast::Log>>,
-        manager: impl Into<Option<&'b mut PackageManager>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version>;
 }
 
@@ -131,9 +113,7 @@ impl DependencyExt for Dependency {
 
     /// Forwards to the module-level `parse_with_optional_tag`.
     ///
-    /// `alias_hash`, `log`, and `package_manager` accept either the bare value
-    /// (`u64` / `&Log` / `&mut PackageManager`) or `Option<_>` via
-    /// `impl Into<Option<_>>`.
+    /// `alias_hash`, `log`, and `aliases` accept either the bare value or `Option<_>`.
     #[inline]
     fn parse_with_optional_tag<'a, 'b>(
         alias: String,
@@ -142,34 +122,26 @@ impl DependencyExt for Dependency {
         tag: Option<version::Tag>,
         sliced: &SlicedString,
         log: impl Into<Option<&'a bun_ast::Log>>,
-        package_manager: impl Into<Option<&'b mut PackageManager>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version> {
-        parse_with_optional_tag(
-            alias,
-            alias_hash,
-            dependency,
-            tag,
-            sliced,
-            log,
-            package_manager,
-        )
+        parse_with_optional_tag(alias, alias_hash, dependency, tag, sliced, log, aliases)
     }
 
     /// Named `clone_in` so it doesn't shadow
     /// `std::clone::Clone::clone` (callers in `migration.rs` / `PackageManager.rs`
     /// rely on the trait method for shallow copy).
-    fn clone_in<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_in<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         buf: &[u8],
         builder: &mut SB,
     ) -> Result<Dependency, crate::Error> {
-        self.clone_with_different_buffers(package_manager, buf, buf, builder)
+        self.clone_with_different_buffers(aliases, buf, buf, builder)
     }
 
-    fn clone_with_different_buffers<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_with_different_buffers<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         name_buf: &[u8],
         version_buf: &[u8],
         builder: &mut SB,
@@ -196,7 +168,7 @@ impl DependencyExt for Dependency {
                 self.version.tag(),
                 &sliced,
                 None,
-                Some(package_manager as &mut dyn NpmAliasRegistry),
+                Some(aliases as &mut dyn NpmAliasRegistry),
             )
             .unwrap_or_default()
         };
@@ -235,7 +207,7 @@ impl DependencyExt for Dependency {
     /// the actual implementation is a free fn. Delegate so downstream callers
     /// (`bun_install_jsc`) keep type-checking.
     ///
-    /// `alias_hash`, `log`, and `manager` accept either bare values or
+    /// `alias_hash`, `log`, and `aliases` accept either bare values or
     /// `Option<_>`.
     #[inline]
     fn parse<'a, 'b>(
@@ -244,9 +216,9 @@ impl DependencyExt for Dependency {
         dependency: &[u8],
         sliced: &SlicedString,
         log: impl Into<Option<&'a bun_ast::Log>>,
-        manager: impl Into<Option<&'b mut PackageManager>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version> {
-        parse(alias, alias_hash, dependency, sliced, log, manager)
+        parse(alias, alias_hash, dependency, sliced, log, aliases)
     }
 }
 
@@ -1122,7 +1094,7 @@ pub fn parse<'a, 'b>(
     dependency: &[u8],
     sliced: &SlicedString,
     log: impl Into<Option<&'a bun_ast::Log>>,
-    manager: impl Into<Option<&'b mut PackageManager>>,
+    aliases: impl Into<Option<&'b mut NpmAliasMap>>,
 ) -> Option<Version> {
     let dep = trim_literal(dependency);
     parse_with_tag(
@@ -1132,7 +1104,7 @@ pub fn parse<'a, 'b>(
         Tag::infer(dep),
         sliced,
         log.into(),
-        manager.into().map(|m| m as &mut dyn NpmAliasRegistry),
+        aliases.into().map(|m| m as &mut dyn NpmAliasRegistry),
     )
 }
 
@@ -1143,7 +1115,7 @@ pub(crate) fn parse_with_optional_tag<'a, 'b>(
     tag: Option<Tag>,
     sliced: &SlicedString,
     log: impl Into<Option<&'a bun_ast::Log>>,
-    package_manager: impl Into<Option<&'b mut PackageManager>>,
+    aliases: impl Into<Option<&'b mut NpmAliasMap>>,
 ) -> Option<Version> {
     let dep = trim_literal(dependency);
     parse_with_tag(
@@ -1153,9 +1125,7 @@ pub(crate) fn parse_with_optional_tag<'a, 'b>(
         tag.unwrap_or_else(|| Tag::infer(dep)),
         sliced,
         log.into(),
-        package_manager
-            .into()
-            .map(|m| m as &mut dyn NpmAliasRegistry),
+        aliases.into().map(|m| m as &mut dyn NpmAliasRegistry),
     )
 }
 
@@ -1204,7 +1174,7 @@ pub(crate) fn parse_with_tag(
     tag: Tag,
     sliced: &SlicedString,
     log_: Option<&bun_ast::Log>,
-    package_manager: Option<&mut dyn NpmAliasRegistry>,
+    aliases: Option<&mut dyn NpmAliasRegistry>,
 ) -> Option<Version> {
     // `to_version` (bun.lockb) and `clone_with_different_buffers` pass the literal untrimmed.
     let dependency = trim_literal(dependency);
@@ -1255,9 +1225,9 @@ pub(crate) fn parse_with_tag(
 
             if let Some(alias_hash) = alias_hash
                 && nameless_npm_alias(dependency).is_none()
-                && let Some(pm) = package_manager
+                && let Some(aliases) = aliases
             {
-                pm.record_npm_alias(alias_hash, dependency);
+                aliases.record_npm_alias(alias_hash, dependency);
             }
 
             Some(result)

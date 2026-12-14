@@ -886,7 +886,7 @@ pub enum Origin {
 // `bun_install_types::resolver_hooks` so `Behavior::is_enabled` (also moved
 // down) can name a single shared `Features` without a `bun_install` upward
 // edge. Re-exported here for existing `crate::Features` callers.
-pub use bun_install_types::resolver_hooks::{Features, PackageKind, PreinstallState};
+pub use bun_install_types::resolver_hooks::{Features, PreinstallState};
 
 #[derive(Default)]
 pub struct ExtractDataJson {

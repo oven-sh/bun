@@ -891,7 +891,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
     fn get(
         &mut self,
         source: &Source<'_>,
-        parser_options: &ParserOptions<'_>,
+        parser_options: &ParserOptions<'_, '_>,
         used_jsx: bool,
     ) -> CacheLookup<'_> {
         if !FeatureFlags::RUNTIME_TRANSPILER_CACHE {

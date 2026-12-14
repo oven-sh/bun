@@ -47,6 +47,47 @@ test("random operations race", async () => {
   expect(exitCode).toBe(0);
 }, 120_000);
 
+// A program of its own for each: any other promise that threads share would make all the stubs for promises lock.
+test.concurrent.each([
+  ["then()", `promise.then(() => void ran++)`],
+  ["await", `(async () => { await promise; ran++; })()`],
+])(
+  "%s races with a thread that returns the promise",
+  async (_, react) => {
+    const result = await compileAndRun(`
+      const started = new Int32Array(1), deadline = performance.now() + 1000;
+      let added = 0, ran = 0;
+      for (let round = 1; round <= 20000 && performance.now() < deadline; round++) {
+        const { promise, resolve } = Promise.withResolvers();
+        const thread = new Thread(() => { Atomics.store(started, 0, round); return promise; });
+        while (Atomics.load(started, 0) !== round);
+        for (let i = round % 300; i--; ) Atomics.load(started, 0);
+        for (let i = 0; i < 20; i++, added++) ${react};
+        resolve();
+        await thread.join();
+      }
+      console.log(added - ran, "lost");`);
+    expect(result).toEqual({ stdout: "0 lost\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test("the main thread races with the report of a rejection, if a joined thread made the promise", async () => {
+  const result = await compileAndRun(`
+    const { reject } = new Thread(() => Promise.withResolvers()).join();
+    const arrived = new Int32Array(1), count = 100000;
+    function main() {
+      const list = [];
+      const meet = total => { Atomics.add(arrived, 0, 1); while (Atomics.load(arrived, 0) < total); };
+      const fill = () => { meet(2); for (let i = 0; i < count; i++) list.push(i); meet(4); };
+      reject({ get message() { if (!Atomics.load(arrived, 0)) fill(); return 2 * count - list.length + " lost"; } });
+      const poll = () => (Atomics.load(arrived, 0) ? fill() : setImmediate(poll));
+      poll();
+    }
+    main();`);
+  expect(result).toMatchObject({ stderr: expect.stringContaining("error: 0 lost"), exitCode: 1 });
+}, 120_000);
+
 describe("rare paths of owners and bursts", () => {
   const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });
 

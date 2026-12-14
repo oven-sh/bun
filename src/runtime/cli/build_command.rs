@@ -123,9 +123,12 @@ impl BuildCommand {
         // so use the shared CLI arena instead of allocating a fresh one.
         let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
         // In the arena: `exec` diverges, so it is never dropped.
-        let this_transpiler: &mut transpiler::Transpiler<'static> = arena.alloc(
-            transpiler::Transpiler::init(arena, log, ctx.args.clone(), None)?,
-        );
+        let this_transpiler = arena.alloc(transpiler::Transpiler::init(
+            arena,
+            log,
+            ctx.args.clone(),
+            None,
+        )?);
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -640,7 +643,7 @@ impl BuildCommand {
         let mut input_code_length: u64 = 0;
 
         // Note: `BundleV2::generate_from_cli` takes `&'a mut Transpiler<'a>`,
-        // which (with `'a = 'static` from the leaked arena) borrows
+        // which borrows
         // `this_transpiler` for the rest of its life. Snapshot every options
         // field read after that point so the borrow checker is satisfied.
         let opt_output_dir: Box<[u8]> = this_transpiler.options.output_dir.clone();
@@ -690,8 +693,7 @@ impl BuildCommand {
             }
 
             // Stack-owned Mini event loop so its tasks/concurrent_tasks queues
-            // drop at scope exit; the arena bulk-free skips Drop. Outlives the
-            // BACKREF passed to `generate_from_cli`.
+            // drop at scope exit; the arena bulk-free skips Drop.
             let event_loop = bun_event_loop::AnyEventLoop::init();
 
             if ctx.debug.hot_reload == HotReload::Watch {
@@ -708,7 +710,7 @@ impl BuildCommand {
             let build_result = match BundleV2::generate_from_cli(
                 this_transpiler,
                 arena,
-                Some(core::ptr::NonNull::from(&event_loop)),
+                &event_loop,
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,

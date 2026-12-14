@@ -181,8 +181,6 @@ struct PendingDeferredLoad {
 struct SharedPlugins(NonNull<Plugin>);
 
 // SAFETY: the plugins never change, and the one method called on them locks each filter itself.
-unsafe impl Send for SharedPlugins {}
-// SAFETY: as `Send`.
 unsafe impl Sync for SharedPlugins {}
 
 struct Carrier(NonNull<BundleV2<'static>>);

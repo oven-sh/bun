@@ -331,9 +331,6 @@ unsafe impl<U> Atom for Option<NonNull<U>> {
 /// in debug builds. Release builds compile the latch away — `ThreadCell<T>`
 /// has the same layout as `RacyCell<T>`.
 ///
-/// This is the worker-thread sibling of `JsCell<T>` (which is JS-thread-
-/// affine and additionally documents reentrancy as the hazard).
-///
 /// **Migration note:** until [`claim`](Self::claim) is called, `get()` does
 /// *not* assert (matching `RacyCell`). This lets a static be initialized on
 /// the spawning thread, then claimed from the worker thread's entry point.

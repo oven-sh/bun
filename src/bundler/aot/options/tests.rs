@@ -227,10 +227,7 @@ fn unsupported_values_report_argument() {
         ),
         (set_framework, "a development server"),
         (|o| o.hot_module_reloading = true, "a development server"),
-        (
-            |o| o.dev_server = core::ptr::NonNull::<()>::dangling().as_ptr(),
-            "a development server",
-        ),
+        (|o| o.has_dev_server = true, "a development server"),
         (|o| o.ignore_module_resolution_errors = true, "this command"),
         (|o| o.disable_transpilation = true, "this command"),
         (|o| o.repl_mode = true, "this command"),

@@ -15,7 +15,7 @@ use crate::parse_task::parse_worker::get_code_for_parse_task;
 pub(crate) fn has_before_parse_plugins(context: &BuildContext) -> bool {
     context
         .bundle()
-        .plugins_ref()
+        .plugins()
         .is_some_and(|plugins| plugins.has_on_before_parse_plugins())
 }
 

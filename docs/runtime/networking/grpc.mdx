@@ -96,7 +96,7 @@ RouteGuide.routes({
 });
 ```
 
-Bun asks for the next response only when the client has room for it. A call of a method that you leave out fails with `UNIMPLEMENTED`.
+Bun asks for the next response only when the client has room for it. A call of a method that you leave out fails with `UNIMPLEMENTED`. `routes()` throws if a handler is not a function.
 
 To write the handlers as a class, implement the `Server` interface of the service.
 

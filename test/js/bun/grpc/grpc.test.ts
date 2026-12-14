@@ -1,5 +1,5 @@
 import * as grpcJs from "@grpc/grpc-js";
-import { GrpcError, Status, type CallOptions } from "bun:grpc";
+import { GrpcError, route, Status, type CallOptions } from "bun:grpc";
 import { describe, expect, spyOn, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -620,6 +620,10 @@ describe.concurrent("errors", () => {
     expect(() => new Echo.Client("http://a", { maxReceiveMessageLength: -1 })).toThrow(outOfRange);
     expect(() => new Echo.Client("http://a", { fetch: 1 as any })).toThrow(invalidType);
     expect(() => Echo.routes({}, { onError: 1 as any })).toThrow(invalidType);
+    expect(() => Echo.routes({ unary: null as any })).toThrow("Expected the handler of unary to be a function");
+    expect(() => Echo.routes({ bidi: {} as any })).toThrow("Expected the handler of bidi to be a function");
+    expect(() => route(false, false, {} as any, Message.encode)).toThrow(invalidType);
+    expect(() => route(false, false, undefined, null as any)).toThrow(invalidType);
     expect(() => new GrpcError(0 as any)).toThrow(outOfRange);
     const client: any = new Echo.Client("http://a");
     expect(await failure(client.clientStream({}))).toEqual(invalidType);

@@ -217,8 +217,9 @@ pub(crate) fn take_lint_vm() -> Option<Box<crate::cli::lint_js::LintVm>> {
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
 pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
+    use bun_ptr::{CellExt as _, OptionCellExt as _};
     let slot = &vm.rare_data().default_client_ssl_ctx;
-    if slot.get().is_none() {
+    if slot.is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
         // Mode-neutral CTX (VERIFY_NONE). `us_internal_ssl_attach` overrides
         // each client SSL to VERIFY_PEER + the shared bundled-root store, so
@@ -237,7 +238,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::O
             )),
         }
     }
-    slot.get().clone().unwrap()
+    slot.read(Option::clone).unwrap()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot
@@ -481,11 +482,11 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
     debug_assert!(state.cron_jobs.get().is_empty());
     drop(state);
-    // Free the thread-local AST stores allocated by `Transpiler::init`
+    // Free the thread-local AST stores created by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
-    // thread strands a `Box<Store>` plus its lazily-allocated block chain when
+    // thread would leak its lazily-allocated block chain when
     // the thread exits. `deinit()` is a no-op if a bundler arena currently owns
-    // the allocator (`memory_allocator()` non-null) or the store was never
+    // the allocator (`has_node_arena()`) or the store was never
     // created. After the `RuntimeState` drop above nothing on this thread
     // touches the stores again.
     bun_ast::expr::data::Store::deinit();
@@ -1842,9 +1843,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Text
         | L::Md
         | L::Proto => {
-            // `bun_ast::ASTMemoryAllocator::Scope`.
-            let mut _ast_scope = bun_ast::ast_memory_allocator::Scope::default();
-            _ast_scope.enter();
+            let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
 
             // `Transpiler::reset_store`. Inline only the
             // block-store half; `AstAlloc` gets its own per-transpile state

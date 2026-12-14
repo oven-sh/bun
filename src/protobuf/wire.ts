@@ -86,6 +86,10 @@ function $keysOf(value: object): string[] {
   return Object.keys(value);
 }
 
+function $notAFunction(method: string): never {
+  throw new TypeError(`Expected the handler of ${method} to be a function`);
+}
+
 function $missingField(name: string): TypeError {
   return new TypeError(`Missing required field ${name}`);
 }

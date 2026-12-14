@@ -690,6 +690,8 @@ function route(
   frame: Outgoing["frame"],
   options?: RoutesOptions,
 ) {
+  if (handler !== undefined) validateFunction(handler, "handler");
+  validateFunction(frame, "frame");
   if (options !== undefined) validateObject(options, "options");
   const limit = messageLimitOf(options);
   const onError = options?.onError;

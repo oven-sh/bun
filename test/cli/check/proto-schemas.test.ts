@@ -189,41 +189,43 @@ test.concurrent("--loader decides what is a schema", async () => {
 });
 
 // --aot trusts the types of what a schema compiles to, and nothing else reports an error in it.
-test.concurrent.each(["bun", "browser"] as const)(
-  "what a schema compiles to for %s has no type error",
-  async target => {
-    const root = join(import.meta.dir, "../../js/bun/resolve/proto");
-    const entrypoints = ["proto3", "proto2", "editions", "names", "shared/forwards"].map(name =>
-      join(root, `${name}.proto`),
-    );
-    const { outputs } = await Bun.build({ entrypoints, root, target, sourcemap: "external" });
-    const files: Record<string, string> = {};
-    for (const output of outputs.filter(output => output.kind === "sourcemap")) {
-      const { sources, sourcesContent } = await output.json();
-      sources.forEach((source: string, index: number) => {
-        files[relative(root, resolve(source)).replaceAll("\\", "/") + ".ts"] = sourcesContent[index];
-      });
-    }
-    expect(Object.keys(files)).toHaveLength(6);
-    expect(files["names.proto.ts"]).not.toBe(readFileSync(join(root, "names.proto"), "utf8"));
-    const options = {
-      ...typesOfBun,
-      target: "esnext",
-      module: "preserve",
-      declaration: true,
-      erasableSyntaxOnly: true,
-      exactOptionalPropertyTypes: true,
-      isolatedDeclarations: true,
-      noFallthroughCasesInSwitch: true,
-      noImplicitReturns: true,
-      noPropertyAccessFromIndexSignature: true,
-      noUncheckedIndexedAccess: true,
-      noUnusedLocals: true,
-      noUnusedParameters: true,
-      verbatimModuleSyntax: true,
-    };
-    const { output, exitCode } = await check(files, options, "check", "--no-pretty");
-    expect(output).toContain("No type errors");
-    expect(exitCode).toBe(0);
-  },
-);
+test.concurrent.each([
+  ["bun", true],
+  ["bun", false],
+  ["browser", true],
+] as const)("what a schema compiles to for %s has no type error, strict: %p", async (target, strict) => {
+  const root = join(import.meta.dir, "../../js/bun/resolve/proto");
+  const entrypoints = ["proto3", "proto2", "editions", "names", "shared/forwards"].map(name =>
+    join(root, `${name}.proto`),
+  );
+  const { outputs } = await Bun.build({ entrypoints, root, target, sourcemap: "external" });
+  const files: Record<string, string> = {};
+  for (const output of outputs.filter(output => output.kind === "sourcemap")) {
+    const { sources, sourcesContent } = await output.json();
+    sources.forEach((source: string, index: number) => {
+      files[relative(root, resolve(source)).replaceAll("\\", "/") + ".ts"] = sourcesContent[index];
+    });
+  }
+  expect(Object.keys(files)).toHaveLength(6);
+  expect(files["names.proto.ts"]).not.toBe(readFileSync(join(root, "names.proto"), "utf8"));
+  const options = {
+    ...typesOfBun,
+    target: "esnext",
+    module: "preserve",
+    declaration: true,
+    erasableSyntaxOnly: true,
+    exactOptionalPropertyTypes: strict,
+    isolatedDeclarations: true,
+    noFallthroughCasesInSwitch: true,
+    noImplicitReturns: true,
+    noPropertyAccessFromIndexSignature: true,
+    noUncheckedIndexedAccess: true,
+    noUnusedLocals: true,
+    noUnusedParameters: true,
+    strict,
+    verbatimModuleSyntax: true,
+  };
+  const { output, exitCode } = await check(files, options, "check", "--no-pretty");
+  expect(output).toContain("No type errors");
+  expect(exitCode).toBe(0);
+});

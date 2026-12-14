@@ -710,6 +710,7 @@ impl ServiceParts {
         line!(
             self.routes,
             "    {path}: $grpc.route({request_stream}, {response_stream}, server.{name} === undefined ? undefined : \
+             typeof server.{name} !== \"function\" ? $notAFunction(\"{name}\") : \
              ($request, $context) => server.{name}!({request_prefix}${receive}($request), $context), \
              {response_prefix}$frame, options),"
         );
@@ -1118,6 +1119,9 @@ impl<'p, 'a> Emitter<'p, 'a> {
                 request: self.message_of_method(full_name, request, method.streams_requests)?,
                 response: self.message_of_method(full_name, response, false)?,
             });
+        }
+        if self.target == Target::Bun && !service.methods.is_empty() {
+            self.helpers.insert("$notAFunction");
         }
         let (export, Use { local, prefix, .. }) = (self.export_keyword(index), &self.uses[&index]);
         let mut out = String::new();

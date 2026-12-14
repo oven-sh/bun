@@ -16,7 +16,7 @@ for (let round = 0; round < 3; round++) for (const n of lengths) {
 const numbers600 = Array.from({ length: 600 }, (_, i) => i);
 let deep = 0;
 function dive(k) {
-  const list = numbers600.filter(x => x > limit);
+  const list = numbers600.filter(x => x > 596);
   deep = k;
   return dive(k + 1) + list.length;
 }

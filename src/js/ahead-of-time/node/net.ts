@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 455673d459cfdad6c746dbb744153effc8d2149a6568a32ac3edae1a71f07b6f.
+// Written against that file with the SHA-256 c83fd5541f83c2ef117944410672b13e752b06e2b4d4b53dec13e837419f9173.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1290,14 +1290,18 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
-      if (self.readableLength !== 0) self.emit("readable");
-      else if (self[kPausedUnref] && self[kOnreadBuffer] !== undefined) self.read();
-      else
-        require("internal/threads").failCutOff(
-          self,
-          new ConnResetException("The thread of this socket has ended"),
-          false,
-        );
+      const hadBytes = self.readableLength !== 0;
+      if (hadBytes) {
+        self.emit("readable");
+        // node:http is about to destroy an upgraded socket that is not being read.
+        const keepsBytes = self[kHandleClosed] === undefined || self.readableFlowing;
+        if (self.destroyed || (self.readableLength !== 0 && keepsBytes)) return;
+      } else if (self[kPausedUnref] && self[kOnreadBuffer] !== undefined) return void self.read();
+      require("internal/threads").failCutOff(
+        self,
+        new ConnResetException("The thread of this socket has ended"),
+        hadBytes,
+      );
       return;
     }
   }

@@ -820,6 +820,38 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
+  async "a socket whose last bytes are read as its thread ends still fails"() {
+    const net = require("node:net");
+    const port = await listen(net.createServer(socket => socket.on("error", () => {}).write("a")).unref());
+    const events = [];
+    await new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1").setEncoding("utf8");
+      socket.on("error", ({ code }) => events.push(code)).on("close", () => events.push("close"));
+      let calls = 0;
+      socket.on("readable", () => (calls++ === 0 ? socket.unref() : events.push(socket.read())));
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["a", "ECONNRESET", "close"]);
+  },
+
+  async "an upgraded socket that its thread cuts off emits an error"() {
+    const codes = collectWarnings();
+    await leaveBehindSlowSink(async () => {
+      const server = require("node:http").createServer();
+      const port = await listen(server);
+      new Thread(() => {
+        const client = require("node:net")
+          .connect(port, "127.0.0.1")
+          .on("error", () => {});
+        client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: a\r\n\r\n");
+        client.write(Buffer.alloc(4e6));
+      });
+      const [, socket] = await require("node:events").once(server, "upgrade");
+      server.close();
+      return socket.on("error", ({ code }) => codes.push("error " + code));
+    });
+    assert.deepStrictEqual(codes, ["ECONNRESET", "error ECONNRESET"]);
+  },
+
   async "an HTTP/2 session that is destroyed for the end of its thread does not end its streams"() {
     const http2 = require("node:http2");
     const port = await listen(http2.createServer((_, response) => response.write("a")).unref());

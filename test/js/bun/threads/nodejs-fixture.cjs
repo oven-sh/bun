@@ -969,7 +969,8 @@ const cases = {
       for (const closesOnMain of [true, false]) {
         const handle = await fs.promises.open("lines.txt", "r+");
         await (closesOnMain ? new Thread(use, handle).asyncJoin() : use(handle));
-        await (closesOnMain ? handle.close() : new Thread(() => handle.close()).asyncJoin());
+        const closing = closesOnMain && handle.close();
+        await new Thread(() => closing || handle.close()).asyncJoin();
         assert.strictEqual(handle.fd, -1);
         await handle.close();
       }
@@ -981,7 +982,7 @@ const cases = {
     await reader.closed;
   },
 
-  async "close() of a FileHandle goes on in its caller's thread"() {
+  async "close() of a FileHandle settles while its caller is blocked"() {
     const handle = await require("node:fs/promises").open("pending.txt", "w+");
     const state = { step: 0 };
     const reader = new Thread(() => {
@@ -992,29 +993,12 @@ const cases = {
       return read;
     });
     Atomics.wait(state, "step", 0);
-    setImmediate(() => (Atomics.store(state, "step", 2), Atomics.notify(state, "step")));
-    const close = async () => (await handle.close(), Thread.current.id);
-    assert.deepStrictEqual(await Promise.all([close(), close()]), [0, 0]);
-    assert.deepStrictEqual([handle.fd, (await reader.asyncJoin()).bytesRead], [-1, 0]);
-
-    for (const staysAlive of [true, false]) {
-      const handle = await require("node:fs/promises").open("pending.txt");
-      handle.read(Buffer.alloc(1), 0, 1, 0);
-      const state = { step: 0 };
-      const closer = new Thread(() => {
-        const closedOn = handle.close().then(() => Thread.current.id);
-        Atomics.store(state, "step", 1);
-        Atomics.notify(state, "step");
-        if (staysAlive) Atomics.wait(state, "step", 1);
-        return closedOn;
-      });
-      if (staysAlive) Atomics.wait(state, "step", 0);
-      else closer.join();
-      await handle.close();
-      Atomics.store(state, "step", 2);
-      Atomics.notify(state, "step");
-      assert.strictEqual(await closer.asyncJoin(), staysAlive ? closer.id : 0);
-    }
+    handle.close().then(() => (state.step = 3));
+    await new Promise(setImmediate);
+    Atomics.store(state, "step", 2);
+    Atomics.notify(state, "step");
+    reader.join();
+    assert.deepStrictEqual([state.step, handle.fd], [3, -1]);
   },
 
   async "node:diagnostics_channel"() {

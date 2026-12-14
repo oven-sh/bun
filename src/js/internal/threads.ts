@@ -170,18 +170,6 @@ function withHandlersOnThisThread<Then extends Function>(then: Then): Then {
   } as Function as Then;
 }
 
-/** Unless this thread has ended by then: nobody could join the one that would take its place. */
-function settleOnThisThread<T>(promise: Promise<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    markAsOfThisThread(resolve);
-    const here = (settle: (value: any) => void) => (value: unknown) =>
-      isOfAnotherThread(resolve) && !isOfEndedThread(resolve)
-        ? callOnThreadOf(resolve, () => settle(value))
-        : settle(value);
-    promise.$then(here(resolve), here(reject));
-  });
-}
-
 /** To await. A promise could be settled before the `await`, which would then go on where it is. */
 function returnToThreadOf(marked: object) {
   return { then: (resolve: () => void) => callOnThreadOf(marked, resolve) };
@@ -256,7 +244,6 @@ export default {
   leavesCallToHeir,
   onThisThread,
   withHandlersOnThisThread,
-  settleOnThisThread,
   returnToThreadOf,
   refusesThisThread,
   synchronize,

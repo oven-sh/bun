@@ -1193,6 +1193,10 @@ impl LoadHost<'_> {
                 let beside = CodeBeside {
                     path,
                     read_file: &|file| self.read_embedded_file(path, file),
+                    read_file_at_whole_path: &|file| match is_regular_file(file) {
+                        true => self.disk.read(file).map(Cow::into_owned),
+                        false => None,
+                    },
                 };
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }

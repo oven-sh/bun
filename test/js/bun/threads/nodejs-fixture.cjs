@@ -785,13 +785,26 @@ const cases = {
       assert.strictEqual(await outcome, code, String(open));
 
       // Nobody reads this one, or listens to its errors.
-      const events = [];
-      await new Thread(async () => {
-        const stream = await open();
-        for (const name of ["end", "close"]) stream.on(name, () => events.push(name));
-      }).asyncJoin();
-      assert.deepStrictEqual(events, ["close"], String(open));
+      await new Thread(async () => void (await open()).on("end", assert.fail)).asyncJoin();
     }
+  },
+
+  async "a socket whose thread has ended hands out what has arrived, and then fails"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.on("error", () => {}).write("a"));
+    const port = await listen(server);
+    server.unref();
+    const [events, later, closed] = [[], new AbortController(), Promise.withResolvers()];
+    await new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1").setEncoding("utf8");
+      socket.once("readable", () => socket.unref()).on("close", closed.resolve);
+      socket.on("end", () => events.push("end")).on("error", error => events.push(error.code));
+      later.signal.addEventListener("abort", () => socket.on("data", chunk => events.push(chunk)));
+    }).asyncJoin();
+    assert.deepStrictEqual(events, []);
+    later.abort();
+    await closed.promise;
+    assert.deepStrictEqual(events, ["a", "ECONNRESET"]);
   },
 
   async "an idle socket closes quietly with its thread"() {

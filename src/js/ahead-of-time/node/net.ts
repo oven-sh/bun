@@ -1269,11 +1269,12 @@ function deferEndForOnreadTail(self: $Node.Socket) {
 function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
   if (USES_THREADS) {
     if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self)) {
-      // An idle socket closes quietly. node:http reports that itself, and would take an 'error' for the end of a body.
-      const isReaderBehind = self[kPausedUnref] && self.readableFlowing !== null && !self._httpMessage;
-      if (self.destroyed || !isReaderBehind) return void self.destroy();
-      self.once("error", noop);
-      return void self.destroy(new ConnResetException("The thread of this socket has ended"));
+      if (self.destroyed) return;
+      // read() fails once it has handed out what has arrived. An idle socket closes quietly.
+      if (self.readableLength !== 0) self.emit("readable");
+      else if (self[kPausedUnref]) self.read();
+      else self.destroy();
+      return;
     }
   }
   if (self.destroyed || (err && endsWithoutError(self))) return;
@@ -2816,6 +2817,16 @@ Socket.prototype[kUpgradeClientTLS] = function (
 Socket.prototype.read = function read(this: $Node.Socket, size?: number) {
   if (this[kOnreadBuffer] !== undefined && !this.connecting && !drainOnreadTail(this, true))
     readStart(this, this._handle);
+  if (USES_THREADS) {
+    if (this[kclosed] && !this[kended] && size !== 0 && require("internal/threads").wasCutOff(this)) {
+      const chunk = Duplex.prototype.read.$call(this, size);
+      if (chunk !== null || this.destroyed) return chunk;
+      // node:http reports a 'close' itself, and would take an 'error' for the end of a body.
+      if (this._httpMessage) this.destroy();
+      else this.once("error", noop).destroy(new ConnResetException("The thread of this socket has ended"));
+      return null;
+    }
+  }
   return Duplex.prototype.read.$call(this, size);
 };
 

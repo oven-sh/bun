@@ -46,6 +46,7 @@ const cases = [
   "FFI: a call that is given the memory of WebAssembly is made from the same native thread",
   "FFI: a call that is given memory of WebAssembly that stays in place waits for another Thread",
   "FFI: a call has megabytes of stack",
+  "FFI: a recursion through callbacks ends in a RangeError",
 ];
 
 function testCases(command: () => string[]) {

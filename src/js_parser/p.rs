@@ -292,6 +292,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_classic_runtime_warned: bool,
     pub(crate) macro_call_count: MacroCallCountType,
+    /// While it is visited. What is inside of it has no position.
+    pub(crate) macro_result_loc: bun_ast::Loc,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
 
@@ -727,6 +729,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             return;
         }
         self.reported_stack_overflow.set(true);
+        let loc = loc.to_nullable().unwrap_or(self.macro_result_loc);
         self.log()
             .add_error(Some(self.source), loc, b"Maximum call stack size exceeded");
     }
@@ -2115,9 +2118,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if self.options.features.inlining {
             if let Some(replacement) = self.const_values.get(&ref_) {
-                let replacement = *replacement;
+                let data = replacement.data;
                 self.ignore_usage(ref_);
-                return replacement;
+                if let js_ast::ExprData::EInlinedEnum(inlined) = data {
+                    let data = inlined.value.data;
+                    return self.wrap_inlined_enum(Expr { loc, data }, inlined.comment.slice());
+                }
+                return Expr { loc, data };
             }
         }
 
@@ -9336,6 +9343,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             in_branch_condition: false,
             has_classic_runtime_warned: false,
             macro_call_count: 0,
+            macro_result_loc: bun_ast::Loc::EMPTY,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,

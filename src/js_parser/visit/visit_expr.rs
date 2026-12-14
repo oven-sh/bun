@@ -688,8 +688,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         };
 
                         if !matches!(macro_result.data, Data::ETemplate(..)) {
-                            *e = macro_result;
-                            p.visit_expr(e);
+                            p.visit_macro_result(e, macro_result);
                             return;
                         }
                     }
@@ -754,6 +753,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         log.add_error(Some(self.source), loc, message);
         Ok(self.new_expr(E::Undefined {}, loc))
+    }
+
+    fn visit_macro_result(&mut self, e: &mut Expr, result: Expr) {
+        *e = result;
+        self.macro_result_loc = result.loc;
+        self.visit_expr(e);
+        self.macro_result_loc = bun_ast::Loc::EMPTY;
     }
 
     /// `` tag`é${x}` `` to `` tag(__rawTemplate(["é", ""])`\u00E9${0}`, x) ``. Escaped text would reach the tag in `strings.raw`.
@@ -1115,7 +1121,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else {
                             None
                         };
-                        if let Some(inlined) = inlined {
+                        if let Some(mut inlined) = inlined {
+                            inlined.loc = inlined.loc.to_nullable().unwrap_or(expr.loc);
                             // ['a', , 'c'][1] -> undefined
                             if matches!(inlined.data, Data::EMissing(..)) {
                                 *e = p.new_expr(E::Undefined {}, inlined.loc);
@@ -1482,7 +1489,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
-                            *e = obj;
+                            e.data = obj.data;
                             return;
                         }
                     }
@@ -2311,8 +2318,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 };
 
                 if !matches!(macro_result.data, Data::ECall(..)) {
-                    *e = macro_result;
-                    p.visit_expr(e);
+                    p.visit_macro_result(e, macro_result);
                     return;
                 }
             }

@@ -525,3 +525,100 @@ describe.each(Object.keys(builds))("the source map of %s", name => {
     expect(checked).toBeGreaterThan(0);
   });
 });
+
+describe.concurrent("a value that takes the place of an expression is where the expression is", () => {
+  const macros = `
+    export const string = () => "./missing";
+    export const object = () => ({ a: "./missing", b: { c: "./missing" } });
+    export const list = () => ["./missing", "./missing"];
+    export const json = () => Response.json({ long: "${Buffer.alloc(5000, "x")}", a: "./missing", list: ["./missing"] });
+    export const cycle = (a = []) => (a.push(a), a);
+  `;
+  const values = ["O.a", "O.b.c", "L[1]", "[...L][1]", "J.a", "J.list[0]", "a", "c", "first", "LIST[1]", "OBJECT.a"];
+  values.push("string()", "object().a", "object().b.c", "list()[1]", "json().a", "json().list[0]");
+  const above = [
+    `import { string, object, list, json, cycle } from "./macros.ts" with { type: "macro" };`,
+    `import { Imported } from "./enum.ts";`,
+    `enum Enum { A = "a" }`,
+    `{`,
+    `const E = Enum.A, O = object(), L = list(), J = json();`,
+    `const { a, b: { c } } = object(), [first] = list();`,
+  ];
+  const define = ["--define", `LIST=["./missing","./missing"]`, "--define", `OBJECT={"a":"./missing"}`];
+
+  /** Runs the commands on a file that has each of `values` between `before` and `after`. */
+  async function check(values: string[], [before, after]: string[], lastExitCode: number, ...commands: string[][]) {
+    using dir = tempDir("inlined", {
+      "macros.ts": macros,
+      "enum.ts": `export enum Imported { N = 1, S = "s" }`,
+      "values.ts": [...above, ...values.map(it => before + it + after), "}"].join("\n"),
+    });
+    const said = { positions: [] as string[], exitCodes: [] as number[] };
+    for (const command of commands) {
+      const cmd = [bunExe(), ...command];
+      await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "ignore", stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      said.positions.push(...(stderr.match(/(?<=values\.ts:)\d+:\d+/g) ?? []));
+      said.exitCodes.push(exitCode);
+    }
+    expect(said).toEqual({
+      positions: values.map((_, i) => `${above.length + i + 1}:${before.length + 1}`),
+      exitCodes: [...commands.slice(1).map(() => 0), lastExitCode],
+    });
+  }
+  const called = ["try { (0, ", ")(); } catch (e) { console.error(`values.ts:${e.line}:${e.column}`); }"];
+  const build = ["build", "--minify-syntax", ...define, "values.ts"];
+
+  test("in stack traces", () => check(["E", ...values], called, 0, [...define, "values.ts"]));
+
+  test("in the stack traces of a bundle", () =>
+    check(
+      ["E", ...values, "Imported.N", "Imported.S"],
+      called,
+      0,
+      [...build, "--target=bun", "--sourcemap=inline", "--outdir=out"],
+      ["out/values.js"],
+    ));
+
+  test("in the stack traces of a bundle that is not minified", () =>
+    check(
+      ["Imported.N", "Imported.S", `Imported["N"]`, `Imported["S"]`],
+      called,
+      0,
+      ["build", "values.ts", "--target=bun", "--sourcemap=inline", "--outdir=out"],
+      ["out/values.js"],
+    ));
+
+  test("in the errors of a build", () => check(values, ["require(", ");"], 1, build));
+
+  test("if it contains itself", () => check(["cycle()"], ["x = ", ";"], 1, build));
+
+  test("with all that is inside of it", async () => {
+    using dir = tempDir("inlined", {
+      "macros.ts": `${macros}
+        const type = (text, type) => new Blob([text], { type });
+        export const all = () => [object(), list(), json(), type("", "application/json"), type("a", "text/a"), type("a", "a/a")];`,
+      "values.ts": `\nimport { all } from "./macros.ts" with { type: "macro" };\nconst ALL = all();\nx = ALL;\n`,
+    });
+    const entrypoints = [join(String(dir), "values.ts")];
+    const { outputs } = await Bun.build({ entrypoints, sourcemap: "external", minify: true });
+    const { mappings } = await outputs[0].sourcemap!.json();
+    expect(decode(mappings).map(it => it.slice(3))).toEqual([
+      [3, 0],
+      [3, 4],
+    ]);
+  });
+});
+
+test("an empty statement is in the source map", async () => {
+  const heads = ["if (a)", "while (a)", "for (;;)", "for (a in b)", "for (a of b)", "label:", "do"];
+  using dir = tempDir("empty", { "empty.js": heads.map(it => `${it}\n    ;\n`).join("") + "while (a);\n" });
+  const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "empty.js")], sourcemap: "external" });
+  const generated = (await outputs[0].text()).split("\n");
+  const { mappings } = await outputs[0].sourcemap!.json();
+  expect(
+    decode(mappings)
+      .filter(([line, column]) => generated[line][column] === ";")
+      .map(it => it.slice(3)),
+  ).toEqual(heads.map((_, i) => [2 * i + 1, 4]));
+});

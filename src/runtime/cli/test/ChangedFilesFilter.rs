@@ -159,7 +159,7 @@ pub(crate) fn filter<'a>(
     let bundle = match BundleV2::scan_module_graph_from_cli(
         &mut scan_transpiler,
         arena,
-        Some(core::ptr::NonNull::from(&event_loop)),
+        &event_loop,
         &entry_points,
     ) {
         Ok(b) => b,

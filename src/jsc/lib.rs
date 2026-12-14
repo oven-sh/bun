@@ -28,8 +28,7 @@
 #![feature(thread_local)]
 
 extern crate alloc;
-// Allow `::bun_jsc::…` paths emitted by the proc-macros to resolve when used
-// inside this crate.
+// Resolves the `bun_jsc::` paths of `generated_bindgen.rs` inside this crate.
 extern crate self as bun_jsc;
 
 use core::ffi::c_char;
@@ -37,10 +36,10 @@ use core::ffi::c_char;
 pub enum LinkedSignatures {}
 
 // ──────────────────────────────────────────────────────────────────────────
-// Proc-macro re-exports. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
+// Proc-macro re-export. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
 // (Rust forbids `proc-macro = true` crates from exporting non-macro items).
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_jsc_macros::{JsAffine, host_call};
+pub use bun_jsc_macros::host_call;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Submodules. Each `#[path]` points at the actual PascalCase / snake_case

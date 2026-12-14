@@ -132,7 +132,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let exit = evaluation.chain_exit;
         let inner = self.file.skip_type_syntax(site.callee);
         if bound.eval_scope(call).is_some() {
-            return scope::lower_direct_eval(self, call);
+            return scope::lower_direct_eval(self, call, evaluation.tail);
         }
         if let ExprKind::Fn(function) = hir[inner].kind
             && hir.is_evaluated_function(function)
@@ -142,7 +142,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         if let ExprKind::Call(id) = hir[call].kind {
             if hir.is_settled_eval(id) {
-                return scope::lower_direct_eval(self, call);
+                return scope::lower_direct_eval(self, call, evaluation.tail);
             }
             if !hir.known_evaluations_of(id).is_empty() {
                 return self.lower_known_function_call(call, id, evaluation.tail);

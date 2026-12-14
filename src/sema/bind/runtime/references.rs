@@ -29,6 +29,16 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
                 FunctionFlags::HAS_ARGUMENTS_VARIABLE;
         }
     }
+    let copies = input.bound.runtime.declarations.parameter_var_copies.iter();
+    let copying: Vec<FnId> = copies
+        .filter(|copy| copy.parameter.is_none())
+        .map(|copy| copy.function)
+        .collect();
+    for function in copying {
+        input.bound.runtime.function_flags[function.idx()] |= FunctionFlags::HAS_ARGUMENTS_VARIABLE
+            | FunctionFlags::USES_ARGUMENTS
+            | FunctionFlags::HANDS_ARGUMENTS_ON;
+    }
     let bound: &BoundBuilder = &*input.bound;
     let type_only = TypeOnlyCode::new(hir, bound);
     let direct_evals = find_direct_evals(hir, bound, idents, scopes, &type_only);

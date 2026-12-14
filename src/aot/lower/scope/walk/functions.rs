@@ -1,4 +1,4 @@
-use bun_sema::bind::{CodeUnit, Decl, EvalScope, FnOwner, ScopeId, ScopeKind};
+use bun_sema::bind::{Binding, CodeUnit, Decl, EvalScope, FnOwner, ScopeId, ScopeKind};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, Flags, FnBody, FnId, FnKind, StmtId};
 use smallvec::SmallVec;
@@ -76,10 +76,24 @@ impl Walker<'_, '_> {
             self.push_expressions([hir[parameter].default], context);
             self.visit_pattern(hir[parameter].pat, PatternRole::Parameter, context);
         }
+        self.record_copy_of_arguments(function, context);
         match hir[function].body {
             FnBody::Block(statements) => self.push_statements(hir.ids(statements), context),
             FnBody::Expr(expression) => self.push_expressions([expression], context),
             FnBody::None => {}
+        }
+    }
+
+    fn record_copy_of_arguments(&mut self, function: FnId, context: Context) {
+        let copies = self.bound.runtime.parameter_var_copies();
+        let start = copies.partition_point(|copy| copy.function < function);
+        let own = copies[start..].iter();
+        for copy in own.take_while(|copy| copy.function == function) {
+            if copy.parameter.is_none() {
+                let arguments = Binding::Arguments(CodeUnit::Function(function));
+                self.record_binding_use(context, arguments, Access::Read);
+                self.record_store(context, BindingRef::Symbol(copy.variable));
+            }
         }
     }
 

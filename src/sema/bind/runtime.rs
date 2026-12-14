@@ -243,6 +243,7 @@ pub struct AnnexBFunction {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ParameterVarCopy {
     pub function: FnId,
+    /// `NONE` where the variable is `arguments` and begins as the arguments object.
     pub parameter: SymbolId,
     pub variable: SymbolId,
 }

@@ -706,13 +706,34 @@ impl<'a> ProxySettings<'a> {
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
     }
 
+    /// The `http` proxy, the `https` proxy and the `no_proxy` list.
+    fn parts(&self) -> (&[u8], &[u8], &[u8]) {
+        match &self.buf {
+            Cow::Borrowed(href) => (href, href, b""),
+            Cow::Owned(buf) => {
+                let (proxies, no_proxy) = buf.split_at(self.no_proxy_start);
+                let (http_proxy, https_proxy) = proxies.split_at(self.https_proxy_start);
+                (http_proxy, https_proxy, no_proxy)
+            }
+        }
+    }
+
     /// Whether either proxy is an `https:` one.
     pub fn has_https_proxy(&self) -> bool {
-        let (http_proxy, https_proxy) = match &self.buf {
-            Cow::Borrowed(href) => (*href, *href),
-            Cow::Owned(buf) => buf[..self.no_proxy_start].split_at(self.https_proxy_start),
-        };
+        let (http_proxy, https_proxy, _) = self.parts();
         URL::parse(http_proxy).is_https() || URL::parse(https_proxy).is_https()
+    }
+
+    /// Whether a request for `url` goes through an `https:` proxy.
+    pub fn has_https_proxy_for(&self, url: &URL<'_>) -> bool {
+        let (http_proxy, https_proxy, no_proxy) = self.parts();
+        let href = if url.is_http() {
+            http_proxy
+        } else {
+            https_proxy
+        };
+        URL::parse(href).is_https()
+            && !bun_dotenv::no_proxy::matches(no_proxy, url.hostname, url.get_port_auto())
     }
 }
 

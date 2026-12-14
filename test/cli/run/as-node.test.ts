@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, linkSync, symlinkSync } from "fs";
 import { join, sep } from "path";
-import { bunEnv, bunExe, fakeNodeRun, isWindows, tempDir } from "../../harness";
+import { bunEnv, bunExe, fakeNodeRun, isWindows, tempDir, tls } from "../../harness";
 
 describe("fake node cli", () => {
   test("the node cli actually works", () => {
@@ -1514,6 +1514,63 @@ throw error;`,
     const proxyEnv = { http_proxy: proxy.url.href, no_proxy: undefined, NO_PROXY: undefined };
     expect(await node({ "main.mjs": script }, ["main.mjs"], undefined, proxyEnv)).toEqual({
       stdout: "proxy Bearer x\nproxy null\nproxy null\nproxy null\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["EnvHttpProxyAgent", { httpsProxy: "https://127.0.0.1:1", noProxy: "127.0.0.1" }, undefined],
+    ["Agent", {}, "https://127.0.0.1:1"],
+  ])("a direct request has the TLS options of its %s", async (name, options, http_proxy) => {
+    using origin = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: () => new Response("origin") });
+    const script = `
+      const connect = { ca: require("fs").readFileSync("ca.pem"), checkServerIdentity: () => console.log("checked") };
+      const dispatcher = new (require("undici").${name})({ ...${JSON.stringify(options)}, connect });
+      fetch("${origin.url}", { dispatcher }).then(response => response.text()).then(console.log);
+    `;
+    const inherited = Object.keys(bunEnv).filter(key => /_proxy$/i.test(key));
+    const env = { ...Object.fromEntries(inherited.map(key => [key, undefined])), http_proxy };
+    expect(await node({ "main.js": script, "ca.pem": tls.cert }, ["main.js"], undefined, env)).toEqual({
+      stdout: "checked\norigin\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("an EnvHttpProxyAgent verifies the https: proxy that a redirect leads to", async () => {
+    using origin = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.redirect("http://example.test/"),
+    });
+    using proxy = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: () => new Response("proxy") });
+    const script = `
+      const { EnvHttpProxyAgent } = require("undici");
+      const connect = { rejectUnauthorized: false };
+      const dispatcher = new EnvHttpProxyAgent({ httpProxy: "${proxy.url}", noProxy: "127.0.0.1", connect });
+      fetch("${origin.url}", { dispatcher }).then(response => response.text(), error => error.cause.code).then(console.log);
+    `;
+    expect(await node({ "main.js": script }, ["main.js"])).toEqual({
+      stdout: "DEPTH_ZERO_SELF_SIGNED_CERT\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)("the socketPath of an EnvHttpProxyAgent takes the place of its proxy", async () => {
+    const script = `
+      const { EnvHttpProxyAgent } = require("undici");
+      const connect = { socketPath: "origin.sock" };
+      const dispatcher = new EnvHttpProxyAgent({ httpProxy: "http://a:b@127.0.0.1:1", noProxy: "", connect });
+      const server = require("http").createServer((req, res) => res.end(req.url + " " + req.headers["proxy-authorization"]));
+      server.listen(connect.socketPath, async () => {
+        console.log(await (await fetch("http://example.test/path", { dispatcher })).text());
+        server.close();
+      });
+    `;
+    expect(await node({ "main.js": script }, ["main.js"])).toEqual({
+      stdout: "/path undefined\n",
       stderr: "",
       exitCode: 0,
     });

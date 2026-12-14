@@ -823,6 +823,7 @@ constant override the class's, and so do `enumerable` on an `internalField` and 
 `looksLikeData: true`, a getter of `static` is a data property to JavaScript, whose value is what the getter returns at
 each read. With `ignoresAssignment: true`, assigning to a getter without a setter does nothing in strict mode either.
 With `ignoresAssignment: "lenientSetter"`, a getter of `proto` gets a setter that does nothing, so `Reflect.set()` returns `true` (`[LegacyLenientSetter]`).
+The accessors of `own` are defined when the instance is created. With `webIDL`, JavaScriptCore defines them when it needs them.
 
 `{ function: createObjectURL }` in `static` is a function that a `b.fn` declares. It can be of a crate that depends on the
 crate of the class.

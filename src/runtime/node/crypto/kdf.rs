@@ -113,19 +113,20 @@ fn run_hkdf<'a>(
     let salt = validate_byte_source(cx, salt, "salt")?;
     let info = validate_byte_source(cx, info, "info")?;
     let length = cx.validate_integer(length, &"length", 0..=ArrayBuffer::MAX_SIZE as i64)? as usize;
-    let info_length = info.read_utf8_bounded(&cx.heap)?.len();
-    if info_length > MAX_HKDF_INFO_LENGTH {
-        let received = to_js::f64(&cx.heap, info_length as f64)?;
+    let info = info.read_utf8_bounded(&cx.heap)?;
+    if info.len() > MAX_HKDF_INFO_LENGTH {
+        let received = to_js::f64(&cx.heap, info.len() as f64)?;
+        drop(info);
         let range = format_args!("must not contain more than {MAX_HKDF_INFO_LENGTH} bytes");
         return Err(cx.out_of_range(&"info", &range, received));
     }
+    let info = info.into_owned()?;
     let callback: Option<JsLocal<'a, Callable>> =
         (callback.map(|it| cx.validate_function(it, &"callback"))).transpose()?;
 
     let heap = &cx.heap;
     let md = digest_by_name(heap, digest)?;
     let mut salt = salt.read_utf8_bounded(heap)?;
-    let mut info = info.read(heap)?;
     check_size_int32(heap, salt.len(), "salt is too big")?;
     if length > max_hkdf_length(md) {
         return Err(invalid_key_length(heap));
@@ -133,21 +134,15 @@ fn run_hkdf<'a>(
     let Some(callback) = callback else {
         let mut key = key.read(heap)?;
         let _clear = ClearErrorOnReturn::new();
-        let result = derive_hkdf(
-            md,
-            key.make_stable()?,
-            salt.make_stable()?,
-            info.make_stable()?,
-            length,
-        );
-        drop((key, salt, info));
+        let result = derive_hkdf(md, key.make_stable()?, salt.make_stable()?, &info, length);
+        drop((key, salt));
         return Ok(HkdfJob::output_into_js(result, cx)?.value);
     };
     let job = HkdfJob {
         md,
         key: key.into_secret_key(heap)?,
         salt: salt.into_owned()?,
-        info: info.into_owned()?,
+        info,
         length,
     };
     job.schedule(cx, callback);

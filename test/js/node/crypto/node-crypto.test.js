@@ -936,6 +936,7 @@ it("getCipherInfo() takes keyLength and ivLength as unsigned 32-bit integers", (
   }
   expect(crypto.getCipherInfo("aes-128-gcm", { ivLength: 2 ** 32 - 1 }).ivLength).toBe(2 ** 32 - 1);
   expect(crypto.getCipherInfo("aes-128-gcm", { keyLength: 2 ** 32 - 1 })).toBeUndefined();
+  expect(crypto.getCipherInfo("rc4", { keyLength: 2 ** 32 - 1 }).keyLength).toBe(2 ** 32 - 1);
 });
 
 describe("ECDH", () => {

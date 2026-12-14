@@ -245,13 +245,15 @@ impl<'a> JsHeap<'a> {
         if length > bun_core::String::max_length() {
             return Err(self.string_too_long());
         }
-        // SAFETY: there is room for `length` characters, and `fill` has written them all if it returns.
+        // SAFETY: there is room for `length` characters, and `fill` has written them all if it returns. If it allocates, this frame still holds the string.
         let string = unsafe {
             JSString::try_create_latin1_with(self.global_object(), length, |start| {
                 fill(bun_core::ffi::slice_mut(start.cast(), length));
             })
         };
-        (string.map(JsLocal::from_raw)).ok_or_else(|| self.memory_allocation_failed())
+        let string = string.ok_or_else(|| self.memory_allocation_failed())?;
+        string.ensure_still_alive();
+        Ok(JsLocal::from_raw(string))
     }
 
     #[inline]

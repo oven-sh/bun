@@ -284,10 +284,9 @@ impl OwnedEvpCipherCtx {
     }
 
     fn set_key_length(&self, len: usize) -> bool {
-        // RC2 and Blowfish cast it to `int`.
-        c_int::try_from(len).is_ok_and(|len| {
+        c_uint::try_from(len).is_ok_and(|len| {
             // SAFETY: it has a cipher.
-            unsafe { EVP_CIPHER_CTX_set_key_length(self, len as c_uint) == 1 }
+            unsafe { EVP_CIPHER_CTX_set_key_length(self, len) == 1 }
         })
     }
 

@@ -2779,12 +2779,15 @@ unsafe extern "C" {
 }
 `;
 
+const definesOwnAccessorsAtCreation = (type: ClassType): boolean =>
+  type.base ? definesOwnAccessorsAtCreation(type.base) : type.ownGetters.length > 0 && !type.webIDL;
+
 function rustForPayload(type: ClassType, scope: RustScope): string {
   const { rustPath } = type;
   return `${rustDeclareCreateCell(type)}// SAFETY: the offset is \`static_assert\`ed against the C++ cell.
 unsafe impl bindgen::JsPayload for ${rustPath} {
     const PAYLOAD_OFFSET: usize = ${offsetOfPayload(type)};
-    const SHARED_THIS: bool = ${type.sharedThis};${type.base ? "\n    const FOLLOWS_PAYLOAD_OF_BASE: bool = true;" : ""}${type.ownGetters.length > 0 && !type.webIDL ? "\n    const DEFINES_OWN_ACCESSORS_AT_CREATION: bool = true;" : ""}
+    const SHARED_THIS: bool = ${type.sharedThis};${type.base ? "\n    const FOLLOWS_PAYLOAD_OF_BASE: bool = true;" : ""}${definesOwnAccessorsAtCreation(type) ? "\n    const DEFINES_OWN_ACCESSORS_AT_CREATION: bool = true;" : ""}
     #[inline(always)]
     unsafe fn create_cell(global: *mut JSGlobalObject, structure: *mut core::ffi::c_void) -> core::ptr::NonNull<core::ffi::c_void> {
         // SAFETY: forwarded.

@@ -153,9 +153,17 @@ extern "C" void Bun__Bindgen__notifyInitialized(JSC::JSGlobalObject* globalObjec
     vm.heap.reportExtraMemoryAllocated(cell, extraMemorySize);
 }
 
+// reifyAllStaticProperties() would give each instance a structure of its own.
 extern "C" void Bun__Bindgen__defineOwnAccessors(JSC::JSGlobalObject* globalObject, JSC::JSObject* object)
 {
-    object->reifyAllStaticProperties(globalObject);
+    auto& vm = JSC::getVM(globalObject);
+    for (auto* info = object->classInfo(); info; info = info->parentClass) {
+        if (auto* table = info->staticPropHashTable) {
+            for (auto& value : *table)
+                JSC::reifyStaticProperty(vm, info, JSC::Identifier::fromString(vm, value.m_key), value, *object);
+        }
+    }
+    object->structure()->setStaticPropertiesReified(true);
 }
 
 extern "C" void Bun__Bindgen__setInternalField(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, uint32_t offset, JSC::EncodedJSValue value)

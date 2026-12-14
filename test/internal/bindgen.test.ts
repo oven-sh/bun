@@ -3285,8 +3285,8 @@ describe("classes", () => {
       expect(() => TestDog.prototype.bark.call(new TestAnimal(2))).toThrow(
         expect.objectContaining({ code: "ERR_INVALID_THIS" }),
       );
-      // The cell, the fields and the struct of the base, then its own.
-      expect(estimateShallowMemoryUsageOf(dog)).toBe(24 + 3 * 8 + 16 + 3 * 8 + 8);
+      // The cell, the fields and the struct of the base, then its own. A property counts as one.
+      expect(estimateShallowMemoryUsageOf(dog)).toBe(24 + 3 * 8 + 16 + 3 * 8 + 8 + 1);
     });
 
     it("can be subclassed", () => {
@@ -3341,6 +3341,12 @@ describe("classes", () => {
         expect(Object.getOwnPropertyDescriptors(animal)).toEqual({
           isAlive: { get: expect.any(Function), set: undefined, enumerable: true, configurable: false },
         });
+      }
+      for (const animal of [new TestAnimal(1), new TestDog(1), new (class extends TestDog {})(1)]) {
+        expect(Object.entries(Object.assign(animal, { added: 1 }))).toEqual([
+          ["isAlive", true],
+          ["added", 1],
+        ]);
       }
       const constant = { writable: false, enumerable: true, configurable: false };
       expect(Object.getOwnPropertyDescriptor(TestAnimal, "KINGDOM")).toEqual({ value: 7, ...constant });

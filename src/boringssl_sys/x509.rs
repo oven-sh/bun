@@ -65,6 +65,8 @@ struct NETSCAPE_SPKAC {
 }
 
 bun_opaque::assert_ffi_layout!(ACCESS_DESCRIPTION<'_>, 16, 8; method @ 0, location @ 8);
+bun_opaque::assert_ffi_layout!(ASN1_STRING, 24, 8; length @ 0, r#type @ 4, data @ 8);
+bun_opaque::assert_ffi_layout!(GENERAL_NAME, 16, 8; name_type @ 0, d @ 8);
 bun_opaque::assert_ffi_layout!(NETSCAPE_SPKI, 24, 8; spkac @ 0);
 bun_opaque::assert_ffi_layout!(NETSCAPE_SPKAC, 16, 8; challenge @ 8);
 

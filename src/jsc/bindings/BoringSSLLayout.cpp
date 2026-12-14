@@ -23,6 +23,7 @@
 // Sizes, offsets and values that src/boringssl_sys and src/crypto hard-code.
 static_assert(sizeof(ACCESS_DESCRIPTION) == 16 && offsetof(ACCESS_DESCRIPTION, method) == 0 && offsetof(ACCESS_DESCRIPTION, location) == 8);
 static_assert(sizeof(AES_KEY) == 244 && alignof(AES_KEY) == 4);
+static_assert(sizeof(ASN1_STRING) == 24 && offsetof(ASN1_STRING, length) == 0 && offsetof(ASN1_STRING, type) == 4 && offsetof(ASN1_STRING, data) == 8);
 static_assert(sizeof(BN_GENCB) == 16 && alignof(BN_GENCB) == 8 && offsetof(BN_GENCB, arg) == 0 && offsetof(BN_GENCB, callback) == 8);
 static_assert(sizeof(CBB) == 48 && alignof(CBB) == 8);
 static_assert(sizeof(CBS) == 16 && alignof(CBS) == 8 && offsetof(CBS, data) == 0 && offsetof(CBS, len) == 8);
@@ -30,6 +31,7 @@ static_assert(sizeof(EC_builtin_curve) == 16 && alignof(EC_builtin_curve) == 8 &
 static_assert(sizeof(EVP_CIPHER_CTX) == 144 && offsetof(EVP_CIPHER_CTX, cipher) == 0 && offsetof(EVP_CIPHER_CTX, flags) == 32);
 static_assert(offsetof(EVP_CIPHER_CTX, final_used) == 108 && offsetof(EVP_CIPHER_CTX, final) == 112);
 static_assert(sizeof(EVP_MD_CTX) == 264 && alignof(EVP_MD_CTX) == 8 && offsetof(EVP_MD_CTX, digest) == 240 && offsetof(EVP_MD_CTX, pctx) == 248);
+static_assert(sizeof(GENERAL_NAME) == 16 && offsetof(GENERAL_NAME, type) == 0 && offsetof(GENERAL_NAME, d) == 8);
 static_assert(sizeof(HMAC_CTX) == 800 && alignof(HMAC_CTX) == 8);
 static_assert(sizeof(NETSCAPE_SPKAC) == 16 && offsetof(NETSCAPE_SPKAC, challenge) == 8);
 static_assert(sizeof(NETSCAPE_SPKI) == 24 && offsetof(NETSCAPE_SPKI, spkac) == 0);

@@ -2082,7 +2082,7 @@ it.each(["ECDSA", "ECDH"])("%s: a pkcs8 key that came with a compressed point le
   );
 });
 
-it("importKey ignores a byte after the DER", async () => {
+it("importKey ignores a byte after the DER of an RSA key", async () => {
   const algorithm = { name: "RSA-PSS", hash: "SHA-256" };
   const pair = generateKeyPairSync("rsa", { modulusLength: 1024 });
   for (const [format, key, usage] of [
@@ -2108,7 +2108,7 @@ it("importKey takes unused bits in an spki if they are zero", async () => {
   await expect(importSpki(spki("02"))).rejects.toMatchObject({ name: "DataError" });
 });
 
-it("no method reaches Object.prototype for a JWK member, then or toJSON", async () => {
+it("what a method makes or parses does not reach Object.prototype for a JWK member, then or toJSON", async () => {
   const { stdout, stderr, exitCode } = await bunRun(join(import.meta.dir, "inherited-properties-fixture.ts"));
   expect({ lines: stdout.split(/\r?\n/), stderr, exitCode }).toEqual({
     lines: [

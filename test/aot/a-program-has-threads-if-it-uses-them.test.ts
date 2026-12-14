@@ -32,10 +32,10 @@ const outputOf = (files: Files, options: Options = {}) =>
     return stdout.trim();
   });
 
-const typeErrorsOf = (files: Files) =>
+const typeErrorsOf = (files: Files, flags: string[] = []) =>
   slot(async () => {
     using dir = tempDir("aot-has-threads", files);
-    const { stderr } = await compile(String(dir), files, { flags: ["--aot-testing=NoExecutable"] });
+    const { stderr } = await compile(String(dir), files, { flags: ["--aot-testing=NoExecutable", ...flags] });
     return stderr.match(/(?<=^error: )TS\d+/gm) ?? [];
   });
 
@@ -62,6 +62,14 @@ describe("has threads", () => {
     `globalThis.Thread.current; Object.assign({}, { Thread: Map }); (root => { root.Thread = Map; })({});`,
     `Thread ??= Map; globalThis.Thread &&= Thread; Object.defineProperty(globalThis, "Thread", { enumerable: false });`,
     `globalThis.Lock ??= Map; new Thread(() => {}).join();`,
+    `Object.assign(globalThis, { Thread, Lock }); Reflect.set(globalThis, "Thread", Thread);`,
+    `(root => { root.Thread = Thread; })(globalThis); const T = Thread; globalThis.Thread = T;`,
+    `const api = { Thread }; Object.assign(globalThis, { ...api });`,
+    `Thread.current; Object.defineProperty(globalThis, "Thread", Object.getOwnPropertyDescriptor(globalThis, "Thread"));`,
+    `Thread.current; const d = Reflect.getOwnPropertyDescriptor(globalThis, "Thread"); Reflect.defineProperty(globalThis, "Thread", { ...d, enumerable: true });`,
+    `Object.defineProperties(globalThis, { Thread: { value: Thread, ...{ enumerable: true } } });`,
+    `Thread.current; (g => { for (const k of ["Thread"]) Object.defineProperty(g, k, Object.getOwnPropertyDescriptor(g, k)); })(globalThis);`,
+    `Thread.current; Object.defineProperties(globalThis, { Thread: { enumerable: false } });`,
     `import { Pool } from "pool"; new Pool().run(() => {});`,
     `import { count } from "pool"; count({ n: 0 });`,
     `import "pool"; const A = Atomics; A.add({ n: 0 }, "n", 1);`,
@@ -81,6 +89,7 @@ describe("has no threads", () => {
     `globalThis.Condition = class {}; new Condition();`,
     `for (const name of ["Lock", "Condition"]) globalThis[name] ??= Map; new Lock().has(1); new Condition().has(1);`,
     `if (typeof Lock === "function") new Lock(); if (globalThis.ThreadLocal) new ThreadLocal(); const { Condition: C } = globalThis;`,
+    `const previous = globalThis.Thread; globalThis.noConflict = () => { globalThis.Thread = previous; };`,
     `if (false) new Thread(() => {});`,
     `export {}; function unused() { new Thread(() => {}); }`,
     `import { double } from "pool"; import { Readable } from "node:stream"; await Readable.from([double(1)]).toArray();`,
@@ -120,12 +129,27 @@ describe("a program with a global of its own", () => {
     `Reflect.defineProperty(globalThis, "NAME", { get: () => Own });`,
     `Reflect.set(globalThis, "NAME", Own);`,
     `Object.assign(globalThis, { NAME: Own });`,
+    `Reflect.set(globalThis, ["NAME"].join(), Map); Object.assign(globalThis, { NAME }, { NAME: Own });`,
+    `Object.defineProperty(globalThis, "NAME", Object.getOwnPropertyDescriptor({ NAME: Own }, "NAME"));`,
+    `globalThis.Mine = Own; Object.defineProperty(globalThis, "NAME", Object.getOwnPropertyDescriptor(globalThis, "Mine"));`,
+    `{ const all = { NAME: {} }; all.NAME.value = Own; Object.defineProperties(globalThis, all); }`,
+    `Object.defineProperties(globalThis, { NAME: { __proto__: { value: Own } } });`,
+    `{ const NAME = Own; Object.assign(globalThis, { NAME }); }`,
+    `{ const api = { NAME: globalThis.NAME }; api.NAME ??= Own; Object.assign(globalThis, api); }`,
+    `{ const d = { ...Object.getOwnPropertyDescriptor(globalThis, "NAME") }; d.value ??= Own; Object.defineProperty(globalThis, "NAME", d); }`,
+    `module.exports = {}; with ({ NAME: Own }) globalThis.NAME ??= NAME;`,
+    `globalThis.NAME = globalThis.NAME || Own;`,
+    `[globalThis.NAME = NAME] = [Own];`,
+    `Object.defineProperty(globalThis, "NAME", { value: Own, ...Object.getOwnPropertyDescriptor(globalThis, "NAME") });`,
   ])("keeps it: %s", async store => expect(await outputOf(filesOf(store))).toBe("true true false"));
 
-  test.concurrent("does not get the built-in's type", async () => {
+  test.concurrent.each([
+    `globalThis.Condition ??=`,
+    `export const start = f => new globalThis.Thread(f); globalThis.Condition =`,
+  ])("does not get the built-in's type: %s", async store => {
     const files = {
       "main.ts": `import { condition } from "./own.js"; console.log(condition.test());`,
-      "own.js": `globalThis.Condition ??= class { test() { return "own"; } }; export const condition = new Condition();`,
+      "own.js": `${store} class { test() { return "own"; } }; export const condition = new Condition();`,
     };
     expect(await outputOf(files)).toBe("own");
   });
@@ -142,6 +166,7 @@ describe("a dependency that may define Thread", () => {
       if (typeof module === "object" && module.exports) module.exports = factory();
       else root.Thread = factory();
     })(typeof self !== "undefined" ? self : this, () => class {});`,
+    "node_modules/umd/use.js": `require("./index.js"); new Thread();`,
   };
   const start = `import "umd"; new Thread(() => {});`;
   const flag = "--compile-exec-argv=--useJSThreads";
@@ -151,7 +176,7 @@ describe("a dependency that may define Thread", () => {
       using dir = tempDir("aot-has-threads", files);
       const result = await compile(String(dir), files, { flags });
       built(result);
-      return result.stderr.replaceAll("\\", "/").match(/^warn: .*|main\.js:\d+/gm) ?? [];
+      return result.stderr.replaceAll("\\", "/").match(/^warn: .*|(main|pool\/index)\.js:\d+/gm) ?? [];
     });
 
   test.concurrent.each([`new Thread(() => {});`, `const { Thread: T } = globalThis; new T(() => {});`])(
@@ -167,13 +192,29 @@ describe("a dependency that may define Thread", () => {
   );
 
   test.concurrent.each([
+    [`import "umd";`, "pool/index.js:4"],
+    [start, "main.js:1"],
+  ])("is named if another package uses it: %s", async (main, place) => {
+    expect(await warningsOf(`${main} import { start } from "pool"; start(() => {});`)).toEqual([
+      expect.stringContaining(
+        `TS100700: This program is compiled without threads, because "node_modules/umd/index.js"`,
+      ),
+      place,
+    ]);
+  });
+
+  test.concurrent.each([
     ["the build asks for threads", start, [flag]],
     ["the program defines it too", `${start} globalThis.Thread = Map;`, []],
+    ["the program defines it for a package", `import { start } from "pool"; globalThis.Thread = Map; start();`, []],
     ["the program imports it", `import Thread from "umd"; new Thread();`, []],
     ["the program only tests for it", `import "umd"; console.log(typeof Thread);`, []],
     ["the use is left out", `import "umd"; function unused() { new Thread(() => {}); }`, []],
     ["a comment says so", `// bun-ignore TS100700\n${start}`, []],
-    ["only a dependency uses it", `import "umd"; import { start } from "pool"; start(() => {});`, []],
+    ["a pattern is left out", `import "umd"; function unused() { const { Thread: T } = globalThis; }`, []],
+    ["a dependency's use is left out", `import "umd"; import { double } from "pool"; double(1);`, []],
+    ["a default is left out", `import "umd"; function unused({ T = Thread }) {}`, []],
+    ["only that dependency uses it", `import "umd/use.js";`, []],
   ])("is not if %s", async (_, main, flags) => expect(await warningsOf(main, flags)).toEqual([]));
 });
 
@@ -266,6 +307,18 @@ describe("types", () => {
     ["need no reference", uses, []],
     ["are added to the Lock of the DOM", `/// <reference lib="dom" />` + uses, []],
     ["are not there without Thread", `export const local = new ThreadLocal();`, ["TS2304"]],
+    ["come with globalThis.Thread", `const c = new Condition(); new globalThis.Thread(() => c.notify()).join();`, []],
+    ["come with a pattern", `const { Thread: T } = globalThis; new T(() => new ThreadLocal<number>());`, []],
+    [
+      "do not come with a Thread of its own",
+      `const g: any = globalThis; g.Thread = g.Thread ?? Map; new g.Thread(); new ThreadLocal();`,
+      ["TS2304"],
+    ],
+    [
+      "do not come with a Condition of its own",
+      `// @ts-ignore\nglobalThis.Condition = Map; const c = new Condition(), T = globalThis.Thread;\nc.has(T);`,
+      [],
+    ],
     ["are checked", uses + `export const wrong: string = thread.join();`, ["TS2322"]],
     [
       "give way to the program's own",
@@ -274,6 +327,11 @@ describe("types", () => {
     ],
     ["are not there without a use", `export let thread: Thread; Atomics.add({ n: 0 }, "n", 1);`, ["TS2304", "TS2769"]],
   ])("%s", async (_, main, expected) => expect(await typeErrorsOf({ "main.ts": main })).toEqual(expected));
+
+  test.concurrent.each(["main.ts", "main.js"])("come with the flag in %s", async name => {
+    const files = { [name]: `// @ts-check\nexport const local = new ThreadLocal();` };
+    expect(await typeErrorsOf(files, ["--compile-exec-argv=--useJSThreads"])).toEqual([]);
+  });
 });
 
 test.concurrent("threads bring no module into a program with a stream but their own", async () => {

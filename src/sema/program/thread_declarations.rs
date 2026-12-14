@@ -5,6 +5,7 @@ use super::{FileId, Files, Sym};
 use crate::atom::Atom;
 use crate::bind::SymbolId;
 use crate::hir::ExprKind;
+use crate::resolve::CodeHost;
 
 pub const THREAD_DECLARATIONS_PATH: &[u8] = b"/$bun/types/threads.d.ts";
 
@@ -14,22 +15,30 @@ impl Files<'_> {
     }
 
     /// After the globals of the other files are merged.
-    pub(super) fn merge_thread_declarations(&mut self, file: FileId) {
+    pub(super) fn merge_thread_declarations(&mut self, file: FileId, host: Option<&dyn CodeHost>) {
         let bound = self.bound(file);
         let locals: Vec<(Atom, SymbolId)> = bound.table(bound.scopes[0].locals).to_vec();
         let undeclared: Vec<Atom> = (locals.iter().map(|&(name, _)| name))
             .filter(|&name| !self.globals.contains_key(name))
             .collect();
         let compiled = self.compiled_files();
-        let names_one_of = |names: &[Atom]| {
-            compiled.iter().any(|&code| {
-                let hir = self.hir(code);
-                (self.bound(code).free_idents.iter()).any(|&(expr, _)| {
-                    matches!(hir[expr].kind, ExprKind::Ident(name) if names.contains(&name))
-                })
+        let names_one_of = |code: FileId, names: &[Atom]| {
+            let hir = self.hir(code);
+            (self.bound(code).free_idents.iter()).any(|&(expr, _)| {
+                matches!(hir[expr].kind, ExprKind::Ident(name) if names.contains(&name))
             })
         };
-        let is_needed = names_one_of(&undeclared) && names_one_of(&[self.atoms.intern(b"Thread")]);
+        let naming = || compiled.iter().filter(|&&it| names_one_of(it, &undeclared));
+        let names_thread = || {
+            let thread = [self.atoms.intern(b"Thread")];
+            compiled.iter().any(|&it| names_one_of(it, &thread))
+        };
+        // In JavaScript that is not checked, an undeclared name can be a global of the program's own.
+        let is_checked = |&it: &FileId| !self.module(it).facts.kind.is_js() || self.is_check_js(it);
+        let is_needed = naming().next().is_some()
+            && (names_thread()
+                || (naming().any(is_checked)
+                    && host.is_some_and(|it| it.provides_thread_classes(self))));
         // A check that compiles nothing has the file only if it is to count.
         if !compiled.is_empty() && !is_needed {
             return;

@@ -7,7 +7,7 @@ use super::resolver::Resolver;
 use super::written_members::holder_of;
 use crate::builtins::table::{self, BuiltinId};
 use bun_sema::atom::Atom;
-use bun_sema::bind::{AssignmentTarget, Binding};
+use bun_sema::bind::{AssignmentTarget, Binding, Parent};
 use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, PatId, PropKey};
 use bun_sema::node::NodeData;
 
@@ -26,6 +26,7 @@ const GLOBALS: [BuiltinId; 6] = [
 pub struct ThreadGlobals {
     used: bool,
     stored: bool,
+    stores_other_class: bool,
 }
 
 impl ThreadGlobals {
@@ -38,9 +39,14 @@ impl ThreadGlobals {
         self.stored
     }
 
+    pub fn stores_other_class(self) -> bool {
+        self.stores_other_class
+    }
+
     pub fn add(&mut self, other: ThreadGlobals) {
         self.used |= other.used;
         self.stored |= other.stored;
+        self.stores_other_class |= other.stores_other_class;
     }
 }
 
@@ -75,10 +81,12 @@ impl Resolver<'_, '_> {
             }
             self.output.mentions_that_observe_threads.push(Some(expr));
             if GLOBALS[position] != BuiltinId::Thread {
+                self.output.thread_globals.stores_other_class |=
+                    GLOBALS[position] != BuiltinId::Atomics && self.may_be_created_by_store(expr);
                 continue;
             }
             if self.may_be_created_by_store(expr) {
-                self.output.thread_globals.stored = true;
+                self.output.thread_globals.stored |= !self.is_assigned_global(expr, name);
             } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
                 self.note_use_of_thread(NodeData::Expr(expr));
             }
@@ -99,6 +107,16 @@ impl Resolver<'_, '_> {
         }
     }
 
+    fn is_assigned_global(&self, target: ExprId, name: Atom) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let Parent::Expr(store) = bound.parent_of_expr(self.outermost_assertion_of(target)) else {
+            return false;
+        };
+        // In a pattern, the value is only a default.
+        matches!(hir[store].kind, ExprKind::Assign { value, .. } if self.is_value_of_global(value, name))
+            && bound.get_assignment_target(hir, store).is_none()
+    }
+
     /// By a call, or through a variable: `(root => { root.Thread = Own })(globalThis)`.
     fn may_define_global_indirectly(&self, name: Atom) -> bool {
         let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
@@ -116,6 +134,7 @@ impl Resolver<'_, '_> {
                     key == MemberKey::Name(name)
                         && self.may_be_created_by_store(expr)
                         && self.global_object_flows_to(object)
+                        && !self.is_assigned_global(expr, name)
                 }
                 None => spells_key && self.is_call_that_may_define_global(expr, name),
             };

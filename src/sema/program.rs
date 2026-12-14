@@ -8318,7 +8318,7 @@ impl<'s> Files<'s> {
                 true => None,
                 false => files.by_path.get(&options.declarations_of_last_resort[..]),
             };
-            files.merge(host, &declaring, last_resort);
+            files.merge(host, compile.map(|it| it.host), &declaring, last_resort);
         });
         steps.end("merge beside components and tables of packages");
         files.components = components.lock().take().unwrap_or(Components::EMPTY);
@@ -9685,7 +9685,13 @@ impl<'s> Files<'s> {
     /// `declaring` is `order` minus the modules without a global augmentation, an `export as namespace` or a
     /// `declare module`.
     /// `last_resort`: `Options::declarations_of_last_resort`.
-    fn merge(&mut self, host: &dyn Host, declaring: &[FileId], last_resort: Option<FileId>) {
+    fn merge(
+        &mut self,
+        host: &dyn Host,
+        code_host: Option<&dyn crate::resolve::CodeHost>,
+        declaring: &[FileId],
+        last_resort: Option<FileId>,
+    ) {
         self.records_module_links = true;
         self.make_global_this_symbol();
         // `initializeChecker`: file by file, the declarations of scripts and the names under which
@@ -9774,7 +9780,7 @@ impl<'s> Files<'s> {
             }
         }
         if let Some(id) = of_threads {
-            self.merge_thread_declarations(id);
+            self.merge_thread_declarations(id, code_host);
         }
         if let Some(id) = last_resort {
             let bound = self.bound(id);

@@ -14,7 +14,7 @@ use bun_sema::bind::{
     AssignmentTarget, Binding, BindingInitializer, BindingStability, Decl, Parent, PatParent,
     StoreKind, SymbolId,
 };
-use bun_sema::fold::{Constant, FoldedValue};
+use bun_sema::fold::{Constant, Decision, FoldedValue};
 use bun_sema::hir::{
     BinOp, CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, MemberKind, NodeData,
     PatId, PatKind, PropKey, PropKind, StmtKind,
@@ -1984,26 +1984,109 @@ impl Resolver<'_, '_> {
             while let Some(place) = walk.pending.pop() {
                 knows_all &= self.step_to_keys(place, &mut walk);
             }
-            (walk.keys, knows_all)
+            (walk, knows_all)
         };
         let may_give_value = |descriptor| {
-            let (keys, knows_all) = keys_of(&[descriptor]);
+            let (walk, knows_all) = keys_of(&[descriptor]);
             let gives_value = |key| matches!(key, WrittenKey::Text(known::value | known::get));
-            !knows_all || keys.into_iter().any(gives_value)
+            (!knows_all || walk.keys.into_iter().any(gives_value))
+                && !self.is_descriptor_of_global(descriptor, name)
         };
-        let keys = match (function, &operands[..]) {
+        let is_name = |key: &WrittenKey| matches!(*key, WrittenKey::Text(text) if text == name);
+        match (function, &operands[..]) {
             (
                 BuiltinId::ObjectDefineProperty | BuiltinId::ReflectDefineProperty,
                 &[key, descriptor],
-            ) if may_give_value(descriptor) => self.find_written_keys(key),
-            (BuiltinId::ReflectSet, &[key, _]) => self.find_written_keys(key),
-            (BuiltinId::ObjectAssign | BuiltinId::ObjectDefineProperties, sources) => {
-                Some(keys_of(sources).0)
+            ) => self.may_be_key(key, name) && may_give_value(descriptor),
+            (BuiltinId::ReflectSet, &[key, value]) => {
+                self.may_be_key(key, name) && !self.is_value_of_global(value, name)
             }
-            _ => None,
-        };
-        let mut keys = keys.into_iter().flatten();
+            (BuiltinId::ObjectAssign | BuiltinId::ObjectDefineProperties, sources) => {
+                let (walk, _) = keys_of(sources);
+                let count_keeping = |object: &ExprId| {
+                    let ExprKind::Object(properties) = hir[*object].kind else {
+                        return 0;
+                    };
+                    let has_descriptors =
+                        function == BuiltinId::ObjectDefineProperties && sources.contains(object);
+                    let keeping = properties.iter().map(|it| &hir[it]).filter(|it| {
+                        it.key == PropKey::Name(name)
+                            && matches!(it.kind, PropKind::Init | PropKind::Shorthand)
+                            && match has_descriptors {
+                                true => self.is_descriptor_of_global(it.value, name),
+                                false => self.is_value_of_global(it.value, name),
+                            }
+                    });
+                    keeping.count()
+                };
+                let keeping: usize = walk.objects_seen.iter().map(count_keeping).sum();
+                walk.keys.iter().filter(|it| is_name(it)).count() > keeping
+            }
+            _ => false,
+        }
+    }
+
+    fn may_be_key(&self, key: ExprId, name: Atom) -> bool {
+        let mut keys = self.find_written_keys(key).into_iter().flatten();
         keys.any(|key| matches!(key, WrittenKey::Text(text) if text == name))
+    }
+
+    fn skip_stable_variables(&self, value: ExprId) -> ExprId {
+        let hir = self.input.hir;
+        (0..MOST_VARIABLES_FOLLOWED).fold(hir.skip_type_assertions(value), |value, _| {
+            hir.skip_type_assertions(self.find_key_initializer(value))
+        })
+    }
+
+    /// The bare name throws unless the global exists. `globalThis.name` does not, so fallbacks and `noConflict()` read that.
+    pub(super) fn is_value_of_global(&self, value: ExprId, name: Atom) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let value = self.skip_stable_variables(value);
+        matches!(hir[value].kind, ExprKind::Ident(it) if it == name)
+            && matches!(bound.binding(value), Binding::Free)
+            && matches!(self.input.decisions.decision(value), Decision::Unknown)
+            && bound.dynamic_lookup_scope(NodeData::Expr(value)).is_none()
+    }
+
+    fn is_descriptor_of_global(&self, descriptor: ExprId, name: Atom) -> bool {
+        let hir = self.input.hir;
+        let is_asked_for = |value| {
+            let ExprKind::Call(call) = hir[self.skip_stable_variables(value)].kind else {
+                return false;
+            };
+            let mut operands = hir.ids(hir[call].args);
+            matches!(
+                self.find_function_run_by(hir[call].callee),
+                Some(
+                    BuiltinId::ObjectGetOwnPropertyDescriptor
+                        | BuiltinId::ReflectGetOwnPropertyDescriptor
+                )
+            ) && operands
+                .next()
+                .is_some_and(|it| self.global_object_flows_to(it))
+                && operands.next().is_some_and(|it| self.may_be_key(it, name))
+        };
+        let literal = self.skip_stable_variables(descriptor);
+        let ExprKind::Object(properties) = hir[literal].kind else {
+            return is_asked_for(descriptor);
+        };
+        // One in a variable can be given a value later.
+        let mut keeps_value = literal == hir.skip_type_assertions(descriptor);
+        for property in properties.iter().map(|it| &hir[it]) {
+            keeps_value &= match (property.key, property.kind) {
+                (_, PropKind::Spread) => is_asked_for(property.value),
+                (PropKey::Name(known::value), PropKind::Init | PropKind::Shorthand)
+                    if self.is_value_of_global(property.value, name) =>
+                {
+                    return true;
+                }
+                (PropKey::Name(key), _) => {
+                    !matches!(key, known::value | known::get | known::__proto__)
+                }
+                _ => false,
+            };
+        }
+        keeps_value
     }
 
     pub(super) fn global_object_flows_to(&self, object: ExprId) -> bool {

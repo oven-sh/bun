@@ -1,11 +1,11 @@
 //! A program whose files use threads has none if all of that lies in code that the executable leaves out.
 
-use super::program_reach::LeftOutCode;
+use super::bind_stage::lies_in_left_out_code;
+use super::program_reach::{LeftOutCode, package_of};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span};
-use crate::load::is_in_node_modules;
 use crate::load::sources::parsed_source;
-use bun_sema::bind::{FnOwner, MemberOwner, Parent};
+use bun_sema::bind::{FnOwner, MemberOwner, Parent, PatParent};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::ExprId;
 use bun_sema::node::NodeData;
@@ -25,30 +25,53 @@ pub(super) fn warn_if_dependency_turns_threads_off(
     left_out: &LeftOutCode,
 ) {
     let files = view.files();
-    let is_own = |file| !is_in_node_modules(files.file_name(file));
+    let package = |file| package_of(files.file_name(file));
     let resolved = || {
         let compiled = files.compiled_files().iter();
         compiled.filter_map(|&file| Some((file, &parsed_source(files, file)?.builtins)))
     };
-    let storing = || resolved().filter(|(_, it)| it.thread_globals().is_stored());
-    let mut uses =
-        resolved().flat_map(|(file, it)| it.uses_of_thread().iter().map(move |&node| (file, node)));
-    let span = uses.find_map(|(file, node)| {
-        let hir = files.hir(file);
-        let span = Span::of_node(hir, file, node);
-        let is_kept = left_out.files.binary_search(&file).is_err()
-            && !matches!(node, NodeData::Expr(it) if is_left_out(files, left_out, file, it));
-        let is_written =
-            !hir.is_in_known_evaluation(span.start) && !hir.is_in_copied_factory(span.start);
-        (is_own(file) && is_kept && is_written).then_some(span)
-    });
-    if span.is_none() || storing().any(|(file, _)| is_own(file)) {
+    let storing: Vec<FileId> = resolved()
+        .filter_map(|(file, it)| it.thread_globals().is_stored().then_some(file))
+        .collect();
+    if storing.is_empty() || storing.iter().any(|&file| package(file).is_empty()) {
         return;
     }
-    for (file, _) in storing() {
+    let uses = resolved()
+        .flat_map(|(file, it)| it.uses_of_thread().iter().map(move |&node| (file, node)))
+        .filter(|&(file, _)| storing.iter().all(|&it| package(it) != package(file)));
+    let spans = uses.filter_map(|(file, node)| {
+        let hir = files.hir(file);
+        let span = Span::of_node(hir, file, node);
+        let is_kept = !expression_of_use(files, file, node)
+            .is_some_and(|it| is_left_out(files, left_out, file, it));
+        let is_written =
+            !hir.is_in_known_evaluation(span.start) && !hir.is_in_copied_factory(span.start);
+        (is_kept && is_written).then_some(span)
+    });
+    // The program's own files come first, since a comment there can silence it.
+    let (own, others): (Vec<Span>, Vec<Span>) = spans.partition(|it| package(it.file).is_empty());
+    let span =
+        (own.into_iter().chain(others)).find(|&it| !lies_in_left_out_code(files, left_out, it));
+    if span.is_none() {
+        return;
+    }
+    for &file in &storing {
         let path = view.sources.module_paths(file).display_path;
         let warning = Diagnostic::new(Code::DependencyTurnsThreadsOff, span, &[path]);
         diagnostics.add(Some(view), warning);
+    }
+}
+
+fn expression_of_use(files: &Files<'_>, file: FileId, mut node: NodeData) -> Option<ExprId> {
+    loop {
+        node = match node {
+            NodeData::Expr(expression) => return expression.some(),
+            NodeData::Pat(pattern) => match files.bound(file).pat_parent[pattern.idx()] {
+                PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => NodeData::Pat(outer),
+                declaration => NodeData::Expr(declaration.initializer(files.hir(file))),
+            },
+            _ => return None,
+        };
     }
 }
 

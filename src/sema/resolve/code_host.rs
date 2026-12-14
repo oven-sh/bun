@@ -10,7 +10,7 @@ use crate::hir::{CallId, ExprId, File};
 use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
-use crate::program::{HostLoader, HostModuleId};
+use crate::program::{Files, HostLoader, HostModuleId};
 use crate::resolve::{JsDocComments, join_unrooted, normalize_slashes, parent_directory};
 use crate::session::Arena;
 use std::any::Any;
@@ -146,6 +146,10 @@ pub trait CodeHost: Host {
 
     fn declarations_beside_bun_types(&self, _are_installed: bool) -> Vec<Vec<u8>> {
         Vec::new()
+    }
+
+    fn provides_thread_classes(&self, _files: &Files<'_>) -> bool {
+        false
     }
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {

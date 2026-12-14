@@ -17,7 +17,7 @@ use bun_sema::fold::Decisions;
 use bun_sema::hir::{self, CallId, ExprId, ExprKind, File, NodeData, StmtId, StmtKind};
 use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
-use bun_sema::program::{HostLoader, HostModuleId, THREAD_DECLARATIONS_PATH};
+use bun_sema::program::{Files, HostLoader, HostModuleId, THREAD_DECLARATIONS_PATH};
 use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
     CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp,
@@ -36,6 +36,7 @@ use bun_sema_parser::{
 };
 use bun_threading::Guarded;
 
+use crate::builtins::resolve::ThreadGlobals;
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
@@ -86,7 +87,7 @@ use crate::load::runtime_types;
 use crate::load::source_provider::{SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
-    parsed_source_mut,
+    parsed_source, parsed_source_mut,
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
@@ -1588,6 +1589,15 @@ impl CodeHost for LoadHost<'_> {
             files.push(runtime_types::GLOBALS_OF_TEST_RUNNER.to_vec());
         }
         files
+    }
+
+    fn provides_thread_classes(&self, files: &Files<'_>) -> bool {
+        let mut all = ThreadGlobals::default();
+        for source in (files.compiled_files().iter()).filter_map(|&it| parsed_source(files, it)) {
+            all.add(source.builtins.thread_globals());
+        }
+        (self.input.options.aot.asks_for_js_threads || all.need_threads())
+            && !all.stores_other_class()
     }
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {

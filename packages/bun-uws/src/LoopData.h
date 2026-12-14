@@ -23,6 +23,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <wtf/Assertions.h>
@@ -79,7 +80,6 @@ public:
     LoopData() {
         corkSlots[0].buffer = allocateCorkBuffer();
         corkSlots[1].buffer = allocateCorkBuffer();
-        updateDate();
     }
 
     /* Returns the slot index this socket is corked in, or INVALID_CORK_SLOT. */
@@ -183,6 +183,14 @@ public:
             tstruct.tm_hour % 99,
             tstruct.tm_min % 99,
             tstruct.tm_sec % 99);
+    }
+
+    /* The first response asks for it, and then a timer keeps it up to date. */
+    std::string_view dateHeader() {
+        if (dateSecond == -1) {
+            updateDate();
+        }
+        return std::string_view(date, 29);
     }
 
     char date[32];

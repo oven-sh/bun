@@ -1706,7 +1706,7 @@ impl<'a> Resolver<'a> {
                 if !symlink_path.is_empty() {
                     path.set_realpath(symlink_path);
                     if !result.file_fd.is_valid() {
-                        result.file_fd = query.entry().cache().fd;
+                        result.file_fd = query.entry().fd();
                     }
 
                     if let Some(debug) = self.debug_logs.as_mut() {
@@ -1725,7 +1725,7 @@ impl<'a> Resolver<'a> {
                 {
                     let store_fd = self.store_fd;
 
-                    if !query.entry().cache().fd.is_valid() && store_fd {
+                    if !query.entry().fd().is_valid() && store_fd {
                         // I/O errors propagate so `resolveAndAutoInstall` can
                         // return them as `Result.Union.failure` — never
                         // panic on EACCES/EMFILE/ELOOP here.
@@ -1733,8 +1733,8 @@ impl<'a> Resolver<'a> {
                             .map_err(Into::<crate::Error>::into)?;
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
-                            let _entry_guard = query.entry().mutex.lock_guard();
-                            query.entry().set_cache_fd(file);
+                            let _entry_guard = query.entry().lock();
+                            query.entry().set_fd_locked(file);
                         }
                         Fs::FileSystem::set_max_fd(file.native());
                     }
@@ -1745,11 +1745,11 @@ impl<'a> Resolver<'a> {
                     scopeguard::defer! {
                         if need_close {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
-                            let _entry_guard = e.mutex.lock_guard();
-                            let fd = e.cache().fd;
+                            let _entry_guard = e.lock();
+                            let fd = e.fd();
                             if fd.is_valid() {
                                 fd.close();
-                                e.set_cache_fd(FD::INVALID);
+                                e.set_fd_locked(FD::INVALID);
                             }
                         }
                     }
@@ -1762,15 +1762,9 @@ impl<'a> Resolver<'a> {
                             bstr::BStr::new(path.text())
                         ));
                     }
-                    {
-                        // Every cached-`Entry` rewrite takes the per-entry mutex.
-                        let _entry_guard = query.entry().mutex.lock_guard();
-                        query
-                            .entry()
-                            .set_cache_symlink(Interned::from_static(symlink));
-                    }
+                    query.entry().set_symlink(Interned::from_static(symlink));
                     if !result.file_fd.is_valid() && store_fd {
-                        result.file_fd = query.entry().cache().fd;
+                        result.file_fd = query.entry().fd();
                     }
 
                     path.set_realpath(symlink);
@@ -3684,7 +3678,7 @@ impl<'a> Resolver<'a> {
                         secondary: None,
                     },
                     dirname_fd,
-                    file_fd: entry_query.entry().cache().fd,
+                    file_fd: entry_query.entry().fd(),
                     dir_info: Some(resolved_dir_info),
                     is_node_module: true,
                     package_json: Some(resolved_dir_info.package_json.unwrap_or(package_json)),
@@ -3831,7 +3825,7 @@ impl<'a> Resolver<'a> {
                 secondary: None,
             },
             dirname_fd,
-            file_fd: query.entry().cache().fd,
+            file_fd: query.entry().fd(),
             dir_info: Some(resolved_dir_info),
             is_node_module: true,
             package_json: Some(resolved_dir_info.package_json.unwrap_or(package_json)),
@@ -5432,7 +5426,7 @@ impl<'a> Resolver<'a> {
                     return Some(LoadResult {
                         path: abs_path.as_bytes(),
                         dirname_fd: plain_dirname_fd,
-                        file_fd: query.entry().cache().fd,
+                        file_fd: query.entry().fd(),
                     });
                 }
             }
@@ -5507,7 +5501,7 @@ impl<'a> Resolver<'a> {
                                     })
                                     .as_bytes(),
                                 dirname_fd: ts_dirname_fd,
-                                file_fd: query.entry().cache().fd,
+                                file_fd: query.entry().fd(),
                             });
                         }
                     }
@@ -5578,7 +5572,7 @@ impl<'a> Resolver<'a> {
                         })
                         .as_bytes(),
                     dirname_fd,
-                    file_fd: query.entry().cache().fd,
+                    file_fd: query.entry().fd(),
                 });
             }
         }
@@ -5670,13 +5664,11 @@ impl<'a> Resolver<'a> {
                 if let Some(parent_entries) = parent_.get_entries(entries_map, self.generation) {
                     if let Some(lookup) = parent_entries.get(base) {
                         let entries_fd = entries!().fd;
-                        if entries_fd.is_valid()
-                            && !lookup.entry().cache().fd.is_valid()
-                            && self.store_fd
+                        if entries_fd.is_valid() && !lookup.entry().fd().is_valid() && self.store_fd
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
-                            let _entry_guard = lookup.entry().mutex.lock_guard();
-                            lookup.entry().set_cache_fd(entries_fd);
+                            let _entry_guard = lookup.entry().lock();
+                            lookup.entry().set_fd_locked(entries_fd);
                         }
 
                         let mut symlink = lookup.entry().symlink(self.rfs(), self.store_fd);
@@ -5712,13 +5704,7 @@ impl<'a> Resolver<'a> {
                                 );
                                 logs.add_note(buf);
                             }
-                            {
-                                // Every cached-`Entry` rewrite takes the per-entry mutex.
-                                let _entry_guard = lookup.entry().mutex.lock_guard();
-                                lookup
-                                    .entry()
-                                    .set_cache_symlink(Interned::from_static(symlink));
-                            }
+                            lookup.entry().set_symlink(Interned::from_static(symlink));
                             info.abs_real_path = symlink;
                         }
                     }

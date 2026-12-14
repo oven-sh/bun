@@ -85,7 +85,7 @@ public:
     explicit OpenSSLCryptoScoped(auto... arguments) { init(&m_value, arguments...); }
     ~OpenSSLCryptoScoped() { cleanup(&m_value); }
 
-    T* get() { return &m_value; }
+    T* get() LIFETIME_BOUND { return &m_value; }
 
 private:
     T m_value;

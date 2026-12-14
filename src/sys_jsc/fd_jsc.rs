@@ -33,10 +33,9 @@ impl FdJsc for Fd {
     // If a non-number is given, returns null.
     // If the given number is not an fd (negative), an error is thrown and error.JSException is returned.
     fn from_js_validated(value: JSValue, global: &JSGlobalObject) -> JsResult<Option<Fd>> {
-        if !value.is_number() {
+        let Some(float) = value.get_number() else {
             return Ok(None);
-        }
-        let float = value.as_number();
+        };
         if float % 1.0 != 0.0 {
             return Err(global.throw_range_error(
                 float,

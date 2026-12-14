@@ -2,8 +2,9 @@ use crate::options::Loader;
 // `bake::Side` / `jsc.api.BuildArtifact.OutputKind` are TYPE_ONLY move-ins;
 // the `options` module already defines them locally.
 use crate::Error;
+use crate::aot::FileIdentity;
 use crate::options::{OutputKind, Side};
-use bun_sys::Fd;
+use bun_sys::{E, Fd, File, O};
 use std::borrow::Cow;
 
 pub struct OutputFile {
@@ -111,6 +112,7 @@ pub type IndexOptional = bun_core::GenericIndexOptional<u32, OutputFile>;
 
 #[derive(Clone)]
 pub enum Value {
+    Copy,
     Noop,
     Buffer { bytes: Box<[u8]> },
     Saved(SavedFile),
@@ -201,22 +203,75 @@ impl OutputFile {
                 // already written to disk
             }
             Value::Buffer { bytes } => {
-                let parent = bun_paths::dirname_or_root(&self.dest_path);
-                if !parent.is_empty() && parent != b"." {
-                    bun_sys::Dir::borrow(&root_dir).make_path(parent)?;
-                }
-
+                self.make_parent_dir(root_dir)?;
                 let _ = bun_sys::write_file(&bun_sys::WriteFileArgs {
                     data: bun_sys::WriteFileData::Buffer { buffer: bytes },
                     encoding: bun_sys::WriteFileEncoding::Buffer,
-                    mode: if self.is_executable { 0o755 } else { 0o644 },
+                    mode: self.file_mode(),
                     dirfd: root_dir,
                     file: bun_sys::PathOrFileDescriptor::Path(&self.dest_path),
                 })?;
             }
+            Value::Copy => self.copy_to(root_dir)?,
         }
         Ok(())
     }
+
+    fn copy_to(&self, root_dir: Fd) -> bun_sys::Result<()> {
+        let src_identity = FileIdentity::at(Fd::cwd(), &self.src_path)?;
+        // First, because `dest_path` can be `missing/../a.png`.
+        self.make_parent_dir(root_dir)?;
+        match FileIdentity::at(root_dir, &self.dest_path) {
+            Ok(dest_identity) if dest_identity.is_same_file(&src_identity) => return Ok(()),
+            Err(err) if err.get_errno() != E::ENOENT => return Err(err),
+            _ => {}
+        }
+        let src = File::openat(Fd::cwd(), &self.src_path, O::RDONLY | O::CLOEXEC, 0)?;
+        let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
+        let dest = File::openat(root_dir, &self.dest_path, flags, self.file_mode())?;
+        bun_sys::copy_file(src.fd(), dest.fd())
+    }
+
+    fn make_parent_dir(&self, root_dir: Fd) -> bun_sys::Result<()> {
+        let parent = bun_paths::dirname_or_root(&self.dest_path);
+        if parent.is_empty() || parent == b"." {
+            return Ok(());
+        }
+        bun_sys::Dir::borrow(&root_dir).make_path(parent)
+    }
+
+    fn file_mode(&self) -> bun_sys::Mode {
+        if self.is_executable { 0o755 } else { 0o644 }
+    }
+}
+
+/// A `Value::Copy` reads its source when it is written. Call this before the first write.
+pub fn buffer_overwritten_sources(
+    output_files: &mut [OutputFile],
+    root_dir: Fd,
+) -> bun_sys::Result<()> {
+    if !(output_files.iter()).any(|file| matches!(file.value, Value::Copy)) {
+        return Ok(());
+    }
+    let mut index_by_dest = bun_collections::HashMap::<FileIdentity, usize>::default();
+    for (index, file) in output_files.iter().enumerate() {
+        // `write_to_disk` reports these errors.
+        if file.make_parent_dir(root_dir).is_ok()
+            && let Ok(dest_identity) = FileIdentity::at(root_dir, &file.dest_path)
+        {
+            index_by_dest.insert(dest_identity, index);
+        }
+    }
+    for (index, file) in output_files.iter_mut().enumerate() {
+        if matches!(file.value, Value::Copy)
+            && let Ok(src_identity) = FileIdentity::at(Fd::cwd(), &file.src_path)
+            && (index_by_dest.get(&src_identity)).is_some_and(|&dest_index| dest_index != index)
+        {
+            let bytes = File::read_from(Fd::cwd(), &file.src_path)?.into_boxed_slice();
+            file.value = Value::Buffer { bytes };
+        }
+    }
+    Ok(())
 }
 
 // `to_js` / `to_blob` are extension-trait methods that

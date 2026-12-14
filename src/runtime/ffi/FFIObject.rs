@@ -76,7 +76,8 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         ("closeCallback", ffi::Bun__FFI__closeCallback),
         ("cfunction", ffi::Bun__FFI__cfunction),
     ];
-    let object = JSValue::create_empty_object(global_object, fields.len() + 3);
+    let cell = JSObject::create_empty(global_object, fields.len() + 3);
+    let object = cell.to_js();
 
     for &(name, func) in &fields {
         object.put(
@@ -92,10 +93,7 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         Bun__FFI__CStringConstructor(global_object),
     );
 
-    FFI__ptr__put(
-        global_object,
-        object.get_object().expect("infallible: just created"),
-    );
+    FFI__ptr__put(global_object, cell);
     object.put(global_object, b"read", reader::to_js(global_object));
 
     object
@@ -120,12 +118,11 @@ pub(crate) mod reader {
     ];
 
     pub(crate) fn to_js(global_this: &JSGlobalObject) -> JSValue {
-        let obj = JSValue::create_empty_object(global_this, PUT_FNS.len());
-        let object = obj.get_object().expect("infallible: just created");
+        let object = JSObject::create_empty(global_this, PUT_FNS.len());
         for put in PUT_FNS {
             put(global_this, object);
         }
-        obj
+        object.to_js()
     }
 
     // ── slow-path (type-checked) readers ──────────────────────────────────────
@@ -144,8 +141,8 @@ pub(crate) mod reader {
         };
         let mut addr = base;
         if let Some(off_value) = arguments.get(1) {
-            if off_value.is_number() {
-                if !off_value.as_number().is_finite() {
+            if let Some(number) = off_value.get_number() {
+                if !number.is_finite() {
                     return Err(global_object.throw_invalid_arguments(format_args!(
                         "byteOffset must be a finite number"
                     )));
@@ -392,7 +389,7 @@ fn get_ptr_slice(
         }
         value.to_uint64_no_truncate() as usize
     } else {
-        if !value.is_number() || value.as_number() < 0.0 || value.as_number() > usize::MAX as f64 {
+        if (value.get_number()).is_none_or(|it| it < 0.0 || it > usize::MAX as f64) {
             return Err(global_this.throw_invalid_arguments(format_args!("ptr must be a number.")));
         }
         value.as_ptr_address()
@@ -406,7 +403,7 @@ fn get_ptr_slice(
     let mut addr: usize = num;
 
     if let Some(byte_off) = byte_offset {
-        if byte_off.is_number() {
+        if let Some(number) = byte_off.get_number() {
             let off = byte_off.to_int64();
             if off < 0 {
                 addr =
@@ -421,7 +418,7 @@ fn get_ptr_slice(
                 )));
             }
 
-            if !byte_off.as_number().is_finite() {
+            if !number.is_finite() {
                 return Err(global_this
                     .throw_invalid_arguments(format_args!("ptr must be a finite number.")));
             }

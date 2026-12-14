@@ -2328,10 +2328,9 @@ impl<'a> Transpiler<'a> {
             return Ok(None);
         };
         let file_path_text: &'static [u8] = crate::linker::dupe(file_path_ref.text);
-        let file_path_ext: &'static [u8] = crate::linker::dupe(file_path_ref.name().ext);
 
         // Step 1. Parse & scan
-        let loader = self.options.loader(file_path_ext);
+        let loader = self.options.loader(file_path_ref.name().ext);
 
         let mut file_path = Fs::Path::init(file_path_text);
 
@@ -2346,8 +2345,7 @@ impl<'a> Transpiler<'a> {
         output_file.side = None;
         output_file.entry_point_index = None;
 
-        // Each arm gives the bytes of the output and its extension with the dot.
-        let (bytes, ext): (Box<[u8]>, &[u8]) = match loader {
+        let bytes: Box<[u8]> = match loader {
             options::Loader::Jsx
             | options::Loader::Tsx
             | options::Loader::Js
@@ -2463,7 +2461,7 @@ impl<'a> Transpiler<'a> {
                 drop(data_url_body);
                 let bytes = writer.ctx.written().to_vec().into_boxed_slice();
                 debug_assert_eq!(printed, bytes.len());
-                (bytes, b".js")
+                bytes
             }
             options::Loader::Dataurl | options::Loader::Base64 => {
                 self.log().add_error_fmt(
@@ -2492,7 +2490,7 @@ impl<'a> Transpiler<'a> {
                 ) else {
                     return Ok(None);
                 };
-                (bytes, b".css")
+                bytes
             }
             options::Loader::Bunsh
             | options::Loader::SqliteEmbedded
@@ -2500,21 +2498,31 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Wasm
             | options::Loader::File
             | options::Loader::Napi => {
-                let Some((bytes, is_executable)) =
-                    self.read_copied_file(file_path_text, file_path.pretty)
-                else {
+                if let Err(err) = self.build_copied_file_output(&mut output_file) {
+                    self.log_read_error(file_path.pretty, err.name());
                     return Ok(None);
-                };
-                output_file.output_kind = options::OutputKind::Asset;
-                output_file.is_executable = is_executable;
-                (bytes, file_path_ext)
+                }
+                return Ok(Some(output_file));
             }
         };
 
         output_file.size = bytes.len();
-        output_file.dest_path = self.transform_only_dest_path(file_path_text, ext, &bytes);
+        output_file.dest_path = self.transform_only_dest_path(&output_file, &bytes);
         output_file.value = crate::output_file::Value::Buffer { bytes };
         Ok(Some(output_file))
+    }
+
+    #[cold]
+    fn log_read_error(&self, file_path_pretty: &[u8], error_name: &[u8]) {
+        self.log().add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "Could not read \"{}\": {}",
+                bstr::BStr::new(file_path_pretty),
+                bun_core::coreutils_error_map::Described(error_name),
+            ),
+        );
     }
 
     fn entry_naming_template(&self) -> options::PathTemplate {
@@ -2528,12 +2536,21 @@ impl<'a> Transpiler<'a> {
     /// Mirrors the entry-point naming in `computeChunks`.
     fn transform_only_dest_path(
         &self,
-        file_path_text: &[u8],
-        ext: &[u8],
+        output_file: &options::OutputFile,
         output: &[u8],
     ) -> Box<[u8]> {
-        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, file_path_text);
+        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, &output_file.src_path);
         let pathname = Fs::PathName::init(&rel_to_root);
+        let is_asset = output_file.output_kind == options::OutputKind::Asset;
+
+        // With its dot.
+        let ext: &[u8] = if is_asset {
+            pathname.ext
+        } else if output_file.loader == options::Loader::Css {
+            b".css"
+        } else {
+            b".js"
+        };
 
         let mut template = self.entry_naming_template();
         template.placeholder.dir = pathname.dir.into();
@@ -2577,15 +2594,7 @@ impl<'a> Transpiler<'a> {
         let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "Could not read \"{}\": {}",
-                        bstr::BStr::new(file_path_pretty),
-                        bun_core::coreutils_error_map::Described(err.name()),
-                    ),
-                );
+                self.log_read_error(file_path_pretty, err.name().as_bytes());
                 return None;
             }
         };
@@ -2676,42 +2685,26 @@ impl<'a> Transpiler<'a> {
         Some(result.code.into_boxed_slice())
     }
 
-    /// Cold path like `build_css_output`. Not read through the resolver's file cache, which removes a BOM.
+    /// Cold path like `build_css_output`.
     #[cold]
     #[inline(never)]
-    fn read_copied_file(
-        &mut self,
-        file_path_text: &[u8],
-        file_path_pretty: &[u8],
-    ) -> Option<(Box<[u8]>, bool)> {
-        // One `fstat` gives the mode and the size to reserve, as `File::read_to_end` reserves it.
-        let read = || -> bun_sys::Maybe<(Vec<u8>, bool)> {
-            let file = bun_sys::File::openat(FD::cwd(), file_path_text, bun_sys::O::RDONLY, 0)?;
-            let stat = file.stat()?;
-            let mut bytes = Vec::new();
-            if bytes
-                .try_reserve_exact((stat.st_size as usize).saturating_add(16))
-                .is_err()
-            {
-                return Err(bun_sys::Error::oom());
-            }
-            file.read_to_end_with_array_list(&mut bytes, bun_sys::SizeHint::ProbablySmall)?;
-            Ok((bytes, stat.st_mode as u32 & 0o111 != 0))
+    fn build_copied_file_output(
+        &self,
+        output_file: &mut options::OutputFile,
+    ) -> bun_sys::Result<()> {
+        let file = bun_sys::File::openat(FD::cwd(), &output_file.src_path, bun_sys::O::RDONLY, 0)?;
+        let stat = file.stat()?;
+        let template = self.entry_naming_template();
+        let bytes_to_hash = if template.needs(options::PlaceholderField::Hash) {
+            file.read_to_end()?
+        } else {
+            Vec::new()
         };
-        match read() {
-            Ok((bytes, is_executable)) => Some((bytes.into_boxed_slice(), is_executable)),
-            Err(err) => {
-                self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "{} reading \"{}\"",
-                        bstr::BStr::new(err.name()),
-                        bstr::BStr::new(file_path_pretty),
-                    ),
-                );
-                None
-            }
-        }
+        output_file.output_kind = options::OutputKind::Asset;
+        output_file.size = stat.st_size as usize;
+        output_file.is_executable = stat.st_mode as bun_sys::Mode & bun_sys::S::IXUSR != 0;
+        output_file.value = crate::output_file::Value::Copy;
+        output_file.dest_path = self.transform_only_dest_path(output_file, &bytes_to_hash);
+        Ok(())
     }
 }

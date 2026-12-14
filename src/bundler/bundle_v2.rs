@@ -81,9 +81,8 @@ pub struct BundleV2<'a> {
     /// `Bun.build`. Once it has stopped a request is answered as cancelled instead of reaching them.
     pub plugin_context: bun_event_loop::ContextId,
     /// CYCLEBREAK GENUINE: erased `bake::DevServer` (see `dispatch::DevServerHandle`).
-    /// Populated from `transpiler.options.dev_server` + the runtime-registered vtable at
-    /// construction. All ~15 DevServer call sites go through this.
-    pub dev_server: Option<dispatch::DevServerHandle>,
+    /// Set by `start_from_bake_dev_server`. Such a bundle finishes asynchronously.
+    pub(crate) dev_server: Option<dispatch::DevServerHandle>,
     /// In-memory files that can be used as entrypoints or imported.
     /// This is a pointer to the FileMap in the completion config.
     pub file_map: Option<&'a FileMap>,
@@ -106,10 +105,6 @@ pub struct BundleV2<'a> {
 
     pub(crate) drain_defer_task: DeferredBatchTask,
 
-    /// Set true by DevServer. Currently every usage of the transpiler (Bun.build
-    /// and `bun build` CLI) runs at the top of an event loop. When this is true,
-    /// a callback is executed after all work is complete (`finishFromBakeDevServer`).
-    pub asynchronous: bool,
     pub(crate) thread_lock: ThreadLock,
 
     /// If false we can skip TLA validation and propagation.
@@ -2752,7 +2747,6 @@ pub mod bv2_impl {
                 dynamic_import_entry_points: ArrayHashMap::new(),
                 finalizers: Vec::new(),
                 drain_defer_task: DeferredBatchTask::default(),
-                asynchronous: false,
                 has_any_top_level_await_modules: false,
                 sloppy_only_syntax: Vec::new(),
                 requested_exports: Vec::new(),
@@ -2877,10 +2871,9 @@ pub mod bv2_impl {
                 Bundler,
                 Self::on_after_decrement_scan_counter
             );
-            if self.asynchronous && self.is_done() {
-                let dev = self
-                    .dev_server
-                    .unwrap_or_else(|| panic!("No dev server attached in asynchronous bundle job"));
+            if let Some(dev) = self.dev_server
+                && self.is_done()
+            {
                 dev.finish_async_bundle(self).expect("oom");
             }
         }
@@ -3086,11 +3079,11 @@ pub mod bv2_impl {
 
         pub(crate) fn enqueue_entry_points_dev_server(
             &mut self,
+            dev_server: dispatch::DevServerHandle,
             files: &bake_types::EntryPointList,
             css_data: &mut ArrayHashMap<Index, CssEntryPointMeta>,
         ) -> Result<(), Error> {
             self.enqueue_entry_points_common()?;
-            debug_assert!(self.dev_server.is_some());
 
             let num_entry_points = files.set.count();
             self.graph.entry_points.reserve(num_entry_points);
@@ -3156,19 +3149,19 @@ pub mod bv2_impl {
                     Ok(r) => r,
                     Err(err) => {
                         let log = transpiler.log();
-                        let dev = self.dev_server.expect("unreachable");
-                        dev.handle_parse_task_failure(
-                            err,
-                            if flags.client() {
-                                bake::Graph::Client
-                            } else {
-                                bake::Graph::Server
-                            },
-                            abs_path,
-                            log,
-                            std::ptr::from_mut(self),
-                        )
-                        .expect("oom");
+                        dev_server
+                            .handle_parse_task_failure(
+                                err,
+                                if flags.client() {
+                                    bake::Graph::Client
+                                } else {
+                                    bake::Graph::Server
+                                },
+                                abs_path,
+                                log,
+                                std::ptr::from_mut(self),
+                            )
+                            .expect("oom");
                         log.reset();
                         continue;
                     }
@@ -4926,8 +4919,10 @@ pub mod bv2_impl {
         /// Dev Server uses this instead to run a subset of the transpiler, and to run it asynchronously.
         pub fn start_from_bake_dev_server(
             &mut self,
+            dev_server: dispatch::DevServerHandle,
             bake_entry_points: &bake_types::EntryPointList,
         ) -> Result<DevServerInput, Error> {
+            self.dev_server = Some(dev_server);
             self.unique_key = generate_unique_key();
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
@@ -4935,7 +4930,11 @@ pub mod bv2_impl {
             let mut ctx = DevServerInput {
                 css_entry_points: ArrayHashMap::new(),
             };
-            self.enqueue_entry_points_dev_server(bake_entry_points, &mut ctx.css_entry_points)?;
+            self.enqueue_entry_points_dev_server(
+                dev_server,
+                bake_entry_points,
+                &mut ctx.css_entry_points,
+            )?;
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 

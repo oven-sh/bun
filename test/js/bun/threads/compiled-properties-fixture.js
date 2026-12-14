@@ -668,6 +668,86 @@ const cases = {
     );
   },
 
+  privateFieldsAreMatchedOnThreads() {
+    class Box {
+      #value;
+      constructor(value) {
+        this.#value = value;
+      }
+      value() {
+        return this.#value;
+      }
+    }
+    class Table extends Map {
+      #value;
+      constructor(value) {
+        super();
+        this.#value = value;
+      }
+      value() {
+        return this.#value;
+      }
+    }
+    const match = () => [Box, Table].map(It => [1, 2].map(value => Bun.deepMatch(new It(1), new It(value)))).join();
+    check(match(), "true,false,true,false");
+    check(new Thread(match).join(), "true,false,true,false");
+  },
+
+  privateFieldsAreMatchedWhilePropertiesAreAdded() {
+    class Table extends Map {
+      #value = 1;
+      change() {
+        this.#value = 2;
+        return this;
+      }
+      value() {
+        return this.#value;
+      }
+    }
+    const box = { table: new Table(), isDone: false };
+    const writer = new Thread(() => {
+      for (let n = 0; !box.isDone; box.table = new Table())
+        for (let i = 0; i < 5000; i++) Object.defineProperty(box.table, "k" + n++, { value: i });
+    });
+    const read = () => {
+      for (const end = performance.now() + 1000; performance.now() < end;) {
+        check(Bun.deepMatch(box.table, new Table()), true);
+        check(Bun.deepMatch(new Table(), box.table), true);
+        check(Bun.deepMatch(box.table, new Table().change()), false);
+      }
+    };
+    try {
+      const readers = [0, 1, 2].map(() => new Thread(read));
+      read();
+      for (const reader of readers) reader.join();
+    } finally {
+      box.isDone = true;
+    }
+    writer.join();
+  },
+
+  objectIsInspectedWhilePropertiesAreAdded() {
+    // From here on any object is searched for private fields.
+    class Failure extends Error {
+      #code = 1;
+      get code() {
+        return this.#code;
+      }
+    }
+    Bun.inspect(new Failure());
+    const keys = Array.from({ length: 5000 }, (_, i) => "k" + i);
+    const box = { object: JSON.parse("{}"), isDone: false };
+    const writer = new Thread(() => {
+      while (!box.isDone) {
+        const object = (box.object = JSON.parse("{}"));
+        for (const key of keys) Object.defineProperty(object, key, { value: 1 });
+      }
+    });
+    for (const end = performance.now() + 1500; performance.now() < end;) Bun.inspect(box.object);
+    box.isDone = true;
+    writer.join();
+  },
+
   arrayThatIsPrototypeIsShifted() {
     const array = lengthen(fill([], ["x", "y", "z"]));
     array.shift();

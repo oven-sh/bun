@@ -486,7 +486,25 @@ test.concurrent.each(["Map", "Set"])(
   120_000,
 );
 
-// A class is made once, and a thread that comes early waits for it. So the others aim at the end, going by how long the class before took.
+test("evaluated text looks for a private name while another thread adds properties", async () => {
+  const text = `
+    const hide = new WeakRef([value => value]).deref()[process.argv.length ? 0 : "x"];
+    const make = hide(() => class { #x = 1; static evaluate(text) { return eval(text); } x() { return this.#x; } });
+    const A = make(), B = make(), has = A.evaluate(hide("object => #x in object"));
+    // Only then can a private name lie among the other properties.
+    globalThis.kept = new (class extends Map { #y = 1; y() { return this.#y; } })();
+    const box = { object: new B() }, end = Date.now() + 1000;
+    const readers = [0, 1, 2].map(() => new Thread(() => {
+      while (Date.now() < end) if (has(box.object)) return true;
+      return false;
+    }));
+    for (let n = 0; Date.now() < end; box.object = new B())
+      for (let i = 0; i < 3000; i++) Object.defineProperty(box.object, "k" + n++, { value: i });
+    console.log(has(new A()), readers.some(reader => reader.join()));
+  `;
+  expect(await compileAndRun(text, [], [])).toEqual({ stdout: "true false\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 test("a var in the compiled text of an eval keeps what another thread assigns", async () => {
   const text = `
     const arrivals = new Int32Array(new SharedArrayBuffer(4)), rounds = 500;
@@ -533,6 +551,7 @@ test("a thread applies a function to a view whose shape has transitions of anoth
   expect(await compileAndRun(text)).toEqual({ stdout: "2,1,0\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
+// A class is made once, and a thread that comes early waits for it. So the others aim at the end, going by how long the class before took.
 test("a built-in that another thread is making refuses changes", async () => {
   const views = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float16 Float32 Float64 BigInt64 BigUint64";
   const classes = [...views.split(" ").map(name => name + "Array"), "WeakSet", "Boolean", "Number"];

@@ -793,10 +793,13 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
 /// listeners start, which is often a timer to connect again.
 fn close_what_is_left(vm: &VirtualMachine) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
-    for step in [VirtualMachine::tick, VirtualMachine::auto_tick_active]
-        .iter()
-        .cycle()
-    {
+    let steps: [fn(&VirtualMachine); 3] = [
+        VirtualMachine::tick,
+        // node:net emits `close` from one. The next step would wait for the timer of a listener.
+        |vm| vm.event_loop().tick_immediate_tasks(),
+        VirtualMachine::auto_tick_active,
+    ];
+    for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
             || !vm.is_event_loop_alive_despite_errors()

@@ -807,6 +807,20 @@ const cases = {
     server.close();
   },
 
+  async "a timer to connect again does not keep the thread of an unref'd socket alive"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server);
+    let attempts = 0;
+    await new Thread(function connect() {
+      if (++attempts > 1) return;
+      const socket = net.connect(port, "127.0.0.1", () => socket.resume().unref());
+      socket.on("close", () => setTimeout(connect, 1));
+    }).asyncJoin();
+    assert.strictEqual(attempts, 1);
+    server.close();
+  },
+
   async "node:http servers and the global agent"() {
     await serveAndAskFromEveryThread(require("node:http"), {});
   },

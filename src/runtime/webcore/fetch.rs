@@ -1076,8 +1076,7 @@ fn fetch_impl(
     // after body/header extraction so Request-constructor errors (GET+body,
     // already-used body) win and `request.bodyUsed` is set, matching Node.
     if let Some(sig) = &signal {
-        if sig.aborted() {
-            let reason = sig.js_reason(global_this);
+        if let Some(reason) = sig.js_reason_if_aborted(global_this) {
             return reject_before_send(global_this, &body, reason);
         }
     }

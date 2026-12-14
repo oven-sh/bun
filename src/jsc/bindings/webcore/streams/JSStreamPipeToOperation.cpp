@@ -564,7 +564,7 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
 
     if (JSObject* signalObject = op->signal()) {
         auto* signal = downcast<Bindgen::Generated::JSAbortSignal>(signalObject);
-        if (signal->isAborted()) {
+        if (signal->isAborted(globalObject)) {
             JSValue reason = signal->abortReason(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             RELEASE_AND_RETURN(scope, op->onSignalAbort(globalObject, reason));

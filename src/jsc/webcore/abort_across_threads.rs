@@ -123,6 +123,17 @@ pub(super) fn published_reason<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Opt
     is_published.then(|| js::reason(signal, heap).unwrap_or(JsLocal::UNDEFINED))
 }
 
+/// The reason if `signal`, or the one it stands in for, is aborted, also before the task that aborts it here has run.
+pub(super) fn reason_for_consumer<'a>(
+    heap: &JsHeap<'a>,
+    signal: Object<'a>,
+) -> Option<JsLocal<'a>> {
+    published_reason(heap, signal).or_else(|| {
+        let original = EventTarget::original_of(signal.base(), heap)?;
+        reason_of_any_thread(original).map(|it| JsLocal::new(heap, it))
+    })
+}
+
 fn reason_of_any_thread(signal: JSValue) -> Option<JSValue> {
     js::reason_get_cached(signal).filter(|it| !it.is_undefined())
 }

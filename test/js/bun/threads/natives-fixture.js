@@ -332,6 +332,34 @@ const cases = {
     for (const ofThread of reasons) same(ofThread, expected);
   },
 
+  async "what is given a signal that another thread has aborted does not begin"() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("response") });
+    const copy = signal => {
+      const stream = new ReadableStream({ pull: controller => (controller.enqueue("chunk"), controller.close()) });
+      return stream.pipeTo(new WritableStream(), { signal });
+    };
+    const follow = async controller => {
+      const { signal } = controller;
+      // This thread follows the signal from here on.
+      await copy(signal);
+      const request = new Request(server.url, { signal });
+      new Thread(() => controller.abort("reason")).join();
+      // No task has run here since.
+      const target = new EventTarget();
+      target.addEventListener("event", assert.fail, { signal });
+      target.dispatchEvent(new Event("event"));
+      const through = new Response("text").body.pipeThrough(new TransformStream(), { signal });
+      assert.strictEqual(AbortSignal.any([signal]).aborted, true);
+      const results = await Promise.allSettled([copy(signal), through.getReader().read(), fetch(request)]);
+      assert.deepStrictEqual(results, Array(3).fill({ status: "rejected", reason: "reason" }));
+    };
+    await follow(new AbortController());
+    await onThread(() => follow(new AbortController()));
+    const ofMainThread = new AbortController();
+    await onThread(() => follow(ofMainThread));
+    await follow(await onThread(() => new AbortController()));
+  },
+
   async "a thread hears of an abort that came between its check and its first listener"() {
     const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
     const listen = signal => new Promise(resolve => signal.addEventListener("abort", resolve));

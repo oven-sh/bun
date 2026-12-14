@@ -355,6 +355,18 @@ impl AbortSignal {
         })
     }
 
+    /// `signal.reason` if it is aborted, also by another thread just now.
+    pub fn js_reason_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        if self.aborted() {
+            return Some(self.js_reason(global));
+        }
+        if !js_threads::enabled() {
+            return None;
+        }
+        let heap = JsHeap::from_global(global);
+        across_threads::reason_for_consumer(heap, self.object(heap)?).map(JsLocal::to_js)
+    }
+
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
     pub fn node_abort_error_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
         (self.aborted()).then(|| global.create_node_abort_error(self.js_reason(global)))
@@ -720,6 +732,25 @@ impl AbortSignalRef {
             return self.aborted_for_this_thread();
         }
         self.aborted()
+    }
+
+    /// Before something is attached that the signal is to end.
+    pub(crate) fn is_aborted_for_consumer<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> bool {
+        self.aborted()
+            || (js_threads::enabled() && across_threads::reason_for_consumer(heap, this).is_some())
+    }
+
+    pub(crate) fn reason_for_consumer<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> JsLocal<'a> {
+        if js_threads::enabled()
+            && let Some(reason) = across_threads::reason_for_consumer(heap, this)
+        {
+            return reason;
+        }
+        self.reason(heap)
     }
 
     pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {

@@ -169,7 +169,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
         global_this,
     )?;
 
-    let blob = Blob::init(body, global_this);
+    let blob = Blob::init(body);
     // `Blob.type` is lowercase.
     blob.content_type
         .set(BlobContentType::owned(mime_type.to_ascii_lowercase()));
@@ -900,7 +900,12 @@ fn fetch_impl(
     // This is not 100% correct.
     // We don't pass along headers, we ignore method, we ignore status code...
     // But it's better than status quo.
-    if url_type != URLType::Remote {
+    let local_path = match url_type {
+        URLType::File => Some(url.path),
+        URLType::Blob => Some(&url.href[b"blob:".len()..]),
+        URLType::Remote => None,
+    };
+    if let Some(local_path) = local_path {
         // https://url.spec.whatwg.org/#file-host: a file: URL names a local file
         // only when its host is empty or "localhost".
         if url_type == URLType::File
@@ -956,14 +961,7 @@ fn fetch_impl(
             }
         }
         let mut path_buf2 = bun_paths::path_buffer_pool::get();
-        let decoded_len = match PercentEncoding::decode_into(
-            &mut path_buf2[..],
-            match url_type {
-                URLType::File => url.path,
-                URLType::Blob => &url.href[b"blob:".len()..],
-                URLType::Remote => unreachable!(),
-            },
-        ) {
+        let decoded_len = match PercentEncoding::decode_into(&mut path_buf2[..], local_path) {
             Ok(n) => n,
             Err(err) => {
                 return Err(
@@ -984,7 +982,7 @@ fn fetch_impl(
             // Support blob: urls
             if url_type == URLType::Blob {
                 if let Some(blob) =
-                    ObjectURLRegistry::singleton().resolve_and_dupe(url_path_decoded, global_this)
+                    ObjectURLRegistry::singleton().resolve_and_dupe(url_path_decoded)
                 {
                     url_string = BunString::create_format(format_args!(
                         "blob:{}",
@@ -1184,12 +1182,12 @@ fn fetch_impl(
                     }
 
                     // if it's < 32 KB, it's not worth it
-                    if stat.st_size < 32 * 1024 {
+                    const MIN_SIZE: blob::SizeType = 32 * 1024;
+                    let Ok(stat_size @ MIN_SIZE..) = blob::SizeType::try_from(stat.st_size) else {
                         break 'use_sendfile;
-                    }
+                    };
 
                     let original_size = body.blob().size.get();
-                    let stat_size = blob::SizeType::try_from(stat.st_size).expect("int cast");
                     let blob_offset = body.blob().offset.get();
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets

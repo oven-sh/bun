@@ -23,7 +23,7 @@ use crate::lockfile_real::{Printer, printer as LockfilePrinter};
 use crate::package_install::Summary as PackageInstallSummary;
 use crate::package_manager::Options::Enable;
 use crate::package_manager::{Importer, Options, WorkspaceFilter};
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::resolvers::folder_resolver::FolderResolution;
 use crate::update_transitive::{
     DirectDependencies, TransitiveUpdate, enqueue_peer_rows, moved_targets_after_clean,
@@ -731,11 +731,11 @@ pub fn install_with_manager(
             let (first_index, _, entries) =
                 scripts.get_script_entries(string_bytes, ResolutionTag::Workspace, add_node_gyp);
 
-            // -1: its only scripts are preprepare or postprepare, which do not run for a workspace.
-            if first_index != -1 {
-                for (i, maybe_entry) in entries.into_iter().enumerate() {
+            // None: its only scripts are preprepare or postprepare, which do not run for a workspace.
+            if first_index.is_some() {
+                for (maybe_entry, hook) in entries.into_iter().zip(lockfile_scripts.hooks_mut()) {
                     if let Some(entry) = maybe_entry {
-                        lockfile_scripts.hook_mut(i).push(entry);
+                        hook.push(entry);
                     }
                 }
             }
@@ -1263,17 +1263,15 @@ fn print_summary_tree(
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
     // `Tree::print` reads `manager.{subcommand, workspace_name_hash, update_target_workspaces, updating_packages}` and writes `manager.{track_installed_bin, kept_patched_text, manifests}`, none overlapping the `Printer`'s `lockfile` / `options` / `update_requests` borrows.
-    let mgr: *mut PackageManager = this;
+    let this = core::ptr::NonNull::from(this);
+    let mgr: *mut PackageManager = this.as_ptr();
     // `mgr` is the sole provenance root from here through the `Tree::print`
     // call; the `Printer` reborrows shared `lockfile` / `options` /
     // `update_requests`, and the `&mut *mgr` passed to `Tree::print` only
     // touches disjoint `PackageManager` fields. Wrapped once as `ParentRef`
     // so the three read-only field reborrows go through safe `Deref`
-    // instead of three per-site raw projections. Safe `From<NonNull>`
-    // construction — `mgr` was just derived from `&mut *this`.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        core::ptr::NonNull::new(mgr).expect("derived from &mut, non-null"),
-    );
+    // instead of three per-site raw projections.
+    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(this);
     let printer = Printer {
         lockfile: &mgr_ref.lockfile,
         options: &mgr_ref.options,
@@ -1983,13 +1981,10 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
                 continue;
             }
             let original_resolution: Resolution = resolutions[package_id as usize];
-            if original_resolution.tag != ResolutionTag::Npm {
+            let ResolutionKind::Npm(npm) = original_resolution.kind() else {
                 continue;
-            }
-            entry_ptr.set_original_version(
-                original_resolution.npm().version,
-                &lockfile.buffers.string_bytes,
-            );
+            };
+            entry_ptr.set_original_version(npm.version, &lockfile.buffers.string_bytes);
         }
     }
     PackageJSONEditor::record_catalog_originals(manager).unwrap_or_oom();
@@ -2317,7 +2312,7 @@ fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: 
     // A dropped registry package that is appended again asks for its tarball like a new package.
     let resolutions = before_first_clean.packages.items_resolution();
     for (id, resolution) in resolutions.iter().enumerate() {
-        if resolution.tag == ResolutionTag::Npm
+        if let ResolutionKind::Npm(npm) = resolution.kind()
             && package_after_clean(before_first_clean, cleaned, id as PackageID).is_none()
         {
             let name = before_first_clean.packages.items_name()[id];
@@ -2325,7 +2320,7 @@ fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: 
                 .network_dedupe_map
                 .remove(&Task::Id::for_npm_package(
                     before_first_clean.str(&name),
-                    resolution.npm().version,
+                    npm.version,
                 ));
         }
     }

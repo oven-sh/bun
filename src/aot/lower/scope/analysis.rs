@@ -314,7 +314,7 @@ impl ScopeAnalysis {
         Some(calls[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(in crate::lower) fn placement(&self, binding: BindingRef) -> Option<Placement> {
         match binding {
             BindingRef::Symbol(symbol) => match self.forms.get(symbol.idx()) {

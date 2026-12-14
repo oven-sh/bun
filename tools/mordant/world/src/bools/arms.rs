@@ -96,7 +96,7 @@ impl<'a> Scan<'a> {
             }
             (&Value::Adt(def, variant, _), _) if is_enum(def) => Atom::Variant(def, variant),
             (_, Some(item)) | (&Value::Static(item), _) => Atom::Item(item),
-            (Value::Bytes(text, _), _) => Atom::Text(text.clone()),
+            (Value::Bytes(text, ..), _) => Atom::Text(text.clone()),
             (&Value::Fn(def), _) => Atom::Fn(def),
             (&Value::Int(bits), _) if self.is_bool(self.payload(ty)) => Atom::Bool(bits != 0),
             (&Value::Int(bits), _) => Atom::Int(bits),

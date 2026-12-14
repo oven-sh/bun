@@ -1,6 +1,6 @@
 //! `get-static-value.mjs`
 
-use super::builtins::{Member, get_member, global_value, set_property};
+use super::builtins::{Member, ObjectBuilder, get_member, global_value};
 use super::calls::{assign, call, construct, iterate, sorted_flags, string_raw};
 use super::find_variable::find_variable_of;
 use super::operators::{binary, unary};
@@ -260,8 +260,8 @@ impl<'a> Evaluator<'a> {
         }
         self.symbols.push(symbol);
         let result = self.eval(init).and_then(|value| {
-            match value.type_of() == "object"
-                && value != StaticValue::Null
+            match value.is_object()
+                && !value.is_callable()
                 && self.names == Names::Constant
                 && self.has_mutation_in_property(symbol)?
             {
@@ -406,19 +406,19 @@ impl<'a> Evaluator<'a> {
         let Some(props) = e.as_object() else {
             return Err(Stop::NotStatic);
         };
-        let mut properties = Vec::with_capacity(props.len());
+        let mut object = ObjectBuilder::default();
         for prop in props {
             let value = prop.value().ok_or(Stop::NotStatic)?;
             match prop.kind() {
                 PropKind::Init | PropKind::Shorthand | PropKind::Method => {
                     let key = self.key_name(prop.key().ok_or(Stop::NotStatic)?)?;
-                    set_property(&mut properties, key, self.eval(value)?)?;
+                    object.set(key, self.eval(value)?)?;
                 }
-                PropKind::Spread => assign(&mut properties, &self.eval(value)?)?,
+                PropKind::Spread => assign(&mut object, &self.eval(value)?)?,
                 PropKind::Getter | PropKind::Setter => return Err(Stop::NotStatic),
             }
         }
-        Ok(StaticValue::Object(properties))
+        Ok(object.finish())
     }
 
     fn template(&mut self, template: Template<'a>) -> Eval<StaticValue<'a>> {

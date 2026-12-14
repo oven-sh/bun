@@ -70,6 +70,19 @@ export async function run(cmd: string[], schedule: Schedule = {}, moreEnv: NodeJ
   }
 }
 
+/** Compiles the first file with and without the sharing analysis, and runs each executable on all cores and on one. */
+export async function expectCompiledRaceToPrint(files: Record<string, string>, stdout: string) {
+  using dir = tempDir("threads-compiled-race", files);
+  const main = join(String(dir), Object.keys(files)[0]);
+  for (const flags of [[], ["--aot-testing=ShareEverything"]]) {
+    const executable = join(String(dir), `program${flags.length}.exe`);
+    expect(await run([bunExe(), "compile", ...flags, main, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    const [onAll, onOne] = await Promise.all([run([executable]), run([executable], badSchedules["on one core"])]);
+    const expected = { stdout, stderr: "", exitCode: 0 };
+    expect({ flags, onAll, onOne }).toEqual({ flags, onAll: expected, onOne: expected });
+  }
+}
+
 /** Each of these two gives the command that runs a fixture in the tests of the current `describe()`. */
 export function interpreted(fixture: string) {
   return () => [bunExe(), "--useJSThreads", resolve(import.meta.dir, fixture)];

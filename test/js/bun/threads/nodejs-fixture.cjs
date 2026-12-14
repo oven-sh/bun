@@ -940,6 +940,21 @@ const cases = {
     assert.strictEqual(new Set(all.flat()).size, 6000);
   },
 
+  async "a deprecation code warns once"() {
+    const { deprecate } = require("node:util");
+    const warnings = [];
+    process.emitWarning = message => {
+      if (warnings.push(message) > 1) return;
+      new Thread(() => {
+        deprecate(() => {}, "same code", "A")();
+        deprecate(() => {}, "other code", "B")();
+        deprecate(() => {}, "no code")();
+      }).join();
+    };
+    deprecate(() => {}, "first", "A")();
+    assert.deepStrictEqual(warnings, ["first", "other code", "no code"]);
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

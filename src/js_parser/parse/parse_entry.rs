@@ -875,13 +875,15 @@ fn lower_one_date_time_literal<'a>(
 /// What [`Parser::parse_once`] made of the file.
 enum ParsedOnce<'a, 'log> {
     Done(crate::Result<'a>),
-    /// The tree is dropped. These are what the parser was given, to parse the file again.
-    Dropped {
-        options: Options<'a, 'log>,
-        host: Option<&'log mut dyn Host>,
-        /// The tree had a local as the namespace of a `require()`, and that local has to be a variable.
-        keeps_require_locals: bool,
-    },
+    Dropped(Box<DroppedParse<'a, 'log>>),
+}
+
+/// The tree of a parse is dropped. These are what the parser was given, to parse the file again.
+struct DroppedParse<'a, 'log> {
+    options: Options<'a, 'log>,
+    host: Option<&'log mut dyn Host>,
+    /// The tree had a local as the namespace of a `require()`, and that local has to be a variable.
+    keeps_require_locals: bool,
 }
 
 impl<'a, 'log> Parser<'a, 'log> {
@@ -906,13 +908,13 @@ impl<'a, 'log> Parser<'a, 'log> {
                 .map(|cache| &mut **cache as &mut dyn TranspilerCache),
             None,
         )?;
-        let (options, host, keeps_require_locals) = match first {
+        let DroppedParse {
+            options,
+            host,
+            keeps_require_locals,
+        } = match first {
             ParsedOnce::Done(result) => return Ok(result),
-            ParsedOnce::Dropped {
-                options,
-                host,
-                keeps_require_locals,
-            } => (options, host, keeps_require_locals),
+            ParsedOnce::Dropped(dropped) => *dropped,
         };
         log_at_init.restore(log);
         if options.features.react_compiler.is_enabled() {
@@ -921,7 +923,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         let second = Parser::init(options, log, source, define, bump)?;
         match second.parse_once::<TS>(host, cache, Some(keeps_require_locals))? {
             ParsedOnce::Done(result) => Ok(result),
-            ParsedOnce::Dropped { .. } => unreachable!("only a first parse is dropped"),
+            ParsedOnce::Dropped(_) => unreachable!("only a first parse is dropped"),
         }
     }
 
@@ -929,11 +931,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     /// what a dropped parse leaves behind.
     #[inline]
     fn drops_every_first_parse() -> bool {
-        #[cfg(debug_assertions)]
-        if bun_core::env_var::BUN_DEBUG_TEST_PARSE_TWICE.get() == Some(true) {
-            return true;
-        }
-        false
+        cfg!(debug_assertions) && bun_core::env_var::BUN_DEBUG_TEST_PARSE_TWICE.get() == Some(true)
     }
 
     /// `second_parse_keeps_require_locals` is `None` in the first parse of the file.
@@ -1333,11 +1331,11 @@ impl<'a, 'log> Parser<'a, 'log> {
                 if let Some(jsx) = jsx_as_given {
                     options.jsx = jsx;
                 }
-                return Ok(ParsedOnce::Dropped {
+                return Ok(ParsedOnce::Dropped(Box::new(DroppedParse {
                     options,
                     host: parser.host,
                     keeps_require_locals,
-                });
+                })));
             }
         }
 

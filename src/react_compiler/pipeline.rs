@@ -25,7 +25,7 @@ use crate::collections::FxHashSet as HashSet;
 use crate::diagnostics::CompilerError;
 use crate::hir::ReactFunctionType;
 use crate::hir::environment::{Environment, OutputMode};
-use crate::hir::environment_config::{EnvironmentConfig, ExhaustiveEffectDepsMode};
+use crate::hir::environment_config::EnvironmentConfig;
 
 use crate::codegen::{self, Codegen, CodegenFunction, OutlinedFunction};
 use crate::collections::IndexMap;
@@ -579,8 +579,7 @@ pub(crate) fn run_analysis_passes(
 
     // Memoization to validate is followed by the other passes.
     let is_reactivity_used = is_followed.is_none_or(|is_followed| {
-        env.config.validate_exhaustive_effect_dependencies != ExhaustiveEffectDepsMode::Off
-            || is_followed(hir, env)
+        env.config.validate_exhaustive_effect_dependencies.is_some() || is_followed(hir, env)
     });
 
     if is_reactivity_used {

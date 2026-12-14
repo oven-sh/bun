@@ -1,6 +1,6 @@
 use std::io::Write as _;
 
-use bun_core::ZBox;
+use bun_core::{LosslessFrom, ZBox};
 
 use bun_collections::StringHashMap;
 use bun_core::strings;
@@ -1022,14 +1022,13 @@ impl ServerConfig {
                 }
                 args.has_idle_timeout = true;
 
-                let idle_timeout: u64 = u64::try_from(value.to_int64().max(0)).expect("int cast");
-                if idle_timeout > 255 {
+                let Ok(idle_timeout) = u8::try_from(value.to_int64().max(0)) else {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Bun.serve expects idleTimeout to be 255 or less",
                     )));
-                }
+                };
 
-                args.idle_timeout = idle_timeout as u8;
+                args.idle_timeout = idle_timeout;
             }
         }
 
@@ -1171,8 +1170,8 @@ impl ServerConfig {
 
         if let Some(max_request_body_size) = arg.get_truthy(global, "maxRequestBodySize")? {
             if max_request_body_size.is_number() {
-                args.max_request_body_size = u64::try_from(max_request_body_size.to_int64().max(0))
-                    .expect("int cast") as usize;
+                args.max_request_body_size =
+                    usize::lossless_from(max_request_body_size.to_int64().max(0).unsigned_abs());
             }
         }
 

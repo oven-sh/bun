@@ -978,7 +978,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         PollTag::SubprocessStdinWriter => io_arm!(
             [Spawn],
             <*mut _>::as_ref_unchecked,
-            Subprocess<'_>,
+            Subprocess,
             |this, _, event| this.on_stdin_io(event)
         ),
 
@@ -999,12 +999,14 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             GitSubprocess,
             |this, kind, event| this.on_io(kind, event)
         ),
-        PollTag::SubprocessPipeReader => {
-            in_features!([Spawn], (owner: Owner = owner, event: IoEvent = event) {
-                // SAFETY: the contract of `__bun_run_io`.
-                unsafe { SubprocessPipeReader::on_io(owner.ptr().cast(), event) };
-            })
-        }
+        PollTag::SubprocessPipeReader => io_arm!(
+            [Spawn],
+            <*mut _>::as_ref_unchecked,
+            SubprocessPipeReader,
+            |this, _, event| if let Some((this, result)) = this.on_io(event) {
+                this.on_read_result(result);
+            }
+        ),
         PollTag::LifecycleScript => {
             in_features!([Install], (owner: Owner = owner, event: IoEvent = event) {
                 // SAFETY: the contract of `__bun_run_io`.
@@ -1286,7 +1288,7 @@ pub(crate) unsafe fn fire_timer(
             }
         ),
         EventLoopTimerTag::SubprocessTimeout => {
-            feature_timer_arm!([Spawn], Subprocess<'_>, event_loop_timer, |c, _now, _vm| {
+            feature_timer_arm!([Spawn], Subprocess, event_loop_timer, |c, _now, _vm| {
                 (*c).timeout_callback()
             })
         }

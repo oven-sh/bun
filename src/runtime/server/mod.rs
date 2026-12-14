@@ -1210,7 +1210,6 @@ impl<const SSL: bool> NewServer<SSL> {
             self.base_url_string_for_joining
                 .set(self.config.get().base_url_string_for_joining(Some(port)));
         }
-        self.vm().event_loop_handle.set(Some(bun_uws::Loop::get()));
         if !SSL {
             self.vm().add_listening_socket_for_watch_mode(listener.fd());
         }
@@ -2065,11 +2064,6 @@ impl<const SSL: bool> NewServer<SSL> {
                                         "Failed to listen on UDP port {h3_port} for HTTP/3"
                                     ));
                                 }
-                            }
-                            if !tcp {
-                                jsc::VirtualMachine::get()
-                                    .event_loop_handle
-                                    .set(Some(bun_uws::Loop::get()));
                             }
                         }
                     }

@@ -323,8 +323,12 @@ impl World {
     }
 
     /// The text of the code, as it is on disk now.
+    pub fn file(&self, file: Sym) -> Option<String> {
+        std::fs::read_to_string(self.root.join(self.str(file))).ok()
+    }
+
     pub fn source(&self, span: Span) -> Option<String> {
-        let file = std::fs::read_to_string(self.root.join(self.str(span.file))).ok()?;
+        let file = self.file(span.file)?;
         Some(file.get(span.lo as usize..span.hi as usize)?.to_string())
     }
 

@@ -1017,7 +1017,7 @@ static std::optional<WTF::String> emitSliceStreaming(
     // `result` as normal (keeping ANSI interleaved in order) and its start
     // is marked. If a cut is later detected → shrink result back to the
     // mark, restore the style/hyperlink snapshot, emit the ellipsis. If EOF
-    // is reached first (no cut) → keep the zone, cancel the ellipsis.
+    // is reached first (no cut) → keep the zone, cancel the ellipsis. A cluster that does not fit beside the ellipsis opens the zone too: see `fit`.
     bool inSpecZone = false;
     unsigned specZoneMark = 0;
     SgrStyleState specStyles;
@@ -1114,7 +1114,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                 if (!endUnbounded && position >= end && ellipsisEndBudget > 0) {
                     // Before the flush: ANSI after that cluster goes with it.
                     if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
-                    flushPending(/*filterCloseOnly=*/false);
+                    if (!pending.isEmpty()) flushPending(/*filterCloseOnly=*/false);
                     enterSpecZone(lengthBefore(result));
                 } else if (!pending.isEmpty()) // flushPending is a call: most clusters have nothing waiting and skip it
                     flushPending(/*filterCloseOnly=*/false);

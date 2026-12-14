@@ -1996,6 +1996,12 @@
     "aot/sorts-that-a-timeout-ends.test.ts",
     "aot/perf/patterns-with-back-references.test.ts",
     "aot/objects-created-below-one-prototype.test.ts",
-    "aot/trim-knows-what-the-host-answers.test.ts"
+    "aot/trim-knows-what-the-host-answers.test.ts",
+    "aot/a-require-of-a-module-looks-at-as-many-files-in-a-larger-program.test.ts",
+    "aot/joined-and-cut-keys.test.ts",
+    "aot/what-a-function-puts-in-place-of-matches.test.ts",
+    "aot/a-class-has-any-number-of-private-names.test.ts",
+    "aot/arguments-and-eval-as-variables.test.ts",
+    "aot/proof-checks-hear-a-wrong-type.test.ts"
   ]
 }

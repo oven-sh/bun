@@ -231,8 +231,8 @@ test.concurrent.skipIf(isWindows || !!without("Node.js 24.2 or newer"))(
         await new Promise(() => {});
       `,
     });
-    // The runner has its list in /tmp, whatever TMPDIR says. This is disposed after the runner, which leaves the list as it
-    // ends.
+    // Where there is a /tmp, the runner makes its folders there, whatever TMPDIR says, and its list lies beside them. This is
+    // disposed after the runner, which leaves the list as it ends.
     let listsOfRunner = (): string[] => [];
     using _ = { [Symbol.dispose]: () => listsOfRunner().forEach(list => rmSync(list, { force: true })) };
     await using runner = Bun.spawn({

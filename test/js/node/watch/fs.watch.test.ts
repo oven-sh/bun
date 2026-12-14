@@ -1496,7 +1496,21 @@ describe("fs.watch", () => {
       fs.mkdirSync(at("watched/last"));
     });
     // Events of one name are folded into one if they come within a millisecond.
-    expect(names.join()).toMatch(/^a,(a\/f,a|(a,)+a\/f)$/);
+    expect(names.join()).toMatch(/^(a,)+a\/f,a$|^a,(a,)+a\/f$/);
+  });
+
+  test.concurrent.skipIf(!isLinux)("recursive watch reports a rename below what replaced its root", async () => {
+    using dir = tempDir("fs-watch-replaced", { watched: {}, next: { a: { f: "" } }, a: {} });
+    const at = (name: string) => path.join(String(dir), name);
+    const names = await namesReported(at("watched"), true, "last", async watcher => {
+      fs.renameSync(at("watched"), at("previous"));
+      fs.renameSync(at("next"), at("watched"));
+      fs.renameSync(at("a"), at("previous/a"));
+      await reports(watcher, "a/f");
+      fs.renameSync(at("watched/a"), at("watched/b"));
+      fs.mkdirSync(at("previous/last"));
+    });
+    expect(names.filter(name => name === "a")).toEqual(["a", "a"]);
   });
 
   test.concurrent.skipIf(!isLinux)("recursive watch reports a removal right after a rename", async () => {

@@ -717,6 +717,17 @@ impl Linux {
         Ok(rc)
     }
 
+    /// Whether `abs_path` leads to the directory that `wd` watches.
+    fn names(&self, abs_path: &ZStr, wd: i32) -> bool {
+        let Ok(found) = self.mark(abs_path, WatchItemKind::Directory) else {
+            return false;
+        };
+        if !self.wd_map.contains_key(&found) {
+            sys::linux::inotify_rm_watch(self.file.fd().native(), found);
+        }
+        found == wd
+    }
+
     /// Watch one directory below the root of a recursive watch. `None` if it is gone.
     fn add_one(
         &mut self,
@@ -990,12 +1001,14 @@ impl Linux {
                     {
                         let child_abs: &ZStr =
                             &path::Path::join(&[watcher_path, owner_subpath, name]);
+                        let parent_abs: &ZStr = &path::Path::join(&[watcher_path, owner_subpath]);
                         // Borrowck: `rel` may borrow `wd_map`, which `add_one` mutates.
                         let rel_owned: Box<[u8]> = Box::from(rel);
                         // These may rehash `wd_map`; `owners` is re-fetched next iteration.
                         let added =
                             plat.add_one(id, &mut watcher.descriptors, child_abs, &rel_owned);
-                        if reported && ev.mask & IN::MOVED_TO != 0 {
+                        // If the parent was replaced, the path led to a directory that did not move.
+                        if reported && ev.mask & IN::MOVED_TO != 0 && plat.names(parent_abs, wd) {
                             watcher.arrived = added.as_ref().ok().copied().flatten();
                         }
                         let mut add_err = added.err();

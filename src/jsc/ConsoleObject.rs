@@ -2597,156 +2597,104 @@ pub mod formatter {
     }
 
     // ───────────────────────────────────────────────────────────────────────
-    // MapIterator / SetIterator / PropertyIterator (forEach callback contexts)
+    // Map and Set entries (one call per entry of `JSValue::try_for_each`)
     // ───────────────────────────────────────────────────────────────────────
 
-    pub(crate) struct MapIteratorCtx<
-        'a,
-        'b,
-        const C: bool,
-        const IS_ITERATOR: bool,
-        const SINGLE_LINE: bool,
-    > {
-        pub(crate) formatter: &'a mut Formatter<'b>,
-        pub(crate) writer: &'a mut dyn bun_io::Write,
-        pub(crate) count: usize,
-    }
-
-    impl<'a, 'b, const C: bool, const IS_ITERATOR: bool, const SINGLE_LINE: bool>
-        MapIteratorCtx<'a, 'b, C, IS_ITERATOR, SINGLE_LINE>
-    {
-        pub(crate) extern "C" fn for_each(
-            _: *mut jsc::VM,
-            global_object: &JSGlobalObject,
-            this: &mut Self,
-            next_value: JSValue,
-        ) {
-            if this.formatter.failed {
-                return;
+    impl<'a> Formatter<'a> {
+        /// `format`, for a caller that goes on to the next value. `print_error` and
+        /// `print_custom_formatted_object` return `Ok` over a pending exception, so that is an `Err` here.
+        #[inline(always)]
+        pub(crate) fn format_one<const C: bool>(
+            &mut self,
+            tag: TagResult,
+            writer: &mut dyn bun_io::Write,
+            value: JSValue,
+        ) -> JsResult<()> {
+            let global = self.global_this;
+            self.format::<C>(tag, writer, value, global)?;
+            if global.has_exception() {
+                return Err(jsc::JsError::Thrown);
             }
-            if SINGLE_LINE && this.count > 0 {
-                this.formatter
-                    .print_comma::<C>(this.writer)
-                    .expect("unreachable");
-                this.writer.write_all(b" ").expect("unreachable");
+            Ok(())
+        }
+
+        /// Prints one `[key, value]` entry of a Map, or with `IS_ITERATOR` one value of a Map or Set iterator.
+        /// The first `Err` ends the print. Perf: inlined, so a release build keeps one frame per entry.
+        #[inline(always)]
+        fn print_map_entry<const C: bool, const IS_ITERATOR: bool, const SINGLE_LINE: bool>(
+            &mut self,
+            writer: &mut dyn bun_io::Write,
+            count: &mut usize,
+            next_value: JSValue,
+        ) -> JsResult<()> {
+            if self.failed {
+                return Ok(());
+            }
+            let global = self.global_this;
+            let opts = self.tag_opts();
+            if SINGLE_LINE && *count > 0 {
+                self.print_comma::<C>(writer).expect("unreachable");
+                writer.write_all(b" ").expect("unreachable");
             }
             if !IS_ITERATOR {
-                let Ok(key) = next_value.get_index(global_object, 0) else {
-                    return;
-                };
-                let Ok(value) = next_value.get_index(global_object, 1) else {
-                    return;
-                };
+                let key = next_value.get_index(global, 0)?;
+                let value = next_value.get_index(global, 1)?;
 
                 if !SINGLE_LINE {
-                    this.formatter
-                        .write_indent(this.writer)
-                        .expect("unreachable");
+                    self.write_indent(writer).expect("unreachable");
                 }
-                let mut opts = TagOptions::HIDE_GLOBAL;
-                if this.formatter.disable_inspect_custom {
-                    opts |= TagOptions::DISABLE_INSPECT_CUSTOM;
-                }
-                let Ok(key_tag) = Tag::get_advanced(key, global_object, opts) else {
-                    return;
-                };
-
-                let _ = this.formatter.format::<C>(
-                    key_tag,
-                    this.writer,
-                    key,
-                    this.formatter.global_this,
-                );
-                this.writer.write_all(b": ").expect("unreachable");
-                let Ok(value_tag) = Tag::get_advanced(value, global_object, opts) else {
-                    return;
-                };
-                let _ = this.formatter.format::<C>(
-                    value_tag,
-                    this.writer,
-                    value,
-                    this.formatter.global_this,
-                );
+                let key_tag = Tag::get_advanced(key, global, opts)?;
+                self.format_one::<C>(key_tag, writer, key)?;
+                writer.write_all(b": ").expect("unreachable");
+                let value_tag = Tag::get_advanced(value, global, opts)?;
+                self.format_one::<C>(value_tag, writer, value)?;
             } else {
                 if !SINGLE_LINE {
-                    this.writer.write_all(b"\n").expect("unreachable");
-                    this.formatter
-                        .write_indent(this.writer)
-                        .expect("unreachable");
+                    writer.write_all(b"\n").expect("unreachable");
+                    self.write_indent(writer).expect("unreachable");
                 }
-                let mut opts = TagOptions::HIDE_GLOBAL;
-                if this.formatter.disable_inspect_custom {
-                    opts |= TagOptions::DISABLE_INSPECT_CUSTOM;
-                }
-                let Ok(tag) = Tag::get_advanced(next_value, global_object, opts) else {
-                    return;
-                };
-                let _ = this.formatter.format::<C>(
-                    tag,
-                    this.writer,
-                    next_value,
-                    this.formatter.global_this,
-                );
+                let tag = Tag::get_advanced(next_value, global, opts)?;
+                self.format_one::<C>(tag, writer, next_value)?;
             }
-            this.count += 1;
+            *count += 1;
             if !SINGLE_LINE {
-                this.formatter
-                    .print_comma::<C>(this.writer)
-                    .expect("unreachable");
+                self.print_comma::<C>(writer).expect("unreachable");
                 if !IS_ITERATOR {
-                    this.writer.write_all(b"\n").expect("unreachable");
+                    writer.write_all(b"\n").expect("unreachable");
                 }
             }
+            Ok(())
         }
-    }
 
-    pub(crate) struct SetIteratorCtx<'a, 'b, const C: bool, const SINGLE_LINE: bool> {
-        pub(crate) formatter: &'a mut Formatter<'b>,
-        pub(crate) writer: &'a mut dyn bun_io::Write,
-        pub(crate) is_first: bool,
-    }
-
-    impl<'a, 'b, const C: bool, const SINGLE_LINE: bool> SetIteratorCtx<'a, 'b, C, SINGLE_LINE> {
-        pub(crate) extern "C" fn for_each(
-            _: *mut jsc::VM,
-            global_object: &JSGlobalObject,
-            this: &mut Self,
+        /// Prints one member of a Set. The first `Err` ends the print.
+        #[inline(always)]
+        fn print_set_entry<const C: bool, const SINGLE_LINE: bool>(
+            &mut self,
+            writer: &mut dyn bun_io::Write,
+            is_first: &mut bool,
             next_value: JSValue,
-        ) {
-            if this.formatter.failed {
-                return;
+        ) -> JsResult<()> {
+            if self.failed {
+                return Ok(());
             }
+            let global = self.global_this;
             if SINGLE_LINE {
-                if !this.is_first {
-                    this.formatter
-                        .print_comma::<C>(this.writer)
-                        .expect("unreachable");
-                    this.writer.write_all(b" ").expect("unreachable");
+                if !*is_first {
+                    self.print_comma::<C>(writer).expect("unreachable");
+                    writer.write_all(b" ").expect("unreachable");
                 }
-                this.is_first = false;
+                *is_first = false;
             } else {
-                let _ = this.formatter.write_indent(this.writer);
+                let _ = self.write_indent(writer);
             }
-            let mut opts = TagOptions::HIDE_GLOBAL;
-            if this.formatter.disable_inspect_custom {
-                opts |= TagOptions::DISABLE_INSPECT_CUSTOM;
-            }
-            let Ok(key_tag) = Tag::get_advanced(next_value, global_object, opts) else {
-                return;
-            };
-            let _ = this.formatter.format::<C>(
-                key_tag,
-                this.writer,
-                next_value,
-                this.formatter.global_this,
-            );
+            let tag = Tag::get_advanced(next_value, global, self.tag_opts())?;
+            self.format_one::<C>(tag, writer, next_value)?;
 
             if !SINGLE_LINE {
-                this.formatter
-                    .print_comma::<C>(this.writer)
-                    .expect("unreachable");
-                this.writer.write_all(b"\n").expect("unreachable");
+                self.print_comma::<C>(writer).expect("unreachable");
+                writer.write_all(b"\n").expect("unreachable");
             }
+            Ok(())
         }
     }
 
@@ -4406,28 +4354,22 @@ pub mod formatter {
                 let nested = NestedScope::new(self);
                 let this = &mut *nested.formatter;
                 let global_this = this.global_this;
+                let mut count: usize = 0;
                 if this.single_line {
-                    let mut iter = MapIteratorCtx::<C, false, true> {
-                        formatter: this,
-                        writer: writer_,
-                        count: 0,
-                    };
-                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
-                    let count = iter.count;
-                    if iter.formatter.failed {
+                    value.try_for_each(global_this, |entry| {
+                        this.print_map_entry::<C, false, true>(writer_, &mut count, entry)
+                    })?;
+                    if this.failed {
                         return Ok(());
                     }
                     if count > 0 {
                         let _ = writer_.write_all(b" ");
                     }
                 } else {
-                    let mut iter = MapIteratorCtx::<C, false, false> {
-                        formatter: this,
-                        writer: writer_,
-                        count: 0,
-                    };
-                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
-                    if iter.formatter.failed {
+                    value.try_for_each(global_this, |entry| {
+                        this.print_map_entry::<C, false, false>(writer_, &mut count, entry)
+                    })?;
+                    if this.failed {
                         return Ok(());
                     }
                 }
@@ -4455,15 +4397,12 @@ pub mod formatter {
                 let nested = NestedScope::new(self);
                 let this = &mut *nested.formatter;
                 let global_this = this.global_this;
+                let mut count: usize = 0;
                 if this.single_line {
-                    let mut iter = MapIteratorCtx::<C, true, true> {
-                        formatter: this,
-                        writer: writer_,
-                        count: 0,
-                    };
-                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
-                    let count = iter.count;
-                    if iter.formatter.failed {
+                    value.try_for_each(global_this, |entry| {
+                        this.print_map_entry::<C, true, true>(writer_, &mut count, entry)
+                    })?;
+                    if this.failed {
                         return Ok(());
                     }
                     // Only the MapIterator case writes a trailing space.
@@ -4471,14 +4410,10 @@ pub mod formatter {
                         let _ = writer_.write_all(b" ");
                     }
                 } else {
-                    let mut iter = MapIteratorCtx::<C, true, false> {
-                        formatter: this,
-                        writer: writer_,
-                        count: 0,
-                    };
-                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
-                    let count = iter.count;
-                    if iter.formatter.failed {
+                    value.try_for_each(global_this, |entry| {
+                        this.print_map_entry::<C, true, false>(writer_, &mut count, entry)
+                    })?;
+                    if this.failed {
                         return Ok(());
                     }
                     if count > 0 {
@@ -4528,28 +4463,22 @@ pub mod formatter {
                 let nested = NestedScope::new(self);
                 let this = &mut *nested.formatter;
                 let global_this = this.global_this;
+                let mut is_first = true;
                 if this.single_line {
-                    let mut iter = SetIteratorCtx::<C, true> {
-                        formatter: this,
-                        writer: writer_,
-                        is_first: true,
-                    };
-                    value.for_each(global_this, &mut iter, SetIteratorCtx::for_each)?;
-                    let is_first = iter.is_first;
-                    if iter.formatter.failed {
+                    value.try_for_each(global_this, |entry| {
+                        this.print_set_entry::<C, true>(writer_, &mut is_first, entry)
+                    })?;
+                    if this.failed {
                         return Ok(());
                     }
                     if !is_first {
                         let _ = writer_.write_all(b" ");
                     }
                 } else {
-                    let mut iter = SetIteratorCtx::<C, false> {
-                        formatter: this,
-                        writer: writer_,
-                        is_first: true,
-                    };
-                    value.for_each(global_this, &mut iter, SetIteratorCtx::for_each)?;
-                    if iter.formatter.failed {
+                    value.try_for_each(global_this, |entry| {
+                        this.print_set_entry::<C, false>(writer_, &mut is_first, entry)
+                    })?;
+                    if this.failed {
                         return Ok(());
                     }
                 }
@@ -5621,19 +5550,30 @@ pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     fmt.max_depth = console.max_depth;
     fmt.can_throw_stack_overflow = true;
     let mut writer = console.error_writer();
-    for &arg in args {
-        let Ok(tag) = formatter::Tag::get(arg, global) else {
-            return;
-        };
-        let _ = writer.write_all(b" ");
-        if Output::enable_ansi_colors_stderr() {
-            let _ = fmt.format::<true>(tag, &mut writer, arg, global);
-        } else {
-            let _ = fmt.format::<false>(tag, &mut writer, arg, global);
+    fn print_args(
+        fmt: &mut Formatter<'_>,
+        writer: &mut dyn bun_io::Write,
+        global: &JSGlobalObject,
+        args: &[JSValue],
+    ) -> JsResult<()> {
+        for &arg in args {
+            let tag = formatter::Tag::get(arg, global)?;
+            let _ = writer.write_all(b" ");
+            if Output::enable_ansi_colors_stderr() {
+                fmt.format_one::<true>(tag, writer, arg)?;
+            } else {
+                fmt.format_one::<false>(tag, writer, arg)?;
+            }
         }
+        Ok(())
     }
+    let printed = print_args(&mut fmt, &mut writer, global, args);
+    // Also after an argument that fails: the writer would keep the line for the next call.
     let _ = writer.write_all(b"\n");
     let _ = writer.flush();
+    if let Err(err) = printed {
+        leave_pending(global, err);
+    }
 }
 
 #[unsafe(no_mangle)]

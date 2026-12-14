@@ -135,7 +135,7 @@ pub fn verify(options: &VerifyOptions<'_>) -> bool {
     let mut buf = [0u8; boring::EVP_MAX_MD_SIZE as usize + 32];
     let mut token = options.token;
     // check if ends with \0
-    if let Some(rest) = token.strip_suffix(&[0]) {
+    if let [rest @ .., 0] = token {
         token = rest;
     }
 

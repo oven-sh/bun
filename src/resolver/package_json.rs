@@ -1466,7 +1466,7 @@ impl<'a> Package<'a> {
             //    this is the version
 
             let remainder = &specifier_after_name[0..slash as usize];
-            if let Some(rest) = remainder.strip_prefix(b"@") {
+            if let [b'@', rest @ ..] = remainder {
                 return Some(rest);
             }
 
@@ -1507,7 +1507,7 @@ impl<'a> Package<'a> {
                 package.version = Self::parse_version(&specifier[offset..][at..]).unwrap_or(b"");
                 if package.version.is_empty() {
                     package.version = &specifier[offset..][at..];
-                    if let Some(rest) = package.version.strip_prefix(b"@") {
+                    if let [b'@', rest @ ..] = package.version {
                         package.version = rest;
                     }
                 }

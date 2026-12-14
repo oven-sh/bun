@@ -872,11 +872,13 @@ pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
         generated_column = accumulate(generated_column, gc.value)?;
         remain = &remain[gc.start as usize..];
 
-        if remain.is_empty() || remain[0] == b',' || remain[0] == b';' {
-            if let Some(rest) = remain.strip_prefix(b",") {
+        match remain {
+            [] | [b';', ..] => continue,
+            [b',', rest @ ..] => {
                 remain = rest;
+                continue;
             }
-            continue;
+            _ => {}
         }
 
         let si = vlq_decode(remain, 0);
@@ -907,7 +909,7 @@ pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
             }
             remain = &remain[ni.start as usize..];
         }
-        if let Some(rest) = remain.strip_prefix(b",") {
+        if let [b',', rest @ ..] = remain {
             remain = rest;
         }
 

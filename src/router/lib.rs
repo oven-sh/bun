@@ -195,7 +195,7 @@ impl Routes {
 
         // Normalize trailing slash
         // "/foo/bar/index/" => "/foo/bar/index"
-        if let Some(rest) = path.strip_suffix(b"/") {
+        if let [rest @ .., b'/'] = path {
             path = rest;
             redirect = true;
         }
@@ -214,7 +214,7 @@ impl Routes {
         }
 
         // one final time, trim trailing slash
-        while let Some(rest) = path.strip_suffix(b"/") {
+        while let [rest @ .., b'/'] = path {
             path = rest;
             redirect = true;
         }

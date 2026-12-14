@@ -434,7 +434,10 @@ impl JSValkeyClient {
         let protocol_utf8 = protocol_str.to_utf8();
         // Remove the trailing ':' from protocol (e.g., "redis:" -> "redis")
         let p = protocol_utf8.slice();
-        let protocol_slice = p.strip_suffix(b":").unwrap_or(p);
+        let protocol_slice = match p {
+            [rest @ .., b':'] => rest,
+            _ => p,
+        };
 
         let uri: valkey::Protocol = if !protocol_slice.is_empty() {
             match valkey::Protocol::MAP.get(protocol_slice) {

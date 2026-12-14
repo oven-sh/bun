@@ -4,10 +4,10 @@ use crate::DELIMITER;
 
 fn trim_path_delimiters(input: &[u8]) -> &[u8] {
     let mut trimmed = input;
-    while let Some(rest) = trimmed.strip_prefix(&[DELIMITER]) {
+    while let [DELIMITER, rest @ ..] = trimmed {
         trimmed = rest;
     }
-    while let Some(rest) = trimmed.strip_suffix(&[DELIMITER]) {
+    while let [rest @ .., DELIMITER] = trimmed {
         trimmed = rest;
     }
     trimmed

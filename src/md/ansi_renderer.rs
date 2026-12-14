@@ -1434,7 +1434,10 @@ impl<'a> AnsiRenderer<'a> {
         // don't alias it.
         let src = core::mem::take(&mut self.code_buf);
         // Strip exactly one trailing newline (parser adds one).
-        let body: &[u8] = src.strip_suffix(b"\n").unwrap_or(&src);
+        let body = match &src[..] {
+            [rest @ .., b'\n'] => rest,
+            all => all,
+        };
 
         let top_border: &[u8] = if self.theme.colors {
             "┌─ ".as_bytes()
@@ -2167,16 +2170,10 @@ impl<'s> CellAnsiState<'s> {
                     // empty URL component.
                     let body = &seq[4..]; // after "\x1b]8;"
                     // Strip terminator off the end for URL extraction.
-                    let body_end: usize = 'blk: {
-                        if matches!(body, [.., 0x1b, b'\\']) {
-                            break 'blk body.len() - 2;
-                        }
-                        if body.last() == Some(&0x07) {
-                            break 'blk body.len() - 1;
-                        }
-                        break 'blk body.len();
+                    let body_stripped = match body {
+                        [rest @ .., 0x1b, b'\\'] | [rest @ .., 0x07] => rest,
+                        _ => body,
                     };
-                    let body_stripped = &body[0..body_end];
                     if let Some(semi) = strings::index_of_char(body_stripped, b';') {
                         let url = &body_stripped[semi as usize + 1..];
                         if url.is_empty() {

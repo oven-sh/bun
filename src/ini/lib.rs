@@ -207,7 +207,10 @@ mod draft {
             let mut skip_until_next_section = false;
 
             while let Some(line_) = iter.next() {
-                let line = line_.strip_suffix(b"\r").unwrap_or(line_);
+                let line = match line_ {
+                    [rest @ .., b'\r'] => rest,
+                    _ => line_,
+                };
                 if should_skip_line(line) {
                     continue;
                 }

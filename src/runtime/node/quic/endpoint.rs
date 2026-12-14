@@ -13,7 +13,7 @@ use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
-use bun_ptr::OptionCellExt as _;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_uws as uws;
 use bun_uws::TlsRole;
 use bun_uws::quic::PassPoint;
@@ -204,9 +204,7 @@ pub(crate) struct QuicEndpoint {
     sessions: JsCell<Vec<*mut QuicSession>>,
     pending_new_sessions: JsCell<Vec<*mut QuicSession>>,
     pending_verneg: JsCell<Vec<(*mut QuicSession, [u8; VERNEG_PROBE_CID_LEN], u64)>>,
-    block_list: Cell<Option<*mut crate::node::net::block_list::BlockList>>,
-    /// Keeps `block_list` alive.
-    _block_list_js: Option<bun_jsc::Strong>,
+    block_list: Option<RefPtr<crate::node::net::block_list::BlockList>>,
     block_list_allow: Cell<bool>,
     pending_endpoint_close: Cell<bool>,
     /// Set while the pass runs from the microtask drain: session Closed events
@@ -730,7 +728,6 @@ impl QuicEndpoint {
 
         let mut bind_config = BindConfig::default();
         let mut block_list = None;
-        let mut block_list_js = None;
         let mut block_list_allow = false;
         let mut disable_stateless_reset = false;
         let mut stateless_reset_burst = 0;
@@ -781,14 +778,8 @@ impl QuicEndpoint {
             bind_config.receive_buffer_size = read_i32("udpReceiveBufferSize")?;
             bind_config.send_buffer_size = read_i32("udpSendBufferSize")?;
             bind_config.ttl = read_i32("udpTTL")?;
-            if let Some(bl_js) = options.get(global, "blockList")?.filter(|v| v.is_object()) {
-                if let Some(bl) =
-                    crate::generated_bindgen::block_list::js_BlockList::from_js(&bl_js)
-                {
-                    block_list = Some(bl.as_ptr());
-                    block_list_js = Some(bun_jsc::Strong::create(bl_js, global));
-                }
-            }
+            block_list = (options.get(global, "blockList")?)
+                .and_then(crate::generated_bindgen::block_list::js_BlockList::ref_from_js);
             if let Some(policy) = options.get(global, "blockListPolicy")? {
                 let policy = bun_core::String::from_js(policy, global)?.to_owned_slice();
                 block_list_allow = policy == b"allow";
@@ -835,8 +826,7 @@ impl QuicEndpoint {
             sessions: JsCell::new(Vec::new()),
             pending_new_sessions: JsCell::new(Vec::new()),
             pending_verneg: JsCell::new(Vec::new()),
-            block_list: Cell::new(block_list),
-            _block_list_js: block_list_js,
+            block_list,
             block_list_allow: Cell::new(block_list_allow),
             pending_endpoint_close: Cell::new(false),
             defer_closes: Cell::new(false),
@@ -968,12 +958,10 @@ impl QuicEndpoint {
     }
 
     fn peer_blocked(&self, peer: &crate::socket::socket_address::sockaddr) -> bool {
-        let Some(bl) = self.block_list.get() else {
+        let Some(block_list) = &self.block_list else {
             return false;
         };
-        // SAFETY: the Strong in `_block_list_js` keeps the wrapper (and
-        // native object) alive for the endpoint's lifetime.
-        let blocked = unsafe { (*bl).check_sockaddr(peer) } != self.block_list_allow.get();
+        let blocked = block_list.check_sockaddr(peer) != self.block_list_allow.get();
         if blocked {
             self.add_stat(IDX_STATS_PACKETS_BLOCKED, 1);
         }

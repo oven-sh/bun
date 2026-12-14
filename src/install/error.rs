@@ -68,8 +68,6 @@ pub enum Error {
     HTTPError,
     #[error("Failed")]
     Failed,
-    #[error("UnrecognizedDependencyFormat")]
-    UnrecognizedDependencyFormat,
     #[error("InvalidDependencyName")]
     InvalidDependencyName,
     #[error("No global directory found")]
@@ -269,7 +267,6 @@ impl Error {
             Self::InstallFailed => "InstallFailed",
             Self::HTTPError => "HTTPError",
             Self::Failed => "Failed",
-            Self::UnrecognizedDependencyFormat => "UnrecognizedDependencyFormat",
             Self::InvalidDependencyName => "InvalidDependencyName",
             Self::NoGlobalDirectoryFound => "No global directory found",
             Self::RelativeBunInstall => "$BUN_INSTALL is not an absolute path",

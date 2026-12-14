@@ -448,7 +448,6 @@ pub use crate::p::P;
 // (js_printer depends on js_parser). Downstream callers import bun_js_printer directly.
 
 pub use bun_ast as js_ast;
-use js_ast::G;
 pub use js_ast::{
     B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
     StmtNodeIndex, StmtNodeList, Symbol,
@@ -850,25 +849,6 @@ impl<'a> JSXTag<'a> {
             range: tag_range,
             name,
         })
-    }
-}
-
-pub struct ExprOrLetStmt {
-    pub(crate) stmt_or_expr: js_ast::StmtOrExpr,
-    // `decls` borrows the heap buffer that was just moved into `S::Local`.
-    // The buffer pointer is stable across
-    // the move, but borrowck can't see that — store as `RawSlice` to record the
-    // outlives-holder invariant without a per-site unsafe cast. Read by the
-    // for-loop parser so for-in/for-of heads can validate "let"/"using" decls.
-    pub(crate) decls: bun_collections::RawSlice<G::Decl>,
-}
-
-impl Default for ExprOrLetStmt {
-    fn default() -> Self {
-        Self {
-            stmt_or_expr: js_ast::StmtOrExpr::default(),
-            decls: bun_collections::RawSlice::EMPTY,
-        }
     }
 }
 

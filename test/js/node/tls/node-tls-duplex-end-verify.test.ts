@@ -648,7 +648,8 @@ async function serverEndMidHandshake(
 ) {
   const events: string[] = [];
   const { promise, resolve } = Promise.withResolvers();
-  let serverSocket;
+  const held: Buffer[] = [];
+  let serverSocket, timedOut;
   const server = tls.createServer(
     {
       key,
@@ -681,7 +682,9 @@ async function serverEndMidHandshake(
       events.push("close");
       resolve();
     });
-    socket.end();
+    // The timeout can pass before the server has answered the ClientHello, which it cannot do after end().
+    timedOut = socket;
+    if (held.length > 0) socket.end();
   });
 
   const { port, close } = await behindProxy(
@@ -689,12 +692,11 @@ async function serverEndMidHandshake(
     (downstream, upstream) => {
       let records = 0;
       let serverEnded = false;
-      const held: Buffer[] = [];
       eachRecord(downstream, record => {
         // The first record is the ClientHello. Every later one belongs to the flight the verdict comes from.
         if (++records === 1 || serverEnded) return void upstream.write(record);
         held.push(record);
-        if (held.length === 1 && !afterHandshakeTimeout) serverSocket.end();
+        if (held.length === 1) (afterHandshakeTimeout ? timedOut : serverSocket)?.end();
       });
       upstream.on("data", chunk => downstream.write(chunk));
       upstream.on("end", async () => {

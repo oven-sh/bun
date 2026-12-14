@@ -13,6 +13,7 @@ import {
   isPosix,
   isRoot,
   isWindows,
+  reservePids,
   shellExe,
   tempDir,
   tmpdirSync,
@@ -2622,6 +2623,7 @@ describe.skipIf(!isWindows || !existsSync(packagedAlias))("a packaged app that i
     });
     const childPid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
     expect(childPid).toBeGreaterThan(0);
+    reservePids(childPid);
     try {
       await using unrelated = spawnUnrelated();
       parent.kill();
@@ -2845,6 +2847,7 @@ describe.concurrent.skipIf(!isWindows)("Windows child processes", () => {
         if (line.includes("\n")) break;
       }
       const [attachedPid, detachedPid] = JSON.parse(line);
+      reservePids(attachedPid, detachedPid);
       try {
         expect([isAlive(attachedPid), isAlive(detachedPid)]).toEqual([true, true]);
         if (scenario === "is killed") {

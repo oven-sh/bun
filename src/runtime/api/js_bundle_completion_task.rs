@@ -757,6 +757,8 @@ impl JSBundleCompletionTask {
                 let mut to_assign_on_sourcemap = JSValue::ZERO;
                 for (i, output_file) in output_files.iter_mut().enumerate() {
                     let path: Box<[u8]> = if !outdir.is_empty() {
+                        // The build has written it there.
+                        bun_resolver::noted_names::note_created(&output_file.dest_path);
                         let parts = [top_level_dir, &dir, &outdir, &output_file.dest_path];
                         paths::Path::resolve(&parts).as_bytes().into()
                     } else {

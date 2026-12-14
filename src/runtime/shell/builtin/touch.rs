@@ -77,7 +77,10 @@ impl ShellWork for ShellTouchTask {
                     const PERM: bun_sys::Mode = 0o664;
                     let flags = bun_sys::O::CREAT | bun_sys::O::WRONLY;
                     match bun_sys::File::open(filepath, flags, PERM) {
-                        Ok(_) => break 'out,
+                        Ok(_) => {
+                            bun_resolver::noted_names::note_created(filepath.as_bytes());
+                            break 'out;
+                        }
                         Err(e) => {
                             self.err = Some(e.with_path(filepath.as_bytes()));
                             break 'out;

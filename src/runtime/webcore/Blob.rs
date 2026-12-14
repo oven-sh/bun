@@ -3021,6 +3021,10 @@ fn write_file_with_empty_source_to_destination(
                                         break 'err;
                                     }
                                     bun_sys::Result::Ok(_) => {
+                                        node::fs::note_opened_for_write(
+                                            file.pathlike.path().slice(),
+                                            true,
+                                        );
                                         return Ok(JSPromise::resolved_promise_value(
                                             cx.global(),
                                             JSValue::js_number(0.0),

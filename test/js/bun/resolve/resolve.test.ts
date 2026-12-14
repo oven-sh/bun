@@ -2469,6 +2469,158 @@ test.concurrent.each(["import", "require"])(
   },
 );
 
+// https://github.com/oven-sh/bun/issues/50622
+describe.concurrent("a file that this process creates or removes after its directory was listed", () => {
+  async function run(script: string, names: string[] = [], env = bunEnv) {
+    using dir = tempDir("resolve-created-after-listing", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), fixture("created-after-listing", script), String(dir), ...names],
+      cwd: String(dir),
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // A debug build logs to stdout too.
+    const lines = stdout.trim().split("\n");
+    return { stdout: lines.filter(line => !line.startsWith("[")), logged: lines, stderr, exitCode };
+  }
+  const answers = async (script: string, names?: string[]) => {
+    const { logged, ...rest } = await run(script, names);
+    return rest;
+  };
+
+  test("is found, or is not, before a file with another extension is taken for its name", async () => {
+    expect(await answers("fallbacks.ts")).toEqual({
+      stdout: [
+        "import of mod.js: mod.js",
+        "require of mod.js: mod.js",
+        "import of ./mod.js: mod.js",
+        "import of mod.mjs: mod.mjs",
+        "x.js, before and after it is written: x.ts x.ts x.ts x.ts, x.js x.js x.js x.js",
+        "import of the output of Bun.build: entry.js asked.ts asked.js",
+        "a name with no extension: y",
+        "a name with no extension, in a directory that a build has listed: build",
+        "two names for one file: z.ts z",
+        "exports, before and after it is written, and after it is removed: exact/index.ts exact/index.js exact/index.ts, rewritten/src/a.ts rewritten/src/a.js rewritten/src/a.ts, implicit/src/b.ts implicit/src/b implicit/src/b.ts",
+        "imports: x.ts, x.js",
+        "main: m/lib.ts, m/lib.js",
+        "tsconfig paths: a/x.ts, a/x.js",
+        "new Worker of w.js: w.js",
+        "with what is beside it: mod.js src/keep.ts src/keep.ts src/keep.ts node_modules/dep/index.js",
+        "Bun.build with a plugin that writes gen.js: 1 answer",
+        "a file that is removed again: entry.js entry.ts entry.ts util.ts",
+        "a file that was there and is removed: both.js alone.js both.ts alone.js alone.js",
+        "Bun.build with a macro that writes gen.js: 1 answer",
+        "controls: only.ts both.js ERR_MODULE_NOT_FOUND only.ts both.js ERR_MODULE_NOT_FOUND",
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("is found however it was created", async () => {
+    const writers = [
+      "fs.writeFileSync",
+      "fs.appendFileSync",
+      "fs.openSync",
+      "fs.readFileSync with a flag that creates",
+      "fs.promises.writeFile",
+      "fs.createWriteStream",
+      "Bun.write of a string",
+      "Bun.write of a file",
+      "Bun.write of nothing",
+      "Bun.file().writer()",
+      "fs.renameSync",
+      "fs.promises.rename",
+      "fs.copyFileSync",
+      "fs.cpSync",
+      "fs.cpSync of a folder",
+      "fs.promises.cp",
+      "fs.linkSync",
+      ...(isWindows ? [] : ["fs.symlinkSync", "a symlink to the directory"]),
+      "a redirect of Bun.$",
+      "touch of Bun.$",
+      "mv of Bun.$",
+      "Bun.Archive.extract",
+      "Bun.Archive.write",
+    ];
+    expect(await answers("writers.ts", writers)).toEqual({
+      // The path of a symlink is the path of its target.
+      stdout: writers.map(writer => `${writer}: ${writer == "fs.symlinkSync" ? "fs-symlinkSync-source" : "mod.js"}`),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("is not found however it was removed", async () => {
+    const removers = [
+      "fs.rmSync",
+      "fs.unlinkSync",
+      "fs.promises.rm",
+      "fs.promises.unlink",
+      "fs.renameSync",
+      "fs.promises.rename",
+      "Bun.file().delete()",
+      "rm of Bun.$",
+      "mv of Bun.$",
+    ];
+    expect(await answers("removers.ts", removers)).toEqual({
+      stdout: removers.map(remover => `${remover}: mod.js mod.ts`),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("is found as a snapshot that expect().toMatchFileSnapshot() has written", async () => {
+    using dir = tempDir("resolve-created-snapshot", {
+      "dir/mod.ts": "",
+      "snapshot.test.ts": `
+        import { expect, test } from "bun:test";
+        import { basename } from "node:path";
+        test("writes a snapshot", async () => {
+          const before = basename(Bun.resolveSync("./mod.js", import.meta.dir + "/dir"));
+          await expect("").toMatchFileSnapshot(import.meta.dir + "/dir/mod.js");
+          console.log(before, basename(Bun.resolveSync("./mod.js", import.meta.dir + "/dir")));
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--update-snapshots", "./snapshot.test.ts"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout: stdout.split("\n").filter(line => line.startsWith("mod.")), exitCode }).toEqual({
+      stdout: ["mod.ts mod.js"],
+      exitCode: 0,
+    });
+  });
+
+  // A debug build logs each time that the resolver asks the disk.
+  test.skipIf(!isDebug)("makes the resolver ask the disk for its name only", async () => {
+    const asks = async (name: string) => {
+      const { stdout, logged, exitCode } = await run("asks.ts", [name], { ...bunEnv, BUN_DEBUG_Fs: "1" });
+      return { asks: logged.filter(line => /^\[fs\] stat\(.*\) before /.test(line)).length, stdout, exitCode };
+    };
+    const phases = {
+      "nothing is created": 0,
+      "an existing file is appended to": 0,
+      "a child process exits": 0,
+      // Once for each of the three times that the file is created or removed. After that the resolver knows what the disk said.
+      "a file of the same name is created in another directory": 3,
+      "a file of the same name is removed in another directory": 3,
+      "the file is created": 1,
+    };
+    const names = Object.keys(phases) as (keyof typeof phases)[];
+    expect(Object.fromEntries(await Promise.all(names.map(async name => [name, await asks(name)])))).toEqual(
+      Object.fromEntries(names.map(name => [name, { asks: phases[name], stdout: ["found 40"], exitCode: 0 }])),
+    );
+  });
+});
+
 describe.concurrent.skipIf(isWindows).each(["a\\b", "a\\"])("in a directory named %s", name => {
   async function run(files: Record<string, string>, ...args: string[]) {
     using dir = tempDir("resolve-backslash", { "up.cjs": `module.exports = "up";`, [name]: files });

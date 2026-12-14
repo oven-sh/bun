@@ -1719,6 +1719,13 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         OnceResult { hash, slot }
     }
 
+    /// The key's value, if it has one. The key is not added.
+    pub fn get(&self, denormalized_key: &[u8]) -> Option<&'static ValueType> {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let slot = self.0.lock().index.get(&hash).copied();
+        slot.flatten()?.as_ref()
+    }
+
     pub fn mark_not_found(&self, result: &OnceResult<ValueType>) {
         self.0.lock().index.insert(result.hash, None);
     }

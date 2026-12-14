@@ -395,6 +395,14 @@ pub struct Resolver<'a> {
     // pointer carries no aliasing guarantee.
     pub env_loader: Option<NonNull<DotEnv::Loader>>,
     pub store_fd: bool,
+    /// Before a file with another extension is taken for a name: ask the disk, if this process
+    /// has created or removed a file of that name since the listing was read ([`ExactName`]).
+    /// A build asks nothing: it has one answer for a name from its start to its end.
+    pub asks_disk_for_noted_names: bool,
+    /// In the first pass of [`Self::resolve_asking_disk_for_noted_names`].
+    asks_disk_now: bool,
+    /// The directory of a listing that the disk has shown to be out of date.
+    stale_listing: Option<&'static [u8]>,
 
     pub standalone_module_graph: Option<&'static dyn StandaloneModuleGraph>,
     /// `Resolver::pass_over_outfile`
@@ -508,6 +516,9 @@ impl<'a> Resolver<'a> {
             install: None,
             env_loader: from.env_loader,
             store_fd: from.store_fd,
+            asks_disk_for_noted_names: false,
+            asks_disk_now: false,
+            stale_listing: None,
             standalone_module_graph: from.standalone_module_graph,
             outfile_of_build: from.outfile_of_build,
             mutex: from.mutex,
@@ -707,6 +718,9 @@ impl<'a> Resolver<'a> {
             install: None,
             env_loader: None,
             store_fd: false,
+            asks_disk_for_noted_names: false,
+            asks_disk_now: false,
+            stale_listing: None,
             standalone_module_graph: None,
             outfile_of_build: None,
             prefer_module_field: true,
@@ -1431,8 +1445,12 @@ impl<'a> Resolver<'a> {
             return ResultUnion::NotFound;
         }
 
-        let mut tmp =
-            this.resolve_without_symlinks(source_dir_normalized, import_path, kind, global_cache);
+        let mut tmp = this.resolve_asking_disk_for_noted_names(
+            source_dir_normalized,
+            import_path,
+            kind,
+            global_cache,
+        );
         // `bun build --compile` looks from the working directory. A package name has been walked up for, and what ended that walk stands.
         if looks_beside_source
             && matches!(tmp, ResultUnion::NotFound)
@@ -1440,7 +1458,12 @@ impl<'a> Resolver<'a> {
             && this.custom_dir_paths.is_none()
         {
             let top_level_dir = Fs::FileSystem::get().top_level_dir();
-            tmp = this.resolve_without_symlinks(top_level_dir, import_path, kind, global_cache);
+            tmp = this.resolve_asking_disk_for_noted_names(
+                top_level_dir,
+                import_path,
+                kind,
+                global_cache,
+            );
         }
         if matches!(tmp, ResultUnion::NotFound)
             && let Some(path) =
@@ -2481,6 +2504,65 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The directory of `entry` as the resolver names its files, if that is not `entry.dir()`.
+    fn real_dir_of(&self, entry: &Fs::file_system::Entry) -> Option<&'static [u8]> {
+        let dir = bun_paths::without_trailing_sep(entry.dir());
+        let real_path = self.dir_cache.get(dir)?.abs_real_path;
+        (!real_path.is_empty()).then_some(real_path)
+    }
+
+    /// `entry` is about to be the answer for its own name.
+    #[inline]
+    fn is_removed(&self, entry: &Fs::file_system::Entry) -> bool {
+        self.asks_disk_now && entry.is_removed(|| self.real_dir_of(entry))
+    }
+
+    /// `fallback` is about to be the answer in place of `exact`. `name` says which name that is.
+    #[inline]
+    fn take_in_place_of(
+        &mut self,
+        exact: ExactName<'_>,
+        fallback: &Fs::file_system::Entry,
+        name: impl FnOnce() -> Option<crate::fs_full::StoodInFor>,
+    ) {
+        if !self.asks_disk_now {
+            return;
+        }
+        let is_stale = match exact {
+            ExactName::Absent(exact) => {
+                fallback.is_shadowed_by(exact, name, || self.real_dir_of(fallback))
+            }
+            ExactName::Removed => true,
+            ExactName::Other => false,
+        };
+        if is_stale {
+            self.stale_listing = Some(fallback.dir());
+        }
+    }
+
+    /// [`Self::resolve_without_symlinks`], once more from the start if the disk has shown a
+    /// listing that it answered from to be out of date: what the resolver has made of that
+    /// directory is as old as the listing, and is dropped with it.
+    fn resolve_asking_disk_for_noted_names<'r>(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &'r [u8],
+        kind: ast::ImportKind,
+        global_cache: GlobalCache,
+    ) -> ResultUnion<'r> {
+        self.stale_listing = None;
+        self.asks_disk_now = self.asks_disk_for_noted_names;
+        let result = self.resolve_without_symlinks(source_dir, import_path, kind, global_cache);
+        // The second pass does not ask: the new listing is the answer, also where the disk has changed again.
+        self.asks_disk_now = false;
+        let Some(dir) = self.stale_listing.take() else {
+            return result;
+        };
+        drop(result);
+        self.bust_dir_cache(dir);
+        self.resolve_without_symlinks(source_dir, import_path, kind, global_cache)
+    }
+
     /// Bust the directory cache for the given path, which may end in a separator.
     pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
         Self::bust_dir_cache_in(self.rfs(), path)
@@ -3396,6 +3478,7 @@ impl<'a> Resolver<'a> {
             // rehash from there (cheap relative to starting at 0).
             new_entry.data.reserve(64);
 
+            let listed_at = crate::noted_names::now();
             let mut dir_iterator = bun_sys::iterate_dir(open_dir);
             // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
             // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
@@ -3407,6 +3490,7 @@ impl<'a> Resolver<'a> {
                         in_place.map(|existing| unsafe { &mut (*existing).data }),
                         &_value,
                         &mut filename_store,
+                        listed_at,
                     )
                     .expect("unreachable");
             }
@@ -3631,6 +3715,10 @@ impl<'a> Resolver<'a> {
                 let entry_kind = entry_lookup
                     .as_ref()
                     .map(|q| q.entry().kind(self.rfs(), self.store_fd));
+                let exact = match entry_lookup {
+                    None => ExactName::Absent(base),
+                    Some(_) => ExactName::Other,
+                };
                 let entry_query = match entry_lookup {
                     Some(q) if entry_kind != Some(Fs::file_system::EntryKind::Dangling) => q,
                     _ => {
@@ -3642,6 +3730,7 @@ impl<'a> Resolver<'a> {
                             dirname_fd,
                             package_json,
                             base,
+                            exact,
                             extension_order,
                             ends_with_star,
                             out,
@@ -3652,6 +3741,24 @@ impl<'a> Resolver<'a> {
                     }
                 };
 
+                if entry_kind == Some(Fs::file_system::EntryKind::File)
+                    && self.is_removed(entry_query.entry())
+                {
+                    if self.probe_target_extensions(
+                        resolved_dir_info,
+                        dirname_fd,
+                        package_json,
+                        base,
+                        ExactName::Removed,
+                        extension_order,
+                        esm_resolution.status == Status::ExactEndsWithStar,
+                        out,
+                    ) {
+                        return MatchStatus::Success;
+                    }
+                    entry_query.entry().keep_removed();
+                }
+
                 if entry_kind == Some(Fs::file_system::EntryKind::Dir) {
                     let ends_with_star = esm_resolution.status == Status::ExactEndsWithStar;
                     if ends_with_star
@@ -3660,6 +3767,7 @@ impl<'a> Resolver<'a> {
                             dirname_fd,
                             package_json,
                             base,
+                            ExactName::Other,
                             extension_order,
                             true,
                             out,
@@ -3765,13 +3873,14 @@ impl<'a> Resolver<'a> {
     ///
     /// Each probe goes through [`DirInfo::get_entry`] so the map walk happens
     /// under the `entries` lock; `dirname_fd` was captured under the caller's
-    /// critical section.
+    /// critical section. `exact` is what the listing says of `base`.
     fn probe_target_extensions(
         &mut self,
         resolved_dir_info: DirInfoRef,
         dirname_fd: FD,
         package_json: &'static PackageJSON,
         base: &[u8],
+        exact: ExactName<'_>,
         extension_order: options::ExtOrder,
         is_wildcard: bool,
         out: &mut MatchResult,
@@ -3792,6 +3901,8 @@ impl<'a> Resolver<'a> {
                                 bstr::BStr::new(ext)
                             ));
                         }
+                        let name = crate::fs_full::StoodInFor::without(ext);
+                        self.take_in_place_of(exact, ext_query.entry(), || name);
                         return self.build_wildcard_match(
                             resolved_dir_info,
                             dirname_fd,
@@ -3831,6 +3942,8 @@ impl<'a> Resolver<'a> {
                                     bstr::BStr::new(file_name)
                                 ));
                             }
+                            let name = || crate::fs_full::StoodInFor::rewritten(ext);
+                            self.take_in_place_of(exact, ts_query.entry(), name);
                             return self.build_wildcard_match(
                                 resolved_dir_info,
                                 dirname_fd,
@@ -4418,6 +4531,7 @@ impl<'a> Resolver<'a> {
                 // A permission-denied ancestor has no fd to enumerate; its
                 // entry set stays empty.
                 if open_dir.is_valid() {
+                    let listed_at = crate::noted_names::now();
                     let mut dir_iterator = bun_sys::iterate_dir(open_dir);
                     // NOTE: `WrappedIterator::next` returns
                     // `Result<Option<IteratorResult>>`, so use `?`-style break-on-error.
@@ -4436,6 +4550,7 @@ impl<'a> Resolver<'a> {
                                 in_place.map(|existing| unsafe { &mut (*existing).data }),
                                 &_value,
                                 &mut filename_store,
+                                listed_at,
                             )
                             .expect("unreachable");
                     }
@@ -5459,6 +5574,11 @@ impl<'a> Resolver<'a> {
         // single `entries` critical section (see its doc for the
         // in-place rewrite this guards against).
         let (plain_query, plain_dirname_fd) = dir_entry.get().lookup(base);
+        let mut exact = match plain_query {
+            None => ExactName::Absent(base),
+            Some(_) => ExactName::Other,
+        };
+        let mut removed = None;
         if let Some(query) = plain_query {
             if query.entry().kind(this.rfs(), this.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = this.debug_logs.as_mut() {
@@ -5482,11 +5602,16 @@ impl<'a> Resolver<'a> {
                         .is_eq()
                 });
                 if !is_outfile_of_build {
-                    return Some(LoadResult {
+                    let found = LoadResult {
                         path: abs_path.as_bytes(),
                         dirname_fd: plain_dirname_fd,
                         file_fd: query.entry().cache().fd,
-                    });
+                    };
+                    if !this.is_removed(query.entry()) {
+                        return Some(found);
+                    }
+                    exact = ExactName::Removed;
+                    removed = Some((found, query.entry()));
                 }
             }
         }
@@ -5502,7 +5627,7 @@ impl<'a> Resolver<'a> {
             let ext = &this.opts.ext_order_slice(extension_order)[i];
             let mut buffer = candidate.save();
             if buffer.extend_from_slice(ext).is_ok()
-                && let Some(result) = this.load_extension(&buffer, base_start, dir_entry)
+                && let Some(result) = this.load_extension(&buffer, base_start, dir_entry, exact)
             {
                 return Some(result);
             }
@@ -5512,7 +5637,7 @@ impl<'a> Resolver<'a> {
             let ext = &this.opts.extra_cjs_extensions[i];
             let mut buffer = candidate.save();
             if buffer.extend_from_slice(ext).is_ok()
-                && let Some(result) = this.load_extension(&buffer, base_start, dir_entry)
+                && let Some(result) = this.load_extension(&buffer, base_start, dir_entry, exact)
             {
                 return Some(result);
             }
@@ -5546,6 +5671,8 @@ impl<'a> Resolver<'a> {
                                     bstr::BStr::new(file_name)
                                 ));
                             }
+                            let name = || crate::fs_full::StoodInFor::rewritten(ext);
+                            this.take_in_place_of(exact, query.entry(), name);
 
                             return Some(LoadResult {
                                 path: query
@@ -5574,6 +5701,11 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        if let Some((found, entry)) = removed {
+            entry.keep_removed();
+            return Some(found);
+        }
+
         if let Some(debug) = this.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
                 "Failed to find \"{}\" ",
@@ -5595,11 +5727,13 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    /// `exact` is what the listing says of the name that was asked for.
     fn load_extension(
         &mut self,
         path: &[u8],
         base_start: usize,
         dir_entry: bun_ptr::BackRef<Fs::file_system::real_fs::EntriesOption>,
+        exact: ExactName<'_>,
     ) -> Option<LoadResult> {
         let file_name = &path[base_start..];
 
@@ -5616,6 +5750,13 @@ impl<'a> Resolver<'a> {
                 if let Some(debug) = self.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(path)));
                 }
+                let name = || match exact {
+                    ExactName::Absent(exact) => {
+                        crate::fs_full::StoodInFor::without(&file_name[exact.len()..])
+                    }
+                    _ => None,
+                };
+                self.take_in_place_of(exact, query.entry(), name);
 
                 // now that we've found it, we allocate it.
                 return Some(LoadResult {
@@ -6231,6 +6372,18 @@ fn installed_package_folder(path: &[u8]) -> Option<&[u8]> {
         .nth(usize::from(is_scoped))?
         .0;
     Some(&path[..=start + end])
+}
+
+/// What the listing of a directory says of the name that was asked for, where a file with
+/// another extension is about to be taken in its place.
+#[derive(Clone, Copy)]
+enum ExactName<'a> {
+    /// Nothing. This process may have created a file of that name since.
+    Absent(&'a [u8]),
+    /// A file, which this process has removed since.
+    Removed,
+    /// A directory, a link to nowhere, or the output of this build.
+    Other,
 }
 
 /// TypeScript matches `./foo.js` with `./foo.ts` (microsoft/TypeScript#4595). This

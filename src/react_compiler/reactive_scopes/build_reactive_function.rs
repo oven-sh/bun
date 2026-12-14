@@ -61,8 +61,10 @@ pub(crate) fn build_reactive_function(
 
 #[derive(Debug)]
 enum ControlFlowTarget {
-    /// What follows a terminal that isn't a loop, or a `case` that an earlier one falls into.
+    /// What follows any other terminal, or a `case` that an earlier one falls into.
     Break { block: BlockId, id: u32 },
+    /// Without a `block` if what follows is unreachable, or belongs to a target further out.
+    Switch { block: Option<BlockId>, id: u32 },
     Loop {
         block: BlockId,
         continue_block: BlockId,
@@ -73,22 +75,40 @@ enum ControlFlowTarget {
 }
 
 impl ControlFlowTarget {
-    fn block(&self) -> BlockId {
-        match self {
+    fn block(&self) -> Option<BlockId> {
+        match *self {
             ControlFlowTarget::Break { block, .. } | ControlFlowTarget::Loop { block, .. } => {
-                *block
+                Some(block)
             }
+            ControlFlowTarget::Switch { block, .. } => block,
         }
     }
 
     fn id(&self) -> u32 {
-        match self {
-            ControlFlowTarget::Break { id, .. } | ControlFlowTarget::Loop { id, .. } => *id,
+        match *self {
+            ControlFlowTarget::Break { id, .. }
+            | ControlFlowTarget::Switch { id, .. }
+            | ControlFlowTarget::Loop { id, .. } => id,
         }
     }
 
-    fn is_loop(&self) -> bool {
-        matches!(self, ControlFlowTarget::Loop { .. })
+    fn captures_break(&self) -> bool {
+        match self {
+            ControlFlowTarget::Switch { .. } | ControlFlowTarget::Loop { .. } => true,
+            ControlFlowTarget::Break { .. } => false,
+        }
+    }
+
+    fn captures_continue(&self) -> bool {
+        match self {
+            ControlFlowTarget::Loop { .. } => true,
+            ControlFlowTarget::Switch { .. } | ControlFlowTarget::Break { .. } => false,
+        }
+    }
+
+    /// Whether control that reaches its end goes straight on to the target around it.
+    fn falls_outwards(&self) -> bool {
+        self.block().is_none()
     }
 }
 
@@ -104,8 +124,6 @@ struct Context<'a> {
     scheduled: HashSet<BlockId>,
     catch_handlers: HashSet<BlockId>,
     control_flow_stack: Vec<ControlFlowTarget>,
-    /// How many targets of `control_flow_stack` are outside of the innermost `switch`.
-    targets_outside_switch: usize,
 }
 
 impl<'a> Context<'a> {
@@ -118,7 +136,6 @@ impl<'a> Context<'a> {
             scheduled: HashSet::default(),
             catch_handlers: HashSet::default(),
             control_flow_stack: Vec::new(),
-            targets_outside_switch: 0,
         }
     }
 
@@ -149,6 +166,15 @@ impl<'a> Context<'a> {
         self.control_flow_stack
             .push(ControlFlowTarget::Break { block, id });
         Ok(id)
+    }
+
+    fn schedule_switch(&mut self, block: Option<BlockId>) -> u32 {
+        let id = self.next_schedule_id;
+        self.next_schedule_id += 1;
+        self.scheduled.extend(block);
+        self.control_flow_stack
+            .push(ControlFlowTarget::Switch { block, id });
+        id
     }
 
     fn schedule_loop(
@@ -213,9 +239,13 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            ControlFlowTarget::Break { block, .. } => {
+            ControlFlowTarget::Break { block, .. }
+            | ControlFlowTarget::Switch {
+                block: Some(block), ..
+            } => {
                 self.scheduled.remove(block);
             }
+            ControlFlowTarget::Switch { block: None, .. } => {}
         }
         Ok(())
     }
@@ -231,61 +261,57 @@ impl<'a> Context<'a> {
         self.scheduled.contains(&block) || self.catch_handlers.contains(&block)
     }
 
+    /// The innermost target that `is_wanted`, and the targets that a jump to it leaves.
+    fn find_target(
+        &self,
+        is_wanted: impl FnMut(&ControlFlowTarget) -> bool,
+    ) -> Option<(&ControlFlowTarget, &[ControlFlowTarget])> {
+        let at = self.control_flow_stack.iter().rposition(is_wanted)?;
+        self.control_flow_stack[at..].split_first()
+    }
+
     fn get_break_target(
         &self,
         block: BlockId,
     ) -> Result<(BlockId, ReactiveTerminalTargetKind), CompilerDiagnostic> {
-        let mut has_preceding_loop = false;
-        for i in (0..self.control_flow_stack.len()).rev() {
-            let target = &self.control_flow_stack[i];
-            if target.block() == block {
-                let kind = if target.is_loop() {
-                    // Without a label, `break` only leaves the innermost loop or `switch`.
-                    if has_preceding_loop || i < self.targets_outside_switch {
-                        ReactiveTerminalTargetKind::Labeled
-                    } else {
-                        ReactiveTerminalTargetKind::Unlabeled
-                    }
-                } else if i == self.control_flow_stack.len() - 1 {
+        let Some((target, left)) = self.find_target(|target| target.block() == Some(block)) else {
+            return Err(CompilerDiagnostic::new(
+                ErrorCategory::Invariant,
+                format!("Expected a break target for bb{}", block.0),
+                None,
+            ));
+        };
+        let kind = match target {
+            ControlFlowTarget::Loop { .. } => {
+                if left.iter().any(ControlFlowTarget::captures_break) {
+                    ReactiveTerminalTargetKind::Labeled
+                } else {
+                    ReactiveTerminalTargetKind::Unlabeled
+                }
+            }
+            ControlFlowTarget::Break { .. } | ControlFlowTarget::Switch { .. } => {
+                if left.iter().all(ControlFlowTarget::falls_outwards) {
                     ReactiveTerminalTargetKind::Implicit
                 } else {
                     ReactiveTerminalTargetKind::Labeled
-                };
-                return Ok((target.block(), kind));
+                }
             }
-            has_preceding_loop = has_preceding_loop || target.is_loop();
-        }
-        Err(CompilerDiagnostic::new(
-            ErrorCategory::Invariant,
-            format!("Expected a break target for bb{}", block.0),
-            None,
-        ))
+        };
+        Ok((block, kind))
     }
 
     fn get_continue_target(&self, block: BlockId) -> Option<(BlockId, ReactiveTerminalTargetKind)> {
-        let mut has_preceding_loop = false;
-        for i in (0..self.control_flow_stack.len()).rev() {
-            let target = &self.control_flow_stack[i];
-            if let ControlFlowTarget::Loop {
-                block: fallthrough_block,
-                continue_block,
-                ..
-            } = target
-            {
-                if *continue_block == block {
-                    let kind = if has_preceding_loop {
-                        ReactiveTerminalTargetKind::Labeled
-                    } else if i == self.control_flow_stack.len() - 1 {
-                        ReactiveTerminalTargetKind::Implicit
-                    } else {
-                        ReactiveTerminalTargetKind::Unlabeled
-                    };
-                    return Some((*fallthrough_block, kind));
-                }
-            }
-            has_preceding_loop = has_preceding_loop || target.is_loop();
-        }
-        None
+        let (target, left) = self.find_target(|target| {
+            matches!(target, ControlFlowTarget::Loop { continue_block, .. } if *continue_block == block)
+        })?;
+        let kind = if left.iter().any(ControlFlowTarget::captures_continue) {
+            ReactiveTerminalTargetKind::Labeled
+        } else if left.iter().all(ControlFlowTarget::falls_outwards) {
+            ReactiveTerminalTargetKind::Implicit
+        } else {
+            ReactiveTerminalTargetKind::Unlabeled
+        };
+        Some((target.block()?, kind))
     }
 }
 
@@ -438,13 +464,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         } else {
                             None
                         };
-                    let targets_outside_outer_switch = std::mem::replace(
-                        &mut self.cx.targets_outside_switch,
-                        self.cx.control_flow_stack.len(),
-                    );
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft)?);
-                    }
+                    schedule_ids.push(self.cx.schedule_switch(fallthrough_id));
 
                     // TS processes cases in reverse order, then reverses the result.
                     // This ensures that later cases are scheduled when earlier cases
@@ -477,7 +497,6 @@ impl<'a, 'b> Driver<'a, 'b> {
                         });
                     }
                     reactive_cases.reverse();
-                    self.cx.targets_outside_switch = targets_outside_outer_switch;
 
                     self.cx.unschedule_all(&schedule_ids)?;
                     block_value.push(ReactiveStatement::Terminal(ReactiveTerminalStatement {

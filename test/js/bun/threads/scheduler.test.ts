@@ -64,7 +64,8 @@ function testCases(command: () => string[], takesAnyOption = true) {
 
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
-  test.concurrent.each(cases)("kept apart: %s", passesWith(keptApart));
+  const slowBesideOthers = "many Threads with timers";
+  test.concurrent.each(cases.filter(name => name !== slowBesideOthers))("kept apart: %s", passesWith(keptApart));
   test.concurrent.each([
     "state of a Thread",
     "preemption",
@@ -142,6 +143,9 @@ function testCases(command: () => string[], takesAnyOption = true) {
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
     test.concurrent.each(cases)("kept apart: %s", passesWith({ ...keptApart, ...moving }));
   });
+
+  // With assertions, its 5000 Threads can take longer than the default timeout beside the other cases.
+  test.serial.each([slowBesideOthers])("kept apart: %s", passesWith(keptApart));
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));

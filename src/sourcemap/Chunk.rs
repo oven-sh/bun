@@ -1,7 +1,6 @@
 use bun_ast::{Loc, Source};
 use bun_core::{MutableString, strings};
 use bun_paths::fs::FileSystem;
-use bun_ptr::RawSlice;
 
 use crate::{
     InternalSourceMap, LineOffsetTable, SourceMapState, append_mapping_to_buffer,
@@ -274,15 +273,6 @@ pub enum LineOffsetTables<'a> {
 }
 
 impl LineOffsetTables<'_> {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Borrowed(list) => list.len(),
-            Self::Owned(table) => table.0.len(),
-            Self::None | Self::Deferred { .. } => 0,
-        }
-    }
-
     /// The `byte_offset_to_start_of_line` and `byte_offset_to_first_non_ascii`
     /// columns.
     #[inline]
@@ -322,15 +312,6 @@ pub struct NewBuilder<'a, T: SourceMapFormatCtx> {
     pub prev_loc: Loc,
     pub has_prev_state: bool,
 
-    /// `byte_offset_to_start_of_line` column of `line_offset_tables`, cached
-    /// by the first mapping. Points into the `Borrowed` linker table or into
-    /// this builder's own `Owned` table, neither of which is resized or
-    /// replaced once the cache is filled.
-    pub line_offset_table_byte_offset_list: RawSlice<u32>,
-    /// `byte_offset_to_first_non_ascii` column; same backing storage as
-    /// `line_offset_table_byte_offset_list`.
-    pub line_offset_table_first_non_ascii: RawSlice<u32>,
-
     // This is a workaround for a bug in the popular "source-map" library:
     // https://github.com/mozilla/source-map/issues/261. The library will
     // sometimes return null when querying a source map unless every line
@@ -355,8 +336,6 @@ impl<T: SourceMapFormatCtx + Default> Default for NewBuilder<'_, T> {
             generated_column: 0,
             prev_loc: Loc::EMPTY,
             has_prev_state: false,
-            line_offset_table_byte_offset_list: RawSlice::EMPTY,
-            line_offset_table_first_non_ascii: RawSlice::EMPTY,
             line_starts_with_mapping: false,
             cover_lines_without_mappings: false,
         }
@@ -574,12 +553,7 @@ impl NewBuilder<'_, VLQSourceMap> {
             ));
         }
 
-        // `Borrowed` (`AstAlloc`) and `Owned` (`Global`) are different `List<A>`
-        // instantiations, so we can't unify them behind one `&List`. Instead,
-        // cache the two `u32` columns the hot path reads (both are `&[u32]`
-        // regardless of `A`) and re-dispatch only for the rare
-        // `columns_for_non_ascii` lookup below.
-        let list_len = self.line_offset_tables.len();
+        let (byte_offsets, first_non_ascii) = self.line_offset_tables.columns();
 
         // We have no sourcemappings.
         // This happens for example when importing an asset which does not support sourcemaps
@@ -587,16 +561,9 @@ impl NewBuilder<'_, VLQSourceMap> {
         //
         // import foo from "./foo.png";
         //
-        if list_len == 0 {
+        if byte_offsets.is_empty() {
             return;
         }
-
-        if self.line_offset_table_byte_offset_list.len() != list_len {
-            let (start, first_na) = self.line_offset_tables.columns();
-            self.line_offset_table_byte_offset_list = RawSlice::new(start);
-            self.line_offset_table_first_non_ascii = RawSlice::new(first_na);
-        }
-        let byte_offsets = self.line_offset_table_byte_offset_list.slice();
 
         // The printer emits mappings in (mostly) source order, so the previous
         // call's `original_line` is the right answer or one/two lines before
@@ -618,7 +585,7 @@ impl NewBuilder<'_, VLQSourceMap> {
             // `first_non_ascii` is `i32::MAX as u32` for ASCII-only lines, so the
             // comparison below is false and the `columns_for_non_ascii` SoA column
             // (the largest, ~16 B/line) is never touched on the hot ASCII path.
-            let first_non_ascii = self.line_offset_table_first_non_ascii[idx];
+            let first_non_ascii = first_non_ascii[idx];
             if original_column >= first_non_ascii as i32 {
                 let cols = self.line_offset_tables.columns_for_non_ascii(idx);
                 if !cols.is_empty() {

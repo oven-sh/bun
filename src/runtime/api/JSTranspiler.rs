@@ -70,6 +70,7 @@ pub(crate) struct Config {
     pub(crate) macros_buf: Box<[u8]>,
     pub(crate) log: bun_ast::Log,
     pub(crate) runtime: Runtime::Features,
+    pub(crate) replace_exports: bun_ast::runtime::ReplaceableExportMap,
     pub(crate) tree_shaking: bool,
     pub(crate) trim_unused_imports: Option<bool>,
 
@@ -95,6 +96,7 @@ impl Default for Config {
                 top_level_await: true,
                 ..Default::default()
             },
+            replace_exports: Default::default(),
             tree_shaking: false,
             trim_unused_imports: None,
             dead_code_elimination: true,
@@ -489,7 +491,7 @@ impl Config {
                     // Exception cleanup is covered by RAII: a pending exception
                     // always surfaces as `Err(JsError::Thrown)` through `?`, and
                     // `replacements` is a local (moved into
-                    // `self.runtime.replace_exports` only on success), so the
+                    // `self.replace_exports` only on success), so the
                     // early return drops it — freeing the `Box<[u8]>` keys and
                     // clearing the map.
 
@@ -556,7 +558,7 @@ impl Config {
             }
 
             tree_shaking = Some(tree_shaking.unwrap_or_else(|| replacements.count() > 0));
-            self.runtime.replace_exports = replacements;
+            self.replace_exports = replacements;
         }
 
         if let Some(log_level) = object.log_level {
@@ -644,9 +646,7 @@ impl TransformTask {
             log,
             err: None,
             loader,
-            replace_exports: bun_ast::runtime::ReplaceableExportMap {
-                entries: config.runtime.replace_exports.entries.clone().expect("OOM"),
-            },
+            replace_exports: config.replace_exports.clone().expect("OOM"),
             // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
             // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
             transpiler: core::mem::ManuallyDrop::new(unsafe {
@@ -703,7 +703,7 @@ impl TransformTask {
             path: source.path,
             virtual_source: Some(source),
             data_url_body: None,
-            replace_exports: self.replace_exports.entries.clone().expect("OOM"),
+            replace_exports: Some(&self.replace_exports),
             experimental_decorators: tsconfig.is_some_and(|ts| ts.experimental_decorators),
             emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emit_decorator_metadata),
             use_define_for_class_fields: tsconfig
@@ -1019,7 +1019,7 @@ impl JSTranspiler {
             path: source.path,
             virtual_source: Some(source),
             data_url_body: None,
-            replace_exports: config.runtime.replace_exports.entries.clone().expect("OOM"),
+            replace_exports: Some(&config.replace_exports),
             macro_last_argument,
             experimental_decorators: config
                 .tsconfig

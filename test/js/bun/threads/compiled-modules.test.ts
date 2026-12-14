@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
@@ -1301,6 +1301,86 @@ test.concurrent(
   },
   120_000,
 );
+
+describe.concurrent.each(["from source", "compiled"])("the importers of a top-level await, %s,", mode => {
+  const settledByThread = {
+    "config.mjs": `await new Promise(resolve => setImmediate(() => new Thread(resolve))); log("config");`,
+  };
+  const begunByThread = {
+    "start.mjs": `new Thread(() => import("./config.mjs")); until("begun");`,
+    "config.mjs": `signal("begun"); await new Thread(() => until("waiting")).asyncJoin(); log("config");`,
+  };
+  const withStatement = { "main.mjs": `import "./start.mjs"; import "./app.mjs"; import "./last.mjs"; log("entry");` };
+  const withImportCalls = {
+    "main.mjs": `
+      import "./start.mjs"; import "./last.mjs";
+      await import("./config.mjs");
+      await import("./app.mjs");
+      log("entry");`,
+  };
+  const opensStream = { "config.mjs": `${settledByThread["config.mjs"]} export const stream = new ReadableStream();` };
+  const usesBoth = `log(outcome(() => (stream.getReader(), "stream"))); log(outcome(() => (process.chdir("."), "chdir")));`;
+  const allOnThread = ["config on 1", "app on 1", "entry on 1"];
+  const backOnMain = ["config on 1", "app", "entry"];
+
+  test.each<[string, Record<string, string>, string[]]>([
+    ["run on the Thread that settles it", { ...settledByThread, ...withStatement }, allOnThread],
+    ["run on the Thread that began it", { ...begunByThread, ...withStatement }, allOnThread],
+    [
+      "stay on the main thread after import(), if a Thread settles it",
+      { ...settledByThread, ...withImportCalls },
+      backOnMain,
+    ],
+    [
+      "stay on the main thread after import(), if a Thread began it",
+      { ...begunByThread, ...withImportCalls },
+      backOnMain,
+    ],
+    [
+      "stay on the main thread with asyncJoin()",
+      { "config.mjs": `await new Thread(() => until("waiting")).asyncJoin(); log("config");`, ...withStatement },
+      ["config", "app", "entry"],
+    ],
+    [
+      "can use what the module opened on the Thread, but not the APIs of the main thread",
+      { ...opensStream, "main.mjs": `import { stream } from "./config.mjs"; ${usesBoth}` },
+      ["config on 1", "stream on 1", "ConcurrentAccessError on 1"],
+    ],
+    [
+      "can use the APIs of the main thread after import(), but not what the module opened on the Thread",
+      { ...opensStream, "main.mjs": `const { stream } = await import("./config.mjs"); ${usesBoth}` },
+      ["config on 1", "ConcurrentAccessError", "chdir"],
+    ],
+  ])(
+    "%s",
+    async (_, own, lines) => {
+      const files = {
+        "start.mjs": "",
+        "app.mjs": `import "./config.mjs"; log("app");`,
+        "last.mjs": `setImmediate(() => signal("waiting"));`,
+        ...own,
+      };
+      const head = `import { outcome, signal, until } from "./helpers.cjs"; import { log } from "./log.mjs";`;
+      using folder = tempDir("threads-importers", {
+        ...Object.fromEntries(Object.entries(files).map(([name, text]) => [name, head + text])),
+        "helpers.cjs": helpers,
+        "log.mjs": `export const log = name => console.log(name + (Thread.current.id ? " on " + Thread.current.id : ""));`,
+      });
+      const main = join(String(folder), "main.mjs");
+      const program = join(String(folder), isWindows ? "program.exe" : "program");
+      if (mode === "compiled") {
+        const flags = ["--aot-testing=CheckSharingAtRunTime", "--outfile", program];
+        expect(await run(bunExe(), "compile", main, ...flags)).toMatchObject({ exitCode: 0 });
+      }
+      expect(await (mode === "compiled" ? run(program) : run(bunExe(), "--useJSThreads", main))).toEqual({
+        stdout: lines.join("\n"),
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    mode === "compiled" ? 120_000 : undefined,
+  );
+});
 
 test("Threads of a node:vm context share a VM and end their loads in the order in which they began", async () => {
   const withSteps = (text: string) => `import { reach, until } from "./steps.cjs"; ${text}`;

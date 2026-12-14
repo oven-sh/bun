@@ -60,6 +60,7 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
     "Atomics refuse the globalThis of a contextified object",
     "no prototype cycle goes through a globalThis",
     "a context and its object agree after a deletion",
+    "a context does not delete from an object of another thread",
   ])(
     "%s",
     async name => {

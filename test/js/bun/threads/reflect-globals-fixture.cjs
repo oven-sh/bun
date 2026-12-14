@@ -111,6 +111,15 @@ const cases = {
     race(() => (global.key = 1), remove, check);
     race(() => Object.defineProperty(global, "key", { value: 1, configurable: true }), remove, check);
   },
+
+  "a context does not delete from an object of another thread"() {
+    for (const sandbox of [{ key: 1 }, vm.runInThisContext("({ key: 1 })")]) {
+      const global = globalOf(sandbox);
+      Thread.restrict(sandbox);
+      assert.throws(() => new Thread(() => delete global.key).join(), ConcurrentAccessError);
+      assert.deepStrictEqual([sandbox.key, delete global.key, sandbox.key], [1, true, undefined]);
+    }
+  },
 };
 
 cases[process.argv[2]]();

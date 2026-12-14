@@ -560,6 +560,7 @@ mod tests {
         close(
             &mut retained,
             &references(&[(first, second), (second, first)]),
+            &FeatureSet::EMPTY,
         );
         assert_eq!(retained.set, FeatureSet::from_features(&[first, second]));
         assert_eq!(retained.reasons.len(), 2);

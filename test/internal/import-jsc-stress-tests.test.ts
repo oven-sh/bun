@@ -225,10 +225,13 @@ test.concurrent("the command prints what became of each file", async () => {
     "JSTests/stress/passes.js": passes,
   });
   const out = join(String(dir), "out");
-  // The command gives the files the time zone of a fixture, and no colors around the line it prints.
+  // The command gives the files the time zone of a fixture, and no colors around the line it prints. It reads
+  // BUN_WEBKIT_PATH as the build does, which puts the home directory in the place of a first `~`.
   const env = {
     ...bunEnv,
-    BUN_WEBKIT_PATH: commits.webkit,
+    HOME: String(dir),
+    USERPROFILE: String(dir),
+    BUN_WEBKIT_PATH: "~/WebKit",
     TZ: "America/New_York",
     FORCE_COLOR: "1",
     BUN_CONFIG_REGISTRY: registry.url.href,

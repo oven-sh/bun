@@ -220,7 +220,9 @@ if (import.meta.main) {
     fail(
       "usage: bun run import-jsc-stress-tests [--out <directory>] <old commit of upstream> <new commit of upstream>",
     );
-  const webkit = process.env.BUN_WEBKIT_PATH || join(bunRepo, "vendor", "WebKit");
+  // The build reads the variable with this function, so both take the same clone.
+  const { expandLocalPath } = await import("./build/config.ts");
+  const webkit = expandLocalPath(process.env.BUN_WEBKIT_PATH || join(bunRepo, "vendor", "WebKit"), bunRepo);
   if (!existsSync(webkit))
     fail(`no clone of WebKit at ${webkit}\nnote: clone oven-sh/WebKit there, or set BUN_WEBKIT_PATH`);
 

@@ -1788,7 +1788,7 @@ function parseLocalDeps(spec: string | undefined, cwd: string): Record<string, s
  * Shells don't expand `~` inside quotes or after `=`. Relative paths are
  * anchored to the repo root.
  */
-function expandLocalPath(path: string, cwd: string): string {
+export function expandLocalPath(path: string, cwd: string): string {
   if (path === "~" || path.startsWith("~/") || path.startsWith("~\\")) return join(homedir(), path.slice(1));
   return resolve(cwd, path);
 }

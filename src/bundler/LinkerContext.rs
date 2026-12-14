@@ -125,7 +125,7 @@ pub(crate) struct LinkerContext<'l, 'a> {
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
 // framework, and get their `Worker` from the pool, which locks its map. `bundle.graph.ast` is empty,
 // or what its rows point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
-// Workers do not access the transpilers' log.
+// Workers do not access the transpilers' log, and only test whether `dev_server` is `Some`.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
 impl<'l, 'a> LinkerContext<'l, 'a> {

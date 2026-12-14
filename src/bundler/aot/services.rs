@@ -42,8 +42,6 @@ pub(crate) struct BuildContext {
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
 // Only `work_beside_engine` accesses the transpiler's log.
-unsafe impl Send for BuildContext {}
-// SAFETY: as for `Send`.
 unsafe impl Sync for BuildContext {}
 
 impl BuildContext {

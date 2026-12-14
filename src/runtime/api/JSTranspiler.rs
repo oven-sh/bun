@@ -597,7 +597,6 @@ pub(crate) struct TransformTask {
 // borrow; `run` replaces the copy's `resolver.log` before using it; everything else is owned.
 unsafe impl Send for TransformTask {}
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct TransformJs {
     promise: jsc::JSPromiseStrong,
     /// The `JSTranspiler` wrapper whose config the task reads.

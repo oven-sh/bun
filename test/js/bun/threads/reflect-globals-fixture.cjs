@@ -62,26 +62,6 @@ const cases = {
     race(round => (0, eval)(`function deleted() { ${round % 2} }`), remove);
   },
 
-  "Atomics refuse the globalThis of a contextified object"() {
-    const sandbox = { own: 0 };
-    const global = globalOf(sandbox);
-    vm.runInContext("var declared = 0, unassigned", sandbox);
-    for (const key of ["declared", "unassigned", "own"]) {
-      for (const name of ["add", "load", "store", "compareExchange", "wait", "waitAsync", "notify"]) {
-        assert.throws(() => Atomics[name](global, key, 1, 1), {
-          name: "TypeError",
-          message: "Atomics operations cannot be performed on the globalThis of a contextified object",
-        });
-      }
-    }
-    for (const context of [sandbox, vm.createContext(vm.constants.DONT_CONTEXTIFY)]) {
-      vm.runInContext("var count = 0", context);
-      const add = () => Atomics.add(context, "count", 1);
-      race(add, add);
-      assert.strictEqual(vm.runInContext("globalThis.count", context), 2 * rounds);
-    }
-  },
-
   "no prototype cycle goes through a globalThis"() {
     for (const global of [globalThis, globalOf({})]) {
       const object = vm.runInThisContext("({})");

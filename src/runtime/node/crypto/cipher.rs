@@ -12,12 +12,12 @@ use bun_boringssl_sys::{
     RSA_PKCS1_PADDING, cipher_names,
 };
 use bun_core::RacyBytes;
-use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+use bun_core::vec::BorrowedBuf;
 use bun_crypto::{ErrorQueue, cipher, digest};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result, to_js};
 use bun_jsc::{BuiltinName, ErrorCode, JSArray, JSObject, JSValue};
 
-use super::byte_source::{ByteSource, Bytes, Caller, for_each_copied_chunk};
+use super::byte_source::{ByteSource, Bytes, Caller};
 use super::cell::TakeCell;
 use super::key_input::{KeyInputContext, PreparedAsymmetricKey, PreparedSecretKey};
 use super::util::{
@@ -165,32 +165,6 @@ impl Cipher {
         self.ctx.estimated_size(CipherCtx::HEAP_SIZE)
     }
 
-    fn update_into(
-        &self,
-        heap: &JsHeap<'_>,
-        data: RacyBytes<'_>,
-        mut out: BorrowedCursor<'_, u8>,
-    ) -> bool {
-        let (AuthTagState::Unknown | AuthTagState::Set, CipherDirection::Decrypt) =
-            (self.auth_tag_state.get(), self.direction)
-        else {
-            return self.ctx.with_mut(heap, |it| it.update(data, out)) == Some(true);
-        };
-        // GCM reads each byte twice: for the tag, and to decrypt it.
-        let ok = self.ctx.with_mut(heap, |ctx| {
-            let mut ok = true;
-            for_each_copied_chunk(data, |it| {
-                ok &= ctx.update(it.into(), out.reborrow());
-            });
-            ok
-        }) == Some(true);
-        if !ok {
-            // The tag would cover chunks that the caller does not get.
-            drop(self.ctx.take());
-        }
-        ok
-    }
-
     fn update_bytes<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -203,7 +177,9 @@ impl Cipher {
         else {
             return Ok(None);
         };
-        heap.create_sensitive_buffer_with(capacity, |out| self.update_into(heap, data, out))
+        heap.create_sensitive_buffer_with(capacity, |out| {
+            self.ctx.with_mut(heap, |it| it.update(data, out)) == Some(true)
+        })
     }
 
     pub(crate) fn update<'a>(

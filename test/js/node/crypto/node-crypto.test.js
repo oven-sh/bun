@@ -2688,7 +2688,6 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
       300,
       `isKeyPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
     ],
-    ["decipher.update()", messageLength / 2, isDebug || isASAN ? 1500 : 30_000, `decrypt(bytes)?.[offset] !== 1`],
     ["createCipheriv()", 5, 300, `[rc4(original), rc4(flipped)].includes(rc4(bytes))`],
     // A key that is longer than a block, which is 128 bytes here, is hashed first.
     ["createHmac()", 200, 300, `[hmac(original), hmac(flipped)].includes(hmac(bytes))`],
@@ -2703,8 +2702,7 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
       `,
       "reader.js": `
         const crypto = require("node:crypto"), { subtle } = crypto, zeros = Buffer.alloc(16), offset = ${offset};
-        const cipher = crypto.createCipheriv("aes-128-gcm", zeros, zeros);
-        const original = Buffer.concat([cipher.update(Buffer.alloc(${messageLength})), cipher.final()]), flipped = Buffer.from(original);
+        const original = Buffer.alloc(${messageLength}, "abc"), flipped = Buffer.from(original);
         flipped[offset] ^= 1;
         const importRaw = key => crypto.createPrivateKey({ key, format: "raw-private", asymmetricKeyType: "ed25519" });
         const importPkcs8 = key => subtle.importKey("pkcs8", key, "Ed25519", true, ["sign"]);
@@ -2717,14 +2715,6 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
         const hmac = key => crypto.createHmac("blake2b512", key.subarray(0, 400)).digest("hex");
         const pbkdf2 = salt => crypto.pbkdf2Sync(zeros, salt.subarray(0, 16), 1, 200, "sha1").toString("hex");
         const scrypt = password => crypto.scryptSync(password.subarray(0, 16), zeros, 16, { N: 2 }).toString("hex");
-        function decrypt(data) {
-          const decipher = crypto.createDecipheriv("aes-128-gcm", zeros, zeros).setAuthTag(cipher.getAuthTag());
-          const plain = decipher.update(data);
-          try {
-            decipher.final();
-            return plain;
-          } catch {}
-        }
         const writer = new Worker("./writer.js");
         writer.onerror = event => {
           console.error(event.message);

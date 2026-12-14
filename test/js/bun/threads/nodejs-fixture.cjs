@@ -919,6 +919,21 @@ const cases = {
     assert.strictEqual(left, 0);
   },
 
+  async "a trace category is enabled for as long as any thread has enabled it"() {
+    const { createTracing, getEnabledCategories } = require("node:trace_events");
+    const toggle = times => {
+      const tracing = createTracing({ categories: Array(20).fill("app") });
+      for (let i = 0; i < times; i++) {
+        tracing.enable();
+        assert.strictEqual(getEnabledCategories(), "app");
+        tracing.disable();
+      }
+    };
+    toggle(1);
+    await race(() => toggle(200));
+    assert.strictEqual(getEnabledCategories(), undefined);
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

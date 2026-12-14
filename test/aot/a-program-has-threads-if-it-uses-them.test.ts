@@ -63,7 +63,7 @@ describe("has threads", () => {
     `Thread ??= Map; globalThis.Thread &&= Thread; Object.defineProperty(globalThis, "Thread", { enumerable: false });`,
     `globalThis.Lock ??= Map; new Thread(() => {}).join();`,
     `Object.assign(globalThis, { Thread, Lock }); Reflect.set(globalThis, "Thread", Thread);`,
-    `(root => { root.Thread = Thread; })(globalThis); const T = Thread; globalThis.Thread = T;`,
+    `(root => { root.Thread = Thread; })(globalThis); const T = Thread; globalThis.Thread ??= T;`,
     `const api = { Thread }; Object.assign(globalThis, { ...api });`,
     `Thread.current; Object.defineProperty(globalThis, "Thread", Object.getOwnPropertyDescriptor(globalThis, "Thread"));`,
     `Thread.current; const d = Reflect.getOwnPropertyDescriptor(globalThis, "Thread"); Reflect.defineProperty(globalThis, "Thread", { ...d, enumerable: true });`,
@@ -90,6 +90,8 @@ describe("has no threads", () => {
     `for (const name of ["Lock", "Condition"]) globalThis[name] ??= Map; new Lock().has(1); new Condition().has(1);`,
     `if (typeof Lock === "function") new Lock(); if (globalThis.ThreadLocal) new ThreadLocal(); const { Condition: C } = globalThis;`,
     `const previous = globalThis.Thread; globalThis.noConflict = () => { globalThis.Thread = previous; };`,
+    `if (typeof Thread !== "undefined") globalThis.Thread = Thread;`,
+    `if (typeof Thread !== "undefined") { const T = Thread; globalThis.Thread = T; }`,
     `if (false) new Thread(() => {});`,
     `export {}; function unused() { new Thread(() => {}); }`,
     `import { double } from "pool"; import { Readable } from "node:stream"; await Readable.from([double(1)]).toArray();`,
@@ -140,6 +142,8 @@ describe("a program with a global of its own", () => {
     `module.exports = {}; with ({ NAME: Own }) globalThis.NAME ??= NAME;`,
     `globalThis.NAME = globalThis.NAME || Own;`,
     `[globalThis.NAME = NAME] = [Own];`,
+    `(root => { [root.NAME = NAME] = [Own]; })(globalThis);`,
+    `module.exports = {}; (function () { this.NAME = this.NAME || Own; })(); globalThis.NAME = NAME;`,
     `Object.defineProperty(globalThis, "NAME", { value: Own, ...Object.getOwnPropertyDescriptor(globalThis, "NAME") });`,
   ])("keeps it: %s", async store => expect(await outputOf(filesOf(store))).toBe("true true false"));
 

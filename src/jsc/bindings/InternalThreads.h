@@ -6,6 +6,7 @@
 namespace Bun {
 
 JSC_DECLARE_HOST_FUNCTION(jsIsOnSpawnedThread);
+JSC_DECLARE_HOST_FUNCTION(jsIsThreadEnding);
 JSC_DECLARE_HOST_FUNCTION(jsIsOfAnotherThread);
 JSC_DECLARE_HOST_FUNCTION(jsTakeOwnership);
 JSC_DECLARE_HOST_FUNCTION(jsMarkAsOfThisThread);

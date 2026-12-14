@@ -672,6 +672,66 @@ const cases = {
     server.close();
   },
 
+  async "what a thread has left of a connection does not end as if it were whole"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const http2 = require("node:http2");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const send = stream => stream.on("error", () => {}).write(Buffer.alloc(4e6, "HTTP/1.1 200 OK\r\n\r\n"));
+    const servers = [
+      net.createServer(socket => send(socket.resume())),
+      tls.createServer(JSON.parse(process.env.TLS_OPTIONS), send),
+      http2.createServer((_, response) => send(response)),
+    ];
+    const ports = await Promise.all(servers.map(listen));
+    for (const server of servers) server.unref();
+    const [plain, secure] = ports.map(port => ({ port, host: "127.0.0.1", rejectUnauthorized: false }));
+    async function requestOfUnrefedSession() {
+      const session = http2.connect("http://127.0.0.1:" + ports[2]);
+      const request = session.request();
+      await once(request, "response");
+      session.unref();
+      return request;
+    }
+    for (const [open, code] of [
+      [() => net.connect(plain), "ECONNRESET"],
+      [() => tls.connect(secure), "ECONNRESET"],
+      [() => tls.connect({ ...secure, socket: net.connect(secure) }), "ECONNRESET"],
+      [() => new Promise(resolve => require("node:http").get(plain, resolve)), "ECONNRESET"],
+      [requestOfUnrefedSession, "ERR_HTTP2_STREAM_ERROR"],
+    ]) {
+      const ready = Promise.withResolvers();
+      const { outcome } = await new Thread(async () => {
+        const piped = Readable.toWeb(await open()).pipeTo(new WritableStream({ write: () => ready.promise }));
+        return { outcome: piped.catch(error => error.code) };
+      }).asyncJoin();
+      ready.resolve();
+      assert.strictEqual(await outcome, code, String(open));
+
+      // Nobody reads this one, or listens to its errors.
+      const events = [];
+      await new Thread(async () => {
+        const stream = await open();
+        for (const name of ["end", "close"]) stream.on(name, () => events.push(name));
+      }).asyncJoin();
+      assert.deepStrictEqual(events, ["close"], String(open));
+    }
+  },
+
+  async "an idle socket closes quietly with its thread"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server);
+    const events = [];
+    await new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1", () => socket.resume().unref());
+      for (const name of ["end", "error", "close"]) socket.on(name, () => events.push(name));
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["close"]);
+    server.close();
+  },
+
   async "node:http servers and the global agent"() {
     await serveAndAskFromEveryThread(require("node:http"), {});
   },

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0515ed075b15ef3c120e79e85705b615e7dec0895495016ad41a4b3dcf10f3b7.
+// Written against that file with the SHA-256 d9524b372a5912c54424a413ef1e534a340005e1a4c8eea2c30566dbfb49fc6e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1267,6 +1267,15 @@ function deferEndForOnreadTail(self: $Node.Socket) {
 
 // EOF, or the read error the handle closed with: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L207-L234
 function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
+  if (USES_THREADS) {
+    if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self)) {
+      // An idle socket closes quietly. node:http reports that itself, and would take an 'error' for the end of a body.
+      const isReaderBehind = self[kPausedUnref] && self.readableFlowing !== null && !self._httpMessage;
+      if (self.destroyed || !isReaderBehind) return void self.destroy();
+      self.once("error", noop);
+      return void self.destroy(new ConnResetException("The thread of this socket has ended"));
+    }
+  }
   if (self.destroyed || (err && endsWithoutError(self))) return;
   // A reset after both directions finished. Node stops reading at EOF, so it never sees one.
   const teardownNoise = self[kended] && self.writableFinished;

@@ -426,6 +426,12 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsIsThreadEnding"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsIsAnyThreadExiting"), {
     returns: b.bool,
     capability: "none",

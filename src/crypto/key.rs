@@ -252,36 +252,27 @@ fn is_pkcs1_private_key(data: RacyBytes<'_>) -> bool {
     )
 }
 
-/// Empty if the first SEQUENCE is missing, truncated or too long.
-fn copy_sequence(data: RacyBytes<'_>) -> Result<SensitiveBytes, AllocError> {
-    /// What BoringSSL's `d2i_*_bio` pass to `BIO_read_asn1` (crypto/x509/x_all.cc).
-    const MAX_LENGTH: usize = 100 * 1024;
-    let sequence = der::first_sequence(data).filter(|it| it.len() <= MAX_LENGTH);
-    sequence.map_or(Ok(SensitiveBytes::default()), SensitiveBytes::try_copy)
-}
-
 pub fn parse_private(
-    data: RacyBytes<'_>,
+    data: &[u8],
     format: InputFormat,
     passphrase: Option<&[u8]>,
 ) -> Result<OwnedEvpPkey, ParseKeyError> {
     let _clear = ClearErrorOnReturn::new();
     let key = match format {
         InputFormat::Pem => {
-            OwnedEvpPkey::from_private_key_pem(crate::without_utf8_bom(data), passphrase)
+            OwnedEvpPkey::from_private_key_pem(crate::without_utf8_bom(data.into()), passphrase)
         }
-        InputFormat::Der(EncodingType::Pkcs1) => OwnedEvpPkey::from_private_key_der(data),
-        InputFormat::Der(EncodingType::Pkcs8) if is_encrypted_pkcs8(data) => {
-            OwnedEvpPkey::from_encrypted_pkcs8_der(data, passphrase)
+        InputFormat::Der(EncodingType::Pkcs1) => OwnedEvpPkey::from_private_key_der(data.into()),
+        InputFormat::Der(EncodingType::Pkcs8) if is_encrypted_pkcs8(data.into()) => {
+            OwnedEvpPkey::from_encrypted_pkcs8_der(data.into(), passphrase)
         }
-        InputFormat::Der(EncodingType::Pkcs8) => OwnedEvpPkey::from_pkcs8_der(data),
+        InputFormat::Der(EncodingType::Pkcs8) => OwnedEvpPkey::from_pkcs8_der(data.into()),
         // `d2i_PrivateKey_bio` counts the elements, and mistakes a key without its optional `publicKey` for RSA.
-        InputFormat::Der(EncodingType::Sec1) => {
-            OwnedEvpPkey::from_ec_private_key_der(&copy_sequence(data)?).or_else(|| {
+        InputFormat::Der(EncodingType::Sec1) => OwnedEvpPkey::from_ec_private_key_der(data)
+            .or_else(|| {
                 ERR_clear_error();
-                OwnedEvpPkey::from_private_key_der(data)
-            })
-        }
+                OwnedEvpPkey::from_private_key_der(data.into())
+            }),
         InputFormat::Der(EncodingType::Spki) => None,
     };
     match (key, ERR_peek_error()) {
@@ -319,14 +310,14 @@ fn parse_public_pem(pem: RacyBytes<'_>) -> Option<OwnedEvpPkey> {
 }
 
 pub fn parse_public_or_private(
-    data: RacyBytes<'_>,
+    data: &[u8],
     format: InputFormat,
     passphrase: Option<&[u8]>,
 ) -> Result<OwnedEvpPkey, ParseKeyError> {
     let _clear = ClearErrorOnReturn::new();
     let key = match format {
         InputFormat::Pem => {
-            if let Some(key) = parse_public_pem(data) {
+            if let Some(key) = parse_public_pem(data.into()) {
                 return Ok(key);
             }
             let public_key_error = ErrorQueue::take_with_full_stack();
@@ -343,11 +334,9 @@ pub fn parse_public_or_private(
                 result => result,
             };
         }
-        InputFormat::Der(EncodingType::Spki) => {
-            OwnedEvpPkey::parse_spki(&mut &*copy_sequence(data)?)
-        }
-        InputFormat::Der(EncodingType::Pkcs1) if !is_pkcs1_private_key(data) => {
-            OwnedEvpPkey::from_pkcs1_public_key_der(&copy_sequence(data)?)
+        InputFormat::Der(EncodingType::Spki) => OwnedEvpPkey::parse_spki(&mut &*data),
+        InputFormat::Der(EncodingType::Pkcs1) if !is_pkcs1_private_key(data.into()) => {
+            OwnedEvpPkey::from_pkcs1_public_key_der(data)
         }
         InputFormat::Der(_) => return parse_private(data, format, passphrase),
     };

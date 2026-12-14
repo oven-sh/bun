@@ -13,7 +13,6 @@
 #include "openssl/err.h"
 #include "openssl/evp.h"
 #include "openssl/hmac.h"
-#include "openssl/mldsa.h"
 #include "openssl/mlkem.h"
 #include "openssl/nid.h"
 #include "openssl/pem.h"
@@ -57,7 +56,7 @@ static_assert(EC_PKEY_NO_PUBKEY == 0x002 && POINT_CONVERSION_COMPRESSED == 2 && 
 static_assert(EVP_PKEY_RSA == 6 && EVP_PKEY_DH == 28 && EVP_PKEY_DSA == 116 && EVP_PKEY_EC == 408 && EVP_PKEY_X25519 == 948 && EVP_PKEY_ED25519 == 949);
 static_assert(NID_ED448 == 960 && NID_X448 == 961 && EVP_PKEY_ML_KEM_1024 == 966 && EVP_PKEY_ML_DSA_44 == 967 && EVP_PKEY_ML_DSA_65 == 968);
 static_assert(EVP_PKEY_ML_DSA_87 == 969 && EVP_PKEY_ML_KEM_768 == 970 && ED25519_PUBLIC_KEY_LEN == 32 && X25519_SHARED_KEY_LEN == 32);
-static_assert(MLDSA87_PUBLIC_KEY_BYTES == 2592 && MLKEM1024_CIPHERTEXT_BYTES == 1568 && MLKEM_SHARED_SECRET_BYTES == 32);
+static_assert(MLKEM1024_CIPHERTEXT_BYTES == 1568 && MLKEM_SHARED_SECRET_BYTES == 32);
 static_assert(RSA_F4 == 0x10001 && RSA_PKCS1_PADDING == 1 && RSA_PKCS1_OAEP_PADDING == 4 && RSA_PKCS1_PSS_PADDING == 6 && RSA_PSS_SALTLEN_AUTO == -2);
 static_assert(OPENSSL_RSA_MAX_MODULUS_BITS == 16384);
 static_assert(EXFLAG_BCONS == 0x1 && X509_V_OK == 0 && NID_ext_key_usage == 126 && NID_info_access == 177 && GEN_OTHERNAME == 0 && GEN_EMAIL == 1 && GEN_DNS == 2);

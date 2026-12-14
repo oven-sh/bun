@@ -31,7 +31,7 @@ const queuesCallback = {
 
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
-/** The body copies the bytes once nothing more can run JavaScript. */
+/** The body reads the bytes once nothing more can run JavaScript. */
 const stringOrBuffer = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
 const passwordAndSalt = { password: stringOrBuffer, salt: stringOrBuffer };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];

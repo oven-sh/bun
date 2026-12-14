@@ -2,7 +2,6 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 use core::sync::atomic::{Ordering, compiler_fence};
 
-use crate::vec::{BorrowedCursor, append_with};
 use crate::{AllocError, AnyBitPattern, Unaligned};
 
 /// Bytes that can change at any time: a mapped file, or a buffer that another thread fills. They can only be copied.
@@ -89,24 +88,23 @@ impl RacyBytes<'_> {
         compiler_fence(Ordering::SeqCst);
     }
 
-    /// [`copy_to`](Self::copy_to) for memory that can be uninitialized.
-    #[inline]
-    pub fn copy_to_buf(self, mut to: BorrowedCursor<'_, u8>) {
-        let count = self.length.min(to.capacity());
-        if count != 0 {
-            // SAFETY: both have `count` bytes, which this initializes, and what `to` borrows is not racy.
+    pub fn try_append_to(self, to: &mut Vec<u8>) -> Result<(), AllocError> {
+        to.try_reserve_exact(self.length).map_err(|_| AllocError)?;
+        if !self.is_empty() {
+            // SAFETY: both have room for `length` bytes, which this initializes.
             unsafe {
-                let dst = to.as_mut().as_mut_ptr().cast();
-                core::ptr::copy_nonoverlapping(self.start, dst, count);
-                to.advance(count);
+                let end = to.as_mut_ptr().add(to.len());
+                core::ptr::copy_nonoverlapping(self.start, end, self.length);
+                to.set_len(to.len() + self.length);
             }
         }
         compiler_fence(Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn try_to_vec(self) -> Result<Vec<u8>, AllocError> {
-        let mut copy = Vec::try_with_capacity(self.length).map_err(|_| AllocError)?;
-        append_with(&mut copy, self.length, |to| self.copy_to_buf(to));
+        let mut copy = Vec::new();
+        self.try_append_to(&mut copy)?;
         Ok(copy)
     }
 }

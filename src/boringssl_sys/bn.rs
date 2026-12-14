@@ -134,12 +134,7 @@ impl OwnedBignum {
     pub fn from_be_bytes_trimmed(bytes: RacyBytes<'_>) -> Option<Self> {
         let zero_words = bytes.chunks::<u64>().take_while(|&it| it == 0).count();
         let (_, bytes) = bytes.split_at(zero_words * size_of::<u64>())?;
-        let number = Self::from_be_bytes(bytes)?;
-        if number.num_bytes() + size_of::<u64>() > bytes.len() {
-            return Some(number);
-        }
-        // Another thread has written zeros meanwhile.
-        Self::from_be_bytes(number.to_be_bytes()?[..].into())
+        Self::from_be_bytes(bytes)
     }
 
     pub fn from_word(value: u64) -> Option<Self> {

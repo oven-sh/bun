@@ -457,7 +457,7 @@ fn rsa_cipher<'a>(
     let _clear = ClearErrorOnReturn::new();
     let output = {
         let heap = &cx.heap;
-        let mut buffer = buffer.read(heap)?;
+        let buffer = buffer.read(heap)?;
         check_size_int32(heap, buffer.len(), "buffer is too long")?;
         let mut label = ByteSource::read_or_empty(options.oaep_label, heap)?;
         check_size_int32(heap, label.len(), "oaepLabel is too big")?;
@@ -472,14 +472,13 @@ fn rsa_cipher<'a>(
             let message = "RSA_PKCS1_PADDING is no longer supported for private decryption";
             return Err(error_with_code(heap, ErrorCode::INVALID_ARG_VALUE, message));
         }
-        let buffer = buffer.make_stable_prefix(key.size())?;
         cipher.and_then(|cipher| {
             let ctx = cipher.pkey_ctx();
             let ok = ctx.set_rsa_padding(padding)
                 && oaep_md.is_none_or(|md| ctx.set_rsa_oaep_md(md))
                 && mgf1_md.is_none_or(|md| ctx.set_rsa_mgf1_md(md))
                 && ctx.set_rsa_oaep_label(label.as_racy_bytes());
-            ok.then(|| cipher.run(buffer))?
+            ok.then(|| cipher.run(buffer.as_slice()))?
         })
     };
     let output = output.ok_or_else(|| take_crypto_error(cx))?;

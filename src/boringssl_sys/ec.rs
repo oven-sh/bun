@@ -1,10 +1,8 @@
 //! NIST elliptic curves.
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
-use core::mem::MaybeUninit;
 use core::ptr::{NonNull, null, null_mut};
 
-use bun_core::vec::BorrowedBuf;
 use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
 
 use crate::asn1::checked_nid;
@@ -20,8 +18,6 @@ pub const NID_secp521r1: c_int = 716;
 pub const OPENSSL_EC_EXPLICIT_CURVE: c_int = 0;
 pub const OPENSSL_EC_NAMED_CURVE: c_int = 1;
 const EC_PKEY_NO_PUBKEY: c_uint = 0x002;
-const EC_MAX_BYTES: usize = 66;
-const EC_MAX_UNCOMPRESSED: usize = 2 * EC_MAX_BYTES + 1;
 
 bun_opaque::opaque_handle! {
     /// `struct ec_group_st`
@@ -206,11 +202,6 @@ impl EC_GROUP {
     }
 
     pub fn decode_point(&self, bytes: RacyBytes<'_>) -> Option<OwnedEcPoint> {
-        // One spare byte keeps overlong input invalid after truncation.
-        let mut buf = [MaybeUninit::uninit(); EC_MAX_UNCOMPRESSED + 1];
-        let mut copy = BorrowedBuf::from(&mut buf[..]);
-        bytes.copy_to_buf(copy.unfilled());
-        let bytes = copy.filled();
         // SAFETY: nothing else has the point. BoringSSL reads `bytes.len()` bytes at most.
         EC_POINT_new(self).filter(|point| unsafe {
             EC_POINT_oct2point(self, point, bytes.as_ptr(), bytes.len(), null_mut()) == 1

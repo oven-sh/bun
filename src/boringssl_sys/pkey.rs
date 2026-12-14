@@ -30,7 +30,6 @@ pub const EVP_PKEY_ML_KEM_768: c_int = 970;
 
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const X25519_SHARED_KEY_LEN: usize = 32;
-pub const MLDSA87_PUBLIC_KEY_BYTES: usize = 2592;
 pub const MLKEM1024_CIPHERTEXT_BYTES: usize = 1568;
 pub const MLKEM_SHARED_SECRET_BYTES: usize = 32;
 

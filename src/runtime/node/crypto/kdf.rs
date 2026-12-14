@@ -19,7 +19,7 @@ use bun_jsc::virtual_machine::synthetic_allocation_limit;
 use bun_jsc::{ArrayBuffer, ErrorCode, JSValue};
 use bun_ptr::RefPtr;
 
-use super::byte_source::{ByteSource, to_utf8};
+use super::byte_source::{ByteSource, Bytes};
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::prepare_hkdf_key;
 use super::util::{
@@ -181,23 +181,17 @@ enum PasswordKdf {
     Scrypt(ScryptParams),
 }
 
-fn copy_input<'a>(
-    heap: &JsHeap<'a>,
+fn read_input<'h, 'a>(
+    heap: &'h JsHeap<'a>,
     input: StringOrJsBytes<'a>,
     size_error: &str,
-) -> Result<'a, SensitiveBytes> {
-    match input {
-        StringOrJsBytes::String(text) => {
-            let utf8 = to_utf8(text.to_encoded_slice())?;
-            check_size_int32(heap, utf8.len(), size_error)?;
-            Ok(utf8)
-        }
-        StringOrJsBytes::Bytes(bytes) => {
-            let bytes = bytes.get(heap);
-            check_size_int32(heap, bytes.len(), size_error)?;
-            Ok(SensitiveBytes::try_copy(bytes)?)
-        }
-    }
+) -> Result<'a, Bytes<'h, 'a>> {
+    let bytes = match input {
+        StringOrJsBytes::String(text) => Bytes::from_string(text)?,
+        StringOrJsBytes::Bytes(bytes) => Bytes::Borrowed(bytes.get(heap)),
+    };
+    check_size_int32(heap, bytes.len(), size_error)?;
+    Ok(bytes)
 }
 
 impl PasswordKdf {
@@ -227,13 +221,14 @@ impl PasswordKdf {
         keylen: u32,
     ) -> Result<'a, Buffer<'a>> {
         let heap = &cx.heap;
-        let password = copy_input(heap, password, "pass is too large")?;
-        let salt = copy_input(heap, salt, "salt is too large")?;
+        let password = read_input(heap, password, "pass is too large")?;
+        let salt = read_input(heap, salt, "salt is too large")?;
         let _clear = ClearErrorOnReturn::new();
-        heap.create_sensitive_buffer_with(keylen as usize, |out| {
-            self.derive(&password, &salt, out)
-        })?
-        .ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
+        let key = heap.create_sensitive_buffer_with(keylen as usize, |out| {
+            self.derive(password.as_slice(), salt.as_slice(), out)
+        })?;
+        drop((password, salt));
+        key.ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
     }
 
     fn schedule<'a>(
@@ -246,8 +241,8 @@ impl PasswordKdf {
     ) -> Result<'a, ()> {
         let job = PasswordKdfJob {
             kdf: self,
-            password: copy_input(&cx.heap, password, "pass is too large")?,
-            salt: copy_input(&cx.heap, salt, "salt is too large")?,
+            password: read_input(&cx.heap, password, "pass is too large")?.into_owned()?,
+            salt: read_input(&cx.heap, salt, "salt is too large")?.into_owned()?,
             length: keylen as usize,
         };
         job.schedule(cx, callback);

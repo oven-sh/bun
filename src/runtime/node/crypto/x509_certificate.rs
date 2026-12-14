@@ -166,10 +166,10 @@ impl X509Certificate {
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::new();
         // A string too long to convert cannot be in the certificate.
-        let Ok(mut utf8) = Bytes::from_text_bounded(email.view(heap)?) else {
+        let Ok(utf8) = Bytes::from_text_bounded(email.view(heap)?) else {
             return Ok(None);
         };
-        let result = self.x509.check_email(utf8.make_stable()?, flags);
+        let result = self.x509.check_email(utf8.as_slice(), flags);
         Ok(match_to_result(heap, result)?.map(|()| email))
     }
 
@@ -187,10 +187,10 @@ impl X509Certificate {
         }
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::new();
-        let Ok(mut utf8) = Bytes::from_text_bounded(name.view(heap)?) else {
+        let Ok(utf8) = Bytes::from_text_bounded(name.view(heap)?) else {
             return Ok(None);
         };
-        let result = check_x509_host(&self.x509, utf8.make_stable()?, flags);
+        let result = check_x509_host(&self.x509, utf8.as_slice(), flags);
         create_optional_string(heap, match_to_result(heap, result)?.as_deref())
     }
 

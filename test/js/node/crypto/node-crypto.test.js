@@ -2681,18 +2681,12 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
       300,
       `validSignatures.includes(crypto.sign(null, bytes, signer).toString("hex"))`,
     ],
-    ["createPrivateKey()", 5, 300, `isKeyPair(importRaw(bytes.subarray(0, 32)).export({ format: "jwk" }))`],
     [
       "subtle.importKey()",
       messageLength + 16 + 5,
       300,
       `isKeyPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
     ],
-    ["createCipheriv()", 5, 300, `[rc4(original), rc4(flipped)].includes(rc4(bytes))`],
-    // A key that is longer than a block, which is 128 bytes here, is hashed first.
-    ["createHmac()", 200, 300, `[hmac(original), hmac(flipped)].includes(hmac(bytes))`],
-    ["pbkdf2Sync()", 5, 300, `[pbkdf2(original), pbkdf2(flipped)].includes(pbkdf2(bytes))`],
-    ["scryptSync()", 5, 300, `[scrypt(original), scrypt(flipped)].includes(scrypt(bytes))`],
   ])("%s", async (_, offset, rounds, invariant) => {
     using dir = tempDir("read-once", {
       "writer.js": `
@@ -2701,7 +2695,7 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
         for (;;) Atomics.xor(bytes, ${offset}, 1);
       `,
       "reader.js": `
-        const crypto = require("node:crypto"), { subtle } = crypto, zeros = Buffer.alloc(16), offset = ${offset};
+        const crypto = require("node:crypto"), { subtle } = crypto, offset = ${offset};
         const original = Buffer.alloc(${messageLength}, "abc"), flipped = Buffer.from(original);
         flipped[offset] ^= 1;
         const importRaw = key => crypto.createPrivateKey({ key, format: "raw-private", asymmetricKeyType: "ed25519" });
@@ -2711,10 +2705,6 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
         require("node:fs").writeFileSync("bytes", Buffer.concat([original, signer.export({ format: "der", type: "pkcs8" })]));
         const mapped = Bun.mmap("bytes"), bytes = mapped.subarray(0, original.length), pkcs8 = mapped.subarray(original.length);
         const validSignatures = [original, flipped].map(message => crypto.sign(null, message, signer).toString("hex"));
-        const rc4 = key => crypto.createCipheriv("rc4", key.subarray(0, 16), null).update(zeros, null, "hex");
-        const hmac = key => crypto.createHmac("blake2b512", key.subarray(0, 400)).digest("hex");
-        const pbkdf2 = salt => crypto.pbkdf2Sync(zeros, salt.subarray(0, 16), 1, 200, "sha1").toString("hex");
-        const scrypt = password => crypto.scryptSync(password.subarray(0, 16), zeros, 16, { N: 2 }).toString("hex");
         const writer = new Worker("./writer.js");
         writer.onerror = event => {
           console.error(event.message);

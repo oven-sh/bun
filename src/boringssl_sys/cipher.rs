@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
 
-use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+use bun_core::vec::BorrowedCursor;
 use bun_core::{CStrRef, RacyBytes};
 
 use crate::{ENGINE, ERR_clear_error, EVP_CIPHER, EVP_CIPHER_CTX, output};
@@ -317,11 +317,7 @@ impl CipherCtx {
         key: RacyBytes<'_>,
         iv: RacyBytes<'_>,
     ) -> Result<Self, CipherInitError> {
-        /// RC4 accepts longer keys, but reads only this many bytes.
-        const MAX_KEY_LENGTH: usize = 256;
         const KEEP_DIRECTION: c_int = -1;
-        // Some ciphers read a byte of the key twice, so they get a copy.
-        let mut buf = [MaybeUninit::uninit(); MAX_KEY_LENGTH];
         let ctx = OwnedEvpCipherCtx::new(cipher, direction).ok_or(CipherInitError::Failed)?;
         // SAFETY: the command has no pointer. The key and the IV are only read if the context takes their lengths.
         unsafe {
@@ -332,12 +328,9 @@ impl CipherCtx {
             if EVP_CIPHER_CTX_iv_length(&ctx) as usize != iv.len() {
                 return Err(CipherInitError::InvalidIvLength);
             }
-            if !ctx.set_key_length(key.len().min(MAX_KEY_LENGTH)) {
+            if !ctx.set_key_length(key.len()) {
                 return Err(CipherInitError::InvalidKeyLength);
             }
-            let mut copy = BorrowedBuf::from(&mut buf[..]);
-            key.copy_to_buf(copy.unfilled());
-            let key = copy.filled_mut();
             let ok = EVP_CipherInit_ex(
                 &ctx,
                 None,
@@ -346,7 +339,6 @@ impl CipherCtx {
                 iv.as_ptr(),
                 KEEP_DIRECTION,
             );
-            bun_core::secure_zero(key);
             match ok {
                 1 => Ok(Self(ctx)),
                 _ => Err(CipherInitError::Failed),

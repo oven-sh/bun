@@ -2,9 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use bun_boringssl_sys::{
-    MLDSA87_PUBLIC_KEY_BYTES, MarkPopErrorOnReturn, OwnedEvpPkey, RsaPrivateComponents,
-};
+use bun_boringssl_sys::{MarkPopErrorOnReturn, OwnedEvpPkey, RsaPrivateComponents};
 use bun_core::{RacyBytes, SensitiveBytes};
 use bun_crypto::key::{self, AsymmetricAlgorithm, InputFormat, Key, KeyType, SecretKey};
 use bun_crypto::{ParseKeyError, ec, jwk};
@@ -243,14 +241,13 @@ impl<'a> PreparedAsymmetricKey<'a> {
         let parsed = {
             let data = data.read(&cx.heap)?;
             check_size_int32(&cx.heap, data.len(), "keyData is too big")?;
-            parse(data.as_racy_bytes(), format, passphrase.as_deref())
+            parse(data.as_slice(), format, passphrase.as_deref())
         };
         parsed.map_err(|error| match error {
             ParseKeyError::NeedsPassphrase => {
                 (cx.heap).error_with_code(ErrorCode::MISSING_PASSPHRASE, format_args!("{error}"))
             }
             ParseKeyError::Openssl(error) => cx.crypto_error(&error.queue, error.default_message),
-            ParseKeyError::Alloc(error) => error.into(),
         })
     }
 }
@@ -479,7 +476,7 @@ fn import_raw<'a>(
         None
     };
     let heap = &cx.heap;
-    let mut data = data.read(heap)?;
+    let data = data.read(heap)?;
     check_size_int32(heap, data.len(), "keyData is too big")?;
     let algorithm = match type_name.lookup(heap, RawKeyType::from_name)? {
         Some(RawKeyType::Supported(
@@ -502,8 +499,7 @@ fn import_raw<'a>(
         return Err(incompatible_key_encoding(heap));
     }
     let curve = curve.map(|it| curve_by_name(heap, it)).transpose()?;
-    // No raw key is longer.
-    let data = data.make_stable_prefix(MLDSA87_PUBLIC_KEY_BYTES)?;
+    let data = data.as_slice();
     let _pop = MarkPopErrorOnReturn::new();
     let key = match (curve, algorithm) {
         (Some(nid), _) if is_public => ec::import_raw_public(nid, data),

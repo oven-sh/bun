@@ -129,7 +129,7 @@ impl SignBase {
         let mut result = Ok(());
         data.for_each_chunk(&cx.heap, |chunk| {
             result = check_size_int32(&cx.heap, chunk.len(), "data is too long").map(|()| {
-                self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk));
+                self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk.into()));
             });
         })?;
         result
@@ -220,8 +220,8 @@ impl SignBase {
         let _clear = ClearErrorOnReturn::new();
         let is_valid = {
             let heap = &cx.heap;
-            let mut signature = signature.read(heap)?;
-            let mut signature = signature.make_stable_prefix(key.size())?;
+            let signature = signature.read(heap)?;
+            let mut signature = signature.as_slice();
             let der;
             if let Some(len) = options.bytes_of_rs(&key) {
                 der = sign::p1363_to_der(signature, len)
@@ -347,7 +347,6 @@ fn run_one_shot<'a>(
         SignMode::Sign => (SensitiveBytes::default(), KeyInputContext::ConsumePrivate),
         SignMode::Verify => {
             let signature = ByteSource::validate(cx, signature, &"signature", JsLocal::UNDEFINED)?;
-            // A copy, because `ECDSA_verify` reads it twice.
             let signature = signature.copy_checked(&cx.heap, "signature is too big")?;
             (signature, KeyInputContext::ConsumePublic)
         }

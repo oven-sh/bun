@@ -40,8 +40,6 @@ pub enum ParseKeyError {
     NeedsPassphrase,
     #[error(transparent)]
     Openssl(#[from] OpensslError),
-    #[error(transparent)]
-    Alloc(#[from] AllocError),
 }
 
 #[derive(Debug, thiserror::Error)]

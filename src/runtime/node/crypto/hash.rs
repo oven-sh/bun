@@ -15,7 +15,7 @@ use bun_crypto::digest;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSArray, JSObject};
 
-use super::byte_source::{ByteSource, Caller, for_each_copied_chunk};
+use super::byte_source::{ByteSource, Caller};
 use super::cell::{HeapBoundCell, TakeCell};
 use super::key_input::PreparedSecretKey;
 use super::util::{
@@ -233,21 +233,14 @@ impl Hash {
         let data = ByteSource::from_update_args(cx, data, encoding, caller)?;
         let heap = &cx.heap;
         let mut has_failed = false;
-        match self.state.get(heap) {
-            HashState::RustCrypto(_) => data.for_each_stable_chunk(heap, |chunk| {
-                self.state.with_mut(heap, |state| match state {
-                    HashState::RustCrypto(hasher) => hasher.update(chunk),
-                    _ => has_failed = true,
-                });
-            })?,
-            _ => data.for_each_chunk(heap, |chunk| {
-                self.state.with_mut(heap, |state| match state {
-                    HashState::Evp(ctx) => ctx.update(chunk),
-                    // https://github.com/openssl/openssl/blob/openssl-3.5.0/crypto/evp/digest.c#L387-L393
-                    _ => has_failed |= !chunk.is_empty(),
-                });
-            })?,
-        }
+        data.for_each_chunk(heap, |chunk| {
+            self.state.with_mut(heap, |state| match state {
+                HashState::Evp(ctx) => ctx.update(chunk.into()),
+                HashState::RustCrypto(hasher) => hasher.update(chunk),
+                // https://github.com/openssl/openssl/blob/openssl-3.5.0/crypto/evp/digest.c#L387-L393
+                _ => has_failed |= !chunk.is_empty(),
+            });
+        })?;
         if has_failed {
             return caller.fail_update(heap, update_failed);
         }
@@ -334,7 +327,7 @@ pub(crate) fn one_shot_digest<'a>(
     match algorithm {
         HashBackend::Evp(md) => encode(heap, &md.digest(input.into()), encoding),
         HashBackend::RustCrypto(mut hasher) => {
-            for_each_copied_chunk(input.into(), |chunk| hasher.update(chunk));
+            hasher.update(input);
             encode(heap, &finish_to_bytes(&mut hasher, length)?, encoding)
         }
     }
@@ -358,14 +351,7 @@ impl Hmac {
         let key = PreparedSecretKey::from_js(cx, key, encoding)?;
         let heap = &cx.heap;
         let ctx = key.with_racy_bytes(heap, |key| {
-            let md = digest_by_name(heap, algorithm)?;
-            if key.len() <= md.block_size() {
-                return Ok(HmacCtx::new(md, key));
-            }
-            // RFC 2104, 3: a long key is hashed first. Hash copies, since a digest can read a byte twice.
-            let mut digest = DigestCtx::new(md);
-            for_each_copied_chunk(key, |chunk| digest.update(chunk.into()));
-            Ok(HmacCtx::new(md, digest.finish()[..].into()))
+            Ok(HmacCtx::new(digest_by_name(heap, algorithm)?, key))
         })?;
         match ctx {
             Some(ctx) => Ok(Self(TakeCell::new(ctx))),
@@ -393,7 +379,7 @@ impl Hmac {
         }
         let data = ByteSource::from_update_args(cx, data, encoding, caller)?;
         data.for_each_chunk(&cx.heap, |chunk| {
-            self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk));
+            self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk.into()));
         })?;
         Ok(true)
     }

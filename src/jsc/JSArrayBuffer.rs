@@ -303,6 +303,12 @@ impl BorrowedBytes<'_, '_> {
     pub fn as_racy_bytes(&self) -> RacyBytes<'_> {
         self.bytes
     }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: as in `with_bytes`.
+        unsafe { bun_core::ffi::slice(self.bytes.as_ptr(), self.bytes.len()) }
+    }
 }
 
 impl Drop for BorrowedBytes<'_, '_> {
@@ -334,11 +340,11 @@ impl JsLocal<'_, BufferSource> {
 impl<'a> JsLocal<'a, BufferSource> {
     #[inline]
     pub fn with_racy_bytes<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
-        f(self.borrow_racy_bytes(heap).as_racy_bytes())
+        f(self.borrow_bytes(heap).as_racy_bytes())
     }
 
     #[inline]
-    pub fn borrow_racy_bytes<'h>(self, _: &'h JsHeap<'a>) -> BorrowedBytes<'h, 'a> {
+    pub fn borrow_bytes<'h>(self, _: &'h JsHeap<'a>) -> BorrowedBytes<'h, 'a> {
         let mut bytes = RacyBytes::from(&[][..]);
         // SAFETY: as in `with_bytes`, and the result holds `self`. Another thread can only add to the memory.
         unsafe { JSC__BufferSource__contents(self, &mut bytes) };

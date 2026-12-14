@@ -155,7 +155,7 @@ impl<'a> ByteSource<'a> {
     #[inline]
     pub(super) fn read<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, Bytes<'h, 'a>> {
         match self.kind() {
-            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_racy_bytes(heap))),
+            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_bytes(heap))),
             Kind::Text(text) => Ok(Bytes::from_text(text.view(heap)?, self.encoding)?),
         }
     }
@@ -170,7 +170,7 @@ impl<'a> ByteSource<'a> {
     /// As [`read`](Self::read), with [`Bytes::from_text_bounded`].
     pub(super) fn read_utf8_bounded<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, Bytes<'h, 'a>> {
         match self.kind() {
-            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_racy_bytes(heap))),
+            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_bytes(heap))),
             Kind::Text(text) => Ok(Bytes::from_text_bounded(text.view(heap)?)?),
         }
     }
@@ -184,7 +184,7 @@ impl<'a> ByteSource<'a> {
         let (borrowed, converted);
         let bytes = match self.kind() {
             Kind::Buffer(buffer) => {
-                borrowed = buffer.borrow_racy_bytes(heap);
+                borrowed = buffer.borrow_bytes(heap);
                 borrowed.as_racy_bytes()
             }
             Kind::Text(text) => match latin1_fast_path(text, self.encoding) {
@@ -227,45 +227,26 @@ impl<'a> ByteSource<'a> {
     pub(super) fn for_each_chunk(
         self,
         heap: &JsHeap<'a>,
-        mut update: impl FnMut(RacyBytes<'_>),
+        mut update: impl FnMut(&[u8]),
     ) -> Result<'a, ()> {
         let borrowed;
         let bytes = match self.kind() {
             Kind::Buffer(buffer) => {
-                borrowed = buffer.borrow_racy_bytes(heap);
-                borrowed.as_racy_bytes()
+                borrowed = buffer.borrow_bytes(heap);
+                borrowed.as_slice()
             }
             Kind::Text(text) => match latin1_fast_path(text, self.encoding) {
-                Some(ascii) if strings::is_all_ascii(ascii) => ascii.into(),
+                Some(ascii) if strings::is_all_ascii(ascii) => ascii,
                 Some(latin1) => {
-                    latin1_to_utf8_chunks(latin1, &mut |it| update(it.into()));
+                    latin1_to_utf8_chunks(latin1, &mut update);
                     text.keep_alive();
                     return Ok(());
                 }
-                None => {
-                    return for_each_text_chunk(heap, text, self.encoding, &mut |it| {
-                        update(it.into())
-                    });
-                }
+                None => return for_each_text_chunk(heap, text, self.encoding, &mut update),
             },
         };
         update(bytes);
         self.value.keep_alive();
-        Ok(())
-    }
-
-    /// As [`for_each_chunk`](Self::for_each_chunk), but the bytes of a buffer are copied.
-    pub(super) fn for_each_stable_chunk(
-        self,
-        heap: &JsHeap<'a>,
-        mut update: impl FnMut(&[u8]),
-    ) -> Result<'a, ()> {
-        match self.kind() {
-            Kind::Buffer(buffer) => {
-                buffer.with_racy_bytes(heap, |it| for_each_copied_chunk(it, update))
-            }
-            Kind::Text(text) => for_each_text_chunk(heap, text, self.encoding, &mut update)?,
-        }
         Ok(())
     }
 }
@@ -363,7 +344,7 @@ fn decode(
     Ok(bytes)
 }
 
-pub(super) fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveBytes, AllocError> {
+fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveBytes, AllocError> {
     let mut utf8;
     if text.is_16bit() {
         let text = WithUtf8Len::utf16_with_replacement(text.utf16_slice());
@@ -380,21 +361,6 @@ pub(super) fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveB
 }
 
 const CHUNK_UNITS: usize = 4096;
-
-/// For consumers that read a byte twice and need the same value both times.
-#[inline(never)] // Keeps the 8 KB out of the stack frames of its callers.
-pub(super) fn for_each_copied_chunk(mut bytes: RacyBytes<'_>, mut update: impl FnMut(&[u8])) {
-    const CHUNK_SIZE: usize = 8192;
-    let mut buf = [MaybeUninit::uninit(); CHUNK_SIZE];
-    let used = bytes.len().min(buf.len());
-    while !bytes.is_empty() {
-        let mut chunk = BorrowedBuf::from(&mut buf[..]);
-        bytes.copy_to_buf(chunk.unfilled());
-        update(chunk.filled());
-        bytes = bytes.split_at(chunk.len()).unwrap().1;
-    }
-    bun_core::secure_zero_uninit(&mut buf[..used]);
-}
 
 #[inline(never)]
 fn latin1_to_utf8_chunks(text: &[u8], update: &mut dyn FnMut(&[u8])) {
@@ -422,11 +388,20 @@ fn utf16_to_utf8_chunks(mut text: &[u16], update: &mut dyn FnMut(&[u8])) {
 pub(super) enum Bytes<'h, 'a> {
     Buffer(BorrowedBytes<'h, 'a>),
     Text(JSStringView<'a>),
+    Ascii(bun_core::String),
     Borrowed(&'h [u8]),
     Owned(SensitiveBytes),
 }
 
 impl<'a> Bytes<'_, 'a> {
+    pub(super) fn from_string(text: bun_core::String) -> core::result::Result<Self, AllocError> {
+        let units = text.to_encoded_slice();
+        if is_encoded_as(units, Encoding::Utf8) {
+            return Ok(Self::Ascii(text));
+        }
+        to_utf8(units).map(Self::Owned)
+    }
+
     #[inline]
     fn from_text(
         text: JSStringView<'a>,
@@ -456,9 +431,18 @@ impl<'a> Bytes<'_, 'a> {
     pub(super) fn as_racy_bytes(&self) -> RacyBytes<'_> {
         match self {
             Self::Buffer(buffer) => buffer.as_racy_bytes(),
-            Self::Text(text) => text.byte_slice().into(),
-            Self::Borrowed(bytes) => (*bytes).into(),
-            Self::Owned(bytes) => bytes[..].into(),
+            _ => self.as_slice().into(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Buffer(buffer) => buffer.as_slice(),
+            Self::Text(text) => text.byte_slice(),
+            Self::Ascii(text) => text.latin1(),
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
         }
     }
 
@@ -474,25 +458,10 @@ impl<'a> Bytes<'_, 'a> {
 
     /// Copies the bytes of a buffer, for consumers that read a byte twice.
     pub(super) fn make_stable(&mut self) -> core::result::Result<&[u8], AllocError> {
-        self.make_stable_prefix(usize::MAX)
-    }
-
-    /// Copies at most `max_len + 1` bytes, enough for the consumer to reject longer input.
-    pub(super) fn make_stable_prefix(
-        &mut self,
-        max_len: usize,
-    ) -> core::result::Result<&[u8], AllocError> {
         if let Self::Buffer(buffer) = self {
-            let bytes = buffer.as_racy_bytes();
-            let prefix = bytes.split_at(max_len.saturating_add(1));
-            *self = Self::Owned(SensitiveBytes::try_copy(prefix.map_or(bytes, |it| it.0))?);
+            *self = Self::Owned(SensitiveBytes::try_copy(buffer.as_racy_bytes())?);
         }
-        Ok(match self {
-            Self::Buffer(_) => unreachable!(),
-            Self::Text(text) => text.byte_slice(),
-            Self::Borrowed(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
-        })
+        Ok(self.as_slice())
     }
 
     pub(super) fn into_owned(self) -> core::result::Result<SensitiveBytes, AllocError> {

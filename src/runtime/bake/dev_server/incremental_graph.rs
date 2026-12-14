@@ -275,6 +275,7 @@ pub(crate) struct TakeJSBundleOptionsServer {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct TempLookup {
     edge_index: EdgeIndex,
     seen: bool,
@@ -1009,16 +1010,15 @@ impl Graphs {
         let graph = self.as_mut();
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
 
-        let entry = quick_lookup.entry(imported_file_index);
-        if let MapEntry::Occupied(lookup) = entry {
-            let lookup = lookup.into_mut();
+        let gop = quick_lookup.get_or_put(imported_file_index)?;
+        if gop.found_existing {
             // Ends the walk of circular `@import`s. Each css root walks on its own, because two roots
             // of one bundle can import the same file and both need the edge.
-            if lookup.seen {
+            if gop.value_ptr.seen {
                 return Ok(EdgeAttachmentResult::Stop);
             }
-            lookup.seen = true;
-            let ei = lookup.edge_index;
+            gop.value_ptr.seen = true;
+            let ei = gop.value_ptr.edge_index;
             graph.edges[ei.get() as usize].next_import = *new_imports;
             *new_imports = Some(ei);
         } else {
@@ -1039,10 +1039,10 @@ impl Graphs {
 
             self.incremental_result.had_adjusted_edges = true;
 
-            entry.insert(TempLookup {
+            *gop.value_ptr = TempLookup {
                 edge_index: edge,
                 seen: true,
-            });
+            };
         }
         Ok(EdgeAttachmentResult::Continue)
     }

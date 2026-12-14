@@ -3,13 +3,13 @@ import { bunEnv, bunExe, compileFixture, isWindows, libcPathForDlopen, tempDir }
 import { join } from "node:path";
 import { cases } from "./buffers-fixture";
 
-for (const name of Object.keys(cases)) {
+function testCase(name: string, title = name, env = {}) {
   const needsPosix = name.startsWith("ffi:");
-  test.concurrent.skipIf(isWindows && needsPosix)(name, async () => {
+  test.concurrent.skipIf(isWindows && needsPosix)(title, async () => {
     using dir = tempDir("threads-buffers", {});
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "buffers-fixture.ts"), name],
-      env: { ...bunEnv, LIBC: needsPosix ? libcPathForDlopen() : undefined },
+      env: { ...bunEnv, ...env, LIBC: needsPosix ? libcPathForDlopen() : undefined },
       cwd: String(dir),
       stderr: "pipe",
     });
@@ -17,6 +17,44 @@ for (const name of Object.keys(cases)) {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   });
 }
+
+for (const name of Object.keys(cases)) {
+  testCase(name);
+  if (name.includes("another thread's WebAssembly.Memory"))
+    testCase(name, `${name}, with useWasmMemoryToBufferAPIs=0`, { BUN_JSC_useWasmMemoryToBufferAPIs: "0" });
+}
+
+test.concurrent.each(["1", "0"])("a buffer knows its memory with useWasmMemoryToBufferAPIs=%s", async option => {
+  using dir = tempDir("threads-buffers-memory", { contents: "abc" });
+  const script = `
+    import { heapStats } from "bun:jsc";
+    import fs from "node:fs";
+    import { promisify } from "node:util";
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const read = promisify(fs.read)(fs.openSync("contents"), new Uint8Array(memory.buffer), 0, 3, 0);
+    memory.grow(1);
+    await read;
+    console.log(Buffer.from(memory.buffer, 0, 3).toString());
+
+    // One that is detached does not keep it alive.
+    const detached = Array.from({ length: 100 }, () => {
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      const { buffer } = memory;
+      memory.grow(1);
+      return buffer;
+    });
+    Bun.gc(true);
+    const alive = heapStats().objectTypeCounts["WebAssembly.Memory"];
+    console.log(alive < 50, detached.every(it => it.detached));`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", script],
+    env: { ...bunEnv, BUN_JSC_useWasmMemoryToBufferAPIs: option },
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "abc\ntrue true\n", stderr: "", exitCode: 0 });
+});
 
 test.concurrent("a stream detaches a view while another thread makes its ArrayBuffer", async () => {
   const script = `

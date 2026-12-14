@@ -180,7 +180,7 @@ fn classify(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Dom>> {
     }
     let name = string_property(global, constructor, "name")?.unwrap_or(String::EMPTY);
     let node_type = match value.get(global, "nodeType")? {
-        Some(node_type) if node_type.is_number() => node_type.as_number(),
+        Some(node_type) if let Some(number) = node_type.get_number() => number,
         _ => 0.0,
     };
 
@@ -269,7 +269,7 @@ fn compare_code_units(a: &String, b: &String) -> Ordering {
 
 fn length_of(global: &JSGlobalObject, list: JSValue) -> JsResult<u32> {
     Ok(match list.get(global, "length")? {
-        Some(length) if length.is_number() => length.as_number() as u32,
+        Some(length) if let Some(number) = length.get_number() => number as u32,
         _ => 0,
     })
 }

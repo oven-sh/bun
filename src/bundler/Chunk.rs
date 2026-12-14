@@ -558,15 +558,12 @@ impl ChunkOutput<'_, '_> {
 
                             let file_path: &[u8] = match piece.query.kind() {
                                 QueryKind::Asset => {
-                                    let files = &additional_files[index];
-                                    if !(files.len() > 0) {
+                                    let Some(file) = additional_files[index].slice().last() else {
                                         Output::panic(format_args!(
                                             "Internal error: missing asset file"
                                         ));
-                                    }
-
-                                    let output_file =
-                                        additional_output_file_index(files.slice().last().unwrap());
+                                    };
+                                    let output_file = additional_output_file_index(file);
 
                                     &linker_graph.additional_output_files[output_file].dest_path
                                 }

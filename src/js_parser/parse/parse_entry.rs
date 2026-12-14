@@ -678,7 +678,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         expr: Expr,
         helper_call: &'static [u8],
         symbols: js_ast::symbol::List<'a>,
-    ) -> Result<crate::Result<'a>, Error> {
+    ) -> Result<Box<js_ast::Ast<'a>>, Error> {
         let p = self;
 
         // Instead of doing "should_fold_typescript_constant_expressions or features.minify_syntax"
@@ -763,13 +763,7 @@ impl<'a> JavaScriptParser<'a, '_> {
             }
             js_ast::ExportsKind::None
         };
-        Ok(crate::Result::Ast(p.to_ast(
-            &mut parts,
-            exports_kind,
-            WrapMode::None,
-            b"",
-            &[],
-        )?))
+        p.to_ast(&mut parts, exports_kind, WrapMode::None, b"", &[])
     }
 }
 

@@ -373,7 +373,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if self.options.features.react_fast_refresh {
                     // When hooks are immediately assigned to something, we need to hash the binding.
                     if let Some(last_hook) = self.react_refresh.last_hook_seen {
-                        if let Some(call) = decl.value.unwrap().data.e_call() {
+                        if let Some(call) = val.data.e_call() {
                             if core::ptr::eq(last_hook, &raw const *call) {
                                 // disjoint field borrows — `react_refresh.hook_ctx_storage`
                                 // points at caller-frame stack storage (detached lifetime via

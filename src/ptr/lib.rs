@@ -127,21 +127,6 @@ impl<T: ?Sized> BackRef<T, Mut> {
         BackRef(core::ptr::NonNull::from(r), core::marker::PhantomData)
     }
 
-    /// Wrap a write-capable raw pointer.
-    ///
-    /// # Safety
-    /// Same contract as [`BackRef::from_raw`]; additionally `p` must have been
-    /// derived with mutable provenance (`ptr::from_mut`, `&raw mut`,
-    /// `Box::into_raw`, ...).
-    #[inline]
-    pub const unsafe fn from_raw_mut(p: *mut T) -> Self {
-        // SAFETY: caller contract — `p` is non-null.
-        BackRef(
-            unsafe { core::ptr::NonNull::new_unchecked(p) },
-            core::marker::PhantomData,
-        )
-    }
-
     #[inline]
     pub const fn as_ptr(self) -> *mut T {
         self.0.as_ptr()

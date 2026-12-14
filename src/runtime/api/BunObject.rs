@@ -1286,10 +1286,9 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // types are in scope and store the cached value through the public
     // `RareData.s3_default_client: Strong` field.
     use crate::webcore::s3_client::S3Client;
-    use bun_jsc::StrongOptional;
     let vm = global_this.bun_vm();
     let rare = vm.rare_data();
-    if let Some(v) = rare.s3_default_client.get().get() {
+    if let Some(v) = rare.s3_default_client.get() {
         return Ok(v);
     }
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
@@ -1322,8 +1321,7 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     };
     let js_client = <S3Client as bun_jsc::JsClass>::to_js(client, global_this);
     js_client.ensure_still_alive();
-    rare.s3_default_client
-        .set(StrongOptional::create(js_client, global_this));
+    rare.s3_default_client.set(global_this, js_client);
     Ok(js_client)
 }
 

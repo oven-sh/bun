@@ -1339,6 +1339,20 @@ booga"
       });
     });
 
+    test("export NAME takes the value that its own command gives to NAME", async () => {
+      const print = { raw: `${BUN} -p 'process.env.VAR'` };
+      const { stdout, stderr, exitCode } =
+        await $`VAR=1 export VAR; ${print}; echo $VAR; VAR=2 export VAR; ${print}; VAR=3 export VAR=4; ${print}`
+          .env(bunEnv)
+          .quiet()
+          .nothrow();
+      expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: "1\n1\n2\n4\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
     test("syntax edgecase", async () => {
       const buffer = new Uint8Array(1 << 20);
       const shellProc = await $`FOO=bar BUN_TEST_VAR=1 ${BUN} -e "console.log(JSON.stringify(process.env))"> ${buffer}`;

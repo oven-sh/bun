@@ -4,7 +4,9 @@
 // https://tc39.es/proposal-source-phase-imports/
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir, type DirectoryTree } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, type DirectoryTree } from "harness";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
 const ADD_WASM = Buffer.from([
@@ -26,12 +28,18 @@ const INVALID_WASM = Buffer.concat([
   Buffer.from("garbage"),
 ]);
 
-async function run(files: DirectoryTree, entry = "main.js", args: string[] = []) {
+async function run(
+  files: DirectoryTree,
+  entry = "main.js",
+  args: string[] = [],
+  { env, stdin }: { env?: Record<string, string>; stdin?: string } = {},
+) {
   using dir = tempDir("import-defer", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), ...args, entry],
-    env: bunEnv,
+    env: { ...bunEnv, ...env },
     cwd: String(dir),
+    stdin: stdin === undefined ? undefined : Buffer.from(stdin),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -286,6 +294,30 @@ describe.concurrent("import defer", () => {
     );
     expect(stderr).toBe("");
     expect(stdout.split("\n").filter(Boolean)).toEqual(["main"]);
+    expect(exitCode).toBe(0);
+  });
+
+  // A macro import and an import of "bun:bundle" are replaced while the file is transpiled, so there is nothing to defer.
+  test.each([
+    ["a macro", `import defer * as ns from "./macro.ts" with { type: "macro" }; console.log(ns.one());`, "1"],
+    ["a macro: specifier", `import defer * as ns from "macro:./macro.ts"; console.log(ns.one());`, "1"],
+    [
+      "a specifier that bunfig.toml remaps to a macro",
+      `import defer * as ns from "remapped"; console.log(ns.default.value);`,
+      "from the package",
+    ],
+    ["bun:bundle", `import defer * as ns from "bun:bundle"; console.log("main evaluated");`, "main evaluated"],
+  ])("%s can be imported with import defer", async (_, code, expected) => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": code,
+      "macro.ts": `export function one() { return 1; }`,
+      "bunfig.toml": `[macros]\n"remapped" = { "default" = "./macro.ts" }\n`,
+      "node_modules/remapped/package.json": `{ "name": "remapped", "main": "index.js" }`,
+      "node_modules/remapped/index.js": `exports.value = "from the package";`,
+    });
+    expect(stderr).toBe("");
+    // A debug build also prints "[macro] call <name>" to stdout.
+    expect(stdout.split("\n").filter(line => line && !line.startsWith("[macro]"))).toEqual([expected]);
     expect(exitCode).toBe(0);
   });
 
@@ -1004,6 +1036,89 @@ describe.concurrent("import source", () => {
     expect(exitCode).toBe(0);
   });
 
+  describe("a data: URL", () => {
+    const url = "data:application/wasm;base64," + ADD_WASM.toString("base64");
+    // At the relative path that the URL spells: the same module with i32.sub for i32.add. A file name has no ":" on Windows.
+    const fileAtUrl: DirectoryTree =
+      process.platform === "win32" ? {} : { [url]: Buffer.from(ADD_WASM.map(byte => (byte === 0x6a ? 0x6b : byte))) };
+
+    test.each([
+      ["import source", `import source mod from ${JSON.stringify(url)};`],
+      ["import.source()", `const mod = await import.source(${JSON.stringify(url)});`],
+    ])("%s gives the WebAssembly.Module of the bytes in the URL", async (_, statement) => {
+      const { stdout, stderr, exitCode } = await run({
+        "main.js": `
+          ${statement}
+          const url = ${JSON.stringify(url)};
+          console.log("module:", mod instanceof WebAssembly.Module);
+          console.log("add:", new WebAssembly.Instance(mod).exports.add(5, 3));
+          console.log("same:", (await import.source(url)) === mod, (await import.source(url)) === mod);
+          console.log("url:", (await import(url)).default === url);
+        `,
+        ...fileAtUrl,
+      });
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual(["module: true", "add: 8", "same: true true", "url: true"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("with invalid bytes rejects with WebAssembly.CompileError on every attempt", async () => {
+      const invalid = "data:application/wasm;base64," + INVALID_WASM.toString("base64");
+      const { stdout, stderr, exitCode } = await run({
+        "main.js": `
+          const url = ${JSON.stringify(invalid)};
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const error = await import.source(url).catch(error => error);
+            console.log("rejected:", error instanceof WebAssembly.CompileError);
+          }
+          console.log("url:", (await import(url)).default === url);
+        `,
+      });
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual(["rejected: true", "rejected: true", "url: true"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("of a ?inline import has the WebAssembly.Module of the file", async () => {
+      const { stdout, stderr, exitCode } = await run({
+        "main.js": `
+          import url from "./add.wasm?inline";
+          const mod = await import.source(url);
+          console.log("url:", url.startsWith("data:application/wasm"));
+          console.log("add:", new WebAssembly.Instance(mod).exports.add(5, 3));
+        `,
+        "add.wasm": ADD_WASM,
+      });
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual(["url: true", "add: 8"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test("a module whose contents are not the bytes that its key names has no module source", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import fs from "node:fs";
+        const bytes = fs.readFileSync(new URL("./add.wasm", import.meta.url));
+        const blob = URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+        for (const specifier of [blob, "./add.wasm?url", "./add.wasm?raw", "./add.wasm?inline", "./add.wasm?init"]) {
+          const error = await import.source(specifier).catch(error => error);
+          console.log(specifier === blob ? "blob:" : specifier, "->", error instanceof SyntaxError, error.code);
+        }
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "blob: -> true ERR_SOURCE_PHASE_NOT_DEFINED",
+      "./add.wasm?url -> true ERR_SOURCE_PHASE_NOT_DEFINED",
+      "./add.wasm?raw -> true ERR_SOURCE_PHASE_NOT_DEFINED",
+      "./add.wasm?inline -> true ERR_SOURCE_PHASE_NOT_DEFINED",
+      "./add.wasm?init -> true ERR_SOURCE_PHASE_NOT_DEFINED",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   test("a re-exported source binding is the same object through every kind of import", async () => {
     const { stdout, stderr, exitCode } = await run({
       "main.js": `
@@ -1108,7 +1223,7 @@ describe.concurrent("import source", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("require() of the file still gives its path after a source import", async () => {
+  test("a source import works after require() of the file, and require() keeps its cached result", async () => {
     const { stdout, stderr, exitCode } = await run(
       {
         "main.cjs": `
@@ -1128,6 +1243,42 @@ describe.concurrent("import source", () => {
     );
     expect(stderr).toBe("");
     expect(stdout.split("\n").filter(Boolean)).toEqual(["before: true", "module: true", "after: true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  // require() of a file loader module gives the namespace once an import of the file has run.
+  test.each([
+    ["a source import in an ES module", `require("./esm.mjs").mod`],
+    ["import.source()", `await import.source("./add.wasm")`],
+  ])("the first require() of the file after %s gives its namespace", async (_, sourceImport) => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.cjs": `
+          const path = require("node:path");
+          (async () => {
+            const mod = ${sourceImport};
+            console.log("module:", mod instanceof WebAssembly.Module);
+            const required = require("./add.wasm");
+            console.log("namespace:", Object.prototype.toString.call(required), Object.keys(required).join(), required.__esModule);
+            console.log("default:", required.default === path.join(__dirname, "add.wasm"));
+            console.log("again:", require("./add.wasm") === required);
+          })();
+        `,
+        "esm.mjs": `
+          import source mod from "./add.wasm";
+          export { mod };
+        `,
+        "add.wasm": ADD_WASM,
+      },
+      "main.cjs",
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "module: true",
+      "namespace: [object Module] __esModule,default true",
+      "default: true",
+      "again: true",
+    ]);
     expect(exitCode).toBe(0);
   });
 
@@ -1351,5 +1502,387 @@ describe.concurrent("import source", () => {
     expect(stderr).toContain('cannot be imported with "import source"');
     expect(stdout).toBe("");
     expect(exitCode).toBe(1);
+  });
+
+  test("with BUN_JSC_useWasm=0 a .wasm file has no module source and an evaluation phase import is still its path", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.js": `
+          import path from "node:path";
+          console.log("WebAssembly:", typeof WebAssembly);
+          const dynamic = await import.source("./add.wasm").catch(error => error);
+          console.log("import.source():", dynamic instanceof SyntaxError, dynamic.code);
+          const viaStatic = await import("./static.js").catch(error => error);
+          console.log("import source:", viaStatic instanceof SyntaxError, viaStatic.code);
+          console.log("file:", (await import("./add.wasm")).default === path.join(import.meta.dir, "add.wasm"));
+        `,
+        "static.js": `import source mod from "./add.wasm";`,
+        "add.wasm": ADD_WASM,
+      },
+      "main.js",
+      [],
+      { env: { BUN_JSC_useWasm: "0" } },
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "WebAssembly: undefined",
+      "import.source(): true ERR_SOURCE_PHASE_NOT_DEFINED",
+      "import source: true ERR_SOURCE_PHASE_NOT_DEFINED",
+      "file: true",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // With the option off the engine cannot parse a file that has either form, so each is in a file of its own.
+  test("BUN_JSC_useSourcePhaseImports=0 turns source phase imports off in the engine", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.js": `
+          console.log("prototype:", Object.getPrototypeOf(WebAssembly.Module) === Function.prototype);
+          for (const file of ["./static.js", "./dynamic.js"]) {
+            const error = await import(file).catch(error => error);
+            console.log(file, "->", error instanceof SyntaxError, error.message);
+          }
+          console.log("evaluated:", globalThis.evaluated ?? 0);
+        `,
+        "static.js": `import source mod from "./add.wasm";\nglobalThis.evaluated = 1;`,
+        "dynamic.js": `globalThis.evaluated = 1;\nexport const load = () => import.source("./add.wasm");`,
+        "add.wasm": ADD_WASM,
+      },
+      "main.js",
+      [],
+      { env: { BUN_JSC_useSourcePhaseImports: "0" } },
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "prototype: true",
+      "./static.js -> true Unexpected identifier 'mod'. Expected 'from' before imported module name.",
+      `./dynamic.js -> true Unexpected identifier 'source'. "import." can only be followed with meta or defer.`,
+      "evaluated: 0",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // The three modules have one length and differ in one byte, so a reload never reads a module that is half written.
+  const reloadTimeout = 30_000;
+  test.each(["--hot", "--watch"])(
+    "%s reloads the module source of a .wasm file that changes",
+    async flag => {
+      const withOperator = (opcode: number) => Buffer.from(ADD_WASM.map(byte => (byte === 0x6a ? opcode : byte)));
+      using dir = tempDir("import-source-reload", {
+        "add.wasm": ADD_WASM,
+        "main.js": `
+          import source mod from "./add.wasm";
+          // Until the other end of stdin is closed: a test that times out never gets to kill this process.
+          globalThis.keepAlive ??= Bun.stdin.text().then(() => process.exit());
+          const result = new WebAssembly.Instance(mod).exports.add(5, 3);
+          console.log(JSON.stringify({ result, isNewObject: globalThis.previous !== mod }));
+          globalThis.previous = mod;
+        `,
+      });
+      // Outside the watched directory, or every trace line written would itself be a watcher event.
+      using traceDir = tempDir("import-source-reload-trace", {});
+      const trace = join(String(traceDir), "events.jsonl");
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), flag, "main.js"],
+        env: { ...bunEnv, BUN_WATCHER_TRACE: trace },
+        cwd: String(dir),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let output = "";
+      let waitingFor = "";
+
+      // Fires just before the runner's timeout so the failure reports what was seen.
+      const stuck = Promise.withResolvers<never>();
+      const watchdog = setTimeout(() => {
+        stuck.reject(
+          new Error(
+            `${flag} did not print ${waitingFor}\n` +
+              `stdout: ${JSON.stringify(output)}\n` +
+              `watcher events: ${existsSync(trace) ? readFileSync(trace, "utf8") : "none"}`,
+          ),
+        );
+      }, reloadTimeout - 5_000);
+      using _ = { [Symbol.dispose]: () => clearTimeout(watchdog) };
+
+      // One write can trigger several reloads, so ignore anything printed before the expected line.
+      async function line(expected: string, after: string) {
+        waitingFor = `${expected} after ${after}`;
+        while (!output.split("\n").slice(0, -1).includes(expected)) {
+          const { value, done } = await Promise.race([reader.read(), stuck.promise]);
+          if (done) break;
+          output += decoder.decode(value, { stream: true });
+        }
+        expect(output.split("\n")).toContain(expected);
+      }
+
+      const file = join(String(dir), "add.wasm");
+      await line(`{"result":8,"isNewObject":true}`, "it was started");
+      // i32.sub for i32.add, written in place.
+      writeFileSync(file, withOperator(0x6b), { flag: "r+" });
+      await line(`{"result":2,"isNewObject":true}`, "add.wasm was written in place");
+      // i32.mul, renamed over the file. Not on Windows, where renameSync() onto a watched file can fail with EPERM.
+      if (!isWindows) {
+        const replacement = join(String(traceDir), "replacement.wasm");
+        writeFileSync(replacement, withOperator(0x6c));
+        renameSync(replacement, file);
+        await line(`{"result":15,"isNewObject":true}`, "add.wasm was replaced by a rename");
+      }
+    },
+    reloadTimeout,
+  );
+
+  // Each row prints what the source phase gives, what it gives a second time, and the default export at the evaluation phase.
+  const requestTwice = (request: string) => `
+    const sourcePhase = await import.source(${request}).catch(error => error);
+    const again = await import.source(${request}).catch(error => error);
+    const evaluationPhase = await import(${request}).then(namespace => namespace.default, error => error);
+  `;
+  const pathOf = (name: string) => JSON.stringify(`<dir>/${name}`);
+  const text = JSON.stringify(ADD_WASM.toString());
+  const notDefined = "SyntaxError ERR_SOURCE_PHASE_NOT_DEFINED";
+  type ModuleSourceRow = {
+    // Defines sourcePhase, again and evaluationPhase.
+    code: string;
+    // add.wasm is always there.
+    files?: DirectoryTree;
+    args?: string[];
+    // Where bun reads the code from. The default is the file main.js.
+    importer?: "-e" | "--print" | "stdin";
+    expected: [sourcePhase: string, again: string, evaluationPhase: string];
+  };
+  test.each<[string, ModuleSourceRow]>([
+    [
+      'a file of another extension that is imported with { type: "wasm" }, by import source',
+      {
+        code: `
+          import source sourcePhase from "./add.bin" with { type: "wasm" };
+          import evaluationPhase from "./add.bin" with { type: "wasm" };
+          const again = await import.source("./add.bin", { with: { type: "wasm" } });
+        `,
+        files: { "add.bin": ADD_WASM },
+        expected: ["Module", "the same object", pathOf("add.bin")],
+      },
+    ],
+    [
+      'a file of another extension that is imported with { type: "wasm" }, by import.source()',
+      {
+        code: requestTwice(`"./add.bin", { with: { type: "wasm" } }`),
+        files: { "add.bin": ADD_WASM },
+        expected: ["Module", "the same object", pathOf("add.bin")],
+      },
+    ],
+    [
+      'a .wasm file that is imported with { type: "webassembly" }: the one of the import without attributes',
+      {
+        code: `
+          import source sourcePhase from "./add.wasm" with { type: "webassembly" };
+          import source again from "./add.wasm";
+          import evaluationPhase from "./add.wasm" with { type: "webassembly" };
+        `,
+        expected: ["Module", "the same object", pathOf("add.wasm")],
+      },
+    ],
+    [
+      "a file that --loader gives the wasm loader",
+      {
+        code: requestTwice(`"./add.x"`),
+        files: { "add.x": ADD_WASM },
+        args: ["--loader", ".x:wasm"],
+        expected: ["Module", "the same object", pathOf("add.x")],
+      },
+    ],
+    [
+      "a file that bunfig.toml gives the wasm loader",
+      {
+        code: requestTwice(`"./add.x"`),
+        files: { "add.x": ADD_WASM, "bunfig.toml": `[loader]\n".x" = "wasm"\n` },
+        expected: ["Module", "the same object", pathOf("add.x")],
+      },
+    ],
+    [
+      "a file without an extension that starts with the magic number of WebAssembly",
+      {
+        code: requestTwice(`"./add"`),
+        files: { add: ADD_WASM },
+        expected: ["Module", "the same object", pathOf("add")],
+      },
+    ],
+    [
+      "a .wasm file that -e code imports",
+      {
+        code: requestTwice(`"./add.wasm"`),
+        importer: "-e",
+        expected: ["Module", "the same object", pathOf("add.wasm")],
+      },
+    ],
+    [
+      "a .wasm file that code on stdin imports",
+      {
+        code: requestTwice(`"./add.wasm"`),
+        importer: "stdin",
+        expected: ["Module", "the same object", pathOf("add.wasm")],
+      },
+    ],
+    [
+      "a .wasm file that --print code imports",
+      {
+        code: requestTwice(`"./add.wasm"`),
+        importer: "--print",
+        expected: ["Module", "the same object", pathOf("add.wasm")],
+      },
+    ],
+    [
+      "a specifier that onResolve of a plugin redirects to a .wasm file",
+      {
+        code: `
+          import path from "node:path";
+          Bun.plugin({
+            name: "redirect",
+            setup(build) {
+              build.onResolve({ filter: /^virtual:add$/ }, () => ({ path: path.join(import.meta.dir, "add.wasm") }));
+            },
+          });
+          ${requestTwice(`"virtual:add"`)}
+        `,
+        expected: ["Module", "the same object", pathOf("add.wasm")],
+      },
+    ],
+    [
+      "a .wasm file that onLoad of a plugin returns nothing for",
+      {
+        code: `
+          Bun.plugin({
+            name: "declines",
+            setup(build) {
+              build.onLoad({ filter: /\\.wasm$/ }, () => undefined);
+            },
+          });
+          ${requestTwice(`"./add.wasm"`)}
+        `,
+        expected: ["Module", "the same object", pathOf("add.wasm")],
+      },
+    ],
+    [
+      'a .wasm file that is first imported with { type: "file" }: none',
+      {
+        code: requestTwice(`"./add.wasm", { with: { type: "file" } }`),
+        expected: [notDefined, notDefined, pathOf("add.wasm")],
+      },
+    ],
+    [
+      'a .wasm file that is first imported with { type: "text" }: none',
+      {
+        code: requestTwice(`"./add.wasm", { with: { type: "text" } }`),
+        expected: [notDefined, notDefined, text],
+      },
+    ],
+    [
+      'a .wasm file that is imported with { type: "json" }: the SyntaxError of JSON.parse',
+      {
+        code: requestTwice(`"./add.wasm", { with: { type: "json" } }`),
+        expected: ["SyntaxError JSON Parse error", "SyntaxError JSON Parse error", "SyntaxError JSON Parse error"],
+      },
+    ],
+    [
+      "a .wasm file that bunfig.toml gives the file loader: none",
+      {
+        code: requestTwice(`"./add.wasm"`),
+        files: { "bunfig.toml": `[loader]\n".wasm" = "file"\n` },
+        expected: [notDefined, notDefined, pathOf("add.wasm")],
+      },
+    ],
+    [
+      "a .wasm file that --loader gives the text loader: none",
+      {
+        code: requestTwice(`"./add.wasm"`),
+        args: ["--loader", ".wasm:text"],
+        expected: [notDefined, notDefined, text],
+      },
+    ],
+    [
+      "a .wasm file with ?url: none",
+      { code: requestTwice(`"./add.wasm?url"`), expected: [notDefined, notDefined, pathOf("add.wasm")] },
+    ],
+    [
+      "a .wasm file with ?raw: none",
+      { code: requestTwice(`"./add.wasm?raw"`), expected: [notDefined, notDefined, text] },
+    ],
+    [
+      "a .wasm file with ?init: none",
+      { code: requestTwice(`"./add.wasm?init"`), expected: [notDefined, notDefined, "function"] },
+    ],
+    [
+      "a .wasm file with ?inline: none",
+      {
+        code: requestTwice(`"./add.wasm?inline"`),
+        expected: [
+          notDefined,
+          notDefined,
+          JSON.stringify("data:application/wasm;base64," + ADD_WASM.toString("base64")),
+        ],
+      },
+    ],
+    [
+      "a .wasm file with ?worker: none",
+      { code: requestTwice(`"./add.wasm?worker"`), expected: [notDefined, notDefined, "function"] },
+    ],
+    [
+      "a blob: URL of the bytes of a .wasm file: none",
+      {
+        code: `
+          const bytes = await Bun.file(new URL("./add.wasm", import.meta.url)).bytes();
+          const url = URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+          const sourcePhase = await import.source(url).catch(error => error);
+          const again = await import.source(url).catch(error => error);
+          const evaluationPhase = await import(url).then(namespace => (namespace.default === url ? "the URL" : namespace.default));
+        `,
+        expected: [notDefined, notDefined, JSON.stringify("the URL")],
+      },
+    ],
+    [
+      "a .wasm file that onLoad of a plugin returns other bytes for: none",
+      {
+        code: `
+          Bun.plugin({
+            name: "contents",
+            setup(build) {
+              // A module with no section.
+              build.onLoad({ filter: /\\.wasm$/ }, () => ({ contents: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]) }));
+            },
+          });
+          ${requestTwice(`"./add.wasm"`)}
+        `,
+        expected: [notDefined, notDefined, pathOf("add.wasm")],
+      },
+    ],
+  ])("the module source of %s", async (_, { code, files, args = [], importer, expected }) => {
+    const program = `
+      ${code}
+      const show = value =>
+        value instanceof WebAssembly.Module
+          ? "Module"
+          : value instanceof Error
+            ? value.name + " " + (value.code ?? value.message.split(":")[0])
+            : typeof value !== "string"
+              ? typeof value
+              : JSON.stringify(value.startsWith(import.meta.dir) ? "<dir>/" + value.slice(import.meta.dir.length + 1) : value);
+      const outcome = [show(sourcePhase), again === sourcePhase ? "the same object" : show(again), show(evaluationPhase)];
+      ${importer === "--print" ? `outcome.join("\\n")` : `console.log(outcome.join("\\n"));`}
+    `;
+    const tree: DirectoryTree = { "add.wasm": ADD_WASM, ...files };
+    const { stdout, stderr, exitCode } =
+      importer === "stdin"
+        ? await run(tree, "-", args, { stdin: program })
+        : importer
+          ? await run(tree, program, [...args, importer])
+          : await run({ ...tree, "main.js": program }, "main.js", args);
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(expected);
+    expect(exitCode).toBe(0);
   });
 });

@@ -661,6 +661,40 @@ describe.concurrent("Bun REPL", () => {
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    test("import source binds the WebAssembly.Module of a file and does not evaluate a module that has none", async () => {
+      using dir = tempDir("repl-import-source", {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+        "dep.mjs": `globalThis.__depRan = (globalThis.__depRan ?? 0) + 1; export default "dep";`,
+      });
+      const url = (name: string) => JSON.stringify(Bun.pathToFileURL(path.join(String(dir), name)).href);
+      const { outputs, stderr, exitCode } = await runRepl([
+        `import source w from ${url("add.wasm")}`,
+        "[w instanceof WebAssembly.Module, new WebAssembly.Instance(w).exports.add(2, 3)]",
+        `w === await import.source(${url("add.wasm")})`,
+        `import source s from ${url("dep.mjs")}`,
+        "globalThis.__depRan",
+        // An evaluation phase import of the same module runs it, once.
+        `import d from ${url("dep.mjs")}`,
+        `import again from ${url("dep.mjs")}`,
+        "[d, again, globalThis.__depRan]",
+        ".exit",
+      ]);
+      expect(outputs).toEqual([
+        // The binding, which the next line looks at.
+        expect.any(String),
+        "[ true, 5 ]",
+        "true",
+        expect.stringMatching(/^SyntaxError: .*\n code: "ERR_SOURCE_PHASE_NOT_DEFINED"/),
+        "undefined",
+        '"dep"',
+        '"dep"',
+        '[ "dep", "dep", 1 ]',
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("require", () => {

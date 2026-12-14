@@ -424,15 +424,13 @@ fn __bun_resolver_parse_dependency(
 //
 // SAFETY (callee contract):
 //   • The manager stores `log`, so only the calling thread may access that field afterwards.
-//   • `install` is `BundleOptions.install` (`?*Api.BunInstall`). The pointee is
-//     the CLI-owned `Box<BunInstall>` (process-lifetime), read-only.
 //   • `env` is the resolver's unwrapped `env_loader` (Transpiler-owned,
 //     process-lifetime). `init_with_runtime` stores it as `NonNull<Loader>`.
 #[bun_core::define_linked(bun_resolver)]
 #[inline(never)]
 unsafe fn __bun_resolver_init_package_manager(
     log: &'static bun_ast::Log,
-    install: Option<core::ptr::NonNull<crate::bun_schema::api::BunInstall>>,
+    bun_install: Option<&crate::bun_schema::api::BunInstall>,
     mut env: core::ptr::NonNull<bun_dotenv::Loader>,
     prefer_offline: bool,
     importer_dir: &[u8],
@@ -444,10 +442,6 @@ unsafe fn __bun_resolver_init_package_manager(
     // Idempotent.
     bun_http::http_thread::init(&Default::default());
 
-    // SAFETY: when `Some`, `install` points at a live `Api::BunInstall`
-    // (see `run_command::wire_transpiler_from_ctx`); read-only borrow.
-    let bun_install: Option<&crate::bun_schema::api::BunInstall> =
-        install.map(|p| unsafe { p.as_ref() });
     // SAFETY: caller guarantees `env` points at process-lifetime
     // Transpiler-owned storage with no aliasing `&mut` live across this call.
     let env_ref = unsafe { env.as_mut() };

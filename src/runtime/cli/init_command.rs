@@ -379,7 +379,7 @@ impl InitCommand {
             }
         }
 
-        let _ = Fs::FileSystem::init(None)?;
+        Fs::FileSystem::init(None)?;
         let pathname =
             Fs::PathName::init(Fs::FileSystem::get().top_level_dir_without_trailing_slash());
         let destination_dir = Fd::cwd();

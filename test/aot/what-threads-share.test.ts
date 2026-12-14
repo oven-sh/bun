@@ -6,6 +6,7 @@ import {
   apart,
   expectAsListed,
   inBothModes,
+  lose,
   needlessly,
   nothingAdded,
   passed,
@@ -169,6 +170,13 @@ describe.concurrent("nothing else is shared", () => {
         import data from "./data.json";
         console.log(new Thread(() => nameOf(squares[data.list[0].at])).join() === "nine");`,
     },
+    "a failure that only the main thread joins": `
+      try {
+        new Thread(() => { throw new Error(); }).join();
+      } catch (error) {
+        error.added = 1;
+        console.log(error.added === 1);
+      }`,
     "what is loaded before the first thread": `
       const index = new Map();
       async function main() {
@@ -432,6 +440,44 @@ test.concurrent("a function whose first operation is in a handler can be checked
   expect(run).toEqual(passed);
 });
 
+inBothModes("the engine itself uses", flags => {
+  const returning = (promise: string) => `
+    const promise = ${promise};
+    const thread = new Thread(() => promise);
+    promise.then(() => {}); // shared
+    console.log(thread.join() === promise);`;
+  const adopting = (adopt: string) => `
+    const value = {}, promise = Promise.resolve(value);
+    const thread = new Thread(() => void ${adopt});
+    value.added = 1; // shared
+    console.log(!thread.join());`;
+  const throwing = (value: string, alias = "value") => `${lose}
+    const value = ${value}, alias = ${alias};
+    const thread = new Thread(() => { throw value; });
+    alias.added = 1; // shared
+    try { thread.join(); } catch (thrown) { console.log(thrown === value); }`;
+  const programs: Record<string, Program> = {
+    "a promise that a thread returns": returning(`new Promise(() => {})`),
+    "a promise of the host that a thread returns": returning(`Bun.sleep(1)`),
+    "an untracked promise that a thread returns": lose + returning(`lose(new Promise(() => {}))`),
+    "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
+    "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
+    "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
+    "an object that a thread throws": throwing(`{}`),
+    "an error that a thread throws": throwing(`new Error()`),
+    "an untracked object that a thread throws": throwing(`lose({})`),
+    "an object that a thread throws and untracked code has": throwing(`{}`, `lose(value)`),
+    "a failure that join() throws on a thread": `
+      const failed = new Thread(() => { throw {}; });
+      const joiner = new Thread(() => { try { failed.join(); } catch {} });
+      try { failed.join(); } catch (thrown) { thrown.added = 1; } // shared
+      console.log(!joiner.join());`,
+  };
+  test.each(Object.keys(programs))("%s", async name => {
+    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+});
+
 inBothModes("an error that nothing handles is printed", flags => {
   const programs: Record<string, Program> = {
     "with its getters": `
@@ -473,6 +519,19 @@ inBothModes("an error that nothing handles is printed", flags => {
       list.push(1); // shared
       box.isRejected = true;
       thread.join();`,
+    "beside the main thread, if a joined thread made the promise": `
+      const { reject } = new Thread(() => Promise.withResolvers()).join();
+      const reason = {};
+      reject({ reason });
+      setInterval(() => (reason.added = 1), 1); // shared`,
+    "beside the main thread, if a joined thread made a promise that depends on another": `
+      const { resolve, reason } = new Thread(() => {
+        const { promise, resolve } = Promise.withResolvers(), reason = {};
+        promise.then(() => { throw reason; });
+        return { resolve, reason };
+      }).join();
+      resolve();
+      setInterval(() => (reason.added = 1), 1); // shared`,
     "with what a thread has added to an error of the engine": `
       new Thread(() => {
         try {

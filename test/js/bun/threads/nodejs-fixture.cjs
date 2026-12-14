@@ -979,6 +979,29 @@ const cases = {
     assert.deepStrictEqual([handle.fd, closes], [-1, 1]);
   },
 
+  async "a FileHandle closes the streams of other threads"() {
+    const fs = require("node:fs");
+    fs.writeFileSync("lines.txt", "a\nb\n");
+    for (const use of [
+      handle => text(handle.createReadStream({ autoClose: false })),
+      handle => Array.fromAsync(handle.readLines({ autoClose: false })),
+      handle => new Promise(resolve => handle.createWriteStream({ autoClose: false }).write("c", resolve)),
+    ]) {
+      for (const closesOnMain of [true, false]) {
+        const handle = await fs.promises.open("lines.txt", "r+");
+        await (closesOnMain ? new Thread(use, handle).asyncJoin() : use(handle));
+        await (closesOnMain ? handle.close() : new Thread(() => handle.close()).asyncJoin());
+        assert.strictEqual(handle.fd, -1);
+        await handle.close();
+      }
+    }
+    const handle = await fs.promises.open("lines.txt");
+    const reader = handle.readableWebStream().getReader();
+    new Thread(() => handle.close()).join();
+    assert.strictEqual(handle.fd, -1);
+    await reader.closed;
+  },
+
   async "node:diagnostics_channel"() {
     const channels = await race(id => {
       const dc = require("node:diagnostics_channel");

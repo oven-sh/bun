@@ -86,7 +86,9 @@ impl Resolver<'_, '_> {
                 continue;
             }
             if self.may_be_created_by_store(expr) {
-                self.output.thread_globals.stored |= !self.is_assigned_global(expr, name);
+                let is_plain = bound.is_write_only_access(hir, self.outermost_assertion_of(expr));
+                self.output.thread_globals.stored |=
+                    is_plain || !self.is_assigned_global(expr, name);
             } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
                 self.note_use_of_thread(NodeData::Expr(expr));
             }

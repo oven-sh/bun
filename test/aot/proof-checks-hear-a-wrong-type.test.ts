@@ -30,9 +30,13 @@ console.log(typeof first.name, typeof second.name, typeof third, typeof name, re
 for (const key of keys) console.log(typeof first[key], typeof nodes[3][key], typeof first[key + "!"]);
 console.log(typeof first.call(x => x), typeof second.call(x => x + "!"), typeof first.missing, typeof nodes[9]);
 delete first.name;
+function sum(list) { let total = 0; for (let i = 0; i < list.length; i++) total += list[i]; return total; }
+const holes = [1.5, 2.5];
+holes[3] = 4;
+console.log(sum([1.5, 2, 0.25]), sum(["a", 1.5, { toString: () => "o" }]), sum(holes));
 console.log(typeof first.name, typeof JSON.parse("[1]")[0], typeof new Map([["a", 1]]).get("b"), typeof await second.call(async x => x));
 `,
-    "string number undefined undefined 0\nobject object undefined\nstring undefined undefined\nstring string undefined undefined\nundefined number undefined number\n",
+    "string number undefined undefined 0\nobject object undefined\nstring undefined undefined\nstring string undefined undefined\n3.75 0a1.5o NaN\nundefined number undefined number\n",
   ],
 };
 

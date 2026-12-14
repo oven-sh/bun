@@ -247,8 +247,9 @@ impl FileLowering<'_, '_, '_, '_> {
             FunctionKey::CopiedGetter { helper, getter, .. } => {
                 self.lower_copied_getter(function, helper, getter);
             }
-            FunctionKey::PrototypeMaker(_) => self.lower_prototype_maker(function),
-            FunctionKey::ExportSetter { .. } => self.lower_export_setter(function),
+            FunctionKey::PrototypeMaker(_) | FunctionKey::ExportSetter { .. } => {
+                self.lower_function_that_does_nothing(function);
+            }
         }
     }
 }

@@ -553,13 +553,6 @@ impl FileLowering<'_, '_, '_, '_> {
         })
     }
 
-    pub(in crate::lower) fn lower_export_setter(&mut self, function: FunctionId) {
-        let mut lowering = FunctionLowering::begin(self, function);
-        let nothing = lowering.builder.undefined();
-        lowering.emit_return(nothing, None);
-        lowering.finish();
-    }
-
     pub(in crate::lower) fn lower_copied_getter(
         &mut self,
         function: FunctionId,

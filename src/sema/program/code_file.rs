@@ -491,8 +491,16 @@ fn analyze<'s, 'r>(
 #[derive(Default)]
 struct ChangesMade {
     has_settled_evals: bool,
-    has_declared_constants: bool,
-    has_copied_factories: bool,
+    copies: CopiesMade,
+}
+
+/// The constants are declared before the factories are copied.
+#[derive(Default, PartialEq, Eq)]
+enum CopiesMade {
+    #[default]
+    None,
+    Constants,
+    ConstantsAndFactories,
 }
 
 /// The changes of a tree for which the host asks nothing of the imports.
@@ -520,9 +528,12 @@ impl<'s> ChangesOfHost<'_, '_, 's, '_> {
     }
 
     fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        if self.made.copies != CopiesMade::None {
+            return false;
+        }
+        self.made.copies = CopiesMade::Constants;
         let host = self.context.host;
-        !std::mem::replace(&mut self.made.has_declared_constants, true)
-            && host.declare_constants(hir, bound, self.payload) == TreeChange::Changed
+        host.declare_constants(hir, bound, self.payload) == TreeChange::Changed
     }
 
     fn copy_factories(
@@ -531,10 +542,14 @@ impl<'s> ChangesOfHost<'_, '_, 's, '_> {
         bound: &Bound<'s>,
         decisions: &Decisions<'s>,
     ) -> bool {
+        if std::mem::replace(&mut self.made.copies, CopiesMade::ConstantsAndFactories)
+            == CopiesMade::ConstantsAndFactories
+        {
+            return false;
+        }
         let CodeLoadContext { host, atoms, .. } = self.context;
-        !std::mem::replace(&mut self.made.has_copied_factories, true)
-            && host.copy_factories(self.arena, atoms, hir, bound, decisions, self.payload)
-                == TreeChange::Changed
+        host.copy_factories(self.arena, atoms, hir, bound, decisions, self.payload)
+            == TreeChange::Changed
     }
 }
 

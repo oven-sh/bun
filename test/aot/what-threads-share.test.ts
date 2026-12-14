@@ -6,6 +6,7 @@ import {
   apart,
   expectAsListed,
   inBothModes,
+  lose,
   needlessly,
   nothingAdded,
   passed,
@@ -430,6 +431,22 @@ test.concurrent("a function whose first operation is in a handler can be checked
     new Thread(() => {}).join();
     console.log(globalThis.first([true]));`);
   expect(run).toEqual(passed);
+});
+
+inBothModes("the engine itself uses", flags => {
+  const returning = (promise: string) => `
+    const promise = ${promise};
+    const thread = new Thread(() => promise);
+    promise.then(() => {}); // shared
+    console.log(thread.join() === promise);`;
+  const programs: Record<string, Program> = {
+    "a promise that a thread returns": returning(`new Promise(() => {})`),
+    "a promise of the host that a thread returns": returning(`Bun.sleep(1)`),
+    "an untracked promise that a thread returns": lose + returning(`lose(new Promise(() => {}))`),
+  };
+  test.each(Object.keys(programs))("%s", async name => {
+    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
+  });
 });
 
 inBothModes("an error that nothing handles is printed", flags => {

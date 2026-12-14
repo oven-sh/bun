@@ -405,6 +405,9 @@
   },
   "what is loaded before the first thread": {
     "needless": ["console.log(await new Thread(() => index.get(2).id).asyncJoin() === 2);"],
-    "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:7:55"]
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:7:31",
+      "aot: sharing: a thread may run untracked code at main.mjs:7:55"
+    ]
   }
 }

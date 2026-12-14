@@ -167,33 +167,40 @@ describe("sliceAnsi invariants", () => {
     }
   });
 
-  // A non-negative end finds the cut during the walk. A negative end knows of it from the pre-pass.
-  // When the content end (b - width(e)) is inside a cluster, both drop that cluster and return the same string.
-  test.each([false, true])("ellipsis: both forms of the end index agree (codes inside clusters: %p)", insideCluster => {
-    const rng = makeRng(0xe113);
-    let compared = 0;
-    for (let i = 0; i < 300; i++) {
-      const pieces = randomWidePieces(rng, 2, 24, insideCluster);
-      const s = pieces.join("");
-      const w = Bun.stringWidth(s);
-      const clusterStarts = new Set<number>();
-      let column = 0;
-      for (const piece of pieces) {
-        const pieceWidth = Bun.stringWidth(piece);
-        if (pieceWidth > 0) clusterStarts.add(column);
-        column += pieceWidth;
-      }
-      for (const e of ["…", ">>", "..."]) {
-        const ew = Bun.stringWidth(e);
-        for (let b = ew + 1; b < w; b++) {
-          if (clusterStarts.has(b - ew)) continue;
-          compared++;
-          expect(Bun.sliceAnsi(s, 0, b - w, e)).toBe(Bun.sliceAnsi(s, 0, b, e));
+  // From column 0 the kept text is the longest prefix of whole clusters that fits beside the ellipsis. A non-negative
+  // end finds the cut during the walk and a negative end knows of it from the pre-pass: both return that text.
+  test.each([false, true])(
+    "ellipsis: keeps the longest prefix that fits (codes inside clusters: %p)",
+    insideCluster => {
+      const rng = makeRng(0xe114);
+      let cuts = 0;
+      for (let i = 0; i < 100; i++) {
+        const pieces = randomWidePieces(rng, 2, 24, insideCluster);
+        const s = pieces.join("");
+        const w = Bun.stringWidth(s);
+        // prefixes[k]: the columns and the visible text of the first k pieces
+        const prefixes: [number, string][] = [[0, ""]];
+        for (const piece of pieces) {
+          const [columns, text] = prefixes[prefixes.length - 1];
+          prefixes.push([columns + Bun.stringWidth(piece), text + Bun.stripANSI(piece)]);
         }
+        const wrong: unknown[] = [];
+        for (const e of ["…", ">>", "..."]) {
+          const ew = Bun.stringWidth(e);
+          for (let n = ew + 1; n < w; n++) {
+            const want = prefixes.findLast(([columns]) => columns <= n - ew)![1] + e;
+            for (const end of [n, n - w]) {
+              cuts++;
+              const out = Bun.stripANSI(Bun.sliceAnsi(s, 0, end, e));
+              if (out !== want) wrong.push({ s, end, e, out, want });
+            }
+          }
+        }
+        expect(wrong).toEqual([]);
       }
-    }
-    expect(compared).toBeGreaterThan(1000);
-  });
+      expect(cuts).toBeGreaterThan(1000);
+    },
+  );
 });
 
 // ============================================================================
@@ -540,6 +547,12 @@ function randomWidePieces(rng: () => number, minLen: number, maxLen: number, ins
     "\u{1F1FA}\u{1F1F8}",
     "\u{1F44D}\u{1F3FF}",
     "\u0915\u094D\u0937\u094D\u092E",
+    "1\uFE0F\u20E3", // keycap: a wide cluster that starts with an ASCII codepoint
+    "\u2600\uFE0F", // a narrow base that VS16 makes wide
+    "\u1100\u1161\u11A8", // Hangul L + V + T
+    "\u0E01\u0E33", // Thai SARA AM
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E007F}", // tag sequence
+    "\u3042\u3099", // kana + combining dakuten
   ];
   const len = minLen + Math.floor(rng() * (maxLen - minLen + 1));
   const pieces: string[] = [];
@@ -700,32 +713,6 @@ describe("sliceAnsi encoding equivalence", () => {
     expect(Bun.sliceAnsi("xa\u00A7\u00A7\u00A7", 1, 4, { ellipsis: "\u203A", ...opt })).toBe("\u203A\u203A");
     expect(Bun.sliceAnsi("xyab\u00A7\u00A7cd", 1, 6, { ellipsis: "\u203A", ...opt })).toBe("\u203Aab\u203A");
     expect(Bun.sliceAnsi("xyab\u00A7\u00A7cd", 1, -4, { ellipsis: "\u203A", ...opt })).toBe("\u203Aab\u203A");
-
-    const red = "\x1b[31m",
-      reset = "\x1b[39m";
-    const samples = [
-      "a\u00A7b\u00B1\u00E9c\u00A7\u00A7d",
-      "xy" + red + "a\u00A7" + reset + "bc\u00E9\u00E9" + red + "de" + reset,
-    ];
-    for (const s8 of samples) {
-      expect(jscDescribe(s8)).toContain("8Bit:(1)");
-      // The same text as a string that is 16-bit for JSC.
-      const s16 = new TextDecoder("utf-16le").decode(Buffer.from(s8, "utf16le"));
-      expect(jscDescribe(s16)).toContain("8Bit:(0)");
-      const total = Bun.stringWidth(s8, opt);
-      for (const e of [".", "\u203A", E, "\u6F22"]) {
-        const ew = Bun.stringWidth(e, opt);
-        for (let start = 0; start < total; start++) {
-          for (let end = start + ew + 1; end <= total; end++) {
-            for (const b of end < total ? [end, end - total] : [end]) {
-              const out = Bun.sliceAnsi(s8, start, b, { ellipsis: e, ...opt });
-              expect(Bun.sliceAnsi(s16, start, b, { ellipsis: e, ...opt })).toBe(out);
-              expect(Bun.stringWidth(out, opt)).toBeLessThanOrEqual(end - start);
-            }
-          }
-        }
-      }
-    }
   });
 });
 

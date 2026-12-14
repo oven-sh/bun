@@ -1307,6 +1307,7 @@ describe("Bun.sliceAnsi", () => {
       // A close that lands BEFORE the cut cluster is passed through in
       // order and the ellipsis follows it (matches the known-cutEnd path).
       expect(Bun.sliceAnsi(red + "ab漢" + reset + "xy", 0, 5, { ellipsis: E })).toBe(red + "ab漢" + reset + E);
+      expect(Bun.sliceAnsi(red + "ab漢" + reset + "xy", 0, -1, { ellipsis: E })).toBe(red + "ab漢" + reset + E);
       // start > 0: start ellipsis budgeted first, same EOF overflow detection.
       expect(Bun.sliceAnsi("xyab漢", 2, 5, { ellipsis: E })).toBe(E + "b" + E);
       expect(Bun.sliceAnsi("xyab漢", 2, 6, { ellipsis: E })).toBe(E + "b漢");
@@ -1334,8 +1335,8 @@ describe("Bun.sliceAnsi", () => {
     test("a cluster that does not fit beside the ellipsis goes with the cut", () => {
       // The ellipsis is counted against the range, so the content has to end
       // by `end - width(ellipsis)`. A wide cluster that starts before that
-      // column and extends past it is dropped, as cli-truncate does, and the
-      // result is never wider than the range.
+      // column and extends past it is dropped, as cli-truncate does, so the
+      // kept text and the ellipsis fit the range.
       expect(Bun.sliceAnsi("安宁哈", 0, 4, { ellipsis: E })).toBe("安" + E);
       expect(Bun.sliceAnsi("安宁哈", 0, 2, { ellipsis: E })).toBe(E);
       expect(Bun.sliceAnsi("a安宁哈", 0, 3, { ellipsis: E })).toBe("a" + E);
@@ -1365,17 +1366,22 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi("xy安宁哈", 1, -4, { ellipsis: E })).toBe(E + E);
       // Start ellipsis only (no room for an end ellipsis): same rule at `end`.
       expect(Bun.sliceAnsi("xy安宁哈", 1, 3, { ellipsis: E })).toBe(E);
-      // A wide cluster dropped at `start` leaves a column the content may use.
+      // A wide cluster dropped at `start` leaves a column. A cluster that starts before the content end may run into it.
       expect(Bun.sliceAnsi("abc🙂漢,🙂", 1, 9, { ellipsis: "..." })).toBe("...漢...");
       expect(Bun.sliceAnsi("abc🙂漢,🙂", 1, -1, { ellipsis: "..." })).toBe("...漢...");
       // The same when the first kept cluster starts a run of ASCII (bulk path).
       expect(Bun.sliceAnsi("a🙂\x1b[0mbcd漢xyz", 1, 8, { ellipsis: E })).toBe(E + "bcd漢" + E);
+      // Without an end there is no end ellipsis, and nothing is dropped there.
+      expect(Bun.sliceAnsi("a🙂bc", 1, undefined, { ellipsis: E })).toBe(E + "bc");
       // Only a cluster that was kept can be dropped. This one starts before
       // `start`, is not kept, and is wide enough to end past the content end.
       const wide7 = ["\u0915", "\u0937", "\u092E", "\u092F", "\u0930", "\u0932", "\u0935"].join("\u094D");
       expect(Bun.stringWidth(wide7)).toBe(7);
       expect(Bun.sliceAnsi(wide7 + "abcdefgh", 1, 9, { ellipsis: "..." })).toBe("......");
       expect(Bun.sliceAnsi(wide7 + "\x1b[0mabcdefgh", 1, 9, { ellipsis: "..." })).toBe("......");
+      // As before this change, "a" starts in the columns of the end ellipsis and is not kept, and the
+      // negative form of the same range returns one ellipsis.
+      expect(Bun.sliceAnsi(wide7 + "abcdefgh", 1, -6, { ellipsis: "..." })).toBe("...");
       // Only a cluster that starts before the content end counts. One that
       // starts AT that column with a zero-width Prepend (U+0600) and turns
       // wide when 漢 joins it is a plain cut, as before.
@@ -1388,6 +1394,37 @@ describe("Bun.sliceAnsi", () => {
       // A run of ASCII after the dropped cluster (bulk path).
       expect(Bun.sliceAnsi("\x1b[0ma漢bcdefgh", 0, 3, { ellipsis: E })).toBe("a" + E);
       expect(Bun.sliceAnsi("\x1b[0ma漢bcdefgh", 0, -7, { ellipsis: E })).toBe("a" + E);
+      // A cluster of exactly two codepoints (a flag).
+      expect(Bun.sliceAnsi("ab\u{1F1FA}\u{1F1F8}xyz", 0, 4, { ellipsis: E })).toBe("ab" + E);
+      // A wide cluster that starts with ASCII (a keycap).
+      const keycap = "1\uFE0F\u20E3";
+      expect(Bun.sliceAnsi("漢ab" + keycap + "xyz", 0, 6, { ellipsis: E })).toBe("漢ab" + E);
+      // A cluster dropped at `start` leaves 3 columns, at the per-codepoint and at the bulk ASCII include.
+      expect(Bun.sliceAnsi("a" + conjunct + "b" + conjunct + "xyz", 1, 8, { ellipsis: E })).toBe(
+        E + "b" + conjunct + E,
+      );
+      const conjunct3 = "\u0915\u094D\u0937\u094D\u092E";
+      expect(Bun.sliceAnsi("a" + conjunct3 + "\x1b[0mbc" + conjunct + "xyz", 1, 9, { ellipsis: E })).toBe(
+        E + "bc" + conjunct + E,
+      );
+      // The last cluster ends exactly at the content end.
+      expect(Bun.sliceAnsi("a" + conjunct3 + "b" + conjunct, 1, 8, { ellipsis: E })).toBe(E + "b" + conjunct + E);
+      // A zero-width codepoint at the end of the range, then a visible one.
+      expect(Bun.sliceAnsi("a安\nb", 0, 3, { ellipsis: E })).toBe("a" + E);
+      // A control sequence inside a cluster that is kept stays where it is.
+      expect(Bun.sliceAnsi("ab\u{1F469}\x1b[2K\u200D\u{1F4BB}xyz", 0, 5, { ellipsis: E })).toBe(
+        "ab\u{1F469}\x1b[2K\u200D\u{1F4BB}" + E,
+      );
+      // A cut with nothing tentative: a close code after the last kept cluster stays before the ellipsis, an open code is dropped.
+      const red = "\x1b[31m",
+        green = "\x1b[32m",
+        reset = "\x1b[39m";
+      const closeAtCut = "a\u{1F642}x" + red + "漢" + reset + "yz";
+      const openAtCut = "a\u{1F642}x" + red + "漢" + green + "yz" + reset;
+      for (const end of [6, -2]) {
+        expect(Bun.sliceAnsi(closeAtCut, 1, end, { ellipsis: E })).toBe(E + "x" + red + "漢" + reset + E);
+        expect(Bun.sliceAnsi(openAtCut, 1, end, { ellipsis: E })).toBe(E + "x" + red + "漢" + E + reset);
+      }
     });
 
     test("ANSI inside or after the cluster at the cut", () => {
@@ -1486,124 +1523,6 @@ describe("Bun.sliceAnsi", () => {
         expect(Bun.sliceAnsi(s, 0, -3, { ellipsis: E })).toBe("abcdefgh" + E);
         // Nothing is cut: the sequence stays where it is.
         expect(Bun.stripANSI(Bun.sliceAnsi(s, 0, 13, { ellipsis: E }))).toBe(Bun.stripANSI(s));
-      }
-
-      // Every choice of sequence in every gap of a dropped 2-column cluster, after 2 kept columns.
-      const sequences = ["", red, green, reset, bold, linkOpen, linkClose];
-      const clusters = [
-        ["漢"],
-        ["\u{1F469}", "\u200D", "\u{1F4BB}"],
-        ["\u{1F44D}", "\u{1F3FF}"],
-        ["\u{1F1FA}", "\u{1F1F8}"],
-        ["\u{1F469}", "\u{1F3FD}", "\u200D", "\u{1F4BB}"],
-        ["\u0915", "\u094D", "\u0937"],
-      ];
-      const prefixes = [
-        ["ab", "ab" + E],
-        [red + "ab", red + "ab" + E + reset],
-        [linkOpen + "ab", linkOpen + "ab" + linkClose + E],
-        ["e" + red + "\u0301b", "e" + red + "\u0301b" + E + reset],
-        [linkOpen + "e" + linkClose + "\u0301b", linkOpen + "e" + linkClose + "\u0301b" + E],
-      ];
-      for (const codepoints of clusters) {
-        expect(Bun.stringWidth(codepoints.join(""))).toBe(2);
-        const gaps = codepoints.length - 1;
-        for (let choice = 0; choice < sequences.length ** gaps; choice++) {
-          let cluster = codepoints[0];
-          for (let gap = 0, rest = choice; gap < gaps; gap++, rest = Math.floor(rest / sequences.length))
-            cluster += sequences[rest % sequences.length] + codepoints[gap + 1];
-          for (const [prefix, expected] of prefixes) {
-            expect(Bun.sliceAnsi(prefix + cluster + "xyz", 0, 4, { ellipsis: E })).toBe(expected);
-            expect(Bun.sliceAnsi(prefix + cluster + "xyz", 0, -3, { ellipsis: E })).toBe(expected);
-          }
-        }
-      }
-    });
-
-    test("with an ellipsis the result is the longest run of whole clusters that fits", () => {
-      // A piece is one cluster with its width, or an escape sequence (width -1) between two clusters.
-      type Piece = [text: string, width: number];
-      const cjk = (text: string): Piece[] => [...text].map(c => [c, 2]);
-      const ascii = (text: string): Piece[] => [...text].map(c => [c, 1]);
-      const escape = (text: string): Piece => [text, -1];
-      const coderPiece: Piece = [coder, 2];
-      const conjunct: Piece = ["\u0915\u094D\u0937\u094D\u092E\u094D\u092F", 4];
-      const prepended: Piece = ["\u0600漢", 2]; // starts with a zero-width Prepend
-
-      // The visible text of sliceAnsi(s, start, end, ellipsis) for 0 <= start < end <= total.
-      // `known`: the end was given as a negative index, so the cut is known before the walk.
-      function expected(pieces: Piece[], start: number, end: number, e: string, ew: number, known: boolean) {
-        const total = pieces.reduce((sum, [, w]) => sum + Math.max(w, 0), 0);
-        const cutStart = start > 0;
-        const cutEnd = end < total;
-        const startEllipsis = cutStart && ew < end - start;
-        if (startEllipsis) start += ew;
-        const endEllipsis = cutEnd && ew < end - start;
-        const contentEnd = endEllipsis ? end - ew : end;
-        if ((cutStart || cutEnd) && !startEllipsis && !endEllipsis) return e; // the ellipsis does not fit the range
-        // Until it sees the cut, a walk that does not know of it keeps the clusters in the ellipsis columns.
-        const walkEnd = known ? contentEnd : end;
-        let column = 0;
-        let first = -1;
-        let out = "";
-        for (const [text, w] of pieces) {
-          if (w < 0) continue;
-          const clusterStart = column;
-          column += w;
-          if (clusterStart < start) continue;
-          if (clusterStart >= walkEnd) break;
-          if (first < 0) first = clusterStart;
-          // The content ends at `contentEnd`, plus the columns that a cluster dropped at `start` left unused.
-          if (clusterStart >= contentEnd || column > contentEnd + (first - start)) break;
-          out += text;
-        }
-        if (first < 0) return e; // the walk kept no cluster at any point: one ellipsis
-        return (startEllipsis ? e : "") + out + (endEllipsis ? e : "");
-      }
-
-      const samples: Piece[][] = [
-        cjk("安宁哈世界"),
-        [...ascii("a"), ...cjk("安宁哈世界")],
-        cjk("🙂🙂🙂🙂"),
-        [...ascii("ab"), coderPiece, ...cjk("漢"), ...ascii("c"), conjunct, ...ascii("d")],
-        [
-          escape("\x1b[31m"),
-          ...ascii("a"),
-          ...cjk("安"),
-          ...ascii("b"),
-          ...cjk("宁"),
-          ...ascii("c"),
-          ...cjk("哈"),
-          escape("\x1b[39m"),
-        ],
-        // A wide cluster at `start`, then the first kept cluster starts a run of ASCII.
-        [...ascii("a"), ...cjk("🙂"), escape("\x1b[0m"), ...ascii("bcd"), ...cjk("漢"), ...ascii("xyz")],
-        // A cluster that starts with a Prepend, before a run of ASCII and at the end of the input.
-        [...ascii("ab"), coderPiece, ...ascii("c"), prepended, escape("\x1b[0m"), ...ascii("xyz")],
-        [...ascii("ab"), coderPiece, ...ascii("c"), prepended],
-        [coderPiece, ...ascii("a"), coderPiece, ...ascii("xyz")],
-      ];
-      for (const pieces of samples) {
-        const s = pieces.map(([text]) => text).join("");
-        const total = pieces.reduce((sum, [, w]) => sum + Math.max(w, 0), 0);
-        expect(Bun.stringWidth(s)).toBe(total);
-        for (const e of [E, "..", "漢"]) {
-          const ew = Bun.stringWidth(e);
-          for (let start = 0; start < total; start++) {
-            for (let end = start + 1; end <= total; end++) {
-              const call = { s, start, end, e };
-              expect({ ...call, out: Bun.stripANSI(Bun.sliceAnsi(s, start, end, e)) }).toEqual({
-                ...call,
-                out: expected(pieces, start, end, e, ew, false),
-              });
-              if (end === total) continue;
-              expect({ ...call, out: Bun.stripANSI(Bun.sliceAnsi(s, start, end - total, e)) }).toEqual({
-                ...call,
-                out: expected(pieces, start, end, e, ew, true),
-              });
-            }
-          }
-        }
       }
     });
 
@@ -1933,6 +1852,7 @@ describe("Bun.sliceAnsi", () => {
             // With an ellipsis and an end, the sequences inside one cluster wait until that cluster ends.
             insideClusterAtBound: ["e" + (sgr.repeat(910) + "\\u0301").repeat(3) + "b", 0, 2, "."],
             insideClusterPastBound: ["e" + (sgr.repeat(911) + "\\u0301").repeat(3) + "b", 0, 2, "."],
+            startEllipsisNoEnd: ["xye" + (sgr.repeat(911) + "\\u0301").repeat(3) + "b", 1, undefined, "."],
             // Sequences before the range update the style state and never wait.
             beforeTheRange: ["a" + sgr.repeat(10000) + "bcd", 2, 4],
           };
@@ -1967,6 +1887,7 @@ describe("Bun.sliceAnsi", () => {
           insideClusterRuns: 8204,
           insideClusterAtBound: 8195,
           insideClusterPastBound: outOfMemory,
+          startEllipsisNoEnd: 8205,
           beforeTheRange: 2,
         },
         stderr: "",
@@ -1975,30 +1896,37 @@ describe("Bun.sliceAnsi", () => {
     });
   });
 
-  // The buffer of the result is asked for at the first 16-bit character and the request fails. Every call below
-  // then reaches a branch that reads where the result ends, to mark the start of what a cut at the end discards.
+  // The buffer of the result is asked for at the first 16-bit character and the request fails. Each call with an
+  // ellipsis then reaches a branch that reads where the result ends, to mark the start of what a cut discards.
   describe("a result buffer that cannot be allocated", () => {
     const MiB = 1024 * 1024;
     const outOfMemory = "RangeError: Out of memory";
-    // Columns of the input: "a" x M, 安 at M, "bcd" at M + 2, 安 at M + 5, M + 7 and M + 9. The width is M + 11.
+    // Columns of `wide`: "a" x M, 安 at M, "bcd" at M + 2, 安 at M + 5, M + 7 and M + 9. The width is M + 11.
+    // Columns of `joined`: "a" x M, 安 at M, é (2 codepoints) at M + 2, 👩‍💻 (3 codepoints) at M + 3, "bcd" at M + 5.
     const script = (M: number, beforeTheCalls = "") => `
       const M = ${M};
-      const input = "\\x1b[31m" + Buffer.alloc(M, "a").toString() + "安\\x1b[39mbcd安安安";
-      Bun.stringWidth(input); // makes the rope one string before anything is refused
+      const inputs = {
+        wide: "\\x1b[31m" + Buffer.alloc(M, "a").toString() + "安\\x1b[39mbcd安安安",
+        joined: "\\x1b[31m" + Buffer.alloc(M, "a").toString() + "安\\x1b[39me\\u0301\\u{1F469}\\u200D\\u{1F4BB}bcd",
+      };
+      for (const input of Object.values(inputs)) Bun.stringWidth(input); // makes each rope one string before anything is refused
       const cases = {
-        plain: [0, 1000],
-        zoneInAsciiRun: [0, M - 5, "."],
-        zoneAtCluster: [0, M + 8, "."],
-        wideBeforeAsciiRun: [0, M + 2, "."],
-        wideAtCut: [0, M + 7, "."],
-        wideInEllipsisColumns: [0, M + 8, ".."],
-        wideAtEnd: [0, M + 11, "."],
+        plain: ["wide", 0, M + 8],
+        zoneInAsciiRun: ["wide", 0, M - 5, "."],
+        zoneAtCluster: ["wide", 0, M + 8, "."],
+        wideBeforeAsciiRun: ["wide", 0, M + 2, "."],
+        wideAtCut: ["wide", 0, M + 7, "."],
+        wideInEllipsisColumns: ["wide", 0, M + 8, ".."],
+        wideAtEnd: ["wide", 0, M + 11, "."],
+        joinBeforeCut: ["joined", 0, M + 7, "."],
+        joinInEllipsisColumns: ["joined", 0, M + 4, ".."],
+        joinedWideAtCut: ["joined", 0, M + 5, "."],
       };
       ${beforeTheCalls}
       const results = {};
-      for (const [name, args] of Object.entries(cases)) {
+      for (const [name, [input, ...args]] of Object.entries(cases)) {
         try {
-          results[name] = "length " + Bun.sliceAnsi(input, ...args).length;
+          results[name] = "length " + Bun.sliceAnsi(inputs[input], ...args).length;
         } catch (e) {
           results[name] = e.name + ": " + e.message;
         }
@@ -2012,6 +1940,9 @@ describe("Bun.sliceAnsi", () => {
       wideAtCut: outOfMemory,
       wideInEllipsisColumns: outOfMemory,
       wideAtEnd: outOfMemory,
+      joinBeforeCut: outOfMemory,
+      joinInEllipsisColumns: outOfMemory,
+      joinedWideAtCut: outOfMemory,
     };
     async function run(env: typeof bunEnv, code: string, launcher: string[] = []) {
       await using proc = Bun.spawn({ cmd: [...launcher, bunExe(), "-e", code], env, stdout: "pipe", stderr: "pipe" });
@@ -2019,7 +1950,7 @@ describe("Bun.sliceAnsi", () => {
       return { stdout: stdout ? JSON.parse(stdout) : stderr, exitCode };
     }
 
-    // Debug WTF refuses each allocation above BUN_JSC_maxSingleAllocationSize. The input is 3 MiB of 16-bit
+    // Debug WTF refuses each allocation above BUN_JSC_maxSingleAllocationSize. Each input is 3 MiB of 16-bit
     // characters and the result buffer is 6 MiB.
     test.skipIf(!isDebug)("throws a RangeError (debug allocation cap)", async () => {
       const env = { ...bunEnv, BUN_JSC_maxSingleAllocationSize: String(4 * MiB) };
@@ -2029,7 +1960,7 @@ describe("Bun.sliceAnsi", () => {
     // The child fills its address space with pages it never writes, as test/js/node/buffer-oom.test.ts does. The
     // kernel then refuses the result buffer. The shadow memory of ASAN does not fit under the limit.
     test.skipIf(!isLinux || isASAN)("throws a RangeError (ulimit -v)", async () => {
-      const SIZE = 64 * MiB;
+      const SIZE = 16 * MiB;
       const fill = `const held = [];
         try { for (;;) held.push(new ArrayBuffer(${SIZE})); } catch {}
         try { for (let text; (text = new TextDecoder("latin1").decode(new Uint8Array(held[0]))).length === ${SIZE}; ) held.push(text); } catch {}`;

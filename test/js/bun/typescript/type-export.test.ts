@@ -36,8 +36,9 @@ async function withCompileSlot<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 async function compileAndRun(dir: string, entrypoint: string) {
-  const outfile = dir + `/compiled${ext}`;
   return await withCompileSlot(async () => {
+    await using out = tempDir("type-export-compiled", {});
+    const outfile = out + `/compiled${ext}`;
     const buildResult = await run(
       [bunExe(), "build", "--compile", "--bytecode", "--format=esm", entrypoint, "--outfile", outfile],
       dir,
@@ -45,7 +46,7 @@ async function compileAndRun(dir: string, entrypoint: string) {
     expect(buildResult.stderr).toBe("");
     expect(buildResult.exitCode).toBe(0);
 
-    return run([outfile], dir);
+    return await run([outfile], dir);
   });
 }
 

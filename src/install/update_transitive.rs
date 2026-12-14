@@ -21,7 +21,7 @@ use crate::package_manager_real::{
 use crate::update_scope::UpdateScope;
 use crate::{
     DependencyID, DependencyVersionTag, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
-    PackageNameHash, ResolutionTag, invalid_package_id,
+    PackageNameHash, Resolution, ResolutionKind, ResolutionTag, invalid_package_id,
 };
 
 /// Root/workspace dependency rows as loaded from bun.lock, taken before the differ re-enqueues them.
@@ -166,12 +166,12 @@ fn rows_between(manager: &mut PackageManager, pairs: Vec<(PackageID, PackageID)>
             let lockfile: &Lockfile = &manager.lockfile;
             let buf = lockfile.buffers.string_bytes.as_slice();
             let pkg_res = lockfile.packages.items_resolution();
-            if pkg_res[old as usize].tag != ResolutionTag::Npm {
+            let ResolutionKind::Npm(old_npm) = pkg_res[old as usize].kind() else {
                 continue;
-            }
+            };
             (
                 Box::<[u8]>::from(lockfile.packages.items_name()[old as usize].slice(buf)),
-                text(pkg_res[old as usize].npm().version.fmt(buf)),
+                text(old_npm.version.fmt(buf)),
                 text(pkg_res[new as usize].npm().version.fmt(buf)),
             )
         };
@@ -558,10 +558,10 @@ pub(crate) fn register_moved(
     let names = lockfile.packages.items_name();
     let res = lockfile.packages.items_resolution();
     for &pkg_id in moved {
-        if (pkg_id as usize) >= res.len() || res[pkg_id as usize].tag != ResolutionTag::Npm {
+        let Some(ResolutionKind::Npm(npm)) = res.get(pkg_id as usize).map(Resolution::kind) else {
             continue;
-        }
-        let current = res[pkg_id as usize].npm().version;
+        };
+        let current = npm.version;
         let entry = updating.get_or_put(names[pkg_id as usize].slice(buf))?;
         if entry.found_existing {
             let info = &*entry.value_ptr;
@@ -911,10 +911,10 @@ fn newest_allowed(manager: &mut PackageManager, pkg_id: PackageID) -> Option<Box
     let buf = lockfile.buffers.string_bytes.as_slice();
     let pkg = pkg_id as usize;
     let res = lockfile.packages.items_resolution();
-    if pkg >= res.len() || res[pkg].tag != ResolutionTag::Npm {
+    let ResolutionKind::Npm(npm) = res.get(pkg)?.kind() else {
         return None;
-    }
-    let current = res[pkg].npm().version;
+    };
+    let current = npm.version;
     let name = lockfile.packages.items_name()[pkg].slice(buf);
     let (manifest, _) = manager.manifests.by_name_hash_allow_expired(
         cache_ctx,
@@ -1172,10 +1172,10 @@ fn plan_edges(
                 slot
             } else {
                 let pkg_id = target as usize;
-                if res[pkg_id].tag != ResolutionTag::Npm {
+                let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                     instance_of[pkg_id] = SKIP;
                     continue;
-                }
+                };
                 let held = has_patches
                     && lockfile.patched_dependencies.contains(
                         &Semver::string::Builder::string_hash(&dedupe::label(lockfile, target)),
@@ -1186,7 +1186,7 @@ fn plan_edges(
                 instance_of[pkg_id] = instances.len() as u32;
                 instances.push(Instance {
                     pkg_id: target,
-                    current: res[pkg_id].npm().version,
+                    current: npm.version,
                     wants: Vec::new(),
                     held,
                 });

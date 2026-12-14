@@ -21,6 +21,7 @@ import { bunEnv, bunExe, isCI, isDebug, isWindows } from "harness";
 import { tmpdir } from "os";
 import path from "path";
 import { SourceMapConsumer } from "source-map";
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 
 /** Dedent module does a bit too much with their stuff. we will be much simpler */
 export function dedent(str: string | TemplateStringsArray, ...args: any[]) {
@@ -815,6 +816,7 @@ function expectBundled(
       const installProcess = Bun.spawn({
         cmd: [bunExe(), "install", ...install, "--linker=hoisted"],
         cwd: root,
+        env: { ...process.env, ...npmAtOneMoment() },
         stdio: ["ignore", "inherit", "inherit"],
       });
       const installExitCode = await installProcess.exited;

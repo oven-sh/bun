@@ -227,8 +227,8 @@ impl<'a> Evaluator<'a> {
         }
         self.symbols.push(symbol);
         let result = self.eval(init).and_then(|value| {
-            match value.type_of() == "object"
-                && value != StaticValue::Null
+            match value.is_object()
+                && !value.is_callable()
                 && self.has_mutation_in_property(symbol)?
             {
                 true => Err(Stop::NotStatic),

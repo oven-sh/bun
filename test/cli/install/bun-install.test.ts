@@ -9947,6 +9947,7 @@ describe.concurrent("bun-install", () => {
         join(ctx.package_dir, "bunfig.toml"),
         Bun.TOML.stringify({
           install: {
+            cache: false,
             frozenLockfile: true,
             registry: ctx.registry_url,
           },

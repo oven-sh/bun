@@ -845,7 +845,10 @@ impl BuildCommand {
                 // https://github.com/oven-sh/bun/issues/8697
                 ctx.bundler_options.compile
                     || (output_files.len() == 1
-                        && matches!(output_files[0].value, options::OutputFileValue::Buffer { .. }));
+                        && matches!(
+                            output_files[0].value,
+                            options::OutputFileValue::Buffer { .. } | options::OutputFileValue::Copy
+                        ));
 
             if opt_output_dir.is_empty() && !outfile.is_empty() && will_be_one_file {
                 root_path = bun_paths::dirname(outfile).unwrap_or(b".");
@@ -861,8 +864,12 @@ impl BuildCommand {
                     && ctx.bundler_options.outdir.is_empty()
                 {
                     // if --no-bundle is passed, it won't have an output dir
-                    if let options::OutputFileValue::Buffer { bytes } = &output_files[0].value {
-                        writer.write_all(bytes)?;
+                    match &output_files[0].value {
+                        options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes)?,
+                        options::OutputFileValue::Copy => writer.write_all(
+                            &bun_sys::File::read_from(Fd::cwd(), &output_files[0].src_path)?,
+                        )?,
+                        options::OutputFileValue::Saved(_) | options::OutputFileValue::Noop => {}
                     }
                     Output::flush();
                     break 'dump;
@@ -1167,6 +1174,13 @@ impl BuildCommand {
                     "{}",
                     bun_fmt::size(f.size, Default::default())
                 )));
+            }
+
+            if let Err(err) =
+                bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
+            {
+                Output::err(err, "failed to read an entry point", ());
+                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
 
             for f in output_files.iter() {

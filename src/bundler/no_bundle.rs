@@ -161,7 +161,7 @@ pub(crate) fn post_process(
     options: &BundleOptions,
     file: &mut OutputFile,
     info: FileInfo,
-    dest_path_for: impl FnOnce(&[u8]) -> Box<[u8]>,
+    dest_path_for: impl FnOnce(&OutputFile, &[u8]) -> Box<[u8]>,
     others: &mut OtherOutputs,
 ) -> crate::Result<()> {
     let OutputFileValue::Buffer { bytes: printed } = &file.value else {
@@ -185,7 +185,7 @@ pub(crate) fn post_process(
     if is_js {
         append_lines(&mut code, &options.footer);
     }
-    file.dest_path = dest_path_for(&code);
+    file.dest_path = dest_path_for(file, &code);
 
     let mut comments = Vec::new();
     let link = SidecarLink::new(&options.public_path, &file.dest_path);

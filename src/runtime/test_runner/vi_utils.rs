@@ -94,14 +94,13 @@ fn number_option(
     let Some(value) = config.get(global, name)? else {
         return Ok(None);
     };
-    if !value.is_number() {
+    let Some(number) = value.get_number() else {
         return Err(global.throw_invalid_argument_type_value(
             format!("config.{name}"),
             "number",
             value,
         ));
-    }
-    let number = value.as_number();
+    };
     Ok(Some(if number > 0.0 && number < f64::from(u32::MAX) {
         (number as u32).max(1)
     } else {

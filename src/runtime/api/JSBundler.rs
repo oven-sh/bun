@@ -690,8 +690,8 @@ pub(crate) mod js_bundler {
                     return Ok(None);
                 };
 
-                if compile_value.is_boolean() {
-                    if compile_value == JSValue::FALSE {
+                if let Some(compile) = compile_value.get_boolean() {
+                    if !compile {
                         return Ok(None);
                     }
                     return Ok(Some((this, RawCompileFlags::default())));
@@ -889,17 +889,17 @@ pub(crate) mod js_bundler {
 
             if let Some(jit_policy) = object.get(global_this, "jitPolicy")? {
                 if !jit_policy.is_undefined() {
-                    if !jit_policy.is_number() {
+                    let Some(number) = jit_policy.get_number() else {
                         return Err(global_this.throw_invalid_property_type_value(
                             b"compile.jitPolicy",
                             b"number",
                             jit_policy,
                         ));
-                    }
-                    let scale = jit_policy.as_number() as f32;
+                    };
+                    let scale = number as f32;
                     if !(scale.is_finite() && scale >= 1.0) {
                         return Err(global_this.throw_range_error(
-                            jit_policy.as_number(),
+                            number,
                             bun_jsc::RangeErrorOptions {
                                 field_name: b"compile.jitPolicy",
                                 msg: b"a finite number >= 1",
@@ -1069,7 +1069,7 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(value) = config.get(global_this, "bytecodeDepth")? {
-                if value.is_number() && value.as_number().is_nan() {
+                if value.get_number().is_some_and(f64::is_nan) {
                     return Err(global_this.throw_invalid_property_type_value(
                         b"bytecodeDepth",
                         b"integer",
@@ -1212,8 +1212,8 @@ pub(crate) mod js_bundler {
             )?;
 
             if let Some(source_map_js) = config.get_truthy(global_this, "sourcemap")? {
-                if source_map_js.is_boolean() {
-                    if source_map_js == JSValue::TRUE {
+                if let Some(enabled) = source_map_js.get_boolean() {
+                    if enabled {
                         this.source_map = if has_out_dir {
                             options::SourceMapOption::Linked
                         } else {
@@ -1234,10 +1234,10 @@ pub(crate) mod js_bundler {
                 if !env.is_undefined() {
                     if env == JSValue::NULL
                         || env == JSValue::FALSE
-                        || (env.is_number() && env.as_number() == 0.0)
+                        || env.get_number() == Some(0.0)
                     {
                         this.env_behavior = api::DotEnvBehavior::Disable;
-                    } else if env == JSValue::TRUE || (env.is_number() && env.as_number() == 1.0) {
+                    } else if env == JSValue::TRUE || env.get_number() == Some(1.0) {
                         this.env_behavior = api::DotEnvBehavior::LoadAll;
                     } else if env.is_string() {
                         let slice = env.to_utf8(global_this)?;
@@ -1391,8 +1391,7 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(minify) = config.get_truthy(global_this, "minify")? {
-                if minify.is_boolean() {
-                    let value = minify.to_boolean();
+                if let Some(value) = minify.get_boolean() {
                     this.minify.whitespace = value;
                     this.minify.syntax = value;
                     this.minify.identifiers = value;
@@ -1776,8 +1775,8 @@ pub(crate) mod js_bundler {
             if let Some(metafile_value) =
                 config.get_own(global_this, &BunString::static_("metafile"))?
             {
-                if metafile_value.is_boolean() {
-                    this.metafile = metafile_value == JSValue::TRUE;
+                if let Some(metafile) = metafile_value.get_boolean() {
+                    this.metafile = metafile;
                 } else if metafile_value.is_string() {
                     // metafile: "path/to/meta.json" - shorthand for { json: "..." }
                     this.metafile = true;

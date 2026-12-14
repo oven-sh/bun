@@ -126,8 +126,7 @@ test("the original function is itself, whatever lies under its name", async () =
   });
 });
 
-// A compiled program may call the function without a frame of replace() between it and its caller, so that line is left out.
-test("a stack trace out of the function that replaces lists it and its caller, with a spy under the name too", async () => {
+test("a stack trace out of the function that replaces lists the engine's frame, with a spy under the name too", async () => {
   await expectCompiledToRunAsPlain({
     "one.test.ts": `
       import { spyOn, test } from "bun:test";
@@ -138,7 +137,7 @@ test("a stack trace out of the function that replaces lists it and its caller, w
         let names = "";
         for (let turn = 0; turn < 300; turn++)
           "abc".swap(/b/, function replacer() {
-            names = new Error().stack!.split("\\n").slice(1).map(line => line.trim().split(" ")[1]).filter(name => name !== "replace").slice(0, 2).join();
+            names = new Error().stack!.split("\\n").slice(1, 3).map(line => line.trim().split(" ")[1]).join();
             return "X";
           });
         spy.mockRestore();

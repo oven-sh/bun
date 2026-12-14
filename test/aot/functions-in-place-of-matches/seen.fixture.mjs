@@ -1,6 +1,5 @@
 const line = (...values) => console.log(...values.map(v => (typeof v === "string" ? v : JSON.stringify(v))));
-// A compiled program calls the function without a frame of replace() where it doesn't know the receiver or the name of the method, so that line is left out.
-const frames = error => error.stack.split("\n").slice(1).map(l => l.trim().replace(/^at /, "").replace(/ ?\(.*$/, "")).filter(l => l !== "replace").slice(0, 2);
+const frames = error => error.stack.split("\n").slice(1).map(l => l.trim().replace(/^at /, "").replace(/ ?\(.*$/, "")).slice(0, 2);
 function show(name, make) {
   let got;
   try {

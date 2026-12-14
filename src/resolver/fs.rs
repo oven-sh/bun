@@ -1,5 +1,5 @@
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::io::Write as _;
 use std::sync::OnceLock;
 
@@ -11,6 +11,8 @@ use bun_paths::MAX_PATH_BYTES;
 use bun_ptr::Interned;
 use bun_sys::{self, Fd};
 use bun_threading::Mutex;
+
+use crate::noted_names;
 
 // scope tag renamed `fs` → `Fs` so it doesn't collide with `fs:` fn
 // params (the `declare_scope!` macro emits a `static` with the tag name, and
@@ -88,6 +90,16 @@ impl strings::Appender for FilenameStoreAppender {
 // `EntryKindResolver` trait so this block does not depend on `crate::fs::RealFS`.
 // ══════════════════════════════════════════════════════════════════════════
 
+/// Whether `path` is a file, through a symlink. A listing keeps no socket and no device.
+fn is_file_on_disk(path: &bun_core::ZStr) -> bool {
+    #[cfg(windows)]
+    return bun_sys::get_file_attributes(path)
+        .is_some_and(|found| matches!(found.kind, bun_sys::ExistsAtType::File));
+    #[cfg(not(windows))]
+    return bun_sys::stat(path)
+        .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as bun_sys::Mode));
+}
+
 /// Decouples `Entry::kind`/`symlink` (the lazy-stat path) from the concrete
 /// `RealFS` type; the inline-`fs::RealFS` in `lib.rs` impls this by forwarding
 /// to `RealFS::kind`.
@@ -130,6 +142,9 @@ pub struct EntryCache {
 // is atomic because the `kind()`/`symlink()` fast path reads it without the
 // mutex: the Release store after the `cache` write paired with the Acquire
 // load is what publishes `cache` to those lock-free readers.
+//
+// `need_stat` is bit 0 of `state`. The other bits are for `Entry::is_shadowed_by`
+// and change without the mutex, so no write of `state` is a plain store.
 pub struct Entry {
     pub(crate) cache: core::cell::Cell<EntryCache>,
     pub dir: &'static [u8],
@@ -140,9 +155,50 @@ pub struct Entry {
     pub(crate) base_lowercase_: strings::StringOrTinyString,
 
     pub mutex: Mutex,
-    pub need_stat: AtomicBool,
+    state: AtomicU32,
 
     abs_path: OnceLock<Interned>,
+}
+
+const NEED_STAT: u32 = 1;
+const STOOD_IN_FOR: u32 = StoodInFor::ALL;
+const STAMP_SHIFT: u32 = u32::BITS - noted_names::STAMP_BITS;
+const _: () = assert!(NEED_STAT | STOOD_IN_FOR < 1 << STAMP_SHIFT);
+
+/// A name that the listing lacks and that a file with another extension is taken for.
+/// With the name of that file, each says which name was asked for.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub(crate) enum StoodInFor {
+    /// `x`, for `x.ts`.
+    NoExtension = 1 << 1,
+    /// `x.js`, for `x.ts`, `x.tsx` or `x.mts`.
+    Js = 1 << 2,
+    Jsx = 1 << 3,
+    /// `x.mjs` for `x.mts`, `x.cjs` for `x.cts`.
+    MjsOrCjs = 1 << 4,
+}
+
+impl StoodInFor {
+    const ALL: u32 =
+        Self::NoExtension as u32 | Self::Js as u32 | Self::Jsx as u32 | Self::MjsOrCjs as u32;
+
+    /// For the file that has `extension` more than the name that was asked for.
+    /// `None` for `.d.ts`: `x` and `x.d` could both mean `x.d.ts` then.
+    pub(crate) fn without(extension: &[u8]) -> Option<Self> {
+        let has_one_dot = strings::last_index_of_char(extension, b'.') == Some(0);
+        has_one_dot.then_some(Self::NoExtension)
+    }
+
+    /// For a file that `rewritten_file_extensions` gives for `extension`.
+    pub(crate) fn rewritten(extension: &[u8]) -> Option<Self> {
+        match extension {
+            b".js" => Some(Self::Js),
+            b".jsx" => Some(Self::Jsx),
+            b".mjs" | b".cjs" => Some(Self::MjsOrCjs),
+            _ => None,
+        }
+    }
 }
 
 impl Entry {
@@ -220,6 +276,115 @@ impl Entry {
         p
     }
 
+    #[inline]
+    fn needs_stat(&self, order: Ordering) -> bool {
+        self.state.load(order) & NEED_STAT != 0
+    }
+
+    /// The next `kind` or `symlink` asks the disk again. The caller holds `mutex`.
+    pub fn set_needs_stat(&self) {
+        self.state.fetch_or(NEED_STAT, Ordering::Release);
+    }
+
+    /// This entry is about to be taken for `exact`, a name that the listing of its directory
+    /// lacks. Returns whether that listing is out of date: `exact` is a file now.
+    ///
+    /// Asks the disk only if this process has created a file of that name since the listing
+    /// was read, or since the disk last said no. `name` is then asked which name `exact` is,
+    /// and `real_dir` for the directory as the resolver names its files, if that is not
+    /// `dir`: behind a link that leads elsewhere now, a file that the resolver could not
+    /// name is none.
+    #[inline]
+    pub(crate) fn is_shadowed_by(
+        &self,
+        exact: &[u8],
+        name: impl FnOnce() -> Option<StoodInFor>,
+        real_dir: impl FnOnce() -> Option<&'static [u8]>,
+    ) -> bool {
+        let state = self.state.load(Ordering::Relaxed);
+        let stamp = state >> STAMP_SHIFT;
+        if state & STOOD_IN_FOR == STOOD_IN_FOR && !noted_names::CREATED.any_since(stamp) {
+            return false;
+        }
+        let Some(name) = name() else {
+            return false;
+        };
+        if state & name as u32 != 0 && !noted_names::CREATED.since(exact, stamp) {
+            return false;
+        }
+        self.is_shadowed_on_disk_by(exact, name, real_dir().unwrap_or(self.dir))
+    }
+
+    #[cold]
+    fn is_shadowed_on_disk_by(&self, exact: &[u8], name: StoodInFor, dir: &[u8]) -> bool {
+        let asked_at = noted_names::now();
+        let is_file = join_dir_entry(dir, exact).is_some_and(|path| is_file_on_disk(&path));
+        debug!(
+            "stat({}/{}) before {} is taken for it: {}",
+            bstr::BStr::new(dir),
+            bstr::BStr::new(exact),
+            bstr::BStr::new(self.base()),
+            if is_file { "a file" } else { "no file" },
+        );
+        if !is_file {
+            self.set_asked_disk_at(asked_at, name as u32);
+        }
+        is_file
+    }
+
+    /// This entry is about to be the answer for its own name. Returns whether the listing of
+    /// its directory is out of date: the file is gone.
+    ///
+    /// Asks the disk only if this process has removed a file of that name since the listing
+    /// was read, or since the disk last said that it is there. `real_dir` is as for
+    /// [`Self::is_shadowed_by`].
+    #[inline]
+    pub(crate) fn is_removed(&self, real_dir: impl FnOnce() -> Option<&'static [u8]>) -> bool {
+        let stamp = self.state.load(Ordering::Relaxed) >> STAMP_SHIFT;
+        if !noted_names::REMOVED.any_since(stamp) || !noted_names::REMOVED.since(self.base(), stamp)
+        {
+            return false;
+        }
+        self.is_removed_on_disk(real_dir().unwrap_or(self.dir))
+    }
+
+    #[cold]
+    fn is_removed_on_disk(&self, dir: &[u8]) -> bool {
+        let asked_at = noted_names::now();
+        let is_file = join_dir_entry(dir, self.base()).is_some_and(|path| is_file_on_disk(&path));
+        debug!(
+            "stat({}/{}) before it is the answer: {}",
+            bstr::BStr::new(dir),
+            bstr::BStr::new(self.base()),
+            if is_file { "a file" } else { "no file" },
+        );
+        if is_file {
+            self.set_asked_disk_at(asked_at, 0);
+        }
+        !is_file
+    }
+
+    /// [`Self::is_removed`], and no file with another extension is there to take its place:
+    /// it stays the answer, as for a file that anything else has removed.
+    pub(crate) fn keep_removed(&self) {
+        self.set_asked_disk_at(noted_names::now(), 0);
+    }
+
+    /// At `asked_at` none of `names` was a file. What the disk said of other names before that is out of date.
+    fn set_asked_disk_at(&self, asked_at: noted_names::Stamp, names: u32) {
+        let _ = self
+            .state
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                let known_at = state >> STAMP_SHIFT;
+                let known = match known_at == asked_at {
+                    true => state & STOOD_IN_FOR,
+                    false => 0,
+                };
+                (known_at <= asked_at)
+                    .then_some(asked_at << STAMP_SHIFT | known | names | state & NEED_STAT)
+            });
+    }
+
     /// Stat-on-first-use.
     // `Entry` lives in the EntryStore BSSMap singleton. The lazy-stat rewrite
     // of `need_stat` / `cache` is serialized on the per-entry `mutex` here
@@ -227,22 +392,22 @@ impl Entry {
     // Generic over `R: EntryKindResolver` so this block is independent of
     // which `RealFS` copy `fs` points at (see file-top comment).
     pub fn kind<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> EntryKind {
-        if self.need_stat.load(Ordering::Acquire) {
+        if self.needs_stat(Ordering::Acquire) {
             let _guard = self.mutex.lock_guard();
             // Relaxed: every write happens under `mutex`, which we hold.
-            if self.need_stat.load(Ordering::Relaxed) {
+            if self.needs_stat(Ordering::Relaxed) {
                 // This is technically incorrect, but we are choosing not to handle errors here
                 match fs.resolve_kind(self.dir, self.base(), self.cache().fd, store_fd) {
                     Ok(c) => self.cache.set(c),
                     Err(_) => {
-                        self.need_stat.store(false, Ordering::Release);
+                        self.state.fetch_and(!NEED_STAT, Ordering::Release);
                         return self.cache().kind;
                     }
                 }
                 // Clear the flag only after the `cache` write: lock-free readers
                 // that observe `false` skip the mutex, so this Release store is
                 // what publishes `cache` to them.
-                self.need_stat.store(false, Ordering::Release);
+                self.state.fetch_and(!NEED_STAT, Ordering::Release);
             }
         }
         self.cache().kind
@@ -250,21 +415,21 @@ impl Entry {
 
     /// See [`Entry::kind`].
     pub(crate) fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
-        if self.need_stat.load(Ordering::Acquire) {
+        if self.needs_stat(Ordering::Acquire) {
             let _guard = self.mutex.lock_guard();
             // Relaxed: every write happens under `mutex`, which we hold.
-            if self.need_stat.load(Ordering::Relaxed) {
+            if self.needs_stat(Ordering::Relaxed) {
                 // This error can happen if the file was deleted between the time the directory
                 // was scanned and the time it was read
                 match fs.resolve_kind(self.dir, self.base(), self.cache().fd, store_fd) {
                     Ok(c) => self.cache.set(c),
                     Err(_) => {
-                        self.need_stat.store(false, Ordering::Release);
+                        self.state.fetch_and(!NEED_STAT, Ordering::Release);
                         return b"";
                     }
                 }
                 // See `Entry::kind`: Release-publish `cache` before the flag clear.
-                self.need_stat.store(false, Ordering::Release);
+                self.state.fetch_and(!NEED_STAT, Ordering::Release);
             }
         }
         self.cache().symlink.as_bytes()
@@ -351,11 +516,13 @@ impl DirEntry {
     // `add_entry_with_store` directly.
 
     /// Returns the stored entry, or `None` for a kind that is not kept (a device, a socket, ...).
+    /// `listed_at` is [`noted_names::now`] from before the directory was read.
     pub(crate) fn add_entry_with_store(
         &mut self,
         prev_map: Option<&mut dir_entry::EntryMap>,
         entry: &bun_sys::dir_iterator::IteratorResult<'_>,
         filename_store: &mut FilenameStoreAppender,
+        listed_at: noted_names::Stamp,
     ) -> crate::CrateResult<Option<&Entry>> {
         use bun_sys::FileKind as DK;
         let name_slice = entry.name.slice_u8();
@@ -422,14 +589,9 @@ impl DirEntry {
                     // reader through the mutex, where the lazy stat writes the
                     // fresh cache; a reader that raced the flag sees the old
                     // cache, stale but untorn.
-                    // Relaxed load: writes are serialized on the per-entry
-                    // mutex held above.
-                    existing.need_stat.store(
-                        existing.need_stat.load(Ordering::Relaxed)
-                            || found_kind.is_none()
-                            || Some(existing.cache().kind) != found_kind,
-                        Ordering::Release,
-                    );
+                    if found_kind.is_none() || Some(existing.cache().kind) != found_kind {
+                        existing.set_needs_stat();
+                    }
                     break 'brk existing;
                 }
             }
@@ -452,7 +614,9 @@ impl DirEntry {
                 // Call "stat" lazily for performance. The "@material-ui/icons" package
                 // contains a directory with over 11,000 entries in it and running "stat"
                 // for each entry was a big performance issue for that package.
-                need_stat: AtomicBool::new(found_kind.is_none()),
+                state: AtomicU32::new(
+                    listed_at << STAMP_SHIFT | STOOD_IN_FOR | u32::from(found_kind.is_none()),
+                ),
                 cache: core::cell::Cell::new(EntryCache {
                     symlink: Interned::EMPTY,
                     // if found_kind is null, we have set need_stat above, so we

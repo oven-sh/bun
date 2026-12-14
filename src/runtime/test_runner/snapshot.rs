@@ -640,6 +640,7 @@ impl Snapshots {
         let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
         match bun_sys::File::make_open(path, flags, 0o644).and_then(|file| file.write_all(received)) {
             Ok(()) => {
+                bun_resolver::noted_names::note_created(path);
                 self.added += 1;
                 FileOutcome::Written
             }

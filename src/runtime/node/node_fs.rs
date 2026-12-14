@@ -18,6 +18,7 @@ use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
 use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
+use bun_resolver::noted_names;
 use bun_standalone_graph::compiled_program::SourcePathKind;
 use bun_sys::FdExt as _;
 use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
@@ -236,6 +237,7 @@ pub(crate) fn note_process_start() {
 
 /// The program has removed `path` from the disk or renamed it, so the copy in the executable is not what it finds there any more.
 fn forget_in_executable(path: &[u8]) {
+    noted_names::note_removed(path);
     if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
         graph.forget_source_path(path);
     }
@@ -251,7 +253,8 @@ fn forget_unasked_files(path: &[u8]) {
 /// The program has renamed `old` to `new`. Two names of one file are both left as they are.
 fn forget_renamed_file(old: &[u8], new: &[u8]) {
     if compiled_program_graph().is_none() || sys::exists(old) {
-        return;
+        noted_names::note_removed(old);
+        return noted_names::note_created(new);
     }
     forget_in_executable(old);
     note_written_file(new);
@@ -262,6 +265,7 @@ const FLAGS_OF_WRITES: i32 =
 
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
+    noted_names::note_created(path);
     if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
         graph.note_written_file(path);
     }
@@ -506,10 +510,12 @@ pub(crate) fn stat_embedded_shell_operand(cwd: &[u8], operand: &[u8]) -> Option<
 /// As behind `rename()`, for `source`, which the disk had and the shell's `mv` has moved to `target`, unless it is still there.
 pub(crate) fn note_moved_shell_operand(cwd: &[u8], source: &[u8], target: &[u8]) {
     let source = resolve_shell_operand(cwd, source);
-    if !is_on_disk_at(FD::cwd(), &source) {
-        forget_in_executable(&source);
-        note_written_file(&resolve_shell_operand(cwd, target));
+    if is_on_disk_at(FD::cwd(), &source) {
+        noted_names::note_removed(&source);
+        return noted_names::note_created(target);
     }
+    forget_in_executable(&source);
+    note_written_file(&resolve_shell_operand(cwd, target));
 }
 
 fn is_in_executable(path: &[u8]) -> bool {
@@ -1952,6 +1958,7 @@ mod _async_tasks {
         }
 
         fn note_written(&mut self) {
+            noted_names::note_any_created();
             for path in self.written.get_mut().drain(..) {
                 note_opened_for_write(&path, true);
             }
@@ -5274,6 +5281,7 @@ impl NodeFS {
         let from = args.old_path.slice_z(&mut self.sync_error_buf);
         let to = args.new_path.slice_z(&mut to_buf);
         sys::link(from, to)
+            .inspect(|()| noted_names::note_created(args.new_path.slice()))
             .map_err(|err| err.with_path_dest(args.old_path.slice(), args.new_path.slice()))
     }
 
@@ -6347,6 +6355,9 @@ impl NodeFS {
                     }
                     Ok(fd) => {
                         opened = sys::File::from_fd(fd);
+                        if (args.flag.as_int() & sys::O::CREAT) != 0 {
+                            noted_names::note_created(path.as_bytes());
+                        }
                         &opened
                     }
                 }
@@ -7111,16 +7122,21 @@ impl NodeFS {
                 ResolvedLinkType::Dir => windows::symlink_dir,
                 ResolvedLinkType::Junction => windows::create_junction,
             };
-            return create_link(processed_target, args.new_path.slice_z(&mut to_buf)).map_err(
-                |err| err.with_path_dest(args.target_path.slice(), args.new_path.slice()),
-            );
+            return create_link(processed_target, args.new_path.slice_z(&mut to_buf))
+                .inspect(|()| noted_names::note_created(new_path))
+                .map_err(|err| {
+                    err.with_path_dest(args.target_path.slice(), args.new_path.slice())
+                });
         }
         #[cfg(not(windows))]
         match sys::symlink(
             args.target_path.slice_z(&mut self.sync_error_buf),
             args.new_path.slice_z(&mut to_buf),
         ) {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                noted_names::note_created(args.new_path.slice());
+                Ok(result)
+            }
             Err(err) => Err(err.with_path_dest(args.target_path.slice(), args.new_path.slice())),
         }
     }

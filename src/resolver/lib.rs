@@ -24,6 +24,7 @@ pub enum LinkedSignatures {}
 mod fs_full;
 mod import_meta_glob;
 pub mod node_fallbacks;
+pub mod noted_names;
 pub mod package_json;
 pub mod tsconfig_json;
 
@@ -809,14 +810,18 @@ pub mod fs {
             handle: &bun_sys::Dir,
             iterator: &mut I,
         ) -> crate::CrateResult<DirEntry> {
+            let listed_at = crate::noted_names::now();
             let mut iter = bun_sys::iterate_dir(handle.fd());
             let mut dir = DirEntry::init(dir_, generation);
             let mut filename_store = FilenameStoreAppender::new();
             while let Some(entry_) = iter.next()? {
                 // debug("readdir entry {}", BStr::new(entry_.name.slice()));
-                if let Some(entry) =
-                    dir.add_entry_with_store(prev_map.as_deref_mut(), &entry_, &mut filename_store)?
-                {
+                if let Some(entry) = dir.add_entry_with_store(
+                    prev_map.as_deref_mut(),
+                    &entry_,
+                    &mut filename_store,
+                    listed_at,
+                )? {
                     iterator.next(entry);
                 }
             }

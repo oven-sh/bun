@@ -31,6 +31,8 @@ const roads: Record<string, () => unknown> = {
   "a name that the package.json of the working directory maps": () => require(bare("#made-up-settings")),
   "import of code that was written since it was not found": () => writtenSince("later.cjs", () => import(made("later.cjs"))),
   "require of code that was written since it was not found": () => writtenSince("later.cjs", () => require(made("later.cjs"))),
+  "import of code that was written since a file with another extension was taken for it": () => writtenSince("typed.cjs", () => import(made("typed.cjs"))),
+  "require of code that was written since a file with another extension was taken for it": () => writtenSince("typed.cjs", () => require(made("typed.cjs"))),
 };
 try {
   console.log(JSON.stringify({ answer: kindOf(await roads[process.argv[2]]()) }));
@@ -44,6 +46,7 @@ const dir = tempDir("aot-looked-for-from-the-working-directory-too", {
   "program/part/main.ts": part,
   "started-here/plain.js": `module.exports = { kind: "code in the working directory" };\n`,
   "started-here/data.json": `{ "kind": "data in the working directory" }\n`,
+  "started-here/typed.cts": `module.exports = { kind: "with another extension" };\n`,
   "started-here/part/other.txt": "a folder of the same name as the importer's\n",
   "program/part/node_modules/hides/package.json": JSON.stringify({
     name: "hides",
@@ -99,6 +102,20 @@ test.each([
   async road => {
     const ask = await setUp();
     expect(await ask("withCodeFromDisk", road)).toEqual(await ask("bundle", road));
+  },
+  600_000,
+);
+
+// https://github.com/oven-sh/bun/issues/50622
+test.each([
+  "import of code that was written since a file with another extension was taken for it",
+  "require of code that was written since a file with another extension was taken for it",
+])(
+  "%s",
+  async road => {
+    const ask = await setUp();
+    const answer = { answer: ["with another extension", "written since"] };
+    expect([await ask("bundle", road), await ask("withCodeFromDisk", road)]).toEqual([answer, answer]);
   },
   600_000,
 );

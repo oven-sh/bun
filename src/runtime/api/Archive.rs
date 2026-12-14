@@ -1984,10 +1984,16 @@ impl Task {
         let global = cx.global();
         let mut blob = match made {
             Outcome::NotReadYet | Outcome::NotExtracted => unreachable!("they have no value"),
-            Outcome::Extracted(count) => return Ok(JSValue::js_number(count.into())),
+            Outcome::Extracted(count) => {
+                bun_resolver::noted_names::note_any_created();
+                return Ok(JSValue::js_number(count.into()));
+            }
             Outcome::Files(files) => return files_to_js(global, files),
             Outcome::Written(len) => {
                 let Operation::WriteToBlob { destination, .. } = &self.operation else {
+                    if let Operation::Write { path } = &self.operation {
+                        bun_resolver::noted_names::note_created(path);
+                    }
                     return Ok(JSValue::UNDEFINED);
                 };
                 let destination = destination.to_blob();

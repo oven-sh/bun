@@ -1668,6 +1668,8 @@ impl VirtualMachine {
         self.transpiler.with_mut(|t| {
             t.options.target = bun_ast::Target::BunMacro;
             t.resolver.env_loader = NonNull::new(t.env);
+            // A macro runs in a build, which has one answer for a name.
+            t.resolver.asks_disk_for_noted_names = false;
         });
         self.has_loaded.set(true);
         bun_analytics::features::macros.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2931,6 +2933,7 @@ impl VirtualMachine {
             t.resolver.package_manager_log = is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
+            t.resolver.asks_disk_for_noted_names = true;
         });
 
         // Before the global object, whose creation arms `WTFTimer`s on `RuntimeState::timer`.

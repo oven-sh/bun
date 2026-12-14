@@ -42,7 +42,7 @@ use crate::webcore::ByteStream;
 use crate::webcore::ReadableStream;
 use crate::webcore::readable_stream::Source as ReadableStreamSource;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
-use crate::webcore::s3::multipart::{NetworkSink, NetworkSinkWrapperRef, Owed, Target};
+use crate::webcore::s3::multipart::{NetworkSink, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
 use crate::webcore::streams::{SourceHandle, StreamResult, Writable};
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -346,7 +346,7 @@ pub(crate) fn writable_stream(
         storage_class,
         request_payer,
     };
-    let sink = NetworkSinkWrapperRef(NetworkSink::new(cx, target, options, Owed::Nothing));
+    let sink = NetworkSink::new(cx, target, options, Owed::Nothing);
     Ok(JSSink::<NetworkSink>::create_object(
         cx.global(),
         sink,
@@ -465,11 +465,14 @@ pub(crate) fn upload_stream(
         // sink already attached: fall through to the JS pump.
     }
 
-    // The controller cell is installed into `sink.source` by `assign_to_stream`.
+    // SAFETY: the ref in `sink` lives until the pump settles, and `self_ref` until the upload finishes.
+    // Both events detach `source`.
+    let controller = unsafe { ReadableSinkController::create(cx.global(), sink.as_non_null()) };
     let pump = ReadableSinkController::assign_to_stream(
         cx.global(),
         readable_stream.value(),
-        sink.as_non_null(),
+        controller,
+        &sink.source,
     );
     if let Some(err) = pump.to_error() {
         sink.on_pump_rejected(err);

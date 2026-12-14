@@ -11,14 +11,16 @@
 //! The compiler bundled with the plugin is written in TypeScript and is older than the one here. Where only the wording
 //! or the order of a list differs, [`render`] produces the plugin's version.
 
-use crate::finding::{Detail, Edit, Finding, FindingKind, Suggestion};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::oxlint::{enclosing_property, find};
 use bun_core::strings;
 use bun_lint::ast::{BinOp, File};
 use bun_lint::span::{Position, Span};
 use bun_lint::utils::code_frame::{self, Frame, LineColumn};
 use bun_lint::utils::sort;
-use bun_react_compiler::diagnostics::{ErrorCategory, format_category_heading};
+use bun_react_compiler::diagnostics::{
+    CompilerSuggestionKind, ErrorCategory, format_category_heading,
+};
 use std::cmp::Ordering;
 use std::io::Write;
 
@@ -126,7 +128,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     }
 
     let suggestions = (finding.suggestions.iter())
-        .filter(|it| has_list || it.description != UPDATE_DEPENDENCIES)
+        .filter(|it| has_list || !matches!(it.kind, CompilerSuggestionKind::UpdateDependencies(_)))
         .map(suggested);
     let mut suggestions: Vec<Suggested> = suggestions.collect();
     if finding.category == ErrorCategory::Syntax
@@ -151,23 +153,14 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
 
 /// `makeSuggestions`
 fn suggested(suggestion: &Suggestion) -> Suggested {
-    let sorted = |text: &str| {
-        let mut sorted = Vec::new();
-        match suggestion.description == UPDATE_DEPENDENCIES {
-            true => write_dependencies(&mut sorted, text),
-            false => sorted.extend_from_slice(text.as_bytes()),
-        }
-        sorted
-    };
-    let (range, text) = match &suggestion.edit {
-        Edit::InsertBefore(text) => (Span::empty(suggestion.range.start), sorted(text)),
-        Edit::InsertAfter(text) => (Span::empty(suggestion.range.end), sorted(text)),
-        Edit::Replace(text) => (suggestion.range, sorted(text)),
-        Edit::Remove => (suggestion.range, Vec::new()),
-    };
+    let mut text = Vec::new();
+    match &suggestion.kind {
+        CompilerSuggestionKind::UpdateDependencies(list) => write_dependencies(&mut text, list),
+        CompilerSuggestionKind::RemoveSuppression => {}
+    }
     Suggested {
-        description: suggestion.description.as_bytes().to_vec(),
-        range,
+        description: suggestion.kind.description().as_bytes().to_vec(),
+        range: suggestion.range,
         text,
     }
 }
@@ -238,7 +231,6 @@ fn is_error_detail(finding: &Finding, reason: &str) -> bool {
 // ──────────────────────────────── dependency lists ───────────────────────────────
 
 const INFERRED_DEPENDENCIES: &str = "Inferred dependencies: `";
-const UPDATE_DEPENDENCIES: &str = "Update dependencies";
 
 /// The `[a, b.c]` in the hint that lists the inferred dependencies.
 fn inferred_dependencies(detail: &Detail) -> Option<&str> {

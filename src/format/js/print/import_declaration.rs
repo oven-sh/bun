@@ -55,7 +55,7 @@ pub(crate) fn write_import_declaration<'a>(
     f: &mut Formatter<'a>,
 ) {
     write!(f, "import ");
-    if let Some(phase) = import.phase() {
+    if let Some(phase) = import_phase_text(import.phase()) {
         write!(f, [phase, space()]);
     } else if import.is_type_only() {
         write!(f, super::flow::import_kind(import.clause_span().start, f));

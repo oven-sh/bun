@@ -804,10 +804,14 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
       text: "aéb",
     },
     "single string with a BOM": { chunks: () => ["\uFEFFabc"], text: "abc" },
-    "a BOM split across string chunks": { chunks: () => ["\uFEFF", "\uFEFFabc"], text: "abc" },
+    "two BOMs in string chunks": { chunks: () => ["\uFEFF", "\uFEFFabc"], text: "\uFEFFabc" },
+    "two BOMs in one string": { chunks: () => ["\uFEFF\uFEFFabc"], text: "\uFEFFabc" },
     "a BOM string chunk before bytes": { chunks: () => ["\uFEFF", new TextEncoder().encode("abc")], text: "abc" },
     "lone surrogate in a string chunk": { chunks: () => ["a\uD800b"], text: "a\uD800b" },
-    "a BOM string chunk after bytes": { chunks: () => [new TextEncoder().encode("ab"), "\uFEFFcd"], text: "abcd" },
+    "a BOM string chunk after bytes": {
+      chunks: () => [new TextEncoder().encode("ab"), "\uFEFFcd"],
+      text: "ab\uFEFFcd",
+    },
     "a surrogate pair split across string chunks after bytes": {
       chunks: () => [new TextEncoder().encode("x"), "\uD83D", "\uDE00"],
       text: "x\u{1F600}",
@@ -820,6 +824,23 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
       expect(await new Response(source(chunks())).text()).toBe(text);
     });
   }
+
+  it.each([
+    ["a BOM string after bytes", () => [new TextEncoder().encode("ab"), "\uFEFFcd"], "ab\uFEFFcd"],
+    ["a BOM string, bytes, a BOM string", () => ["\uFEFFa", new Uint8Array([98]), "\uFEFFc"], "ab\uFEFFc"],
+    ["two BOM strings", () => ["\uFEFF", "\uFEFFa"], "\uFEFFa"],
+  ])("text of a direct stream: %s", async (_name, chunks, text) => {
+    const direct = () =>
+      new ReadableStream({
+        type: "direct",
+        pull(c) {
+          for (const chunk of chunks()) c.write(chunk);
+          c.end();
+        },
+      });
+    expect(await Bun.readableStreamToText(direct())).toBe(text);
+    expect(await new Response(direct()).text()).toBe(text);
+  });
 
   it("a direct stream's buffered write reaches a waiting reader at the end of the tick", async () => {
     // No explicit flush() and pull never returns: only the controller's end-of-tick
@@ -2014,11 +2035,21 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
     expect(written).toEqual(["z"]);
   });
 
-  it("text: an invalid chunk rejects rather than throwing", async () => {
-    const p = Bun.readableStreamToText(source([42]));
-    expect(p).toBeInstanceOf(Promise);
-    await expect(p).rejects.toThrow(expect.objectContaining({ name: "TypeError" }));
-    await expect(new Response(source([42])).text()).rejects.toThrow(expect.objectContaining({ name: "TypeError" }));
+  it.each([
+    ["Text", "text"],
+    ["Bytes", "bytes"],
+    ["ArrayBuffer", "arrayBuffer"],
+  ])("%s: an invalid chunk rejects rather than throwing", async (kind, method) => {
+    for (const chunks of [[42], ["a", 42]]) {
+      for (const p of [
+        Bun[`readableStreamTo${kind}`](source(chunks)),
+        new Response(source(chunks))[method](),
+        new Request("http://example.com", { method: "POST", body: source(chunks) })[method](),
+      ]) {
+        expect(p).toBeInstanceOf(Promise);
+        await expect(p).rejects.toThrow(expect.objectContaining({ name: "TypeError" }));
+      }
+    }
   });
 
   const unresolvedRopes = () => {
@@ -2031,23 +2062,25 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
     ["a Latin-1 chunk after a 16-bit chunk", () => ["\u4F60\u597D", "abc"], "\u4F60\u597Dabc"],
     ["only empty chunks", () => ["", ""], ""],
     ["rope chunks", unresolvedRopes, unresolvedRopes().join("")],
-    ["two BOMs before the text", () => ["\uFEFF", "\uFEFFabc"], "abc"],
-    ["three BOMs before the text", () => ["\uFEFF\uFEFF", "\uFEFFabc"], "\uFEFFabc"],
+    ["two BOMs before the text", () => ["\uFEFF", "\uFEFFabc"], "\uFEFFabc"],
+    ["three BOMs before the text", () => ["\uFEFF\uFEFF", "\uFEFFabc"], "\uFEFF\uFEFFabc"],
   ])("text: joins string chunks in order (%s)", async (_name, chunks, text) => {
     expect(await Bun.readableStreamToText(source(chunks()))).toBe(text);
     expect(await new Response(source(chunks())).text()).toBe(text);
   });
 
-  it("a detached chunk throws", () => {
+  it("a detached chunk rejects", async () => {
     const chunk = new Uint8Array([1, 2, 3]);
     structuredClone(chunk.buffer, { transfer: [chunk.buffer] });
-    // The chunk array is available synchronously, so the failure is synchronous too.
-    expect(() => Bun.readableStreamToBytes(source([new Uint8Array([9]), chunk]))).toThrow(
-      expect.objectContaining({
-        code: "ERR_INVALID_STATE",
-        message: "Invalid state: Cannot validate on a detached buffer",
-      }),
-    );
+    const error = expect.objectContaining({
+      code: "ERR_INVALID_STATE",
+      message: "Invalid state: Cannot validate on a detached buffer",
+    });
+    const chunks = [new Uint8Array([9]), chunk];
+    expect(await Bun.readableStreamToBytes(source(chunks)).catch(e => e)).toEqual(error);
+    expect(await Bun.readableStreamToArrayBuffer(source(chunks)).catch(e => e)).toEqual(error);
+    expect(await new Response(source(chunks)).bytes().catch(e => e)).toEqual(error);
+    expect(await new Response(source(chunks)).arrayBuffer().catch(e => e)).toEqual(error);
   });
 });
 

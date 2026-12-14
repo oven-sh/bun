@@ -161,7 +161,6 @@
 "duplicate_body:src/runtime/test_runner/expect/addEqualityTesters.rs" = 1
 "generic_body_not_generic:src/runtime/crypto/CryptoHasher.rs" = 1
 "reimplemented_helper:src/runtime/api/MarkdownObject.rs" = 1
-"reimplemented_helper:src/runtime/api/XMLObject.rs" = 2
 "reimplemented_helper:src/runtime/api/YAMLObject.rs" = 1
 "reimplemented_helper:src/runtime/cli/pm_licenses_command.rs" = 1
 "reimplemented_helper:src/runtime/node/node_fs.rs" = 1

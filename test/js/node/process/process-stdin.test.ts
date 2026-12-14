@@ -1144,7 +1144,8 @@ describe("the next reader of stdin after process.stdin lets go of it", () => {
       ["with a read pending", "await reader.read(); reader.read();"],
     ])("%s", async (_, reads) => {
       const script = `const reader = (globalThis.reader = Bun.stdin.stream().getReader()); ${reads} ${call};`;
-      expect(await run(script, [[null, "one\n"]], { end: false })).toEqual({
+      // A program that reads nothing can be gone by the time of a write.
+      expect(await run(script, reads ? [[null, "one\n"]] : [], { end: false })).toEqual({
         stdout: "",
         stderr: "",
         exitCode: 0,

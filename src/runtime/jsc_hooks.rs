@@ -482,11 +482,11 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
     debug_assert!(state.cron_jobs.get().is_empty());
     drop(state);
-    // Free the thread-local AST stores allocated by `Transpiler::init`
+    // Free the thread-local AST stores created by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
-    // thread strands a `Box<Store>` plus its lazily-allocated block chain when
+    // thread would leak its lazily-allocated block chain when
     // the thread exits. `deinit()` is a no-op if a bundler arena currently owns
-    // the allocator (`memory_allocator()` non-null) or the store was never
+    // the allocator (`has_node_arena()`) or the store was never
     // created. After the `RuntimeState` drop above nothing on this thread
     // touches the stores again.
     bun_ast::expr::data::Store::deinit();
@@ -708,14 +708,14 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // is the literal `VirtualMachine::ensure_debugger` body — it owns the "is a debugger
     // configured?" guard and the `block_until_connected` branch, then
     // delegates to those two fns.
-    if vm.debugger.get().is_none() {
+    let Some(debugger) = vm.debugger.get() else {
         return;
-    }
+    };
     // `Debugger::create` can fail (OOM / thread-spawn). The hook signature is
     // `()`, so log via `Output::err` (same shape as the `Transpiler::init`
     // error path above) and return without blocking.
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    if let Err(e) = Debugger::create(vm, unsafe { &*vm.global.get() }) {
+    if let Err(e) = debugger.create(vm, unsafe { &*vm.global.get() }) {
         bun_core::Output::err("Debugger", "{}", format_args!("create failed: {e:?}"));
         return;
     }
@@ -1842,9 +1842,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Xml
         | L::Text
         | L::Md => {
-            // `bun_ast::ASTMemoryAllocator::Scope`.
-            let mut _ast_scope = bun_ast::ast_memory_allocator::Scope::default();
-            _ast_scope.enter();
+            let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
 
             // `Transpiler::reset_store`. Inline only the
             // block-store half; `AstAlloc` gets its own per-transpile state
@@ -2059,7 +2057,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
                     macro_last_argument: None,
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                 };
                 let own = jsc_vm.log.redirect_to(args.log, || {
                     (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path.text, loader))

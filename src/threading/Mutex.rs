@@ -65,44 +65,46 @@ impl Mutex {
         unsafe { Impl::unlock_raw(&raw const (*this).impl_) }
     }
 
+    /// Debug-only check that the calling thread already holds this mutex.
+    /// Intended for `debug_assert!`-ing a "caller must hold the lock" contract
+    /// (e.g. the resolver's `Entry`). In release builds the locking-thread
+    /// id is not tracked, so this just returns `true` to make the assert a
+    /// no-op there.
+    #[inline]
+    pub(crate) fn is_held_by_current_thread(&self) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            self.impl_.locking_thread.load(Ordering::Relaxed) == current_thread_id()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            true
+        }
+    }
+
     /// Acquires the mutex and returns an RAII guard that releases it on `Drop`.
     ///
     /// Prefer this over a bare [`lock`]/[`unlock`] pair so the critical section
     /// is released on every return path (including `?`).
-    ///
-    /// The returned [`MutexGuard`] holds the mutex by raw pointer rather than a
-    /// borrowed `&'a Mutex`, so holding the guard does **not** keep a borrow of
-    /// the owning struct alive: the rest of `self` remains freely accessible
-    /// while locked. Caller must ensure the `Mutex` outlives the guard (trivially
-    /// true for `'static`/singleton mutexes and for guards that drop before the
-    /// owning `self` does).
     #[inline]
     #[must_use = "the mutex unlocks immediately if the guard is dropped"]
-    pub fn lock_guard(&self) -> MutexGuard {
+    pub fn lock_guard(&self) -> MutexGuard<'_> {
         self.lock();
         MutexGuard {
-            mutex: bun_ptr::BackRef::new(self),
+            mutex: self,
             _not_send: core::marker::PhantomData,
         }
     }
 }
 
 /// RAII guard returned by [`Mutex::lock_guard`]. Unlocks on `Drop`.
-///
-/// Stores a [`BackRef<Mutex>`] (lifetime-erased `&Mutex`) so it does not hold
-/// a borrow of the mutex's owner — see [`Mutex::lock_guard`] for the rationale.
-/// The `BackRef` invariant (pointee outlives holder) is the caller contract on
-/// `lock_guard()`: the mutex outlives this guard (always true when the guard
-/// is a local that drops before the owning struct).
-pub struct MutexGuard {
-    mutex: bun_ptr::BackRef<Mutex>,
-    // Preserve the previous `!Send`/`!Sync` auto-trait surface (the field was
-    // `*const Mutex`): the Darwin `os_unfair_lock` / Windows `SRWLOCK` backends
-    // require unlock on the locking thread.
+pub struct MutexGuard<'a> {
+    mutex: &'a Mutex,
+    // `os_unfair_lock` and `SRWLOCK` require unlock on the locking thread.
     _not_send: core::marker::PhantomData<*const Mutex>,
 }
 
-impl Drop for MutexGuard {
+impl Drop for MutexGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.mutex.unlock()

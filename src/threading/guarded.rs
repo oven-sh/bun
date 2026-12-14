@@ -57,6 +57,11 @@ impl<Value> GuardedBy<Value, Mutex> {
         }
     }
 
+    /// For `debug_assert!`: always `true` in release builds.
+    pub fn is_held_by_current_thread(&self) -> bool {
+        self.mutex.is_held_by_current_thread()
+    }
+
     /// Runs `f` under the lock, for a critical section that lets another thread free `*this`.
     ///
     /// # Safety

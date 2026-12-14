@@ -11,8 +11,9 @@ use crate::lower::hoist_test_mocks::drop_namespace_of_lowered_callee;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    Consumer, FnOrArrowDataVisit, Form, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
-    ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
+    Consumer, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts, ReactRefresh, Ref,
+    StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32,
+    prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -680,31 +681,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             return;
                         }
 
-                        // this ordering incase someone wants to use a macro in a node_module conditionally
-                        if p.options.features.no_macros {
-                            p.log()
-                                .add_error(Some(p.source), tag.loc, b"Macros are disabled");
-                            *e = p.new_expr(E::Undefined {}, tag.loc);
-                            return;
-                        }
-
-                        if let Some(reason) = p.macro_denied_reason() {
-                            p.log().add_error(Some(p.source), expr.loc, reason);
-                            *e = p.new_expr(E::Undefined {}, expr.loc);
-                            return;
-                        }
-
-                        p.macro_call_count += 1;
-                        let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
-                            tag.data
-                                .e_dot()
-                                .expect("infallible: variant checked")
-                                .name
-                                .slice()
-                        });
                         // We must visit it to convert inline_identifiers and record usage
-                        let Ok(macro_result) =
-                            p.call_macro(macro_ref_data.import_record_id, expr, name)
+                        let Ok(macro_result) = p.call_macro(macro_ref_data, expr, *tag, tag.loc)
                         else {
                             return;
                         };
@@ -733,34 +711,49 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// A macro that may not run logs an error and evaluates to `undefined`.
     fn call_macro(
-        &self,
-        import_record_id: u32,
+        &mut self,
+        macro_ref_data: crate::parser::MacroRefData<'a>,
         caller: Expr,
-        name: &[u8],
+        callee: Expr,
+        loc_if_disabled: bun_ast::Loc,
     ) -> Result<Expr, crate::Error> {
-        let record = &self.import_records.items()[import_record_id as usize];
-        self.options.macro_context.expect("macro_context").call(
-            self.arena,
-            record.path.text,
-            self.source.path.source_dir(),
-            self.log(),
-            self.source,
-            record.range,
-            caller,
-            name,
-        )
-    }
-
-    fn macro_denied_reason(&self) -> Option<&'static [u8]> {
+        let log = self.log();
         let path = &self.source.path;
-        if path.is_dependency() {
-            Some(b"For security reasons, macros cannot be run from node_modules.")
-        } else if path.text.starts_with(b"data:") {
-            Some(b"Macros cannot be run from a \"data:\" URL module.")
-        } else {
-            None
-        }
+        let no_macros = self.options.features.no_macros;
+        let host = self.host.as_deref_mut().filter(|_| !no_macros);
+        let (loc, message): (_, &[u8]) = match host {
+            None => (loc_if_disabled, b"Macros are disabled"),
+            Some(_) if path.is_dependency() => (
+                caller.loc,
+                b"For security reasons, macros cannot be run from node_modules.",
+            ),
+            Some(_) if path.text.starts_with(b"data:") => (
+                caller.loc,
+                b"Macros cannot be run from a \"data:\" URL module.",
+            ),
+            Some(host) => {
+                self.macro_call_count += 1;
+                let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
+                    let dot = callee.data.e_dot();
+                    dot.expect("infallible: variant checked").name.slice()
+                });
+                let record = &self.import_records.items()[macro_ref_data.import_record_id as usize];
+                return host.call_macro(
+                    self.arena,
+                    record.path.text,
+                    path.source_dir(),
+                    log,
+                    self.source,
+                    record.range,
+                    caller,
+                    name,
+                );
+            }
+        };
+        log.add_error(Some(self.source), loc, message);
+        Ok(self.new_expr(E::Undefined {}, loc))
     }
 
     /// `` tag`é${x}` `` to `` tag(__rawTemplate(["é", ""])`\u00E9${0}`, x) ``. Escaped text would reach the tag in `strings.raw`.
@@ -2309,30 +2302,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return;
                 }
 
-                if p.options.features.no_macros {
-                    p.log()
-                        .add_error(Some(p.source), expr.loc, b"Macros are disabled");
-                    *e = p.new_expr(E::Undefined {}, expr.loc);
-                    return;
-                }
-
-                if let Some(reason) = p.macro_denied_reason() {
-                    p.log().add_error(Some(p.source), expr.loc, reason);
-                    *e = p.new_expr(E::Undefined {}, expr.loc);
-                    return;
-                }
-
-                let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
-                    e_.target
-                        .data
-                        .e_dot()
-                        .expect("infallible: variant checked")
-                        .name
-                        .slice()
-                });
                 let start_error_count = p.log().msgs.len();
-                p.macro_call_count += 1;
-                let Ok(macro_result) = p.call_macro(macro_ref_data.import_record_id, expr, name)
+                let Ok(macro_result) = p.call_macro(macro_ref_data, expr, e_.target, expr.loc)
                 else {
                     if p.log().msgs.len() == start_error_count {
                         p.log().add_error(
@@ -2380,7 +2351,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     break 'try_record_hook;
                 }
                 if p.options.features.react_fast_refresh {
-                    p.handle_react_refresh_hook_call(&mut *e_, original_name);
+                    p.handle_react_refresh_hook_call(e_, original_name);
                 } else if
                 // If we're here it means we're in server component.
                 // Error if the user is using the `useState` hook as it
@@ -2586,11 +2557,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc)
             .expect("unreachable");
 
-        // hook_ctx_storage is a raw NonNull so a stack local is fine; we manually
-        // restore `prev` on every exit path below.
-        let mut react_hook_data: Option<crate::parser::HookContext> = None;
-        let prev_hook_ctx = p.react_refresh.hook_ctx_storage;
-        p.react_refresh.hook_ctx_storage = Some(core::ptr::NonNull::from(&mut react_hook_data));
+        let prev_hook_calls = p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
         // bumpalo Vec cannot adopt an existing slice, so this copies.
         // PERF: profile if it shows up on a hot path (react-refresh only).
@@ -2640,24 +2607,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.fn_or_arrow_data_visit = old_fn_or_arrow_data;
         p.while_loading.functions_around -= entered;
 
-        // Restore before any further `p.*` call so the stack-local pointer
-        // never escapes this frame.
-        p.react_refresh.hook_ctx_storage = prev_hook_ctx;
+        if let HookCalls::Seen(hook) = p.react_refresh.replace_hook_calls(prev_hook_calls)
+            && let Some(mut nearest_stmt_list) = p.nearest_stmt_list.take()
+        {
+            nearest_stmt_list.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+            p.nearest_stmt_list = Some(nearest_stmt_list);
 
-        if let Some(hook) = react_hook_data.as_mut() {
-            'try_mark_hook: {
-                if p.nearest_stmt_list.is_none() {
-                    break 'try_mark_hook;
-                }
-                let decl = p.get_react_refresh_hook_signal_decl(hook.signature_cb);
-                p.nearest_stmt_list_mut().unwrap().push(decl);
+            p.handle_react_refresh_post_visit_function_body(&mut stmts_list, hook.signature_cb);
+            e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
 
-                p.handle_react_refresh_post_visit_function_body(&mut stmts_list, hook);
-                e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
-
-                *e = p.get_react_refresh_hook_signal_init(hook, expr);
-                return;
-            }
+            *e = p.get_react_refresh_hook_signal_init(&hook, expr);
+            return;
         }
 
         // Collapse a single-`return` body to a shorthand expression body when
@@ -2692,26 +2652,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
-        let mut react_hook_data: Option<crate::parser::HookContext> = None;
-        let prev_hook_ctx = p.react_refresh.hook_ctx_storage;
         // A method cannot be wrapped in a call. Like react-refresh/babel, ignore its hook calls.
         let is_method = e_
             .func
             .flags
             .contains(Flags::Function::IsUniqueFormalParameters);
-        p.react_refresh.hook_ctx_storage = if is_method {
-            None
+        let prev_hook_calls = p.react_refresh.replace_hook_calls(if is_method {
+            HookCalls::Ignored
         } else {
-            Some(core::ptr::NonNull::from(&mut react_hook_data))
-        };
+            HookCalls::NoneSeen
+        });
 
         // For function *expressions* the .function_args scope is pushed at the
         // `function` keyword loc, not at open_parens_loc. (s_function correctly
         // uses open_parens_loc.)
         e_.func = p.visit_func(core::mem::take(&mut e_.func), expr.loc, Form::Expression);
 
-        // Restore now so the stack-local pointer never escapes this frame.
-        p.react_refresh.hook_ctx_storage = prev_hook_ctx;
+        let hook_calls = p.react_refresh.replace_hook_calls(prev_hook_calls);
 
         // Remove unused function names when minifying (only when bundling is enabled)
         // unless --keep-names is specified
@@ -2729,16 +2686,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut final_expr = expr;
         let mut replaced = false;
 
-        if let Some(hook) = react_hook_data.as_mut() {
-            'try_mark_hook: {
-                if p.nearest_stmt_list.is_none() {
-                    break 'try_mark_hook;
-                }
-                let decl = p.get_react_refresh_hook_signal_decl(hook.signature_cb);
-                p.nearest_stmt_list_mut().unwrap().push(decl);
-                final_expr = p.get_react_refresh_hook_signal_init(hook, expr);
-                replaced = true;
-            }
+        if let HookCalls::Seen(hook) = hook_calls
+            && let Some(mut nearest_stmt_list) = p.nearest_stmt_list.take()
+        {
+            nearest_stmt_list.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+            p.nearest_stmt_list = Some(nearest_stmt_list);
+            final_expr = p.get_react_refresh_hook_signal_init(&hook, expr);
+            replaced = true;
         }
 
         if let Some(name) = e_.func.name {

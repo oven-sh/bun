@@ -198,6 +198,7 @@ Learn more about these at <magenta>https://bun.com/docs/cli/pm<r>.
 }
 
 use crate::lockfile_real::package as Package;
+use crate::migration::{ManifestSource, detect_and_load_other_lockfile};
 use crate::package_manager_task as Task;
 use crate::resolvers::folder_resolver::{
     Entry as FolderResolutionEntry, FolderResolution, Key as FolderResolutionKey,
@@ -626,7 +627,7 @@ pub struct PackageManager {
     /// `<top_level_dir>/package.json`. Empty for auto-install, which does not call `init`.
     pub root_package_json_path: &'static ZStr,
 
-    // null means root. Used during `cleanWithLogger` to identifier which
+    // null means root. Used during `bind_update_requests` to identify which
     // workspace is adding/removing packages
     pub workspace_name_hash: Option<PackageNameHash>,
 
@@ -1005,25 +1006,27 @@ impl PackageManager {
         self.root_package_id.id = None;
     }
 
-    /// Reshaped for borrowck — `Lockfile::load_from_cwd` takes the manager as
-    /// a separate argument while the receiver borrows `self.lockfile`, which
-    /// is a self-referential split borrow. Encapsulated here so callers stay
-    /// in safe code.
     pub fn load_lockfile_from_cwd<const ATTEMPT_OTHER: bool>(&mut self) -> lockfile::LoadResult {
         self.clear_cached_items_depending_on_lockfile_buffer();
-        let pm: *mut PackageManager = self;
-        // SAFETY: `self.lockfile` is `Box<Lockfile>` — its pointee lives in a
-        // separate heap allocation, so `&mut Lockfile` and `&mut PackageManager`
-        // never alias overlapping bytes. Both raw pointers below are derived
-        // from `self`, so the caller's borrow stays on the Stacked-Borrows stack.
-        // FIXME: a migration still reaches `manager.lockfile` while `*lf` is borrowed.
-        // `Package::parse_with_json` (yarn v1) reads it, and `populate_manifest_cache`
-        // (npm, pnpm, yarn) reads it and stores to `scratch.dependency_list_queue`.
-        unsafe {
-            let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
-            let log = (*pm).log;
-            (*lf).load_from_cwd::<ATTEMPT_OTHER>(Some(&mut *pm), log)
+        let cwd = FileSystem::get().top_level_dir();
+        let migrate = ATTEMPT_OTHER.then_some(ManifestSource::Registry);
+        self.load_lockfile_from_dir(bun_sys::Fd::cwd(), cwd, self.log, migrate)
+    }
+
+    /// If `migrate` is set and there is no bun.lock or bun.lockb, migrates another package manager's lockfile.
+    pub fn load_lockfile_from_dir(
+        &mut self,
+        dir: bun_sys::Fd,
+        dir_path: &[u8],
+        log: &bun_ast::Log,
+        migrate: Option<ManifestSource>,
+    ) -> lockfile::LoadResult {
+        let result = self.lockfile.load_from_dir(dir, Some(&self.options), log);
+        if let (lockfile::LoadResult::NotFound, Some(manifest_source)) = (&result, migrate) {
+            let result = detect_and_load_other_lockfile(self, dir, dir_path, log, manifest_source);
+            return self.lockfile.finish_load(dir, result);
         }
+        result
     }
 
     /// `nothing` is the end of the error message for a missing lockfile, e.g. "nothing to update".
@@ -2740,10 +2743,6 @@ fn init_with_runtime_once(
     // path doesn't open()/read() a lockfile that isn't there.
     // `load_from_dir` fills the lockfile in place, so `Ok` keeps the loaded
     // value as-is.
-    // `Lockfile::load_from_dir(manager, …)` is a
-    // self-aliasing receiver+argument pair Rust forbids. Split-borrow by
-    // temporarily moving the boxed lockfile out so the `&mut PackageManager`
-    // passed in does not alias the `&mut Lockfile` receiver.
     manager.lockfile.init_empty();
     if let Ok(fs::EntriesOption::Entries(dir_entry)) =
         FileSystem::get().read_directory(project_dir, 0, false)
@@ -2754,12 +2753,10 @@ fn init_with_runtime_once(
         }
         && let Ok(dir) = bun_sys::Dir::open(project_dir)
     {
-        let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
-        match lockfile.load_from_dir::<false>(dir.fd(), project_dir, Some(&mut *manager), log) {
+        match (manager.lockfile).load_from_dir(dir.fd(), Some(&manager.options), log) {
             lockfile::LoadResult::Ok(_) => {}
-            _ => lockfile.init_empty(),
+            _ => manager.lockfile.init_empty(),
         }
-        manager.lockfile = lockfile;
         // Workspace paths are relative to `root_dir`. A lockfile records them relative to its own
         // directory, and `parse_with_json` makes them relative to the working directory.
         if manager.lockfile.packages.len() > 0 {
@@ -2816,17 +2813,17 @@ fn parse_runtime_root(
         (entry.source.clone(), entry.root)
     };
     let mut root = lockfile::Package::default();
-    let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
+    let (lockfile, root_ctx, ctx) = manager.parse_context_split();
     let result = root
         .parse_with_json(
-            &mut lockfile,
-            manager,
+            lockfile,
+            ctx,
             &parse_log,
             &source,
             json,
             &mut (),
+            lockfile::package::PackageKind::Main(root_ctx),
             bun_install::Features {
-                kind: bun_install::PackageKind::Main,
                 dev_dependencies: true,
                 optional_dependencies: true,
                 workspaces: true,
@@ -2837,7 +2834,6 @@ fn parse_runtime_root(
             lockfile.append_package(&root)?;
             Ok(())
         });
-    manager.lockfile = lockfile;
     if parse_log.has_errors() {
         parse_log.append_to(log);
     }

@@ -26,10 +26,11 @@ impl JavaScript {
     pub(crate) fn parse<'a>(
         &self,
         bump: &'a Bump,
-        opts: js_parser::ParserOptions<'a>,
+        opts: js_parser::ParserOptions<'a, '_>,
         defines: &'a Define,
         log: &bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
+        host: &mut dyn js_parser::Host,
         cache: Option<&mut dyn js_parser::TranspilerCache>,
     ) -> Result<Option<js_parser::Result<'a>>, crate::Error> {
         let temp_log = bun_ast::Log::init();
@@ -42,7 +43,7 @@ impl JavaScript {
             }
         };
 
-        let result = match parser.parse_with_cache(cache) {
+        let result = match parser.parse_with(Some(host), cache) {
             Ok(r) => {
                 // The parser halts on every logged error.
                 debug_assert_eq!(temp_log.errors.get(), 0);
@@ -69,7 +70,7 @@ impl JavaScript {
         &mut self,
         bump: &'a Bump,
         scan_pass_result: &mut js_parser::ScanPassResult<'a>,
-        opts: js_parser::ParserOptions<'a>,
+        opts: js_parser::ParserOptions<'a, '_>,
         defines: &'a Define,
         log: &bun_ast::Log,
         source: &'a bun_ast::Source<'a>,

@@ -1,7 +1,7 @@
 const assert = require("node:assert");
 const vm = require("node:vm");
 
-const rounds = Number(process.env.STEPS ?? 1000);
+let rounds = Number(process.env.STEPS ?? 1000);
 
 /** In each round two threads call one function each at about the same time, and then this one calls check(). */
 function race(first, second, check = () => {}) {
@@ -87,6 +87,22 @@ const cases = {
         assert.deepStrictEqual([sandbox.n, Atomics.load(global, "n")], [2 * rounds, 2 * rounds]);
       }
     }
+  },
+
+  "the first Atomics write to a var does not undo the next"() {
+    // The two threads take a few hundred rounds to overlap.
+    rounds = Math.max(rounds, 1000);
+    const sandbox = {};
+    const global = globalOf(sandbox);
+    const names = Array.from({ length: rounds }, (_, i) => "v" + i);
+    vm.runInContext(`var ${names}`, sandbox);
+    race(
+      round => Atomics.store(global, names[round], 1),
+      round => {
+        while (Atomics.compareExchange(global, names[round], 1, 2) !== 1);
+      },
+    );
+    assert.deepStrictEqual([...vm.runInContext(`[${names}]`, sandbox)], Array(rounds).fill(2));
   },
 
   "Atomics change a var of a context in one step"() {

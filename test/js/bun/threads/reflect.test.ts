@@ -61,6 +61,7 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
     "threads of a context count with Atomics on its globalThis",
     "Atomics on a globalThis and on its contextified object lose no update",
     "Atomics change a var of a context in one step",
+    "the first Atomics write to a var does not undo the next",
     "a globalThis and its contextified object have the same waiters",
     "Atomics on a globalThis get past no trap, accessor or restriction",
     "Atomics call no trap or setter that a contextified object inherits",

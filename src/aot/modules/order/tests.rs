@@ -222,11 +222,21 @@ fn an_import_call_never_finds_a_commonjs_file_half_done() {
             b,
             ("m.mjs", "import './a.cjs'; export const x = 1;"),
         ];
-        let found = half(&files);
-        assert!(
-            !found.contains(&"a.cjs") && !found.contains(&"b.cjs"),
-            "{call}"
-        );
+        for runs_tests in [false, true] {
+            with_graph(&files, |_, input| {
+                let input = &BindInput {
+                    runs_tests,
+                    ..*input
+                };
+                let scans = scan_files(input);
+                let modules = collect_modules(input, &scans);
+                let (order, _) = compute_order(input, &scans, &modules);
+                for name in ["a.cjs", "b.cjs"] {
+                    let file = ModuleRef::File(file_named(input, name));
+                    assert!(!order.half(file), "{call}, tests: {runs_tests}");
+                }
+            });
+        }
     }
     let ring = [
         ("main.cjs", "require('./a.cjs');"),

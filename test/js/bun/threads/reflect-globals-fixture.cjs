@@ -174,6 +174,78 @@ const cases = {
     assert.deepStrictEqual([Atomics.add(ofRestricted, "n", 1), sandbox.n], [0, 1]);
   },
 
+  "Atomics call no trap or setter that a contextified object inherits"() {
+    let calls = 0;
+    const count = () => void calls++;
+    const keys = Array.from({ length: rounds }, (_, round) => "v" + round);
+    class WithSetters {
+      set v0(value) {
+        count();
+      }
+    }
+    for (const key of [...keys.slice(1), "escape"]) Object.defineProperty(WithSetters.prototype, key, { set: count });
+    const traps = { get: count, set: (...args) => (count(), Reflect.set(...args)) };
+
+    for (const sandbox of [Object.create(new Proxy({}, traps)), new WithSetters(), Object.seal(new WithSetters())]) {
+      const global = globalOf(sandbox);
+      vm.runInContext("var " + keys, sandbox);
+      calls = 0;
+      const add = round => {
+        Atomics.compareExchange(global, keys[round], undefined, 0);
+        Atomics.add(global, keys[round], 1);
+      };
+      race(add, add, round => assert.strictEqual(Atomics.load(global, keys[round]), 2));
+      Atomics.exchange(global, "escape", 1);
+      assert.deepStrictEqual([Atomics.load(global, "escape"), calls], [1, 0]);
+      assert.deepStrictEqual(
+        [vm.runInContext("v0", sandbox), sandbox.v0],
+        [2, Object.isSealed(sandbox) ? undefined : 2],
+      );
+    }
+  },
+
+  "Atomics look for traps before they read"() {
+    let onLookup;
+    const target = {};
+    const sandbox = new Proxy(target, new Proxy({}, { get: () => void onLookup?.() }));
+    const global = globalOf(sandbox);
+    vm.runInContext("var n", sandbox);
+    const read = vm.runInContext("() => n", sandbox);
+    onLookup = () => assert.deepStrictEqual([read(), target.n], [undefined, undefined]);
+    assert.deepStrictEqual([Atomics.exchange(global, "n", 1), read(), target.n], [undefined, 1, 1]);
+  },
+
+  "Atomics convert no object in the middle of an exchange"() {
+    const object = { [Symbol.toPrimitive]: () => assert.fail("converted") };
+    process.env.EXCHANGED = "1";
+    for (const [holder, key] of [
+      [[0], "length"],
+      [globalOf([0]), "length"],
+      [globalOf(new Int8Array(1)), 0],
+      [process.env, "EXCHANGED"],
+    ]) {
+      const before = holder[key];
+      assert.throws(() => Atomics.exchange(holder, key, object), TypeError);
+      assert.throws(() => Atomics.compareExchange(holder, key, before, object), TypeError);
+      assert.strictEqual(holder[key], before);
+    }
+    for (const holder of [{ length: 0 }, Thread.restrict({ length: 0 }), globalOf({ length: 0 })]) {
+      assert.deepStrictEqual([Atomics.exchange(holder, "length", object), holder.length === object], [0, true]);
+    }
+  },
+
+  "Atomics leave a context as an assignment does"() {
+    for (const start of ["", "this.n = 0", "var n = 0"]) {
+      const [atomic, assigned] = ["Atomics.add(this, 'n', 5)", "this.n += 5"].map(change => {
+        const sandbox = vm.createContext({ n: 0 });
+        vm.runInContext(start + ";" + change, sandbox);
+        delete sandbox.n;
+        return vm.runInContext("this.n", sandbox);
+      });
+      assert.strictEqual(atomic, assigned);
+    }
+  },
+
   "no prototype cycle goes through a globalThis"() {
     for (const global of [globalThis, globalOf({})]) {
       const object = vm.runInThisContext("({})");

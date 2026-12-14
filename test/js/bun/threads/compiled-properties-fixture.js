@@ -696,6 +696,22 @@ const cases = {
       constructor => (remove(constructor, "prototype"), put(constructor, "other", Array.prototype)),
     );
   },
+
+  superReadsGettersOfView() {
+    const view = hide(new Uint8Array(new ArrayBuffer(16), 1, 3));
+    const receiver = hide(new Uint8Array(new ArrayBuffer(16), 2, 7));
+    const home = {
+      __proto__: view,
+      read() {
+        return [super.length, super.byteLength, super.byteOffset].join();
+      },
+    };
+    new Thread(() => put(view, "x", 1)).join();
+    for (let i = 0; i < 100; i++) {
+      check(["length", "byteLength", "byteOffset"].map(key => get(view, key)).join(), "3,3,1");
+      check(home.read.call(receiver), "7,7,2");
+    }
+  },
 };
 
 cases[process.argv[2]]();

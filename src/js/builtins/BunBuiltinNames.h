@@ -37,6 +37,7 @@ using namespace JSC;
     macro(WritableStreamDefaultController) \
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
+    macro(_eventsCount) \
     macro(abort) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
@@ -138,6 +139,7 @@ using namespace JSC;
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \
     macro(natives) \
+    macro(newListener) \
     macro(nodeName) \
     macro(nodeType) \
     macro(normalize) \
@@ -168,6 +170,7 @@ using namespace JSC;
     macro(readableType) \
     macro(redirect) \
     macro(relative) \
+    macro(removeListener) \
     macro(requestListener) \
     macro(require) \
     macro(requireCacheCompiledEntry) \

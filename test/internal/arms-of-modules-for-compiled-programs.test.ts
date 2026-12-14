@@ -257,6 +257,8 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ["if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);", eventsWithThreads],
     ["if (IS_COMPILED_AHEAD_OF_TIME) $lockForLibrary(emitter);", eventsWithThreads],
     ["if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);", eventsWithThreads],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) $lockForLibrary(emitter);", eventsWithThreads],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);", eventsWithThreads],
   ],
   "internal/threads.ts": [
     [

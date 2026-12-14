@@ -10,6 +10,7 @@
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
@@ -142,6 +143,86 @@ JSC_DEFINE_HOST_FUNCTION(jsUnlockForBuiltinModule, (JSGlobalObject * globalObjec
     if (threadsEnabled())
         LibraryLock::unlock(globalObject->vm(), callFrame->argument(0));
     return encodedJSUndefined();
+}
+
+// Nothing if a read or a store of the property could run code of the program.
+static std::optional<JSValue> dataPropertyOf(JSObject* object, PropertyName name)
+{
+    VM& vm = object->vm();
+    for (;;) {
+        const TypeInfo& type = object->structure()->typeInfo();
+        bool isKnown = object->type() == JSFunctionType || object->type() == CompiledObjectType;
+        if (!isKnown && (type.overridesGetOwnPropertySlot() || type.overridesPut() || type.overridesGetPrototype()))
+            return std::nullopt;
+        unsigned attributes = 0;
+        if (JSValue value = object->getDirect(vm, name, attributes)) {
+            if (attributes & (PropertyAttribute::Accessor | PropertyAttribute::CustomAccessorOrValue))
+                return std::nullopt;
+            return value;
+        }
+        JSValue prototype = object->getPrototypeDirect();
+        if (!prototype.isObject())
+            return jsUndefined();
+        object = asObject(prototype);
+    }
+}
+
+// Whether what internal/shared_events does to the listeners of `type`, a primitive, runs no code of the program.
+JSC_DEFINE_HOST_FUNCTION(jsKeepsListenersInPlainProperties, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Identifier type = callFrame->argument(1).toPropertyKey(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    auto keepsToData = [&] {
+        JSObject* emitter = callFrame->argument(0).getObject();
+        const auto& names = WebCore::builtinNames(vm);
+        if (!emitter)
+            return true;
+        if (!dataPropertyOf(emitter, names._eventsCountPublicName()))
+            return false;
+        auto events = dataPropertyOf(emitter, names._eventsPublicName());
+        if (!events)
+            return false;
+        JSObject* listeners = events->getObject();
+        if (!listeners)
+            return true;
+        if (!dataPropertyOf(listeners, names.newListenerPublicName()) || !dataPropertyOf(listeners, names.removeListenerPublicName()))
+            return false;
+        std::optional<JSValue> existing;
+        if (auto index = parseIndex(type)) {
+            if (listeners->anyObjectInChainMayInterceptIndexedAccesses())
+                return false;
+            existing = listeners->getDirectIndex(globalObject, *index);
+        } else
+            existing = dataPropertyOf(listeners, type);
+        if (!existing)
+            return false;
+        if (!*existing || existing->isUndefined() || existing->isCallable())
+            return true;
+        auto* list = dynamicDowncast<JSArray>(*existing);
+        return list && !list->structure()->mayInterceptIndexedAccesses();
+    };
+    return JSValue::encode(jsBoolean(keepsToData()));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsTargetOfProxy, (JSGlobalObject*, CallFrame* callFrame))
+{
+    JSValue object = callFrame->argument(0);
+    for (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked(); proxy = dynamicDowncast<ProxyObject>(object))
+        object = proxy->target();
+    return JSValue::encode(object);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsCreateLock, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(JSThreadLock::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::Lock)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsHoldLock, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    JSValue function = callFrame->argument(1);
+    return JSValue::encode(uncheckedDowncast<JSThreadLock>(callFrame->argument(0))->hold(globalObject, function, getCallData(function)));
 }
 
 extern "C" bool Bun__JSThreads__isAnyExiting(void* bunVM);

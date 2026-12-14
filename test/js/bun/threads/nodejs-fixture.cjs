@@ -599,6 +599,105 @@ const cases = {
     assert.strictEqual(emitter.listenerCount("kept"), 400);
   },
 
+  // Each runs code of the program while a listener is added or removed, here code that wants a Lock whose holder uses another emitter.
+  async "the code that an emitter's listeners run can wait for a thread that uses another emitter"() {
+    const EventEmitter = require("node:events");
+    const ignore = () => {};
+    const guard = { run: undefined };
+    const traps = {
+      get: (target, key, receiver) => (guard.run?.(), Reflect.get(target, key, receiver)),
+      set: (target, key, value, receiver) => (guard.run?.(), Reflect.set(target, key, value, receiver)),
+    };
+    const withAccessor = () => {
+      const emitter = new EventEmitter().on("event", ignore);
+      let events = emitter._events;
+      return Object.defineProperty(emitter, "_events", {
+        get: () => (guard.run?.(), events),
+        set: value => void (guard.run?.(), (events = value)),
+      });
+    };
+    const wrapper = Object.defineProperty(() => {}, "listener", { get: () => (guard.run?.(), ignore) });
+    const uses = [
+      [() => new Proxy(new EventEmitter(), traps), it => it.on("event", ignore).off("event", ignore)],
+      [() => new Proxy(new EventEmitter().on("event", ignore), traps), it => it.removeAllListeners("event")],
+      [() => new Proxy(new EventEmitter().on("event", ignore), traps), it => it.removeAllListeners()],
+      [withAccessor, it => it.prependListener("event", assert.fail).off("event", assert.fail)],
+      [() => new EventEmitter().on("event", wrapper), it => it.off("event", ignore)],
+      [() => new EventEmitter().on("event", wrapper).on("event", wrapper), it => it.off("event", ignore)],
+      [() => new EventEmitter(), it => it.on({ toString: () => (guard.run?.(), "event") }, ignore)],
+    ];
+    for (const [create, use] of uses) {
+      const emitter = create();
+      const lock = new Lock();
+      const other = new EventEmitter();
+      const state = { asked: 0, held: 0 };
+      const thread = new Thread(() =>
+        lock.hold(() => {
+          Atomics.store(state, "held", 1);
+          Atomics.notify(state, "held");
+          while (!Atomics.load(state, "asked")) Atomics.wait(state, "asked", 0);
+          other.on("event", ignore).off("event", ignore).removeAllListeners();
+        }),
+      );
+      while (!Atomics.load(state, "held")) Atomics.wait(state, "held", 0);
+      guard.run = () => {
+        guard.run = undefined;
+        Atomics.store(state, "asked", 1);
+        Atomics.notify(state, "asked");
+        lock.hold(ignore);
+      };
+      use(emitter);
+      assert.strictEqual(guard.run, undefined, String(use));
+      thread.join();
+    }
+  },
+
+  async "an emitter behind a Proxy loses no listener"() {
+    const EventEmitter = require("node:events");
+    const target = new EventEmitter().setMaxListeners(0);
+    const emitter = new Proxy(target, {});
+    await race(id => {
+      const it = id % 2 ? emitter : target;
+      for (let i = 0; i < 100; i++) it.on("kept", () => {});
+      for (let i = 0; i < 100; i++) it.on(7, assert.fail).off(7, assert.fail);
+    });
+    assert.deepStrictEqual(emitter.eventNames(), ["kept"]);
+    assert.strictEqual(emitter.listenerCount("kept"), 400);
+    const { proxy, revoke } = Proxy.revocable(target, {});
+    revoke();
+    for (const method of ["on", "off"]) {
+      assert.throws(() => EventEmitter.prototype[method].call(proxy, "event", () => {}), TypeError);
+    }
+    EventEmitter.prototype.off.call(5, "event", () => {});
+    // Two whose traps use each other.
+    const pair = [0, 1].map(
+      index =>
+        new Proxy(new EventEmitter().setMaxListeners(0), {
+          set(target, key, value) {
+            if (key === "_eventsCount" && !Thread.current.isNested) {
+              Thread.current.isNested = true;
+              pair[1 - index].on("nested", assert.fail).off("nested", assert.fail);
+              Thread.current.isNested = false;
+            }
+            return Reflect.set(target, key, value);
+          },
+        }),
+    );
+    await race(id => {
+      const listener = () => {};
+      for (let i = 0; i < 200; i++) pair[id % 2].on("own" + id, listener).off("own" + id, listener);
+    });
+    // A trap may use the emitter itself.
+    const nested = new Proxy(new EventEmitter(), {
+      set(target, key, value) {
+        if (key === "_eventsCount" && value === 1) nested.on("nested", () => {});
+        return Reflect.set(target, key, value);
+      },
+    });
+    nested.on("event", () => {});
+    assert.strictEqual(nested.listenerCount("event"), 1);
+  },
+
   async "a once() listener is called once"() {
     const EventEmitter = require("node:events");
     const count = { calls: 0 };

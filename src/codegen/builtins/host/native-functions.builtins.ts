@@ -384,6 +384,15 @@ export default b.declarations(
     uses: { value: b.inspected, owningThread: b.inspected },
     reads: externalState,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsKeepsListenersInPlainProperties"), {
+    args: { emitter: b.any, type: b.any },
+    returns: b.bool,
+    capability: "heap",
+    throws: true,
+    uses: { emitter: b.inspected, type: b.inspected },
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsBecomeOwner"), {
     returns: b.f64,
     capability: "heap",

@@ -59,3 +59,13 @@ for (let round = 0; round < 20; ++round) {
     shouldBe(indices.length, 3000);
     shouldBe(new Set(indices).size, 3000);
 }
+
+// Also with a subclass, with empty matches, and with a string so long that it is searched without the iterator's lock.
+for (const source of ["b", "(?=b)"]) {
+    for (const piece of ["ab", "aaaaaaaaaaab"]) {
+        const iterator = piece.repeat(1500).matchAll(new (class extends RegExp { })(source, "g"));
+        const indices = inParallel(4, () => Array.from(iterator, match => match.index)).flat();
+        shouldBe(indices.length, 1500);
+        shouldBe(new Set(indices).size, 1500);
+    }
+}

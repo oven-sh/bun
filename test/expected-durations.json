@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/test-file-written-by-another-program.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "aot/trimmed-built-ins-that-share-a-function.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/a-name-that-one-file-lists-behind-stars-is-not-resolved.test.ts": {
     "default": 3000,
     "asan": 12000

@@ -3208,7 +3208,15 @@ class WebSocketServer extends EventEmitter {
 
   close(cb?: (err?: Error) => void): void {
     // A server that the program made has an owner of its own.
-    if (USES_THREADS && this.options.port != null) require("internal/threads").checkOwner(this, "A WebSocketServer");
+    if (USES_THREADS && this.options.port != null) {
+      const { checkOwner, isOfAnotherThread } = require("internal/threads");
+      if (this._state === RUNNING) checkOwner(this, "A WebSocketServer");
+      else if (isOfAnotherThread(this)) {
+        // 'close' is an event of its owner.
+        if (cb) process.nextTick(cb, new Error("The server is not running"));
+        return;
+      }
+    }
     if (this._state === SERVER_CLOSED) {
       if (cb) {
         this.once("close", () => {

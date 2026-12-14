@@ -1120,8 +1120,9 @@ Readable.prototype.removeListener = function (ev, fn) {
 Readable.prototype.off = Readable.prototype.removeListener;
 
 Readable.prototype.removeAllListeners = function (ev) {
-  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable"))
-    require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable")) {
+    if (require("internal/threads").isLeftByOwner(this, "A stream")) return this;
+  }
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {

@@ -157,6 +157,17 @@ function checkOwner(object: any, what: string): void {
   }
 }
 
+/**
+ * `checkOwner` for a call that another thread may make once the stream, socket or session is destroyed. True if it is one: the
+ * caller then changes nothing, because the owner may have listeners that are yet to run, or connect the socket again.
+ */
+function isLeftByOwner(object: any, what: string): boolean {
+  const owner = object.$owningThread;
+  if (owner === currentThread().owner || !isOfAnotherThread(object, owner)) return false;
+  if (!object.destroyed) checkOtherOwner(object, owner, what);
+  return object.destroyed;
+}
+
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
   if (isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
@@ -212,6 +223,7 @@ export default {
   unlock,
   exclusively,
   checkOwner,
+  isLeftByOwner,
   exemptFromOwnerCheck,
   guardListen,
   checkNotSpawned,

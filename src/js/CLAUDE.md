@@ -87,7 +87,7 @@ With `--useJSThreads`, and in a compiled program that uses `Thread`, every threa
 - Fill a lazily made table in a local variable, then store it.
 - Scratch state, a pool, a native handle or a `/g` RegExp used with `exec()` at module scope: one for each thread (`ofThread`, `perThread`). Those look in a WeakMap, so what each tick or request needs is a field of `currentThread()`.
 - Never change a global for the duration of a call (`Error.stackTraceLimit`), and never keep `$asyncContext` in a constant.
-- An object that works from an event loop calls `takeOwnership` in its constructor, and `checkOwner` before it changes any state. One that is checked often, such as a stream, sets `this.$owningThread = becomeOwner()` instead.
+- An object that works from an event loop calls `takeOwnership` in its constructor, and `checkOwner` before it changes any state, but behind an early return, such as that of `close()` on a closed object. `isLeftByOwner` is for a method that has no such return, like `socket.unref()`. One that is checked often, such as a stream, sets `this.$owningThread = becomeOwner()` instead.
 - On a hot path of a text under `ahead-of-time/`, keep the function in a constant of the module. `require("internal/threads").f()` compiles to a generic call.
 
 ## Build Process

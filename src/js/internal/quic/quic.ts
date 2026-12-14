@@ -1806,6 +1806,7 @@ class QuicStream {
     if (inner.iteratorLocked) {
       throw $ERR_INVALID_STATE("Stream is already being read");
     }
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC stream");
     inner.iteratorLocked = true;
 
     inner.reader ??= this.#handle?.getReader();
@@ -2146,9 +2147,9 @@ class QuicStream {
    */
   destroy(error?, options: QuicStreamDestroyOptions = kEmptyObject) {
     assertIsQuicStream(this);
-    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC stream");
     const inner = this.#inner;
     if (inner.destroying || this.destroyed) return;
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC stream");
     validateObject(options, "options");
     const { code: optionCode, reason } = options;
     if (optionCode !== undefined && typeof optionCode !== "bigint" && typeof optionCode !== "number") {
@@ -2295,6 +2296,7 @@ class QuicStream {
     }
 
     const handle = this.#handle;
+    if (USES_THREADS) require("internal/threads").checkOwner(handle, "A QUIC stream");
     const stream = this;
     let closed = false;
     let errored = false;
@@ -2415,6 +2417,7 @@ class QuicStream {
         validateAbortSignal(signal, "options.signal");
         signal.throwIfAborted();
       }
+      if (USES_THREADS) require("internal/threads").checkOwner(handle, "A QUIC stream");
 
       const n = endSync();
 
@@ -2432,6 +2435,7 @@ class QuicStream {
 
     function fail(reason?: unknown) {
       if (closed || errored) return;
+      if (USES_THREADS) require("internal/threads").checkOwner(handle, "A QUIC stream");
       errored = true;
       error = reason ?? $ERR_INVALID_STATE("Failed");
       const code =
@@ -2465,6 +2469,7 @@ class QuicStream {
         if (closed || errored) return null;
         if (drainWakeup != null) return drainWakeup.promise;
         if (stream.#inner.state.writeDesiredSize > 0) return null;
+        if (USES_THREADS) require("internal/threads").checkOwner(handle, "A QUIC stream");
         drainWakeup = PromiseWithResolvers();
         return drainWakeup.promise;
       },
@@ -3617,10 +3622,10 @@ class QuicSession {
    */
   close(options: SessionCloseOptions = kEmptyObject) {
     assertIsQuicSession(this);
-    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC session");
     options = validateCloseOptions(options);
     const inner = this.#inner;
     if (!this.#isClosedOrClosing) {
+      if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC session");
       inner.isPendingClose = true;
       if (options?.code !== undefined) {
         inner.selfInitiatedClose = true;
@@ -3683,9 +3688,9 @@ class QuicSession {
    */
   destroy(error?, options?: SessionCloseOptions) {
     assertIsQuicSession(this);
-    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC session");
     const inner = this.#inner;
     if (inner.destroying || this.destroyed) return;
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC session");
 
     if (options !== undefined) options = validateCloseOptions(options);
     inner.destroying = true;
@@ -4660,8 +4665,8 @@ class QuicEndpoint {
    */
   set busy(val) {
     assertIsQuicEndpoint(this);
-    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
     assertEndpointNotClosedOrClosing(this);
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
     const inner = this.#inner;
     if (!!val !== inner.busy) {
       debug("toggling endpoint busy status to ", !inner.busy);
@@ -4826,8 +4831,8 @@ class QuicEndpoint {
    */
   close() {
     assertIsQuicEndpoint(this);
-    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
     if (!this.#isClosedOrClosing) {
+      if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC endpoint");
       debug("gracefully closing the endpoint");
       const inner = this.#inner;
       inner.isPendingClose = true;

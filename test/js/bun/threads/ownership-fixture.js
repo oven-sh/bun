@@ -246,6 +246,82 @@ const refusedCalls = {
     session.destroy();
   },
 
+  async "response.writeHead() and end() of HTTP/2"(refuse) {
+    const server = await listening(http2.createServer());
+    const session = quiet(http2.connect(`http://127.0.0.1:${server.address().port}`));
+    const request = session.request();
+    const [, response] = await once(server, "request");
+    refuse(() => response.writeHead(500, { "x-refused": "1" }));
+    refuse(() => response.end("other"));
+    refuse(() => response.end());
+    response.end("text");
+    const [headers] = await once(request, "response");
+    assert.deepStrictEqual([headers[":status"], headers["x-refused"]], [200, undefined]);
+    assert.strictEqual(String(await request.toArray()), "text");
+    session.destroy();
+  },
+
+  async "the responses of an HTTP/2 stream"(refuse) {
+    const server = await listening(http2.createServer());
+    const session = quiet(http2.connect(`http://127.0.0.1:${server.address().port}`));
+    const request = session.request();
+    const [stream] = await once(server, "stream");
+    refuse(() => stream.respondWithFile(import.meta.filename));
+    refuse(() => stream.respondWithFD(0));
+    refuse(() => stream.respond({ ":status": 500 }));
+    refuse(() => stream.additionalHeaders({ ":status": 103 }));
+    refuse(() => stream.pushStream({}, ignore));
+    assert.deepStrictEqual([stream.headersSent, stream.sentInfoHeaders], [false, []]);
+    stream.on("wantTrailers", () => {
+      refuse(() => stream.sendTrailers({ "x-refused": "1" }));
+      stream.sendTrailers({ "x-sent": "1" });
+    });
+    stream.respond({}, { waitForTrailers: true });
+    stream.end("text");
+    const trailers = once(request, "trailers");
+    assert.strictEqual(String(await request.toArray()), "text");
+    assert.deepStrictEqual(Object.entries((await trailers)[0]), [["x-sent", "1"]]);
+    session.destroy();
+  },
+
+  async "request.cork()"(refuse) {
+    const server = await listening(http.createServer());
+    const request = quiet(http.request({ port: server.address().port, host: "127.0.0.1", method: "POST" }));
+    refuse(() => request.cork());
+    request.write("text");
+    const [incoming, response] = await once(server, "request");
+    assert.strictEqual(String((await once(incoming, "data"))[0]), "text");
+    request.cork();
+    refuse(() => request.uncork());
+    assert.strictEqual(request.writableCorked, 1);
+    request.destroy();
+    response.destroy();
+  },
+
+  async "response.writeHead() of HTTP/1"(refuse) {
+    const { response } = await exchange();
+    refuse(() => response.writeHead(500));
+    assert.deepStrictEqual([response.headersSent, response.statusCode], [false, 200]);
+    response.writeHead(204);
+    response.end();
+  },
+
+  async "setTimeout() of HTTP/1"(refuse) {
+    const { request, response } = await exchange();
+    const timeout = once(request.socket.setTimeout(20), "timeout");
+    for (const it of [request, response, request.socket]) {
+      refuse(() => it.setTimeout(0));
+      refuse(() => it.setTimeout(1e6, ignore));
+      assert.ok(!it.listeners("timeout").includes(ignore));
+    }
+    await timeout;
+    const pending = quiet(http.request({ port: 1, host: "127.0.0.1" }));
+    refuse(() => pending.setTimeout(1, ignore));
+    assert.strictEqual(pending.listenerCount("timeout"), 0);
+    pending.destroy();
+    response.destroy();
+  },
+
   async "webSocketServer.close()"(refuse) {
     const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await once(server, "listening");
@@ -278,7 +354,8 @@ const refusedCalls = {
 
   async "the settings of a socket or server"(refuse) {
     const { socket } = await connected(net.createServer());
-    for (const call of [it => it.ref(), it => it.unref(), it => it.setNoDelay(), it => it.setKeepAlive(true)]) {
+    const calls = [it => it.ref(), it => it.unref(), it => it.setNoDelay(), it => it.setKeepAlive(true)];
+    for (const call of [...calls, it => it.setTypeOfService(8)]) {
       const before = valuesOf(socket);
       refuse(() => call(socket));
       assert.deepStrictEqual(valuesOf(socket), before);
@@ -296,8 +373,8 @@ const refusedCalls = {
     }
     const secure = new tls.TLSSocket();
     const { servername } = secure;
-    const calls = [it => it.setServername("a"), it => it.setSession("a"), it => it.disableRenegotiation()];
-    for (const call of calls) {
+    const callsOfTLS = [it => it.setServername("a"), it => it.setSession("a"), it => it.disableRenegotiation()];
+    for (const call of callsOfTLS) {
       const before = valuesOf(secure);
       refuse(() => call(secure));
       assert.deepStrictEqual(valuesOf(secure), before);
@@ -308,12 +385,110 @@ const refusedCalls = {
 };
 
 const cases = {
+  // Such as the one in an "exit" listener of the main thread, while a Thread calls process.exit().
+  async "any thread may close what is closed"() {
+    // The owner may have listeners that are yet to run, or connect the socket again.
+    const accept = (call, ...objects) => {
+      const before = objects.map(valuesOf);
+      new Thread(() => void call()).join();
+      assert.deepStrictEqual(objects.map(valuesOf), before);
+    };
+
+    const { session, peer } = await http2Session();
+    const stream = quiet(session.request());
+    await Promise.all([stream.resume(), once(stream, "close")]);
+    accept(() => stream.close(), stream);
+    const areClosed = [once(session, "close"), once(peer, "close")];
+    session.close();
+    accept(() => session.close(), session);
+    await Promise.all(areClosed);
+    for (const it of [session, peer]) {
+      accept(() => it.close(), it);
+      accept(() => it.destroy(), it);
+    }
+
+    const request = quiet(http.request({ port: 1, host: "127.0.0.1" }));
+    const isClosed = new Promise(resolve => request.on("close", resolve));
+    request.destroy();
+    accept(() => request.abort(), request);
+    await isClosed;
+    assert.strictEqual(request.aborted, false);
+
+    const { socket } = await connected(net.createServer());
+    const socketIsClosed = once(socket, "close");
+    socket.destroy();
+    accept(() => socket.removeAllListeners(), socket);
+    accept(() => socket.ref().unref().resetAndDestroy().setTimeout(1), socket);
+    accept(() => socket.setNoDelay().setKeepAlive(true).setTypeOfService(8), socket);
+    await socketIsClosed;
+    const secure = new tls.TLSSocket().destroy();
+    accept(() => (secure.setServername("a"), secure.setSession("a"), secure.disableRenegotiation()), secure);
+
+    const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await once(server, "listening");
+    let events = 0;
+    server.on("close", () => events++);
+    server.close();
+    accept(() => server.close(), server);
+    await once(server, "close");
+    const notRunning = onThread(() => new Promise(resolve => server.close(resolve)));
+    assert.strictEqual((await notRunning).message, "The server is not running");
+    assert.strictEqual(events, 1);
+  },
+
+  async "a server has connections of the thread that listened before"() {
+    const server = http.createServer();
+    const [isOpen, mayClose] = [{ value: 0 }, { value: 0 }];
+    const open = gate => (Atomics.store(gate, "value", 1), Atomics.notify(gate, "value"));
+    const thread = onThread(async () => {
+      await listening(server);
+      const client = quiet(net.connect(server.address().port, "127.0.0.1"));
+      client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: a\r\n\r\n");
+      const [, socket] = await once(server, "upgrade");
+      server.close();
+      const mayGoOn = Atomics.waitAsync(mayClose, "value", 0).value;
+      open(isOpen);
+      await mayGoOn;
+      quiet(socket).end();
+      await once(client.resume(), "close");
+    });
+    await Atomics.waitAsync(isOpen, "value", 0).value;
+    await listening(server);
+    server.ref().unref();
+    open(mayClose);
+    await thread;
+    server.ref().unref();
+    server.close();
+
+    const server2 = http2.createServer();
+    const connect = async () => {
+      const session = quiet(http2.connect(`http://127.0.0.1:${(await listening(server2)).address().port}`));
+      const [[stream], request] = await Promise.all([once(server2, "stream"), quiet(session.request())]);
+      return { session, stream: quiet(stream), request };
+    };
+    const { session, stream, request } = await connect();
+    server2.close();
+    await onThread(async () => {
+      const own = await connect();
+      server2.close();
+      assert.ok(own.stream.session.closed);
+      own.stream.respond();
+      own.stream.end("text");
+      assert.strictEqual(String(await own.request.toArray()), "text");
+      await once(own.session, "close");
+    });
+    stream.respond();
+    stream.end("text");
+    assert.strictEqual(String(await request.toArray()), "text");
+    session.destroy();
+  },
+
   async "a refused call leaves the object as it was"() {
     const refuse = call => assert.ok(new Thread(isRefusedNow, call).join(), String(call));
     const failed = [];
     const attempt = async ([name, run]) => {
       const { promise, resolve } = Promise.withResolvers();
-      const timer = setTimeout(resolve, 10_000, "The owner waits for ever");
+      const timer = setTimeout(resolve, +process.env.LIMIT_OF_WAIT, "The owner waits for ever");
       onThread(() => run(refuse).then(() => resolve(), resolve));
       const error = await promise;
       clearTimeout(timer);

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "ownership-fixture.js");
@@ -11,6 +11,8 @@ async function run(cmd: string[], env = {}) {
 }
 
 const cases = [
+  "any thread may close what is closed",
+  "a server has connections of the thread that listened before",
   "a refused call leaves the object as it was",
   "a Thread cannot use the objects of its joiner",
   "a Thread cannot use the objects of one that has ended",
@@ -37,6 +39,7 @@ const cases = [
 ];
 
 const envOfCase: Record<string, object> = {
+  "a refused call leaves the object as it was": { LIMIT_OF_WAIT: isASAN || isDebug ? "12000" : "4000" },
   "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
   "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
 };

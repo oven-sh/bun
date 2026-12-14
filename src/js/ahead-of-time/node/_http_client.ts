@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 06d3fd0b3c842bdd48b7459b39a1d0590254b78148819ca210a12ea6e2a2af48.
+// Written against that file with the SHA-256 a417ee7e0269bb7799739f9c45734cd606aebc1f8a7fbaadf7b979e2425cb7e8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -16,6 +16,8 @@ const {
   stopPerf,
   builtinChannel,
 } = require("internal/shared");
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const isLeftByOwner = USES_THREADS ? require("internal/threads").isLeftByOwner : (undefined as never);
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
   _checkIsHttpToken: checkIsHttpToken,
@@ -647,17 +649,17 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.C
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.aborted) {
     return;
   }
+  if (USES_THREADS && isLeftByOwner(this, "An HTTP message")) return;
   this.aborted = true;
   process.nextTick(emitAbortNT, this);
   this.destroy();
 };
 
 ClientRequest.prototype.destroy = function destroy(this: $Node.ClientRequest, err?: Error | null) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -1301,6 +1303,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(
   if (this._ended) {
     return this;
   }
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
 
   listenSocketTimeout(this);
   msecs = getTimerDuration(msecs, "msecs");

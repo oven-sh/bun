@@ -336,6 +336,7 @@ OutgoingMessage.prototype._renderHeaders = function _renderHeaders() {
 };
 
 OutgoingMessage.prototype.cork = function cork() {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   this[kCorked]++;
   if (this[kSocket]) {
     this[kSocket].cork();
@@ -343,6 +344,7 @@ OutgoingMessage.prototype.cork = function cork() {
 };
 
 OutgoingMessage.prototype.uncork = function uncork() {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   this[kCorked]--;
   const socket = this[kSocket];
   try {
@@ -415,6 +417,7 @@ function runChunkCallbacks(callbacks, err) {
 }
 
 OutgoingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (callback) {
     this.on("timeout", callback);
   }

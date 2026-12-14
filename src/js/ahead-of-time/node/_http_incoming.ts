@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2ad024c093cf85a072cd3a26462ac960941c051e1358db30b6b96f853c8eec03.
+// Written against that file with the SHA-256 eb95ffe877dc96d262d459740c7852c6a7ec7abef586937ad438ee563d1c4af6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -8,6 +8,7 @@
 // instances directly from its native handle (the `kMadeOverHandle` constructor form).
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_incoming.js
 const Readable = require("internal/streams/readable");
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const { Stream } = require("internal/streams/legacy");
 // callback-style stream.finished (returns a cleanup function)
 const finished = require("internal/streams/end-of-stream");
@@ -581,6 +582,7 @@ IncomingMessage.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (callback) this.on("timeout", callback);
   this.socket?.setTimeout!(msecs);
   return this;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fe6499dbc501c296c7e0133af193ed2b4fd3118a1a973be82ed9aa9e9610bb7a.
+// Written against that file with the SHA-256 b07ed0cb7f713f0b55ae568a408c9c6bc30364a157fc8d0b499cd9ae5ce24ea2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -490,6 +490,7 @@ OutgoingMessage.prototype._renderHeaders = function _renderHeaders(this: $Node.O
 };
 
 OutgoingMessage.prototype.cork = function cork(this: $Node.OutgoingMessage) {
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   this[kCorked]++;
   if (this[kSocket]) {
     this[kSocket].cork();
@@ -497,6 +498,7 @@ OutgoingMessage.prototype.cork = function cork(this: $Node.OutgoingMessage) {
 };
 
 OutgoingMessage.prototype.uncork = function uncork(this: $Node.OutgoingMessage) {
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   this[kCorked]--;
   const socket = this[kSocket];
   try {
@@ -574,6 +576,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
+  if (USES_THREADS) checkOwner(this, "An HTTP message");
   if (callback) {
     this.on("timeout", callback);
   }

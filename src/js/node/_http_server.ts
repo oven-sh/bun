@@ -652,11 +652,16 @@ function onRequestTimeout(socket) {
   refuseRequest(socket, $ERR_HTTP_REQUEST_TIMEOUT("Request timeout"));
 }
 
+// The thread that listened here before can have accepted it.
+function isOfThisThread(socket) {
+  return !USES_THREADS || !require("internal/threads").isOfAnotherThread(socket, socket.$owningThread);
+}
+
 Server.prototype.ref = function () {
   if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
-  if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
+  if (this._unref && handedOff) for (const socket of handedOff) if (isOfThisThread(socket)) socket.ref();
   this._unref = false;
   this[serverSymbol]?.ref?.();
   return this;
@@ -667,7 +672,7 @@ Server.prototype.unref = function () {
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];
-  if (handedOff) for (const socket of handedOff) socket.unref();
+  if (handedOff) for (const socket of handedOff) if (isOfThisThread(socket)) socket.unref();
   return this;
 };
 
@@ -4137,6 +4142,7 @@ const kFramingFrozenChunked = Symbol("kFramingFrozenChunked");
 // length there, so that call must not freeze the framing.
 const kImplicitHeaderFromEnd = Symbol("kImplicitHeaderFromEnd");
 ServerResponse.prototype.writeHead = function (statusCode, statusMessage, headers) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   return writeHead(this, statusCode, statusMessage, headers, true);
 };
 

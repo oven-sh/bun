@@ -1015,6 +1015,7 @@ class Http2ServerResponse extends Stream {
     // error (nghttp2 STREAM_CLOSED).
     if (state.closed || this.stream.destroyed || this.stream.closed) return this;
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
+    if (USES_THREADS) require("internal/threads").checkOwner(this[kStream], "A stream");
 
     if (typeof statusMessage === "string") statusMessageWarn();
 
@@ -1129,6 +1130,7 @@ class Http2ServerResponse extends Stream {
       return this;
     }
 
+    if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
     if (chunk !== null && chunk !== undefined) this.write(chunk, encoding);
 
     state.headRequest = stream.headRequest;
@@ -2509,6 +2511,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       throw $ERR_HTTP2_TRAILERS_ALREADY_SENT();
     }
     assertSession(session);
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
 
     if ((this[bunHTTP2StreamStatus] & StreamState.WantTrailer) === 0) {
       throw $ERR_HTTP2_TRAILERS_NOT_READY();
@@ -2646,8 +2649,8 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     );
   }
   close(code?, callback?) {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
+      if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
       const session = this[bunHTTP2Session];
       assertSession(session);
       if (code === undefined) code = 0;
@@ -3405,6 +3408,7 @@ class ServerHttp2Stream extends Http2Stream {
     if (typeof callback !== "function") {
       throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
     }
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     // RFC 9113 §8.4: a pushed (even-id) stream cannot itself initiate a push.
     if ((this.id & 1) === 0) {
       const err = new Error("A push stream cannot initiate another push stream.");
@@ -3519,6 +3523,7 @@ class ServerHttp2Stream extends Http2Stream {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
     if (this.headersSent) throw $ERR_HTTP2_HEADERS_SENT();
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
 
     if ($isArray(headers)) {
       // node rejects the raw-array form here (only respond() accepts it) - same
@@ -3582,6 +3587,7 @@ class ServerHttp2Stream extends Http2Stream {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
     if (this.headersSent) throw $ERR_HTTP2_HEADERS_SENT();
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
 
     if ($isArray(headers)) {
       // node rejects the raw-array form here (only respond() accepts it) - same
@@ -3649,6 +3655,7 @@ class ServerHttp2Stream extends Http2Stream {
     if (this.headersSent) {
       throw $ERR_HTTP2_HEADERS_AFTER_RESPOND();
     }
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (this[kTimeout]) this[kTimeout].refresh();
 
     if (headers == undefined) {
@@ -3704,6 +3711,7 @@ class ServerHttp2Stream extends Http2Stream {
       throw $ERR_HTTP2_TRAILERS_ALREADY_SENT();
     }
     if (options !== null) assertIsObject(options, "options");
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (this[kTimeout]) this[kTimeout].refresh();
 
     // Raw (flat [name, value, ...] array) headers form: the pairs are encoded
@@ -4817,8 +4825,8 @@ class ServerHttp2Session extends Http2Session {
   // Gracefully closes the Http2Session, allowing any existing streams to complete on their own and preventing new Http2Stream instances from being created. Once closed, http2session.destroy() might be called if there are no open Http2Stream instances.
   // If specified, the callback function is registered as a handler for the 'close' event.
   close(callback?: (...args: any[]) => void) {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     if (this.#closed || this.destroyed) return;
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     this.#closed = true;
     this.#closeCalled = true;
 
@@ -4847,7 +4855,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   destroy(error: Error | number | undefined = NGHTTP2_NO_ERROR, code?: number) {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
+    if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "An HTTP/2 session")) return;
     this.#finishClosingStreams();
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
@@ -5927,8 +5935,8 @@ class ClientHttp2Session extends Http2Session {
   // Gracefully closes the Http2Session, allowing any existing streams to complete on their own and preventing new Http2Stream instances from being created. Once closed, http2session.destroy() might be called if there are no open Http2Stream instances.
   // If specified, the callback function is registered as a handler for the 'close' event.
   close(callback?: (...args: any[]) => void) {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     if (this.#closed || this.destroyed) return;
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     this.#closed = true;
     this.#closeCalled = true;
 
@@ -6007,7 +6015,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   destroy(error?: Error | number | null, code?: number) {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
+    if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "An HTTP/2 session")) return;
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
     if (this.#destroying) {

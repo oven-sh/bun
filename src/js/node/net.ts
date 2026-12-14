@@ -2446,7 +2446,7 @@ Object.defineProperty(Socket.prototype, "readyState", {
 });
 
 Socket.prototype.ref = function ref() {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "A socket")) return this;
   this[kUserUnrefed] = false;
   // An explicit ref() supersedes the hold a pause dropped on the user's behalf;
   // unrefAfterDrain must not give it up again.
@@ -2483,7 +2483,7 @@ Object.defineProperty(Socket.prototype, "remoteFamily", {
 });
 
 Socket.prototype.resetAndDestroy = function resetAndDestroy() {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "A socket")) return this;
   if (this._handle) {
     if (this.connecting) {
       this.once("connect", () => this._reset());
@@ -2503,7 +2503,7 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDelayMsecs = 0) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "A socket")) return this;
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2527,7 +2527,7 @@ Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDel
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(enable = true) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "A socket")) return this;
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 
@@ -2556,6 +2556,7 @@ Socket.prototype.setTypeOfService = function setTypeOfService(tos) {
     throw $ERR_INVALID_ARG_TYPE("tos", "number", tos);
   }
   validateInt32(tos, "tos", 0, 255);
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "A socket")) return this;
 
   if (!this._handle || !this._handle.setTypeOfService) {
     this[kSetTOS] = tos;
@@ -2598,6 +2599,7 @@ function onStreamTimeout(stream) {
 Socket.prototype.setTimeout = {
   setTimeout(msecs, callback) {
     if (this.destroyed) return this;
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
 
     this.timeout = msecs;
 
@@ -2629,7 +2631,7 @@ Socket.prototype._unrefTimer = function _unrefTimer() {
 };
 
 Socket.prototype.unref = function unref() {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "A socket")) return this;
   this[kUserUnrefed] = true;
   const socket = this._handle;
   if (!socket) {

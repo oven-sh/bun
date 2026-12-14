@@ -1,9 +1,10 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9e089a3de7e4913e685358ef8771de0b43cc18f82a03f726fc460268259be795.
+// Written against that file with the SHA-256 7aa534642418e131334494eb1cc9667eba1176a1826a1addacd2c001a98e6afb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
 const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
+const isLeftByOwner = USES_THREADS ? require("internal/threads").isLeftByOwner : (undefined as never);
 const net = require("node:net");
 const Duplex = require("internal/streams/duplex");
 const EventEmitter = require("node:events");
@@ -977,7 +978,7 @@ TLSSocket.prototype.renegotiate = function renegotiate(
 };
 
 TLSSocket.prototype.disableRenegotiation = function disableRenegotiation(this: $Node.TLSSocket) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return;
   this[krenegotiationDisabled] = true;
   // disable renegotiation on the socket
   return this._handle?.disableRenegotiation?.();
@@ -1032,7 +1033,7 @@ TLSSocket.prototype.enableTrace = function enableTrace(this: $Node.TLSSocket) {
 };
 
 TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket, name: string) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return;
   validateString(name, "name");
   if (this.isServer) {
     throw $ERR_TLS_SNI_FROM_SERVER();
@@ -1043,7 +1044,7 @@ TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket
 };
 
 TLSSocket.prototype.setSession = function setSession(this: $Node.TLSSocket, session: string | Uint8Array) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return;
   this[ksession] = session;
   if (typeof session === "string") session = Buffer.from(session, "latin1");
   return this._handle?.setSession?.(session);

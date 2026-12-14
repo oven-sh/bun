@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0515ed075b15ef3c120e79e85705b615e7dec0895495016ad41a4b3dcf10f3b7.
+// Written against that file with the SHA-256 a7221d2892f227dac00e3102f340de2e9e90fc234a3dc1280bb3aa3e5d66d8ea.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -25,6 +25,8 @@
 
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 const Duplex = require("internal/streams/duplex");
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const isLeftByOwner = USES_THREADS ? require("internal/threads").isLeftByOwner : (undefined as never);
 const { isUint8Array } = require("node:util/types");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const EventEmitter = require("node:events");
@@ -2401,7 +2403,7 @@ function startReadingNT(self) {
 }
 
 Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS) checkOwner(this, "A socket");
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -2861,7 +2863,7 @@ Object.defineProperty(Socket.prototype, "readyState", {
 });
 
 Socket.prototype.ref = function ref(this: $Node.Socket) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return this;
   this[kUserUnrefed] = false;
   // An explicit ref() supersedes the hold a pause dropped on the user's behalf;
   // unrefAfterDrain must not give it up again.
@@ -2898,7 +2900,7 @@ Object.defineProperty(Socket.prototype, "remoteFamily", {
 });
 
 Socket.prototype.resetAndDestroy = function resetAndDestroy(this: $Node.Socket) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return this;
   if (this._handle) {
     if (this.connecting) {
       this.once("connect", () => this._reset());
@@ -2918,7 +2920,7 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(this: $Node.Socket, enable = false, initialDelayMsecs = 0) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return this;
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2942,7 +2944,7 @@ Socket.prototype.setKeepAlive = function setKeepAlive(this: $Node.Socket, enable
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(this: $Node.Socket, enable = true) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return this;
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 
@@ -2971,6 +2973,7 @@ Socket.prototype.setTypeOfService = function setTypeOfService(this: $Node.Socket
     throw $ERR_INVALID_ARG_TYPE("tos", "number", tos);
   }
   validateInt32(tos, "tos", 0, 255);
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return this;
 
   if (!this._handle || !this._handle.setTypeOfService) {
     this[kSetTOS] = tos;
@@ -3013,6 +3016,7 @@ function onStreamTimeout(stream) {
 Socket.prototype.setTimeout = {
   setTimeout(this: $Node.Socket, msecs: number, callback?: () => void) {
     if (this.destroyed) return this;
+    if (USES_THREADS) checkOwner(this, "A socket");
 
     this.timeout = msecs;
 
@@ -3044,7 +3048,7 @@ Socket.prototype._unrefTimer = function _unrefTimer(this: $Node.Socket) {
 };
 
 Socket.prototype.unref = function unref(this: $Node.Socket) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && isLeftByOwner(this, "A socket")) return this;
   this[kUserUnrefed] = true;
   const socket = this._handle;
   if (!socket) {
@@ -3856,21 +3860,21 @@ Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure
 };
 
 Server.prototype.ref = function ref(this: $Node.NetServer) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
+  if (USES_THREADS) checkOwner(this._handle, "A listening socket");
   this._unref = false;
   this._handle?.ref();
   return this;
 };
 
 Server.prototype.unref = function unref(this: $Node.NetServer) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
+  if (USES_THREADS) checkOwner(this._handle, "A listening socket");
   this._unref = true;
   this._handle?.unref();
   return this;
 };
 
 Server.prototype.close = function close(this: $Node.NetServer, callback?: (err?: Error) => void) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
+  if (USES_THREADS) checkOwner(this._handle, "A listening socket");
   this[kClusterListeningId] = (this[kClusterListeningId] || 0) + 1;
   if (typeof callback === "function") {
     if (!this._handle) {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6ebfe58394902440c37789c9e12a6fd5422ee7f0abe5a0c159e68cc69e3df7b6.
+// Written against that file with the SHA-256 0cee9f141a6964871cf59f46645c4c350c4abf09fa2bd7331e9057ec74fe9094.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -24,6 +24,7 @@ const { validateAbortSignal, validateObject } = require("internal/validators");
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const isLeftByOwner = USES_THREADS ? require("internal/threads").isLeftByOwner : (undefined as never);
 const { StringDecoder } = require("node:string_decoder");
 const from = require("internal/streams/from");
 const { SafeSet } = require("internal/primordials");
@@ -1486,7 +1487,9 @@ const removingAllMethod = (Readable.prototype.removeAllListeners = function (
   this: $Node.Readable,
   ev?: $Node.EventName,
 ) {
-  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable")) checkOwner(this, "A stream");
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable")) {
+    if (isLeftByOwner(this, "A stream")) return this;
+  }
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {

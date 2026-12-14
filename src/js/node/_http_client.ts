@@ -528,10 +528,10 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader() {
 };
 
 ClientRequest.prototype.abort = function abort() {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.aborted) {
     return;
   }
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "An HTTP message")) return;
   this.aborted = true;
   process.nextTick(emitAbortNT, this);
   this.destroy();
@@ -1161,6 +1161,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(msecs, callback) {
   if (this._ended) {
     return this;
   }
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
 
   listenSocketTimeout(this);
   msecs = getTimerDuration(msecs, "msecs");

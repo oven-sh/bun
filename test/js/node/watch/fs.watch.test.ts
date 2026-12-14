@@ -1451,6 +1451,65 @@ describe("fs.watch", () => {
       expect(events).toEqual(expected);
     },
   );
+
+  /** The names that a watcher reports ahead of `last`. */
+  async function namesReported(
+    watched: string,
+    recursive: boolean,
+    last: string,
+    act: (watcher: fs.FSWatcher) => unknown,
+  ) {
+    const names: string[] = [];
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const watcher = fs.watch(watched, { recursive }, (_type, name) => (name === last ? resolve() : names.push(name!)));
+    watcher.on("error", reject);
+    try {
+      await Promise.race([promise, act(watcher)]);
+      await promise;
+    } finally {
+      watcher.close();
+    }
+    return names;
+  }
+  const reports = (watcher: fs.FSWatcher, wanted: string) =>
+    new Promise<void>(resolve => watcher.on("change", (_type, name) => name === wanted && resolve()));
+
+  test.concurrent.skipIf(!isLinux)("recursive watch reports a renamed directory once", async () => {
+    using dir = tempDir("fs-watch-renamed", { a: { f: "" } });
+    const at = (name: string) => path.join(String(dir), name);
+    // It shares the watch of the directory, and has nothing else to tell it.
+    const inner = namesReported(at("a"), false, "last", () => {});
+    const outer = namesReported(at(""), true, "b/last", async watcher => {
+      fs.renameSync(at("a"), at("b"));
+      await reports(watcher, "b/f");
+      fs.mkdirSync(at("b/last"));
+    });
+    expect(await Promise.all([outer, inner])).toEqual([["a", "b", "b/f"], ["a"]]);
+  });
+
+  test.concurrent.skipIf(!isLinux)("recursive watch reports a directory that leaves and is back at once", async () => {
+    using dir = tempDir("fs-watch-back", { watched: { a: { f: "" } } });
+    const at = (name: string) => path.join(String(dir), name);
+    const names = await namesReported(at("watched"), true, "last", () => {
+      fs.renameSync(at("watched/a"), at("a"));
+      fs.renameSync(at("a"), at("watched/a"));
+      fs.mkdirSync(at("watched/last"));
+    });
+    // Events of one name are folded into one if they come within a millisecond.
+    expect(names.join()).toMatch(/^a,(a\/f,a|(a,)+a\/f)$/);
+  });
+
+  test.concurrent.skipIf(!isLinux)("recursive watch reports a removal right after a rename", async () => {
+    using dir = tempDir("fs-watch-removed", { a: { f: "" } });
+    const at = (name: string) => path.join(String(dir), name);
+    const names = await namesReported(at(""), true, "last", async watcher => {
+      fs.renameSync(at("a"), at("b"));
+      await reports(watcher, "b/f");
+      fs.unlinkSync(at("b/f"));
+      fs.mkdirSync(at("last"));
+    });
+    expect(names).toEqual(["a", "b", "b/f", "b/f"]);
+  });
 });
 
 describe("fs.promises.watch", () => {

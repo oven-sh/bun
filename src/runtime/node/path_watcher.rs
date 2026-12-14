@@ -181,6 +181,10 @@ pub(crate) struct PathWatcher {
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     descriptors: Vec<i32>,
+
+    /// The wd of the directory whose `IN_MOVED_TO` was the last event, if every handler got it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    arrived: Option<i32>,
 }
 
 // SAFETY: a handler is an `FSWatcher`, which detaches under the manager's lock before it is freed.
@@ -226,15 +230,24 @@ impl ChangeEvent {
 impl PathWatcher {
     /// `rel_path` is borrowed — each event gets its own copy.
     /// `&self`: per-handler state is `Cell`-based, so the emit paths never
-    /// need an exclusive `PathWatcher` borrow.
-    pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
+    /// need an exclusive `PathWatcher` borrow. Returns whether every handler got the event.
+    pub(super) fn emit(
+        &self,
+        event_type: WatchEventKind,
+        rel_path: &[u8],
+        kind: WatchItemKind,
+    ) -> bool {
         let timestamp = bun_core::time::milli_timestamp();
         let h = hash(rel_path);
+        let mut all = true;
         for (&ctx, ev) in self.handlers.iter() {
             if ev.should_emit(h, timestamp, event_type) {
                 FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
+            } else {
+                all = false;
             }
         }
+        all
     }
 
     /// Like [`emit`](Self::emit), but without per-handler duplicate suppression.
@@ -401,6 +414,8 @@ pub(crate) fn watch(
         handlers,
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         descriptors: Vec::new(),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        arrived: None,
     });
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -702,21 +717,23 @@ impl Linux {
         Ok(rc)
     }
 
-    /// Watch one directory below the root of a recursive watch.
+    /// Watch one directory below the root of a recursive watch. `None` if it is gone.
     fn add_one(
         &mut self,
         id: WatcherId,
         wds: &mut Vec<i32>,
         abs_path: &ZStr,
         subpath: &[u8],
-    ) -> sys::Result<()> {
+    ) -> sys::Result<Option<i32>> {
         match self.mark(abs_path, WatchItemKind::Directory) {
-            Ok(wd) => self.own(id, wds, wd, subpath),
+            Ok(wd) => {
+                self.own(id, wds, wd, subpath);
+                Ok(Some(wd))
+            }
             // ENOENT/ENOTDIR during a recursive walk just means we raced; skip.
-            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) => {}
-            Err(err) => return Err(err),
+            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) => Ok(None),
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     fn own(&mut self, id: WatcherId, wds: &mut Vec<i32>, wd: i32, subpath: &[u8]) {
@@ -839,8 +856,9 @@ impl Linux {
                 // events (wd == -1 matches no watch). Every watcher on this fd
                 // is affected — notify all, like node on Windows does.
                 if ev.mask & IN::Q_OVERFLOW != 0 {
-                    for (i, slot) in watchers.slots.iter().enumerate() {
+                    for (i, slot) in watchers.slots.iter_mut().enumerate() {
                         let Some(w) = slot else { continue };
+                        w.arrived = None;
                         w.emit_overflow();
                         let _ = handle_oom(touched.get_or_put(WatcherId(i as u32)));
                     }
@@ -916,6 +934,17 @@ impl Linux {
                         (o.watcher, o.subpath.as_bytes())
                     };
                     let watcher = &mut watchers[id];
+
+                    // The end of the rename that was just reported: another one starts with IN_MOVED_FROM.
+                    if watcher.arrived.take() == Some(wd) && ev.mask & IN::MOVE_SELF != 0 {
+                        // A change of the last entry of the walk must not pass for its duplicate.
+                        for last in watcher.handlers.values() {
+                            last.timestamp.set(0);
+                        }
+                        oi += 1;
+                        continue;
+                    }
+
                     let watcher_path = watcher.path.as_bytes();
 
                     // Build the path relative to this owner's root.
@@ -947,7 +976,7 @@ impl Linux {
                     } else {
                         WatchItemKind::File
                     };
-                    watcher.emit(event_type, rel, kind);
+                    let reported = watcher.emit(event_type, rel, kind);
                     let _ = handle_oom(touched.get_or_put(id));
 
                     // Recursive: a new directory appeared under this owner's tree —
@@ -964,9 +993,12 @@ impl Linux {
                         // Borrowck: `rel` may borrow `wd_map`, which `add_one` mutates.
                         let rel_owned: Box<[u8]> = Box::from(rel);
                         // These may rehash `wd_map`; `owners` is re-fetched next iteration.
-                        let mut add_err = plat
-                            .add_one(id, &mut watcher.descriptors, child_abs, &rel_owned)
-                            .err();
+                        let added =
+                            plat.add_one(id, &mut watcher.descriptors, child_abs, &rel_owned);
+                        if reported && ev.mask & IN::MOVED_TO != 0 {
+                            watcher.arrived = added.as_ref().ok().copied().flatten();
+                        }
+                        let mut add_err = added.err();
                         // Entries created inside the new directory before our watch
                         // attached never get their own IN_CREATE on this fd. Walk the
                         // subtree: watch nested directories and synthesize a "rename"

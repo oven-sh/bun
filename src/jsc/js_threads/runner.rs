@@ -612,7 +612,7 @@ pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
 // HOST_EXPORT(Bun__JSThreads__stateOfEventLoop, c)
 pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
     // Every switch asks this, and none sets the thread-locals of an `ASTMemoryAllocator` aside.
-    debug_assert!(bun_ast::stmt::data::Store::memory_allocator().is_null());
+    debug_assert!(!bun_ast::ast_memory_allocator::has_node_arena());
     let event_loop = vm.event_loop();
     let (polls, refs) = (vm.uws_loop().poll_count(), vm.uws_loop().active_count());
     let tasks = event_loop.queued_task_count()

@@ -46,17 +46,16 @@ pub enum AbortCause {
 type AbortFn = unsafe fn(handle: *mut AbortHandle, cause: AbortCause);
 
 pub struct ScriptExecutionContext {
-    id: JsCell<ContextId>,
-    /// Armed handles, oldest first.
-    head: JsCell<*mut AbortHandle>,
-    tail: JsCell<*mut AbortHandle>,
+    id: Cell<ContextId>,
+    /// The newest armed handle.
+    tail: Cell<*mut AbortHandle>,
     /// A graph's context after [`stop`](Self::stop): what is armed from then
     /// on (script of the disposed graph still running) is stopped at once.
-    stopped: JsCell<bool>,
+    stopped: Cell<bool>,
     /// The client sockets script of a graph's context opened (`Bun.connect`,
     /// WebSocket, SQL, Valkey). A VM's own contexts use `RareData`'s.
     socket_groups: core::cell::OnceCell<Box<crate::rare_data::SocketGroups>>,
-    stop_again_queued: JsCell<bool>,
+    stop_again_queued: Cell<bool>,
     /// A graph's context: what owns this one.
     dom_context: WeakDomContext,
     /// A graph's context: its [`ScriptTimer`]s that have not been freed. A VM's own contexts walk the timer heap.
@@ -133,12 +132,11 @@ impl Drop for ScriptTimer {
 impl ScriptExecutionContext {
     fn new() -> Self {
         Self {
-            id: JsCell::new(ContextId::default()),
-            head: JsCell::new(ptr::null_mut()),
-            tail: JsCell::new(ptr::null_mut()),
-            stopped: JsCell::new(false),
+            id: Cell::new(ContextId::default()),
+            tail: Cell::new(ptr::null_mut()),
+            stopped: Cell::new(false),
             socket_groups: core::cell::OnceCell::new(),
-            stop_again_queued: JsCell::new(false),
+            stop_again_queued: Cell::new(false),
             dom_context: WeakDomContext::default(),
             timers: JsCell::new(Default::default()),
         }
@@ -146,7 +144,7 @@ impl ScriptExecutionContext {
 
     #[inline]
     pub fn id(&self) -> ContextId {
-        *self.id.get()
+        self.id.get()
     }
 
     /// `VirtualMachine::root_context`: it owns the native work of every global the VM makes.
@@ -185,7 +183,7 @@ impl ScriptExecutionContext {
 
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        *self.stopped.get()
+        self.stopped.get()
     }
 
     /// A graph's context stops for good (JS thread): one stop-phase sweep over
@@ -225,18 +223,18 @@ impl ScriptExecutionContext {
 
     /// [`stop_handles`](Self::stop_handles), but for those of the other Threads of the VM.
     pub(crate) fn stop_handles_of_thread(&self) {
-        let mut next = *self.tail.get();
+        let mut next = self.tail.get();
         // SAFETY: a linked handle is alive. Stopping one can unlink any other, so the walk starts over.
         unsafe {
             while let Some(handle) = next.as_ref() {
                 if handle.seat.get() != SeatId::current() {
-                    next = *handle.prev.get();
+                    next = handle.prev.get();
                     continue;
                 }
                 self.unlink(handle);
                 handle.context_stopped.set(true);
                 (handle.on_abort)(next, AbortCause::ContextStopped(StopReason::Disposed));
-                next = *self.tail.get();
+                next = self.tail.get();
             }
         }
     }
@@ -277,29 +275,24 @@ impl ScriptExecutionContext {
     /// # Safety
     /// `node` is a live, unlinked handle.
     unsafe fn push(&self, node: *mut AbortHandle) {
-        let tail = *self.tail.get();
+        let tail = self.tail.replace(node);
         // SAFETY: fn contract.
         let handle = unsafe { &*node };
         handle.prev.set(tail);
         handle.next.set(ptr::null_mut());
         handle.context.set(ptr::from_ref(self));
         handle.seat.set(SeatId::current());
-        if tail.is_null() {
-            self.head.set(node);
-        } else {
+        if !tail.is_null() {
             // SAFETY: linked ⇒ live (handles unlink, on this thread, before they are freed).
             unsafe { (*tail).next.set(node) };
         }
-        self.tail.set(node);
     }
 
     fn unlink(&self, handle: &AbortHandle) {
-        let (prev, next) = (*handle.prev.get(), *handle.next.get());
+        let (prev, next) = (handle.prev.take(), handle.next.take());
         // SAFETY: neighbours of a linked node are linked, hence live.
         unsafe {
-            if prev.is_null() {
-                self.head.set(next);
-            } else {
+            if !prev.is_null() {
                 (*prev).next.set(next);
             }
             if next.is_null() {
@@ -308,8 +301,6 @@ impl ScriptExecutionContext {
                 (*next).prev.set(prev);
             }
         }
-        handle.prev.set(ptr::null_mut());
-        handle.next.set(ptr::null_mut());
         handle.context.set(ptr::null());
     }
 
@@ -319,7 +310,7 @@ impl ScriptExecutionContext {
     pub fn stop_handles(&self, reason: StopReason) -> SweepResult {
         let mut result = SweepResult::Idle;
         loop {
-            let newest = *self.tail.get();
+            let newest = self.tail.get();
             if newest.is_null() {
                 return result;
             }
@@ -342,10 +333,10 @@ impl ScriptExecutionContext {
 ///
 /// Address-stable while armed: embed it in a heap-allocated owner.
 pub struct AbortHandle {
-    prev: JsCell<*mut AbortHandle>,
-    next: JsCell<*mut AbortHandle>,
+    prev: Cell<*mut AbortHandle>,
+    next: Cell<*mut AbortHandle>,
     /// The context this is linked into; null while disarmed.
-    context: JsCell<*const ScriptExecutionContext>,
+    context: Cell<*const ScriptExecutionContext>,
     on_abort: AbortFn,
     signal: JsCell<Option<AbortSignalRef>>,
     /// The followers of `signal` that this is linked into, or null.
@@ -430,9 +421,9 @@ impl<O> core::ops::Deref for AbortHandleOf<O> {
 impl AbortHandle {
     pub const fn for_owner<O: AbortHandleOwner>() -> AbortHandleOf<O> {
         let handle = Self {
-            prev: JsCell::new(ptr::null_mut()),
-            next: JsCell::new(ptr::null_mut()),
-            context: JsCell::new(ptr::null()),
+            prev: Cell::new(ptr::null_mut()),
+            next: Cell::new(ptr::null_mut()),
+            context: Cell::new(ptr::null()),
             on_abort: Self::owner_aborted::<O>,
             signal: JsCell::new(None),
             followers: Cell::new(ptr::null()),

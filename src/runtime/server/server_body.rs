@@ -629,7 +629,7 @@ impl ServePlugins {
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
-        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
+        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get() {
             let mut iter = config_plugins.array_iterator(global)?;
             while let Some(config_plugin) = iter.next()? {
                 plugin_js_array.push(global, config_plugin)?;

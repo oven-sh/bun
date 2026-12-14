@@ -12,6 +12,7 @@ const names = [
   "JSON.stringify of objects",
   "JSON.stringify of arrays",
   "the keys are a snapshot",
+  "the integer keys are a snapshot",
   "Object.assign loses no property",
   "a store through a proxy races a deletion",
   "traps come and go, and proxies are revoked",

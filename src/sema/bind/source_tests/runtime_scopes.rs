@@ -145,8 +145,22 @@ fn legacy_decorators_of_members_run_behind_class_declaration() {
         for nth in 0..5 {
             assert_eq!(s.binding("C", nth), around_class, "{nth}");
         }
+    });
+}
+
+#[test]
+fn body_of_class_that_legacy_decorators_store_reads_binding_around_class() {
+    let decorated_parameter = "declare const d: any; class C { constructor(@d q) {} n() { C; } }";
+    for (text, nth) in [(DECORATED_MEMBERS, 5), (decorated_parameter, 0)] {
+        analyzed_with_legacy_decorators(text, |s| {
+            assert!(s.bound.inner_class_symbol(s.class("C")).is_none());
+            assert_eq!(s.binding("C", nth), Symbol(s.class_symbol("C")));
+        });
+    }
+    let decorated_member = "declare const d: any; class C { @d m(@d p) {} n() { C; } }";
+    analyzed_with_legacy_decorators(decorated_member, |s| {
         let inner = s.bound.inner_class_symbol(s.class("C"));
-        assert_eq!(s.binding("C", 5), Symbol(inner));
+        assert_eq!(s.binding("C", 0), Symbol(inner));
     });
 }
 

@@ -1,8 +1,11 @@
 use bun_sema::bind::decorator_metadata::{
-    is_field_moved_by_legacy_decorators, is_legacy_decorated_member,
+    is_class_stored_by_legacy_decorators, is_field_moved_by_legacy_decorators,
+    is_legacy_decorated_member,
 };
+use bun_sema::bind::{Binding, Bound, Decl, ScopeId};
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    self, ClassId, ClassSide, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
+    self, ClassId, ClassSide, ExprKind, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
 };
 use smallvec::SmallVec;
 
@@ -10,8 +13,8 @@ use crate::builtins::id::BuiltinId;
 use crate::ir::{TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::class::{
-    ClassElement, ClassEvaluation, ClassPlan, FieldValue, decorators_of, find_member_value,
-    has_decorators,
+    ClassElement, ClassEvaluation, ClassPlan, ClassTransform, FieldValue, decorators_of,
+    find_member_value, has_decorators,
 };
 
 type DecoratorList = SmallVec<[ValueId; 8]>;
@@ -49,6 +52,62 @@ pub(in crate::lower) fn has_legacy_decorators(hir: &hir::File<'_>, class: ClassI
     let mut members = hir[class].members.iter();
     has_decorators(hir, hir[class].modifiers)
         || members.any(|member| is_legacy_decorated_member(hir, member))
+}
+
+/// The transpiler writes `let C; C = class { static { C = this; } .. }` for a class that its decorators store when a
+/// static initializer names the class, or when a text given to `eval` in the class can. The binding is then undefined
+/// from the declaration on, and the class as it is written while the static initializers run.
+pub(in crate::lower) fn is_stored_ahead_of_static_initializers(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    plan: &ClassPlan,
+    class: ClassId,
+) -> bool {
+    let is_stored = plan.transform == ClassTransform::Legacy
+        && hir[class].name.is_some()
+        && is_class_stored_by_legacy_decorators(hir, class);
+    if !is_stored {
+        return false;
+    }
+    let mut pending = Vec::new();
+    for element in &plan.static_elements {
+        let member = match *element {
+            ClassElement::StaticBlock(member)
+            | ClassElement::Field { member, .. }
+            | ClassElement::AccessorStorage { member, .. } => hir[member],
+            ClassElement::Brand
+            | ClassElement::ParameterPropertyField(_)
+            | ClassElement::AssignedField { .. }
+            | ClassElement::RunInitializers { .. } => continue,
+        };
+        pending.extend(member.init.some().map(TreeNode::Expr));
+        pending.extend(member.func.some().map(TreeNode::Function));
+    }
+    if pending.is_empty() {
+        return false;
+    }
+    let class_scope = bound.class_scope[class.idx()];
+    let is_in_class = |mut scope: ScopeId| {
+        while scope != class_scope && scope.is_some() {
+            scope = bound.scopes[scope.idx()].parent;
+        }
+        scope.is_some()
+    };
+    let mut evals = bound.runtime.eval_scopes().iter();
+    if evals.any(|(_, eval)| is_in_class(eval.scope)) {
+        return true;
+    }
+    let name = Binding::Symbol(bound.declared_symbol(Decl::Class(class)));
+    while let Some(node) = pending.pop() {
+        if let TreeNode::Expr(expression) = node
+            && matches!(hir[expression].kind, ExprKind::Ident(_))
+            && bound.binding(expression) == name
+        {
+            return true;
+        }
+        push_children(hir, node, &mut pending);
+    }
+    false
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {

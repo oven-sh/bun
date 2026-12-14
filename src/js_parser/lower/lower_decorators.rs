@@ -135,7 +135,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// recordUsage + E.Identifier in one call.
     #[inline]
-    fn use_ref(&mut self, ref_: Ref, l: bun_ast::Loc) -> Expr {
+    pub(crate) fn use_ref(&mut self, ref_: Ref, l: bun_ast::Loc) -> Expr {
         self.record_usage(ref_);
         self.new_expr(
             E::Identifier {
@@ -182,7 +182,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// `static { a; b; }`
-    fn make_static_block(&mut self, exprs: &[Expr], l: bun_ast::Loc) -> Property {
+    pub(crate) fn make_static_block(&mut self, exprs: &[Expr], l: bun_ast::Loc) -> Property {
         let stmts = self.effect_stmts(exprs, l);
         let stmts_list = bun_alloc::AstVec::<Stmt>::from_arena_slice(stmts.into_bump_slice_mut());
         let sb = self.arena.alloc(G::ClassStaticBlock {

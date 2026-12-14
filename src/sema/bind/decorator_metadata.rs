@@ -183,6 +183,15 @@ pub fn is_legacy_decorated_member(hir: &File<'_>, member: MemberId) -> bool {
         && (has_decorators(hir, hir[member].modifiers) || has_parameter_decorator(hir, member))
 }
 
+/// The decorators of a class with "experimentalDecorators", and those of the parameters of its constructor, store what
+/// they return to the binding of the class. The body of a class declaration reads its name from that binding: the
+/// transpiler writes `let C = class {..}` for the declaration, which has no binding of its own.
+pub fn is_class_stored_by_legacy_decorators(hir: &File<'_>, class: ClassId) -> bool {
+    let constructor = find_runtime_constructor(hir, class);
+    has_decorators(hir, hir[class].modifiers)
+        || constructor.is_some_and(|member| has_parameter_decorator(hir, member))
+}
+
 pub fn is_field_moved_by_legacy_decorators(hir: &File<'_>, member: MemberId) -> bool {
     let node = hir[member];
     node.kind == MemberKind::Property

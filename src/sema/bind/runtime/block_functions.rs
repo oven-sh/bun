@@ -7,6 +7,7 @@ use super::declarations::{Declarations, append_symbol, is_var_scope};
 use super::lookup::COMMONJS_VARIABLES;
 use super::{AnnexBFunction, BindingKind};
 use crate::atom::known;
+use crate::bind::decorator_metadata::is_class_stored_by_legacy_decorators;
 use crate::bind::{
     BoundBuilder, ClassOwner, Decl, FnOwner, ScopeId, ScopeKind, SymFlags, SymbolId,
 };
@@ -182,7 +183,13 @@ impl Declarations<'_, '_> {
                 continue;
             }
             let id = ClassId(index as u32);
+            let has_legacy_decorators = hir.has_typescript_semantics() && hir.legacy_decorators;
             let inner = match self.bound.class_owner[index] {
+                ClassOwner::Stmt(_)
+                    if has_legacy_decorators && is_class_stored_by_legacy_decorators(hir, id) =>
+                {
+                    continue;
+                }
                 ClassOwner::Stmt(_) => {
                     let (decl, kind) = (Decl::Class(id), DeclarationKind::Lexical);
                     let (flags, declaration) = (SymFlags::CLASS, Declaration { decl, kind });
@@ -197,7 +204,6 @@ impl Declarations<'_, '_> {
             };
             let declarations = &mut self.bound.runtime.declarations;
             declarations.inner_class_symbols.push((id, inner));
-            let has_legacy_decorators = hir.has_typescript_semantics() && hir.legacy_decorators;
             let is_decorator =
                 |modifier: ModifierId| matches!(hir[modifier].kind, ModifierKind::Decorator(_));
             if has_legacy_decorators || !class.modifiers.iter().any(is_decorator) {

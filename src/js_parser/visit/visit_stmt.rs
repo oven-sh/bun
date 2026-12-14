@@ -899,14 +899,41 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // (variable declarations) before the class statement.
                         let class_stmts = p.lower_class(js_ast::StmtOrExpr::Stmt(s2_copy));
 
-                        // Find the s_class statement in the returned list
-                        let mut class_stmt_idx: usize = 0;
-                        for (idx, cs) in class_stmts.iter().enumerate() {
-                            if matches!(cs.data, StmtData::SClass(_)) {
-                                class_stmt_idx = idx;
-                                break;
+                        let class_stmt_idx = class_stmts
+                            .iter()
+                            .position(|cs| matches!(cs.data, StmtData::SClass(_)));
+                        let Some(class_stmt_idx) = class_stmt_idx else {
+                            // `lower_class` declared the class with `let`. An export of
+                            // that binding by name follows the class decorators' store.
+                            stmts.extend_from_slice(class_stmts);
+                            if p.options.features.server_components.wraps_exports() {
+                                let class_name = data.default_name;
+                                data.default_name = p.create_default_name(stmt.loc);
+                                let class = p.use_ref(class_name.ref_, class_name.loc);
+                                data.value = js_ast::StmtOrExpr::Expr(
+                                    p.wrap_value_for_server_component_reference(class, b"default"),
+                                );
+                                stmts.push(*stmt);
+                            } else {
+                                let items =
+                                    core::slice::from_mut(p.arena.alloc(js_ast::ClauseItem {
+                                        alias: js_ast::StoreStr::new(b"default"),
+                                        alias_loc: data.default_name.loc,
+                                        name: data.default_name,
+                                        ..Default::default()
+                                    }));
+                                stmts.push(p.s(
+                                    S::ExportClause {
+                                        items: bun_ast::StoreSlice::new_mut(items),
+                                        is_single_line: false,
+                                    },
+                                    stmt.loc,
+                                ));
                             }
-                        }
+                            restore_dead!();
+                            record_on_exit!();
+                            return Ok(());
+                        };
 
                         // Emit any prefix statements before the export default
                         stmts.extend_from_slice(&class_stmts[0..class_stmt_idx]);

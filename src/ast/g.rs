@@ -71,6 +71,21 @@ pub struct Class {
     /// decorators are lowered: the lowering assigns the decorated class to it.
     /// `Ref::NONE` otherwise, including for TypeScript experimental decorators.
     pub inner_class_ref: Ref,
+    pub names_itself: ClassNamesItself,
+}
+
+/// Where the body of a class declaration with TypeScript experimental
+/// decorators names the class. The lowering of a class decorator makes those
+/// names read what the decorators return, which a `class Foo {}` statement
+/// cannot do: its body has an immutable binding of its own for the name.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClassNamesItself {
+    #[default]
+    Nowhere,
+    /// In no static block and in no initializer of a static field: nothing
+    /// reads the name before the class is assigned to it.
+    InBody,
+    InStaticInitializer,
 }
 
 impl Default for Class {
@@ -87,6 +102,7 @@ impl Default for Class {
             should_lower_standard_decorators: false,
             assigns_fields_in_constructor: false,
             inner_class_ref: Ref::NONE,
+            names_itself: ClassNamesItself::Nowhere,
         }
     }
 }

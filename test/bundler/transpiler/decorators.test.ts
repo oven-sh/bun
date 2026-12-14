@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "node:path";
 import DecoratedClass from "./decorator-export-default-class-fixture";
 import DecoratedAnonClass from "./decorator-export-default-class-fixture-anon";
@@ -1096,6 +1096,280 @@ test("removes decorated declare and abstract fields from a class expression", as
     };"
   `);
   expect(exitCode).toBe(0);
+});
+
+function tagged(value: string) {
+  return (target: any): any =>
+    class extends target {
+      static tag = value;
+    };
+}
+
+namespace Tagged {
+  @tagged("decorated")
+  export class InNamespace {
+    static read() {
+      return (InNamespace as any).tag;
+    }
+  }
+}
+
+@tagged("decorated")
+class MergedWithNamespace {
+  static read() {
+    return (MergedWithNamespace as any).tag + MergedWithNamespace.suffix;
+  }
+}
+namespace MergedWithNamespace {
+  export const suffix = "!";
+}
+
+describe("the name of a class with class decorators, in the body of the class", () => {
+  test("reads the class that the decorator returns", () => {
+    @tagged("decorated")
+    class Foo {
+      field = (Foo as any).tag;
+      arrow = () => (Foo as any).tag;
+      fromConstructor: string;
+      constructor() {
+        this.fromConstructor = (Foo as any).tag;
+      }
+      static fromStatic() {
+        return (Foo as any).tag;
+      }
+      static make() {
+        return new Foo();
+      }
+      fromInstance() {
+        return (Foo as any).tag;
+      }
+    }
+    const foo = Foo.make();
+    expect({
+      fromStatic: Foo.fromStatic(),
+      fromInstance: foo.fromInstance(),
+      fromConstructor: foo.fromConstructor,
+      field: foo.field,
+      arrow: foo.arrow(),
+      isInstance: foo instanceof Foo,
+    }).toEqual({
+      fromStatic: "decorated",
+      fromInstance: "decorated",
+      fromConstructor: "decorated",
+      field: "decorated",
+      arrow: "decorated",
+      isInstance: true,
+    });
+  });
+
+  test("in a static initializer reads the class as written, and the decorated class once the decorator has run", () => {
+    @tagged("decorated")
+    class Foo {
+      static tag = "written";
+      static eager = [typeof Foo, Foo.tag];
+      static later = () => Foo.tag;
+      static fromBlock: string;
+      static {
+        Foo.fromBlock = Foo.tag;
+      }
+    }
+    expect({ eager: Foo.eager, fromBlock: Foo.fromBlock, later: Foo.later() }).toEqual({
+      eager: ["function", "written"],
+      fromBlock: "written",
+      later: "decorated",
+    });
+  });
+
+  test("reads what the last of several decorators returns", () => {
+    const handed: number[] = [];
+    const step = (n: number) => (target: any) => {
+      handed.push(target.step ?? 0);
+      return class extends target {
+        static step = n;
+      };
+    };
+    @step(2)
+    @step(1)
+    class Foo {
+      static read() {
+        return (Foo as any).step;
+      }
+    }
+    expect({ handed, read: Foo.read() }).toEqual({ handed: [0, 1], read: 2 });
+  });
+
+  test("reads the class itself, under its own name, when the decorator returns nothing", () => {
+    function keep(_target: any) {}
+    @keep
+    class Foo {
+      static read() {
+        return Foo;
+      }
+    }
+    @keep
+    class Bar {
+      static self = Bar;
+    }
+    expect([Foo.read(), Foo.name, Bar.self, Bar.name]).toEqual([Foo, "Foo", Bar, "Bar"]);
+  });
+
+  test("reads the class of a class with only a decorated parameter of its constructor", () => {
+    function param(_target: any, _key: any, _index: number) {}
+    class Foo {
+      constructor(@param _size?: number) {}
+      static make() {
+        return new Foo();
+      }
+    }
+    expect(Foo.make()).toBeInstanceOf(Foo);
+  });
+
+  test("reads the class of its own turn of a loop", () => {
+    const made: any[] = [];
+    for (let i = 0; i < 3; i++) {
+      @tagged("turn " + i)
+      class Foo {
+        read() {
+          return (Foo as any).tag;
+        }
+      }
+      made.push(new Foo());
+    }
+    expect(made.map(foo => foo.read())).toEqual(["turn 0", "turn 1", "turn 2"]);
+  });
+
+  test("reads the decorated class in a namespace and beside a namespace of the same name", () => {
+    expect([Tagged.InNamespace.read(), MergedWithNamespace.read()]).toEqual(["decorated", "decorated!"]);
+  });
+
+  test("a store to it goes to the binding that the decorator stores to", () => {
+    @tagged("decorated")
+    class Foo {
+      static clear() {
+        (Foo as any) = undefined;
+        return Foo;
+      }
+    }
+    const clear = Foo.clear;
+    expect([clear(), Foo]).toEqual([undefined, undefined]);
+  });
+
+  test("a private static name is not on the class that the decorator returns", () => {
+    @tagged("decorated")
+    class Foo {
+      static #secret = 1;
+      static read() {
+        return Foo.#secret;
+      }
+    }
+    expect(() => Foo.read()).toThrow(TypeError);
+  });
+
+  test("the class keeps its statement unless its body names it", async () => {
+    const source = `
+      @dec class Nowhere { static a = 1; m() {} }
+      @dec class InDecorators { @dec(() => InDecorators) p; m(@dec(() => InDecorators) a) {} @dec static q = () => InDecorators; }
+      class MemberOnly { @dec m() { return MemberOnly; } }
+      @dec class InBody { static a = 1; m() { return InBody; } }
+      @dec class InStaticInitializer { static a = InStaticInitializer; }
+    `;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const transpiler = new Bun.Transpiler({
+            loader: "ts",
+            tsconfig: { compilerOptions: { experimentalDecorators: true } },
+          });
+          const lines = transpiler.transformSync(${JSON.stringify(source)}).split("\\n");
+          console.log(lines.filter(line => /^(class|let) |^  static \\{$|^    \\w+ = this;$/.test(line)).join("\\n"));
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
+      "class Nowhere {
+      class InDecorators {
+      class MemberOnly {
+      let InBody = class {
+      let InStaticInitializer;
+        static {
+          InStaticInitializer = this;"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  const files = {
+    "tag.ts": `
+      export function tagged(value: string) {
+        return (target: any): any => class extends target { static tag = value; };
+      }
+    `,
+    "classes.ts": `
+      import { tagged } from "./tag";
+      import { describe } from "./cycle";
+      @tagged("decorated")
+      export default class Default {
+        static make() { return new Default(); }
+        read() { return (Default as any).tag + " " + describe(); }
+      }
+      @tagged("decorated")
+      export class Named {
+        static eager = typeof Named;
+        read() { return (Named as any).tag; }
+      }
+      @tagged("decorated")
+      export class Evaluated {
+        read() { return eval("Evaluated.tag"); }
+      }
+    `,
+    "cycle.ts": `
+      import Default, { Named } from "./classes";
+      export function describe() { return typeof Default + " " + typeof Named; }
+    `,
+    "main.ts": `
+      import Default, { Evaluated, Named } from "./classes";
+      const made = Default.make();
+      console.log(made.read(), made instanceof Default);
+      console.log(new Named().read(), Named.eager);
+      console.log(new Evaluated().read());
+    `,
+  };
+  const expected = "decorated function function true\ndecorated function\ndecorated\n";
+
+  async function run(cwd: string, ...args: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test.concurrent.each([
+    ["experimentalDecorators", []],
+    ["emitDecoratorMetadata", []],
+    ["experimentalDecorators", ["--format=esm"]],
+    ["experimentalDecorators", ["--format=cjs"]],
+    ["experimentalDecorators", ["--format=esm", "--minify"]],
+    ["experimentalDecorators", ["--target=bun"]],
+  ])("reads the decorated class in exported classes: %s %j", async (option, build) => {
+    using dir = tempDir("decorated-class-names-itself", {
+      ...files,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { [option]: true } }),
+    });
+    const cwd = String(dir);
+    let entry = "main.ts";
+    if (build.length > 0) {
+      entry = "out.js";
+      const built = await run(cwd, "build", "main.ts", ...build, "--outfile=out.js");
+      expect(built.stderr).toBe("");
+      expect(built.exitCode).toBe(0);
+    }
+    expect(await run(cwd, entry)).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
 });
 
 test("lowering many decorated instance fields into a large constructor body stays linear", async () => {

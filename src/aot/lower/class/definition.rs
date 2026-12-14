@@ -7,7 +7,7 @@ use super::members::ClassHead;
 use super::{ClassEvaluation, ClassPlan, ClassTransform, constructor, fields, has_instance_brand};
 use crate::ir::generated::MethodKind;
 use crate::ir::{ClassSlot, StringId, ValueId};
-use crate::lower::decorators::StandardDecorationResult;
+use crate::lower::decorators::{StandardDecorationResult, is_stored_ahead_of_static_initializers};
 use crate::lower::member::{GivenName, PropertyName};
 use crate::lower::{FileLowering, FunctionLowering, layouts, scope};
 
@@ -98,6 +98,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         let inner = bound.inner_class_symbol(class).some();
         let scopes = self.enter_class_scopes(class);
+        let is_stored_early = is_stored_ahead_of_static_initializers(hir, bound, &plan, class);
+        let stored_early = outer.filter(|_| is_stored_early);
+        if let Some((binding, name)) = stored_early {
+            let undefined = self.builder.undefined();
+            scope::initialize_binding(self, binding, name, undefined);
+        }
         let heritage = self.resolve_heritage(class);
         if has_instance_brand(hir, bound, class) {
             let layout = self.file.own_class_layout(class);
@@ -147,6 +153,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let (Some(inner), true) = (inner, has_class_decorators) {
             let decorated = decoration.decorated_class.unwrap_or(class_object);
             scope::initialize_binding(self, inner, node.name, decorated);
+        }
+        if let Some((binding, name)) = stored_early {
+            scope::set_binding(self, binding, name, class_object);
         }
         if !plan.static_elements.is_empty() {
             let initializer = fields::declare_initializer(self.file, class, ClassSide::Static);

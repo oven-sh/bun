@@ -312,9 +312,13 @@ fn body_of_class_with_class_decorators_reads_and_stores_two_bindings() {
         ..Source::new("a.ts", "declare const d: any; @d class C { static a = C; }")
     };
     analyzed_source(&legacy, |s| {
-        let inner = s.bound.inner_class_symbol(s.class("C"));
-        assert_eq!(s.bound.own_binding_of_decorated_class(inner), None);
-        assert_eq!(s.bound.initial_state(inner), InitialState::Uninitialized);
+        let around_class = s.bound.declared_symbol(Decl::Class(s.class("C")));
+        assert!(s.bound.inner_class_symbol(s.class("C")).is_none());
+        assert_eq!(s.binding("C", 0), Binding::Symbol(around_class));
+        assert_eq!(
+            s.bound.initial_state(around_class),
+            InitialState::Uninitialized
+        );
     });
 }
 

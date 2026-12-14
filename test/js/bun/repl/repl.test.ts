@@ -750,6 +750,18 @@ describe.concurrent("Bun REPL", () => {
       expect(exitCode).toBe(0);
     });
 
+    test("the body of a class with a class decorator reads what the decorator returned", async () => {
+      const { outputs, stderr, exitCode } = await runRepl([
+        "function tagged(target) { return class Tagged extends target { static tag = 'decorated'; }; }",
+        "@tagged class Foo { static eager = typeof Foo; read() { return Foo.tag; } }",
+        "[new Foo().read(), Foo.eager, Foo.tag].join(' ')",
+        ".exit",
+      ]);
+      expect(outputs).toEqual(["undefined", "[class Tagged extends Foo]", '"decorated function decorated"']);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
     test("destructured declarations persist across evaluations", async () => {
       const { outputs, stderr, exitCode } = await runRepl([
         "const [a, b, c] = [10, 20, 30]",

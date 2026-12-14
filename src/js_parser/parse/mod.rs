@@ -290,6 +290,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && (has_any_decorators || has_auto_accessor),
             assigns_fields_in_constructor: false,
             inner_class_ref: js_ast::Ref::NONE,
+            names_itself: G::ClassNamesItself::Nowhere,
         })
     }
 

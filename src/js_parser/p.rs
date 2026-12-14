@@ -197,6 +197,25 @@ pub use crate::visit::visit_binary::BinaryExpressionVisitor;
 // Same pattern for the unused-expression simplifier's reusable stack.
 pub use crate::scan::scan_side_effects::BinaryExpressionSimplifyVisitor;
 
+/// `uses_behind_class` counts the uses of `name` in what `lower_class` prints
+/// behind the class: the decorators of its members and parameters, and the
+/// values of its decorated static fields. Those read the binding around the
+/// class, whatever its body does.
+#[derive(Clone, Copy)]
+pub(crate) struct LegacyDecoratedClass {
+    pub(crate) name: Ref,
+    pub(crate) uses_behind_class: u32,
+}
+
+impl Default for LegacyDecoratedClass {
+    fn default() -> Self {
+        Self {
+            name: Ref::NONE,
+            uses_behind_class: 0,
+        }
+    }
+}
+
 pub struct RecentlyVisitedTSNamespace {
     pub(crate) expr: js_ast::ExprData,
     // ARENA back-pointer — `StoreRef` for safe `Deref` at the read sites.
@@ -634,6 +653,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// reads the class through `inner_class_ref`. A write to the name targets
     /// the class's own binding, which throws as the immutable binding does.
     pub(crate) decorated_class_names: List<'a, (Ref, Ref)>,
+
+    /// The class whose members the visit pass is in, if it is a declaration
+    /// with TypeScript experimental decorators.
+    pub(crate) legacy_class: LegacyDecoratedClass,
 
     // When bundling, hoisted top-level local variables declared with "var" in
     // nested scopes are moved up to be declared in the top-level scope instead.
@@ -7336,7 +7359,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     stmts_count += 1;
                 }
                 let mut stmts = BumpVec::<Stmt>::with_capacity_in(stmts_count, self.arena);
-                stmts.push(stmt);
+                if is_decorated && s_class.class.names_itself != G::ClassNamesItself::Nowhere {
+                    self.push_class_bound_to_outer_name(&mut stmts, &s_class, stmt.loc);
+                } else {
+                    stmts.push(stmt);
+                }
                 stmts.extend_from_slice(&static_members);
                 stmts.extend_from_slice(&instance_decorators);
                 stmts.extend_from_slice(&static_decorators);
@@ -7417,6 +7444,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 },
                 expr.loc,
             )]),
+        }
+    }
+
+    /// Pushes `let Foo = class {..}` in place of `class Foo {..}`. A class
+    /// without a name has no binding of its own for its body to read, so the
+    /// body reads `Foo`, which the class decorators assign to. When a static
+    /// initializer names the class, the class assigns itself to `Foo` first.
+    fn push_class_bound_to_outer_name(
+        &mut self,
+        stmts: &mut BumpVec<'a, Stmt>,
+        s_class: &S::Class,
+        loc: bun_ast::Loc,
+    ) {
+        let name = s_class.class.class_name.unwrap();
+        let mut class = G::Class {
+            class_name: None,
+            ts_decorators: bun_ast::StoreSlice::EMPTY,
+            ..s_class.class
+        };
+        let is_assigned_by_class = class.names_itself == G::ClassNamesItself::InStaticInitializer;
+        if is_assigned_by_class {
+            let this = self.new_expr(E::This {}, loc);
+            let assign = Expr::assign(self.use_ref(name.ref_, name.loc), this);
+            let mut properties =
+                BumpVec::<G::Property>::with_capacity_in(class.properties.len() + 1, self.arena);
+            properties.push(self.make_static_block(&[assign], loc));
+            properties.extend_from_slice(class.properties.slice());
+            class.properties = bun_ast::StoreSlice::from_bump(properties);
+        }
+        let class = self.new_expr(class, loc);
+        let binding = self.b(B::Identifier { r#ref: name.ref_ }, name.loc);
+        stmts.push(self.s(
+            S::Local {
+                kind: self.select_local_kind(js_ast::s::Kind::KLet),
+                is_export: s_class.is_export,
+                decls: G::DeclList::init_one(G::Decl {
+                    binding,
+                    value: (!is_assigned_by_class).then_some(class),
+                }),
+                ..Default::default()
+            },
+            loc,
+        ));
+        if is_assigned_by_class {
+            stmts.push(Stmt::assign(self.use_ref(name.ref_, name.loc), class));
         }
     }
 
@@ -9416,6 +9488,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             temp_refs_to_declare: BumpVec::new_in(arena),
             temp_ref_count: 0,
             decorated_class_names: BumpVec::new_in(arena),
+            legacy_class: LegacyDecoratedClass::default(),
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),

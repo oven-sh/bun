@@ -7,7 +7,7 @@ pub(crate) mod visit_expr;
 pub(crate) mod visit_stmt;
 
 use crate::lexer as js_lexer;
-use crate::p::{LowerUsingDeclarationsContext, P};
+use crate::p::{LegacyDecoratedClass, LowerUsingDeclarationsContext, P};
 use crate::parser::{
     FnOnlyDataVisit, FnOrArrowDataVisit, Form, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
     RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs, VisitArgsOpts,
@@ -250,7 +250,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         for arg in args.iter_mut() {
-            self.visit_ts_decorators(arg.ts_decorators);
+            self.visit_ts_decorators_behind_class(arg.ts_decorators);
 
             // reborrow per-iter.
             let dup: Option<&mut StringVoidMap> = duplicate_args_check.as_deref_mut();
@@ -265,6 +265,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         for dec in decs.slice_mut() {
             self.visit_expr(dec);
         }
+    }
+
+    /// The decorators of a member or of a parameter. `lower_class` prints
+    /// those of TypeScript experimental decorators behind the class.
+    fn visit_ts_decorators_behind_class(&mut self, decs: js_ast::StoreSlice<Expr>) {
+        if decs.is_empty() {
+            return;
+        }
+        let uses = self.legacy_class_name_uses();
+        self.visit_ts_decorators(decs);
+        self.count_legacy_class_name_uses_behind_class(uses);
+    }
+
+    fn legacy_class_name_uses(&self) -> u32 {
+        match self.legacy_class.name.is_symbol() {
+            true => self.symbols[self.legacy_class.name.inner_index() as usize].use_count_estimate,
+            false => 0,
+        }
+    }
+
+    fn count_legacy_class_name_uses_behind_class(&mut self, uses_before: u32) {
+        self.legacy_class.uses_behind_class +=
+            self.legacy_class_name_uses().saturating_sub(uses_before);
     }
 
     pub(crate) fn visit_decls<const IS_POSSIBLY_DECL_TO_REMOVE: bool>(
@@ -975,6 +998,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.record_declared_symbol_in(name.ref_, form == Form::Expression);
         }
 
+        let legacy_name = match class.class_name {
+            Some(name)
+                if form == Form::Declaration
+                    && class.has_decorators
+                    && !class.should_lower_standard_decorators =>
+            {
+                name.ref_
+            }
+            _ => Ref::NONE,
+        };
+        let enclosing_legacy_class = core::mem::replace(
+            &mut self.legacy_class,
+            LegacyDecoratedClass {
+                name: legacy_name,
+                uses_behind_class: 0,
+            },
+        );
+        let legacy_name_uses = self.legacy_class_name_uses();
+        let mut legacy_name_uses_in_static_initializers: u32 = 0;
+        let mut has_static_initializers = false;
+
         self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc)
             .expect("unreachable");
         let old_enclosing_class_keyword = self.enclosing_class_keyword;
@@ -1042,6 +1086,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let properties: &mut [G::Property] = class.properties.slice_mut();
             for property in properties.iter_mut() {
                 if property.kind == PropertyKind::ClassStaticBlock {
+                    let uses = self.legacy_class_name_uses();
                     let old_fn_or_arrow_data = self.fn_or_arrow_data_visit;
                     let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
                     self.fn_or_arrow_data_visit = FnOrArrowDataVisit::default();
@@ -1068,10 +1113,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     self.fn_or_arrow_data_visit = old_fn_or_arrow_data;
                     self.fn_only_data_visit = old_fn_only_data;
+                    legacy_name_uses_in_static_initializers +=
+                        self.legacy_class_name_uses().saturating_sub(uses);
+                    has_static_initializers = true;
 
                     continue;
                 }
-                self.visit_ts_decorators(property.ts_decorators);
+                self.visit_ts_decorators_behind_class(property.ts_decorators);
                 let is_private = if let Some(key) = property.key {
                     matches!(key.data, ExprData::EPrivateIdentifier(_))
                 } else {
@@ -1176,6 +1224,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 if let Some(val) = property.initializer {
+                    let uses = self.legacy_class_name_uses();
                     let class_body = self.current_scope.visit_span[0];
                     self.field_init_class_bodies.push(class_body);
                     if let Some(name) = name_to_keep {
@@ -1197,6 +1246,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.visit_expr(property.initializer.as_mut().unwrap());
                     }
                     self.field_init_class_bodies.pop();
+
+                    if property.flags.contains(flags::Property::IsStatic) {
+                        // `lower_class` moves the value of a decorated static
+                        // field behind the class.
+                        if !is_private && !property.ts_decorators.is_empty() {
+                            self.count_legacy_class_name_uses_behind_class(uses);
+                        } else {
+                            legacy_name_uses_in_static_initializers +=
+                                self.legacy_class_name_uses().saturating_sub(uses);
+                            has_static_initializers = true;
+                        }
+                    }
                 }
 
                 // manual restore for the two `defer`s above
@@ -1466,6 +1527,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             });
             self.record_declared_symbol(shadow_ref);
         }
+
+        if legacy_name.is_symbol() {
+            let uses_in_body = self
+                .legacy_class_name_uses()
+                .saturating_sub(legacy_name_uses)
+                .saturating_sub(self.legacy_class.uses_behind_class);
+            // A text given to `eval` can name the class wherever the call is.
+            let has_direct_eval = self.current_scope.contains_direct_eval;
+            class.names_itself = if legacy_name_uses_in_static_initializers > 0
+                || (has_direct_eval && has_static_initializers)
+            {
+                G::ClassNamesItself::InStaticInitializer
+            } else if uses_in_body > 0 || has_direct_eval {
+                G::ClassNamesItself::InBody
+            } else {
+                G::ClassNamesItself::Nowhere
+            };
+        }
+        self.legacy_class = enclosing_legacy_class;
 
         // class name scope
         self.pop_scope();

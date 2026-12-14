@@ -293,6 +293,71 @@ devTest("anonymous export default class that must stay a statement", {
     await c.expectMessage("extends: true updated", "static block: true", "computed key: value");
   },
 });
+// A class that names itself in its body is declared with `let` when it has
+// TypeScript experimental class decorators, so that the name reads what the
+// decorators return. The exports of the module follow that binding.
+devTest("a class with an experimental class decorator names the decorated class in its body", {
+  files: {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import.meta.hot.accept();
+      import Default, { Named } from "./classes";
+      console.log("default: " + new Default().read() + " " + (Default.make() instanceof Default));
+      console.log("named: " + new Named().read() + " " + Named.eager);
+    `,
+    "classes.ts": `
+      function tagged(value: string) {
+        return (target: any): any => class extends target { static tag = value; };
+      }
+      @tagged("first")
+      export default class Default {
+        static make() { return new Default(); }
+        read() { return (Default as any).tag; }
+      }
+      @tagged("decorated")
+      export class Named {
+        static eager = typeof Named;
+        read() { return (Named as any).tag; }
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("default: first true", "named: decorated function");
+
+    await dev.patch("classes.ts", { find: '"first"', replace: '"second"' });
+    await c.expectMessage("default: second true", "named: decorated function");
+  },
+});
+devTest('the default export of a "use client" module is a decorated class that names itself', {
+  framework: minimalFramework,
+  files: {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+    "components/Panel.ts": `
+      "use client";
+      function tagged(target: any): any {
+        return class extends target { static tag = "decorated"; };
+      }
+      @tagged
+      export default class Panel {
+        static read() { return (Panel as any).tag; }
+      }
+    `,
+    "routes/index.ts": `
+      import Panel from '../components/Panel';
+      export default function (req, meta) {
+        return Response.json({ uid: Panel.uid, read: Panel.value.read() });
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals({ uid: "default", read: "decorated" });
+  },
+});
 devTest("directory cache bust case #17576", {
   files: {
     "web/index.html": emptyHtmlFile({

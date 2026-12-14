@@ -1865,6 +1865,7 @@ impl Data {
                     should_lower_standard_decorators: el.should_lower_standard_decorators,
                     assigns_fields_in_constructor: el.assigns_fields_in_constructor,
                     inner_class_ref: el.inner_class_ref,
+                    names_itself: el.names_itself,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))
             }

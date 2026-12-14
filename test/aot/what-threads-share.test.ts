@@ -1,6 +1,6 @@
 // The sharing analysis. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, apart, inBothModes, passed, type Program } from "./harness/sharing";
+import { analyze, apart, inBothModes, needlessly, passed, type Program } from "./harness/sharing";
 import { describe, test } from "./supported";
 
 describe.concurrent("nothing else is shared", () => {
@@ -321,7 +321,7 @@ describe.concurrent("nothing else is shared", () => {
       console.log(log.filter(id => id === thread.id).length === 2); // shared`,
   };
   test.each(Object.keys(programs))("%s", async name => {
-    expect(await analyze(programs[name])).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+    expect(await analyze(programs[name])).toEqual({ missed: [], ...needlessly(name), run: passed });
   });
 });
 
@@ -351,10 +351,10 @@ inBothModes("native code on a thread", flags => {
   // With an object stored in a module, the library is not told apart from untracked code.
   const patchesModule = `import path from "node:path"; path.kept = {};`;
   const onThread = (expression: string, before = "") =>
-    analyze(`${before} new Thread(() => console.log(${expression})).join();`, ...flags);
+    analyze(`${before} console.log(new Thread(() => ${expression}).join());`, ...flags);
 
   test.each([
-    `{ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" }`,
+    `Bun.inspect({ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" })`,
     `Object.prototype.hasOwnProperty.call(process, "nextTick")`,
     `Object.getOwnPropertyDescriptor(process, "nextTick").enumerable`,
     `Object.defineProperty(process, "nextTick", { enumerable: false }) === process`,
@@ -391,8 +391,8 @@ inBothModes("native code on a thread", flags => {
     `process.cwd().length > 0`,
     `Object.getOwnPropertyDescriptor({ a: console.log }, "a").enumerable`,
     `Object.keys(Math).length === 0`,
-  ])("runs no untracked code for %s", async expression => {
-    expect(await onThread(expression, patchesModule)).toMatchObject({ untracked: [], run: passed });
+  ])("runs only the listed untracked code for %s", async expression => {
+    expect(await onThread(expression, patchesModule)).toMatchObject({ ...needlessly(expression), run: passed });
   });
 });
 

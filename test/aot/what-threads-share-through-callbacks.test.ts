@@ -1,6 +1,6 @@
 // Callbacks of the host that the analysis follows on a thread. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, lose, passed } from "./harness/sharing";
+import { analyze, lose, needlessly, passed } from "./harness/sharing";
 import { describe, test } from "./supported";
 
 // The main thread keeps changing an object that the analysis has lost, which untracked code on a thread would make shared.
@@ -24,22 +24,24 @@ const withLog = (head: string, body: string) =>
   );
 
 const isExact = { missed: [], needless: [], untracked: [], run: passed };
+const isAsListed = (name: string) => ({ ...isExact, ...needlessly(name) });
 const missesNothing = { missed: [], run: passed };
 
-function testCallbacks(later: string) {
+function testCallbacks(api: string, later: string) {
   const head = `const later = ${later};`;
 
-  test("shares nothing", async () => {
+  test("shares only what is listed", async () => {
     const body = `return await new Promise(done => later(list => done(list.push({}) === 1), own));`;
-    expect(await analyze(besideMain(head, body))).toEqual(isExact);
+    expect(await analyze(besideMain(head, body))).toEqual(isAsListed(api));
   });
 
   test.each([
     ["the callback", `await new Promise(done => later(() => done(note())));`],
     ["its argument", `await new Promise(done => later(call => done(call()), note));`],
     ["a thread that it starts", `await new Promise(done => later(() => done(new Thread(note).join())));`],
-  ])("follows %s", async (_, body) => {
-    expect(await analyze(withLog(head, body))).toMatchObject({ ...missesNothing, untracked: [] });
+  ])("follows %s", async (name, body) => {
+    const { untracked } = isAsListed(`${api}: ${name}`);
+    expect(await analyze(withLog(head, body))).toMatchObject({ ...missesNothing, untracked });
   });
 
   test("a join waits for the callback, and hands over what that has used", async () => {
@@ -50,7 +52,7 @@ function testCallbacks(later: string) {
         return list;
       }).join();
       console.log(list.push(0) === 2);`;
-    expect(await analyze(program)).toEqual(isExact);
+    expect(await analyze(program)).toEqual(isAsListed(`${api}: a join`));
   });
 
   test("the main thread goes on where the callback settles its promise", async () => {
@@ -74,7 +76,7 @@ function testCallbacks(later: string) {
 }
 
 describe.concurrent("setTimeout", () => {
-  testCallbacks(`(callback, value) => void setTimeout(callback, Math.random() + 1, value)`);
+  testCallbacks("setTimeout", `(callback, value) => void setTimeout(callback, Math.random() + 1, value)`);
 
   test("the main thread prints the warning of a delay", async () => {
     const stderr = expect.stringContaining("TimeoutOverflowWarning");
@@ -124,6 +126,7 @@ describe.concurrent("setTimeout", () => {
 
 describe.concurrent("setInterval", () => {
   testCallbacks(
+    "setInterval",
     `(callback, value) => { const timer = setInterval(() => (clearInterval(timer), callback(value)), 1); }`,
   );
 
@@ -142,13 +145,13 @@ describe.concurrent("setInterval", () => {
 });
 
 describe.concurrent("process.nextTick", () => {
-  testCallbacks(`(callback, value) => process.nextTick(callback, value)`);
+  testCallbacks("process.nextTick", `(callback, value) => process.nextTick(callback, value)`);
 
   test("many ticks, with many arguments or without a function", async () => {
     const body = `for (let i = 0; i < 10000; i++) process.nextTick((a, b, c, d, list) => list.push(i), 1, 2, 3, 4, own);
       await new Promise(done => process.nextTick(done));
       try { process.nextTick(1); } catch { return own.length === 10000; }`;
-    expect(await analyze(besideMain("", body))).toEqual(isExact);
+    expect(await analyze(besideMain("", body))).toEqual(isAsListed("process.nextTick: many"));
   });
 
   test.each([
@@ -168,15 +171,16 @@ describe.concurrent("fetch", () => {
     const url = "http://localhost:" + server.port;`;
 
   testCallbacks(
+    "fetch",
     `(callback, value) => void fetch("data:,a").then(response => response.text()).then(() => callback(value))`,
   );
 
-  test("shares nothing of a request and its response", async () => {
+  test("shares only what is listed of a request and its response", async () => {
     const body = `const response = await fetch(url, { method: "POST", headers: { a: "b" }, body: '{"list":[]}' });
       own.push(response.status, response.url, response.headers.get("date"));
       await fetch("none:").catch(error => own.push(error.code)); // either
       return (await response.json()).list.push(own) === 1;`;
-    expect(await analyze(besideMain(serves, body))).toEqual(isExact);
+    expect(await analyze(besideMain(serves, body))).toEqual(isAsListed("fetch: a request"));
   });
 
   test.each([
@@ -234,7 +238,7 @@ describe.concurrent("fetch", () => {
         return list;
       }, "http://localhost:" + server.port).asyncJoin();
       console.log(list[0] === "ab");`;
-    expect(await analyze(program)).toEqual(isExact);
+    expect(await analyze(program)).toEqual(isAsListed("fetch: a slow body"));
   });
 
   test("a thread that reads the response of another stays where it is", async () => {

@@ -1,7 +1,8 @@
 // Ways from one thread to another through prototypes. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { compileFixture, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { slot, spawned } from "./harness/commands";
 import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { describe, test } from "./supported";
 
@@ -121,30 +122,31 @@ describe.concurrent("a name that the program adds to a locked built-in", () => {
 });
 
 describe.concurrent("what is stored on a built-in", () => {
-  const races = (store: string, read: string) => `const map = new Map();
+  // By index, because a call on what the analysis takes for a primitive is untracked code, which would hide the mistake.
+  const races = (store: string, read: string) => `const list = [];
     ${store};
     const same = ${read};
-    const thread = new Thread(() => void same.set(1, 1)); // shared
-    map.set(0, 0); // shared
+    const thread = new Thread(() => void (same[1] = 1)); // shared
+    list[0] = 0; // shared
     thread.join();
-    console.log(map.size === 2);`;
+    console.log(list.length === 2);`;
 
   test.each([
-    [`${lose} Object.box = map`, `lose({ __proto__: Object }).box`],
-    [`Promise.box = map`, `Bun.$.ShellPromise.box`],
-    [`WebAssembly.compile.box = map`, `Object.values(WebAssembly).find(it => it.box).box`],
-    [`({ ...WebAssembly }).compile.box = map`, `WebAssembly.compile.box`],
-    [`Object.entries(WebAssembly.Module).forEach(it => it[1].box = map)`, `WebAssembly.Module.exports.box`],
+    [`${lose} Object.box = list`, `lose({ __proto__: Object }).box`],
+    [`Promise.box = list`, `Bun.$.ShellPromise.box`],
+    [`WebAssembly.compile.box = list`, `Object.values(WebAssembly).find(it => it.box).box`],
+    [`({ ...WebAssembly }).compile.box = list`, `WebAssembly.compile.box`],
+    [`Object.entries(WebAssembly.Module).forEach(it => it[1].box = list)`, `WebAssembly.Module.exports.box`],
   ])("by %s is found by %s", async (store, read) => {
     expect(await analyze(races(store, read))).toMatchObject({ missed: [], run: passed });
   });
 
   // On Windows an addon needs an import library.
   test.skipIf(isWindows || !Bun.which("cc")).each([
-    [`Map.box = map`, `addon.exports.it.box`],
-    [`addon.exports.it.box = map`, `Map.box`],
-    [`addon.exports.box = map`, `Map.added.box`],
-    [`addon.exports.box = map`, `({ ...Map }).added.box`],
+    [`Map.box = list`, `addon.exports.it.box`],
+    [`addon.exports.it.box = list`, `Map.box`],
+    [`addon.exports.box = list`, `Map.added.box`],
+    [`addon.exports.box = list`, `({ ...Map }).added.box`],
   ])("by %s is found by %s", async (store, read) => {
     using dir = tempDir("addon-with-a-built-in", {
       "addon.c": `int napi_get_global(void*, void**);
@@ -166,18 +168,54 @@ describe.concurrent("what is stored on a built-in", () => {
   });
 
   test.each([
-    ["Array.prototype", `${lose} lose({}).__lookupGetter__("__proto__").call([]).box = map`],
+    ["Array.prototype", `${lose} lose({}).__lookupGetter__("__proto__").call([]).box = list`],
     [
       "({}).valueOf",
-      `import Emitter from "node:events"; const it = new Emitter(); it._events = {}; it.rawListeners("valueOf")[0].box = map`,
+      `import Emitter from "node:events"; const it = new Emitter(); it._events = {}; it.rawListeners("valueOf")[0].box = list`,
     ],
   ])("is found on %s, which native code or the library has handed out", async (holder, store) => {
     expect(await analyze(races(store, `${holder}.box`))).toMatchObject({ missed: [], run: passed });
   });
 
+  const head = `import { _extend, inherits } from "node:util"; ${lose} class Own { method() {} }
+    const above = object => lose({}).__lookupGetter__("__proto__").call(object); let found;`;
+  const hooks = `_extend(above(TypeError), { ["prepare Stack Trace".replaceAll(" ", "")]: error => found = error.cause })`;
+  test.each([
+    [`above(new Own()).box = list`, `Own.prototype.box`],
+    [`_extend(above(new Own()), { box: list })`, `new Own().box`],
+    [`_extend(lose(Reflect.get)(new Own(), "method"), { box: list })`, `Own.prototype.method.box`],
+    [`_extend(above(new Set()), { box: list })`, `Set.prototype.box`],
+    [`_extend(above(TypeError), { stackTraceLimit: list })`, `Error.stackTraceLimit`],
+    [`_extend(above(new Error()), { message: list })`, `new Error().message`],
+    [`_extend(above(new Error()), { cause: list })`, `new Error().cause`],
+    [
+      `process.on("unhandledRejection", (_, it) => { it.box = list; found = true; }); const promise = Promise.reject(1); while (!found) await Bun.sleep(1)`,
+      `({ ...promise }).box`,
+    ],
+    [hooks, `(Error.captureStackTrace({ cause: list }), found)`],
+    [hooks, `("stack" in Object.create(new Error("", { cause: list })), found)`],
+    [`_extend(Bun.peek.call, { box: list })`, `Function.prototype.call.box`],
+    [
+      `const view = new Uint8Array(1); inherits({ prototype: view }, { prototype: { undefined: list } })`,
+      `view[[][0]]`,
+    ],
+    [hooks, `(Object.getOwnPropertyNames(new Error("", { cause: list })), found)`],
+  ])("or on a prototype by %s is found by %s", async (store, read) => {
+    expect(await analyze(races(head + store, read))).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("does not race with the length of an array", async () => {
+    const result = await analyze(`import Emitter from "node:events"; process.env.TZ = "UTC";
+      const list = new Thread(() => (new Emitter().emit("a"), [])).join(); // either
+      for (let i = 0; i < 10; i++) list.push(i);
+      while (list.length > 1) list.pop();
+      console.log(list[0] === 0); // either`);
+    expect(result).toMatchObject({ needless: [], run: passed });
+  });
+
   // Neither can race. This is the price of the cases above, which an exception for these has to keep passing.
   test.each([
-    ["an untracked value", `process.env.TZ = "UTC";`, `if (process.argv[9]) console.log(index);`],
+    ["a prototype that the console reads", `if (process.argv[9]) console.log(index);`, `process.env.TZ = "UTC";`],
     ["an entry of a dictionary", `for (const word of Date().split(" ")) (all[word] ??= {}).index = index;`, ``],
   ])("may be what is stored on %s", async (_, store, rest) => {
     const reads = (head: string) =>
@@ -198,5 +236,23 @@ describe.concurrent("what is stored on a built-in", () => {
     const program = `WebAssembly.compile.toJSON = () => true;
       console.log(JSON.parse(new Thread(() => JSON.stringify(WebAssembly)).join()).compile);`;
     expect(await analyze(program)).toMatchObject({ run: passed });
+  });
+});
+
+describe.concurrent("what can reach any object", () => {
+  test.each([
+    [`if (process.argv[9]) process.dlopen({}, "a.node");`, false],
+    [`import { cc } from "bun:ffi"; if (process.argv[9]) cc({ source: "a.c", symbols: {} });`, false],
+    [`import jsc from "bun:jsc"; ${lose} if (process.argv[9]) lose(jsc)[process.argv[9]]();`, false],
+    [`if (process.argv[9]) (0, eval)(process.argv[9]);`, false],
+    [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, true],
+    [`import { heapSize } from "bun:jsc"; heapSize();`, true],
+    [`import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`, true],
+  ])("%s is analyzed: %p", async (head, isAnalyzed) => {
+    using dir = tempDir("reaches-any-object", { "main.mjs": `${head} new Thread(() => {}).join();` });
+    const cmd = [bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe"];
+    const { stdout, stderr, exitCode } = await slot(() => spawned(cmd, String(dir), bunEnv));
+    expect(stdout + stderr).toContain(isAnalyzed ? "sharing: none" : "sharing: not analyzed");
+    expect(exitCode).toBe(0);
   });
 });

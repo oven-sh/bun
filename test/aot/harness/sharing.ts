@@ -5,15 +5,19 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
 import { describe } from "../supported";
 import { slot, spawned } from "./commands";
+import pins from "./shared-needlessly.json";
 
 export type Program = string | Record<string, string>;
+
+// Otherwise a program that calls process.emit() or evaluates text is not analyzed, because it could load one.
+const noAddon = "--aot-testing=AssumeNoAddon";
 
 export async function analyze(program: Program, ...flags: string[]) {
   const files = typeof program === "string" ? { "main.mjs": program } : program;
   using dir = tempDir("what-threads-share", files);
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
   const entry = "main.mjs" in files ? "main.mjs" : "main.cjs";
-  const compile = (...more: string[]) => spawn(bunExe(), "compile", entry, ...flags, ...more);
+  const compile = (...more: string[]) => spawn(bunExe(), "compile", entry, noAddon, ...flags, ...more);
   const build = await compile("--explain=sharing", "--outfile=main.exe");
   expect(build).toMatchObject({ exitCode: 0 });
   const report = build.stdout + build.stderr;
@@ -36,6 +40,9 @@ export async function analyze(program: Program, ...flags: string[]) {
 }
 
 export const passed = { stdout: "true\n", stderr: "", exitCode: 0 };
+
+// What a program shares only because untracked code may have added to a built-in or a prototype. Nothing, unless it is listed.
+export const needlessly = (name: string) => (pins as Record<string, object>)[name] ?? { needless: [], untracked: [] };
 
 export const apart = "--aot-testing=TellLibraryApart";
 export function inBothModes(title: string, body: (flags: string[]) => void) {

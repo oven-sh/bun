@@ -46,8 +46,8 @@ use crate::module_keys::is_code;
 use crate::modules::{
     Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse, ImportBinding,
     KnownMemberValues, KnownObjects, Member, ModuleExport, ModuleGraph, ModuleKind, ModuleRef,
-    ModuleRequest, RequiredName, Shape, Site, SiteAnswer, SyntheticExportId, Validity, View,
-    directory_of, is_enum,
+    ModuleRequest, NamesByStar, RequiredName, Shape, Site, SiteAnswer, SyntheticExportId, Validity,
+    View, directory_of, is_enum,
 };
 use crate::options::RemovableOptions;
 use crate::statistics::{Stage, StepClock};
@@ -2676,6 +2676,8 @@ struct Walk<'a, 's> {
     names_looked_for: SharedSet<(FileId, Atom)>,
     names_read_from_objects: SharedSet<(FileId, Atom)>,
     names_asked_of_stars: SharedSet<(FileId, Atom)>,
+    /// By file.
+    names_by_star: Vec<OnceLock<NamesByStar>>,
     may_evaluate_text: OnceLock<bool>,
     bound_variables: SharedSet<Sym>,
     reached_bindings: ShardedMap<Sym, bool>,
@@ -2761,6 +2763,7 @@ impl<'a, 's> Walk<'a, 's> {
             MayBeMain::NoCommonJsFile
         };
         let every_file_has_module_object = input.graph.lists_files_in_cache();
+        let names_by_star = files.iter().map(|_| OnceLock::new()).collect();
         Walk {
             input,
             files,
@@ -2776,6 +2779,7 @@ impl<'a, 's> Walk<'a, 's> {
             names_looked_for: SharedSet::default(),
             names_read_from_objects: SharedSet::default(),
             names_asked_of_stars: SharedSet::default(),
+            names_by_star,
             may_evaluate_text: OnceLock::new(),
             bound_variables: SharedSet::default(),
             reached_bindings: ShardedMap::default(),
@@ -3763,11 +3767,9 @@ impl Reacher<'_, '_, '_> {
                 read(star, name);
             }
             if graph.is_brought_by_star(file, name) {
-                for &source in graph.files_named_by_stars(file) {
-                    if graph.lists_export(ModuleRef::File(source), name, atoms) {
-                        read(source, name);
-                    }
-                }
+                let names =
+                    walk.names_by_star[file.idx()].get_or_init(|| graph.list_names_by_star(file));
+                names.files_that_list(name).for_each(|it| read(it, name));
             }
             if !graph.has_dynamic_names(file) || !graph.takes_export_from_star(file, name, atoms) {
                 continue;

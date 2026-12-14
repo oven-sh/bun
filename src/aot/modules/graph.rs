@@ -131,6 +131,15 @@ pub(super) struct FileRow {
     pub reaches_mock: bool,
 }
 
+/// The names that the files list which another has `export *` of, each with such a file. Sorted.
+pub struct NamesByStar(Vec<(Atom, FileId)>);
+
+impl NamesByStar {
+    pub fn files_that_list(&self, name: Atom) -> impl Iterator<Item = FileId> + '_ {
+        find_all(&self.0, name).iter().map(|&(_, file)| file)
+    }
+}
+
 fn find_all(entries: &[(Atom, FileId)], name: Atom) -> &[(Atom, FileId)] {
     let start = entries.partition_point(|it| it.0.0 < name.0);
     let end = entries.partition_point(|it| it.0.0 <= name.0);
@@ -792,6 +801,17 @@ impl ModuleGraph {
 
     pub fn files_named_by_stars(&self, file: FileId) -> &[FileId] {
         &self.row(file).named_by_stars
+    }
+
+    pub fn list_names_by_star(&self, file: FileId) -> NamesByStar {
+        let stars = self.files_named_by_stars(file).iter();
+        let stars = stars.filter(|&&star| self.row(star).interop.has_export_table());
+        let mut names: Vec<(Atom, FileId)> = stars
+            .flat_map(|&star| self.exports(star).iter().map(move |it| (it.name, star)))
+            .filter(|&(name, _)| self.is_brought_by_star(file, name))
+            .collect();
+        names.shared_sort_unstable_by_key(|&(name, star): &(Atom, FileId)| (name.0, star));
+        NamesByStar(names)
     }
 
     pub fn is_brought_by_star(&self, file: FileId, name: Atom) -> bool {

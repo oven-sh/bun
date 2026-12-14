@@ -25,6 +25,7 @@ use bun_sema_parser::{
 
 use super::texts::{inputs_of_file_that_nobody_describes, without_extension};
 use super::{RunInput, WhoseFile};
+use crate::ir::drop_each;
 use crate::ir::parallel::{InParallel, map_each};
 use crate::load::contents::load_names::resolve_loads_through_imported_loaders;
 use crate::load::sources::parsed_source;
@@ -601,7 +602,7 @@ fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written:
     }
 }
 
-const BYTES_PARSED_IN_THE_FIRST_ROUND: usize = 1 << 20;
+const BYTES_PARSED_IN_THE_FIRST_ROUND: usize = 16 << 20;
 
 fn find_importers_below_roots(
     imports: &[Vec<(usize, bool)>],
@@ -922,6 +923,8 @@ fn find_importers_outside_run_in_rounds(
     counts.import_what_is_sought = is_importer.iter().filter(|it| **it).count();
     counts.take_from_test_runner = takes_from_test_runner.iter().filter(|it| **it).count();
     say_code_outside_run(asked_count, &counts);
+    drop(atoms);
+    drop_each(sessions_of_atoms, disk.in_parallel);
 }
 
 struct FilesByImports<'a, 's> {
@@ -1211,8 +1214,11 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> WhoseFiles {
             names.dedup();
             names
         };
-        let mut loaders = asked_of.clone();
-        loaders.retain(|&file| loads_what_it_is_told(files, file));
+        let is_loader = |file: FileId| loads_what_it_is_told(files, file);
+        let is_loader = map_each(asked_of.clone(), input.in_parallel, &is_loader);
+        let loaders = asked_of.iter().zip(is_loader);
+        let loaders = loaders.filter_map(|(&file, is_loader)| is_loader.then_some(file));
+        let loaders: Vec<FileId> = loaders.collect();
         let mut first = by_imports.choose_files_to_ask_about(&is_unanswered, 1, 0);
         first.extend_from_slice(&loaders);
         let first = list_names(first);

@@ -53,7 +53,7 @@ pub(crate) use commonjs_exports::{
 };
 pub use deferred_exports::DeferredExports;
 pub use failures::{FailureEffect, ModuleFailure, ModuleFailureId, ModuleFailureKind};
-pub use graph::ModuleGraph;
+pub use graph::{ModuleGraph, NamesByStar};
 pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};

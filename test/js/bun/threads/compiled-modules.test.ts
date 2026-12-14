@@ -847,6 +847,50 @@ test.concurrent(
   120_000,
 );
 
+const throwsBehindTemplates = `
+  const tag = strings => strings;
+  function inLoop(turns) { let last; for (let i = 0; i < turns; i++) last = tag\`b\`; return last; }
+  class Holder { strings = tag\`c\`; }
+  globalThis.sites.push(() => tag\`a\`, inLoop, () => new Holder().strings);
+  throw new RangeError();`;
+
+test.concurrent(
+  "each run of a CommonJS file has template objects of its own",
+  () =>
+    expectCompiledRaceToPrint(
+      {
+        "main.cjs": `
+          const sites = (globalThis.sites = []);
+          for (let i = 0; i < 2; i++) try { require("./lib.cjs"); } catch {}
+          const first = new Thread(() => sites.map(site => site(2))).join();
+          console.log(new Set(first).size, sites.every((site, i) => site(2) === first[i]));`,
+        "lib.cjs": throwsBehindTemplates,
+      },
+      "6 true\n",
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "threads that are the first to use a template of a file that runs again get one object",
+  () =>
+    expectCompiledRaceToPrint(
+      {
+        "main.cjs": `
+          const { inParallel, until } = require("./helpers.cjs");
+          const sites = (globalThis.sites = []);
+          for (let i = 0; i < ${cycle}; i++) try { require("./lib.cjs"); } catch {}
+          // A thread that is behind makes nothing, so it catches up.
+          const seen = inParallel(() => (until("all", 4), sites.map(site => site(2))));
+          console.log(sites.filter((site, i) => seen.some(own => own[i] !== site(2))).length);`,
+        "helpers.cjs": helpers,
+        "lib.cjs": throwsBehindTemplates,
+      },
+      "0\n",
+    ),
+  120_000,
+);
+
 // `bun test --aot` gives its tests five seconds, so these do not share the processors with other compilations.
 test.serial(
   "threads import through the loader at once in a test run",

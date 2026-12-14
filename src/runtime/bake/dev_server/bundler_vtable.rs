@@ -80,8 +80,7 @@ impl DevServer {
     /// Length of `configuration_hash_key`.
     pub(crate) const CONFIGURATION_HASH_KEY_LEN: usize = 16;
 
-    /// Construct the erased handle the bundler stores in
-    /// `Transpiler.options.dev_server` / `BundleV2.dev_server`.
+    /// Construct the erased handle the bundler stores in `BundleV2.dev_server`.
     #[inline]
     pub(crate) fn bundler_handle(&mut self) -> bun_bundler::dispatch::DevServerHandle {
         // SAFETY: `self` is the single per-process DevServer; outlives all dispatch.

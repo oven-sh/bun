@@ -96,12 +96,18 @@ unsafe impl Send for Root {}
 // SAFETY: as above.
 unsafe impl Sync for Root {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Development,
+    Production,
+}
+
 struct Seed {
     transform_options: TransformOptions,
     cli_args: Arc<TransformOptions>,
     env_loader: bun_dotenv::Loader,
     /// `Bun.serve()` reads it. The other options of the root can wait for `take_loader_settings`.
-    production: bool,
+    mode: Mode,
 }
 
 impl Group {
@@ -119,7 +125,11 @@ impl Group {
                 transform_options: (*options.transform_options).clone(),
                 cli_args: Arc::clone(options.cli_args()),
                 env_loader,
-                production: options.production,
+                mode: if options.production {
+                    Mode::Production
+                } else {
+                    Mode::Development
+                },
             }),
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
@@ -519,7 +529,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         },
         ..Default::default()
     };
-    let production = seed.production;
+    let mode = seed.mode;
     drop(seed);
 
     let log = bun_ast::Log::default();
@@ -529,7 +539,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         // SAFETY: nothing is on the loop.
         return unsafe { bun_uws::free_thread_loop() };
     };
-    configure(vm, production);
+    configure(vm, mode);
     seats::create(vm);
 
     // SAFETY: fn contract. `body` has been through `will_destroy_vm` when it returns.
@@ -549,7 +559,7 @@ impl Group {
     }
 }
 
-fn configure(vm: &VirtualMachine, production: bool) {
+fn configure(vm: &VirtualMachine, mode: Mode) {
     // SAFETY: these are set before the root runs JavaScript.
     let root = unsafe { vm.root_vm() };
     if let Some(worker) = root.worker.get() {
@@ -570,7 +580,7 @@ fn configure(vm: &VirtualMachine, production: bool) {
 
     vm.transpiler.with_mut(|transpiler| {
         transpiler.resolver.env_loader = NonNull::new(transpiler.env);
-        transpiler.options.production = production;
+        transpiler.options.production = mode == Mode::Production;
         transpiler.options.env.behavior = DotEnvBehavior::LoadAllWithoutInlining;
         if let Some(graph) = vm.standalone_module_graph {
             transpiler.resolver.standalone_module_graph = Some(graph);

@@ -4,12 +4,12 @@ use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::JsCell;
 use crate::bindgen::JsHeap;
 use crate::spawn_sync_event_loop::SpawnSyncEventLoop;
 use crate::strong::Optional as Strong;
 use crate::virtual_machine::VirtualMachine;
 use crate::webcore_types::store::{Data, File, Store};
-use crate::{JSGlobalObject, JsCell};
 use bun_boringssl::c as boring;
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
@@ -158,27 +158,9 @@ impl EntropyCache {
 pub(crate) type CleanupHookFunction = unsafe extern "C" fn(*mut c_void);
 
 #[derive(Clone, Copy)]
-pub struct CleanupHook {
+pub(crate) struct CleanupHook {
     pub(crate) ctx: *mut c_void,
     pub(crate) func: CleanupHookFunction,
-    // Conceptually a borrow of the JSGlobalObject (JSC_BORROW per
-    // LIFETIMES.tsv); a raw ptr avoids threading a lifetime param through
-    // `RareData`.
-    pub global_this: *const JSGlobalObject,
-}
-
-impl CleanupHook {
-    fn from(
-        global_this: &JSGlobalObject,
-        ctx: *mut c_void,
-        func: CleanupHookFunction,
-    ) -> CleanupHook {
-        CleanupHook {
-            ctx,
-            func,
-            global_this: std::ptr::from_ref(global_this),
-        }
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -799,26 +781,20 @@ impl RareData {
 
     /// # Safety
     /// `func` takes `ctx`, once, when the VM exits.
-    pub unsafe fn push_cleanup_hook(
-        &self,
-        global_this: &JSGlobalObject,
-        ctx: *mut c_void,
-        func: CleanupHookFunction,
-    ) {
+    pub unsafe fn push_cleanup_hook(&self, ctx: *mut c_void, func: CleanupHookFunction) {
         self.cleanup_hooks
-            .with_mut(|hooks| hooks.push(CleanupHook::from(global_this, ctx, func)));
+            .with_mut(|hooks| hooks.push(CleanupHook { ctx, func }));
     }
 
     /// # Safety
     /// As [`Self::push_cleanup_hook`].
     pub unsafe fn push_cleanup_hook_after_teardown_wait(
         &self,
-        global_this: &JSGlobalObject,
         ctx: *mut c_void,
         func: CleanupHookFunction,
     ) {
         self.cleanup_hooks_after_teardown_wait
-            .extend_from_slice(&[CleanupHook::from(global_this, ctx, func)]);
+            .extend_from_slice(&[CleanupHook { ctx, func }]);
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.

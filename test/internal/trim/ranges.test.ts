@@ -656,12 +656,24 @@ describe("the items of ICU's data package", () => {
     ["unames.icu", "character-names"],
     ["nfkc_scf.nrm", "nfkc-simple-case-fold"],
     ["windowsZones.res", "windows-zones"],
-    ["zoneinfo64.res", "time-zones"],
-    ["timezoneTypes.res", "time-zones"],
-    ["metaZones.res", "time-zones"],
-    ["zone/root.res", "time-zones"],
-    ["zone/pool.res", "time-zones"],
-    ["zone/en.res", "time-zones"],
+    ["zoneinfo64.res", "locale-fallback"],
+    ["root.res", "locale-fallback"],
+    ["pool.res", "locale-fallback"],
+    ["en.res", "locale-fallback"],
+    ["en_US.res", "locale-fallback"],
+    ["res_index.res", "locale-fallback"],
+    ["supplementalData.res", "locale-fallback"],
+    ["metadata.res", "locale-fallback"],
+    ["langInfo.res", "locale-fallback"],
+    ["numberingSystems.res", "locale-fallback"],
+    ["ulayout.icu", "character-properties"],
+    ["uemoji.icu", "character-properties"],
+    ["nfkc.nrm", "compatibility-normalization"],
+    ["nfkc_cf.nrm", "compatibility-normalization"],
+    ["metaZones.res", "locale-fallback"],
+    ["zone/root.res", "locale-fallback"],
+    ["zone/pool.res", "locale-fallback"],
+    ["zone/en.res", "locale-fallback"],
     ["currencyNumericCodes.res", "currency-codes"],
     ["genderList.res", "gender-list"],
     ["dayPeriods.res", "day-periods"],
@@ -676,16 +688,7 @@ describe("the items of ICU's data package", () => {
     expect(classOfIcuItem(name)).toBe(itemClass);
   });
 
-  test.each([
-    "en.res",
-    "en_US.res",
-    "root.res",
-    "res_index.res",
-    "supplementalData.res",
-    "icuver.res",
-    "nfc.nrm",
-    "other/de.res",
-  ])("%s has no class", name => {
+  test.each(["icuver.res", "keyTypeData.res", "timezoneTypes.res", "nfc.nrm", "uts46.nrm", "other/de.res"])("%s has no class", name => {
     expect(classOfIcuItem(name)).toBeUndefined();
   });
 

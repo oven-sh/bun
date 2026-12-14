@@ -132,6 +132,17 @@ describe("bun --useJSThreads", () => {
     });
   });
 
+  test.concurrent.each(["main.cjs", "main.mjs"])("a late first tick of %s waits for the microtasks", async name => {
+    const source = `
+      new Thread(() => process.nextTick(() => {})).join();
+      const { Readable } = require("node:stream");
+      await new Promise(setImmediate);
+      const open = async () => new Readable().destroy(new Error("x"));
+      (await open()).on("error", () => console.log("handled"));`;
+    const files = { "main.cjs": `(async () => { ${source} })();`, "main.mjs": source };
+    expect(await run([bunExe(), "--useJSThreads", name], files)).toEqual({ ...silent, stdout: "handled\n" });
+  });
+
   test.concurrent("a Proxy of an emitter is asked the same as without threads", async () => {
     const files = {
       "main.js": `

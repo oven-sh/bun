@@ -159,18 +159,6 @@ JSC_DEFINE_HOST_FUNCTION(jsCreateTickQueue, (JSGlobalObject * globalObject, Call
     return JSValue::encode(queue);
 }
 
-extern "C" void Bun__didCreateNextTickQueue(VM*);
-
-// Does what Process::constructNextTickFn() has left to the main thread.
-JSC_DEFINE_HOST_FUNCTION(jsWillQueueFirstTick, (JSGlobalObject * globalObject, CallFrame*))
-{
-    VM& vm = globalObject->vm();
-    auto* queue = vm.isThreadVM() ? nullptr : defaultGlobalObject(globalObject)->m_nextTickQueue.get();
-    if (queue && queue->wasMadeBySpawnedThread().get().isTrue())
-        Bun__didCreateNextTickQueue(&vm);
-    return encodedJSUndefined();
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsAsyncContextOfMainThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(globalObject->m_asyncContextData.get());

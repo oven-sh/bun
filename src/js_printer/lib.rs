@@ -72,6 +72,7 @@ pub type MangledProps = bun_collections::ArrayHashMap<Ref, Box<[u8]>>;
 /// js_printer is the sole producer of ModuleInfo records; the bundler/runtime
 /// only consume the serialized form.
 pub mod analyze_transpiled_module {
+    use bun_ast::Loader;
     use bun_collections::HashMap;
 
     /// Every record kind carries one trailing bitcast-`FetchParameters` slot
@@ -116,19 +117,19 @@ pub mod analyze_transpiled_module {
         }
     }
 
-    /// Kept as plain bools for ergonomic field access
-    /// (`mi.flags.contains_import_meta = true`); bitcast at the (de)serialize boundary.
+    /// Kept as plain fields for ergonomic access
+    /// (`mi.flags.contains_import_meta = true`); packed at the serialize boundary.
     #[derive(Clone, Copy, Default)]
     pub struct Flags {
         pub contains_import_meta: bool,
-        pub is_typescript: bool,
+        pub loader: Loader,
         pub has_tla: bool,
     }
     impl Flags {
         #[inline]
         pub(crate) fn to_byte(self) -> u8 {
             (self.contains_import_meta as u8)
-                | ((self.is_typescript as u8) << 1)
+                | ((self.loader.is_typescript() as u8) << 1)
                 | ((self.has_tla as u8) << 2)
         }
     }
@@ -466,10 +467,10 @@ pub mod analyze_transpiled_module {
     }
 
     impl ModuleInfo {
-        pub fn create(is_typescript: bool) -> Box<Self> {
-            Box::new(Self::init(is_typescript))
+        pub fn create(loader: Loader) -> Box<Self> {
+            Box::new(Self::init(loader))
         }
-        fn init(is_typescript: bool) -> Self {
+        fn init(loader: Loader) -> Self {
             Self {
                 strings_map: HashMap::default(),
                 strings_buf: Vec::new(),
@@ -478,7 +479,7 @@ pub mod analyze_transpiled_module {
                 buffer: Vec::new(),
                 record_kinds: Vec::new(),
                 flags: Flags {
-                    is_typescript,
+                    loader,
                     ..Flags::default()
                 },
                 exported_names: HashMap::default(),
@@ -711,7 +712,7 @@ pub mod analyze_transpiled_module {
         /// of a chunk in parallel, each into its own `ModuleInfo`, then appends
         /// them to the chunk's `ModuleInfo` in output order, so the chunk's
         /// record lists its dependencies in the order JSC's parser would derive
-        /// from the printed source. `is_typescript` describes the destination
+        /// from the printed source. `loader` describes the destination
         /// module and is left alone.
         pub fn append(&mut self, other: &ModuleInfo) {
             debug_assert!(!self.finalized);
@@ -843,7 +844,7 @@ pub mod analyze_transpiled_module {
                             if let Imported::Single {
                                 record_kinds_idx, ..
                             } = ip.imported
-                                && self.flags.is_typescript
+                                && self.flags.loader.is_typescript()
                             {
                                 ts_fixups.push(record_kinds_idx);
                             }
@@ -6064,16 +6065,6 @@ pub(crate) mod __gated_printer {
                             }
                         }
 
-                        self.prev_stmt_tag = new_tag;
-                        return Ok(());
-                    }
-
-                    if record
-                        .flags
-                        .contains(ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                        && record.path.is_disabled
-                        && record.kind.is_common_js()
-                    {
                         self.prev_stmt_tag = new_tag;
                         return Ok(());
                     }

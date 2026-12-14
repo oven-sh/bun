@@ -224,7 +224,7 @@ impl<'a> Coordinator<'a> {
                     sec: wait_ms / MS_PER_S,
                     nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
                 };
-                let loop_ = self.spawn.vm.event_loop().usockets_loop();
+                let loop_ = self.spawn.vm.event_loop().uws_loop();
                 loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
             } else {
                 self.spawn.vm.event_loop().auto_tick();

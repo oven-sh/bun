@@ -31,13 +31,13 @@ struct Original {
     source: u32,
     line: u32,
     column: u32,
+    name: Option<u32>,
 }
 
 struct Site {
     function: u32,
     site: u32,
     original: Option<Original>,
-    name: Option<u32>,
 }
 
 #[derive(Copy, Clone)]
@@ -68,11 +68,13 @@ pub fn write(
                     source: intern(&mut sources, Source::Module(found.module)),
                     line: found.line,
                     column: found.column,
+                    name,
                 }),
-                (None, Some(name)) => Some(Original {
+                (None, Some(line)) => Some(Original {
                     source: intern(&mut sources, source_without_text(record)),
-                    line: name,
+                    line,
                     column: 0,
+                    name,
                 }),
                 (None, None) => None,
             };
@@ -80,7 +82,6 @@ pub fn write(
                 function: record.function,
                 site: record.site,
                 original,
-                name,
             }
         })
         .collect();
@@ -184,7 +185,7 @@ fn write_mappings(sites: &[Site], out: &mut Vec<u8>) {
         push_delta(out, &mut last_source, original.source);
         push_delta(out, &mut last_line, original.line);
         push_delta(out, &mut last_column, original.column);
-        if let Some(name) = site.name {
+        if let Some(name) = original.name {
             push_delta(out, &mut last_name, name);
         }
     }
@@ -211,7 +212,7 @@ fn write_function_maps(
             starts_by_source[original.source as usize].push(FunctionStart {
                 line: original.line,
                 column: original.column,
-                name: site.name,
+                name: original.name,
             });
         }
     }

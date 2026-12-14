@@ -150,13 +150,19 @@ impl<'a> ImportRecordList<'a> {
     }
 }
 
+/// See [`P::log_position`].
+#[derive(Clone, Copy)]
+pub(crate) struct LogPosition {
+    msgs_len: usize,
+    errors: u32,
+    warnings: u32,
+}
+
 /// See [`P::parser_snapshot`].
 pub(crate) struct ParserSnapshot<'a> {
     lexer: js_lexer::LexerSnapshot<'a>,
     comments_to_preserve_before: Vec<js_ast::G::Comment>,
-    log_msgs_len: usize,
-    log_errors: u32,
-    log_warnings: u32,
+    log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
     has_classic_runtime_warned: bool,
@@ -234,7 +240,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) jsx_transform: JSXTransformType,
     pub(crate) macro_: MacroState<'a>,
     pub(crate) arena: &'a Bump,
-    pub(crate) options: ParserOptions<'a>,
+    pub(crate) options: ParserOptions<'a, 'log>,
+    pub(crate) host: Option<&'log mut dyn crate::Host>,
     pub(crate) define: &'a Define,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub lexer: js_lexer::Lexer<'a, 'log>,
@@ -373,7 +380,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// for deeply nested `infer X extends` constraints inside template literal types
     /// (found by fuzzing). Kept sorted for binary search; stays empty (no allocation)
     /// until a constraint attempt actually backtracks, which is rare in real code.
-    pub(crate) ts_infer_constraint_backtracks: Vec<u32>,
+    pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
     /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
@@ -383,7 +390,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<u32>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -4365,20 +4372,37 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn new_symbol(&mut self, kind: js_ast::symbol::Kind, identifier: &'a [u8]) -> Ref {
-        let inner_index = self.symbols.len() as js_ast::base::RefInt; // @truncate
-        self.symbols.push(Symbol {
+        Self::push_symbol(
+            &mut self.symbols,
+            &mut self.ts_use_counts,
+            self.source,
+            kind,
+            identifier,
+        )
+    }
+
+    /// [`Self::new_symbol`] for a caller that borrows another field.
+    pub(crate) fn push_symbol(
+        symbols: &mut ListManaged<'a, Symbol<'a>>,
+        ts_use_counts: &mut List<'a, u32>,
+        source: &bun_ast::Source<'_>,
+        kind: js_ast::symbol::Kind,
+        identifier: &'a [u8],
+    ) -> Ref {
+        let inner_index = symbols.len() as js_ast::base::RefInt; // @truncate
+        symbols.push(Symbol {
             kind,
             original_name: identifier,
             ..Default::default()
         });
 
         if TYPESCRIPT {
-            self.ts_use_counts.push(0);
+            ts_use_counts.push(0);
         }
 
         Ref::new(
             inner_index,
-            self.source.index.0 as js_ast::base::RefInt,
+            source.index.0 as js_ast::base::RefInt,
             js_ast::base::RefTag::Symbol,
         )
     }
@@ -4520,43 +4544,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &self,
         name: &[u8],
         is_export: bool,
-        is_enum_scope: bool,
-    ) -> js_ast::StoreRef<js_ast::TSNamespaceScope> {
-        let map: Option<js_ast::StoreRef<js_ast::TSNamespaceMemberMap>> = 'brk: {
-            // Merge with a sibling namespace from the same scope
-            if let Some(existing_member) = self.current_scope.members.get(name) {
-                if let Some(member_data) =
-                    self.ref_to_ts_namespace_member.get(&existing_member.ref_)
-                {
-                    if let js_ast::ts::Data::Namespace(ns) = *member_data {
-                        break 'brk Some(ns);
+    ) -> js_ast::StoreRef<js_ast::TSNamespaceMemberMap> {
+        // Merge with a sibling namespace from the same scope
+        if let Some(existing_member) = self.current_scope.members.get(name) {
+            if let Some(member_data) = self.ref_to_ts_namespace_member.get(&existing_member.ref_) {
+                if let js_ast::ts::Data::Namespace(ns) = *member_data {
+                    return ns;
+                }
+            }
+        }
+
+        // Merge with a sibling namespace from a different scope
+        if is_export {
+            if let Some(ns) = &self.current_scope.ts_namespace {
+                let exported: &js_ast::TSNamespaceMemberMap = &ns.exported_members;
+                if let Some(member) = exported.get(name) {
+                    if let js_ast::ts::Data::Namespace(m) = member.data {
+                        return m;
                     }
                 }
             }
+        }
 
-            // Merge with a sibling namespace from a different scope
-            if is_export {
-                if let Some(ns) = self.current_scope.ts_namespace {
-                    let exported: &js_ast::TSNamespaceMemberMap = &ns.exported_members;
-                    if let Some(member) = exported.get(name) {
-                        if let js_ast::ts::Data::Namespace(m) = member.data {
-                            break 'brk Some(m);
-                        }
-                    }
-                }
-            }
-
-            None
-        };
-
-        let exported_members = map
-            .unwrap_or_else(|| js_ast::StoreRef::from_bump(self.arena.alloc(Default::default())));
-        js_ast::StoreRef::from_bump(self.arena.alloc(js_ast::TSNamespaceScope {
-            exported_members,
-            is_enum_scope,
-            arg_ref: Ref::NONE,
-            property_accesses: Default::default(),
-        }))
+        js_ast::StoreRef::from_bump(self.arena.alloc(Default::default()))
     }
 
     // TODO:
@@ -7915,13 +7925,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parser_snapshot(&mut self) -> ParserSnapshot<'a> {
         let comments_to_preserve_before =
             core::mem::take(&mut self.lexer.comments_to_preserve_before);
-        let log = self.log();
+        let log = self.log_position();
         ParserSnapshot {
             lexer: self.lexer.snapshot(),
             comments_to_preserve_before,
-            log_msgs_len: log.msgs.len(),
-            log_errors: log.errors.get(),
-            log_warnings: log.warnings.get(),
+            log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
             has_classic_runtime_warned: self.has_classic_runtime_warned,
@@ -7944,15 +7952,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    pub(crate) fn log_position(&self) -> LogPosition {
+        let log = self.log();
+        LogPosition {
+            msgs_len: log.msgs.len(),
+            errors: log.errors.get(),
+            warnings: log.warnings.get(),
+        }
+    }
+
+    /// Drop what was logged since [`Self::log_position`].
+    pub(crate) fn restore_log(&self, position: LogPosition) {
+        let log = self.log();
+        log.msgs.truncate(position.msgs_len);
+        log.errors.set(position.errors);
+        log.warnings.set(position.warnings);
+    }
+
     /// Undo every parse-pass mutation made since [`Self::parser_snapshot`].
     pub(crate) fn restore_parser_snapshot(&mut self, snapshot: ParserSnapshot<'a>) {
         self.lexer.restore(&snapshot.lexer);
         self.lexer.comments_to_preserve_before = snapshot.comments_to_preserve_before;
 
-        let log = self.log();
-        log.msgs.truncate(snapshot.log_msgs_len);
-        log.errors.set(snapshot.log_errors);
-        log.warnings.set(snapshot.log_warnings);
+        self.restore_log(snapshot.log);
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;
@@ -9172,7 +9194,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
         mut lexer: js_lexer::Lexer<'a, 'log>,
-        mut opts: ParserOptions<'a>,
+        mut opts: ParserOptions<'a, 'log>,
     ) -> Self {
         // Pre-size the parser's per-file name/ref-keyed symbol maps so the
         // common case never re-hashes while it grows. Profiling the runtime
@@ -9277,6 +9299,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
                 has_catch: false,
             },
             source,
+            host: None,
             macro_: MacroState::init(),
             current_scope: scope,
             outer_scopes: BumpVec::new_in(arena),

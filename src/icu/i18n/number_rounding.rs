@@ -31,6 +31,14 @@ impl Digits {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum RoundingPriority {
+    /// The setting that keeps more digits applies.
+    Relaxed,
+    /// The setting that keeps fewer digits applies.
+    Strict,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Rounding {
     Unlimited,
     Fraction(Digits),
@@ -38,8 +46,7 @@ pub(crate) enum Rounding {
     FractionSignificant {
         fraction: Digits,
         significant: Digits,
-        /// The setting that keeps more digits applies.
-        relaxed: bool,
+        priority: RoundingPriority,
     },
     /// Rounds to a multiple of `mantissa` * 10^`magnitude`.
     Increment {
@@ -164,15 +171,14 @@ impl RoundingImpl {
             Rounding::FractionSignificant {
                 fraction,
                 significant,
-                relaxed,
+                priority,
             } => {
                 let by_fraction = -i32::from(fraction.max);
                 let by_significant = magnitude_of_significant(value, significant.max);
                 let old_magnitude = value.get_magnitude();
-                let magnitude = if relaxed {
-                    by_fraction.min(by_significant)
-                } else {
-                    by_fraction.max(by_significant)
+                let magnitude = match priority {
+                    RoundingPriority::Relaxed => by_fraction.min(by_significant),
+                    RoundingPriority::Strict => by_fraction.max(by_significant),
                 };
                 value.round_to_magnitude(magnitude, self.mode);
                 // A tie goes to the fraction digits if rounding has changed the magnitude (9.99 to 10.0).
@@ -182,7 +188,11 @@ impl RoundingImpl {
                     } else {
                         by_significant <= by_fraction
                     };
-                if relaxed == significant_is_finer {
+                let significant_applies = match priority {
+                    RoundingPriority::Relaxed => significant_is_finer,
+                    RoundingPriority::Strict => !significant_is_finer,
+                };
+                if significant_applies {
                     magnitude_of_significant(value, significant.min)
                 } else {
                     -i32::from(fraction.min)

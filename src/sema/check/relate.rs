@@ -2270,7 +2270,7 @@ impl<'p, 's> Checker<'p, 's> {
         // without `-?`.
         let optional = mapped.optional() == MappedModifier::Add || {
             let modifiers = self.mapped_modifiers_type(object);
-            modifiers.is_some_and(|m| self.combined_mapped_optionality(m) > 0)
+            modifiers.is_some_and(|m| self.combined_mapped_optionality(m) == MappedModifier::Add)
         };
         Some(if optional {
             self.optional_property(template)
@@ -2912,15 +2912,14 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.union(&keys))
     }
 
-    /// `getCombinedMappedTypeOptionality`: -1 if optionality is stripped, 1 if it's added.
-    pub(super) fn combined_mapped_optionality(&mut self, t: TypeId) -> i32 {
+    /// `getCombinedMappedTypeOptionality`
+    pub(super) fn combined_mapped_optionality(&mut self, t: TypeId) -> MappedModifier {
         if self.mapped_origin(t).is_some() {
             return match self.mapped_optional_modifier(t) {
-                MappedModifier::Remove => -1,
-                MappedModifier::Add => 1,
+                written @ (MappedModifier::Remove | MappedModifier::Add) => written,
                 MappedModifier::None => match self.mapped_modifiers_type(t) {
                     Some(of) if of != t => self.combined_mapped_optionality(of),
-                    _ => 0,
+                    _ => MappedModifier::None,
                 },
             };
         }
@@ -2932,10 +2931,10 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 first
             } else {
-                0
+                MappedModifier::None
             };
         }
-        0
+        MappedModifier::None
     }
 
     /// `isMappedTypeGenericIndexedAccess`
@@ -5778,7 +5777,7 @@ impl<'p, 's> Checker<'p, 's> {
             stacks.into_iter().filter_map(first).min()
         };
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun {
+        if self.questions.have_begun() {
             return self.compare_ids(t, last).is_ge();
         }
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
@@ -7130,10 +7129,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            TypeData::Template { .. } => {
-                let TypeData::Template { texts, types } = self.data(target) else {
-                    unreachable!()
-                };
+            TypeData::Template {
+                ref texts,
+                ref types,
+            } => {
                 if let TypeData::Template { texts: st, .. } = self.data(source) {
                     if relation == Relation::Comparable {
                         return Ternary::of(!self.templates_definitely_unrelated(st, texts));
@@ -7905,7 +7904,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let target_keys = self.mapped_keys(target);
         let source_keys = self.mapped_keys(source);
-        if self.combined_mapped_optionality(source) < 0 {
+        if self.combined_mapped_optionality(source) == MappedModifier::Remove {
             self.report_unmeasurable(source_keys);
         } else {
             self.report_unreliable(source_keys);

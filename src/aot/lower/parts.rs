@@ -348,7 +348,7 @@ pub(super) fn plan_parts(
     let is_large = hir.text.len() >= LEAST_TEXT || options.divides_small_files;
     let kind_of_source = inputs.files[file.idx()]?.source;
     let can_be_divided = is_large
-        && hir.is_js
+        && hir.is_js()
         && queries.role(file) == FileRole::Inferred
         && kind_of_source == SourceKind::Program
         && !bound.has_loop_types_that_depend_on_order

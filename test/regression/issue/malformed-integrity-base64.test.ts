@@ -1,5 +1,10 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { TestRegistry } from "registry";
+
+const registry = new TestRegistry().start();
+afterAll(() => registry.stop());
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url };
 
 test("malformed integrity base64 in lockfile should be handled gracefully", async () => {
   await using dir = tempDir("malformed-integrity-test", {
@@ -7,17 +12,17 @@ test("malformed integrity base64 in lockfile should be handled gracefully", asyn
       name: "test-malformed-integrity",
       version: "1.0.0",
       dependencies: {
-        "lodash": "4.17.21", // Use a real package that exists
+        "no-deps": "1.0.0",
       },
     }),
   });
 
   // First create a normal lockfile by running install
-  const { exitCode: installExitCode } = Bun.spawnSync({
+  const installExitCode = await Bun.spawn({
     cmd: [bunExe(), "install"],
     cwd: dir,
-    env: bunEnv,
-  });
+    env,
+  }).exited;
 
   if (installExitCode !== 0) {
     throw new Error("Initial install failed");
@@ -35,30 +40,32 @@ test("malformed integrity base64 in lockfile should be handled gracefully", asyn
       "": {
         name: "test-malformed-integrity",
         dependencies: {
-          "lodash": "4.17.21",
+          "no-deps": "1.0.0",
         },
       },
     },
     packages: {
-      "lodash": ["lodash@4.17.21", "", {}, `sha256-${oversizedBase64}`], // This causes the panic
+      "no-deps": ["no-deps@1.0.0", "", {}, `sha256-${oversizedBase64}`], // This causes the panic
     },
   };
 
   await Bun.write(`${dir}/bun.lock`, JSON.stringify(lockfile, null, 2));
 
   // Now run any command that would parse the lockfile - this should not panic
-  const { stdout, stderr, exitCode } = Bun.spawnSync({
+  await using proc = Bun.spawn({
     cmd: [bunExe(), "install", "--dry-run"],
     cwd: dir,
-    env: bunEnv,
+    env,
+    stderr: "pipe",
   });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  expect(normalizeBunSnapshot(stdout.toString(), dir)).toMatchInlineSnapshot(`
+  expect(normalizeBunSnapshot(stdout, dir)).toMatchInlineSnapshot(`
     "bun install <version> (<revision>)
 
-     lodash@4.17.21 done"
+     no-deps@1.0.0 done"
   `);
-  const err = normalizeBunSnapshot(stderr.toString(), dir);
+  const err = normalizeBunSnapshot(stderr, dir);
   expect(err).toContain("warn: Unsupported or malformed integrity hash; ignoring");
   expect(err).not.toContain("error:");
   expect(exitCode).toMatchInlineSnapshot(`0`);

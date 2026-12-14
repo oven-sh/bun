@@ -32,8 +32,8 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
-    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsError, JsResult,
-    Node, PendingAbortSignal, StringJsc as _, VirtualMachine,
+    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
+    PendingAbortSignal, StringJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -499,7 +499,7 @@ pub(crate) struct ServePlugins {
 enum ServePluginsState {
     Unqueued(Box<[Box<[u8]>]>),
     Pending {
-        /// `None` while `load_and_resolve_plugins_for_serve` runs and after it threw.
+        /// `None` until `load_and_resolve_plugins_for_serve` has returned.
         plugin: Option<JSBundler::OwnedPlugin>,
         /// Promise may be empty if the plugin load finishes synchronously.
         promise: jsc::JSPromiseStrong,
@@ -566,7 +566,7 @@ impl ServePlugins {
         global: &JSGlobalObject,
         cb: ServePluginsCallback<'_>,
         server: super::AnyServer,
-    ) -> JsResult<GetOrStartLoadResult<'a>> {
+    ) -> GetOrStartLoadResult<'a> {
         let this: &Self = self;
         // Keeps `this` alive across re-entrant JS in `load_and_resolve_plugins`.
         let this_ref = self.clone();
@@ -586,23 +586,30 @@ impl ServePlugins {
                             this.dev_server.set(Some(server));
                         }
                     }
-                    return Ok(GetOrStartLoadResult::Pending);
+                    return GetOrStartLoadResult::Pending;
                 }
                 ServePluginsState::Settled => {
-                    return Ok(match this.loaded.get() {
+                    return match this.loaded.get() {
                         Some(plugins) => GetOrStartLoadResult::Ready(Some(plugins)),
                         None => GetOrStartLoadResult::Err,
-                    });
+                    };
                 }
             }
             // could jump to any branch if synchronously resolved
-            this_ref.load_and_resolve_plugins(global)?;
+            if let Err(err) = this_ref.load_and_resolve_plugins(global) {
+                this.handle_on_reject(global, global.take_exception(err));
+            }
         }
     }
 
+    /// After an `Err` the state is `Pending`.
     fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
-        let state = self.state.borrow();
-        let ServePluginsState::Unqueued(plugin_list) = &*state else {
+        let unqueued = self.state.replace(ServePluginsState::Pending {
+            promise: jsc::JSPromiseStrong::init(global),
+            plugin: None,
+            html_bundle_routes: Vec::new(),
+        });
+        let ServePluginsState::Unqueued(plugin_list) = &unqueued else {
             unreachable!()
         };
         let bunfig_path: &[u8] = &global.bun_vm().transpiler.get().options.bunfig_path;
@@ -620,21 +627,14 @@ impl ServePlugins {
         }
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
-        drop(state);
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
-        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
+        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get() {
             let mut iter = config_plugins.array_iterator(global)?;
             while let Some(config_plugin) = iter.next()? {
                 plugin_js_array.push(global, config_plugin)?;
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
-
-        self.state.replace(ServePluginsState::Pending {
-            promise: jsc::JSPromiseStrong::init(global),
-            plugin: None,
-            html_bundle_routes: Vec::new(),
-        });
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
@@ -859,30 +859,12 @@ fn idle_timeout_warning_user_data() -> *mut c_void {
 }
 
 #[inline(never)] // Once, not once for each kind of server.
-fn copy_url_and_headers_of_mux_request(
-    request_object: &Request,
-    req: &uws::H3::Request,
-    is_https: bool,
-) {
+fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::Request) {
     request_object.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
-        .map(|host| {
-            let fmt = bun_fmt::HostFormatter {
-                is_https,
-                host,
-                port: None,
-            };
-            let mut s = Vec::new();
-            let _ = write!(
-                &mut s,
-                "{}://{}",
-                if is_https { "https" } else { "http" },
-                fmt
-            );
-            s
-        });
+        .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
     if !path.is_empty() && path[0] == b'/' {
         if let Some(mut s) = prefix {
@@ -1062,7 +1044,7 @@ fn request_ip(config: &ServerConfig, cx: &mut JsScope<'_>, request: &Request) ->
         cx.global(),
         &info.ip,
         u16::try_from(info.port).expect("int cast"),
-        info.is_ipv6,
+        info.family,
     )
 }
 
@@ -1108,13 +1090,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if let Some(p) = self.plugins.get() {
             let global = self.global();
             let server = self.as_any_server();
-            return match p.get_or_start_load(&global, callback, server) {
-                Ok(r) => r,
-                Err(JsError::Thrown | JsError::Terminated) => {
-                    panic!("unhandled exception from ServePlugins.getStartOrLoad")
-                }
-                Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
-            };
+            return p.get_or_start_load(&global, callback, server);
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)
@@ -1883,7 +1859,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_development(&self) -> bool {
-        self.is_development
+        self.development.is_development()
     }
 
     pub(crate) fn finalize(&self) {
@@ -2096,7 +2072,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        self.is_development
+        self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
@@ -2168,7 +2144,9 @@ impl<const SSL: bool> NewServer<SSL> {
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
-            len > 0 || is_transfer_encoding || (MUX && !resp.request_body_ended())
+            len > 0
+                || is_transfer_encoding
+                || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
             ctx.pending_request_body(global)
@@ -2185,7 +2163,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let request = RefPtr::new(Request::init(
             ctx.method,
             AnyRequestContext::init(ctx_ptr.as_ptr()),
-            SSL,
+            Self::SCHEME,
             Some(signal),
             body_hive,
         ));
@@ -2193,10 +2171,10 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // `Request.url` and `.headers` read a `uws::Request` lazily. HTTP/2 and HTTP/3 have none, so both are filled in now.
         if MUX && let uws::AnyRequest::H3(req) = req {
-            copy_url_and_headers_of_mux_request(&request, req, SSL);
+            copy_url_and_headers_of_mux_request(&request, req);
         }
 
-        if self.is_development {
+        if self.development.is_development() {
             ctx.flags.set_is_web_browser_navigation(
                 req.header(b"sec-fetch-dest")
                     .is_some_and(|fetch_dest| fetch_dest == b"document"),

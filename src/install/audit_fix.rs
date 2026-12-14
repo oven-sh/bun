@@ -19,8 +19,8 @@ use crate::package_manager_real::enqueue_dependency_with_main;
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
 use crate::update_transitive::{pretty_update_row, row_glyphs};
 use crate::{
-    Dependency, DependencyID, PackageID, PackageManager, PackageNameHash, ResolutionTag,
-    dependency, invalid_package_id,
+    Dependency, DependencyID, PackageID, PackageManager, PackageNameHash, ResolutionKind,
+    ResolutionTag, dependency, invalid_package_id,
 };
 
 mod json;
@@ -61,10 +61,18 @@ pub struct Blocker {
     pub dependent: Box<[u8]>,
     pub range: Box<[u8]>,
     pub bundled: bool,
-    pub peer: bool,
-    pub latest_fixes: bool,
+    pub kind: BlockerKind,
     /// `OverrideSelector::key` of the `overrides` rule that holds the version.
     pub override_rule: Option<Box<[u8]>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum BlockerKind {
+    /// `--latest` would rewrite the range.
+    LatestFixes,
+    /// A peer dependency's own range.
+    Peer,
+    Other,
 }
 
 pub struct BlockedFix {
@@ -73,6 +81,12 @@ pub struct BlockedFix {
     pub needs: Box<[u8]>,
     pub needs_is_downgrade: bool,
     pub blockers: Vec<Blocker>,
+}
+
+impl BlockedFix {
+    fn latest_fixes(&self) -> bool {
+        (self.blockers.iter()).any(|blocker| blocker.kind == BlockerKind::LatestFixes)
+    }
 }
 
 pub struct UnfixableFix {
@@ -331,10 +345,10 @@ pub fn print_unaudited(groups: &[UnauditedRegistry]) {
 fn importer_file(lockfile: &Lockfile, parent: PackageID) -> Option<Box<[u8]>> {
     let buf = lockfile.buffers.string_bytes.as_slice();
     let parent_res = &lockfile.packages.items_resolution()[parent as usize];
-    match parent_res.tag {
-        ResolutionTag::Root => Some(Box::from(&b"package.json"[..])),
-        ResolutionTag::Workspace => {
-            let dir = parent_res.workspace().slice(buf);
+    match parent_res.kind() {
+        ResolutionKind::Root => Some(Box::from(&b"package.json"[..])),
+        ResolutionKind::Workspace(workspace) => {
+            let dir = workspace.slice(buf);
             let file = bun_paths::Path::from_parts(&[dir, b"package.json"]).into_portable();
             Some(file.as_bytes().into())
         }
@@ -352,11 +366,11 @@ fn dependent_label(lockfile: &Lockfile, parent: PackageID) -> Box<[u8]> {
     let buf = lockfile.buffers.string_bytes.as_slice();
     let name = lockfile.packages.items_name()[parent as usize].slice(buf);
     let res = &lockfile.packages.items_resolution()[parent as usize];
-    if res.tag != ResolutionTag::Npm {
+    let ResolutionKind::Npm(npm) = res.kind() else {
         return Box::from(name);
-    }
+    };
     let mut label: Vec<u8> = Vec::new();
-    let _ = write!(label, "{}@{}", BStr::new(name), res.npm().version.fmt(buf));
+    let _ = write!(label, "{}@{}", BStr::new(name), npm.version.fmt(buf));
     label.into_boxed_slice()
 }
 
@@ -541,14 +555,14 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
 
         let mut instance_of: Vec<u32> = vec![u32::MAX; res.len()];
         for pkg_id in 0..res.len() {
-            if res[pkg_id].tag != ResolutionTag::Npm {
+            let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                 continue;
-            }
+            };
             checked_names.insert(name_hashes[pkg_id], ());
             let Some(candidates) = index.by_name.get(&name_hashes[pkg_id]) else {
                 continue;
             };
-            let current = res[pkg_id].npm().version;
+            let current = npm.version;
             let matched: Vec<usize> = candidates
                 .iter()
                 .copied()
@@ -937,8 +951,13 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
                     }
                 },
                 bundled: edge.bundled,
-                peer: edge.peer && edge.override_rule.is_none() && !edge.latest_fixes,
-                latest_fixes: edge.latest_fixes,
+                kind: if edge.latest_fixes {
+                    BlockerKind::LatestFixes
+                } else if edge.peer && edge.override_rule.is_none() {
+                    BlockerKind::Peer
+                } else {
+                    BlockerKind::Other
+                },
                 override_rule: edge.override_rule.clone(),
             };
             // Every edge a rule holds reports the same blocker.
@@ -952,7 +971,11 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         }
         // If the root's copy is upgraded, the vulnerable version is removed even though these peer
         // dependencies' ranges reject the new version.
-        if !(matches!(root_target, Some(Some(_))) && blockers.iter().all(|blocker| blocker.peer)) {
+        if !(matches!(root_target, Some(Some(_)))
+            && blockers
+                .iter()
+                .all(|blocker| blocker.kind == BlockerKind::Peer))
+        {
             for &a in &inst.advisories {
                 advisory_still_present.set(a);
             }
@@ -1081,12 +1104,12 @@ impl FixPlan {
                         Some(rule) if **rule != *item.name => {
                             pretty!(" ({})", escape_control_chars(rule));
                         }
-                        None if blocker.peer => pretty!(" <d>(peer)<r>"),
+                        None if blocker.kind == BlockerKind::Peer => pretty!(" <d>(peer)<r>"),
                         _ => {}
                     }
                     prettyln!("");
                 }
-                if item.blockers.iter().any(|blocker| blocker.latest_fixes) {
+                if item.latest_fixes() {
                     prettyln!("    <cyan>bun audit fix --latest<r>");
                 }
             }
@@ -1242,11 +1265,11 @@ impl FixPlan {
 
         let mut still_vulnerable: Vec<StillVulnerable> = Vec::new();
         for pkg_id in 0..res.len() {
-            if res[pkg_id].tag != ResolutionTag::Npm {
+            let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                 continue;
-            }
+            };
             let name_hash = name_hashes[pkg_id];
-            let version = res[pkg_id].npm().version;
+            let version = npm.version;
             if let Some(list) = planned.by_name.get(&name_hash) {
                 for &i in list {
                     if planned.matches(i, version, buf) {
@@ -1352,10 +1375,11 @@ fn live_edge(
     let deps = lockfile.buffers.dependencies.as_slice();
     let target = *lockfile.buffers.resolutions.get(edge.dep_id as usize)? as usize;
     let res = lockfile.packages.items_resolution().get(target)?;
-    if res.tag != ResolutionTag::Npm
-        || lockfile.packages.items_name_hash()[target] != pin.name_hash
-        || fmt_version(res.npm().version, lockfile.buffers.string_bytes.as_slice())[..]
-            != pin.from[..]
+    let ResolutionKind::Npm(npm) = res.kind() else {
+        return None;
+    };
+    if lockfile.packages.items_name_hash()[target] != pin.name_hash
+        || fmt_version(npm.version, lockfile.buffers.string_bytes.as_slice())[..] != pin.from[..]
     {
         return None;
     }

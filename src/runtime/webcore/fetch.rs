@@ -169,7 +169,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
         global_this,
     )?;
 
-    let blob = Blob::init(body, global_this);
+    let blob = Blob::init(body);
     // `Blob.type` is lowercase.
     blob.content_type
         .set(BlobContentType::owned(mime_type.to_ascii_lowercase()));
@@ -199,12 +199,14 @@ fn system_type_error(err: &bun_sys::Error, global_this: &JSGlobalObject) -> JSVa
 
 /// A pipe or a socket that no `slice()` bounds. It can be slow to end, or never end.
 fn is_unbounded_pipe(body: &HTTPRequestBody) -> bool {
-    if cfg!(windows) || !body.needs_to_read_file() || body.blob().size.get() != blob::MAX_SIZE {
+    let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) else {
+        return false;
+    };
+    if cfg!(windows) || body.blob().size.get() != blob::MAX_SIZE {
         return false;
     }
-    let store = body.store().expect("needs_to_read_file implies store");
     // `stat`, not `open`: opening a FIFO blocks until it has a writer.
-    let stat = match &store.data.as_file().pathlike {
+    let stat = match &file.pathlike {
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
@@ -835,15 +837,12 @@ fn fetch_impl(
                     let readable =
                         body_value.to_readable_stream(&global_this.js_thread(context))?;
                     if !readable.is_empty_or_undefined_or_null() {
-                        if let BodyValue::Locked(locked) = body_value {
-                            if locked.readable.has() {
-                                return Ok(Some(HTTPRequestBody::ReadableStream(
-                                    readable_stream::Strong::init(
-                                        locked.readable.get().unwrap(),
-                                        global_this,
-                                    ),
-                                )));
-                            }
+                        if let BodyValue::Locked(locked) = body_value
+                            && let Some(readable) = locked.readable.get()
+                        {
+                            return Ok(Some(HTTPRequestBody::ReadableStream(
+                                readable_stream::Strong::init(readable, global_this),
+                            )));
                         }
                     }
                 }
@@ -901,7 +900,12 @@ fn fetch_impl(
     // This is not 100% correct.
     // We don't pass along headers, we ignore method, we ignore status code...
     // But it's better than status quo.
-    if url_type != URLType::Remote {
+    let local_path = match url_type {
+        URLType::File => Some(url.path),
+        URLType::Blob => Some(&url.href[b"blob:".len()..]),
+        URLType::Remote => None,
+    };
+    if let Some(local_path) = local_path {
         // https://url.spec.whatwg.org/#file-host: a file: URL names a local file
         // only when its host is empty or "localhost".
         if url_type == URLType::File
@@ -957,14 +961,7 @@ fn fetch_impl(
             }
         }
         let mut path_buf2 = bun_paths::path_buffer_pool::get();
-        let decoded_len = match PercentEncoding::decode_into(
-            &mut path_buf2[..],
-            match url_type {
-                URLType::File => url.path,
-                URLType::Blob => &url.href[b"blob:".len()..],
-                URLType::Remote => unreachable!(),
-            },
-        ) {
+        let decoded_len = match PercentEncoding::decode_into(&mut path_buf2[..], local_path) {
             Ok(n) => n,
             Err(err) => {
                 return Err(
@@ -985,7 +982,7 @@ fn fetch_impl(
             // Support blob: urls
             if url_type == URLType::Blob {
                 if let Some(blob) =
-                    ObjectURLRegistry::singleton().resolve_and_dupe(url_path_decoded, global_this)
+                    ObjectURLRegistry::singleton().resolve_and_dupe(url_path_decoded)
                 {
                     url_string = BunString::create_format(format_args!(
                         "blob:{}",
@@ -1137,19 +1134,16 @@ fn fetch_impl(
             return Ok(rejected_value);
         }
     }
-    if body.needs_to_read_file() {
+    if let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) {
         'prepare_body: {
             let mut open_path_buf = bun_paths::Path::new();
-            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = {
-                let store = body.store().expect("needs_to_read_file implies store");
-                match &store.data.as_file().pathlike {
-                    PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
-                    PathOrFileDescriptor::Path(path) => {
-                        let zpath = path.slice_z(&mut open_path_buf);
-                        let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
-                        // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
-                        bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
-                    }
+            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = match &file.pathlike {
+                PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
+                PathOrFileDescriptor::Path(path) => {
+                    let zpath = path.slice_z(&mut open_path_buf);
+                    let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
+                    // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
+                    bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
                 }
             };
 
@@ -1188,12 +1182,12 @@ fn fetch_impl(
                     }
 
                     // if it's < 32 KB, it's not worth it
-                    if stat.st_size < 32 * 1024 {
+                    const MIN_SIZE: blob::SizeType = 32 * 1024;
+                    let Ok(stat_size @ MIN_SIZE..) = blob::SizeType::try_from(stat.st_size) else {
                         break 'use_sendfile;
-                    }
+                    };
 
                     let original_size = body.blob().size.get();
-                    let stat_size = blob::SizeType::try_from(stat.st_size).expect("int cast");
                     let blob_offset = body.blob().offset.get();
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets

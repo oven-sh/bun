@@ -17,9 +17,10 @@ pub use compile::{
     BuildDiagnostic, CheckedProgram, CompileRequest, Demotion, DemotionCause, EntryPointFailure,
     EntryPoints, FileFinder, FileFinderTables, LoadFailure, LoadedProgram, Locator, PartsOfVisit,
     PassCount, Passes, RoleDecision, TextLocator, check_and_lower, check_and_lower_noting_commits,
-    check_whole_files, decide_roles, drop_thread_caches, keep_verified_roles, load_program,
-    log_message, resolve_names_known_in_part, run_on_one_thread_while, run_on_region_thread,
-    run_on_threads_while, says_that_name_is_not_found, wake_idle_region_threads,
+    check_whole_files, decide_roles, drop_on_region_thread, drop_thread_caches,
+    keep_verified_roles, load_program, log_message, resolve_names_known_in_part,
+    run_on_one_thread_while, run_on_region_thread, run_on_threads_while,
+    says_that_name_is_not_found, wake_idle_region_threads,
 };
 pub use incremental::Incremental;
 
@@ -2351,7 +2352,7 @@ impl<'a> MappedFile<'a> {
         if !reported.external_source.is_empty() {
             return in_original(start, end, reported);
         }
-        let span = (self.mapped.span_map.as_ref())
+        let span = (self.mapped.transform.span_map())
             .map(|span_map| span_map.virtual_to_original_span(start, end));
         match span {
             Some(span) if span.fidelity != Fidelity::None => {
@@ -2376,7 +2377,7 @@ impl<'a> MappedFile<'a> {
     /// `displayMessageArgs`: if `start..end` is exactly an alias segment, the message shows the original name wherever
     /// an argument is the generated name.
     fn show_original_name(&self, start: u32, end: u32, reported: &mut Diagnostic) {
-        let span_map = self.mapped.span_map.as_ref();
+        let span_map = self.mapped.transform.span_map();
         let Some(alias) = span_map.and_then(|it| it.alias_for_virtual_span(start, end)) else {
             return;
         };
@@ -5095,7 +5096,7 @@ fn text_may_declare_a_global(
 fn is_script(host: &dyn Host, path: &[u8], text: &[u8], options: ParseOptions) -> bool {
     let has = |word: &[u8]| strings::contains(text, word);
     let is_module = |hir: &hir::File| {
-        hir.has_module_syntax || hir.is_js && find_commonjs_indicator(hir).is_some()
+        hir.has_module_syntax || hir.is_js() && find_commonjs_indicator(hir).is_some()
     };
     if !has(b"import") && !has(b"export") && !(is_javascript(path) && has(b"require")) {
         return true;
@@ -5665,13 +5666,13 @@ fn check_named_files(
                 FileKind::Json => program.files.hir(FileId(i as u32)).has_parse_diagnostics,
                 // `SkipTypeChecking`, and nothing is emitted for a declaration file.
                 FileKind::Declaration => {
-                    !skip_lib_check && !(skip_default_lib_check && module.is_lib)
+                    !skip_lib_check && !(skip_default_lib_check && module.is_lib())
                         || request.after_file.is_some()
                             && request.plan_options.after_file_only_for_checked_files
-                            && !module.is_lib
+                            && !module.is_lib()
                             && !module.is_from_external_library
                 }
-                FileKind::Ts | FileKind::Tsx => true,
+                FileKind::Code(_) => true,
             }
         })
         .map(|i| FileId(i as u32))
@@ -5934,7 +5935,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     // diagnostics gives its text up (`Files::free_text`).
     let text_of = |file: FileId| {
         let module = &program.files.modules[file.idx()];
-        if module.is_lib || module.is_leaf() && program.files.hir(file).text.is_empty() {
+        if module.is_lib() || module.is_leaf() && program.files.hir(file).text.is_empty() {
             host.read(module.file_name()).unwrap_or_default()
         } else {
             std::borrow::Cow::Borrowed(&program.files.hir(file).text[..])
@@ -6186,7 +6187,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let lost: Guarded<Vec<usize>> = Guarded::new(Vec::new());
     let note_cycles_entered = file_work
         .filter(|work| !(work.is_last_pass)())
-        .and_then(|work| work.note_cycles_entered);
+        .and_then(|work| work.questions.as_ref()?.note_cycles_entered);
     // Which files are final, and the length of the final prefix in program order. The task that checks the next file
     // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_precedence`.
     let final_files = Guarded::new((vec![false; to_check.len()], 0usize));
@@ -6282,7 +6283,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let rank = |file: FileId| program.files.rank_of_file(file);
         // Except for JavaScript that a build doesn't check for errors: to compute the types of a large library twice is expensive.
         let is_unchecked_js = |file: FileId| {
-            program.files.module(file).facts.is_js && !program.files.is_check_js(file)
+            program.files.module(file).facts.kind.is_js() && !program.files.is_check_js(file)
         };
         if (file_work.is_none() || !is_unchecked_js(to_check[index]))
             && let Some(component) = component
@@ -6424,7 +6425,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // those that heavy JavaScript files import, and what those import, go first, in program order, and such a heavy file
         // begins when the last of its own has been taken. Every other heavy file begins at once.
         let mut is_ahead = vec![false; to_check.len()];
-        let waits_for_imports = |file: usize| program.files.hir(to_check[file]).is_js;
+        let waits_for_imports = |file: usize| program.files.hir(to_check[file]).is_js();
         let mut to_follow: Vec<usize> = (queue.iter().copied())
             .filter(|&file| waits_for_imports(file))
             .collect();
@@ -6684,7 +6685,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     checker.set_requested((work.requested)(file));
                 }
                 checker.record_cycles_entered(note_cycles_entered.is_some());
-                let questions = file_work.and_then(|work| Some((work, work.after_file?)));
+                let questions =
+                    file_work.and_then(|work| Some((work, work.questions.as_ref()?.after_file)));
                 let parts_run = AtomicUsize::new(0);
                 let has_part_given_up = AtomicBool::new(false);
                 let part_has_unshared_variances = AtomicBool::new(false);
@@ -6793,7 +6795,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 {
                     after_file(&mut checker, file);
                 }
-                // The flag stays up for `FileWork::after_file`, which asks whether this visit ran out of stack. What
+                // The flag stays up for `Questions::after_file`, which asks whether this visit ran out of stack. What
                 // that raises itself doesn't count.
                 let incomplete = checker.ran_out_of_stack().then_some(file);
                 // The types of a file are computed by what is asked about it. So the last round asks too, in order and in its one
@@ -7523,7 +7525,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let (file, module) = (FileId(i as u32), &program.files.modules[i]);
                 // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
                 // file.
-                let is_excluded = match module.is_lib {
+                let is_excluded = match module.is_lib() {
                     true => !options.lib_replacement,
                     false => !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json),
                 };

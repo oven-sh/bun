@@ -4,11 +4,13 @@ use std::path::{Component, PathBuf};
 
 use mordant_world::ir::{self, DefFlags, Repr, TyFlags};
 use mordant_world::unit::Unit;
-use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{
+    self, CallerBoundsIterator, GenericArgs, Ty, TyCtxt, TypeVisitableExt, TypingEnv,
+};
 use rustc_span::{BytePos, DesugaringKind, ExpnKind, FileName, SourceFile, Span, SyntaxContext};
 use rustc_structures::CrateType;
 
@@ -25,7 +27,10 @@ pub(super) struct Recorder<'tcx> {
     pub(super) foreign_enums: Vec<DefId>,
     /// Whether the compiler evaluates the constants of the current body even if nothing uses it.
     pub(super) always_compiled: bool,
-    pub(super) build_options: FxHashMap<DefId, bool>,
+    pub(super) build_options: FxHashMap<(DefId, GenericArgs<'tcx>), bool>,
+    pub(super) vary_arguments: FxHashSet<DefId>,
+    /// The items whose parameters are still to be recorded.
+    pub(super) with_generics: Vec<DefId>,
 }
 
 pub(super) fn mutability(m: ty::Mutability) -> ir::Mutability {
@@ -49,6 +54,8 @@ impl<'tcx> Recorder<'tcx> {
             foreign_enums: Vec::new(),
             always_compiled: false,
             build_options: FxHashMap::default(),
+            vary_arguments: FxHashSet::default(),
+            with_generics: Vec::new(),
         };
         recorder.sym("");
         recorder.unit.expns.push(Box::default());
@@ -154,13 +161,63 @@ impl<'tcx> Recorder<'tcx> {
             },
             flags: self.def_flags(id, kind),
         };
-        let def = ir::Def(self.unit.defs.len() as u32);
+        let (def, info_kind) = (ir::Def(self.unit.defs.len() as u32), info.kind);
         self.unit.defs.push(info);
         self.defs.insert(id, def);
         if kind == DefKind::Enum && !id.is_local() {
             self.foreign_enums.push(id);
         }
+        if info_kind != ir::DefKind::Other || (kind == DefKind::AssocTy && id.is_local()) {
+            self.with_generics.push(id);
+        }
         def
+    }
+
+    pub(super) fn generics(&mut self, id: DefId) {
+        let tcx = self.tcx;
+        let root = tcx.typeck_root_def_id(id);
+        if tcx.def_kind(root) == DefKind::AnonConst {
+            return;
+        }
+        let identity = ty::GenericArgs::identity_for_item(tcx, root);
+        let params = self.args(identity).into_iter().filter_map(|it| match it {
+            ir::Arg::Ty(ty) => match self.unit.tys[ty.0 as usize].kind {
+                ir::TyKind::Param(name) => Some(name),
+                _ => None,
+            },
+            ir::Arg::ConstParam(name) => Some(name),
+            _ => None,
+        });
+        let params: Box<[ir::Sym]> = params.collect();
+        let parent = tcx.assoc_parent(root).map(|it| it.0).filter(|_| root == id);
+        if params.is_empty() && parent.is_none() {
+            return;
+        }
+        let mut bounds = Vec::new();
+        if root == id && !params.is_empty() {
+            let is_trait = tcx.def_kind(id) == DefKind::Trait;
+            let items = is_trait.then(|| tcx.associated_items(id).in_definition_order());
+            let of_items = (items.into_iter().flatten().filter(|it| it.is_type()))
+                .flat_map(|it| tcx.item_self_bounds(it.def_id).skip_binder().iter());
+            let own = tcx.param_env(id).caller_bounds().all_clauses(tcx);
+            for clause in own.iter().chain(of_items) {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                let of = tcx.instantiate_bound_regions_with_erased(bound).trait_ref;
+                if !tcx.is_sizedness_trait(of.def_id) {
+                    let args = tcx.erase_and_anonymize_regions(of.args);
+                    bounds.push((self.def(of.def_id), self.args(args)));
+                }
+            }
+        }
+        let generics = ir::Generics {
+            def: self.def(id),
+            parent: parent.map(|it| self.def(it)),
+            params,
+            bounds: bounds.into_boxed_slice(),
+        };
+        self.unit.generics.push(generics);
     }
 
     fn def_flags(&self, id: DefId, kind: DefKind) -> DefFlags {
@@ -192,6 +249,10 @@ impl<'tcx> Recorder<'tcx> {
                     .with(DefFlags::UNSAFE, sig.safety().is_unsafe())
                     .with(DefFlags::EXTERN_ABI, !sig.abi().is_rustic_abi())
                     .with(
+                        DefFlags::NO_DYN,
+                        tcx.trait_of_assoc(id).is_some() && tcx.generics_require_sized_self(id),
+                    )
+                    .with(
                         DefFlags::EXPORTED,
                         attrs.contains_extern_indicator() || is_entry,
                     )
@@ -199,6 +260,12 @@ impl<'tcx> Recorder<'tcx> {
                         DefFlags::COLD,
                         attrs.flags.contains(CodegenFnAttrFlags::COLD),
                     )
+                    .with(DefFlags::INLINE_ALWAYS, attrs.inline.always())
+                    .with(
+                        DefFlags::TRACK_CALLER,
+                        attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER),
+                    )
+                    .with(DefFlags::TARGET_FEATURE, !attrs.target_features.is_empty())
             }
             DefKind::Static { mutability, .. } => flags
                 .with(DefFlags::MUTABLE_STATIC, mutability.is_mut())
@@ -207,6 +274,7 @@ impl<'tcx> Recorder<'tcx> {
                     DefFlags::EXPORTED,
                     tcx.codegen_fn_attrs(id).contains_extern_indicator(),
                 ),
+            DefKind::Trait => flags.with(DefFlags::NO_DYN, !tcx.is_dyn_compatible(id)),
             DefKind::Impl { of_trait: true } => flags.with(
                 DefFlags::UNSAFE,
                 tcx.impl_trait_header(id).safety.is_unsafe(),
@@ -311,17 +379,23 @@ impl<'tcx> Recorder<'tcx> {
                 let inputs = sig.inputs().iter().map(|&it| self.ty(it)).collect();
                 ir::TyKind::FnPtr(inputs, self.ty(sig.output()))
             }
-            ty::Closure(id, ..) | ty::Coroutine(id, ..) | ty::CoroutineClosure(id, ..) => {
+            ty::Closure(id, args) | ty::Coroutine(id, args) | ty::CoroutineClosure(id, args) => {
                 let captures = match *ty.kind() {
-                    ty::Closure(_, args) => args.as_closure().upvar_tys(),
-                    ty::Coroutine(_, args) => args.as_coroutine().upvar_tys(),
-                    _ => ty::List::empty(),
+                    ty::Closure(..) => args.as_closure().upvar_tys(),
+                    ty::Coroutine(..) => args.as_coroutine().upvar_tys(),
+                    _ => args.as_coroutine_closure().upvar_tys(),
                 };
                 let captures = captures.iter().map(|it| self.ty(it)).collect();
-                ir::TyKind::Closure(self.def(id), captures)
+                let around = tcx.generics_of(tcx.typeck_root_def_id(id));
+                let args = self.args(args.truncate_to(tcx, around));
+                ir::TyKind::Closure(self.def(id), captures, args)
             }
             ty::Dynamic(bounds, _) => {
                 ir::TyKind::Dyn(bounds.principal_def_id().map(|id| self.def(id)))
+            }
+            // Two `impl Trait` parameters of a function can be written the same.
+            ty::Param(param) if param.name.as_str().starts_with("impl ") => {
+                ir::TyKind::Param(self.sym(&format!("{}#{}", param.name, param.index)))
             }
             ty::Param(param) => ir::TyKind::Param(self.sym(param.name.as_str())),
             ty::Alias(_, alias) => match alias.kind.try_to_projection() {

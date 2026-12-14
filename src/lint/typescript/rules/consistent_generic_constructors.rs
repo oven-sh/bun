@@ -175,7 +175,7 @@ impl Rule for ConsistentGenericConstructors {
         if type_name != callee_name
             || args.is_empty()
             || type_name.is_any(&BUILT_IN_ARRAYS) && is_reference_to_global(type_name, lhs, &mut cx.state)
-            || Object::of(Some(&cx.language().parser_options)).bool_or("isolatedDeclarations", false)
+            || cx.language().isolated_declarations
         {
             return;
         }

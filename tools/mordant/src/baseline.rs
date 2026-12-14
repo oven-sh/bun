@@ -285,6 +285,7 @@ pub fn emit_hir_then(
     msg: impl Into<String>,
     decorate: impl FnOnce(&mut Diag<'_>),
 ) {
+    let decorate: Box<dyn FnOnce(&mut Diag<'_>) + '_> = Box::new(decorate);
     match weigh(cx, lint, span, hir_id) {
         Verdict::Silent => {}
         Verdict::Lint => span_lint_hir_and_then(cx, lint, hir_id, span, msg.into(), decorate),
@@ -325,12 +326,16 @@ rustc_lint::declare_lint_pass!(BaselineWriter => []);
 
 impl<'tcx> LateLintPass<'tcx> for BaselineWriter {
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
+        let mut counts = BTreeMap::new();
         let over = match state() {
             Some(Baseline {
                 mode: Mode::Ratchet { recorded, held },
                 ..
             }) => {
                 let held = std::mem::take(&mut *held.lock().unwrap());
+                for ((lint, file), _) in &held {
+                    *counts.entry(baseline_file::entry(lint, file)).or_default() += 1;
+                }
                 print_over(cx, recorded, held)
             }
             // A test build runs no lint that records, so it leaves the
@@ -344,7 +349,7 @@ impl<'tcx> LateLintPass<'tcx> for BaselineWriter {
             }
             _ => 0,
         };
-        summarize(cx, over);
+        summarize(cx, over, counts);
     }
 }
 
@@ -386,13 +391,16 @@ fn print_over(
 
 /// One line for the reader when `over` is not 0, and under `cargo mordant`
 /// this unit's `.over` file, which `cargo mordant` reads whether cargo
-/// compiled the unit again or not. It is empty when `over` is 0.
-fn summarize(cx: &LateContext<'_>, over: usize) {
+/// compiled the unit again or not. It is empty when `over` is 0. The `.found` file has all `counts`.
+fn summarize(cx: &LateContext<'_>, over: usize, counts: BTreeMap<String, u64>) {
     let name = section_name(cx);
     if let Some((dir, unit)) = crate::unused_pub::this_unit(cx) {
         let count = (over > 0).then_some((name.as_str(), over));
         let result = crate::unused_pub::records::write_over(&unit.over(&dir), count);
         crate::unused_pub::written(cx, result);
+        let section = name.clone();
+        let found = crate::unused_pub::records::Found { section, counts };
+        crate::unused_pub::written(cx, found.write(&unit.found(&dir)));
     }
     if over == 0 {
         return;

@@ -9,7 +9,7 @@ use crate::builtins::resolve::{ModuleObjectOwner, ModuleObjectUse};
 use crate::builtins::runtime_uses::{Mentions, RoadsToNamespaces};
 use crate::builtins::table::{ModuleFlags, module_by_specifier, module_data, runtime_function};
 use crate::builtins::{
-    AsksOfText, BuiltinId, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses,
+    AsksOfText, BuiltinId, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect,
 };
 use crate::ir::InParallel;
 use crate::ir::parallel::map_each;
@@ -76,7 +76,7 @@ pub(crate) fn uses_of_what_start_reads(
     let handed_to_the_start = Mentions {
         mentioned: used_at_start,
         exposed: used_at_start,
-        is_of_program: true,
+        dialect: SourceDialect::Program,
         ..Mentions::default()
     };
     RuntimeUses::of_mentions(&handed_to_the_start, platform)
@@ -210,7 +210,7 @@ pub(crate) fn collect_runtime_roots(
     let is_held_whatever_texts_ask = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
-        || contents.names_worker_constructor
+        || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path
         || lets_in_what_nobody_names;
@@ -224,7 +224,7 @@ pub(crate) fn collect_runtime_roots(
     let keeps_code_without_names = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
-        || contents.names_worker_constructor
+        || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path;
     if further.may_interpret_files && (further.leaves_compiled_files || imports_uncompiled_code) {

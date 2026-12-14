@@ -311,13 +311,13 @@ pub mod dir_entry {
     }
 }
 
-/// Per-entry hook invoked by `readdir`, which lends it the filesystem it is running on.
+/// Per-entry hook invoked by `readdir`.
 pub trait DirEntryIterator {
-    fn next<R: EntryKindResolver>(&mut self, fs: &R, entry: &Entry);
+    fn next(&mut self, entry: &Entry);
 }
 
 impl DirEntryIterator for () {
-    fn next<R: EntryKindResolver>(&mut self, _fs: &R, _entry: &Entry) {}
+    fn next(&mut self, _entry: &Entry) {}
 }
 
 pub struct DirEntry {
@@ -359,7 +359,7 @@ impl DirEntry {
     ) -> crate::CrateResult<Option<&Entry>> {
         use bun_sys::FileKind as DK;
         let name_slice = entry.name.slice_u8();
-        let found_kind: Option<EntryKind> = match entry.kind {
+        let found_kind: Option<EntryKind> = match entry.kind() {
             DK::Directory => Some(EntryKind::Dir),
             DK::File => Some(EntryKind::File),
 
@@ -480,19 +480,18 @@ impl DirEntry {
     }
 
     /// Debug-only contract check: every `.data` probe must run under
-    /// `entries_mutex`, because a stale-generation re-read
-    /// (`RealFS::entries_at_locked`) rewrites the `DirEntry` in place under
+    /// the `entries` lock, because `entries_at` rewrites the `DirEntry` in place under
     /// that lock and frees the old map's buckets. This assert turns the next
     /// unlocked probe into a deterministic debug-build failure instead of a
     /// rare segfault.
     #[inline]
-    fn debug_assert_entries_mutex_held() {
+    fn debug_assert_entries_locked() {
         debug_assert!(
             crate::fs::FileSystem::get()
                 .fs
-                .entries_mutex
+                .entries
                 .is_held_by_current_thread(),
-            "DirEntry.data probed without entries_mutex; a concurrent \
+            "DirEntry.data probed without the entries lock; a concurrent \
              stale-generation re-read frees the map's buckets in place"
         );
     }
@@ -502,7 +501,7 @@ impl DirEntry {
     // lookup key is the lowercased basename; a case-mismatched query still
     // returns the stored entry.
     pub fn get(&self, query_: &[u8]) -> Option<EntryLookup> {
-        Self::debug_assert_entries_mutex_held();
+        Self::debug_assert_entries_locked();
         if query_.is_empty() || query_.len() > MAX_PATH_BYTES {
             return None;
         }
@@ -516,14 +515,14 @@ impl DirEntry {
     /// Looks up a cached entry by name. Takes a `&'static [u8]` that is
     /// already lowercase, so no per-call lowercasing buffer is needed.
     pub(crate) fn get_comptime_query(&self, query_lower: &'static [u8]) -> Option<EntryLookup> {
-        Self::debug_assert_entries_mutex_held();
+        Self::debug_assert_entries_locked();
         let &entry = self.data.get(query_lower)?;
         Some(EntryLookup { entry })
     }
 
     /// True if a cached entry exists for the given already-lowercase name.
     pub fn has_comptime_query(&self, query_lower: &'static [u8]) -> bool {
-        Self::debug_assert_entries_mutex_held();
+        Self::debug_assert_entries_locked();
         self.data.contains_key(query_lower)
     }
 }

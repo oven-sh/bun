@@ -1,6 +1,6 @@
 // Ways from one thread to another. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, inBothModes, passed, type Program } from "./harness/sharing";
+import { analyze, inBothModes, nothingAdded, passed, type Program } from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("it is found to be shared", flags => {
@@ -8,8 +8,6 @@ inBothModes("it is found to be shared", flags => {
   const tracked = `
     ({ ...{ x } }).x
     (({ y, ...rest }) => rest.x)({ x, y: 0 })
-    (([, ...rest]) => rest[0])([0, x])
-    (function () { return arguments[1]; })(0, x)
     ((a = x) => a)()
     ((strings, value) => value)\`\${x}\`
     ({ get y() { return this.x; }, x }).y
@@ -24,45 +22,49 @@ inBothModes("it is found to be shared", flags => {
     (o => { for (const key in o) return o[key]; })(Object.create({ x }))
     (key => (o => (o[key] = { x }, o.x))({}))("__PROTO__".toLowerCase())
     new (class { #x = x; get #y() { return this.#x; } #m() { return this.#y; } m() { return this.#m(); } })().m()
-    (class extends (class { static x = x; }) { static m() { return super.x; } }).m()
     new (class extends (class { m() { return x; } }) { m() { return super.m(); } })().m()
     new (class extends (class { constructor(o) { return o; } }) {})(x)
     new (function (v) { this.v = v; })(x).v
     (F => (F.prototype.x = x, new F().x))(function () {})
-    new (class extends Array { first() { return this[0]; } })(x, 0).slice().first()
-    new (class extends Map { set(k, v) { this.last = v; } })([[0, x]]).last
-    (() => { try { (() => { try { throw x; } finally {} })(); } catch (e) { return e; } })()
     (r => (x instanceof { [Symbol.hasInstance](v) { r = v; } }, r))()
     (r => { { using _ = { x, [Symbol.dispose]() { r = this.x; } }; } return r; })()
     (r => { for (const _ of { [Symbol.iterator]: () => ({ next: () => ({}), return: () => (r = x) }) }) break; return r; })()
     (g => (g.next(), g.next(x).value))((function* () { yield yield; })())
-    (g => (g.next(), g.throw(x).value))((function* () { try { yield; } catch (e) { return e; } })())
-    (g => (g.next(), g.return(x).value))((function* () { yield* [1]; })())
     [...(function* () { yield yield* (function* () { return x; })(); })()][0]
-    (function (a, b) { return b; }).bind(null, undefined)(x)
     Function.prototype.call.call(function () { return this; }, x)
     Reflect.construct(function () {}, [], Object.assign(function () {}, { prototype: { x } })).x
-    Object.create(null, Object.getOwnPropertyDescriptors({ get x() { return x; } })).x
-    Object.fromEntries(Object.entries({ x })).x
-    [[[x]]].flat(2).concat([]).toSorted().reduce(a => a)
-    new Map(new Map([[x, 0]])).keys().next().value
     [...new Set().union(new Set([x]))][0]
-    new AggregateError([new Error("", { cause: x })]).errors[0].cause
     (r => (JSON.stringify([{ toJSON() { r = x; } }]), r))()
     (r => ("a".replace(/a/, () => void (r = x)), r))()
-    "a".split({ [Symbol.split]: () => x })
-    (view => (view.buffer.x = x, view.subarray(1).buffer.x))(new Uint8Array(2))
-    (o => (Atomics.compareExchange(o, "v", null, x), Atomics.load(o, "v")))({ v: null })
     (local => (local.value = x, local.value))(new ThreadLocal())
     new Lock().hold(() => x)
     new Thread(v => v, x).join()
     await new Lock().asyncHold(async () => x)
     await Promise.resolve(x).finally(() => {}).then(null).catch(() => {})
-    (await Promise.allSettled([(async () => { throw x; })()]))[0].reason
-    await new Promise(() => { throw x; }).then(() => {}).catch(e => e)
-    (await (async function* () { yield* [Promise.resolve(x)]; })().next()).value
     (await (async function* () {})().return(Promise.resolve(x))).value
     await new Promise(resolve => setImmediate(resolve, x))`;
+  // Each of these reads a name that untracked code may have added to a built-in. In one program they would hide the others.
+  const pastBuiltIns = `
+    (([, ...rest]) => rest[0])([0, x])
+    (function () { return arguments[1]; })(0, x)
+    (class extends (class { static x = x; }) { static m() { return super.x; } }).m()
+    new (class extends Array { first() { return this[0]; } })(x, 0).slice().first()
+    new (class extends Map { set(k, v) { this.last = v; } })([[0, x]]).last
+    (() => { try { (() => { try { throw x; } finally {} })(); } catch (e) { return e; } })()
+    (g => (g.next(), g.throw(x).value))((function* () { try { yield; } catch (e) { return e; } })())
+    (g => (g.next(), g.return(x).value))((function* () { yield* [1]; })())
+    (function (a, b) { return b; }).bind(null, undefined)(x)
+    Object.create(null, Object.getOwnPropertyDescriptors({ get x() { return x; } })).x
+    Object.fromEntries(Object.entries({ x })).x
+    [[[x]]].flat(2).concat([]).toSorted().reduce(a => a)
+    new Map(new Map([[x, 0]])).keys().next().value
+    new AggregateError([new Error("", { cause: x })]).errors[0].cause
+    "a".split({ [Symbol.split]: () => x })
+    (view => (view.buffer.x = x, view.subarray(1).buffer.x))(new Uint8Array(2))
+    (o => (Atomics.compareExchange(o, "v", null, x), Atomics.load(o, "v")))({ v: null })
+    (await Promise.allSettled([(async () => { throw x; })()]))[0].reason
+    await new Promise(() => { throw x; }).then(() => {}).catch(e => e)
+    (await (async function* () { yield* [Promise.resolve(x)]; })().next()).value`;
   const untracked = `
     new Proxy({}, { get: () => x }).y
     Object.create(new Proxy({}, { get: (target, key, receiver) => receiver.x }), { x: { value: x } }).y
@@ -78,7 +80,7 @@ inBothModes("it is found to be shared", flags => {
     (await Array.fromAsync([x]))[0]`;
   // Once for an object of the main thread, and once for a new object that is published by that way.
   const through = (ways: string) => `
-    const boxes = [];
+    const boxes = [], writes = [];
     const checks = [${ways
       .trim()
       .split("\n")
@@ -86,7 +88,8 @@ inBothModes("it is found to be shared", flags => {
         (way, i) => `
       (x => async () => { const y = ${way};
         y.written = ${JSON.stringify(way.trim())}; // shared
-        return x === y; })({}),
+        return x === y; })((x => (writes.push(() =>
+        x.later = ${JSON.stringify(way.trim())}), x))({})), // shared
       async () => { const x = {}; boxes[${i}] = ${way};
         x.published = ${JSON.stringify(way.trim())}; // shared
         return true; },`,
@@ -96,7 +99,13 @@ inBothModes("it is found to be shared", flags => {
     console.log(await new Thread(async () => {
       for (const check of checks) if (!(await check())) return String(check);
       return true;
-    }).asyncJoin());`;
+    }).asyncJoin());
+    for (const write of writes) write();`;
+
+  test("through lookups that reach a built-in, to which nothing is added", async () => {
+    const result = await analyze(through(pastBuiltIns), nothingAdded, ...flags);
+    expect(result).toMatchObject({ missed: [], untracked: [], run: passed });
+  });
 
   test("through the language and the built-ins", async () => {
     expect(await analyze(through(tracked), ...flags)).toMatchObject({ missed: [], untracked: [], run: passed });
@@ -136,6 +145,7 @@ inBothModes("it is found to be shared", flags => {
     console.log(true);`;
   const programs: Record<string, Program> = {
     "through untracked code": through(untracked),
+    "through lookups that reach a built-in": through(pastBuiltIns),
     "a function that the timer of a thread is given later": `
       import { EventEmitter } from "node:events";
       const emitter = new EventEmitter();
@@ -569,3 +579,17 @@ inBothModes("it is found to be shared", flags => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
   });
 });
+
+test.concurrent.each([`reverse.call("")`, `concat.call(1n)[0]`, `map.call("a", (value, index, self) => self)[0]`])(
+  "a list is shared through the wrapper that [].%s makes",
+  async call => {
+    const result = await analyze(`const list = [], wrapper = [].${call};
+    wrapper[1] = list;
+    const same = wrapper[1];
+    const thread = new Thread(() => void (same[1] = 1)); // shared
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  },
+);

@@ -453,6 +453,8 @@ pub struct VirtualMachine {
     pub(crate) entered_context: Cell<Option<crate::ContextId>>,
     pub(crate) is_in_on_resolve: Cell<bool>,
     pub test_isolation_enabled: Cell<bool>,
+    /// The same, but also set in the VMs of Threads, which have no test files of their own to clean up after.
+    pub may_have_retired_realms: Cell<bool>,
     /// Counts `bun test --isolate` file swaps. The realm's context keeps its identifier across
     /// them, so a timer or pool job of the realm's remembers the count it was made under: one
     /// made under an earlier count is the finished file's, and is dropped.
@@ -3084,6 +3086,7 @@ impl VirtualMachine {
             entered_context: Cell::new(None),
             is_in_on_resolve: Cell::new(false),
             test_isolation_enabled: Cell::new(false),
+            may_have_retired_realms: Cell::new(false),
             test_isolation_generation: Cell::new(0),
             test_isolation_state: Default::default(),
             _pin: core::marker::PhantomPinned,

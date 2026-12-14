@@ -319,9 +319,12 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
-  "an argument that keeps its constructor runs no untracked code",
-  async () => {
+test.concurrent.each([
+  [[], ["5", "6", "7"]],
+  [["--aot-testing=AssumeNothingAdded"], []],
+])(
+  "an array that keeps its constructor runs untracked code only by way of its prototype %j",
+  async (flags, lines) => {
     using dir = await dirForExecutable("threads-compiled-races", {
       "races.js": `${onFourThreads}
     class Chunks extends Array {}
@@ -337,13 +340,15 @@ test.concurrent(
     const { stdout, stderr, exitCode } = await run(
       bunExe(),
       "compile",
+      ...flags,
       "--explain=sharing",
       join(String(dir), "races.js"),
       "--outfile",
       join(String(dir), "races"),
     );
     expect(stdout + stderr).toContain("aot: sharing: ");
-    expect(stdout + stderr).not.toContain("a thread may run untracked code");
+    expect((stdout + stderr).match(/(?<=a thread may run untracked code.*races\.js:)\d+/g) ?? []).toEqual(lines);
+    expect((stdout + stderr).includes("a thread may run untracked code")).toBe(lines.length > 0);
     expect(exitCode).toBe(0);
   },
   120_000,
@@ -957,7 +962,7 @@ describe.concurrent("what Link assumes of races", () => {
   const rules = {
     "a name that for-in gave is still there": {
       declare: `
-        const source = JSON.parse('{"constructor":1}');
+        const source = Object.fromEntries([[" constructor".trim(), 1]]);
         function valueIn(object) { for (const name in object) return object[name]; }`,
       alone: `console.log(valueIn(source) === 1);`,
       statistic: "RegExpsCompiled", // Those of the library, which is compiled in once the built-ins have escaped.
@@ -1089,6 +1094,16 @@ describe.concurrent("what Link assumes of races", () => {
     );
     expect(count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
     expect(links).toBe(1);
+  }, 120_000);
+
+  test("it does not if that may be an array, to whose prototype untracked code may have added", async () => {
+    const program = `${forIn.declare} const parsed = JSON.parse('{"constructor":1}'), thread = new Thread(valueIn, parsed); console.log(valueIn(parsed) === thread.join());`;
+    const { links, count } = await build(program);
+    expect(count("ImageFunctionsEmitted")).toBeGreaterThan(manyFunctions);
+    expect(links).toBe(2);
+    const precise = await build(program, "--aot-testing=AssumeNothingAdded");
+    expect(precise.count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
+    expect(precise.links).toBe(1);
   }, 120_000);
 
   test("a loop that only Link takes to be reached stays small", async () => {

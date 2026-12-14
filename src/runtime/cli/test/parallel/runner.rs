@@ -735,6 +735,7 @@ pub(crate) fn run_as_worker(
     ctx: Command::Context,
 ) -> ! {
     vm.test_isolation_enabled.set(ctx.test_options.isolate);
+    vm.may_have_retired_realms.set(ctx.test_options.isolate);
     vm.test_isolation_state
         .shares_global
         .set(crate::cli::run_compiled::test_files_share_global(ctx));

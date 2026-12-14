@@ -32,7 +32,7 @@ unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
-    safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
+    safe fn Bun__JSThreads__terminateAndWait(vm: &VM);
     fn Bun__JSThreads__abandonLocks();
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
@@ -283,8 +283,7 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
-            Bun__JSThreads__terminate(self.jsc_vm());
-            Bun__JSThreads__waitUntilNoneRuns(self.jsc_vm());
+            Bun__JSThreads__terminateAndWait(self.jsc_vm());
             self.send_last_messages_of_threads();
             self.take_realm_settings();
         }
@@ -536,6 +535,7 @@ fn configure(vm: &VirtualMachine) {
         let _ = vm.worker.set(Arc::clone(worker));
     }
     vm.hot_reload.set(root.hot_reload.get());
+    (vm.may_have_retired_realms).set(root.may_have_retired_realms.get());
     vm.dns_result_order.set(root.dns_result_order.get());
     let (from, to) = (&root.module_loader, &vm.module_loader);
     (to.interactive_eval_script).set(from.interactive_eval_script.get());
@@ -569,6 +569,10 @@ pub fn context_identifier(vm: &VirtualMachine) -> u32 {
 // HOST_EXPORT(Bun__JSThreads__attachGlobal, c)
 pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
     vm.attach_global(core::ptr::from_ref(global).cast_mut());
+    // As the root does in `swap_global_for_test_isolation`.
+    if let Some(rare) = vm.rare_data.get() {
+        rare.node_quic_callbacks.clear();
+    }
 }
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)

@@ -8,8 +8,8 @@ use core::ptr::NonNull;
 use std::collections::VecDeque;
 
 use bun_collections::HashMap;
-use bun_event_loop::ConcurrentTask::{ConcurrentTask, OwnedConcurrentTask};
-use bun_event_loop::{PostToJs, Taskable};
+use bun_event_loop::ConcurrentTask::{ConcurrentTask, OwnedConcurrentTask, TaskTag};
+use bun_event_loop::{PostToJs, Posted, Taskable};
 use bun_threading::Guarded;
 
 use super::seats::{self, Inbox};
@@ -45,6 +45,16 @@ impl Owner {
         }
     }
 
+    /// None outside a Thread.
+    pub(crate) fn of_current_thread(vm: &VirtualMachine) -> Option<Self> {
+        super::runner::will_use_event_loop();
+        let id = seats::owner();
+        (id != 0).then(|| Self {
+            vm: vm.handle_ref().clone(),
+            id,
+        })
+    }
+
     /// For the owner of something that takes tasks, which has an event loop.
     pub fn is_current_thread(&self, vm: &VirtualMachine) -> bool {
         self.vm == *vm.handle_ref() && (self.id == 0 || self.id == seats::owner())
@@ -54,19 +64,34 @@ impl Owner {
         if self.id == 0 {
             return drop(self.vm.post::<T>(task));
         }
-        drop(self.vm.post_by::<T>(task, |vm, task| {
+        drop(self.post_as(T::TAG, task, ConcurrentTask::create::<T>));
+    }
+
+    fn post_as<T>(
+        &self,
+        tag: TaskTag,
+        task: T,
+        wrap: impl FnOnce(T) -> OwnedConcurrentTask,
+    ) -> Posted<T> {
+        self.vm.post_by(tag, task, |vm, task| {
             // SAFETY: the VM is alive. These are `Sync`, or do not change once it has had a Thread.
             unsafe {
-                if (*vm)
-                    .owners
-                    .deliver(vm, self.id, ConcurrentTask::create::<T>(task))
-                {
+                if (*vm).owners.deliver(vm, self.id, wrap(task)) {
                     (*vm).root_handle().add_keep_alive(1);
                     Bun__JSThreads__requestThread(&*(*vm).jsc_vm.get());
                     self.vm.wake();
                 }
             }
-        }));
+        })
+    }
+}
+
+impl PostToJs for Owner {
+    fn post(&self, task: OwnedConcurrentTask) -> Posted {
+        if self.id == 0 {
+            return PostToJs::post(&self.vm, task);
+        }
+        self.post_as(task.tag(), task, |task| task)
     }
 }
 

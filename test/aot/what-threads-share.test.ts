@@ -1,6 +1,16 @@
 // The sharing analysis. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, apart, inBothModes, passed, type Program } from "./harness/sharing";
+import {
+  analyze,
+  analyzeAsIs,
+  apart,
+  expectAsListed,
+  inBothModes,
+  needlessly,
+  nothingAdded,
+  passed,
+  type Program,
+} from "./harness/sharing";
 import { describe, test } from "./supported";
 
 describe.concurrent("nothing else is shared", () => {
@@ -321,7 +331,7 @@ describe.concurrent("nothing else is shared", () => {
       console.log(log.filter(id => id === thread.id).length === 2); // shared`,
   };
   test.each(Object.keys(programs))("%s", async name => {
-    expect(await analyze(programs[name])).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+    await expectAsListed(name, programs[name]);
   });
 });
 
@@ -351,10 +361,13 @@ inBothModes("native code on a thread", flags => {
   // With an object stored in a module, the library is not told apart from untracked code.
   const patchesModule = `import path from "node:path"; path.kept = {};`;
   const onThread = (expression: string, before = "") =>
-    analyze(`${before} new Thread(() => console.log(${expression})).join();`, ...flags);
+    analyzeAsIs(`${before} console.log(new Thread(() => ${expression}).join());`, ...flags);
+  // Without the switch, printing alone is untracked code.
+  const printedOnThread = (expression: string, before = "") =>
+    analyzeAsIs(`${before} new Thread(() => console.log(${expression})).join();`, nothingAdded, ...flags);
 
   test.each([
-    `{ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" }`,
+    `Bun.inspect({ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" })`,
     `Object.prototype.hasOwnProperty.call(process, "nextTick")`,
     `Object.getOwnPropertyDescriptor(process, "nextTick").enumerable`,
     `Object.defineProperty(process, "nextTick", { enumerable: false }) === process`,
@@ -365,11 +378,19 @@ inBothModes("native code on a thread", flags => {
   ])("is known to run the library for %s", async expression => {
     // The check at run time aborts if the library is compiled for the main thread.
     expect(await onThread(expression)).toMatchObject({ run: passed });
+    expect(await printedOnThread(expression)).toMatchObject({ run: passed });
+  });
+
+  test("is known to run the library to print an object that inspects itself", async () => {
+    const object = `{ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" }`;
+    expect(await printedOnThread(object)).toMatchObject({ run: passed });
   });
 
   test("runs untracked code if it runs the library of a program that patches it", async () => {
-    const { untracked } = await onThread(`Object.values(console).length > 0`, patchesModule);
-    expect(untracked).toContainEqual(expect.stringContaining("a thread may run untracked code"));
+    for (const way of [onThread, printedOnThread]) {
+      const { untracked } = await way(`Object.values(console).length > 0`, patchesModule);
+      expect(untracked).toContainEqual(expect.stringContaining("a thread may run untracked code"));
+    }
   });
 
   test.each([`({ ...console }).log`, `Object.values(console).find(f => f === console.log)`])(
@@ -391,8 +412,9 @@ inBothModes("native code on a thread", flags => {
     `process.cwd().length > 0`,
     `Object.getOwnPropertyDescriptor({ a: console.log }, "a").enumerable`,
     `Object.keys(Math).length === 0`,
-  ])("runs no untracked code for %s", async expression => {
-    expect(await onThread(expression, patchesModule)).toMatchObject({ untracked: [], run: passed });
+  ])("runs only the listed untracked code for %s", async expression => {
+    expect(await onThread(expression, patchesModule)).toMatchObject({ ...needlessly(expression), run: passed });
+    expect(await printedOnThread(expression, patchesModule)).toMatchObject({ untracked: [], run: passed });
   });
 });
 

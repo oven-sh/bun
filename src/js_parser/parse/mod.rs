@@ -1337,7 +1337,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// At the token after a top-level `await`.
     pub(crate) fn check_ambiguous_await(&mut self) {
-        if !self.options.reject_ambiguous_await {
+        if !self.options.purpose.is_compare() {
             return;
         }
         let is_ambiguous = match self.lexer.token {
@@ -1386,7 +1386,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             )
         {
             let mut as_written =
-                (p.options.import_attributes.is_some()).then(|| bun_ast::ImportAttributes {
+                (p.options.purpose.is_compare()).then(|| bun_ast::ImportAttributes {
                     path: path.loc,
                     is_assert: p.lexer.token != T::TWith,
                     pairs: Vec::new(),
@@ -1498,7 +1498,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// What the string literal statement at `loc`, a member of a directive prologue, becomes:
     /// an `S::Directive`, or an `S::Empty` when it is dropped. `None` leaves it as it is.
-    /// `is_prologue` is false for the string that `keep_directives` keeps at the start of a
+    /// `is_prologue` is false for the string that `Purpose::Compare` keeps at the start of a
     /// list that has no prologue: it does not make the code strict.
     #[cold]
     #[inline(never)]
@@ -1517,7 +1517,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             mark_use_strict(p.current_scope, p.outer_scopes.last_mut());
         }
 
-        let value: &'a [u8] = if p.options.keep_directives {
+        let value: &'a [u8] = if p.options.purpose.is_compare() {
             // The text is kept as written because an escape makes it a different directive.
             string_token_text(source.contents(), loc)
         } else if !is_use_strict && string.eql_comptime(b"use strict") {
@@ -1558,8 +1558,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut return_without_semicolon_start: i32 = -1;
         opts.lexical_decl = LexicalDecl::AllowAll;
         let is_prologue = core::mem::take(&mut opts.allow_directive_prologue);
-        // `keep_directives` keeps the string that starts any list of statements, as it is written.
-        let mut is_directive_prologue = is_prologue || p.options.keep_directives;
+        // `Purpose::Compare` keeps the string that starts any list of statements, as it is written.
+        let mut is_directive_prologue = is_prologue || p.options.purpose.is_compare();
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {

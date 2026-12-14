@@ -1887,7 +1887,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
         let is_multiline_comment = text.len() > 1 && text[1] == b'*';
 
         if self.track_comments {
-            // For `Options::comments`, and to subtract comments from the character
+            // For `Purpose::Compare`, and to subtract comments from the character
             // frequency analysis used by symbol minification
             self.all_comments.push(self.range());
         }

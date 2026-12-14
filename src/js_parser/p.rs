@@ -253,7 +253,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_import_meta: bool,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
-    /// For `Options::import_attributes`.
+    /// For `Purpose::Compare`.
     pub(crate) import_attributes: Vec<bun_ast::ImportAttributes>,
     pub(crate) fn_or_arrow_data_parse: FnOrArrowDataParse,
     pub(crate) fn_or_arrow_data_visit: FnOrArrowDataVisit,
@@ -9220,7 +9220,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             true
         };
 
-        lexer.track_comments = opts.features.minify_identifiers || opts.comments.is_some();
+        lexer.track_comments = opts.features.minify_identifiers || opts.purpose.wants_comments();
         let track_scope_uses = opts.bundle && !opts.features.minify_identifiers;
         lexer.track_react_suppressions = opts.features.react_compiler.is_enabled();
 

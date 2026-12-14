@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
 use bun_sort::SharedSort;
@@ -120,24 +122,46 @@ pub struct Parser<'a, 'log> {
     pub(crate) orig_error_count: u32,
 }
 
+#[derive(Clone, Copy)]
+pub enum Purpose<'a> {
+    /// A directive has its string value, an escaped spelling of `"use strict"` is dropped, and the
+    /// prologue of the file moves to `Ast.directives`.
+    Run,
+    /// - Keeps every directive in its original position and with its original text, and keeps
+    ///   `"use asm"`. The string that starts a block is kept the same way.
+    /// - In a script `await` is a name. It is an error if what follows a top-level `await` has
+    ///   other tokens there than in a module.
+    Compare {
+        /// Gets where the comments are.
+        comments: Option<&'a OnceLock<Vec<bun_ast::Range>>>,
+        /// Gets them in the order of the file. The parser does not act on them.
+        import_attributes: &'a OnceLock<Vec<bun_ast::ImportAttributes>>,
+    },
+}
+
+impl Purpose<'_> {
+    pub(crate) fn is_compare(self) -> bool {
+        matches!(self, Purpose::Compare { .. })
+    }
+
+    pub(crate) fn wants_comments(self) -> bool {
+        matches!(
+            self,
+            Purpose::Compare {
+                comments: Some(_),
+                ..
+            }
+        )
+    }
+}
+
 /// The AST borrows `'a` and may outlive `'log`.
 pub struct Options<'a, 'log> {
     pub jsx: options::JSX::Pragma,
     pub ts: bool,
     pub keep_names: bool,
     pub ignore_dce_annotations: bool,
-    /// Keeps every directive in its original position and with its original text, and keeps
-    /// `"use asm"`. The string that starts a block is kept the same way. Otherwise a directive
-    /// has its string value, an escaped spelling of `"use strict"` is dropped, and the prologue
-    /// of the file moves to `Ast.directives`.
-    pub keep_directives: bool,
-    /// In a script `await` is a name. It is an error if what follows a top-level `await` has other
-    /// tokens there than in a module.
-    pub reject_ambiguous_await: bool,
-    /// Gets where the comments are.
-    pub comments: Option<&'a std::sync::OnceLock<Vec<bun_ast::Range>>>,
-    /// Gets the import attributes, in the order of the file. The parser then does not act on them.
-    pub import_attributes: Option<&'a std::sync::OnceLock<Vec<bun_ast::ImportAttributes>>>,
+    pub purpose: Purpose<'a>,
     pub preserve_unused_imports_ts: bool,
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
@@ -202,7 +226,6 @@ impl Options<'_, '_> {
     ///   user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
-    /// - `comments`, `import_attributes` — nothing is lexed.
     pub fn clone_for_lazy_export(&self) -> Self {
         let f = &self.features;
         Options {
@@ -210,10 +233,7 @@ impl Options<'_, '_> {
             ts: self.ts,
             keep_names: self.keep_names,
             ignore_dce_annotations: self.ignore_dce_annotations,
-            keep_directives: self.keep_directives,
-            reject_ambiguous_await: self.reject_ambiguous_await,
-            comments: None,
-            import_attributes: None,
+            purpose: self.purpose,
             preserve_unused_imports_ts: self.preserve_unused_imports_ts,
             use_define_for_class_fields: self.use_define_for_class_fields,
             suppress_warnings_about_weird_code: self.suppress_warnings_about_weird_code,
@@ -334,10 +354,7 @@ impl Options<'_, '_> {
             jsx,
             keep_names: true,
             ignore_dce_annotations: false,
-            keep_directives: false,
-            reject_ambiguous_await: false,
-            comments: None,
-            import_attributes: None,
+            purpose: Purpose::Run,
             preserve_unused_imports_ts: false,
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
@@ -426,7 +443,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         let orig_error_count = log.errors.get();
         let mut lexer = js_lexer::Lexer::init_without_reading(log, source, bump);
         // Must be set before the priming `next()` so leading comments are seen.
-        lexer.track_rare_comments = options.comments.is_some();
+        lexer.track_rare_comments = options.purpose.wants_comments();
         lexer.track_comments = options.features.minify_identifiers || lexer.track_rare_comments;
         lexer.track_react_suppressions = options.features.react_compiler.is_enabled();
         lexer.jsc_builtin_syntax = options.jsc_builtin_syntax;
@@ -1016,8 +1033,8 @@ impl<'a, 'log> Parser<'a, 'log> {
             return Err(crate::Error::SyntaxError);
         }
 
-        // `keep_directives` leaves each directive where it is written.
-        let (directives, stmts): (&'a [Stmt], &'a mut [Stmt]) = if p.options.keep_directives {
+        // `Purpose::Compare` leaves each directive where it is written.
+        let (directives, stmts): (&'a [Stmt], &'a mut [Stmt]) = if p.options.purpose.is_compare() {
             (&[], stmts)
         } else {
             split_directive_prologue(p.arena, stmts)
@@ -2592,11 +2609,15 @@ impl<'a, 'log> Parser<'a, 'log> {
         );
 
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
-        if let Some(comments) = p.options.comments {
-            let _ = comments.set(core::mem::take(&mut p.lexer.all_comments));
-        }
-        if let Some(attributes) = p.options.import_attributes {
-            let _ = attributes.set(core::mem::take(&mut p.import_attributes));
+        if let Purpose::Compare {
+            comments,
+            import_attributes,
+        } = p.options.purpose
+        {
+            if let Some(comments) = comments {
+                let _ = comments.set(core::mem::take(&mut p.lexer.all_comments));
+            }
+            let _ = import_attributes.set(core::mem::take(&mut p.import_attributes));
         }
 
         if reject_import_statements {

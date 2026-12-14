@@ -557,12 +557,12 @@ fn parse_js<'a>(
     opts.features.minify_syntax = options.minify_syntax;
     // A call marked `@__PURE__` still runs unless a bundler removes it, so it is not dead code.
     opts.ignore_dce_annotations = true;
-    opts.keep_directives = true;
-    opts.comments = (options.relayout && options.source_map).then_some(&beside.comments);
-    opts.import_attributes = Some(&beside.import_attributes);
+    opts.purpose = bun_js_parser::Purpose::Compare {
+        comments: (options.relayout && options.source_map).then_some(&beside.comments),
+        import_attributes: &beside.import_attributes,
+    };
     // Accept the same syntax as the runtime.
     opts.features.top_level_await = true;
-    opts.reject_ambiguous_await = true;
     opts.features.standard_decorators = !loader.is_typescript();
     opts.transform_only = true;
     opts.suppress_warnings_about_weird_code = true;

@@ -915,7 +915,7 @@ pub(crate) fn statement_cares_about_scope(stmt: &Stmt) -> bool {
         | SThrow(_) | SBreak(_) | SContinue(_) | SLabel(_) => false,
 
         SLocal(ref local) => local.kind != js_ast::LocalKind::KVar,
-        // With `keep_directives` the string that starts a block is one. Outside the block it could become
+        // With `Purpose::Compare` the string that starts a block is one. Outside the block it could become
         // the directive of a function.
         SDirective(_) => true,
         _ => true,

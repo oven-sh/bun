@@ -3003,15 +3003,14 @@ JSC::EncodedJSValue JSC__JSValue__createEmptyObjectWithNullPrototype(JSC::JSGlob
         JSC::constructEmptyObject(globalObject->vm(), globalObject->nullPrototypeObjectStructure()));
 }
 
-JSC::EncodedJSValue JSC__JSValue__createEmptyObject(JSC::JSGlobalObject* globalObject,
+JSC::JSObject* JSC__JSValue__createEmptyObject(JSC::JSGlobalObject* globalObject,
     size_t initialCapacity)
 {
     // 0 means "unsized", not "zero inline slots": JSC's spread fast path
     // (tryCreateObjectViaCloning) asserts hasInlineStorage() on the source.
     if (!initialCapacity)
-        return JSC::JSValue::encode(JSC::constructEmptyObject(globalObject));
-    return JSC::JSValue::encode(
-        JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), static_cast<unsigned>(std::min(initialCapacity, static_cast<size_t>(JSFinalObject::maxInlineCapacity)))));
+        return JSC::constructEmptyObject(globalObject);
+    return JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), static_cast<unsigned>(std::min(initialCapacity, static_cast<size_t>(JSFinalObject::maxInlineCapacity))));
 }
 
 extern "C" uint64_t Bun__Blob__getSizeForBindings(void* blob);
@@ -5051,6 +5050,15 @@ extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
 {
     // The frames down to the collector take 2.3 KB in a debug build.
     volatile uintptr_t words[3584 / sizeof(uintptr_t)];
+    for (auto& word : words)
+        word = 0;
+}
+
+// For a frame that stays live over many collections: Bun__zeroStackBelow() runs below it, too late for its slots.
+// `bun test` starts up in 23 KB of stack in a release build with ASAN.
+extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackOfStartup()
+{
+    volatile uintptr_t words[64 * KB / sizeof(uintptr_t)];
     for (auto& word : words)
         word = 0;
 }

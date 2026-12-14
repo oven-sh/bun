@@ -70,8 +70,8 @@ impl<'a> InitSources<'a> {
 
 /// `true`, `false` or a number, which is how Bun's on/off options are written.
 pub(crate) fn flag(value: JSValue) -> Option<bool> {
-    if value.is_boolean() {
-        Some(value.as_boolean())
+    if let Some(boolean) = value.get_boolean() {
+        Some(boolean)
     } else if value.is_number() {
         Some(value.to_int32() != 0)
     } else {

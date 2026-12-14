@@ -2587,6 +2587,12 @@ fn is_covered(test_name_str: &bun_core::String) -> bool {
 
 pub(crate) struct TestCommand;
 
+unsafe extern "C" {
+    /// To call before entering a frame that is live while every test file runs: what startup left in slots that the frame never
+    /// writes would keep the first file's global object alive.
+    safe fn Bun__zeroStackOfStartup();
+}
+
 impl TestCommand {
     // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
     // Re-exports moved to top-level `use` per crate map.
@@ -2835,9 +2841,7 @@ impl TestCommand {
         }
 
         if !tz_name.is_empty() {
-            _ = vm
-                .global()
-                .set_time_zone(&EncodedSlice::from_bytes(tz_name));
+            Self::set_time_zone(vm, tz_name);
         }
         let _ = vm.test_isolation_state.time_zone.set(Box::from(tz_name));
         if vm.test_isolation_enabled.get() {
@@ -2853,6 +2857,7 @@ impl TestCommand {
             // Worker mode: skip discovery; files arrive over stdin and
             // results go out over fd 3. Never returns.
             crate::run_command::start_profilers(vm, ctx);
+            Bun__zeroStackOfStartup();
             ParallelRunner::run_as_worker(reporter, vm, ctx);
         }
 
@@ -3174,6 +3179,7 @@ impl TestCommand {
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
+                Bun__zeroStackOfStartup();
                 Self::run_all_tests(reporter, vm, test_files);
             }
         }
@@ -3700,6 +3706,12 @@ impl TestCommand {
             }
             .begin()
         });
+    }
+
+    // Not inlined: the frame of `exec` is live while every file runs, and the GC scans it.
+    #[inline(never)]
+    fn set_time_zone(vm: &VirtualMachine, name: &[u8]) {
+        _ = vm.global().set_time_zone(&EncodedSlice::from_bytes(name));
     }
 
     // Not inlined: the bytes of the resolver's result that nothing wrote are old stack, and the GC scans `run`'s frame while the file runs.

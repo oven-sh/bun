@@ -6,7 +6,7 @@ import { test } from "./supported";
 
 // Two calls of import() whose loads overlap: the second comes to modules that the first one is still loading, so the loader goes through it module by
 // module. That makes no record, registry entry or promise for a module until something else asks for it.
-// What runs when must not depend on it. BUN_JSC_seedForCellsOfLoads makes them at random steps.
+// What runs when must not depend on it. BUN_JSC_moduleLoadingRandomSeed makes them at random steps.
 const suffix = isWindows ? ".exe" : "";
 
 async function build(files: Record<string, string>) {
@@ -23,7 +23,7 @@ async function outputs(dir: string) {
   const seeds = [undefined, "1", "7", "40", "99"];
   return await Promise.all(
     seeds.map(async seed => {
-      const env = seed ? { ...bunEnv, BUN_JSC_seedForCellsOfLoads: seed } : bunEnv;
+      const env = seed ? { ...bunEnv, BUN_JSC_moduleLoadingRandomSeed: seed } : bunEnv;
       const { stdout, stderr, exitCode } = await run([join(dir, "main" + suffix)], dir, env);
       return { seed, stdout, stderr: exitCode ? stderr : "", exitCode };
     }),

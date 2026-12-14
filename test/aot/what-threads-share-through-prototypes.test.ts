@@ -2,6 +2,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { without } from "./harness/capabilities";
 import { slot, spawned } from "./harness/commands";
 import { analyze, analyzeAsIs, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { describe, test } from "./supported";
@@ -142,7 +143,7 @@ describe.concurrent("what is stored on a built-in", () => {
   });
 
   // On Windows an addon needs an import library.
-  test.skipIf(isWindows || !Bun.which("cc")).each([
+  test.skipIf(isWindows || !!without("C compiler")).each([
     [`Map.box = list`, `addon.exports.it.box`],
     [`addon.exports.it.box = list`, `Map.box`],
     [`addon.exports.box = list`, `Map.added.box`],

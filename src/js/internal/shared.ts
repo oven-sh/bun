@@ -270,6 +270,8 @@ function getLazy<T>(initializer: () => T) {
   let value: T;
   let initialized = false;
   return function () {
+    // On ARM64 another thread could see the flag before the value.
+    if (USES_THREADS) return (value ??= initializer());
     if (initialized) return value;
     value = initializer();
     initialized = true;

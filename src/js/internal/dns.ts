@@ -266,6 +266,7 @@ function setDefaultResultOrder(value: string) {
 }
 
 function getDefaultResultOrder(): string {
+  if (USES_THREADS) return dnsOrder ?? getRuntimeDefaultResultOrderOption();
   return (dnsOrder ??= getRuntimeDefaultResultOrderOption());
 }
 

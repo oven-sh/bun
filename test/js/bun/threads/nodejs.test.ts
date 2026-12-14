@@ -132,6 +132,24 @@ describe("bun --useJSThreads", () => {
     });
   });
 
+  test.concurrent("--trace-env prints a read while another thread is printing one", async () => {
+    const files = {
+      "main.js": `
+        Error.prepareStackTrace = () => {
+          process.env.KEY_NESTED;
+          if (Thread.current.id === 0) new Thread(() => process.env.KEY_OF_THREAD).join();
+          return "";
+        };
+        process.env.KEY_OF_MAIN;`,
+    };
+    const { stderr, exitCode } = await run(
+      [bunExe(), "--useJSThreads", "--trace-env", "--trace-env-js-stack", "main.js"],
+      files,
+    );
+    expect(stderr.match(/KEY_\w+/g)).toEqual(["KEY_OF_THREAD", "KEY_OF_MAIN"]);
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("a Proxy of an emitter is asked the same as without threads", async () => {
     const files = {
       "main.js": `

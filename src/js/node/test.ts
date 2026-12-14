@@ -1527,6 +1527,10 @@ let asyncLocalStorage: { getStore(): TestNode | undefined; run<T>(store: TestNod
 function getAsyncLocalStorage() {
   if (asyncLocalStorage === undefined) {
     const { AsyncLocalStorage } = require("node:async_hooks");
+    if (USES_THREADS) {
+      const made = new AsyncLocalStorage();
+      return require("internal/threads").exclusively(() => (asyncLocalStorage ??= made));
+    }
     asyncLocalStorage = new AsyncLocalStorage();
   }
   return asyncLocalStorage;

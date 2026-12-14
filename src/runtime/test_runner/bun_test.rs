@@ -1,6 +1,7 @@
 use core::cell::{Cell, OnceCell};
 use core::fmt;
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
@@ -419,6 +420,9 @@ pub(crate) struct BunTestRoot {
     pub(crate) file_generation: Cell<u32>,
 }
 
+/// A copy of `BunTestRoot::file_generation` for the main thread's `Thread`s, which cannot reach its runner.
+pub(crate) static FILE_GENERATION_FOR_THREADS: AtomicU32 = AtomicU32::new(0);
+
 impl BunTestRoot {
     pub(crate) fn init() -> BunTestRoot {
         BunTestRoot {
@@ -473,6 +477,9 @@ impl BunTestRoot {
 
         debug_assert!(!self.has_active_file());
         self.file_generation.update(|generation| generation.wrapping_add(1));
+        if jsc::js_threads::enabled() {
+            FILE_GENERATION_FOR_THREADS.store(self.file_generation.get(), Ordering::Release);
+        }
 
         self.active_file.set(Some(Rc::new(BunTest::init(
             self.preload(),

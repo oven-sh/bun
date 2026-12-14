@@ -999,6 +999,10 @@ class Worker extends EventEmitter {
     this.#worker.addEventListener("messageerror", this.#onMessageError.bind(this));
 
     if (this.#urlToRevoke) {
+      if (USES_THREADS && !urlRevokeRegistry) {
+        const made = new FinalizationRegistry<string>(url => URL.revokeObjectURL(url));
+        require("internal/threads").exclusively(() => (urlRevokeRegistry ??= made));
+      }
       if (!urlRevokeRegistry) {
         urlRevokeRegistry = new FinalizationRegistry<string>(url => {
           URL.revokeObjectURL(url);

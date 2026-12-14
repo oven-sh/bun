@@ -1192,6 +1192,115 @@ const cases = {
     assert.deepStrictEqual(heard, [1, 2]);
   },
 
+  async "process.finalization keeps what each thread registers and drops what it unregisters"() {
+    const all = await race(id => {
+      const own = { kept: [], ran: [] };
+      const register = id % 2 ? process.finalization.register : process.finalization.registerBeforeExit;
+      for (let i = 0; i < 100; i++) {
+        const stays = {},
+          goes = {};
+        own.kept.push(stays, goes);
+        register(stays, () => own.ran.push(i));
+        register(goes, () => own.ran.push("unregistered"));
+        process.finalization.unregister(goes);
+      }
+      return own;
+    });
+    process.on("exit", () => {
+      for (const { ran } of all) assert.deepStrictEqual(ran, [...Array(100).keys()]);
+    });
+  },
+
+  async "a destroyed ZIP archive closes its sources while another thread makes entries"() {
+    process.removeAllListeners("warning");
+    const { ZipEntry, createZipArchive } = require("node:zlib");
+    const { Readable } = require("node:stream");
+    const make = () => ZipEntry.createSymlink("link", "target");
+    const destroy = entries => new Promise(resolve => createZipArchive(entries()).on("close", resolve).destroy());
+
+    const sources = Array.from({ length: 24 }, () => new Readable({ read() {} }));
+    await destroy(function* () {
+      for (const entry of sources.map((source, i) => ZipEntry.createStream("file" + i, source))) {
+        new Thread(make).join();
+        yield entry;
+      }
+    });
+    assert.strictEqual(sources.filter(source => !source.destroyed).length, 0);
+
+    // It gives up on an iterator without an end, whichever thread makes the entries.
+    for (const next of [make, () => new Thread(make).join()]) {
+      let taken = 0;
+      await destroy(function* () {
+        while (taken++ < 100) yield next();
+      });
+      assert.strictEqual(taken, 16);
+    }
+
+    let left = 24;
+    await destroy(function* () {
+      for (const entry of new Thread(() => Array.from({ length: 24 }, make)).join()) {
+        left--;
+        yield entry;
+      }
+    });
+    assert.strictEqual(left, 0);
+  },
+
+  async "a trace category is enabled for as long as any thread has enabled it"() {
+    const { createTracing, getEnabledCategories } = require("node:trace_events");
+    const toggle = times => {
+      const tracing = createTracing({ categories: Array(20).fill("app") });
+      for (let i = 0; i < times; i++) {
+        tracing.enable();
+        assert.strictEqual(getEnabledCategories(), "app");
+        tracing.disable();
+      }
+    };
+    toggle(1);
+    await race(() => toggle(200));
+    assert.strictEqual(getEnabledCategories(), undefined);
+  },
+
+  async "vm modules get distinct default identifiers"() {
+    const { SyntheticModule } = require("node:vm");
+    const all = await race(() => Array.from({ length: 1500 }, () => new SyntheticModule([], () => {}).identifier));
+    assert.strictEqual(new Set(all.flat()).size, 6000);
+  },
+
+  async "a deprecation code warns once"() {
+    const { deprecate } = require("node:util");
+    const warnings = [];
+    process.emitWarning = message => {
+      if (warnings.push(message) > 1) return;
+      new Thread(() => {
+        deprecate(() => {}, "same code", "A")();
+        deprecate(() => {}, "other code", "B")();
+        deprecate(() => {}, "no code")();
+      }).join();
+    };
+    deprecate(() => {}, "first", "A")();
+    assert.deepStrictEqual(warnings, ["first", "other code", "no code"]);
+  },
+
+  async "os.tmpdir converts to the path while other threads call it"() {
+    const os = require("node:os");
+    const { tmpdir } = os;
+    await race(() => {
+      for (let i = 0; i < 1000; i++) assert.strictEqual(`${os.tmpdir}`, tmpdir());
+    });
+  },
+
+  async "v8.cachedDataVersionTag() covers the flags that every thread has set"() {
+    const v8 = require("node:v8");
+    await race(() => {
+      for (let i = 0; i < 300; i++) {
+        const before = v8.cachedDataVersionTag();
+        v8.setFlagsFromString("--x");
+        assert.notStrictEqual(v8.cachedDataVersionTag(), before);
+      }
+    });
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

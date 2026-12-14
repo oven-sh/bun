@@ -1411,6 +1411,10 @@ Server.prototype[kRealListen] = function (
     applyServerCustomOptions(this);
     // Only `bun --hot` sets an id. The next listen() on this address reuses this native server.
     if (handle.id !== "") {
+      if (USES_THREADS) {
+        const made: typeof nativeServerOwners = new (require("internal/primordials").SafeWeakMap)();
+        require("internal/threads").exclusively(() => (nativeServerOwners ??= made));
+      }
       const owners = (nativeServerOwners ??= new (require("internal/primordials").SafeWeakMap)());
       const previous = owners.get(handle);
       owners.set(handle, this);

@@ -66,6 +66,8 @@ var tmpdir = function (): string {
 
   return tmpdir();
 };
+// Each call of it stores another `tmpdir`, which a thread could read before it has its Symbol.toPrimitive.
+const firstTmpdir = tmpdir;
 
 // os.cpus() is super expensive
 // Specifically: getting the CPU speed on Linux is very expensive
@@ -189,7 +191,7 @@ function bound(binding: Binding) {
       return binding.setPriority(pid, priority!);
     },
     get tmpdir() {
-      return tmpdir;
+      return USES_THREADS ? firstTmpdir : tmpdir;
     },
     totalmem: binding.totalmem,
     type: function () {

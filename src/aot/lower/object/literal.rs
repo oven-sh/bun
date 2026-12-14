@@ -110,7 +110,32 @@ impl FileLowering<'_, '_, '_, '_> {
         let Ok(ty) = self.queries.expression_type(source) else {
             return false;
         };
-        self.is_dictionary_type(ty) || self.is_dictionary_with_optional_members(ty)
+        self.is_dictionary_type(ty)
+            || (self.is_dictionary_with_optional_members(ty) && !self.may_be_builtin(source))
+    }
+
+    fn may_be_builtin(&self, value: ExprId) -> bool {
+        let hir = self.hir;
+        let mut pending: SmallVec<[ExprId; 4]> = smallvec![value];
+        while let Some(value) = pending.pop() {
+            let value = self.skip_type_syntax(value);
+            if self.builtins.builtin_of_expression(value).is_some() {
+                return true;
+            }
+            match hir[value].kind {
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or | BinOp::Nullish,
+                    left,
+                    right,
+                } => pending.extend([left, right]),
+                ExprKind::Cond { branches, .. } => {
+                    let Branches { yes, no } = hir.branches(branches);
+                    pending.extend([yes, no]);
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn is_dictionary_with_optional_members(&mut self, ty: CheckerTypeId) -> bool {

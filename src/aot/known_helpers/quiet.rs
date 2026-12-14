@@ -1,8 +1,8 @@
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
-use crate::builtins::table::{self, BuiltinKind, MemberLookup, Mutability};
+use crate::builtins::table::{self, BuiltinFlags, BuiltinKind, MemberLookup, Mutability, Origin};
 use bun_sema::atom::{Atom, Interner, known};
-use bun_sema::bind::{Binding, Bound, CommonJsVariable, Parent};
+use bun_sema::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Parent};
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData, PatKind,
@@ -65,6 +65,83 @@ pub(super) fn plain_member(hir: &hir::File<'_>, expression: ExprId) -> Option<(E
     match hir.member_key(expression)? {
         (object, MemberKey::Name(name)) => Some((object, name)),
         (_, MemberKey::PrivateName(_) | MemberKey::Computed(_)) => None,
+    }
+}
+
+/// The host calls no function of the file where the file hands it none.
+pub fn is_host_call_with_plain_arguments(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    builtins: &ResolvedBuiltins,
+    call: hir::CallId,
+) -> bool {
+    has_plain_arguments_for_host(hir, bound, builtins, call, 4)
+}
+
+fn has_plain_arguments_for_host(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    builtins: &ResolvedBuiltins,
+    call: hir::CallId,
+    steps_left: u32,
+) -> bool {
+    let site = hir[call];
+    let callee = builtins.builtin_of_expression(hir.skip_type_assertions(site.callee));
+    let is_function_of_host = callee.is_some_and(|callee| {
+        let entry = table::entry(table::canonical_id(callee));
+        let runs_code_by_name = BuiltinFlags::LOADS_MODULE_BY_NAME
+            | BuiltinFlags::EVALUATES_TEXT
+            | BuiltinFlags::RUNS_UNSEEN_CODE;
+        entry.origin == Origin::Host
+            && matches!(entry.kind, BuiltinKind::Function | BuiltinKind::Method)
+            && !entry.flags.intersects(runs_code_by_name)
+            && entry.mutability != Mutability::ChangesOnItsOwn
+            && !builtins.is_unlocked(callee)
+    });
+    is_function_of_host
+        && site.chain == Chain::No
+        && steps_left > 0
+        && hir
+            .ids(site.args)
+            .all(|argument| is_plain_argument(hir, bound, builtins, argument, steps_left - 1))
+}
+
+fn is_plain_argument(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    builtins: &ResolvedBuiltins,
+    expression: ExprId,
+    steps_left: u32,
+) -> bool {
+    let expression = hir.skip_type_assertions(expression);
+    match hir[expression].kind {
+        ExprKind::Null
+        | ExprKind::True
+        | ExprKind::False
+        | ExprKind::Number(_)
+        | ExprKind::String(_) => true,
+        ExprKind::Template { exprs } => exprs.is_empty(),
+        ExprKind::Dot { .. } => {
+            let object = plain_member(hir, expression).map(|(object, _)| object);
+            !bound.import_meta_may_be_modified()
+                && object.is_some_and(|object| matches!(hir[object].kind, ExprKind::ImportMeta))
+        }
+        ExprKind::Ident(_) if steps_left > 0 && has_fixed_binding(bound, expression) => {
+            let Binding::Symbol(symbol) = bound.binding(expression) else {
+                return false;
+            };
+            bound.is_stable_binding(symbol)
+                && match bound.binding_initializer(hir, symbol) {
+                    BindingInitializer::Expression(value) => {
+                        is_plain_argument(hir, bound, builtins, value, steps_left - 1)
+                    }
+                    _ => false,
+                }
+        }
+        ExprKind::Call(call) => {
+            has_plain_arguments_for_host(hir, bound, builtins, call, steps_left)
+        }
+        _ => false,
     }
 }
 
@@ -175,7 +252,13 @@ impl Quiet<'_, '_> {
 
     fn is_quiet_when_called(&self, function: FnId) -> bool {
         let record = self.hir[function];
-        if record.flags.intersects(Flags::ASYNC | Flags::GENERATOR) || !record.params.is_empty() {
+        let has_plain_parameters = record.params.iter().all(|parameter| {
+            let parameter = self.hir[parameter];
+            matches!(self.hir[parameter.pat].kind, PatKind::Ident(_))
+                && parameter.default.is_none()
+                && !parameter.flags.contains(Flags::REST)
+        });
+        if record.flags.intersects(Flags::ASYNC | Flags::GENERATOR) || !has_plain_parameters {
             return false;
         }
         match record.body {
@@ -195,14 +278,24 @@ impl Quiet<'_, '_> {
             return false;
         }
         if (self.runs_nothing)(call) {
-            return hir
-                .ids(site.args)
-                .all(|argument| self.is_quiet_expression(argument));
+            return self.are_quiet_arguments(call);
         }
         match hir[hir.skip_type_assertions(site.callee)].kind {
-            ExprKind::Fn(function) => site.args.is_empty() && self.is_quiet_when_called(function),
+            ExprKind::Fn(function) => {
+                self.is_quiet_when_called(function) && self.are_quiet_arguments(call)
+            }
             _ => false,
         }
+    }
+
+    fn are_quiet_arguments(&self, call: hir::CallId) -> bool {
+        let mut arguments = self.hir.ids(self.hir[call].args);
+        arguments.all(|argument| self.is_quiet_expression(argument))
+    }
+
+    fn is_quiet_construction(&self, call: hir::CallId) -> bool {
+        self.find_locked_builtin(self.hir[call].callee) == Some(BuiltinId::Proxy)
+            && self.are_quiet_arguments(call)
     }
 
     pub fn is_quiet_expression(&self, mut expression: ExprId) -> bool {
@@ -261,6 +354,7 @@ impl Quiet<'_, '_> {
                 .ids(elements)
                 .all(|element| self.is_quiet_expression(element)),
             ExprKind::Call(call) => self.is_quiet_call(call),
+            ExprKind::New(call) => self.is_quiet_construction(call),
             _ => false,
         }
     }

@@ -1,7 +1,8 @@
 use super::canonical::{CanonicalFunction, CanonicalInput, OuterName, canonical_function};
 use super::held_early::LoadOrder;
 use super::quiet::{
-    Quiet, is_absent_from_object_prototype, is_global_name, is_in_statement_of_file, plain_member,
+    Quiet, is_absent_from_object_prototype, is_global_name, is_host_call_with_plain_arguments,
+    is_in_statement_of_file, plain_member,
 };
 use super::table::{Signatures, Table, TableEntry, signature_of};
 use super::wrappers::{find_wrapper, may_wrap_modules};
@@ -727,7 +728,16 @@ impl<'a, 's> Finder<'a, 's> {
     fn ask_quiet_of_head<R>(&self, ask: impl FnOnce(&Quiet<'_, '_>) -> R) -> R {
         ask(&Quiet {
             allows_reads_of_open_globals: !self.may_start_early(),
-            runs_nothing: &|call| self.is_call_of_require_factory(call),
+            runs_nothing: &|call| {
+                let FindInput {
+                    hir,
+                    bound,
+                    builtins,
+                    ..
+                } = *self.file;
+                self.is_call_of_require_factory(call)
+                    || is_host_call_with_plain_arguments(hir, bound, builtins, call)
+            },
             ..self.quiet()
         })
     }

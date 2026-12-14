@@ -4,6 +4,7 @@ use crate::ir::generated::ECMAMode;
 use crate::ir::{InParallel, for_each_mut};
 use crate::known_helpers::{
     AfterThrow, Helper, KnownFunction, KnownHelpers, Quiet, Shape, WrapperArgument, WrapperKind,
+    is_host_call_with_plain_arguments,
 };
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
@@ -688,6 +689,9 @@ impl Finder<'_, '_> {
 
     fn runs_nothing(&self, call: CallId) -> bool {
         let hir = self.hir;
+        if is_host_call_with_plain_arguments(hir, self.bound, self.builtins, call) {
+            return true;
+        }
         let site = hir[call];
         if let ExprKind::Fn(factory) = hir[hir.skip_type_assertions(site.callee)].kind {
             let known = self.helpers.function(self.file, factory);
@@ -1665,6 +1669,36 @@ var __esmRethrows = (fn, res, err) => () => {
                 })
                 .collect()
         })
+    }
+
+    #[test]
+    fn a_host_call_with_plain_arguments_may_stand_in_front_of_the_wrapper() {
+        let helpers = r#"
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __commonJS = (cb, mod) => function __require() {
+  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+};
+var require_a = __commonJS({ "a.js"(exports) { exports.a = 1; } });
+require_a();
+export {};
+"#;
+        let found = |head: &str| {
+            let main = format!("{head}{helpers}");
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs").len()
+        };
+        assert_eq!(found("const folder = process.cwd();"), 1);
+        assert_eq!(found("process.chdir('/');"), 1);
+        assert_eq!(
+            found("const folder = import.meta.dir; process.chdir(folder);"),
+            1
+        );
+        assert_eq!(found("process.on('exit', () => {});"), 0);
+        assert_eq!(found("process.chdir({ toString() { return '/'; } });"), 0);
+        assert_eq!(found("process.chdir(globalThis.start());"), 0);
+        assert_eq!(
+            found("let path = '/'; path = globalThis.start; process.chdir(path);"),
+            0
+        );
     }
 
     #[test]

@@ -1549,3 +1549,13 @@ fn a_definition_behind_the_call_that_makes_the_require_of_esbuild_holds_from_the
         [false]
     );
 }
+
+#[test]
+fn a_definition_behind_a_variable_named_require_holds_from_the_start() {
+    let wrapper = "var __returnValue = (v) => v;\nexport {};";
+    let head = "const require = undefined;\n";
+    assert_eq!(
+        holds_in("/a.mjs", &format!("{head}{REQUIRE_OF_ESBUILD}{wrapper}")),
+        [true]
+    );
+}

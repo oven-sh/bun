@@ -17,7 +17,7 @@ use self::held_early::find_load_order;
 pub(crate) use self::held_early::imports_drain_microtasks;
 pub use self::private_state::{FilePrivateStates, StateOwner};
 pub use self::published::{Helper, Shape};
-pub use self::quiet::Quiet;
+pub use self::quiet::{Quiet, is_host_call_with_plain_arguments};
 pub use self::resolve::{
     KnownCallee, PrivateFieldAccess, PrivateFieldCall, PrivateMemberKind, PrivateStateKind,
     PrivateStateRole, PrivateStateSite, PrivateTarget, PublicFieldAnswer, ResolveInput,

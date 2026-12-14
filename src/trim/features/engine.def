@@ -245,13 +245,15 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ForThreads (^|\s)JSC::(arrayProtoFunc(Concat|Fill|Includes|IndexOf|Join|Push|Shift|Slice|Splice|UnShift)|jsonProtoFuncParse)ForThreads\(
   cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getPropertySlot|getNonIndexPropertySlot|getOwnNonIndexPropertySlot|willPutToPrototype)WithThreads[<(]
   cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|findOrAdd|remove)WithThreads[<(]
-  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::requireCommonJS)WithThreads\(
+  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::(requireCommonJS|claimPath))WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads|tryMoveImportJobToMainThread)\(
   cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(
   cxx-function ModuleDirectly (^|\s)JSC::(import|require)ModuleDirectly\(
-  cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|takeSlow|releaseSlow|waitFor|wouldWaitFor|isUnfinished(OnOtherThread)?|involvesWaitingThread|isSeenByOtherThread)\(
+  cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|pathIn|takeSlow|releaseSlow|waitFor|wouldWaitFor|isUnfinished(OnOtherThread)?|involvesWaitingThread|isSeenByOtherThread)\(
+  cxx-function syntheticProviderOf (^|\s)JSC::syntheticProviderOf\(
+  cxx-function KeptCommonJSText (^|\s)Bun::KeptCommonJSText::(create|addModuleAgain|~KeptCommonJSText)\(
   cxx-function Modules (^|\s)JSC::AOT::Modules::(claimEvaluation|keyOfCycle|(wait|wouldWait)ForOtherThreads|didRequireOnThisThread|evaluateFilesInPlaceOfLoader|rejectImportsOfFailedRecord|(steps|takeStep)OfDirectLoad|loadFileDirectly|isInLoadOfOtherThread|waitForImportsOnOtherThreads)\(
   cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(
   cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|tryRunElsewhere|visitAggregate|willPrintFatalError)\(

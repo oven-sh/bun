@@ -239,3 +239,6 @@ feature OrderRecorder "what --aot-record-order adds: the recorder of an order fi
 feature Date "Date, except Date.now and Date.UTC"
 
 feature JSONParse "JSON.parse"
+
+# The functions in property tables that no other feature guards. The link divides it: each goes alone, or with its class.
+feature BuiltinFunctions "built-in functions"

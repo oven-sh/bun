@@ -132,7 +132,7 @@ describe("ranges that can be cut", () => {
   ];
   const smallestRunBytes = 0x100;
   const runsOverLimitIn = (output: string): Section[] =>
-    Array.from({ length: 2100 }, (_, index): Section[] => [
+    Array.from({ length: maxCuttableRanges + 52 }, (_, index): Section[] => [
       [smallestRunBytes + index * 16, [Tools], { output }],
       [16, "retained", { output }],
     ]).flat();

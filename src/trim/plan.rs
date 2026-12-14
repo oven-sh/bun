@@ -58,8 +58,9 @@ pub fn plan(input: &TrimInput<'_>, executable: &mut Image<'_>) -> Result<TrimPla
     let runs_library_text = is_template
         || can_run_library_text(input.used, &decision.requirements)
         || can_start_worker_without_image(input.used, &decision);
-    let mut plan = plan_table(&table, decision, &wanted, runs_library_text);
-    plan.refused_entry_points = find_refused_entry_points(&table, &plan.decision);
+    let removed_sets = table.removed_sets(&decision.removed(), input.used);
+    let mut plan = plan_table(&table, decision, &removed_sets, &wanted, runs_library_text);
+    plan.refused_entry_points = find_refused_entry_points(&table, &plan.decision, &removed_sets);
     if !is_template {
         return Ok(plan);
     }
@@ -146,20 +147,14 @@ fn edges_and_needs_of_builtins(table: &TrimTable) -> FeatureEdges {
 pub(crate) fn plan_table(
     table: &TrimTable,
     decision: Decision,
+    removed_sets: &[bool],
     wanted: &WantedLocaleGroups,
     runs_library_text: bool,
 ) -> TrimPlan {
-    let removed = decision.removed();
-    let removed_sets: Vec<bool> = table
-        .sets
-        .iter()
-        .map(|set| set.is_subset_of(&removed))
-        .collect();
-
     let module_texts = table
         .module_texts
         .iter()
-        .filter(|text| is_module_text_removed(text, &removed_sets, runs_library_text))
+        .filter(|text| is_module_text_removed(text, removed_sets, runs_library_text))
         .filter_map(|text| {
             Some(PlannedRange {
                 range: text.range,
@@ -172,7 +167,7 @@ pub(crate) fn plan_table(
     let ranges = table
         .ranges
         .iter()
-        .filter(|range| is_set_removed(&removed_sets, range.set))
+        .filter(|range| is_set_removed(removed_sets, range.set))
         .filter_map(|range| {
             Some(PlannedRange {
                 range: range.range,
@@ -191,7 +186,7 @@ pub(crate) fn plan_table(
     let icu_packages = table
         .icu_packages
         .iter()
-        .filter_map(|package| plan_icu_package(package, table, &removed_sets, wanted))
+        .filter_map(|package| plan_icu_package(package, table, removed_sets, wanted))
         .collect();
     TrimPlan {
         decision,
@@ -203,9 +198,12 @@ pub(crate) fn plan_table(
     }
 }
 
-fn find_refused_entry_points(table: &TrimTable, decision: &Decision) -> Vec<RefusedEntryPoint> {
-    let removed = decision.removed();
-    let is_removed = |set: SetIndex| table.sets[usize::from(set.0)].is_subset_of(&removed);
+fn find_refused_entry_points(
+    table: &TrimTable,
+    decision: &Decision,
+    removed_sets: &[bool],
+) -> Vec<RefusedEntryPoint> {
+    let is_removed = |set: SetIndex| is_set_removed(removed_sets, set);
     table
         .entry_point_needs
         .iter()
@@ -273,7 +271,7 @@ fn is_module_text_removed(
 }
 
 fn find_named_feature(set: &FeatureSet) -> Option<Feature> {
-    set.iter().next()
+    set.iter().next().or(Some(Feature::BuiltinFunctions))
 }
 
 fn plan_icu_package(
@@ -328,8 +326,8 @@ mod tests {
     use super::*;
     use crate::error::TrimRequestError;
     use crate::model::{
-        EdgeStrength, ExecutableSettings, FeatureEdge, IcuItemRun, IcuLanguage, LocaleGroup,
-        LocaleTag, UnseenCode, UnseenCodeCause,
+        EdgeStrength, ExecutableSettings, FeatureEdge, FunctionGroups, IcuItemRun, IcuLanguage,
+        LocaleGroup, LocaleTag, UnseenCode, UnseenCodeCause,
     };
     use crate::table::tests::encode_table;
 
@@ -349,6 +347,7 @@ mod tests {
             icu_languages: Vec::new(),
             module_texts: Vec::new(),
             entry_point_needs: Vec::new(),
+            functions: FunctionGroups::default(),
         }
     }
 
@@ -543,6 +542,37 @@ mod tests {
             named_feature: Feature::Jit,
         };
         assert_eq!(both.ranges, vec![expected]);
+    }
+
+    #[test]
+    fn function_group_stays_for_one_of_its_builtins() {
+        let table = TrimTable {
+            ranges: vec![code_range(0x10, 0x20, 0), code_range(0x30, 0x20, 1)],
+            functions: FunctionGroups {
+                builtins: vec![vec![7, 9], vec![8]],
+                in_sets: vec![vec![0], vec![0, 1]],
+            },
+            ..table_with_sets(&[&[], &[Feature::Ffi]])
+        };
+        let removed = |used: &[Feature], builtin_functions: &[u32]| {
+            let used = &UsedFeatures {
+                builtin_functions: builtin_functions.to_vec(),
+                ..UsedFeatures::from_features(used)
+            };
+            let input = TrimInput {
+                used,
+                settings: &ExecutableSettings::default(),
+                request: &removing_unused(),
+            };
+            let planned = plan_encoded_input(&table, &input).ranges;
+            let features = planned.iter().map(|planned| planned.named_feature);
+            features.collect::<Vec<Feature>>()
+        };
+        assert_eq!(removed(&[], &[]), [Feature::BuiltinFunctions, Feature::Ffi]);
+        assert_eq!(removed(&[Feature::Ffi], &[]), [Feature::BuiltinFunctions]);
+        assert_eq!(removed(&[], &[8]), [Feature::BuiltinFunctions]);
+        assert!(removed(&[], &[9]).is_empty());
+        assert!(removed(&[Feature::BuiltinFunctions], &[]).is_empty());
     }
 
     // The entry point leaves with Sql. It comes to Ffi and Sqlite through guards that abort, and with some arguments to Yaml.

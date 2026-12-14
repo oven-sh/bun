@@ -264,7 +264,7 @@ describe.skipIf(!isDebug && !isASAN)("work that comes back after its worker bega
       const lines = stderr.split("\n").filter(l => l.startsWith("[vm] "));
       const seen =
         "ticket" in row && row.ticket
-          ? lines.some(l => l.startsWith("[vm] late completion from ") && l.replaceAll("\\", "/").includes(row.ticket))
+          ? lines.some(l => l.startsWith("[vm] late completion from ") && l.includes(row.ticket))
           : lines.some(l => l.startsWith(`[vm] late post: ${row.weak} (`));
       expect({
         exitCode,

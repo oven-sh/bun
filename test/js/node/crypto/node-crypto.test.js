@@ -613,9 +613,18 @@ describe("createHash", () => {
   });
 
   // A buffer is read in pieces of 8192 bytes.
-  it.each([0, 1, 8191, 8192, 8193, 8194, 100_000])("SHAKE takes a buffer of %p bytes", length => {
+  it.each([
+    [0, "7f9c2ba4e88f827d616045507605853e"],
+    [1, "85c8de88d28866bf0868090b3961162b"],
+    [8191, "fe8f172d962f6bf6895077be6d4fed6f"],
+    [8192, "3ad478676d6e3200bdfcc84adfd52bd7"],
+    [8193, "d76d3baac4c402fbfd2f3f447318eb81"],
+    [8194, "6ec1f028b9f7c1c57f55187cf1aaa974"],
+    [100_000, "0479b40a8ac217f50ef812df4863d5da"],
+  ])("SHAKE takes a buffer of %p bytes", (length, digest) => {
     const text = Buffer.alloc(length, "abc");
-    expect(crypto.createHash("shake128").update(text).digest("hex")).toBe(crypto.hash("shake128", text));
+    expect(crypto.createHash("shake128").update(text).digest("hex")).toBe(digest);
+    expect(crypto.hash("shake128", text)).toBe(digest);
   });
 
   it.each(["functionName", "customization"])("checks the type of options.%s", name => {

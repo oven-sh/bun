@@ -182,12 +182,6 @@ impl<T> AsRef<[T]> for RawSlice<T> {
         self.slice()
     }
 }
-impl<T> From<&[T]> for RawSlice<T> {
-    #[inline]
-    fn from(s: &[T]) -> Self {
-        RawSlice::new(s)
-    }
-}
 impl<T: core::fmt::Debug> core::fmt::Debug for RawSlice<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.slice().fmt(f)

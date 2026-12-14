@@ -13,7 +13,7 @@ use bun_http_types::h2::frame::{
 use bun_http_types::h2::header_block::{HeaderBlockAssembler, HeaderBlockError};
 use bun_http_types::h2::settings::{Entries, SettingId, Settings};
 use bun_http_types::h2::stream::{self, State};
-use bun_ptr::JsCell;
+use bun_ptr::{JsCell, VecCellExt as _};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -289,7 +289,7 @@ pub(crate) struct Connection {
     glitch_limit: Cell<RateLimit>,
 
     /// The streams whose receive window got half used since `replenish_windows` last ran, so it doesn't have to walk the table.
-    half_used_windows: JsCell<Vec<u32>>,
+    half_used_windows: Cell<Vec<u32>>,
 
     preface_received: Cell<usize>,
     /// The id the next stream we open follows: the highest we have opened, or that a server has accepted.
@@ -336,7 +336,7 @@ impl Default for Connection {
             sent_reset_limit: Cell::new(reset_limit),
             reset_flood: Cell::new(false),
             glitch_limit: Cell::new(RateLimit::new(GLITCH_BURST, GLITCH_RATE)),
-            half_used_windows: JsCell::new(Vec::new()),
+            half_used_windows: Cell::new(Vec::new()),
             preface_received: Cell::new(0),
             last_stream_id: Cell::new(0),
             last_peer_id: Cell::new(0),
@@ -651,17 +651,15 @@ impl Connection {
             }
         }
         // Keeps the capacity, unless a write above queued something.
-        self.half_used_windows.with_mut(|queued| {
-            if queued.is_empty() {
-                *queued = ids;
-            }
-        });
+        if self.half_used_windows.is_empty() {
+            self.half_used_windows.set(ids);
+        }
     }
 
     /// Call it after anything that uses up or shrinks the receive window of `s`, and when its reader resumes inside a batch.
     pub(crate) fn queue_replenish(&self, s: &Stream) {
         if s.recv_window.get().needs_update() && !s.replenish_queued.replace(true) {
-            self.half_used_windows.with_mut(|queued| queued.push(s.id));
+            self.half_used_windows.extend_from_slice(&[s.id]);
         }
     }
 

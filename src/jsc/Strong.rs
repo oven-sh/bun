@@ -28,7 +28,7 @@ impl Strong {
     }
 
     pub fn get(&self) -> JSValue {
-        let result = *self.handle.get();
+        let result = self.handle.get();
         debug_assert!(!result.is_empty());
         result
     }
@@ -43,7 +43,7 @@ impl Strong {
 impl Drop for Strong {
     /// Release the strong reference.
     fn drop(&mut self) {
-        // SAFETY: the last use of `self.handle`.
+        // SAFETY: the last use of `self.handle`. No copy outlives a method call.
         unsafe { self.handle.destroy() };
     }
 }
@@ -56,19 +56,21 @@ impl Drop for Strong {
 #[repr(transparent)]
 #[derive(Default)]
 pub struct Optional {
-    handle: Option<Impl>,
+    handle: Cell<Option<Impl>>,
 }
 
 impl Optional {
     pub const fn empty() -> Optional {
-        Optional { handle: None }
+        Optional {
+            handle: Cell::new(None),
+        }
     }
 
     /// Hold a strong reference to a JavaScript value. Released on `Drop` or `clear`.
     pub fn create(value: JSValue, global: &JSGlobalObject) -> Optional {
         if !value.is_empty() {
             Optional {
-                handle: Some(Impl::init(global, value)),
+                handle: Cell::new(Some(Impl::init(global, value))),
             }
         } else {
             Optional::empty()
@@ -76,28 +78,35 @@ impl Optional {
     }
 
     /// Clears the value, but does not de-allocate the Strong reference.
-    pub fn clear_without_deallocation(&mut self) {
-        let Some(r) = &mut self.handle else { return };
+    pub fn clear_without_deallocation(&self) {
+        let Some(r) = self.handle.get() else { return };
         r.clear();
     }
 
-    pub fn get(&self) -> Option<JSValue> {
-        self.as_ref().copied()
+    /// De-allocates the Strong reference, except during VM shutdown.
+    pub fn clear(&self) {
+        drop(self.take());
     }
 
-    pub(crate) fn as_ref(&self) -> Option<&JSValue> {
-        let result = self.handle.as_ref()?.get();
+    fn take(&self) -> Optional {
+        Optional {
+            handle: Cell::new(self.handle.take()),
+        }
+    }
+
+    pub fn get(&self) -> Option<JSValue> {
+        let result = self.handle.get()?.get();
         if result.is_empty() {
             return None;
         }
         Some(result)
     }
 
-    pub fn swap(&mut self) -> JSValue {
-        let Some(imp) = &mut self.handle else {
+    pub fn swap(&self) -> JSValue {
+        let Some(imp) = self.handle.get() else {
             return JSValue::ZERO;
         };
-        let result = *imp.get();
+        let result = imp.get();
         if result.is_empty() {
             return JSValue::ZERO;
         }
@@ -106,11 +115,10 @@ impl Optional {
     }
 
     pub fn has(&self) -> bool {
-        let Some(r) = &self.handle else { return false };
-        !r.get().is_empty()
+        self.get().is_some()
     }
 
-    pub fn try_swap(&mut self) -> Option<JSValue> {
+    pub fn try_swap(&self) -> Option<JSValue> {
         let result = self.swap();
         if result.is_empty() {
             return None;
@@ -118,12 +126,12 @@ impl Optional {
         Some(result)
     }
 
-    pub fn set(&mut self, global: &JSGlobalObject, value: JSValue) {
-        let Some(r) = &mut self.handle else {
+    pub fn set(&self, global: &JSGlobalObject, value: JSValue) {
+        let Some(r) = self.handle.get() else {
             if value.is_empty() {
                 return;
             }
-            self.handle = Some(Impl::init(global, value));
+            self.handle.set(Some(Impl::init(global, value)));
             return;
         };
         r.set(global, value);
@@ -134,12 +142,12 @@ impl Drop for Optional {
     /// Frees memory for the underlying Strong reference.
     fn drop(&mut self) {
         let Some(r) = self.handle.take() else { return };
-        // SAFETY: the last use of `r`.
+        // SAFETY: the last use of `r`. No copy outlives a method call.
         unsafe { r.destroy() };
     }
 }
 
-/// An optional `Strong` that is set and cleared through `&self`.
+/// As [`Optional`], but `is_some` does not read the slot.
 #[derive(Default)]
 pub struct StrongCell(Cell<Option<Strong>>);
 
@@ -169,6 +177,7 @@ impl StrongCell {
 
 /// One occupied slot in a `Bun::StrongRootBlock`; see StrongRef.cpp.
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 struct Impl(NonNull<c_void>);
 
 impl Impl {
@@ -177,7 +186,7 @@ impl Impl {
     const SLOT_MASK: usize = (1usize << 48) - 1;
 
     #[inline(always)]
-    fn slot_ptr(&self) -> *mut JSValue {
+    fn slot_ptr(self) -> *mut JSValue {
         (self.0.as_ptr() as usize & Self::SLOT_MASK) as *mut JSValue
     }
 
@@ -187,28 +196,27 @@ impl Impl {
     }
 
     #[inline(always)]
-    fn get(&self) -> &JSValue {
-        // SAFETY: StrongRef.cpp guarantees the low 48 bits address a live
-        // `WriteBarrier<Unknown>`, which is an `EncodedJSValue`, for the lifetime of the handle.
-        // Writing to it takes `&mut self`.
-        unsafe { &*self.slot_ptr() }
+    fn get(self) -> JSValue {
+        // SAFETY: StrongRef.cpp guarantees that the low 48 bits address a live `WriteBarrier<Unknown>`,
+        // which is an `EncodedJSValue`, until `destroy` or the VM's final collection.
+        unsafe { self.slot_ptr().read() }
     }
 
-    fn set(&mut self, global: &JSGlobalObject, value: JSValue) {
+    fn set(self, global: &JSGlobalObject, value: JSValue) {
         crate::mark_binding!();
         // SAFETY: same slot-pointer invariant as `get`.
         unsafe { Bun__StrongRef__set(self.0, global, value) };
     }
 
     #[inline(always)]
-    fn clear(&mut self) {
+    fn clear(self) {
         // SAFETY: same slot-pointer invariant as `get`; clearing holds no
         // barrier (WriteBarrier<Unknown>::clear() just stores encoded 0).
         unsafe { self.slot_ptr().write(JSValue::ZERO) };
     }
 
-    /// SAFETY: `self` is not used again.
-    unsafe fn destroy(&self) {
+    /// SAFETY: no copy of `self` is used again.
+    unsafe fn destroy(self) {
         crate::mark_binding!();
         if cfg!(debug_assertions) {
             assert!(

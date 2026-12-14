@@ -286,13 +286,9 @@ fn entries_object(
     object_property(container, b"catalog", create)
 }
 
-fn request_literal(request: &UpdateRequest) -> &[u8] {
-    request.version.literal.slice(request.version_buf())
-}
-
 /// `bun add foo` parses as a DistTag with an empty literal, so the tag alone cannot tell a bare name from `foo@latest`.
-fn has_explicit_version(request: &UpdateRequest) -> bool {
-    request.version.tag() != dependency::Tag::Uninitialized && !request_literal(request).is_empty()
+fn has_explicit_version(request: &UpdateRequest, lockfile: &Lockfile) -> bool {
+    request.version.tag() != dependency::Tag::Uninitialized && !request.literal(lockfile).is_empty()
 }
 
 fn collect_root_entries(root: &Expr, group: &[u8], out: &mut Vec<RootEntry>) {
@@ -345,16 +341,17 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
 
     if let Some(group) = manager.options.add_catalog {
         for request in updates {
-            if local_relative_path(request).is_some() {
+            let literal = || BStr::new(request.literal(&manager.lockfile));
+            if local_relative_path(request, &manager.lockfile).is_some() {
                 if request.is_aliased() {
                     Output::err_generic(
                         "--catalog cannot add \"{s}@{s}\": a local path in the catalog would resolve from the workspace root, not from the package that added it",
-                        (BStr::new(request.name), BStr::new(request_literal(request))),
+                        (BStr::new(request.name), literal()),
                     );
                 } else {
                     Output::err_generic(
                         "--catalog cannot add \"{s}\": a local path in the catalog would resolve from the workspace root, not from the package that added it",
-                        (BStr::new(request_literal(request)),),
+                        (literal(),),
                     );
                 }
                 Global::crash();
@@ -362,7 +359,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
             if request.version.tag() == dependency::Tag::Workspace {
                 Output::err_generic(
                     "--catalog cannot add a workspace package, but got \"{s}@{s}\"",
-                    (BStr::new(request.name), BStr::new(request_literal(request))),
+                    (BStr::new(request.name), literal()),
                 );
                 Global::crash();
             }
@@ -419,7 +416,8 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
         let Some(entry_text) = q.expr.as_utf8_string_literal() else {
             continue;
         };
-        if !has_explicit_version(request) || request_literal(request) == entry_text {
+        let lockfile = &manager.lockfile;
+        if !has_explicit_version(request, lockfile) || request.literal(lockfile) == entry_text {
             manager.catalog_add.auto_use.push(request.name_hash);
         }
     }
@@ -477,6 +475,7 @@ fn catalogable_verbatim(literal: &[u8]) -> bool {
 fn record_add(
     state: &mut State,
     request: &UpdateRequest,
+    lockfile: &Lockfile,
     group: &[u8],
     declared: Option<&[u8]>,
     target: &[u8],
@@ -491,11 +490,11 @@ fn record_add(
         targets: Vec::new(),
     };
 
-    if has_explicit_version(request) {
+    if has_explicit_version(request, lockfile) {
         let add = match find_add(&mut state.adds, request.name_hash, group) {
             Some(add) => add,
             None => (state.adds).push_mut(new_add(Candidate::Explicit(
-                request_literal(request).into(),
+                request.literal(lockfile).into(),
             ))),
         };
         add.targets.push(target.into());
@@ -546,6 +545,7 @@ fn record_add(
 
 fn drop_already_cataloged(
     updates: &mut &mut [UpdateRequest],
+    lockfile: &Lockfile,
     package_json: &Expr,
     root_entries: &[RootEntry],
     flag: &[u8],
@@ -555,7 +555,7 @@ fn drop_already_cataloged(
         let request = &updates[i];
         let already = !request.is_aliased()
             && root_entries.iter().any(|(entry_name, text)| {
-                &text[..] == request_literal(request)
+                &text[..] == request.literal(lockfile)
                     && existing_slot(package_json, entry_name)
                         .is_some_and(|slot| references_flag_group(slot.slice(), flag))
             });
@@ -608,7 +608,7 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
         .iter()
         .filter(|request| !request.is_aliased())
     {
-        let literal = request_literal(request);
+        let literal = request.literal(lockfile);
         for (pkg_id, list) in dependency_lists.iter().enumerate() {
             if !matches!(
                 resolutions[pkg_id].tag,
@@ -715,6 +715,7 @@ pub(crate) fn edit_target(
         if let Some(flag) = flag {
             drop_already_cataloged(
                 updates,
+                &manager.lockfile,
                 package_json,
                 &manager.catalog_add.root_entries,
                 flag,
@@ -781,6 +782,7 @@ pub(crate) fn edit_target(
                     record_add(
                         state,
                         request,
+                        lockfile,
                         catalog_group_of(reference.slice()),
                         None,
                         &label,
@@ -788,10 +790,10 @@ pub(crate) fn edit_target(
                     );
                     reference
                 }
-                (Some(reference), None) if !has_explicit_version(request) => reference,
+                (Some(reference), None) if !has_explicit_version(request, lockfile) => reference,
                 (None, Some((name, flag_literal))) => {
                     let declared = existing.map(|slot| slot.slice());
-                    match record_add(state, request, name, declared, &label, quiet) {
+                    match record_add(state, request, lockfile, name, declared, &label, quiet) {
                         Decision::Convert => flag_literal,
                         Decision::Keep => {
                             if let Some(slot) = existing {

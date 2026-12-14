@@ -38,7 +38,7 @@ size_t visibleUTF16Width(std::span<const char16_t> input, bool excludeAnsiColors
 // The first grapheme cluster of UTF-16 `text`, which does not start with an escape sequence.
 struct Cluster {
     size_t length; // in code units, with the escape sequences between its codepoints
-    size_t width; // its part of visibleUTF16Width()
+    size_t width; // its part of visibleUTF16Width(), or the sum of its codepoints where that is more than 1023
 };
 Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide);
 

@@ -1061,10 +1061,10 @@ NEVER_INLINE Cluster firstCluster(std::span<const char16_t> text, bool ambiguous
         clusterEnd = p;
     }
     const std::span<const char16_t> cluster { begin, clusterEnd };
-    // GraphemeState keeps at most 1023 columns for a cluster.
-    if (needsWidthRule || widthSum > 1023)
+    if (needsWidthRule)
         return { cluster.size(), visibleUTF16Width(cluster, /* excludeAnsiColors */ true, ambiguousAsWide) };
-    ASSERT(widthSum == visibleUTF16Width(cluster, /* excludeAnsiColors */ true, ambiguousAsWide));
+    // GraphemeState keeps at most 1023 columns for a cluster. The sum has no limit, so a wider cluster fills its row.
+    ASSERT(widthSum > 1023 || widthSum == visibleUTF16Width(cluster, /* excludeAnsiColors */ true, ambiguousAsWide));
     return { cluster.size(), widthSum };
 }
 

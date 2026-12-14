@@ -550,6 +550,13 @@ describe("Bun.wrapAnsi", () => {
       expect(Bun.wrapAnsi(afterCharsetEscape, 4, { hard: true, trim: false })).toBe("ab \x1b(\u{1F600}\n安安\na");
     });
 
+    test("a cluster of more than 1023 columns has all of its columns", () => {
+      // Bun.stringWidth counts at most 1023 columns for one cluster. These 600 consonants are one cluster of 1200.
+      const consonants = Buffer.alloc(600 * 3, "\u1100").toString();
+      const wrapped = Bun.wrapAnsi(consonants + Buffer.alloc(2000, "a").toString(), 2000, { hard: true });
+      expect(wrapped.split("\n").map(row => row.length)).toEqual([600 + 800, 1200]);
+    });
+
     test("a long word after an emoji with a variation selector fills the row to columns", () => {
       // The arrow is 2 columns wide, so 47 letters fit beside it.
       const arrow = "\u27A1\uFE0F";

@@ -481,7 +481,9 @@ describe.concurrent("test context", () => {
 
   const tooFew = "AssertionError: expected 1 assertion, but test ended with 0 assertions";
   const none = "AssertionError: received 0 assertions, but expected at least one assertion to be called";
-  const lateInVitest = `note: 1 assertion ran after the test callback and was not counted. A test from "vitest", test.extend() or test.for() checks the count when its callback ends. Make the assertion in the test callback.`;
+  const whereInVitest = `A test from "vitest", test.extend() or test.for() checks the count when its callback ends. Make the assertion in the test callback.`;
+  const lateInVitest = `note: 1 assertion ran after the test callback and was not counted. ${whereInVitest}`;
+  const twoLateInVitest = `note: 2 assertions ran after the test callback and were not counted. ${whereInVitest}`;
   // The errors, the notes and the results of a report, in the order in which it prints them.
   const reportOf = (stderr: string) =>
     stderr
@@ -517,6 +519,14 @@ describe.concurrent("test context", () => {
             afterEach(() => { expect.setState({ expectedAssertionsNumber: null }); });
             test("too late", () => { expect.assertions(1); });
           });
+          describe("afterEach asserts twice", () => {
+            afterEach(() => { expect(1).toBe(1); expect(2).toBe(2); });
+            test("too few", () => { expect.assertions(1); });
+          });
+          describe("afterEach lowers the counter", () => {
+            afterEach(() => { expect.setState({ assertionCalls: 0 }); });
+            test("one of three", () => { expect.assertions(3); expect(1).toBe(1); });
+          });
         `,
       });
       expect({ log, report: reportOf(stderr), exitCode }).toEqual({
@@ -534,6 +544,11 @@ describe.concurrent("test context", () => {
           "(pass) afterEach asserts > met",
           tooFew,
           "(fail) afterEach removes the count > too late",
+          tooFew,
+          twoLateInVitest,
+          "(fail) afterEach asserts twice > too few",
+          "AssertionError: expected 3 assertions, but test ended with 1 assertion",
+          "(fail) afterEach lowers the counter > one of three",
         ],
         exitCode: 1,
       });

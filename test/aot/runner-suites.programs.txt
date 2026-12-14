@@ -50,6 +50,7 @@ test/js/bun/resolve/resolve.test.ts: file url with special characters not encode
 test/js/bun/resolve/resolve.test.ts: file url with special characters not encoded in import statement resolves
 test/js/bun/resolve/resolve.test.ts: import() of a file written after its directory was read, by an absolute path with forward slashes
 test/js/bun/resolve/resolve.test.ts: require() of a file written after its directory was read, by an absolute path with forward slashes
+test/js/bun/resolve/resolve.test.ts: a file that this process creates or removes after its directory was listed > is found, or is not, before a file with another extension is taken for its name
 test/js/bun/resolve/resolve.test.ts: tsconfig paths skip `.d.ts` substitutions > a `.d.ts`-only alias with no real module still reports the original specifier
 test/js/bun/resolve/resolve.test.ts: wildcard exports with extensionless target > explicit-extension wildcard target does not double-probe extensions
 test/js/bun/resolve/resolve.test.ts: wildcard exports with extensionless target > truly missing subpath still errors

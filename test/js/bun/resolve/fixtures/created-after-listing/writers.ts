@@ -31,7 +31,7 @@ const writers: Record<string, (dir: string, path: string) => unknown> = {
   "fs.openSync": (dir, path) => closeSync(openSync(path, "w")),
   "fs.readFileSync with a flag that creates": (dir, path) => readFileSync(path, { flag: "a+" }),
   "fs.promises.writeFile": (dir, path) => writeFile(path, ""),
-  "fs.createWriteStream": (dir, path) => new Promise(done => createWriteStream(path).end("", done)),
+  "fs.createWriteStream": (dir, path) => new Promise<void>(done => createWriteStream(path).end(done)),
   "Bun.write of a string": (dir, path) => Bun.write(path, ""),
   "Bun.write of a file": (dir, path) => Bun.write(path, Bun.file(elsewhere(dir))),
   "Bun.write of nothing": (dir, path) => Bun.write(path, new Blob([])),

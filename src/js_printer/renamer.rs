@@ -10,6 +10,7 @@ use bun_ast::lexer_tables::{
 use bun_ast::symbol;
 use bun_ast::symbol::SlotNamespace;
 use bun_ast::{Ref, Symbol};
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{HashMap, StringHashMap, VecExt};
 use bun_core::Output;
 use bun_core::{MutableString, strings};
@@ -343,21 +344,23 @@ impl MinifyRenamer {
             let must_start_with_capital = symbol.must_start_with_capital_letter_for_jsx();
             let slots = &mut self.slots[ns];
 
-            let gpe = self.top_level_symbol_to_slot.get_or_put(stable.ref_)?;
-            if gpe.found_existing {
-                let slot = &mut slots[*gpe.value_ptr];
-                slot.count += stable.count;
-                if must_start_with_capital {
-                    slot.needs_capital_for_jsx = true;
+            match self.top_level_symbol_to_slot.entry(stable.ref_) {
+                MapEntry::Occupied(index) => {
+                    let slot = &mut slots[*index.get()];
+                    slot.count += stable.count;
+                    if must_start_with_capital {
+                        slot.needs_capital_for_jsx = true;
+                    }
                 }
-            } else {
-                *gpe.value_ptr = slots.len();
-                slots.push(SymbolSlot {
-                    name: TinyString::String(name_str_empty()),
-                    count: stable.count,
-                    needs_capital_for_jsx: must_start_with_capital,
-                    pinned: false,
-                });
+                MapEntry::Vacant(index) => {
+                    index.insert(slots.len());
+                    slots.push(SymbolSlot {
+                        name: TinyString::String(name_str_empty()),
+                        count: stable.count,
+                        needs_capital_for_jsx: must_start_with_capital,
+                        pinned: false,
+                    });
+                }
             }
         }
         Ok(())

@@ -1808,8 +1808,7 @@ impl<'a> LinkerContext<'_, 'a> {
                             break 'follow r#ref;
                         };
 
-                        let entry = local_css_names.get_or_put(r#ref).expect("OOM");
-                        if entry.found_existing {
+                        if local_css_names.insert(r#ref, ()).is_some() {
                             continue;
                         }
 
@@ -4084,9 +4083,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
                 for &(namespace_ref, count) in &namespace_uses {
                     part.symbol_uses
-                        .get_or_put_value(namespace_ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(namespace_ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
             }
@@ -4163,9 +4161,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // `name` points into `resolved_exports` keys, which outlive printing.
                 self.graph
                     .import_member_bindings
-                    .get_or_put_value(base, Default::default())
-                    .expect("OOM")
-                    .value_ptr
+                    .entry(base)
+                    .or_default()
                     .put_static_key(name.slice(), resolved.r#ref)
                     .expect("OOM");
 
@@ -4179,9 +4176,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
                     let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
                     part.symbol_uses
-                        .get_or_put_value(resolved.r#ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(resolved.r#ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
                 if resolved.source_index != source_index

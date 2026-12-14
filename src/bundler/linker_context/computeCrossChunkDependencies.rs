@@ -9,8 +9,8 @@ use crate::js_meta;
 use crate::linker_context_mod::{ChunkMeta, ChunkMetaMap, debug};
 use crate::linker_graph::is_external_dynamic_import;
 use crate::{
-    Chunk, CrossChunkImportItem, CrossChunkImportItemList, Index, IndexInt, Ref, RefImportData,
-    ResolvedExports, StableRef, WrapKind, chunk,
+    Chunk, CrossChunkImportItem, Index, IndexInt, Ref, RefImportData, ResolvedExports, StableRef,
+    WrapKind, chunk,
 };
 
 pub(crate) fn compute_cross_chunk_dependencies<'a>(
@@ -428,17 +428,14 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 
                     {
                         let js = chunks[chunk_index].content.javascript_mut();
-                        let entry = js.imports_from_other_chunks.get_or_put_value(
-                            other_chunk_index,
-                            CrossChunkImportItemList::default(),
-                        )?;
-                        entry
-                            .value_ptr
+                        js.imports_from_other_chunks
+                            .entry(other_chunk_index)
+                            .or_default()
                             .push(CrossChunkImportItem { r#ref: import_ref });
                     }
-                    let _ = chunk_metas[other_chunk_index as usize]
+                    chunk_metas[other_chunk_index as usize]
                         .exports
-                        .get_or_put(import_ref);
+                        .insert(import_ref, ());
                 } else {
                     let name = symbol.original_name;
                     debug!(
@@ -484,10 +481,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                     continue;
                 }
                 let js = chunks[chunk_index].content.javascript_mut();
-                let _ = js.imports_from_other_chunks.get_or_put_value(
-                    other_chunk_index as u32,
-                    CrossChunkImportItemList::default(),
-                );
+                js.imports_from_other_chunks
+                    .entry(other_chunk_index as u32)
+                    .or_default();
             }
         }
 

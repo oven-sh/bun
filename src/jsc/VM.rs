@@ -16,6 +16,7 @@ unsafe extern "C" {
     safe fn JSC__VM__shrinkFootprint(vm: &VM);
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
     safe fn Bun__zeroStackBelow();
+    safe fn JSC__VM__sanitizeStack(vm: &VM);
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
     safe fn JSC__VM__heapCapacity(vm: &VM) -> usize;
     safe fn JSC__VM__extraMemorySize(vm: &VM) -> usize;
@@ -80,6 +81,11 @@ impl VM {
         Bun__zeroStackBelow();
         // A tail call would put its frame above what was zeroed.
         core::hint::black_box(JSC__VM__runGC(self, sync))
+    }
+
+    /// Zeroes the stack from here down to where it was last sanitized, as by a collection.
+    pub(crate) fn sanitize_stack(&self) {
+        JSC__VM__sanitizeStack(self)
     }
 
     pub(crate) fn heap_size(&self) -> usize {

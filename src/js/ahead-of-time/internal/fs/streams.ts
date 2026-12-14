@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c18a1f757ec34cf602b5e91e4ba8bd35da8d0eb4523f26164d49a09883b163a8.
+// Written against that file with the SHA-256 1d0b37d983aa4492f4fad3089e7c26eef2aa112ae84f4336adb0294cadbc3325.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -191,6 +191,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: ErrorCallback) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
+  if (USES_THREADS) cb = require("internal/threads").onThisThread(cb);
   this.close().then(() => cb(), cb);
 }
 
@@ -319,7 +320,10 @@ function ReadStream(
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
     fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
   }
@@ -584,7 +588,10 @@ function WriteStream(
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
     fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
     this.fd = fd = fd[kFd];
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);

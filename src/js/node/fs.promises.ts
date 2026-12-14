@@ -935,6 +935,15 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       // a reader is attached and waiting on a read.
       function onFileHandleClose() {
         if (done) return;
+        if (USES_THREADS && require("internal/threads").isOfAnotherThread(onFileHandleClose)) {
+          require("internal/threads").callOnThreadOf(onFileHandleClose, () => {
+            try {
+              controllerRef?.close();
+              controllerRef?.byobRequest?.respond(0);
+            } catch {}
+          });
+          return void ondone();
+        }
         try {
           controllerRef?.close();
         } catch {}
@@ -983,6 +992,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       });
 
       this[kRef]();
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(onFileHandleClose);
       this.once("close", onFileHandleClose);
 
       return readable;

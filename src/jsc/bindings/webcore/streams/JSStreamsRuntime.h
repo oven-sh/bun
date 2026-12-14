@@ -78,6 +78,8 @@ namespace WebCore {
 //   The two *Microtask entries are the tee chunk-steps "queue a microtask" jobs.
 //   onTextDecodeCancelDeferred: context = an InternalFieldTuple{source reader, result promise}.
 #define FOR_EACH_WEB_STREAMS_REACTION_HANDLER_RS_OPERATIONS(V) \
+    V(onSourceCancelFulfilled)                                 \
+    V(onSourceCancelRejected)                                  \
     V(onFromIterablePullFulfilled)                             \
     V(onFromIterableCancelFulfilled)                           \
     V(onDefaultTeeReadChunkMicrotask)                          \

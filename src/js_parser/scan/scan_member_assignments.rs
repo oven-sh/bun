@@ -441,6 +441,13 @@ impl<'a> Claim<'_, 'a> {
         }
         // A cyclic `extends` chain re-enters here and reads this placeholder.
         self.parents.insert(class_ref, false);
+        // The body of `const X = class Inner {}` names the class through `Inner`, a symbol of its own.
+        if let Some(inner) = source.class().class_name
+            && self.follow(inner.ref_) != class_ref
+            && self.symbols[inner.ref_.inner_index() as usize].use_count_estimate > 0
+        {
+            return false;
+        }
         let Some(uses) = self.parent_uses().remove(&class_ref) else {
             return false;
         };

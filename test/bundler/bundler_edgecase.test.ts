@@ -2625,6 +2625,18 @@ describe("bundler", () => {
         class Registered { static self = register(this) }
         Object.defineProperty(globalThis.registered, 'y', { set(v) { hit('static-initializer-escape') } });
         Registered.y = 1;
+
+        class Self { static arm() { Object.defineProperty(Self.prototype, 'x', { set(v) { hit('parent-own-name') } }) } }
+        class SelfMid extends Self {}
+        SelfMid.arm();
+        class SelfChild extends Self {}
+        SelfChild.prototype.x = 1;
+
+        const Outer = class Inner { static arm() { Object.defineProperty(Inner.prototype, 'x', { set(v) { hit('parent-inner-name') } }) } };
+        class OuterMid extends Outer {}
+        OuterMid.arm();
+        class OuterChild extends Outer {}
+        OuterChild.prototype.x = 1;
       `,
     },
     run: {
@@ -2646,6 +2658,8 @@ describe("bundler", () => {
         "parent-setter-write",
         "static-block-escape",
         "static-initializer-escape",
+        "parent-own-name",
+        "parent-inner-name",
       ].join(","),
     },
   });

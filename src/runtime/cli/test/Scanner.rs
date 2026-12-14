@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use bun_alloc::AllocError;
 use bun_bundler::Transpiler;
 use bun_bundler::options::BundleOptions;
-use bun_collections::index_sort;
+use bun_collections::{HashMap, index_sort};
 use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
 use bun_paths::Path;
@@ -31,6 +31,28 @@ pub(crate) struct Scanner<'a> {
     pub(crate) search_count: usize,
     /// The directory being iterated; its fd closes once every child `ScanEntry` has been opened.
     current_dir: Option<Rc<Dir>>,
+    /// The links to directories and what is below them, shortest path first. Which path to a directory
+    /// is taken cannot depend on the order of a listing: `--shard` needs the same paths everywhere.
+    dirs_behind_links: BTreeSet<(usize, Box<[u8]>)>,
+    is_behind_link: bool,
+    scanned_behind_links: HashMap<ScannedDir<'a>, ()>,
+}
+
+/// Filters and ignore patterns match a path as it is spelled. Two spellings find the same files only if
+/// both have got as far.
+#[derive(PartialEq, Eq, Hash)]
+struct ScannedDir<'a> {
+    real_path: Box<[u8]>,
+    filter: FilterProgress<'a>,
+    ignore: Vec<bool>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum FilterProgress<'a> {
+    /// Every path below the directory passes.
+    Matched,
+    /// The longest start of a filter that the path of the directory ends with.
+    Started(&'a [u8]),
 }
 
 // FIFO queue of scan entries (pop_front / push_back).
@@ -77,6 +99,9 @@ impl<'a> Scanner<'a> {
             has_iterated: false,
             search_count: 0,
             current_dir: None,
+            dirs_behind_links: BTreeSet::new(),
+            is_behind_link: false,
+            scanned_behind_links: HashMap::default(),
         })
     }
 
@@ -172,28 +197,88 @@ impl<'a> Scanner<'a> {
                 Some(parent) => (parent.fd, entry.name.slice()),
                 None => (Fd::cwd(), &path2),
             };
-            #[cfg(not(windows))]
-            let opened = bun_sys::open_dir_at(parent, rel_path);
-            #[cfg(windows)]
-            let opened = bun_sys::open_dir_no_renaming_or_deleting_windows(parent, rel_path);
+            let opened = open_dir(parent, rel_path);
             // Dropping `entry` releases the parent fd once its last child is opened.
             drop(entry);
-            let Ok(child_fd) = opened else {
-                continue;
-            };
-            let child_dir = Rc::new(Dir::from_fd(child_fd));
-            let path2 = self
-                .fs()
-                .dirname_store
-                .append_slice(&path2)
-                .map_err(|_| ScanError::OutOfMemory)?;
-            self.current_dir = Some(Rc::clone(&child_dir));
-            let result = self.read_dir_with_name(path2, Some(child_dir.fd));
-            self.current_dir = None;
-            result.map_err(|_| ScanError::OutOfMemory)?;
+            if let Ok(dir) = opened {
+                self.scan_dir(dir, &path2)?;
+            }
         }
 
+        self.is_behind_link = true;
+        while let Some((_, path)) = self.dirs_behind_links.pop_first() {
+            if let Ok(dir) = open_dir(Fd::cwd(), &path)
+                && !self.was_scanned_behind_link(&dir, &path)?
+            {
+                self.scan_dir(dir, &path)?;
+            }
+        }
+        self.is_behind_link = false;
+
         Ok(())
+    }
+
+    fn scan_dir(&mut self, dir: Dir, path: &[u8]) -> Result<(), ScanError> {
+        let path = self
+            .fs()
+            .dirname_store
+            .append_slice(path)
+            .map_err(|_| ScanError::OutOfMemory)?;
+        let dir = Rc::new(dir);
+        self.current_dir = Some(Rc::clone(&dir));
+        let result = self.read_dir_with_name(path, Some(dir.fd));
+        self.current_dir = None;
+        result.map(drop).map_err(|_| ScanError::OutOfMemory)
+    }
+
+    /// Links can lead to one directory by any number of paths, or in a circle.
+    fn was_scanned_behind_link(&mut self, dir: &Dir, path: &[u8]) -> Result<bool, AllocError> {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        let Ok(real_path) = bun_sys::get_fd_path(dir.fd, &mut buf) else {
+            return Ok(false);
+        };
+        let mut relative = Path::relative(self.top_level_dir(), path);
+        relative.push_trailing_sep();
+        let scanned = self.scanned_behind_links.get_or_put(ScannedDir {
+            real_path: (&*real_path).into(),
+            filter: self.filter_progress(&relative),
+            ignore: self.ignore_progress(&relative),
+        })?;
+        Ok(scanned.found_existing)
+    }
+
+    fn filter_progress(&self, dir: &[u8]) -> FilterProgress<'a> {
+        if self.does_path_match_filter(dir) {
+            return FilterProgress::Matched;
+        }
+
+        let mut started: &[u8] = b"";
+        for filter in self.filter_names {
+            if let Some(len) = (started.len() + 1..filter.len())
+                .rev()
+                .find(|&len| dir.ends_with(&filter[..len]))
+            {
+                started = &filter[..len];
+            }
+        }
+        FilterProgress::Started(started)
+    }
+
+    /// Whether the start of each pattern, up to each of its `/`, matches `dir`.
+    fn ignore_progress(&self, dir: &[u8]) -> Vec<bool> {
+        let mut matches = Vec::new();
+        for pattern in self.path_ignore_patterns {
+            let mut start = Vec::new();
+            for part in pattern.pattern().split_inclusive(|&byte| byte == b'/') {
+                start.extend_from_slice(part);
+                matches.push(bun_glob::r#match(&start, dir).matches());
+                // The `/` can be between braces.
+                start.push(b'}');
+                matches.push(bun_glob::r#match(&start, dir).matches());
+                start.pop();
+            }
+        }
+        matches
     }
 
     /// `handle` stays owned by the caller; the resolver caches the listing but not the fd.
@@ -318,6 +403,12 @@ impl<'a> Scanner<'a> {
 
                 self.search_count += 1;
 
+                if self.is_behind_link || !entry.symlink(&self.fs().fs, false).is_empty() {
+                    self.dirs_behind_links
+                        .insert((dir_path.len(), dir_path.as_bytes().into()));
+                    return;
+                }
+
                 self.dirs_to_scan.push_back(ScanEntry {
                     relative_dir: self.current_dir.clone(),
                     name: entry.base_,
@@ -360,6 +451,14 @@ impl<'a> Scanner<'a> {
             fs::EntryKind::Dangling => {}
         }
     }
+}
+
+fn open_dir(parent: Fd, path: &[u8]) -> bun_sys::Result<Dir> {
+    #[cfg(not(windows))]
+    let opened = bun_sys::open_dir_at(parent, path);
+    #[cfg(windows)]
+    let opened = bun_sys::open_dir_no_renaming_or_deleting_windows(parent, path);
+    opened.map(Dir::from_fd)
 }
 
 pub(crate) const TEST_NAME_SUFFIXES: [&[u8]; 4] = [b".test", b"_test", b".spec", b"_spec"];

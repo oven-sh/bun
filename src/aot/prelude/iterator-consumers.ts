@@ -193,7 +193,6 @@ declare function $isMap(value: unknown): boolean;
 declare function $getSetIteratorInternalField(iterator: unknown, field: number): unknown;
 declare function $stepArrayIterator(iterator: unknown): unknown;
 declare function $stepMapIterator(iterator: unknown): unknown;
-declare function $nextPairOfMap(iterator: unknown): unknown;
 declare function $stepSetIterator(iterator: unknown): unknown;
 declare function $stepGenerator(generator: unknown, mode: number, value: unknown, check: number): unknown;
 declare function $resumeGenerator(generator: unknown, mode: number, value: unknown): any;
@@ -328,7 +327,7 @@ export function stepIterator(iterator: unknown, next: unknown): unknown {
 // As stepIterator(), for a loop whose pattern takes what is handed out apart at once. The entries of a Map all come in one array.
 $visibility = "Private";
 export function stepIteratorForPattern(iterator: unknown, next: unknown): unknown {
-  if ($isMapIterator(iterator) && next === $mapIteratorProtoNext) return $nextPairOfMap(iterator);
+  if ($isMapIterator(iterator) && next === $mapIteratorProtoNext) return $stepNativeIterator(iterator);
   return stepIterator(iterator, next);
 }
 
@@ -383,7 +382,7 @@ export function stepIteratorInWay(iterator: unknown, way: unknown): unknown {
 }
 
 declare function $isRegExpStringIterator(value: unknown): boolean;
-declare function $stepMatchIterator(iterator: unknown): unknown;
+declare function $stepNativeIterator(iterator: unknown): unknown;
 declare const $regExpStringIteratorProtoNext: unknown;
 
 // `for (const match of s.matchAll(regExp))`, where the engine knows nothing of one of the two: as `next` of the iterator does it, but nobody sees the object that a call of it would answer with.
@@ -400,7 +399,7 @@ export function stepMatchesInWay(iterator: unknown, way: unknown): unknown {
 
 function stepMatches(iterator: unknown): unknown {
   if (!$isRegExpStringIterator(iterator)) return $collectionIteratorClosedMark();
-  const match = $stepMatchIterator(iterator);
+  const match = $stepNativeIterator(iterator);
   return match === null ? $collectionIteratorClosedMark() : match;
 }
 

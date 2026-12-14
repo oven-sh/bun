@@ -904,6 +904,16 @@ describe("Bun.sliceAnsi", () => {
       assertVisibleSliceMatchesNative(input, 3, 7);
     });
 
+    test("closes a cut hyperlink with its own terminator after an earlier hyperlink", () => {
+      // The visible characters between the links flush the first link before the second one opens.
+      const first = createHyperlink("a", "https://one.test");
+      const second = createHyperlink("bc", "https://two.test", ANSI_STRING_TERMINATOR);
+      const cutSecond = createHyperlink("b", "https://two.test", ANSI_STRING_TERMINATOR);
+      expect(Bun.sliceAnsi(`x${first}y${second}`, 0, 4)).toBe(`x${first}y${cutSecond}`);
+      // 16-bit input
+      expect(Bun.sliceAnsi(`安${first}y${second}`, 0, 5)).toBe(`安${first}y${cutSecond}`);
+    });
+
     test("can slice back-to-back hyperlinks", () => {
       const input = `${createHyperlink("A", "https://a.test")}${createHyperlink("B", "https://b.test")}${createHyperlink("C", "https://c.test")}`;
       assertVisibleSliceMatchesNative(input, 0, 3);

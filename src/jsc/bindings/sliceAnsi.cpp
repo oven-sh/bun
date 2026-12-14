@@ -905,7 +905,7 @@ static std::optional<WTF::String> emitSliceStreaming(
     // Captured hyperlink parse state per pending Hyperlink entry (indexed separately).
     Vector<std::tuple<std::span<const Char>, String, String>, 2> pendingHl; // code, closePrefix, terminator
 
-    auto flushPending = [&](bool filterCloseOnly) {
+    auto flushPendingSlow = [&](bool filterCloseOnly) NEVER_INLINE {
         size_t hlIdx = 0;
         for (auto& pa : pending) {
             bool emit = false;
@@ -953,7 +953,13 @@ static std::optional<WTF::String> emitSliceStreaming(
                 result.append(std::span { pa.start, static_cast<size_t>(pa.end - pa.start) });
         }
         pending.clear();
-        pendingHl.clear();
+        // Only hyperlinks add to pendingHl.
+        if (!pendingHl.isEmpty())
+            pendingHl.clear();
+    };
+    auto flushPending = [&](bool filterCloseOnly) ALWAYS_INLINE_LAMBDA {
+        if (!pending.isEmpty())
+            flushPendingSlow(filterCloseOnly);
     };
 
     // ------------------------------------------------------------------------
@@ -1030,8 +1036,12 @@ static std::optional<WTF::String> emitSliceStreaming(
 
     // Visible-codepoint processing, extracted so it can be called from both
     // the SIMD-skipped tight loop and the false-positive fallback. Returns
-    // false if we should stop (past end).
-    auto processVisibleCp = [&](char32_t cp, size_t charLen) -> bool {
+    // false if we should stop (past end). flushPending is captured by value
+    // so that its emptiness test reads `pending` with one load.
+    auto processVisibleCp = [&, flushPending](char32_t cp, size_t charLen) -> bool {
+        ASSERT(include || pending.isEmpty());
+        ASSERT(!pending.isEmpty() || pendingHl.isEmpty());
+
         bool shouldBreak;
         if (!hasPrev)
             shouldBreak = true;
@@ -1077,9 +1087,6 @@ static std::optional<WTF::String> emitSliceStreaming(
                 if (!endUnbounded && position >= end && ellipsisEndBudget > 0)
                     enterSpecZone();
                 result.append(std::span { p, charLen });
-            } else {
-                pending.clear();
-                pendingHl.clear();
             }
             gs.reset(cp, ambiguousIsWide);
         } else {
@@ -1087,9 +1094,6 @@ static std::optional<WTF::String> emitSliceStreaming(
             if (include && !pastSpecEnd) {
                 flushPending(/*filterCloseOnly=*/false);
                 result.append(std::span { p, charLen });
-            } else if (!include) {
-                pending.clear();
-                pendingHl.clear();
             }
             gs.add(cp, ambiguousIsWide);
         }

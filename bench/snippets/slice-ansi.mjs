@@ -59,6 +59,12 @@ const ansiDense = `${red("ab")}${green("cd")}${bold("ef")}${truecolor(255, 128, 
 // Tier 3: CJK (width 2, no clustering)
 const cjk = "日本語のテキストをスライスするテストです。全角文字は幅2としてカウントされます。".repeat(10);
 const cjkAnsi = red("日本語のテキストを") + green("スライスするテスト") + "です。".repeat(10);
+// SGR before every char: every cluster has pending ANSI to flush
+const cjkSgrEveryChar =
+  Array.from("日本語のテキストをスライスするテストです。".repeat(5), (ch, i) => `\x1b[${31 + (i % 6)}m${ch}`).join("") +
+  "\x1b[39m";
+// Latin-1: not ASCII, but still an 8-bit string (every char is <= U+00FF)
+const latin1 = "café résumé naïve piñata über straße à la carte ".repeat(20);
 
 // Tier 4: grapheme clustering
 const emoji = "Hello 👋 World 🌍! Test 🧪 emoji 😀 slicing 📦!".repeat(10);
@@ -71,6 +77,9 @@ const combining = "cafe\u0301 re\u0301sume\u0301 na\u0131\u0308ve pi\u00f1ata ".
 
 // Hyperlinks (OSC 8)
 const hyperlinks = link("https://bun.sh", "Check out Bun, it's fast! ").repeat(20);
+
+// The ANSI text as a 16-bit string (one character outside Latin-1 at the end).
+const ansiLong16 = ansiLong + "…";
 
 // ============================================================================
 // Slice benchmarks (vs slice-ansi)
@@ -114,6 +123,11 @@ summary(() => {
   maybeBench("ansi-dense (SGR every 2 chars) — Bun.sliceAnsi ", () => bunSlice(ansiDense, 0, 100));
 });
 
+summary(() => {
+  bench("ansi-long 16-bit [0,2000) — npm slice-ansi", () => npmSliceAnsi(ansiLong16, 0, 2000));
+  maybeBench("ansi-long 16-bit [0,2000) — Bun.sliceAnsi ", () => bunSlice(ansiLong16, 0, 2000));
+});
+
 // Tier 3: CJK (width 2, no clustering)
 summary(() => {
   bench("cjk [0,100) — npm slice-ansi", () => npmSliceAnsi(cjk, 0, 100));
@@ -123,6 +137,23 @@ summary(() => {
 summary(() => {
   bench("cjk+ansi [0,100) — npm slice-ansi", () => npmSliceAnsi(cjkAnsi, 0, 100));
   maybeBench("cjk+ansi [0,100) — Bun.sliceAnsi ", () => bunSlice(cjkAnsi, 0, 100));
+});
+
+// start > 0: the walk passes 100 columns before it emits anything.
+summary(() => {
+  bench("cjk [100,300) — npm slice-ansi", () => npmSliceAnsi(cjk, 100, 300));
+  maybeBench("cjk [100,300) — Bun.sliceAnsi ", () => bunSlice(cjk, 100, 300));
+});
+
+summary(() => {
+  bench("cjk (SGR every char) [0,100) — npm slice-ansi", () => npmSliceAnsi(cjkSgrEveryChar, 0, 100));
+  maybeBench("cjk (SGR every char) [0,100) — Bun.sliceAnsi ", () => bunSlice(cjkSgrEveryChar, 0, 100));
+});
+
+// 8-bit input that is not ASCII: the per-char walk, without UTF-16 decoding.
+summary(() => {
+  bench("latin1 [0,200) — npm slice-ansi", () => npmSliceAnsi(latin1, 0, 200));
+  maybeBench("latin1 [0,200) — Bun.sliceAnsi ", () => bunSlice(latin1, 0, 200));
 });
 
 // Tier 4: grapheme clustering
@@ -179,6 +210,11 @@ summary(() => {
 summary(() => {
   bench("truncate-end emoji — npm cli-truncate", () => npmCliTruncate(emoji, 50));
   maybeBench("truncate-end emoji — Bun.sliceAnsi   ", () => bunTruncEnd(emoji, 50, "…"));
+});
+
+summary(() => {
+  bench("truncate-start cjk — npm cli-truncate", () => npmCliTruncate(cjk, 100, { position: "start" }));
+  maybeBench("truncate-start cjk — Bun.sliceAnsi   ", () => bunTruncStart(cjk, 100, "…"));
 });
 
 // No-cut case: string already fits. cli-truncate calls stringWidth + early returns.

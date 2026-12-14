@@ -280,7 +280,7 @@ pub(crate) fn css_source_map_chunk(
         return None;
     }
     let mut builder = bun_sourcemap::chunk::Builder {
-        input_source_map,
+        input_source_map: input_source_map.map(|map| (map, 0)),
         // This maps each declaration to its rule.
         cover_lines_without_mappings: true,
         ..Default::default()

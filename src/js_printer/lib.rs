@@ -7805,7 +7805,7 @@ pub(crate) fn get_source_map_builder<'a>(
                 MappingsFormat::Vlq
             },
         ),
-        input_source_map: opts.input_source_map,
+        input_source_map: opts.input_source_map.map(|map| (map, 0)),
         // Repeating the last mapping of a map from another tool gives strange results.
         cover_lines_without_mappings: opts.input_source_map.is_none(),
         line_offset_tables: match opts.line_offset_tables.take() {

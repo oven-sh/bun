@@ -633,7 +633,7 @@ impl TranspilerJob {
             ts_config: transpiler.options.ts_config,
             virtual_source: None,
             data_url_body: Some(&mut data_url_body),
-            replace_exports: Default::default(),
+            replace_exports: None,
             dont_bundle_twice: true,
             allow_commonjs: true,
             test_role: match transpiler.options.rewrite_jest_for_tests {

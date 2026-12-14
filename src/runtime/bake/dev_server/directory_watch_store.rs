@@ -1,5 +1,6 @@
 //! `DirectoryWatchStore`: directory watches that retry failed import resolutions.
 
+use super::incremental_graph::AnyFileIndex;
 use super::*;
 use bun_paths::{Path, dirname_or_root};
 
@@ -26,10 +27,7 @@ pub(crate) struct DirectoryWatchStore {
 impl DirectoryWatchStore {
     /// Returns a dependency slot to the free list so it can be reused.
     pub(crate) fn free_dependency_index(&mut self, index: u32) {
-        // Zero out the slot so DevServer.deinit/memoryCost — which iterate
-        // `dependencies` without consulting the free list — do not touch the
-        // freed allocation or stale borrowed pointers.
-        self.dependencies[index as usize] = Dep::default();
+        self.dependencies[index as usize].specifier = Box::default();
         if index as usize == self.dependencies.len() - 1 {
             self.dependencies.truncate(self.dependencies.len() - 1);
         } else {
@@ -70,22 +68,10 @@ pub(crate) struct Entry {
 /// `DirectoryWatchStore.Dep` — one resolution-failure to retry on dir change.
 pub(crate) struct Dep {
     pub(crate) next: Option<u32>,
-    /// The file used. BORROWED slice into `IncrementalGraph.bundled_files`
-    /// key storage; compared by *pointer identity*. The graph calls
-    /// `removeDependenciesForFile` before freeing the key, so the slice
-    /// outlives every read — `RawSlice` invariant.
-    pub(crate) source_file_path: bun_ptr::RawSlice<u8>,
+    /// The file with the failed import.
+    pub(crate) source_file: AnyFileIndex,
     /// The specifier that failed. Allocated memory.
     pub(crate) specifier: Box<[u8]>,
-}
-impl Default for Dep {
-    fn default() -> Self {
-        Dep {
-            next: None,
-            source_file_path: bun_ptr::RawSlice::EMPTY,
-            specifier: Box::default(),
-        }
-    }
 }
 
 impl DevServer {
@@ -125,34 +111,23 @@ impl DevServer {
         let joined = Path::resolve(&[dirname_or_root(import_source), specifier]);
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
-        // The `import_source` parameter is not a stable string. Since the
-        // import source will be added to IncrementalGraph anyways, this is a
-        // great place to share memory.
         let _g = self.graph_safety_lock.guard();
-        let owned_file_path: bun_ptr::RawSlice<u8> = match renderer {
-            Graph::Client => {
-                self.graphs
-                    .client
-                    .insert_empty(import_source, FileKind::Unknown)?
-                    .key
-            }
-            Graph::Server | Graph::Ssr => {
-                self.graphs
-                    .server
-                    .insert_empty(import_source, FileKind::Unknown)?
-                    .key
-            }
+        let source_file = match renderer {
+            Graph::Client => AnyFileIndex::Client(
+                (self.graphs.client).insert_empty(import_source, FileKind::Unknown)?,
+            ),
+            Graph::Server | Graph::Ssr => AnyFileIndex::Server(
+                (self.graphs.server).insert_empty(import_source, FileKind::Unknown)?,
+            ),
         };
 
-        self.insert_directory_watch(dir, owned_file_path, specifier)
+        self.insert_directory_watch(dir, source_file, specifier)
     }
 
-    /// `dir_name_to_watch` is cloned; `file_path` must outlive the watch;
-    /// `specifier` is cloned.
     fn insert_directory_watch(
         &mut self,
         dir_name_to_watch: &[u8],
-        file_path: bun_ptr::RawSlice<u8>,
+        source_file: AnyFileIndex,
         specifier: &[u8],
     ) -> Result<(), bun_alloc::AllocError> {
         debug_assert!(!specifier.is_empty());
@@ -163,7 +138,7 @@ impl DevServer {
             DevServer,
             "DirectoryWatchStore.insert({}, {}, {})",
             bun_core::fmt::quote(dir_name_to_watch),
-            bun_core::fmt::quote(file_path.slice()),
+            bun_core::fmt::quote(self.graphs.abs_path(source_file)),
             bun_core::fmt::quote(specifier),
         );
 
@@ -194,16 +169,14 @@ impl DevServer {
             let mut it = prev_first;
             while let Some(index) = it {
                 let dep = &store.dependencies[index as usize];
-                if dep.source_file_path.slice().as_ptr() == file_path.slice().as_ptr()
-                    && dep.specifier == specifier_cloned
-                {
+                if dep.source_file == source_file && dep.specifier == specifier_cloned {
                     return Ok(());
                 }
                 it = dep.next;
             }
             let dep = store.append_dep_assume_capacity(Dep {
                 next: prev_first,
-                source_file_path: file_path,
+                source_file,
                 specifier: specifier_cloned,
             });
             store.watches.values_mut()[gop_index].first_dep = dep;
@@ -221,7 +194,7 @@ impl DevServer {
 
         let dep = store.append_dep_assume_capacity(Dep {
             next: None,
-            source_file_path: file_path,
+            source_file,
             specifier: specifier_cloned,
         });
         store.watches.values_mut()[gop_index] = Entry {
@@ -248,10 +221,6 @@ impl DirectoryWatchStore {
 }
 
 impl DevServer {
-    /// Removes all dependencies whose `source_file_path` is the exact slice
-    /// of `file`'s key, compared by *pointer identity* since the slice is shared
-    /// with `IncrementalGraph.bundled_files`. Called before IncrementalGraph
-    /// frees a file's key string so no `Dep` is left holding a dangling pointer.
     pub(crate) fn remove_dependencies_for_file(
         &mut self,
         file: incremental_graph::ClientFileIndex,
@@ -259,15 +228,13 @@ impl DevServer {
         if self.directory_watchers.watches.count() == 0 {
             return;
         }
-        let file_path = &self.graphs.client.bundled_files.keys()[file.get() as usize];
+        let file = AnyFileIndex::Client(file);
 
         bun_core::scoped_log!(
             DevServer,
             "DirectoryWatchStore.removeDependenciesForFile({:?})",
-            bstr::BStr::new(file_path),
+            bstr::BStr::new(self.graphs.abs_path(file)),
         );
-
-        let file_path = file_path.as_ptr();
 
         // Iterate in reverse since `free_directory_watch` uses `swap_remove_at`.
         let mut watch_index = self.directory_watchers.watches.count();
@@ -279,11 +246,8 @@ impl DevServer {
             let mut new_chain: Option<u32> = None;
             let mut it: Option<u32> = Some(store.watches.values()[watch_index].first_dep);
             while let Some(index) = it {
-                let dep_next = store.dependencies[index as usize].next;
-                let dep_path = store.dependencies[index as usize].source_file_path;
-                it = dep_next;
-                // Pointer-identity comparison.
-                if dep_path.slice().as_ptr() == file_path {
+                it = store.dependencies[index as usize].next;
+                if store.dependencies[index as usize].source_file == file {
                     store.free_dependency_index(index);
                 } else {
                     store.dependencies[index as usize].next = new_chain;

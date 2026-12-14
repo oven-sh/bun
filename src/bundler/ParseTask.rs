@@ -2011,6 +2011,7 @@ pub mod parse_worker {
         log: &mut Log,
         bump: &'static Bump,
         contents: &'static [u8],
+        import_meta_glob: js_parser::ImportMetaGlobMode<'_>,
     ) -> core::result::Result<Success<'static>, AnyError> {
         let worker_ctx = this.ctx;
 
@@ -2121,7 +2122,7 @@ pub mod parse_worker {
         opts.allow_unresolved = &topts.allow_unresolved;
         opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
-        opts.expand_import_meta_glob = true;
+        opts.import_meta_glob = import_meta_glob;
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =
@@ -2270,6 +2271,7 @@ pub mod parse_worker {
 
         // The browser copy of a page of a `clientPages` router drops the exports that its router
         // says run on the server only.
+        let mut replace_exports = bun_ast::runtime::ReplaceableExportMap::default();
         if let Some(server_exports) = topts
             .framework
             .as_deref()
@@ -2279,11 +2281,10 @@ pub mod parse_worker {
         {
             for name in server_exports {
                 bun_core::handle_oom(
-                    opts.features
-                        .replace_exports
-                        .put(name, bun_ast::runtime::ReplaceableExport::Delete),
+                    replace_exports.put(name, bun_ast::runtime::ReplaceableExport::Delete),
                 );
             }
+            opts.replace_exports = Some(&replace_exports);
         }
 
         opts.ignore_dce_annotations =
@@ -2462,8 +2463,15 @@ pub mod parse_worker {
             file_to_watch = entry.file.filter(|_| ctx.bun_watcher.is_some());
 
             let (bump, contents) = (worker.arena(), entry.contents);
-            match run_with_source_code(&mut this, &mut worker, &mut step, &mut log, bump, contents)
-            {
+            match run_with_source_code(
+                &mut this,
+                &mut worker,
+                &mut step,
+                &mut log,
+                bump,
+                contents,
+                js_parser::ImportMetaGlobMode::Expand,
+            ) {
                 Ok(ast) => {
                     // When using HMR, always flag asts with errors as parse failures.
                     // Not done outside of the dev server out of fear of breaking existing code.

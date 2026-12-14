@@ -1,7 +1,6 @@
 use bun_ast::{Loc, Ref, Source};
 use bun_core::{MutableString, strings};
 use bun_paths::fs::FileSystem;
-use bun_ptr::RawSlice;
 
 use crate::{
     InputSourceMap, InternalSourceMap, LineOffsetTable, SourceMapState, append_mapping_to_buffer,
@@ -339,15 +338,6 @@ pub enum LineOffsetTables<'a> {
 }
 
 impl LineOffsetTables<'_> {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Borrowed(list) => list.len(),
-            Self::Owned(table) => table.0.len(),
-            Self::None | Self::Deferred { .. } => 0,
-        }
-    }
-
     /// The `byte_offset_to_start_of_line` and `byte_offset_to_first_non_ascii`
     /// columns.
     #[inline]
@@ -381,25 +371,16 @@ pub struct NewBuilder<'a, T: SourceMapFormatCtx> {
     pub source_map: SourceMapFormat<T>,
     pub line_offset_tables: LineOffsetTables<'a>,
     pub names: NamesBuilder<'a>,
-    pub input_source_map: Option<&'a InputSourceMap>,
-    /// Where the last searches of `line_offset_tables` and `input_source_map` ended.
+    /// The map, and where the last search of it ended.
+    pub input_source_map: Option<(&'a InputSourceMap, usize)>,
+    /// Where the last search of `line_offset_tables` ended.
     pub line_hint: u32,
-    pub input_mapping_hint: usize,
 
     pub prev_state: SourceMapState,
     pub last_generated_update: u32,
     pub generated_column: i32,
     pub prev_loc: Loc,
     pub has_prev_state: bool,
-
-    /// `byte_offset_to_start_of_line` column of `line_offset_tables`, cached
-    /// by the first mapping. Points into the `Borrowed` linker table or into
-    /// this builder's own `Owned` table, neither of which is resized or
-    /// replaced once the cache is filled.
-    pub line_offset_table_byte_offset_list: RawSlice<u32>,
-    /// `byte_offset_to_first_non_ascii` column; same backing storage as
-    /// `line_offset_table_byte_offset_list`.
-    pub line_offset_table_first_non_ascii: RawSlice<u32>,
 
     // This is a workaround for a bug in the popular "source-map" library:
     // https://github.com/mozilla/source-map/issues/261. The library will
@@ -423,14 +404,11 @@ impl<T: SourceMapFormatCtx + Default> Default for NewBuilder<'_, T> {
             names: NamesBuilder::default(),
             input_source_map: None,
             line_hint: 0,
-            input_mapping_hint: 0,
             prev_state: SourceMapState::default(),
             last_generated_update: 0,
             generated_column: 0,
             prev_loc: Loc::EMPTY,
             has_prev_state: false,
-            line_offset_table_byte_offset_list: RawSlice::EMPTY,
-            line_offset_table_first_non_ascii: RawSlice::EMPTY,
             line_starts_with_mapping: false,
             cover_lines_without_mappings: false,
         }
@@ -614,16 +592,21 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
     pub(crate) fn append_mapping(&mut self, current_state: SourceMapState) {
         match self.input_source_map {
             None => self.append_mapping_without_remapping(current_state),
-            Some(input_source_map) => self.append_remapped(input_source_map, current_state),
+            Some((map, hint)) => self.append_remapped(map, hint, current_state),
         }
     }
 
     /// Maps all the way back to the original, for the locations that have one.
     #[inline(never)]
-    fn append_remapped(&mut self, input_source_map: &'a InputSourceMap, state: SourceMapState) {
-        let hint = &mut self.input_mapping_hint;
-        let Some(mapping) = input_source_map.find(state.original_line, state.original_column, hint)
-        else {
+    fn append_remapped(
+        &mut self,
+        input_source_map: &'a InputSourceMap,
+        mut hint: usize,
+        state: SourceMapState,
+    ) {
+        let mapping = input_source_map.find(state.original_line, state.original_column, &mut hint);
+        self.input_source_map = Some((input_source_map, hint));
+        let Some(mapping) = mapping else {
             return;
         };
         self.append_mapping_without_remapping(SourceMapState {
@@ -683,8 +666,9 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         }
     }
 
+    #[cold]
     #[inline(never)]
-    fn cache_line_offsets(&mut self) {
+    fn generate_line_offsets(&mut self) {
         if let LineOffsetTables::Deferred {
             contents,
             approximate_line_count,
@@ -693,17 +677,6 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
             self.line_offset_tables = LineOffsetTables::Owned(OwnedLineOffsetTables(
                 LineOffsetTable::generate(contents, approximate_line_count).unwrap_or_default(),
             ));
-        }
-
-        // `Borrowed` (`AstAlloc`) and `Owned` (`Global`) are different `List<A>`
-        // instantiations, so we can't unify them behind one `&List`. Instead,
-        // cache the two `u32` columns the hot path reads (both are `&[u32]`
-        // regardless of `A`) and re-dispatch only for the rare
-        // `columns_for_non_ascii` lookup.
-        if self.line_offset_tables.len() > 0 {
-            let (start, first_na) = self.line_offset_tables.columns();
-            self.line_offset_table_byte_offset_list = RawSlice::new(start);
-            self.line_offset_table_first_non_ascii = RawSlice::new(first_na);
         }
     }
 
@@ -720,20 +693,20 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
 
         self.prev_loc = loc;
 
-        if self.line_offset_table_byte_offset_list.is_empty() {
-            self.cache_line_offsets();
-
-            // We have no sourcemappings.
-            // This happens for example when importing an asset which does not support sourcemaps
-            // like a png or a jpg
-            //
-            // import foo from "./foo.png";
-            //
-            if self.line_offset_table_byte_offset_list.is_empty() {
-                return;
-            }
+        if matches!(self.line_offset_tables, LineOffsetTables::Deferred { .. }) {
+            self.generate_line_offsets();
         }
-        let byte_offsets = self.line_offset_table_byte_offset_list.slice();
+        let (byte_offsets, first_non_ascii) = self.line_offset_tables.columns();
+
+        // We have no sourcemappings.
+        // This happens for example when importing an asset which does not support sourcemaps
+        // like a png or a jpg
+        //
+        // import foo from "./foo.png";
+        //
+        if byte_offsets.is_empty() {
+            return;
+        }
 
         // The printer emits mappings in (mostly) source order, so the previous
         // call's `original_line` is the right answer or one/two lines before
@@ -752,7 +725,7 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
             // `first_non_ascii` is `i32::MAX as u32` for ASCII-only lines, so the
             // comparison below is false and the `columns_for_non_ascii` SoA column
             // (the largest, ~16 B/line) is never touched on the hot ASCII path.
-            let first_non_ascii = self.line_offset_table_first_non_ascii[idx];
+            let first_non_ascii = first_non_ascii[idx];
             if original_column >= first_non_ascii as i32 {
                 let cols = self.line_offset_tables.columns_for_non_ascii(idx);
                 if !cols.is_empty() {

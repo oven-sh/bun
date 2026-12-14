@@ -5,6 +5,7 @@
 //! `StoreSlice<T>` / `StoreStr` here. A future refactor could thread a
 //! crate-wide `'bump` and rewrite these to `&'bump [T]` / `&'bump mut [T]`.
 
+#![forbid(unsafe_code)]
 #![feature(adt_const_params)]
 
 pub mod error;

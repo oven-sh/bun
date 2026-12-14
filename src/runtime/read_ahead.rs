@@ -631,7 +631,7 @@ fn transpile(
         ts_config: options.ts_config,
         virtual_source,
         data_url_body: Some(&mut data_url_body),
-        replace_exports: Default::default(),
+        replace_exports: None,
         dont_bundle_twice: true,
         allow_commonjs: true,
         test_role: bun_ast::runtime::TestRunRole::None,

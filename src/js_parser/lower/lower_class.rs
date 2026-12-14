@@ -1698,7 +1698,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
         if self.temps_place != TempsPlace::Arrow {
             let declaration = self.temps_declaration(p);
-            if let Some(stmts) = p.nearest_stmt_list_mut() {
+            if let Some(stmts) = &mut p.nearest_stmt_list {
                 stmts.extend(declaration);
                 return value;
             }

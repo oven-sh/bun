@@ -1719,31 +1719,31 @@ impl<'a> PackageInstaller<'a> {
             resolution.fmt(string_buf!(), PathSep::Posix),
         );
 
-        match resolution.tag {
-            resolution::Tag::Npm
-            | resolution::Tag::Git
-            | resolution::Tag::Github
-            | resolution::Tag::LocalTarball
-            | resolution::Tag::RemoteTarball => {
+        match resolution.kind() {
+            resolution::Kind::Npm(_)
+            | resolution::Kind::Git(_)
+            | resolution::Kind::Github(_)
+            | resolution::Kind::LocalTarball(_)
+            | resolution::Kind::RemoteTarball(_) => {
                 let (manager, buf) = (self.manager(), self.folder_path_buf.as_mut_slice());
-                let len = match resolution.tag {
-                    resolution::Tag::Npm => package_manager::cached_npm_package_folder_name(
+                let len = match resolution.kind() {
+                    resolution::Kind::Npm(npm) => package_manager::cached_npm_package_folder_name(
                         manager,
                         buf,
                         pkg_name.slice(string_buf!()),
-                        resolution.npm().version,
+                        npm.version,
                         patch_contents_hash,
                     ),
-                    resolution::Tag::Git => package_manager::cached_git_folder_name(
+                    resolution::Kind::Git(git) => package_manager::cached_git_folder_name(
                         manager,
                         buf,
-                        resolution.git(),
+                        git,
                         patch_contents_hash,
                     ),
-                    resolution::Tag::Github => package_manager::cached_github_folder_name(
+                    resolution::Kind::Github(github) => package_manager::cached_github_folder_name(
                         manager,
                         buf,
-                        resolution.github(),
+                        github,
                         patch_contents_hash,
                     ),
                     _ => package_manager::cached_tarball_folder_name(
@@ -1762,13 +1762,8 @@ impl<'a> PackageInstaller<'a> {
                 installer.cache_dir = cache.handle.fd();
                 installer.cache_dir_path = &cache.path;
             }
-            resolution::Tag::Folder | resolution::Tag::Workspace => {
+            resolution::Kind::Folder(&folder_str) | resolution::Kind::Workspace(&folder_str) => {
                 let is_workspace = resolution.tag == resolution::Tag::Workspace;
-                let folder_str = if is_workspace {
-                    *resolution.workspace()
-                } else {
-                    *resolution.folder()
-                };
                 let folder = folder_str.slice(string_buf!());
 
                 // transitive folder dependencies are not hoisted
@@ -1819,12 +1814,11 @@ impl<'a> PackageInstaller<'a> {
                 // cache_dir might not be created yet (if it's in node_modules)
                 installer.cache_dir = Fd::cwd();
             }
-            resolution::Tag::Root => {
+            resolution::Kind::Root => {
                 installer.cache_dir_subpath = bun_core::zstr!(".");
                 installer.cache_dir = Fd::cwd();
             }
-            resolution::Tag::Symlink => {
-                let folder_str = *resolution.symlink();
+            resolution::Kind::Symlink(&folder_str) => {
                 let folder = folder_str.slice(string_buf!());
                 let is_path = crate::dependency::is_link_path(folder);
 
@@ -2408,14 +2402,12 @@ impl<'a> PackageInstaller<'a> {
                         cause.err.name(),
                         name,
                     );
-                } else if resolution.tag == resolution::Tag::Folder
+                } else if let resolution::Kind::Folder(folder) = resolution.kind()
                     && cause.is_package_missing_from_cache()
                 {
                     bun_core::pretty_errorln!(
                         "<r><red>error<r>: Could not find folder \"file:{}\" for dependency \"{}\"",
-                        bun_core::fmt::escape_control_chars(
-                            resolution.folder().slice(string_buf!())
-                        ),
+                        bun_core::fmt::escape_control_chars(folder.slice(string_buf!())),
                         bstr::BStr::new(alias.slice(string_buf!())),
                     );
                 } else if matches!(
@@ -2529,8 +2521,10 @@ impl<'a> PackageInstaller<'a> {
             .should_ignore_lifecycle_scripts(
                 &postinstall_optimizer::PkgInfo {
                     name_hash: pkg_name_hash,
-                    version: (resolution.tag == resolution::Tag::Npm)
-                        .then(|| resolution.npm().version),
+                    version: match resolution.kind() {
+                        resolution::Kind::Npm(npm) => Some(npm.version),
+                        _ => None,
+                    },
                     version_buf: string_buf,
                 },
                 self.lockfile().packages.items_resolutions()[package_id as usize]

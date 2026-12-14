@@ -93,7 +93,7 @@ extern "C" void Bun__Chrome__writePipe(const char* data, size_t len);
 #endif
 // Unpublishes and kills the spawned Chrome without reporting its exit back here.
 extern "C" void Bun__Chrome__retire();
-extern "C" void* Blob__fromBytesWithType(JSC::JSGlobalObject*, const uint8_t* ptr, size_t len, const char* mime);
+extern "C" void* Blob__fromBytesWithType(const uint8_t* ptr, size_t len, const char* mime);
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__runCallback2(JSGlobalObject*, EncodedJSValue cb,
@@ -1007,7 +1007,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         // (handleOom crashes on failure, no JS exception). m_screenshotFormat
         // picks the MIME so `Bun.write(path, blob)` / `new Response(blob)`
         // don't need the user to remember what format they asked for.
-        void* impl = Blob__fromBytesWithType(g, decoded->span().data(), decoded->size(),
+        void* impl = Blob__fromBytesWithType(decoded->span().data(), decoded->size(),
             screenshotMimeType(view->m_screenshotFormat));
         settle(g, view, entry.slot, true,
             Bun::Bindgen::createWrapper<Bun::Bindgen::Generated::JSBlob>(g, impl));

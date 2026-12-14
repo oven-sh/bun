@@ -8,6 +8,7 @@ import {
   isLinux,
   isWindows,
   normalizeBunSnapshot,
+  reservePids,
   tempDir,
   tls,
   untilEveryThreadIs,
@@ -1894,6 +1895,7 @@ test("--parallel: SIGTERM on coordinator kills workers and their grandchildren",
   const grandchildren = [...log.matchAll(/^grandchild=(\d+)/gm)].map(m => Number(m[1]));
   expect(workers.length).toBeGreaterThanOrEqual(2);
   expect(grandchildren.length).toBeGreaterThanOrEqual(2);
+  reservePids(...workers, ...grandchildren);
 
   proc.kill("SIGTERM");
   await proc.exited;

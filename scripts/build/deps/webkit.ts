@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-preview-pr-1004-4fa0346b";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1004-944a3ea3";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
 import type { EngineSources } from "../aot.ts";
-import { evaluateCMake, type CMakeEvaluation } from "../cmake.ts";
+import { evaluateCMake, evaluateGeneratorExpressions, type CMakeEvaluation } from "../cmake.ts";
 import type { Config } from "../config.ts";
 import { assert, BuildError } from "../error.ts";
 import { computeCpuTargetFlags, computeHardeningFlags, fuzzilliCoverageFlags, linuxIcuRoot } from "../flags.ts";
@@ -748,10 +748,16 @@ function webkitLists(wk: WebKitBuild): WebKitLists {
       variables: { ...variables, CMAKE_CURRENT_SOURCE_DIR: dir },
       includeMacros: { webkit_include_config_files_if_exists: "PlatformJSCOnly.cmake" },
     });
+    // What a C or C++ compile gets of the list: WebKit's lists have generator expressions where Swift gets another value.
+    const list = (variable: string): string[] =>
+      evaluated
+        .list(variable)
+        .map(item => evaluateGeneratorExpressions(item, ["C", "CXX"]))
+        .filter(item => item !== "");
     // A set: cmake takes a file a list names twice (bmalloc's TZoneLog.cpp on macOS) once.
     return {
-      paths: variable => [...new Set(evaluated.list(variable).map(p => resolve(dir, p)))],
-      values: variable => evaluated.list(variable),
+      paths: variable => [...new Set(list(variable).map(p => resolve(dir, p)))],
+      values: variable => list(variable),
     };
   };
   return { bmalloc: library(wk.BM), wtf: library(join(wk.WTF, "wtf")), jsc: library(wk.JSC) };

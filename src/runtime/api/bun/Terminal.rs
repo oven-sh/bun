@@ -23,9 +23,9 @@ use bun_io::{
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, MarkedArrayBuffer, SysErrorJsc,
-};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, SysErrorJsc};
+#[cfg(unix)]
+use bun_ptr::CellExt as _;
 use bun_ptr::OptionCellExt as _;
 #[cfg(unix)]
 use bun_sys::Fd;
@@ -50,11 +50,11 @@ pub(crate) struct Terminal {
 
     /// The master side of the PTY (original fd, used for ioctl operations)
     #[cfg(unix)]
-    master: JsCell<Option<File>>,
+    master: Cell<Option<File>>,
 
     /// The slave side of the PTY (used by child processes).
     #[cfg(unix)]
-    slave: JsCell<Option<File>>,
+    slave: Cell<Option<File>>,
 
     /// Windows ConPTY handle. Used for resize and passed to spawn.
     #[cfg(windows)]
@@ -287,12 +287,6 @@ impl Terminal {
         self.writer_ref.is_none()
     }
 
-    /// Hold a ref on `self` for the guard's lifetime (across re-entrant JS).
-    fn ref_guard(&self) -> bun_ptr::RefPtr<Self> {
-        // SAFETY: the writer's owner is the allocation that holds `self`.
-        unsafe { bun_ptr::RefPtr::init_ref(self.writer.owner().ptr().cast()) }
-    }
-
     /// Opens the PTY and starts reading. The caller gives the returned ref to the JS wrapper, then calls [`attach`](Self::attach).
     fn open(
         global_object: &JSGlobalObject,
@@ -305,9 +299,9 @@ impl Terminal {
         let terminal = bun_ptr::RefPtr::new(Terminal {
             ref_count: bun_ptr::RefCount::init(),
             #[cfg(unix)]
-            master: JsCell::new(Some(pty_result.master)),
+            master: Cell::new(Some(pty_result.master)),
             #[cfg(unix)]
-            slave: JsCell::new(Some(pty_result.slave)),
+            slave: Cell::new(Some(pty_result.slave)),
             #[cfg(windows)]
             hpcon: JsCell::new(Some(pty_result.hpcon)),
             cols: Cell::new(granted_size(options.cols)),
@@ -469,12 +463,14 @@ impl Terminal {
     /// Get the slave fd for subprocess to use
     #[cfg(unix)]
     pub(crate) fn get_slave_fd(&self) -> Fd {
-        self.slave.get().as_ref().map_or(Fd::INVALID, File::fd)
+        self.slave
+            .read(|slave| slave.as_ref().map_or(Fd::INVALID, File::fd))
     }
 
     #[cfg(unix)]
     fn master_fd(&self) -> Fd {
-        self.master.get().as_ref().map_or(Fd::INVALID, File::fd)
+        self.master
+            .read(|master| master.as_ref().map_or(Fd::INVALID, File::fd))
     }
 
     /// `flags.closed` — read by `Bun.spawn` arg validation.
@@ -529,14 +525,12 @@ impl Terminal {
     /// the output queue on last slave close; holding ours until
     /// Subprocess::on_process_exit keeps a fast child's writes.
     #[cfg(unix)]
-    pub(crate) fn drain_and_close_slave_fd(&self) {
+    pub(crate) fn drain_and_close_slave_fd(self: &jsc::WrapperGuard<'_, Self>) {
+        // The guard keeps the wrapper's ref alive while the reader callbacks run script.
         let flags = self.flags.get();
         if flags.contains(Flags::CLOSED) {
             return;
         }
-        // Both reader callbacks below re-enter user JS and may deref; hold a
-        // +1 so `self` stays live for the trailing field accesses.
-        let guard = self.ref_guard();
         if flags.contains(Flags::READER_STARTED) && !self.is_reader_done() {
             self.read(None);
             if self.flags.get().contains(Flags::CLOSED) {
@@ -557,7 +551,6 @@ impl Terminal {
         if !self.flags.get().contains(Flags::CLOSED) {
             self.update_ref(false);
         }
-        drop(guard);
     }
 
     /// Windows analogue of `drain_and_close_slave_fd`'s tail: once the direct
@@ -936,7 +929,7 @@ impl Terminal {
         }
         #[cfg(unix)]
         {
-            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
+            if self.flags.get().contains(Flags::CLOSED) || self.master.is_none() {
                 return bindgen::to_js::f64(heap, 0.0);
             }
             let Some(termios_data) = get_termios(self.master_fd()) else {
@@ -964,7 +957,7 @@ impl Terminal {
         }
         #[cfg(unix)]
         {
-            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
+            if self.flags.get().contains(Flags::CLOSED) || self.master.is_none() {
                 return Ok(());
             }
             let num = value.to_js().coerce_f64(cx.global())?;
@@ -1436,13 +1429,10 @@ impl Terminal {
             return;
         }
         v.extend_from_slice(chunk);
-        let bytes = v.into_boxed_slice();
         // This is the pipe reader's landing frame: a buffer that cannot be
         // built (allocation failure, a terminating VM) is folded here and
         // reading goes on.
-        let data = match MarkedArrayBuffer::from_bytes(bytes, jsc::JSType::Uint8Array)
-            .to_node_buffer(global_this)
-        {
+        let data = match JSValue::create_buffer(global_this, v) {
             Ok(data) => data,
             Err(err) => {
                 crate::dispatch::fold(Err(err));
@@ -1524,6 +1514,7 @@ impl WriteHandler for Terminal {
 
     #[cfg(windows)]
     fn set_has_inflight_write(&self, value: bool) {
-        self.inflight_write_ref.set(value.then(|| self.ref_guard()));
+        use bun_ptr::RefPtrCellExt as _;
+        (self.inflight_write_ref).set(value.then(|| self.writer_ref.cloned()).flatten());
     }
 }

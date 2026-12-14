@@ -599,6 +599,26 @@ describe("bundler", () => {
       },
     });
 
+    // https://github.com/oven-sh/bun/issues/50184
+    // The chunk of entry.ts keeps entry.ts. setup.ts goes into the chunk of shared.ts, which runs first.
+    itBundled("compile/splitting/EntrySetupImportRunsBeforeSharedCode", {
+      compile: true,
+      splitting: true,
+      format: "esm",
+      files: {
+        "/entry.ts": /* js */ `
+          import "./setup.ts";
+          import { value } from "./shared.ts";
+          if (process.argv[2] === "plain") console.log(value);
+          else console.log((await import("./lazy.ts")).value);
+        `,
+        "/setup.ts": `(globalThis as any).config = { message: "ready" };`,
+        "/shared.ts": `export const value: string = (globalThis as any).config.message;`,
+        "/lazy.ts": `export { value } from "./shared.ts";`,
+      },
+      run: [{ args: ["plain"], stdout: "ready" }, { stdout: "ready" }],
+    });
+
     // A require()'d ESM chunk in a compiled binary is embedded under
     // /$bunfs/root and loaded synchronously from the call, including one made
     // while the entry is still evaluating (a require cycle), with or without

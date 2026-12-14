@@ -251,6 +251,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_top_level_return: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
+    /// See `Ast::observes_its_file`. `has_import_meta` counts too.
+    pub(crate) observes_its_file: bool,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     pub(crate) fn_or_arrow_data_parse: FnOrArrowDataParse,
@@ -882,12 +884,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loc: bun_ast::Loc,
         kind: &'static str,
     ) -> Result<(), crate::Error> {
-        if !self.options.bundle
-            || matches!(
-                self.options.allow_unresolved,
-                crate::parser::options::AllowUnresolved::All
-            )
-        {
+        if !self.options.bundle {
+            return Ok(());
+        }
+        self.observes_its_file = true;
+        if matches!(
+            self.options.allow_unresolved,
+            crate::parser::options::AllowUnresolved::All
+        ) {
             return Ok(());
         }
 
@@ -5807,6 +5811,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if self.options.lower_import_meta_main_for_node_js {
             self.record_usage_of_runtime_require();
         }
+        self.observes_its_file = true;
         Expr {
             loc,
             data: js_ast::ExprData::EImportMetaMain(E::ImportMetaMain { inverted }),
@@ -9030,6 +9035,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             top_level_await_keyword: self.top_level_await_keyword,
             commonjs_named_exports: core::mem::take(&mut self.commonjs_named_exports),
             has_commonjs_export_names: self.has_commonjs_export_names,
+            observes_its_file: self.options.bundle
+                && (self.observes_its_file || self.has_import_meta),
 
             hashbang: hashbang.into(),
             export_default_alias_of_import: self.export_default_alias_of_import,
@@ -9312,6 +9319,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_top_level_return: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
+            observes_its_file: false,
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,
             fn_or_arrow_data_parse,

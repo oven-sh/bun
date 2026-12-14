@@ -679,7 +679,7 @@ impl Worker {
         };
         let is_module_hooks_thread = is_marked(BuiltinName::isModuleHooksThread)?;
         let fetches_its_script = is_marked(BuiltinName::webWorkerURL)?;
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         (hooks.check_permission_to_start_worker)(cx.global())?;
         let (mut requested, structure, env, data) = MarkedList::scope(|list| {
             let mut requested = match options.downcast() {

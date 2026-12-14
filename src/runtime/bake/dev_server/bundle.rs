@@ -403,8 +403,6 @@ impl DevServer {
             heap_ref,
         );
         bv2.bun_watcher = Some(Arc::clone(&self.bun_watcher));
-        bv2.asynchronous = true;
-        bv2.dev_server = Some(self.bundler_handle());
 
         {
             let _g = self.graph_safety_lock.guard();
@@ -416,7 +414,7 @@ impl DevServer {
         // mirror of this file's `EntryPointList` (moved down so `bun_bundler`
         // can name it without depending on `bun_runtime`). Convert by value —
         // both `Flags` are `#[repr(transparent)] u8` with identical bit layout.
-        let start_data = bv2.start_from_bake_dev_server(&{
+        let start_data = bv2.start_from_bake_dev_server(self.bundler_handle(), &{
             let mut bt = bundler::bake_types::EntryPointList::empty();
             for (k, v) in entry_points.set.iter() {
                 bun_core::handle_oom(

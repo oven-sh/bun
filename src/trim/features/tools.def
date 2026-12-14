@@ -3,7 +3,6 @@ feature Tools "the Bun command line"
   minimum 1000000
   cxx-function V8 (^|\s)JSC::(rewordAsV8|createErrorWithV8Message|\w+OfV8)\(
   cxx-function V8ErrorMessagesInternal (^|\s)JSC::V8ErrorMessagesInternal::(?!dataProperty\()\w+\(
-  cxx-function ShellCpTask ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::shell::builtins::cp::ShellCpTask>>$
 
 feature Lint "bun lint"
   entered-from command-line
@@ -12,7 +11,6 @@ feature Lint "bun lint"
 feature Install "bun install, bunx and the rest of the package manager"
   entered-from command-line
   minimum 500000
-  cxx-function ShellCpTask ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::shell::builtins::cp::ShellCpTask>>$
 
 feature Fmt "bun fmt"
   entered-from command-line
@@ -44,7 +42,6 @@ feature Repl "bun repl"
 feature Create "bun create and bun init"
   entered-from command-line
   minimum 1000000
-  cxx-function ShellCpTask ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::shell::builtins::cp::ShellCpTask>>$
 
 feature Upgrade "bun upgrade"
   entered-from command-line

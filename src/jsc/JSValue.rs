@@ -509,7 +509,7 @@ impl JSValue {
         JSC__JSValue__jsEmptyString(global)
     }
     pub fn create_empty_object(global: &JSGlobalObject, len: usize) -> JSValue {
-        JSC__JSValue__createEmptyObject(global, len)
+        JSObject::create_empty(global, len).to_js()
     }
     pub fn create_empty_object_with_null_prototype(global: &JSGlobalObject) -> JSValue {
         JSC__JSValue__createEmptyObjectWithNullPrototype(global)
@@ -1896,7 +1896,6 @@ unsafe extern "C" {
     safe fn JSC__JSValue__isAnyInt(this: JSValue) -> bool;
     safe fn JSC__JSValue__jsNumberFromDouble(n: f64) -> JSValue;
     safe fn JSC__JSValue__jsEmptyString(global: &JSGlobalObject) -> JSValue;
-    safe fn JSC__JSValue__createEmptyObject(global: &JSGlobalObject, len: usize) -> JSValue;
     safe fn JSC__JSValue__createEmptyObjectWithNullPrototype(global: &JSGlobalObject) -> JSValue;
     safe fn JSC__JSValue__createObject2(
         global: &JSGlobalObject,

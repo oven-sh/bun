@@ -530,9 +530,7 @@ fn with_console_sink(
 ) -> JsResult<()> {
     let _stream_lock = ConsoleStreamLock::acquire(stream);
     // The bun test reporter's `onBeforePrint`, through `RuntimeHooks` (a forward dep).
-    if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-        (hooks.console_on_before_print)();
-    }
+    (crate::virtual_machine::runtime_hooks().console_on_before_print)();
     let mut native = vm_console(global).writer_for(stream);
     let result = f(&mut native);
     let _ = native.flush();
@@ -4510,11 +4508,9 @@ pub mod formatter {
             // the high tier owns the downcasts. Hook returns `true` when it
             // formatted `value`; otherwise we fall through to the generic
             // object printer below.
-            if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-                let handled = (hooks.console_print_runtime_object)(self, writer_, value, C)?;
-                if handled {
-                    return Ok(());
-                }
+            let hooks = crate::virtual_machine::runtime_hooks();
+            if (hooks.console_print_runtime_object)(self, writer_, value, C)? {
+                return Ok(());
             }
 
             if js_type != jsc::JSType::DOMWrapper {

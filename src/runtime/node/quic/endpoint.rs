@@ -992,20 +992,21 @@ impl QuicEndpoint {
                 on_recv_error,
             )
         };
-        let bound = if let Some(udp) = udp {
+        let bound = udp.ok_or(err).and_then(|udp| {
             self.udp.set(udp.as_mut_ptr());
-            cfg.apply_socket_options(udp.socket().unwrap())
-        } else {
-            Err(err)
+            cfg.apply_socket_options(udp.socket().unwrap())?;
+            Ok(udp)
+        });
+        let udp = match bound {
+            Ok(udp) => udp,
+            Err(errno) => {
+                this_value.set_js_ref_strong(global);
+                self.finish_close();
+                self.pending_endpoint_close.set(false);
+                self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
+                return Ok(false);
+            }
         };
-        if let Err(errno) = bound {
-            this_value.set_js_ref_strong(global);
-            self.finish_close();
-            self.pending_endpoint_close.set(false);
-            self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
-            return Ok(false);
-        }
-        let udp = udp.unwrap();
         // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
         unsafe {
             udp.count_sent(

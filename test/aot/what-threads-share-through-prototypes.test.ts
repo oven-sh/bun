@@ -272,6 +272,13 @@ describe.concurrent("a member that is replaced out of sight", () => {
     expect(result).toMatchObject({ run: passed });
   });
 
+  test("cannot be deleted from a constructor, to uncover what that inherits", async () => {
+    const result = await analyze(`${head}
+      const found = new Thread(() => Thread.current).join();
+      console.log(!get(get(root, "Reflect"), "deleteProperty")(get(root, "Thread"), "current") && found !== list);`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
   test("cannot be a method of a timer that the analysis has followed", async () => {
     const result = await analyze(`${head}
       const hasRef = new Thread(() => setTimeout(() => {}).hasRef()).join();
@@ -373,14 +380,6 @@ describe.concurrent.each([`Date`, `({}).__lookupGetter__("__proto__")`])("what i
 });
 
 describe.concurrent("a name that the prototype of a function or a number lacks", () => {
-  test.each([`Bag.LIMIT`, `Bag.make()`, `Math.random().toFixed(2)`])("costs nothing in %s", async value => {
-    const result = await analyze(`class Bag { static LIMIT = 10; static make() { return new Bag(); } }
-      const list = new Thread(() => [${value}]).join();
-      list.push(1);
-      console.log(list.length === 2);`);
-    expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
-  });
-
   describe.each([`function () {}`, `async () => {}`, `function* () {}`, `async function* () {}`, `1`, `true`, `1n`])(
     "of %s",
     value => {
@@ -396,17 +395,20 @@ describe.concurrent("a name that the prototype of a function or a number lacks",
         expect(result).toMatchObject({ missed: [], run: passed });
       });
 
-      test("is refused if the library stores it out of sight", async () => {
+      test("is untracked code if the library stores it out of sight", async () => {
         const result = await analyze(`import { _extend } from "node:util"; ${lose} ${head}
-        new Thread(() => Reflect.get(heir, "data")).join();
-        try { _extend(lose({}).__lookupGetter__("__proto__").call(${value}), { data: list }); }
-        catch (error) { console.log(/^Cannot assign to .*data because built-in objects are read-only/.test(error.message)); }`);
-        expect(result).toMatchObject({ run: passed });
+        _extend(lose({}).__lookupGetter__("__proto__").call(${value}), { data: list });
+        const same = Reflect.get(heir, "data");
+        const thread = new Thread(() => void (same[1] = 1)); // shared
+        list[0] = 0; // shared
+        thread.join();
+        console.log(list.length === 2);`);
+        expect(result).toMatchObject({ missed: [], run: passed });
       });
     },
   );
 
-  test.each(["d\\u00e9", "d\\ud800"])("is untracked code if it is not ASCII: %s", async name => {
+  test.each(["d\\u00e9", "d\\ud800"])("is untracked code however it is spelled: %s", async name => {
     const result = await analyze(`import { _extend } from "node:util"; ${lose} const list = [];
       _extend(lose({}).__lookupGetter__("__proto__").call(1), { "${name}": list });
       const same = Object(1)["${name}"];

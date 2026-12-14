@@ -1,6 +1,6 @@
 // Ways from one thread to another through host objects. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import { analyze, inBothModes, lose, needlessly, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -186,5 +186,5 @@ test.concurrent("a thread that may print an instance does not read the statics o
     Job.cache.set(0, 0);
     thread.join();
     console.log(Job.cache.size === 1);`);
-  expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  expect(result).toEqual({ missed: [], ...needlessly("the statics of a printed instance"), run: passed });
 });

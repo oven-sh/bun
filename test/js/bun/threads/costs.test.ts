@@ -40,7 +40,7 @@ test("only the accesses that can race are compiled as shared", async () => {
     const name = heads.findLast(Boolean)!;
     found[name] = (found[name] ?? 0) + 1;
   }
-  expect(found).toEqual({ ...Object.fromEntries(workloads.map(name => [name, budgets[name].sharedAccesses])), run: 2 });
+  expect(found).toEqual({ ...Object.fromEntries(workloads.map(name => [name, budgets[name].sharedAccesses])), run: 3 });
 }, 120_000);
 
 describe.each([

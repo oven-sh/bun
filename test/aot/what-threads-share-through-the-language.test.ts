@@ -103,7 +103,11 @@ inBothModes("it is found to be shared", flags => {
     for (const write of writes) write();`;
 
   test("through the language and the built-ins", async () => {
-    expect(await analyze(through(tracked), ...flags)).toMatchObject({ missed: [], untracked: [], run: passed });
+    // The result of asyncHold() may be a function.
+    const untracked = [" at main.mjs:235:58", " at main.mjs:236:9", ""].map(
+      site => `aot: sharing: a thread may run untracked code${site}`,
+    );
+    expect(await analyze(through(tracked), ...flags)).toMatchObject({ missed: [], untracked, run: passed });
   });
 
   // The same value, as untracked code hands it back.

@@ -5,14 +5,15 @@
 //! *stand-in*: a signal of its own, which a task aborts. Of the signal itself it only uses [`State`].
 
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bun_collections::ArrayHashMap;
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope, StrongWrapper};
-use crate::js_threads::{Locker, Owner, seats};
+use crate::js_ref::JsCellRefExt as _;
+use crate::js_threads::{Locker, Owner, job, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, VmHandle, WeakDomContext,
@@ -24,6 +25,10 @@ pub(super) struct State {
     /// The JS object has its final `reason`.
     is_published: AtomicBool,
     has_stand_ins: AtomicBool,
+    /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
+    /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
+    /// lock: only a thread that has seen it relies on it.
+    id: AtomicU64,
     stand_ins: Cell<Option<Box<StandIns>>>,
 }
 
@@ -85,11 +90,41 @@ impl State {
     pub(super) fn has_stand_ins(&self) -> bool {
         self.has_stand_ins.load(Ordering::Relaxed)
     }
+
+    pub(super) fn did_answer(&self, object: JSValue, aborted: bool) {
+        let id = self.id.load(Ordering::Relaxed);
+        if (aborted && id == 0) || !object.belongs_to_another_thread() {
+            return;
+        }
+        if aborted {
+            return job::forget(id);
+        }
+        job::remember(if id != 0 { id } else { self.create_id() });
+    }
+
+    #[cold]
+    fn create_id(&self) -> u64 {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let new = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        (self.id)
+            .compare_exchange(0, new, Ordering::Relaxed, Ordering::Relaxed)
+            .map_or_else(|earlier| earlier, |_| new)
+    }
+
+    /// Whether this thread has reason to expect the event of a signal that is aborted.
+    fn has_missed_abort(&self) -> bool {
+        let id = self.id.load(Ordering::Relaxed);
+        id != 0 && job::remembers(id)
+    }
 }
 
 pub(super) fn published_reason<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Option<JsLocal<'a>> {
     let is_published = signal.payload_guard().across_threads.is_published();
     is_published.then(|| js::reason(signal, heap).unwrap_or(JsLocal::UNDEFINED))
+}
+
+fn reason_of_any_thread(signal: JSValue) -> Option<JSValue> {
+    js::reason_get_cached(signal).filter(|it| !it.is_undefined())
 }
 
 /// If it has been published before, the reason from then.
@@ -151,7 +186,7 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
         }
         let heap = JsHeap::from_global(VirtualMachine::get().global());
         let own = of_this_thread(heap, value);
-        match js::reason_get_cached(value).filter(|it| !it.is_undefined()) {
+        match reason_of_any_thread(value) {
             Some(reason) if !own.payload_guard().aborted() => {
                 AbortSignalRef::abort(heap, JsLocal::new(heap, reason)).to_js()
             }
@@ -164,6 +199,17 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
     } else {
         value
     }
+}
+
+/// For `AbortSignal.any()`: the signal whose event this thread gets, and the reason if that is yet to come.
+pub(super) fn to_depend_on(value: JSValue) -> (JSValue, Option<JSValue>) {
+    if !crate::js_threads::enabled() || !js::is_instance(value) {
+        return (value, None);
+    }
+    let heap = JsHeap::from_global(VirtualMachine::get().global());
+    let own = of_this_thread(heap, value);
+    let reason = reason_of_any_thread(value).filter(|_| !own.payload_guard().aborted());
+    (own.to_js(), reason)
 }
 
 /// Brings the signal, or this thread's stand-in for it, up to date with [`State`].
@@ -192,6 +238,16 @@ impl AbortSignal {
 }
 
 impl AbortSignalRef {
+    /// `signal.aborted`, on any thread.
+    pub(super) fn aborted_for_this_thread(&self) -> bool {
+        let state = &self.across_threads;
+        let aborted = state.is_published();
+        if let Some(object) = self.this_value.try_get() {
+            state.did_answer(object, aborted);
+        }
+        aborted
+    }
+
     /// One that need not be kept alive again, or else `undefined`.
     pub(crate) fn find_stand_in<'a>(&self, original: Object<'a>, heap: &JsHeap<'a>) -> JSValue {
         let (vm, owner) = (VirtualMachine::get(), seats::owner());
@@ -207,6 +263,8 @@ impl AbortSignalRef {
             Some(reused)
         });
         drop(locker);
+        let has_missed = || self.across_threads.has_missed_abort();
+        let reason = reason.filter(|_| found.is_none() && !has_missed());
         (found.or_else(|| Some(Self::abort(heap, reason?).to_js()))).unwrap_or(JSValue::UNDEFINED)
     }
 
@@ -219,7 +277,10 @@ impl AbortSignalRef {
         EventTarget::stand_in_for(stand_in.base(), heap, original.base());
         let state = &self.across_threads;
         let locker = Locker::cell(original.to_js());
-        if let Some(reason) = published_reason(heap, original) {
+        let reason = published_reason(heap, original);
+        if let Some(reason) = reason
+            && !state.has_missed_abort()
+        {
             drop(locker);
             return Self::abort(heap, reason);
         }
@@ -228,6 +289,10 @@ impl AbortSignalRef {
         });
         let had_stand_ins = state.has_stand_ins.swap(true, Ordering::Relaxed);
         drop(locker);
+        if reason.is_some() {
+            AbortCatchUpTask::post(heap, &Owner::of(stand_in.to_js()), original);
+            return stand_in;
+        }
         // The owner keeps a signal alive that can abort by itself, once it knows that someone would notice.
         if !had_stand_ins {
             AbortCatchUpTask::post(heap, &Owner::of(original.to_js()), original);

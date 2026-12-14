@@ -498,12 +498,14 @@ impl AbortSignal {
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
                 .map(|it| {
-                    it.publish(&cx.heap, reason);
+                    // It can have been published with that of another source.
+                    let reason = it.publish(&cx.heap, reason);
                     Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
                 })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
             for dependent in dependents {
+                let reason = dependent.reason(&cx.heap);
                 result = dependent.run_steps(cx, reason, result);
             }
             result
@@ -715,14 +717,16 @@ impl AbortSignalRef {
 
     pub(crate) fn get_aborted(&self) -> bool {
         if js_threads::enabled() {
-            return self.across_threads.is_published();
+            return self.aborted_for_this_thread();
         }
         self.aborted()
     }
 
     pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {
         if js_threads::enabled() {
-            return across_threads::published_reason(heap, this).unwrap_or(JsLocal::UNDEFINED);
+            let reason = across_threads::published_reason(heap, this);
+            (self.across_threads).did_answer(this.to_js(), reason.is_some());
+            return reason.unwrap_or(JsLocal::UNDEFINED);
         }
         self.reason(heap)
     }
@@ -784,9 +788,12 @@ impl AbortSignalRef {
             ));
         }
         MarkedList::<Object<'a>>::scope(|sources| {
+            let mut missed = None;
             signals.try_for_each(cx, |cx, item| {
-                let source =
-                    JsLocal::new(&cx.heap, across_threads::to_follow(item.to_js())).as_wrapper();
+                let (source, reason) = across_threads::to_depend_on(item.to_js());
+                // The signal keeps it.
+                missed = missed.or_else(|| Some(JsLocal::new(&cx.heap, reason?)));
+                let source = JsLocal::new(&cx.heap, source).as_wrapper();
                 sources.push(source.ok_or_else(|| not_a_signal(cx, sources.len(), item))?);
                 JsResult::Ok(())
             })?;
@@ -802,6 +809,10 @@ impl AbortSignalRef {
             signal.links().is_dependent.set(true);
             for source in sources() {
                 signal.add_source(&source);
+            }
+            // Script can tell already. The event comes with that of the source.
+            if let Some(reason) = missed {
+                across_threads::publish(&cx.heap, object, reason);
             }
             Ok(object)
         })

@@ -481,6 +481,9 @@ impl EventLoop {
             let _entered = self.enter_scope_without_checkpoint();
             JSC__JSGlobalObject__drainMicrotasks(global_object)
         };
+        if crate::js_threads::enabled() {
+            crate::js_threads::job::did_end();
+        }
         match drained {
             drain_result::SUCCESS => {}
             drain_result::STOPPED => return Err(Stopped),

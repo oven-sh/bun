@@ -371,6 +371,7 @@ pub(crate) fn drop_runtime_states() {
 /// # Safety
 /// The VM has been freed, and with it the current loop.
 pub(super) unsafe fn destroy() {
+    super::job::destroy();
     // SAFETY: each is a leaked box, and by fn contract nothing refers to it.
     unsafe {
         let seats = Box::from_raw(ptr::from_ref(seats()).cast_mut());

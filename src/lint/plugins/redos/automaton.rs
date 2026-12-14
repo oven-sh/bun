@@ -5,7 +5,7 @@
 
 use super::Budget;
 use super::alphabet::{Alphabet, Letter, Letters, Word};
-use super::graph::{Components, Edge, Graph, Reach};
+use super::graph::{Components, Edge, Graph, Reach, Search};
 use super::interner::{Interner, Rows};
 use super::pattern::{ANY, Direction};
 use super::program::{Instruction, NOWHERE, Pc, Program};
@@ -358,6 +358,37 @@ pub(super) struct Paths<const N: usize> {
 }
 
 impl<const N: usize> Paths<N> {
+    /// Of [`Automaton::all_paths`], those that no backreference, count or lookahead can rule out.
+    pub(super) fn certain(&self) -> Paths<N> {
+        let graph = self.graph.certain(self.initial.clone());
+        Paths {
+            components: graph.components(),
+            graph,
+            initial: self.initial.clone(),
+            letters: self.letters,
+            outcomes: Vec::new(),
+            states: self.states.clone(),
+            futures: Futures::new(1, &[(self.letters, 0, 0)]),
+            is_pruned: false,
+        }
+    }
+
+    /// A word that leads from a loop to the end of a match, if the loop reads each of its letters too.
+    pub(super) fn tail(&self, component: &[u32], budget: &Budget) -> Option<Word> {
+        let (state, of) = (component[0], &self.components.of);
+        let reads = component
+            .iter()
+            .flat_map(|it| self.graph.edges(*it))
+            .filter(|it| of[it.to as usize] == of[state as usize])
+            .fold(Letters::NONE, |all, it| all | it.on);
+        let mut search = Search::new(&self.graph, state..state + 1);
+        (0..)
+            .zip(&self.outcomes)
+            .filter(|(_, outcome)| outcome.may_succeed_at_end)
+            .find_map(|(end, _)| search.path(end, budget))
+            .filter(|word| !word.is_empty() && word.iter().all(|it| reads.has(*it)))
+    }
+
     /// How the input has to end for the matcher to try the paths to `state`. If that is not known, how a match ends.
     pub(super) fn suffix(&self, state: u32, budget: &Budget) -> Option<Word> {
         if !self.is_pruned {

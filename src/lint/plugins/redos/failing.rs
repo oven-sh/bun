@@ -109,11 +109,21 @@ impl<'a, const N: usize> Failing<'a, N> {
     }
 }
 
-/// The states after `word`. `None` if the match can succeed on the way, or depends on a lookahead.
+/// Where a witness is from.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Source {
+    /// It may rely on an edge that the matcher doesn't take, so its input must not get to an uncertain one.
+    AllPaths,
+    /// [`Paths::certain`]. The other paths only have to fail.
+    CertainPaths,
+}
+
+/// The states after `word`. `None` if the match can succeed on the way, or `source` rules the word out.
 fn after<const N: usize>(
     paths: &Paths<N>,
     states: &[u32],
     word: &[Letter],
+    source: Source,
     budget: &Budget,
 ) -> Option<States> {
     let mut states = States::from_slice(states);
@@ -133,10 +143,13 @@ fn after<const N: usize>(
                 .iter()
                 .filter(|it| it.on.has(letter))
             {
-                if edge.reach != Reach::Certain {
+                if edge.reach != Reach::Certain && source == Source::AllPaths {
                     return None;
                 }
-                insert(&mut next, edge.to);
+                // The paths after a lookahead are there for both of its results.
+                if edge.reach != Reach::Lookahead {
+                    insert(&mut next, edge.to);
+                }
             }
         }
         states = next;
@@ -148,15 +161,16 @@ fn after<const N: usize>(
 pub(super) fn confirm<const N: usize>(
     paths: &Paths<N>,
     witness: &Witness,
-    letter_count: usize,
+    source: Source,
     budget: &Budget,
 ) -> Option<Word> {
+    let after = |states: &[u32], word: &[Letter]| after(paths, states, word, source, budget);
     let mut states: States = paths.initial.clone().collect();
     for (prefix, pump) in &witness.pumps {
-        states = after(paths, &after(paths, &states, prefix, budget)?, pump, budget)?;
+        states = after(&after(&states, prefix)?, pump)?;
         let mut new = States::from_slice(&states);
         while !new.is_empty() {
-            new = after(paths, &new, pump, budget)?;
+            new = after(&new, pump)?;
             new.retain(|it| insert(&mut states, *it));
         }
     }
@@ -171,9 +185,9 @@ pub(super) fn confirm<const N: usize>(
     const MAX_SETS: usize = 8;
     let mut queue = vec![(states, Word::new())];
     for index in 0..MAX_SETS {
-        for letter in (0..letter_count).map(|it| it as Letter) {
+        for letter in (0..paths.letters.count()).map(|it| it as Letter) {
             let (states, word) = queue.get(index)?;
-            if let Some(next) = after(paths, states, &[letter], budget)
+            if let Some(next) = after(states, &[letter])
                 && queue.iter().take(MAX_SETS).all(|it| it.0 != next)
             {
                 let word = [word, &[letter][..]].concat();

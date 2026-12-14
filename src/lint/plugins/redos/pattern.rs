@@ -162,6 +162,20 @@ impl Pattern {
         }
     }
 
+    /// Whether there is a `^`, `$`, `\b` or the like outside of a lookaround.
+    pub(super) fn has_anchor(&self, term: &Term) -> bool {
+        match term {
+            Term::Read(_) | Term::Reference { .. } => false,
+            Term::Sequence(terms) | Term::Choice(terms) => {
+                terms.iter().any(|it| self.has_anchor(it))
+            }
+            Term::Repeat(repeat) => self.has_anchor(&repeat.body),
+            Term::Capture(group) => self.has_anchor(&self.groups[*group as usize]),
+            Term::Look { negate, body, .. } => *negate && matches!(**body, Term::Read(_)),
+            Term::Boundary { .. } => true,
+        }
+    }
+
     /// The most that the pattern reads without going around an unbounded loop more often than it has to.
     pub(super) fn width(&self) -> u32 {
         let mut groups = vec![0; self.groups.len()];

@@ -9,6 +9,7 @@
 //! 4. What about the paths that it does try? It stops at the first success, so `(a|a)*` is linear and `(a|a)*$` is not
 //!    ([`Automaton::tried_paths`]; Sugiyama and Minamide, 2014). If the automaton is exact, so is the answer.
 //! 5. If not, inputs that are slow for the automata are tried on the real pattern ([`measure`]).
+//! 6. Measuring is too much work for a long input. Does 3 hold for just the paths that are exact? ([`Paths::certain`])
 //!
 //! recheck has a genetic search for 5, and timeouts. A linter has to say the same on every machine, so here the inputs
 //! are a fixed list, and the limit is a [`Budget`] of work.
@@ -31,6 +32,7 @@ use ambiguity::{Ambiguity, Counted, Wanted, Witness};
 use automaton::{Automaton, Paths};
 use bun_core::strings;
 use bun_lint::regex::{Mode, Options, parse_flags, parse_pattern};
+use failing::Source;
 use interner::Interner;
 use measure::{Matcher, Runs};
 use pattern::Pattern;
@@ -314,15 +316,73 @@ impl Analysis<'_> {
                     .is_some();
             }
         }
+        // These come last, since a report leaves less budget for a higher degree.
+        if self.is_worth_measuring(bound) {
+            if looks_behind {
+                self.repeat_tails::<N>(bound);
+            } else {
+                self.prove::<N>();
+            }
+        }
         Some(is_complete && bound <= self.to_beat())
+    }
+
+    fn all_paths<const N: usize>(&self, model: Model, budget: &Budget) -> Option<Paths<N>> {
+        let program = Program::new(self.pattern, model, budget)?;
+        Automaton::new(&program, &self.pattern.alphabet, budget)?.all_paths(budget)
+    }
+
+    /// Looks for an input on which the certain paths multiply and all paths fail.
+    fn prove<const N: usize>(&mut self) -> Option<()> {
+        let budget = &Budget::new();
+        let paths = self.all_paths::<N>(Model::Looped, budget)?;
+        let certain = paths.certain();
+        let ambiguity = Ambiguity::new(&certain, Wanted::All, Counted::Any, &Budget::small());
+        let witness = ambiguity
+            .witnesses(budget)
+            .take_while(|it| it.complexity > self.to_beat())
+            .find_map(|it| {
+                let suffix = failing::confirm(&paths, &it, Source::CertainPaths, budget)?;
+                Some(Witness { suffix, ..it })
+            })?;
+        self.record(witness);
+        Some(())
+    }
+
+    /// A lookbehind reads from its end, so the loop in `(?<=<a[^>]* b=)\w` is slow if only what follows it repeats.
+    fn repeat_tails<const N: usize>(&mut self, bound: Complexity) -> Option<()> {
+        // A tail ignores anchors, and engines skip the lookbehind where the rest cannot match.
+        if self.pattern.has_anchor(&self.pattern.root) {
+            return None;
+        }
+        let budget = &self.budget(bound);
+        let paths = self.all_paths::<N>(Model::Flat, budget)?;
+        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
+        for component in paths.components.iter() {
+            let Some(cycle) = paths.graph.cycle_edge(component[0], &paths.components) else {
+                continue;
+            };
+            budget.spend(paths.graph.len())?;
+            if cycle.place != NOWHERE
+                && let Some(tail) = paths.tail(component, budget)
+            {
+                let mut witness = Witness {
+                    complexity: LINEAR,
+                    pumps: vec![(Word::new(), tail)],
+                    suffix: Word::new(),
+                    places: [NOWHERE, cycle.place],
+                };
+                witness.complexity = matcher.growth(&witness, bound)?;
+                self.record(witness);
+            }
+        }
+        Some(())
     }
 
     /// The pattern has no differences in lookbehinds.
     fn ceiling<const N: usize>(&self) -> Option<Complexity> {
-        let budget = &Budget::small();
-        let program = Program::new(self.pattern, Model::Spelled, budget)?;
-        let automaton = Automaton::<N>::new(&program, &self.pattern.alphabet, budget)?;
-        Some(upper_bound(&automaton.all_paths(budget)?, Counted::Failing))
+        let paths = self.all_paths::<N>(Model::Spelled, &Budget::small())?;
+        Some(upper_bound(&paths, Counted::Failing))
     }
 
     /// Measures the witnesses of `program`. `None`: out of budget.
@@ -360,7 +420,6 @@ impl Analysis<'_> {
         }
         let automaton = Automaton::<N>::new(&program, &self.pattern.alphabet, budget)?;
         let paths = automaton.all_paths(budget)?;
-        let letter_count = self.pattern.alphabet.characters.len();
         let mut suspects = Vec::new();
         for (counted, budget) in [(Counted::Any, budget), (Counted::Failing, &Budget::small())] {
             let ambiguity = Ambiguity::new(&paths, Wanted::Worst, counted, budget);
@@ -375,7 +434,7 @@ impl Analysis<'_> {
                 if (counted == Counted::Any || witness.complexity != Complexity::Exponential)
                     && witness.complexity == bound
                     && let Some(suffix) =
-                        failing::confirm(&paths, &witness, letter_count, &Budget::new())
+                        failing::confirm(&paths, &witness, Source::AllPaths, &Budget::new())
                 {
                     self.record(Witness {
                         suffix,
@@ -438,11 +497,7 @@ impl Analysis<'_> {
             if bound <= self.to_beat() || is_all && is_too_large {
                 continue;
             }
-            let budget = &if is_all {
-                self.budget(bound)
-            } else {
-                Budget::new()
-            };
+            let budget = &Budget::new();
             let Some(paths) = automaton.tried_paths(letters, budget) else {
                 is_too_large = true;
                 continue;

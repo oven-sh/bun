@@ -88,6 +88,28 @@ impl<const N: usize> Graph<N> {
         &edges[..edges.iter().take_while(|it| it.future == future).count()]
     }
 
+    /// The same states, with only the edges that paths from `initial` take if all of their edges are certain.
+    pub(super) fn certain(&self, initial: Range<u32>) -> Graph<N> {
+        let edges = |state| {
+            self.edges(state)
+                .iter()
+                .filter(|it| it.reach == Reach::Certain)
+        };
+        let mut is_reached = vec![false; self.len()];
+        let mut pending: Vec<u32> = initial.collect();
+        while let Some(state) = pending.pop() {
+            if !std::mem::replace(&mut is_reached[state as usize], true) {
+                pending.extend(edges(state).map(|it| it.to));
+            }
+        }
+        let mut graph = Graph::with_capacity(self.len(), self.edges.len());
+        for (state, is_reached) in (0..).zip(is_reached) {
+            graph.extend(edges(state).filter(|_| is_reached).copied());
+            graph.finish_state();
+        }
+        graph
+    }
+
     /// An edge from `state` that is on a cycle.
     pub(super) fn cycle_edge(&self, state: u32, components: &Components) -> Option<&Edge<N>> {
         self.edges(state)

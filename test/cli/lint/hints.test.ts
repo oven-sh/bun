@@ -313,6 +313,7 @@ test.concurrent("hints for bun/no-redos", async () => {
     /^(?:a*b|a)*/,
     // The transpiler would escape the emoji in a literal.
     "/^😀+.+$/",
+    /(?<=<a[^>]*\s*href=)\w+/,
   ];
   const code = `export default [\n${patterns.join(",\n")},\n];\n`;
   expect(await hints(code, "a.js", { "bunfig.toml": `[lint.rules]\n"bun/no-redos" = "error"\n` })).toEqual([
@@ -322,6 +323,7 @@ test.concurrent("hints for bun/no-redos", async () => {
     "bun/no-redos 5: (January|February|March|April|… can match the same text in more than one way.",
     "bun/no-redos 6: (?:a*b|a)* reads the same text again and again.",
     "bun/no-redos 7: 😀+ and .+ can match the same text.",
+    "bun/no-redos 8: [^>]* reads the same text again from each start position.",
   ]);
 });
 

@@ -2558,6 +2558,23 @@ describe.concurrent("bun/no-redos", () => {
       "O(n^3)": [/(\w+)\1$/],
       "exponential": [/^\d*(?<=--(?:\w+)+)!/, /^(\d).*(?<=^(?:a+)+xyz)=\1/, /^(\w)\1(a+)+.{0,50}$/s],
     },
+    "a backreference to a long text": {
+      "O(n^2)": [/<(abcdefgh[^>]+)>.*<\/\1>/, /(abcdefghijkl\w*=).*\1/],
+    },
+    "a long text, a lookahead that succeeds and a loop after the backreference": {
+      "O(n^2)": [/(?=<a)x|<(abcdefgh[^>]+)>.*<\/\1>(?:y+)+/],
+    },
+    "too many counts to unroll": {
+      "O(n^2)": [/a[^a]{1,4000}a|b[^b]{1,4000}b|c[^c]{1,4000}c|foo\(\s*[^)]{1,4000}\s*\)/],
+    },
+    "text after a loop in a lookbehind": {
+      "O(n^2)": [/(?<=<abcdef[^>]* ghijkl=)\w+/, /(?<=<a\b[^>]* src=")[^"]*(?=")/],
+      // The loop stops at the `=` before. The match succeeds at once.
+      "unknown": [/(?<=<a[^>=]* b=)\w+/, /(?<!<a[^>]* b=)\w+/],
+    },
+    "an anchor lets engines skip a lookbehind": {
+      unknown: [/(?<=<a[^>]* b=)\w$/, /\b(?<=[^]*=)=x/],
+    },
     "near the limits": {
       "O(n^2)": [
         /^(?=.{10}T).*\s+$/,
@@ -2639,6 +2656,19 @@ describe.concurrent("bun/no-redos", () => {
     };
     const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js", "b.js"]);
     expect([reported(stdout), reported(stdout, "b.js")]).toEqual([["1 bun/no-redos", "2 bun/no-redos"], []]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["linear", "quadratic"])("a lower degree does not hide a higher one with %s", async maxComplexity => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { maxComplexity }] } }),
+      "a.js": `${/(?=.*alpha)(?=.*beta).*gamma.*delta.*omega.*sigma/};`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    const input = `"b".repeat(n) + "betalpha" + "gamma".repeat(n) + "delta".repeat(n) + "omega".repeat(n)`;
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([
+      { message: `This regular expression can take O(n^5) time on input like \`${input}\`.` },
+    ]);
     expect(exitCode).toBe(1);
   });
 

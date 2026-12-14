@@ -19,6 +19,7 @@ function refusesOtherThreads(...calls) {
   }).join();
 }
 
+const refusedContext = { name: "ConcurrentAccessError", message: "This SecureContext belongs to another thread" };
 const text = stream => require("node:stream/consumers").text(stream);
 const listen = server => new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 
@@ -751,6 +752,86 @@ const cases = {
       return names;
     });
     assert.strictEqual(new Set(names.flat()).size, 2000);
+  },
+
+  async "a connection emits an error for the SecureContext of another thread"() {
+    const [tls, https, http2] = [require("node:tls"), require("node:https"), require("node:http2")];
+    const { once } = require("node:events");
+    const options = JSON.parse(process.env.TLS_OPTIONS);
+    const secureContext = tls.createSecureContext({ ca: options.cert });
+    const agent = new https.Agent({ secureContext });
+    const agentWithOptions = new https.Agent({ ca: options.cert });
+    await using server = https.createServer(options, (_, res) => res.end("ok"));
+    const port = await listen(server);
+    const get = async agent => text((await once(https.get({ host: "127.0.0.1", port, agent }), "response"))[0]);
+    await new Thread(async () => {
+      for (const host of ["127.0.0.1", "localhost"]) {
+        await assert.rejects(once(https.get({ host, port, agent }), "response"), refusedContext);
+        await assert.rejects(once(tls.connect({ host, port, secureContext }), "connect"), refusedContext);
+        const session = http2.connect(`https://${host}:${port}`, { secureContext });
+        await assert.rejects(once(session, "connect"), refusedContext);
+      }
+      await assert.rejects(once(tls.connect({ path: "socket", secureContext }), "connect"), refusedContext);
+      const wrapped = new tls.TLSSocket(new (require("node:stream").PassThrough)(), { isServer: true, secureContext });
+      await assert.rejects(once(wrapped, "secure"), refusedContext);
+      assert.strictEqual(await get(agentWithOptions), "ok");
+    }).asyncJoin();
+    assert.deepStrictEqual([await get(agent), await get(agentWithOptions)], ["ok", "ok"]);
+  },
+
+  async "an SNICallback cannot select the SecureContext of another thread"() {
+    const tls = require("node:tls");
+    const { once } = require("node:events");
+    const options = JSON.parse(process.env.TLS_OPTIONS);
+    const context = tls.createSecureContext(options);
+    await new Thread(async () => {
+      for (const { createServer } of [tls, require("node:https")]) {
+        for (const SNICallback of [(_, done) => done(null, context), (_, done) => setImmediate(done, null, context)]) {
+          await using server = createServer({ ...options, SNICallback });
+          const port = await listen(server);
+          const client = tls.connect({ host: "127.0.0.1", port, servername: "a", rejectUnauthorized: false });
+          const [[{ name, message }]] = await Promise.all([
+            once(server, "tlsClientError"),
+            assert.rejects(once(client, "secureConnect"), { code: "ECONNRESET" }),
+          ]);
+          assert.deepStrictEqual({ name, message }, refusedContext);
+        }
+      }
+    }).asyncJoin();
+
+    // It is the thread of the server that counts.
+    await using server = tls.createServer({ SNICallback: (_, done) => new Thread(done, null, context).join() });
+    const port = await listen(server);
+    const client = tls.connect({ host: "127.0.0.1", port, servername: "a", rejectUnauthorized: false });
+    await once(client, "secureConnect").finally(() => client.end());
+  },
+
+  async "a server does not listen without a SecureContext that was added to it"() {
+    const tls = require("node:tls");
+    const { once } = require("node:events");
+    const options = JSON.parse(process.env.TLS_OPTIONS);
+    const context = tls.createSecureContext(options);
+    await new Thread(async () => {
+      for (const { createServer } of [tls, require("node:https")]) {
+        for (const host of ["127.0.0.1", "localhost"]) {
+          const server = createServer(options);
+          server.addContext("a", context);
+          try {
+            await assert.rejects(once(server.listen(0, host), "listening"), refusedContext);
+            assert.deepStrictEqual([server.listening, server.address()], [false, null]);
+            server.addContext("a", options);
+            await once(server.listen(0, host), "listening");
+            assert.throws(() => server.addContext("a", context), refusedContext);
+            refusesOtherThreads(() => server.addContext("a", options));
+            server.addContext("b", { ...options, context: options });
+            await once(server.close(), "close");
+            await once(server.listen(0, host), "listening");
+          } finally {
+            server.close();
+          }
+        }
+      }
+    }).asyncJoin();
   },
 
   async "node:https servers and the global agent"() {

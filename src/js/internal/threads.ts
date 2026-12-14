@@ -162,6 +162,31 @@ function checkOtherOwner(object: unknown, owner: number | undefined, what: strin
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 
+/** Throws what native code would throw for this native SecureContext when it is too late. */
+function checkSecureContext(context: unknown): void {
+  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
+}
+
+function refusalOfSecureContext(context: unknown): Error | undefined {
+  try {
+    checkSecureContext(context);
+  } catch (error) {
+    return error as Error;
+  }
+}
+
+/** If so, the socket is destroyed in a tick, when its user has added an 'error' listener. */
+function failsForSecureContext(socket: any, context: unknown): boolean {
+  const refusal = refusalOfSecureContext(context);
+  if (refusal) process.nextTick(() => socket.destroy(refusal));
+  return refusal !== undefined;
+}
+
+/** Before a server listens: one that fails to add a name afterwards serves it with the default context. */
+function checkContextsOfServerNames(contexts: Map<string, any> | null | undefined): void {
+  contexts?.$forEach(({ context }) => checkSecureContext(context));
+}
+
 function exemptFromOwnerCheck(object: object): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
 }
@@ -212,6 +237,10 @@ export default {
   unlock,
   exclusively,
   checkOwner,
+  checkSecureContext,
+  refusalOfSecureContext,
+  failsForSecureContext,
+  checkContextsOfServerNames,
   exemptFromOwnerCheck,
   guardListen,
   checkNotSpawned,

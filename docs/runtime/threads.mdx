@@ -660,8 +660,6 @@ Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThr
 
 Any thread can call `expect()`, but only the main thread knows which test is running. On another thread, `expect.assertions()`, `onTestFinished()` and snapshot matchers throw, `expect.getState()` has no `currentTestName`, and an `expect()` doesn't count toward `expect.assertions()` or `expect.hasAssertions()`. That includes the rest of a test after it awaits a promise that another thread settles. Get the result with `asyncJoin()`, and check it on the main thread.
 
-Any thread can call `expect()`, but only the main thread knows which test is running. On another thread, `expect.assertions()`, `onTestFinished()` and snapshot matchers throw, `expect.getState()` has no `currentTestName`, and an `expect()` doesn't count toward `expect.assertions()` or `expect.hasAssertions()`. That includes the rest of a test after it awaits a promise that another thread settles. Get the result with `asyncJoin()`, and check it on the main thread.
-
 While the main thread has fake timers, other threads see the fake `Date`. Their timers, `performance.now()` and `process.hrtime()` stay real.
 
 ## Limits

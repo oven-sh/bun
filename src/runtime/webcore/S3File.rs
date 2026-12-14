@@ -238,7 +238,7 @@ fn finish_s3_blob(
     s3.storage_class = aws_options.storage_class;
     s3.request_payer = aws_options.request_payer;
 
-    let blob = Blob::init_with_store(store.into(), global);
+    let blob = Blob::init_with_store(store.into());
     if let Some(opts) = options {
         if opts.is_object() {
             if let Some(file_type) = opts.get_truthy(global, "type")? {

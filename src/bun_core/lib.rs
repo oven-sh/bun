@@ -169,12 +169,6 @@ impl<T> Clone for RawSlice<T> {
         *self
     }
 }
-impl<T> Default for RawSlice<T> {
-    #[inline]
-    fn default() -> Self {
-        RawSlice::EMPTY
-    }
-}
 impl<T> core::ops::Deref for RawSlice<T> {
     type Target = [T];
     #[inline]
@@ -186,12 +180,6 @@ impl<T> AsRef<[T]> for RawSlice<T> {
     #[inline]
     fn as_ref(&self) -> &[T] {
         self.slice()
-    }
-}
-impl<T> From<&[T]> for RawSlice<T> {
-    #[inline]
-    fn from(s: &[T]) -> Self {
-        RawSlice::new(s)
     }
 }
 impl<T: core::fmt::Debug> core::fmt::Debug for RawSlice<T> {

@@ -517,6 +517,14 @@ fn forms_that_mean_the_same_are_one_tree() {
             r#"function (a) { return typeof a == "object" || "function" != typeof a; }"#,
             r#"function (a) { return typeof a === "object" || "function" !== typeof a; }"#,
         ),
+        (
+            r#"function (a) { return "object" == a || null !== a && void 0 === a(); }"#,
+            r#"function (a) { return a == "object" || a !== null && a() === undefined; }"#,
+        ),
+        (
+            "function (a) { return !0 === a || -1 !== a(); }",
+            "function (a) { return a === true || a() !== -1; }",
+        ),
     ];
     for (one, other) in pairs {
         assert!(tree_of(one) == tree_of(other), "{one} | {other}");
@@ -553,6 +561,18 @@ fn forms_that_mean_something_else_are_two_trees() {
         (
             "function (a, b) { return typeof a == b; }",
             "function (a, b) { return typeof a === b; }",
+        ),
+        (
+            "function (a, b) { return a == b; }",
+            "function (a, b) { return b == a; }",
+        ),
+        (
+            "function (a) { return 1 < a; }",
+            "function (a) { return a < 1; }",
+        ),
+        (
+            "function (a, undefined) { return undefined === a; }",
+            "function (a, undefined) { return a === undefined; }",
         ),
     ];
     for (one, other) in pairs {
@@ -594,6 +614,54 @@ fn what_another_printer_makes_of_a_helper_is_recognized() {
         ],
     );
     assert_eq!(shapes_in("/a.cjs", &printed_again), ESBUILD_MODULE_SHAPES);
+}
+
+#[test]
+fn a_helper_whose_comparisons_are_turned_around_is_recognized() {
+    let to_property_key = r#"
+function _toPrimitive(t, r) {
+  if ("object" != _typeof(t) || !t) return t;
+  var e = t[Symbol.toPrimitive];
+  if (void 0 !== e) {
+    var i = e.call(t, r || "default");
+    if ("object" != _typeof(i)) return i;
+    throw new TypeError("@@toPrimitive must return a primitive value.");
+  }
+  return ("string" === r ? String : Number)(t);
+}
+function _toPropertyKey(t) {
+  var i = _toPrimitive(t, "string");
+  return "symbol" == _typeof(i) ? i : i + "";
+}"#;
+    let as_written = format!("{TYPEOF}{to_property_key}");
+    let turned = replace_each(
+        &as_written,
+        &[
+            (
+                r#""function" == typeof Symbol"#,
+                r#"typeof Symbol == "function""#,
+            ),
+            (
+                r#""symbol" == typeof Symbol.iterator"#,
+                r#"typeof Symbol.iterator == "symbol""#,
+            ),
+            (r#""object" != _typeof(t)"#, r#"_typeof(t) != "object""#),
+            ("void 0 !== e", "e !== void 0"),
+            (r#""object" != _typeof(i)"#, r#"_typeof(i) != "object""#),
+            (r#""string" === r"#, r#"r === "string""#),
+            (r#""symbol" == _typeof(i)"#, r#"_typeof(i) == "symbol""#),
+        ],
+    );
+    for text in [as_written, turned] {
+        assert_eq!(
+            shapes_in("/a.cjs", &text),
+            [
+                Shape::TypeofAnswersSymbolForSymbols,
+                Shape::ToPrimitiveAsksMethodOfObject,
+                Shape::ToPropertyKeyAnswersSymbolOrText,
+            ]
+        );
+    }
 }
 
 #[test]

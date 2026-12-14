@@ -969,13 +969,13 @@ describe.concurrent("timing edge cases", () => {
     using dir = tempDir("mr-late-output", {
       "late.js": `
         const child = Bun.spawn({
-          cmd: [process.execPath, "-e", "await Bun.sleep(30_000); console.log('late-line')"],
+          // 30 s, or until the test removes the folder.
+          cmd: [process.execPath, "-e", "for (let i = 0; i < 1500 && fs.existsSync('late.js'); i++) await Bun.sleep(20); console.log('late-line')"],
           stdio: ["ignore", "inherit", "inherit"],
           // Windows: keep the child out of this process's kill-on-close job.
           detached: true,
         });
         child.unref();
-        await Bun.write("pid.txt", String(child.pid));
         console.log("early-line");
       `,
       "package.json": JSON.stringify({
@@ -991,12 +991,6 @@ describe.concurrent("timing edge cases", () => {
     const r = await runMulti(["run", "--sequential", "late", "other"], String(dir), {
       BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
     });
-    // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
-    try {
-      const pid = Number(await Bun.file(path.join(String(dir), "pid.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
-    } catch {}
     expectPrefixed(r.stdout, "late", "early-line");
     expectPrefixed(r.stdout, "other", "other-ran");
     // The run ends when the script exits; the child's much later write goes to
@@ -1038,12 +1032,13 @@ describe.concurrent("timing edge cases", () => {
     using dir = tempDir("mr-abort-late", {
       "bg.js": `
         const child = Bun.spawn({
-          cmd: [process.execPath, "-e", "await Bun.sleep(30_000)"],
+          // 30 s, or until the test removes the folder.
+          cmd: [process.execPath, "-e", "for (let i = 0; i < 1500 && fs.existsSync('bg.js'); i++) await Bun.sleep(20)"],
           stdio: ["ignore", "inherit", "inherit"],
           detached: true,
         });
         child.unref();
-        await Bun.write("ready.txt", String(child.pid));
+        await Bun.write("ready.txt", "");
       `,
       "fail.js": `
         while (!(await Bun.file("ready.txt").exists())) await Bun.sleep(10);
@@ -1060,12 +1055,6 @@ describe.concurrent("timing edge cases", () => {
     const r = await runMulti(["run", "--parallel", "fail", "bg"], String(dir), {
       BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
     });
-    // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
-    try {
-      const pid = Number(await Bun.file(path.join(String(dir), "ready.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
-    } catch {}
     expectExited(r.stderr, "fail", 1);
     expect(r.exitCode).toBe(1);
     // Waiting out the child's 30s sleep means the abort bypass regressed.

@@ -344,6 +344,18 @@ In a program with threads, `for await` behaves like `await iterator.next()`. If 
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
+After `await events.once()`, you continue on the thread that emits the event. All threads share `process.stdout`, so `await once(process.stdout, "drain")` can continue on another thread, where your own streams and sockets throw a `ConcurrentAccessError`.
+
+When Bun waits for one of your promises and then needs an object that is kept to one thread, it returns to that thread, and waits while that thread is blocked. That covers `Readable.from()`, `pipeline()`, `map()`, `reduce()`, `cancel()` of a `ReadableStream`, `fs.promises.writeFile()`, the setup of bundler plugins and `vm.Module.link()`, among others. What your code has made on the other thread, such as a `ZipEntry`, stays kept to that one. If the first thread has ended, another one takes its place, except that a `Bun.build()` then never settles. These don't return:
+
+- Your own `for await` loop, and the iterator of a `Readable` whose chunks are promises.
+- A `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`. A generator in it can't go on reading its source on the other thread.
+- `WebAssembly.compileStreaming()` and `instantiateStreaming()` of a promise. The instance belongs to the thread that settles it, and a streamed `Response` of any other thread is refused.
+- `captureRejections` of an HTTP/2 session.
+- `util.callbackify()`, the hooks and subtests of `node:test`, and the `onResolve()`, `onLoad()` and `onEnd()` of a bundler plugin. Your next callback runs on the other thread, and after `onEnd()` so does the code that awaits `Bun.build()`.
+- `performance.timerify()`, whose entry doesn't reach your observer, and `node:timers/promises` with a promise as its value, which leaves its abort listener behind.
+- `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()`, `share()` and `Broadcast` can then hang or give wrong data.
+
 ## Modules
 
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
@@ -602,8 +614,6 @@ createServer(async (req, res) => {
   res.end(await new Thread(render, body).asyncJoin());
 });
 ```
-
-`Readable.from()`, `pipeline()`, and `map()`, `filter()` and `flatMap()` of a stream return to the stream's thread when another thread settles a promise that they wait for. They wait while that thread is blocked. `reduce()`, an async function given to `Duplex.from()` and your own `for await` loop don't return. Nor does a `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`, so a generator in it can't go on reading its source there.
 
 Don't count on the `ConcurrentAccessError` to protect such an object from another thread:
 

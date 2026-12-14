@@ -431,7 +431,7 @@ impl Data {
 }
 
 // `new_store!` emits `pub mod stmt_store { pub struct Store; ... }` with
-// `init/append/reset/destroy`.
+// `create/append/reset/destroy`.
 crate::new_store!(
     stmt_store,
     [

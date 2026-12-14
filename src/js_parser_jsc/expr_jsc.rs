@@ -217,15 +217,11 @@ fn utf8_bytes_to_js(bytes: &[u8], global: &JSGlobalObject) -> Result<JSValue, To
     if bytes.is_empty() {
         return Ok(JSValue::js_empty_string(global));
     }
-    if let Some(utf16) = strings::wtf8_to_utf16_alloc(bytes) {
-        let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-        chars.copy_from_slice(&utf16);
-        out.into_js(global).map_err(js_err)
-    } else {
-        let (out, chars) = BunString::create_uninitialized_latin1(bytes.len());
-        chars.copy_from_slice(bytes);
-        out.into_js(global).map_err(js_err)
-    }
+    let out = match strings::wtf8_to_utf16_alloc(bytes) {
+        Some(utf16) => BunString::clone_utf16(&utf16),
+        None => BunString::clone_latin1(bytes),
+    };
+    out.into_js(global).map_err(js_err)
 }
 
 /// `E.String` → JS string conversion.
@@ -262,11 +258,9 @@ macro_rules! impl_string_to_js {
 
             match s.code_units() {
                 CodeUnits::U8(utf8) => utf8_bytes_to_js(utf8, global),
-                CodeUnits::U16(utf16) => {
-                    let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-                    chars.copy_from_slice(utf16);
-                    out.into_js(global).map_err(js_err)
-                }
+                CodeUnits::U16(utf16) => BunString::clone_utf16(utf16)
+                    .into_js(global)
+                    .map_err(js_err),
             }
         }
     };

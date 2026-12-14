@@ -16,7 +16,6 @@
 "bool_cluster:src/ast/g.rs" = 1
 "bound_checked_only_in_debug:src/ast/lib.rs" = 1
 "bound_checked_only_in_debug:src/ast/nodes.rs" = 2
-"field_valid_only_when:src/ast/ast_memory_allocator.rs" = 1
 "reimplemented_helper:src/ast/lib.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
@@ -96,7 +95,6 @@
 "duplicate_body:src/js_parser/parse/parse_prefix.rs" = 1
 "duplicate_body:src/js_parser/parse/parse_suffix.rs" = 3
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
-"field_valid_only_when:src/js_parser/lower/import_meta_glob.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
 "field_valid_only_when:src/js_parser/parser.rs" = 4
 
@@ -150,7 +148,6 @@
 "bool_picks_one_of_two:src/resolver/options.rs" = 1
 "enum_collapsed_to_bool:src/resolver/resolver.rs" = 1
 "field_valid_only_when:src/resolver/result.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/resolver/fs.rs" = 1
 
 [bun_router]
 "field_valid_only_when:src/router/lib.rs" = 1

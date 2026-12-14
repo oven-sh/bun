@@ -5,6 +5,7 @@
 //! TODO: add a inspect method (under `Symbol.for("nodejs.util.inspect.custom")`).
 //! Requires updating bindgen.
 
+use core::cell::OnceCell;
 use core::ffi::c_int;
 use core::mem::{self, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr};
@@ -15,7 +16,6 @@ use bun_core::{CStrRef, String as BunString};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{CommonString, JSGlobalObject, JSString, JSValue, JsError, JsResult, StringJsc};
-use bun_ptr::JsCell;
 use bun_uws::AddressFamily;
 
 pub(crate) struct SocketAddress {
@@ -26,11 +26,10 @@ pub(crate) struct SocketAddress {
     /// Cached address in presentation format. Prevents repeated conversion between
     /// strings and bytes.
     ///
-    /// - `.Dead` is used as an alternative to `null`
     /// - `.Empty` is used for default ipv4 and ipv6 addresses (`127.0.0.1` and `::`, respectively).
     ///
     /// @internal
-    _presentation: JsCell<BunString>,
+    _presentation: OnceCell<BunString>,
 }
 
 pub(crate) struct Options {
@@ -159,6 +158,9 @@ impl SocketAddress {
             CodeUnits::U8(from_chars) => {
                 let (str, to_chars) =
                     BunString::create_uninitialized_latin1(from_chars.len() + PREFIX.len());
+                if str.is_dead() {
+                    return None;
+                }
                 to_chars[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
                 to_chars[PREFIX.len()..].copy_from_slice(from_chars);
                 str
@@ -166,6 +168,9 @@ impl SocketAddress {
             CodeUnits::U16(from_chars) => {
                 let (str, to_chars) =
                     BunString::create_uninitialized_utf16(from_chars.len() + PREFIX.len());
+                if str.is_dead() {
+                    return None;
+                }
                 // bun.strings.literal(u16, "http://")
                 to_chars[..PREFIX.len()].copy_from_slice(bun_core::w!("http://"));
                 to_chars[PREFIX.len()..].copy_from_slice(from_chars);
@@ -215,7 +220,7 @@ impl SocketAddress {
         if options.is_undefined() {
             return Ok(SocketAddress {
                 _addr: sockaddr::LOOPBACK_V4,
-                _presentation: JsCell::new(BunString::EMPTY),
+                _presentation: OnceCell::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::loopback_v4(),
             });
         }
@@ -230,7 +235,7 @@ impl SocketAddress {
         {
             return Ok(SocketAddress {
                 _addr: sockaddr::ANY_V6,
-                _presentation: JsCell::new(BunString::EMPTY),
+                _presentation: OnceCell::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::any_v6(),
             });
         }
@@ -271,10 +276,14 @@ impl SocketAddress {
                 let ip = ip_address::parse_uv_inet_pton(&text);
                 let goes_on = strings::index_of_any(&text, b"%\0").is_some();
                 drop(text);
-                (ip, if goes_on { BunString::DEAD } else { address })
+                (ip, (!goes_on).then_some(address))
             }
-            (None, AddressFamily::Ipv4) => (Some(Ipv4Addr::LOCALHOST.into()), BunString::EMPTY),
-            (None, AddressFamily::Ipv6) => (Some(inet::IN6ADDR_ANY_INIT.into()), BunString::EMPTY),
+            (None, AddressFamily::Ipv4) => {
+                (Some(Ipv4Addr::LOCALHOST.into()), Some(BunString::EMPTY))
+            }
+            (None, AddressFamily::Ipv6) => {
+                (Some(inet::IN6ADDR_ANY_INIT.into()), Some(BunString::EMPTY))
+            }
         };
 
         let port = options.port.to_be();
@@ -290,7 +299,7 @@ impl SocketAddress {
 
         Ok(SocketAddress {
             _addr: addr,
-            _presentation: JsCell::new(presentation),
+            _presentation: presentation.map_or_default(OnceCell::from),
         })
     }
 }
@@ -323,7 +332,7 @@ impl SocketAddress {
         // TODO: make sure casting doesn't swap byte order on us.
         SocketAddress {
             _addr: sockaddr::v4(port_.to_be(), u32::from_ne_bytes(addr)),
-            _presentation: JsCell::new(BunString::DEAD),
+            _presentation: OnceCell::new(),
         }
     }
 
@@ -340,7 +349,7 @@ impl SocketAddress {
     ) -> SocketAddress {
         SocketAddress {
             _addr: sockaddr::v6(port_.to_be(), addr, flowinfo, scope_id),
-            _presentation: JsCell::new(BunString::DEAD),
+            _presentation: OnceCell::new(),
         }
     }
 }
@@ -362,11 +371,11 @@ impl SocketAddress {
     /// This method is slightly faster if you are creating a lot of socket addresses
     /// that will not be around for very long. `createDTO` is even faster, but
     /// requires callers to already have a presentation-formatted address.
-    pub(crate) fn into_dto(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let address = match self._presentation.take() {
-            cached if cached.tag() != bun_core::Tag::Dead => cached,
-            _ => self.fmt_presentation(),
-        };
+    pub(crate) fn into_dto(mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        let address = self
+            ._presentation
+            .take()
+            .unwrap_or_else(|| self.fmt_presentation());
         Ok(JSSocketAddressDTO__create(
             global,
             address.into_js(global)?,
@@ -415,7 +424,6 @@ impl SocketAddress {
         // toJS increments ref count
         let addr_ = self.address();
         Ok(match addr_.tag() {
-            bun_core::Tag::Dead => unreachable!(),
             bun_core::Tag::Empty => match self.family() {
                 AddressFamily::Ipv4 => global.common_strings().in4_loopback(),
                 AddressFamily::Ipv6 => global.common_strings().in6_any(),
@@ -433,10 +441,7 @@ impl SocketAddress {
     /// - replace `addressToString` in the dns module with this
     /// - use this impl in the server module
     pub(crate) fn address(&self) -> &BunString {
-        if self._presentation.get().tag() == bun_core::Tag::Dead {
-            self._presentation.set(self.fmt_presentation());
-        }
-        self._presentation.get()
+        self._presentation.get_or_init(|| self.fmt_presentation())
     }
 
     fn fmt_presentation(&self) -> BunString {

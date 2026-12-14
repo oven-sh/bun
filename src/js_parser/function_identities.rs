@@ -157,8 +157,8 @@ struct Frame<'a> {
     is_unnamed: bool,
 }
 
-struct Walker<'p, 'a> {
-    parsed: &'p ParsedOnly<'p, 'a>,
+struct Walker<'p, 'a, 'log> {
+    parsed: &'p ParsedOnly<'p, 'a, 'log>,
     /// What the path of another chunk starts with: a chunk's name is a hash of its contents.
     chunk_paths: &'p [&'p [u8]],
     /// A script that is one function expression: a CommonJS chunk.
@@ -277,9 +277,9 @@ enum InnerBody {
     IfItAwaits,
 }
 
-impl<'p, 'a> Walker<'p, 'a> {
+impl<'p, 'a, 'log> Walker<'p, 'a, 'log> {
     fn run(
-        parsed: &'p ParsedOnly<'p, 'a>,
+        parsed: &'p ParsedOnly<'p, 'a, 'log>,
         kind: Text,
         chunk_paths: &'p [&'p [u8]],
     ) -> FunctionIdentities {

@@ -9,6 +9,7 @@ import nodeTls from "node:tls";
 import { inspect, promisify } from "node:util";
 import zlib from "node:zlib";
 import { join } from "path";
+import { reservedPort } from "../../../_util/reserved-port";
 import { Lifetimes } from "./module-graph-lifetimes";
 
 const fixtureDirs: string[] = [];
@@ -114,7 +115,8 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
     expect(app.counts()).toEqual(stopped);
   });
 
-  test("dispose() closes Bun.serve, Bun.listen and UDP sockets the graph opened", async () => {
+  // Alone: a server of another test can get a port that has just been closed.
+  test.serial("dispose() closes Bun.serve, Bun.listen and UDP sockets the graph opened", async () => {
     const dir = fixture({
       "servers.mjs": `
         const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("graph") });
@@ -1214,11 +1216,10 @@ describe.concurrent("ModuleGraph: a request through an Agent of the host's is st
         import https from "node:https";
         // No agent: the host's https.globalAgent.
         export const get = (port, told) => { https.get({ host: "localhost", port, path: "/", rejectUnauthorized: false }, response => { response.resume(); told(Bun.ModuleGraph.current); }); };
-        export const getFromNobody = port => { https.get({ host: "localhost", port, path: "/", rejectUnauthorized: false }); };
+        export const getFromNobody = port => { https.get({ host: "127.0.0.1", port, path: "/", rejectUnauthorized: false }); };
       `,
         "main.mjs": `
         import https from "node:https";
-        import net from "node:net";
         import fs from "node:fs";
         const origin = https.createServer({ key: fs.readFileSync(import.meta.dir + "/key.pem"), cert: fs.readFileSync(import.meta.dir + "/cert.pem") }, (request, response) => response.end("ok"));
         await new Promise(resolve => origin.listen(0, "127.0.0.1", resolve));
@@ -1233,12 +1234,8 @@ describe.concurrent("ModuleGraph: a request through an Agent of the host's is st
         out.response = await told.promise;
 
         // Nobody answers on this port (or, with a proxy, the proxy refuses the CONNECT), and the request has no 'error' listener.
-        const closed = net.createServer();
-        await new Promise(resolve => closed.listen(0, "127.0.0.1", resolve));
-        const closedPort = closed.address().port;
-        await new Promise(resolve => closed.close(resolve));
         told = Promise.withResolvers();
-        graph.run(() => app.getFromNobody(closedPort));
+        graph.run(() => app.getFromNobody(${await reservedPort()}));
         out.error = await told.promise;
 
         console.log(JSON.stringify(out));

@@ -1083,7 +1083,7 @@ describe("Bun.serve http2 in-process", () => {
       tls: secure ? tlsCert : undefined,
       http2: true,
       // Two sweeps, so each timeout comes a whole read after the timer was armed.
-      idleTimeout: 1,
+      idleTimeout: 4,
       fetch(req) {
         req.signal.addEventListener("abort", onAbort);
         return new Response(new Uint8Array(16 * 1024 * 1024));

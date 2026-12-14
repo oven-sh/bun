@@ -152,7 +152,8 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
 /** Whether the Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
 function leavesCallToHeir(marked: object, method: () => void, receiver: object): boolean {
   if (!isOfAnotherThread(marked) || !isOfEndedThread(marked)) return false;
-  callOnThreadOf(marked, () => method.$call(receiver));
+  // Once the caller has added its handlers, or a failure could be reported as unhandled.
+  Promise.$resolve().$then(() => callOnThreadOf(marked, () => method.$call(receiver)));
   return true;
 }
 

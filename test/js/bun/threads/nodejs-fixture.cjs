@@ -1059,6 +1059,11 @@ const cases = {
       assert.strictEqual(fs.readFileSync("out" + id, "utf8"), "once\n");
       await assert.rejects(new Thread(() => Bun.$`exit 3`).asyncJoin(), { exitCode: 3 });
     });
+    // `then()` reads this before it adds its handlers.
+    const failing = new Thread(() => Bun.$`exit 3`).join();
+    Object.defineProperty(failing, "constructor", { get: () => (Bun.sleepSync(100), Promise) });
+    const handled = failing.catch(error => error.exitCode);
+    assert.strictEqual(await new Thread(() => handled).asyncJoin(), 3);
     const ofMain = Bun.$`exit 0`;
     await assert.rejects(new Thread(async () => ofMain).join(), /ParsedShellScript/);
     // A query is not sent to its thread, which has closed its connections.

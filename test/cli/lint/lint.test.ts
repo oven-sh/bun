@@ -4680,7 +4680,10 @@ maybe(() => { return f; });
       });
 
       // TypeScript 7 rejects it. typescript-eslint's parser reads `(a + b as T) * c`.
-      test.each(["--no-type-aware", "--type-aware"])("`a + b as T * c` is linted with %s", async flag => {
+      test.each([
+        ["--no-type-aware", ["no-var 2:8"]],
+        ["--type-aware", ["no-var 2:8", "@typescript-eslint/no-unnecessary-type-assertion 2:16"]],
+      ])("`a + b as T * c` is linted with %s", async (flag, expected) => {
         const texts = {
           "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
           "bunfig.toml": `[lint.rules]\n"no-var" = "error"\n`,
@@ -4688,7 +4691,7 @@ maybe(() => { return f; });
         };
         const { raw } = await lint(texts, [flag, "-f", "json", "a.ts"]);
         const messages = JSON.parse(raw)[0].messages as any[];
-        expect(messages.map(it => `${it.ruleId} ${it.line}:${it.column}`)).toEqual(["no-var 2:8"]);
+        expect(messages.map(it => `${it.ruleId} ${it.line}:${it.column}`)).toEqual(expected);
       });
 
       // Recorded from oxlint 1.87.0 with tsgolint.

@@ -129,6 +129,7 @@ static void ensureHostBindings()
 {
     static std::once_flag onceFlag;
     std::call_once(onceFlag, [] {
+        Bun__AOT__setNamesOfHost();
         if (!JSC::AOT::BuiltinBindings::hasHost())
             Bun__AOT__registerHostBindings();
     });

@@ -970,7 +970,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
           let bytesRead;
           try {
-            ({ bytesRead } = await handle.read(view, view.byteOffset, view.byteLength));
+            ({ bytesRead } = await (USES_THREADS
+              ? require("internal/threads").here(handle.read(view, view.byteOffset, view.byteLength))
+              : handle.read(view, view.byteOffset, view.byteLength)));
           } catch (err) {
             if (done) return;
             await ondone();
@@ -980,7 +982,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
           if (bytesRead === 0) {
             controller.close();
-            await ondone();
+            await (USES_THREADS ? require("internal/threads").here(ondone()) : ondone());
           }
 
           controller.byobRequest!.respond(bytesRead);
@@ -1735,12 +1737,15 @@ function throwEBADFIfNecessary(fn: string, fd) {
 
 async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: AbortSignal | null) {
   const writer = Bun.file(fd).writer() as $Node.FileSink;
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(writer);
 
   const mustRencode = !(encoding === "utf8" || encoding === "utf-8" || encoding === "binary" || encoding === "buffer");
   let totalBytesWritten = 0;
 
   try {
     for await (let chunk of iterable) {
+      if (USES_THREADS && require("internal/threads").isOfAnotherThread(writer))
+        await require("internal/threads").returnToThreadOf(writer);
       if (signal?.aborted) {
         throw $makeAbortError(undefined, { cause: signal.reason });
       }
@@ -1760,6 +1765,8 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
       }
     }
   } finally {
+    if (USES_THREADS && require("internal/threads").isOfAnotherThread(writer))
+      await require("internal/threads").returnToThreadOf(writer);
     await writer.end();
   }
 

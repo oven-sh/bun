@@ -806,7 +806,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
     const string = StringPrototypeSlice(this.line, 0, this.cursor);
     let value: CompleterResult;
     try {
-      value = await (this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string);
+      value = await (USES_THREADS ? require("internal/threads").here((this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string)) : (this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string));
     } catch (err) {
       this[kWriteToOutput](`Tab completion error: ${nodeInspect.inspect(err)}`);
       return;

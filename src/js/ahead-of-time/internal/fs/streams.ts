@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1d0b37d983aa4492f4fad3089e7c26eef2aa112ae84f4336adb0294cadbc3325.
+// Written against that file with the SHA-256 f8dff656f78a3cdeb6c0cb063a9c625f6f8358878b45aba6cd1f2471274a1a8e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -157,7 +157,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
           pos: number | undefined,
           cb: (error: Error | null, bytesRead?: number, buffer?: Buffer) => void,
         ) {
-          return fh.read(buf, offset, length, pos).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.read(buf, offset, length, pos))
+              : fh.read(buf, offset, length, pos)
+          ).then(
             ({ bytesRead, buffer }) => cb(null, bytesRead, buffer),
             err => cb(err, 0, buf),
           );
@@ -173,7 +177,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
           position: number | undefined,
           cb: (error: Error | null, bytesWritten?: number, buffer?: Buffer) => void,
         ) {
-          return fh.write(buffer, offset, length, position).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.write(buffer, offset, length, position))
+              : fh.write(buffer, offset, length, position)
+          ).then(
             ({ bytesWritten, buffer }) => cb(null, bytesWritten, buffer),
             err => cb(err, 0, buffer),
           );
@@ -183,7 +191,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.sync === fileHandlePrototypeFsync
       ? fsync
       : function (fd: number, cb: ErrorCallback) {
-          return fh.sync().then(() => cb(), cb);
+          return (USES_THREADS ? require("internal/threads").here(fh.sync()) : fh.sync()).then(() => cb(), cb);
         },
   close: streamFileHandleClose.bind(fh),
 });

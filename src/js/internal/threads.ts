@@ -46,6 +46,7 @@ const unlock = IS_COMPILED_AHEAD_OF_TIME ? (object: unknown): void => $unlockFor
 
 const SafeWeakMap = WeakMap;
 const WeakMapPrototypeGet = WeakMap.prototype.get;
+const WeakMapPrototypeHas = WeakMap.prototype.has;
 const WeakMapPrototypeSet = WeakMap.prototype.set;
 
 const kOwnsNothing = -1;
@@ -171,6 +172,43 @@ function withHandlersOnThisThread<Then extends Function>(then: Then): Then {
   } as Function as Then;
 }
 
+/**
+ * To await in place of a value of the program, in order to go on in this thread.
+ * Only where an object of this thread is used next: the program may have made objects on the other one.
+ * With `mustReturn`, which must not throw, only if that says so on the thread that has settled it.
+ */
+function here<T>(value: T, mustReturn?: (result: any, isFulfilled: boolean) => boolean): T {
+  if (!$isObject(value)) return value;
+  const promise = Promise.$resolve(value);
+  if ($peekPromiseStatus(promise) !== 0) return promise as T;
+  return new Promise((resolve, reject) => {
+    markAsOfThisThread(resolve);
+    const react = (settle: (result: unknown) => void) => (result: unknown) =>
+      isOfAnotherThread(resolve) && (!mustReturn || mustReturn(result, settle === resolve))
+        ? callOnThreadOf(resolve, () => settle(result))
+        : settle(result);
+    promise.$then(react(resolve), react(reject));
+  }) as T;
+}
+
+/** `withHandlersOnThisThread`, where the promise that it gives has to wait for the handlers. */
+function thenHere<Then extends Function>(then: Then): Then {
+  return function (this: unknown, onFulfilled: () => unknown, onRejected: () => unknown) {
+    return here(new Promise((resolve, reject) => then.$call(this, resolve, reject))).$then(onFulfilled, onRejected);
+  } as Function as Then;
+}
+
+/** `here` for every step of a `for await`. */
+function iterateHere<T>(iterable: AsyncIterable<T> | Iterable<T>): AsyncIterable<T> {
+  const iterator: AsyncIterator<T> =
+    (iterable as AsyncIterable<T>)[Symbol.asyncIterator]?.() ??
+    (async function* () {
+      yield* iterable;
+    })();
+  const steps = { next: () => here(iterator.next()), return: iterator.return && (() => here(iterator.return!())) };
+  return { [Symbol.asyncIterator]: () => steps };
+}
+
 /** To await. A promise could be settled before the `await`, which would then go on where it is. */
 function returnToThreadOf(marked: object) {
   return { then: (resolve: () => void) => callOnThreadOf(marked, resolve) };
@@ -181,6 +219,25 @@ function refusesThisThread(stream: any): boolean {
   const owner = stream.$owningThread;
   if (owner === undefined || owner === currentThread().owner) return false;
   return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+}
+
+/** Whether the iterator of a Readable would throw on this thread. Any thread can read the end. */
+function cannotIterate(stream: any): boolean {
+  try {
+    return refusesThisThread(stream) && !(stream.closed && stream._readableState.autoDestroy);
+  } catch {
+    // It is restricted.
+    return true;
+  }
+}
+
+/** Whether a stream of this thread emits it, or a server emits it with such a stream. */
+function isEventOfOwnStream(emitter: object, argument: unknown): boolean {
+  const stream: any = WeakMapPrototypeHas.$call(threadsInListen, emitter) ? argument : emitter;
+  const owner = stream?.$owningThread;
+  return (
+    owner !== undefined && !isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)
+  );
 }
 
 /** Of two threads that each write, call this and read, at least one sees the other's write. */
@@ -245,8 +302,13 @@ export default {
   leavesCallToHeir,
   onThisThread,
   withHandlersOnThisThread,
+  here,
+  iterateHere,
+  thenHere,
   returnToThreadOf,
   refusesThisThread,
+  cannotIterate,
+  isEventOfOwnStream,
   synchronize,
   mainThread,
   asyncContextOfMainThread,

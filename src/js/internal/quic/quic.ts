@@ -1240,7 +1240,7 @@ function safeCallbackInvoke(
   try {
     const result = fn!(...args, owner);
     if (isPromise(result)) {
-      PromisePrototypeThen(result, undefined, err => {
+      PromisePrototypeThen(USES_THREADS ? require("internal/threads").here(result) : result, undefined, err => {
         owner.destroy(err);
       });
     }
@@ -1405,7 +1405,7 @@ function configureOutbound(handle: StreamHandle, stream: QuicStream, body) {
       }
     };
     PromisePrototypeThen(
-      body,
+      USES_THREADS ? require("internal/threads").here(body) : body,
       resolved => {
         try {
           configureOutbound(handle, stream, resolved);
@@ -1518,7 +1518,7 @@ async function consumeAsyncSource(handle: StreamHandle, stream: QuicStream, sour
     handle.initStreamingSource();
     initStreamingBackpressure(stream);
     const normalized = streamFrom(source);
-    for await (const batch of normalized) {
+    for await (const batch of USES_THREADS ? require("internal/threads").iterateHere(normalized) : normalized) {
       if (stream.destroyed) return;
       if (await writeBatchWithDrain(handle, stream, batch)) return;
     }
@@ -3546,7 +3546,7 @@ class QuicSession {
     if (maxDatagramSize === 0) return kNilDatagramId;
 
     if (isPromise(datagram)) {
-      datagram = await datagram;
+      datagram = await (USES_THREADS ? require("internal/threads").here(datagram) : datagram);
       if (this.#isClosedOrClosing) return kNilDatagramId;
     }
 

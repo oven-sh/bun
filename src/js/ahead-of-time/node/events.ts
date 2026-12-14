@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5bafa74e2ec582c24509e8052a1fab4661a3cfa0dd9cc683a50231c2c366ae0f.
+// Written against that file with the SHA-256 ccb70e42e5cbc991c059f51fffb0b0ad248cf447027f56324e12dca6e43bbbed.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -39,6 +39,8 @@ const {
 const { addAbortListener } = require("internal/abort_listener");
 const shared = require("internal/shared");
 const { resistStopPropagation } = shared;
+const isEventOfOwnStream = USES_THREADS ? require("internal/threads").isEventOfOwnStream : (undefined as never);
+const onThisThread = USES_THREADS ? require("internal/threads").onThisThread : (undefined as never);
 const addUnderLock = USES_THREADS ? require("internal/shared_events").add : (undefined as never);
 const removeUnderLock = USES_THREADS ? require("internal/shared_events").remove : (undefined as never);
 
@@ -344,6 +346,13 @@ function applyHandlers(handlers: $Node.Listener | $Node.Listener[], emitter: $No
 }
 
 function addCatch(emitter: $Node.EventEmitter, promise: Promise<unknown>, type: $Node.EventName, args: unknown[]) {
+  if (USES_THREADS && isEventOfOwnStream(emitter, args[0])) {
+    promise.then(
+      undefined,
+      onThisThread(err => process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args)),
+    );
+    return;
+  }
   promise.then(undefined, function (err) {
     // The callback is called with nextTick to avoid a follow-up rejection from this promise.
     process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);

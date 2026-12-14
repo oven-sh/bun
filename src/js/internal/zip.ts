@@ -264,7 +264,7 @@ async function* encode(source: Source, encoder: $Bindgen.ZipEncoder, method: num
     $arrayPush(parts, part);
   };
   let silentSince = DateNow();
-  for await (const chunk of source) {
+  for await (const chunk of USES_THREADS ? require("internal/threads").iterateHere(source) : source) {
     if (!isUint8Array(chunk)) throw $ERR_INVALID_ARG_TYPE("chunk", ["Uint8Array"], chunk);
     const isOverdue = method !== kStore && MathAbs(DateNow() - silentSince) >= kMaxSilence;
     // Not behind the last chunk, so that a file comes out the same however long it takes to read.
@@ -787,12 +787,14 @@ class Queue {
 
   async dispose() {
     if (!this.isAsync) {
-      for (const entry of this.#left()) await disposeAsync(entry);
+      for (const entry of this.#left())
+        await (USES_THREADS ? require("internal/threads").here(disposeAsync(entry)) : disposeAsync(entry));
       return;
     }
-    await disposeAsync(this.current);
+    await (USES_THREADS ? require("internal/threads").here(disposeAsync(this.current)) : disposeAsync(this.current));
     this.#iterator ??= this.#entries[SymbolAsyncIterator]() as AsyncIterator<ZipEntry>;
-    if ($isCallable(this.#iterator.return)) await this.#iterator.return();
+    if ($isCallable(this.#iterator.return))
+      await (USES_THREADS ? require("internal/threads").here(this.#iterator.return()) : this.#iterator.return());
   }
 }
 
@@ -805,7 +807,9 @@ async function* generateArchive(queue: Queue, options: ArchiveOptions | undefine
     let position = baseOffset;
     let taken = position;
     while (true) {
-      const next = queue.isAsync ? await queue.next() : (queue.next() as IteratorResult<ZipEntry>);
+      const next = queue.isAsync
+        ? await (USES_THREADS ? require("internal/threads").here(queue.next()) : queue.next())
+        : (queue.next() as IteratorResult<ZipEntry>);
       if (next.done) break;
       const entry = (queue.current = next.value);
       validateEntry(entry);
@@ -999,7 +1003,7 @@ async function* entriesOfFiles(files: Iterable<[string, string]>, followSymlinks
   const filesAhead = $isJSArray(files) || $isMap(files) ? kFilesAhead : 1;
   const entries: Promise<ZipEntry>[] = [];
   try {
-    for await (const pair of files) {
+    for await (const pair of USES_THREADS ? require("internal/threads").iterateHere(files) : files) {
       const entry = entryOfFile(pair, followSymlinks);
       $pokePromiseAsHandled(entry);
       $arrayPush(entries, entry);

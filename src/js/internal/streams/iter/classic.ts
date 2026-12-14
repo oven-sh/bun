@@ -141,7 +141,11 @@ async function* createBatchedAsyncIterator(stream: $Node.Readable, normalize: ty
           batch.push(c);
         }
         if (normalize !== null) {
-          const result = await normalize(batch);
+          const result = await (USES_THREADS
+            ? require("internal/threads").here(normalize(batch), () =>
+                require("internal/threads").cannotIterate(stream),
+              )
+            : normalize(batch));
           if (result !== null) {
             yield result;
           }
@@ -273,7 +277,7 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
         backpressure = null;
       }
       if (typeof iterator.return === "function") {
-        iterator.return!().then(
+        (USES_THREADS ? require("internal/threads").here(iterator.return!()) : iterator.return!()).then(
           () => cb(err),
           e => cb(e || err),
         );
@@ -290,7 +294,9 @@ function toReadable(source: AsyncIterable<Uint8Array[]>, options = kNullPrototyp
   async function pump() {
     try {
       while (!done) {
-        const { value: batch, done: iterDone } = await iterator.next();
+        const { value: batch, done: iterDone } = await (USES_THREADS
+          ? require("internal/threads").here(iterator.next())
+          : iterator.next());
         if (iterDone) {
           done = true;
           readable.push(null);
@@ -758,7 +764,7 @@ function toWritable(writer: Writer) {
       return;
     }
     if (ondrain !== null && ondrain !== undefined) {
-      ondrain.then(drained => {
+      (USES_THREADS ? require("internal/threads").here(ondrain) : ondrain).then(drained => {
         if (drained === false) {
           cb($ERR_INVALID_STATE_TypeError("Stream closed by consumer"));
           return;
@@ -794,7 +800,7 @@ function toWritable(writer: Writer) {
       }
     }
     try {
-      writer.write(bytes).then(() => cb(), cb);
+      (USES_THREADS ? require("internal/threads").here(writer.write(bytes)) : writer.write(bytes)).then(() => cb(), cb);
     } catch (err) {
       cb(err as Error);
     }
@@ -822,7 +828,10 @@ function toWritable(writer: Writer) {
       }
     }
     try {
-      writer.writev!(chunks).then(() => cb(), cb);
+      (USES_THREADS ? require("internal/threads").here(writer.writev!(chunks)) : writer.writev!(chunks)).then(
+        () => cb(),
+        cb,
+      );
     } catch (err) {
       cb(err as Error);
     }
@@ -845,7 +854,7 @@ function toWritable(writer: Writer) {
       }
     }
     try {
-      writer.end!().then(() => cb(), cb);
+      (USES_THREADS ? require("internal/threads").here(writer.end!()) : writer.end!()).then(() => cb(), cb);
     } catch (err) {
       cb(err as Error);
     }

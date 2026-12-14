@@ -20,7 +20,8 @@
 //
 // Rust callers (console.table column sizing, the markdown ANSI renderer)
 // and sliceAnsi.cpp/wrapAnsi.cpp consume the `Bun__*` C exports at the bottom
-// of this file.
+// of this file. wrapAnsi.cpp also walks a word by grapheme cluster with
+// firstCluster() and leadingCodepointClusters().
 
 #include "root.h"
 #include "stringWidth.h"
@@ -400,6 +401,48 @@ bool graphemeBreak(char32_t cp1, char32_t cp2, uint8_t& state)
     state = static_cast<uint8_t>(breakState);
     return result;
 }
+
+// Break classes that can put two codepoints in one grapheme cluster.
+static constexpr uint32_t kJoiningClasses = (1u << static_cast<uint8_t>(GraphemeBreakClass::Prepend))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::RegionalIndicator))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::SpacingMark))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::L))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::V))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::T))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::Zwj))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::Zwnj))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::EmojiModifier))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::IndicConjunctBreakExtend))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::IndicConjunctBreakLinker));
+
+static constexpr bool canJoinCluster(uint8_t packed)
+{
+    return (kJoiningClasses >> (packed & kFusedClassMask)) & 1;
+}
+
+// Two adjacent codepoints without a joining class are two clusters.
+static_assert([]() constexpr {
+    for (size_t i1 = 0; i1 < kGraphemeBreakClassCount; i1++) {
+        for (size_t i2 = 0; i2 < kGraphemeBreakClassCount; i2++) {
+            if (((kJoiningClasses >> i1) | (kJoiningClasses >> i2)) & 1)
+                continue;
+            for (size_t state = 0; state < kGraphemeBreakStateCount; state++) {
+                const size_t key = graphemeBreakKey(static_cast<GraphemeBreakClass>(i1), static_cast<GraphemeBreakClass>(i2), static_cast<GraphemeBreakState>(state));
+                if (!(kGraphemeBreakDecisions[key] & 1))
+                    return false;
+            }
+        }
+    }
+    return true;
+}());
+// wrapAnsi.cpp steps through Latin-1 text by character.
+static_assert([]() constexpr {
+    for (char32_t cp = 0; cp < 0x100; cp++) {
+        if (canJoinCluster(fusedClassify(cp)))
+            return false;
+    }
+    return true;
+}());
 
 // ============================================================================
 // Grapheme cluster width accumulator
@@ -967,6 +1010,89 @@ size_t visibleUTF16Width(std::span<const char16_t> input, bool excludeAnsiColors
         p += accumulator.addRun({ p, static_cast<size_t>(end - p) }, /* stopAtEscape */ true);
     }
     return accumulator.finish();
+}
+
+// ============================================================================
+// Grapheme cluster step
+// ============================================================================
+
+// The codepoints that set a flag of GraphemeState: a cluster without one is as wide as the sum of its codepoints.
+static bool changesClusterWidth(char32_t cp)
+{
+    return cp >= 0x200D && (cp == 0x200D || cp == 0x20E3 || cp == 0xFE0E || cp == 0xFE0F || GraphemeState::isRegionalIndicator(cp) || GraphemeState::isSkinToneModifier(cp));
+}
+
+// Out of line: the caller's loop over one-codepoint clusters stays small.
+NEVER_INLINE Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide)
+{
+    ASSERT(!text.empty() && !ANSI::isEscapeCharacter(text[0]));
+    const char16_t* const begin = text.data();
+    const char16_t* const end = begin + text.size();
+
+    // A unit that visibleUTF16Width() skips stays with the cluster before it. Without one it is a cluster of no width.
+    const UTF16Decoded first = decodeUTF16Codepoint(text);
+    if (first.skip)
+        return { first.lengthInUnits, 0 };
+
+    const uint8_t firstPacked = fusedClassify(first.codePoint);
+    GraphemeBreakClass prevClass = graphemeBreakClassFromFused(firstPacked);
+    GraphemeBreakState breakState = GraphemeBreakState::Default;
+    size_t widthSum = widthFromFused(firstPacked, ambiguousAsWide);
+    bool needsWidthRule = changesClusterWidth(first.codePoint);
+    const char16_t* clusterEnd = begin + first.lengthInUnits;
+    for (const char16_t* p = clusterEnd; p != end;) {
+        if (ANSI::isEscapeCharacter(*p)) {
+            p = ANSI::consumeANSI(p, end); // always makes progress
+            continue;
+        }
+        const UTF16Decoded decoded = decodeUTF16Codepoint({ p, static_cast<size_t>(end - p) });
+        if (!decoded.skip) {
+            const uint8_t packed = fusedClassify(decoded.codePoint);
+            const GraphemeBreakClass cpClass = graphemeBreakClassFromFused(packed);
+            if (graphemeBreakClasses(prevClass, cpClass, breakState))
+                break;
+            prevClass = cpClass;
+            if (!needsWidthRule) {
+                widthSum += widthFromFused(packed, ambiguousAsWide);
+                needsWidthRule = changesClusterWidth(decoded.codePoint);
+            }
+        }
+        p += decoded.lengthInUnits;
+        clusterEnd = p;
+    }
+    const std::span<const char16_t> cluster { begin, clusterEnd };
+    // GraphemeState keeps at most 1023 columns for a cluster.
+    if (needsWidthRule || widthSum > 1023)
+        return { cluster.size(), visibleUTF16Width(cluster, /* excludeAnsiColors */ true, ambiguousAsWide) };
+    ASSERT(widthSum == visibleUTF16Width(cluster, /* excludeAnsiColors */ true, ambiguousAsWide));
+    return { cluster.size(), widthSum };
+}
+
+size_t leadingCodepointClusters(std::span<const char16_t> text, std::span<CodepointCluster> clusters, bool ambiguousAsWide)
+{
+    const char16_t* p = text.data();
+    const char16_t* const end = p + text.size();
+    size_t count = 0;
+    // The codepoint at `p`, unless it can join a neighbour or visibleUTF16Width() skips it.
+    const auto alone = [&]() -> std::optional<CodepointCluster> {
+        const UTF16Decoded decoded = decodeUTF16Codepoint({ p, static_cast<size_t>(end - p) });
+        const uint8_t packed = fusedClassify(decoded.codePoint);
+        if (decoded.skip || canJoinCluster(packed))
+            return std::nullopt;
+        return CodepointCluster { decoded.lengthInUnits, widthFromFused(packed, ambiguousAsWide) };
+    };
+
+    while (p != end && count < clusters.size() && !ANSI::isEscapeCharacter(*p)) {
+        const auto cluster = alone();
+        if (!cluster)
+            break;
+        clusters[count++] = *cluster;
+        p += cluster->length;
+    }
+    // The codepoint after the last cluster can join it, also from behind escape sequences.
+    while (p != end && ANSI::isEscapeCharacter(*p))
+        p = ANSI::consumeANSI(p, end); // always makes progress
+    return !count || p == end || alone() ? count : count - 1;
 }
 
 } // namespace StringWidth

@@ -232,6 +232,7 @@ fn update_package_json_and_install_with_manager_with_updates(
     if current_package_json.source.contents.is_empty()
         && !matches!(subcommand, Subcommand::Add | Subcommand::Link)
     {
+        remove_leftover_global_bins(manager, ctx);
         install_with_manager::exit_on_empty_package_json(
             manager.original_package_json_path.as_bytes(),
         );
@@ -243,7 +244,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                 "package.json is not an Object {{}}, so there's nothing to {s}!",
                 (<&'static str>::from(subcommand),),
             );
-            Global::crash();
+            exit_remove_noop(manager, ctx, 1);
         } else if current_package_json_root
             .data
             .as_e_object()
@@ -255,7 +256,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                 "package.json is empty {{}}, so there's nothing to {s}!",
                 (<&'static str>::from(subcommand),),
             );
-            Global::crash();
+            exit_remove_noop(manager, ctx, 1);
         } else if (DependencyGroup::FOUR.iter())
             .all(|list| current_package_json_root.as_property(list.prop).is_none())
         {
@@ -263,7 +264,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                 "package.json doesn't have dependencies, there's nothing to {}!",
                 <&'static str>::from(subcommand),
             );
-            Global::exit(0);
+            exit_remove_noop(manager, ctx, 0);
         }
     }
 
@@ -399,11 +400,84 @@ fn update_package_json_and_install_with_manager_with_updates(
         && manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
         && !any_changes
     {
-        Global::exit(u32::from(manager.any_failed_to_install));
+        if manager.any_failed_to_install {
+            Global::exit(1);
+        }
+        exit_remove_noop(manager, ctx, 0);
     }
     remove_leftover_node_modules(manager);
 
     Ok(())
+}
+
+/// The exits of a `bun remove` that finds nothing to remove. An exit for a usage error, for a
+/// package.json that can't be read or parsed, or for a failed install removes nothing.
+#[cold]
+fn exit_remove_noop(manager: &PackageManager, ctx: &Command::ContextData, code: u32) -> ! {
+    remove_leftover_global_bins(manager, ctx);
+    Global::exit(code)
+}
+
+fn remove_leftover_global_bins(manager: &PackageManager, ctx: &Command::ContextData) {
+    if manager.subcommand != Subcommand::Remove
+        || !manager.options.global
+        || !manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
+    {
+        return;
+    }
+    let bin_path = (manager.options.global_bin_dir.is_valid()).then_some(manager.options.bin_path);
+    remove_leftover_global_bins_in(bin_path, ctx, manager.options.log_level.is_silent());
+}
+
+/// Before 1.4.4, `bun add -g` could install into a project above the global folder (#40683). The
+/// bins that it left lead nowhere once that project's `node_modules` is gone, and no global
+/// package owns them, so `bun remove -g` removes them even when it removes no package.
+///
+/// `bin_path` is `None` while the global bin directory has not been opened, and then it is not
+/// created.
+#[cfg(windows)]
+fn remove_leftover_global_bins_in(
+    bin_path: Option<&bun_core::ZStr>,
+    ctx: &Command::ContextData,
+    silent: bool,
+) {
+    let mut opened_path = bun_paths::path_buffer_pool::get();
+    let bin_path = match bin_path {
+        Some(bin_path) => bin_path,
+        None => {
+            let Ok(bin) = super::options::open_existing_global_bin_dir(ctx.install.as_deref())
+            else {
+                return;
+            };
+            // `setup_global_dir` stores this spelling too, and the bins were written with it.
+            let Ok(path) = bun_sys::get_fd_path_z(bin.fd(), &mut opened_path) else {
+                return;
+            };
+            path
+        }
+    };
+    let mut global_node_modules = bun_paths::Path::from_top_level_dir();
+    global_node_modules.push(b"node_modules");
+    let removed = crate::prune::prune_leftover_global_bins(bin_path, &global_node_modules);
+    if silent {
+        return;
+    }
+    for name in &removed {
+        bun_core::pretty_errorln!(
+            "<r><red>-<r> {} <d>(bin with a missing target)<r>",
+            bun_core::fmt::escape_control_chars(name),
+        );
+    }
+}
+
+/// On POSIX the global bin directory also has links that Bun didn't create, and a leftover link
+/// looks like one of them.
+#[cfg(not(windows))]
+fn remove_leftover_global_bins_in(
+    _bin_path: Option<&bun_core::ZStr>,
+    _ctx: &Command::ContextData,
+    _silent: bool,
+) {
 }
 
 /// Runs after the install. Removes what's left in the root `node_modules` of the packages that the
@@ -478,6 +552,21 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
     }
 }
 
+/// With `-g` the project is the global directory, which `init` has made the top-level directory.
+fn print_no_package_json(cli: &CommandLineArguments, nothing_to: &str) {
+    if cli.global {
+        bun_core::pretty_errorln!(
+            "<r>No package.json in the global directory \"{}\", so nothing to {}",
+            BStr::new(bun_paths::without_trailing_sep(
+                FileSystem::get().top_level_dir()
+            )),
+            nothing_to,
+        );
+    } else {
+        bun_core::pretty_errorln!("<r>No package.json, so nothing to {}", nothing_to);
+    }
+}
+
 pub fn update_package_json_and_install_and_cli(
     ctx: Command::Context,
     subcommand: Subcommand,
@@ -491,15 +580,30 @@ pub fn update_package_json_and_install_and_cli(
                 if e == crate::Error::MissingPackageJSON {
                     match subcommand {
                         Subcommand::Update => {
-                            bun_core::pretty_errorln!("<r>No package.json, so nothing to update");
+                            print_no_package_json(cli, "update");
                             Global::crash();
                         }
                         Subcommand::Remove => {
-                            bun_core::pretty_errorln!("<r>No package.json, so nothing to remove");
+                            print_no_package_json(cli, "remove");
+                            // Without a package name, only usage is due.
+                            let names_package = cli.positionals.len() > 1;
+                            // What clears `Do::WRITE_PACKAGE_JSON` when the options load. On
+                            // Windows, `init` has loaded the whole config before this error.
+                            let writes = !cli.dry_run
+                                && !cli.no_save
+                                && ctx.install.as_deref().and_then(|config| config.dry_run)
+                                    != Some(true);
+                            if cli.global && names_package && writes {
+                                remove_leftover_global_bins_in(
+                                    None,
+                                    ctx,
+                                    cli.log_level.is_silent(),
+                                );
+                            }
                             Global::crash();
                         }
                         Subcommand::Patch | Subcommand::PatchCommit => {
-                            bun_core::pretty_errorln!("<r>No package.json, so nothing to patch");
+                            print_no_package_json(cli, "patch");
                             Global::crash();
                         }
                         _ if cli.filters.is_empty() => {

@@ -818,7 +818,6 @@ impl<'a> Linker<'a> {
 
     /// Returns true if the symlink at `abs_dest` with the target `link` points into `abs_dir`. The
     /// check is lexical.
-    #[cfg(not(windows))]
     pub(crate) fn link_leads_into(abs_dest: &ZStr, link: &[u8], abs_dir: &[u8]) -> bool {
         let resolved = Path::resolve(&[path::dirname(abs_dest).unwrap_or_default(), link]);
         path::is_parent_or_equal(abs_dir, &resolved) == path::ParentEqual::Parent

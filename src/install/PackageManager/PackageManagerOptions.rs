@@ -656,30 +656,46 @@ pub fn open_global_dir(explicit_global_dir: &[u8]) -> crate::Result<bun_sys::Fd>
     Err(crate::Error::NoGlobalDirectoryFound)
 }
 
-pub(crate) fn open_global_bin_dir(opts_: Option<&Api::BunInstall>) -> crate::Result<bun_sys::Fd> {
+/// Calls `open` with the path of the global bin directory.
+fn with_global_bin_dir_path<T>(
+    opts_: Option<&Api::BunInstall>,
+    open: impl FnOnce(&[u8]) -> crate::Result<T>,
+) -> crate::Result<T> {
     if let Some(home_dir) = env_var::BUN_INSTALL_BIN.get() {
-        return make_open_dir(&expand_home(home_dir));
+        return open(&expand_home(home_dir));
     }
 
     if let Some(home_dir) = opts_
         .and_then(|opts| opts.global_bin_dir.as_deref())
         .filter(|home_dir| !home_dir.is_empty())
     {
-        return make_open_dir(home_dir);
+        return open(home_dir);
     }
 
     if let Some(home_dir) = env_var::BUN_INSTALL.get_not_empty() {
         let home_dir = usable(home_dir).ok_or(crate::Error::RelativeBunInstall)?;
-        return make_open_dir_under(&home_dir, b"bin");
+        return open(&Path::resolve(&[&home_dir, b"bin"]).check_len()?);
     }
 
     if let Some(home_dir) = (env_var::XDG_CACHE_HOME.get().and_then(usable))
         .or_else(|| env_var::HOME.get().and_then(usable))
     {
-        return make_open_dir_under(&home_dir, b".bun/bin");
+        return open(&Path::resolve(&[&home_dir, b".bun/bin"]).check_len()?);
     }
 
     Err(crate::Error::MissingGlobalBinDirectoryTrySettingBUNINSTALL)
+}
+
+pub(crate) fn open_global_bin_dir(opts_: Option<&Api::BunInstall>) -> crate::Result<bun_sys::Fd> {
+    with_global_bin_dir_path(opts_, make_open_dir)
+}
+
+/// For a command that must not create the global bin directory.
+#[cfg(windows)]
+pub(crate) fn open_existing_global_bin_dir(
+    opts_: Option<&Api::BunInstall>,
+) -> crate::Result<bun_sys::Dir> {
+    with_global_bin_dir_path(opts_, |path| Ok(bun_sys::Dir::open(path)?))
 }
 
 // `BunInstall` owns `Box<[u8]>`; Options stores `&'static [u8]`

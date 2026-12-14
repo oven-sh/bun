@@ -2856,10 +2856,42 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     removed
 }
 
-// For the `.bunx` layout, see windows-shim/BinLinkingShim.rs. Only Bun writes these files,
-// including in the global folder.
 #[cfg(windows)]
 fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>) -> bool {
+    !remove_shims(bin, &|target| {
+        is_dangling(parent, target) && (global.is_some() || !leads_into_package(parent, target))
+    })
+    .is_empty()
+}
+
+/// For a `bun remove -g` that removed no package. A global folder that a new `bun add -g` would
+/// fill again can be empty, so a shim that leads into `global_node_modules` is kept. Returns the
+/// names of the removed shims.
+#[cfg(windows)]
+pub(crate) fn prune_leftover_global_bins(
+    bin_path: &ZStr,
+    global_node_modules: &[u8],
+) -> Vec<Box<[u8]>> {
+    let Some(parent) = bun_paths::dirname(bin_path).and_then(|parent| Dir::open(parent).ok())
+    else {
+        return Vec::new();
+    };
+    let Ok(bin) = parent.open_at(bun_paths::basename(bin_path)) else {
+        return Vec::new();
+    };
+    // `link_leads_into` resolves the target from the parent of its first argument.
+    remove_shims(&bin, &|target| {
+        !crate::bin_real::Linker::link_leads_into(bin_path, target, global_node_modules)
+            && is_dangling(&parent, target)
+    })
+}
+
+/// Removes each `.bunx` and `.exe` pair whose target `should_remove` accepts, and returns the names
+/// of the removed pairs. A target is relative to the parent of `bin`, or absolute. For the `.bunx`
+/// layout, see windows-shim/BinLinkingShim.rs. Only Bun writes these files, including in the global
+/// folder.
+#[cfg(windows)]
+fn remove_shims(bin: &Dir, should_remove: &dyn Fn(&[u8]) -> bool) -> Vec<Box<[u8]>> {
     let mut shims: Vec<Box<[u8]>> = Vec::new();
     let mut iter = sys::iterate_dir(bin.fd());
     while let Ok(Some(entry)) = iter.next() {
@@ -2869,30 +2901,33 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
         }
     }
     drop(iter);
-    let mut removed = false;
     let mut file_name: Vec<u8> = Vec::new();
-    for stem in &shims {
+    shims.retain(|stem| {
         file_name.clear();
         file_name.extend_from_slice(stem);
         file_name.extend_from_slice(b".bunx");
         let Ok(shim) = sys::File::read_from(bin.fd(), &file_name) else {
-            continue;
+            return false;
         };
         let Some(target_len) = shim.chunks_exact(2).position(|unit| unit == [b'"', 0]) else {
-            continue;
+            return false;
         };
         let target = strings::to_utf8_alloc_from_le_bytes(&shim[..target_len * 2]);
-        if !is_dangling(parent, &target)
-            || (global.is_none() && leads_into_package(parent, &target))
-        {
-            continue;
+        if !should_remove(&target) {
+            return false;
         }
-        removed |= remove_link(bin, &file_name).is_ok();
+        // A running `.exe` can't be deleted. Its `.bunx` then stays too, because an `.exe` without
+        // one is taken for a program that Bun didn't create, and `bun add -g` refuses its name.
         file_name.truncate(stem.len());
         file_name.extend_from_slice(b".exe");
-        removed |= remove_link(bin, &file_name).is_ok();
-    }
-    removed
+        if remove_link(bin, &file_name).is_err() && !is_dangling(bin, &file_name) {
+            return false;
+        }
+        file_name.truncate(stem.len());
+        file_name.extend_from_slice(b".bunx");
+        remove_link(bin, &file_name).is_ok()
+    });
+    shims
 }
 
 /// `dest` is a copy of the folder `src` without its `node_modules`. Entries in a folder that can't

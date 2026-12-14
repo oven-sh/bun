@@ -220,14 +220,17 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
 
   for (const feature of features) {
     // What goes with units is data alone, which macOS has in the system.
-    test.skipIf(feature === "IntlUnits" && !isLinux && !isWindows)(`${feature}: with it forced out, the executable says so`, async () => {
-      const failed = await run([(await build(`uses-${feature}.ts`, [feature])).executable], folder);
-      expect({ stderr: failed.stderr, saysSo: saysFeatureWasRemoved(failed.stderr, featureNamed(feature)) }).toEqual({
-        stderr: failed.stderr,
-        saysSo: true,
-      });
-      expect(failed).toMatchObject({ stdout: "", signalCode: null });
-      expect([70, 1]).toContain(failed.exitCode);
-    });
+    test.skipIf(feature === "IntlUnits" && !isLinux && !isWindows)(
+      `${feature}: with it forced out, the executable says so`,
+      async () => {
+        const failed = await run([(await build(`uses-${feature}.ts`, [feature])).executable], folder);
+        expect({ stderr: failed.stderr, saysSo: saysFeatureWasRemoved(failed.stderr, featureNamed(feature)) }).toEqual({
+          stderr: failed.stderr,
+          saysSo: true,
+        });
+        expect(failed).toMatchObject({ stdout: "", signalCode: null });
+        expect([70, 1]).toContain(failed.exitCode);
+      },
+    );
   }
 });

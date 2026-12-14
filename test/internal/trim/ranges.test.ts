@@ -688,9 +688,12 @@ describe("the items of ICU's data package", () => {
     expect(classOfIcuItem(name)).toBe(itemClass);
   });
 
-  test.each(["icuver.res", "keyTypeData.res", "timezoneTypes.res", "nfc.nrm", "uts46.nrm", "other/de.res"])("%s has no class", name => {
-    expect(classOfIcuItem(name)).toBeUndefined();
-  });
+  test.each(["icuver.res", "keyTypeData.res", "timezoneTypes.res", "nfc.nrm", "uts46.nrm", "other/de.res"])(
+    "%s has no class",
+    name => {
+      expect(classOfIcuItem(name)).toBeUndefined();
+    },
+  );
 
   test("the names above cover exactly the item classes", () => {
     expect(new Set(classified.map(([, itemClass]) => itemClass))).toEqual(new Set(icuItemClasses));

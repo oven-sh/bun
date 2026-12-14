@@ -390,7 +390,9 @@ impl Finder<'_, '_> {
                 first = kept;
             } else if let Ok(index) = values.binary_search_by_key(&first, |it| it.0) {
                 return Some(values[index].1);
-            } else if matches!(hir[first].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
+            } else if (matches!(hir[first].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
+                || (matches!(hir[first].kind, ExprKind::Call(_))
+                    && self.decisions.is_constant_in_bun_run(hir, first)))
                 && let Some(printed) = self.print(self.decisions.decision(first))
             {
                 return printed

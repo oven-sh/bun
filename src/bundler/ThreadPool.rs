@@ -81,9 +81,9 @@ impl ThreadPool {
     /// resolve without a separate module path.
     pub type Worker = Worker;
 
-    pub(crate) fn init(worker_pool: Option<NonNull<ThreadPoolLib::ThreadPool>>) -> ThreadPool {
+    pub(crate) fn init(worker_pool: Option<&ThreadPoolLib::ThreadPool>) -> ThreadPool {
         let worker_pool = match worker_pool {
-            Some(lent) => WorkerPool::Lent(BackRef::from(lent)),
+            Some(lent) => WorkerPool::Lent(BackRef::new(lent)),
             None => {
                 let cpu_count = bun_core::get_thread_count();
                 bun_core::scoped_log!(ThreadPool, "{} workers", cpu_count);

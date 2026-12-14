@@ -601,7 +601,7 @@ fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written:
     }
 }
 
-const BYTES_PARSED_IN_A_ROUND: usize = 1 << 20;
+const BYTES_PARSED_IN_THE_FIRST_ROUND: usize = 1 << 20;
 
 fn find_importers_below_roots(
     imports: &[Vec<(usize, bool)>],
@@ -794,6 +794,7 @@ fn find_importers_outside_run_in_rounds(
     let atoms = InternerPerThread::new_in(&sessions_of_atoms);
     let mut is_importer = vec![false; unread.len()];
     let mut asked_count = 0;
+    let mut bytes_per_round = BYTES_PARSED_IN_THE_FIRST_ROUND;
     let mut asked = asked_first.to_vec();
     while !asked.is_empty() {
         asked_count += asked.len();
@@ -832,11 +833,14 @@ fn find_importers_outside_run_in_rounds(
             by_size.shared_sort_unstable();
             let mut total = 0;
             let first = by_size.into_iter().take_while(|&(bytes, _)| {
-                let fits = total == 0 || total + bytes <= BYTES_PARSED_IN_A_ROUND;
+                let fits = total == 0 || total + bytes <= bytes_per_round;
                 total += bytes;
                 fits
             });
             let chosen: FxHashSet<usize> = first.map(|(_, place)| place).collect();
+            if total > bytes_per_round / 2 {
+                bytes_per_round = bytes_per_round.saturating_mul(2);
+            }
             let left = round.iter().filter(|&place| !chosen.contains(place));
             graph.unexplored.extend(left);
             round.retain(|place| chosen.contains(place));

@@ -890,7 +890,7 @@ fn write_vitest_placeholder(global: &JSGlobalObject, specifier: u8, value: JSVal
             title.push(b'n');
             return Ok(());
         }
-        b's' if value.is_number() && value.as_number() == 0.0 && value.as_number().is_sign_negative() => {
+        b's' if value.get_number().is_some_and(|n| n == 0.0 && n.is_sign_negative()) => {
             title.extend_from_slice(b"-0");
             return Ok(());
         }
@@ -1031,7 +1031,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
     let count = strings::count_char(&template, b'%');
 
     // As in Vitest, the n-th `%f` gets the n-th item's `-0` sign, even if another placeholder consumes that item.
-    let is_negative_zero = |item: &JSValue| item.is_number() && item.as_number() == 0.0 && item.as_number().is_sign_negative();
+    let is_negative_zero = |item: &JSValue| item.get_number().is_some_and(|n| n == 0.0 && n.is_sign_negative());
     if items.iter().any(is_negative_zero) && strings::contains(&template, b"%f") {
         let mut signed = Vec::with_capacity(template.len() + items.len());
         let mut rest = &template[..];

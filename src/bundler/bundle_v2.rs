@@ -5027,6 +5027,15 @@ pub mod bv2_impl {
                                     continue;
                                 }
                                 if ast.parts[record.source_index.get() as usize].len() == 0 {
+                                    // The record can still hold the specifier as written, and without
+                                    // an index the dev server finds the stylesheet by this path.
+                                    let path = sources[record.source_index.get() as usize].path;
+                                    if path.is_file() && path.text != record.path.text {
+                                        record.path = path;
+                                        record.flags.insert(
+                                            bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET,
+                                        );
+                                    }
                                     record.source_index = Index::INVALID;
                                     // The importer isn't bundled again when the stylesheet is fixed, so its
                                     // output must treat this import the same as a stylesheet that didn't fail.

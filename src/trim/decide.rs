@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 
 use bun_removable_features::{EnteredFrom, Feature, FeatureSet, TrimFeature};
 
+use bun_options_types::trim::TrimRequest;
+
 use crate::model::{
     Decision, EdgeStrength, FeatureEdges, OptionRequirement, RetainReason, Retained, TrimInput,
     UnseenCodeCause, UsedFeatures,
@@ -115,14 +117,15 @@ impl RetainedFeatures {
 pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     let request = input.request;
     let requirements = collect_requirements(input.settings);
+    let removed = features_that_request_removes(request);
     let mut retained = compute_seed(input, &requirements, edges);
     retain_what_allowed_builtins_need(&mut retained, edges);
     if !request.removes_unused {
         retain_all_a_program_can_enter(&mut retained, input);
     }
-    close(&mut retained, edges);
-    retain_what_its_executables_enter(&mut retained);
-    close(&mut retained, edges);
+    close(&mut retained, edges, &removed);
+    retain_what_its_executables_enter(&mut retained, &removed);
+    close(&mut retained, edges, &removed);
 
     let mut unretained = FeatureSet::EMPTY;
     if request.removes_unused || input.is_program_compiled() {
@@ -152,6 +155,14 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
         retained: collect_retained(&present, retained.reasons),
         requirements,
     }
+}
+
+fn features_that_request_removes(request: &TrimRequest) -> FeatureSet {
+    let mut removed = FeatureSet::from_features(&request.remove_internal);
+    for name in &request.remove {
+        removed.union_with(&name.features());
+    }
+    removed
 }
 
 fn compute_seed(
@@ -238,8 +249,8 @@ fn can_enter_test_runner(used: &UsedFeatures) -> bool {
         || used.can_start_worker_from_unseen_code()
 }
 
-fn retain_what_its_executables_enter(retained: &mut RetainedFeatures) {
-    if retained.set.contains(Feature::AotCompiler) {
+fn retain_what_its_executables_enter(retained: &mut RetainedFeatures, removed: &FeatureSet) {
+    if retained.set.contains(Feature::AotCompiler) && !removed.contains(Feature::AotCompiler) {
         let reason = RetainReason::NeededBy {
             feature: Feature::AotCompiler,
             strength: EdgeStrength::RecoverableGuard,
@@ -333,9 +344,13 @@ fn language_features() -> FeatureSet {
     features
 }
 
-fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges) {
+// A feature that is removed by request needs nothing: its code is gone.
+fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges, removed: &FeatureSet) {
     let mut worklist: VecDeque<Feature> = retained.set.iter().collect();
     while let Some(feature) = worklist.pop_front() {
+        if removed.contains(feature) {
+            continue;
+        }
         for edge in edges.leaving(feature) {
             if !edge.is_followed && edge.to != RETAINED_BY_EVERY_EDGE {
                 continue;
@@ -382,7 +397,6 @@ fn collect_retained(present: &FeatureSet, mut reasons: Vec<Retained>) -> Vec<Ret
 
 #[cfg(test)]
 mod tests {
-    use bun_options_types::trim::TrimRequest;
     use bun_removable_features::{Removal, RuntimeRequirement, features_running_uncompiled_code};
 
     use super::*;
@@ -1146,6 +1160,34 @@ mod tests {
         let by_name = decide_request(&used, &request);
         assert_eq!(by_name.unretained, by_use.unretained);
         assert!(by_name.unused.contains(Feature::Sql));
+    }
+
+    #[test]
+    fn removed_feature_keeps_nothing() {
+        let requirements = references(&[(Feature::Sql, Feature::Glob)]);
+        let used = using(&[Feature::Sql]);
+        let without_sql = [
+            TrimRequest {
+                remove_internal: vec![Feature::Sql],
+                ..removing_unused()
+            },
+            TrimRequest {
+                remove: vec![TrimFeature::Sql],
+                ..removing_unused()
+            },
+        ];
+        for request in without_sql {
+            let decision = decide_with_edges(&used, &request, &requirements);
+            assert!(decision.unused.contains(Feature::Sql));
+            assert_eq!(decision.removal_of(Feature::Glob), Removal::Unused);
+        }
+        let used = using(&[Feature::Sql, Feature::Glob]);
+        let request = TrimRequest {
+            remove_internal: vec![Feature::Sql],
+            ..removing_unused()
+        };
+        let decision = decide_with_edges(&used, &request, &requirements);
+        assert_eq!(decision.removal_of(Feature::Glob), Removal::Present);
     }
 
     #[test]

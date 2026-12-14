@@ -578,17 +578,21 @@ fn decode_removed_ranges(section: &[u8], count: usize) -> Vec<RemovedRange> {
         .collect()
 }
 
-fn close_over_followed_edges(table: &ToyTable, seed: FeatureSet) -> FeatureSet {
+fn close_over_followed_edges(
+    table: &ToyTable,
+    seed: FeatureSet,
+    removed: &[Feature],
+) -> FeatureSet {
     let mut retained = seed;
     loop {
         let previous = retained;
         for (from, to, _, is_followed) in &table.edges {
-            if *is_followed && retained.contains(*from) {
+            if *is_followed && retained.contains(*from) && !removed.contains(from) {
                 retained.insert(*to);
             }
         }
         for (feature, needed) in bun_trim::NEEDED_ALONG_WITH {
-            if retained.contains(feature) {
+            if retained.contains(feature) && !removed.contains(&feature) {
                 retained.insert(needed);
             }
         }
@@ -702,10 +706,11 @@ fn check_plan(
         }
         seed.union_with(&entered_by_programs);
     }
-    let mut retained = close_over_followed_edges(table, seed);
-    if retained.contains(Feature::AotCompiler) {
+    let removed = &request.remove_internal[..];
+    let mut retained = close_over_followed_edges(table, seed, removed);
+    if retained.contains(Feature::AotCompiler) && !removed.contains(&Feature::AotCompiler) {
         retained.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
-        retained = close_over_followed_edges(table, retained);
+        retained = close_over_followed_edges(table, retained, removed);
     }
     for feature in Feature::ALL.iter().copied() {
         let is_forced = request.remove_internal.contains(&feature);

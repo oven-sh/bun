@@ -1,3 +1,5 @@
+%AbstractModuleSource% : length/? name/? prototype/-
+%AbstractModuleSource%.prototype : @@toStringTag/ac constructor/wc
 %ArrayIterator%.prototype : @@toStringTag/c next/wc
 %AsyncFromSyncIterator%.prototype : next/wc return/wc throw/wc
 %AsyncFunction%.prototype : @@toStringTag/c constructor/c

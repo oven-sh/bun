@@ -505,10 +505,10 @@ describe.concurrent("import source", () => {
   test("import.source() of a module that is not WebAssembly rejects and does not evaluate it", async () => {
     const { stdout, stderr, exitCode } = await run({
       "main.js": `
-        import path from "node:path";
         for (const specifier of ["./dep.js", "./dep.cjs", "./data.json", "node:fs", "bun", "bun:sqlite"]) {
           const error = await import.source(specifier).catch(error => error);
-          const message = error.message.replace(import.meta.dir + path.sep, "<dir>/");
+          // As in Node.js, a file is named by its URL.
+          const message = error.message.replace(new URL("./", import.meta.url).href, "file://<dir>/");
           console.log(specifier, "->", error instanceof SyntaxError, error.code, message);
         }
         console.log("evaluated:", globalThis.esm ?? 0, globalThis.cjs ?? 0);
@@ -525,9 +525,9 @@ describe.concurrent("import source", () => {
     const message = (key: string) => `Source phase import object is not defined for module '${key}'`;
     expect(stderr).toBe("");
     expect(stdout.split("\n").filter(Boolean)).toEqual([
-      `./dep.js -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("<dir>/dep.js")}`,
-      `./dep.cjs -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("<dir>/dep.cjs")}`,
-      `./data.json -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("<dir>/data.json")}`,
+      `./dep.js -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("file://<dir>/dep.js")}`,
+      `./dep.cjs -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("file://<dir>/dep.cjs")}`,
+      `./data.json -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("file://<dir>/data.json")}`,
       `node:fs -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("node:fs")}`,
       `bun -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("bun")}`,
       `bun:sqlite -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("bun:sqlite")}`,
@@ -538,43 +538,400 @@ describe.concurrent("import source", () => {
   });
 
   test.each([
-    ["./dep.js", "dep.js'"],
-    ["./dep.cjs", "dep.cjs'"],
-    ["./data.json", "data.json'"],
-    ["node:fs", "module 'node:fs'"],
-    ["bun", "module 'bun'"],
-    ["bun:sqlite", "module 'bun:sqlite'"],
-  ])("a static source import of %j fails before the importing module runs", async (specifier, key) => {
+    ["./dep.js", /for module 'file:\/\/\S*\/dep\.js'/],
+    ["./dep.cjs", /for module 'file:\/\/\S*\/dep\.cjs'/],
+    ["./data.json", /for module 'file:\/\/\S*\/data\.json'/],
+    ["node:fs", /for module 'node:fs'/],
+    ["bun", /for module 'bun'/],
+    ["bun:sqlite", /for module 'bun:sqlite'/],
+  ])("a static source import of %j fails before any module of the graph runs", async (specifier, module) => {
     const { stdout, stderr, exitCode } = await run({
       "main.js": `
         console.log("main evaluated");
+        import "./sibling.js";
         import source mod from ${JSON.stringify(specifier)};
       `,
+      "sibling.js": `console.log("sibling evaluated");`,
       "dep.js": `console.log("dep evaluated");`,
       "dep.cjs": `console.log("dep evaluated");`,
       "data.json": `{}`,
     });
     expect(stderr).toContain("SyntaxError: Source phase import object is not defined for module '");
-    expect(stderr).toContain(key);
+    expect(stderr).toMatch(module);
     expect(stderr).toContain('code: "ERR_SOURCE_PHASE_NOT_DEFINED"');
     expect(stdout).toBe("");
     expect(exitCode).toBe(1);
+  });
+
+  // A module without a module source is not made for a source import, so nothing of it stays for the next request.
+  describe.each([
+    ["import.source()", `import.source("./dep.cjs")`],
+    ["a static source import", `import("./source.mjs")`],
+  ])("after %s of a CommonJS module has failed", (_, sourceImport) => {
+    test.each([
+      ["import()", `(await import("./dep.cjs")).default`],
+      ["a static import", `(await import("./static.mjs")).default`],
+      ["require()", `require("./dep.cjs")`],
+    ])("%s runs the module once and gives its exports", async (_, next) => {
+      const { stdout, stderr, exitCode } = await run({
+        "main.js": `
+          const failed = await ${sourceImport}.then(() => "resolved", error => error.name + " " + error.code);
+          console.log("source:", failed, "ran:", globalThis.ran ?? 0);
+          console.log("next:", JSON.stringify(${next}), "ran:", globalThis.ran);
+          const ns = await import("./dep.cjs");
+          console.log("then:", JSON.stringify(ns.default), Object.keys(ns).join(), JSON.stringify(require("./dep.cjs")));
+          console.log("ran:", globalThis.ran);
+        `,
+        "source.mjs": `import source mod from "./dep.cjs";`,
+        "static.mjs": `export { default } from "./dep.cjs";`,
+        "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+      });
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual([
+        "source: SyntaxError ERR_SOURCE_PHASE_NOT_DEFINED ran: 0",
+        'next: {"a":1} ran: 1',
+        'then: {"a":1} a,default {"a":1}',
+        "ran: 1",
+      ]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test("every source import of a CommonJS module fails with an error of its own", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        const errors = [];
+        for (const attempt of [
+          () => import.source("./dep.cjs"),
+          () => import("./first.mjs"),
+          () => import("./second.mjs"),
+          () => import.source("./dep.cjs"),
+        ]) {
+          errors.push(await attempt().then(() => null, error => error));
+        }
+        for (const error of errors) console.log(error.name, error.code);
+        console.log("distinct:", new Set(errors).size, "ran:", globalThis.ran ?? 0);
+      `,
+      "first.mjs": `import source mod from "./dep.cjs";`,
+      "second.mjs": `import source mod from "./dep.cjs";`,
+      "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      ...Array(4).fill("SyntaxError ERR_SOURCE_PHASE_NOT_DEFINED"),
+      "distinct: 4 ran: 0",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a module can be evicted and required again after its source import has failed", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        for (const name of ["dep.cjs", "data.json"]) {
+          const file = require.resolve("./" + name);
+          const failed = await import.source(file).then(() => "resolved", error => error.code);
+          delete require.cache[file];
+          Bun.gc(true);
+          console.log(name, failed, JSON.stringify(require(file)), JSON.stringify((await import(file)).default));
+        }
+        console.log("ran:", globalThis.ran);
+      `,
+      "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+      "data.json": `{ "b": 2 }`,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      'dep.cjs ERR_SOURCE_PHASE_NOT_DEFINED {"a":1} {"a":1}',
+      'data.json ERR_SOURCE_PHASE_NOT_DEFINED {"b":2} {"b":2}',
+      "ran: 1",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a graph that fails to load after a failed source import does not leave the module without exports", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        const file = require.resolve("./dep.cjs");
+        console.log("source:", await import.source(file).then(() => "resolved", error => error.code));
+        console.log("graph:", await import("./graph.mjs").then(() => "resolved", error => error.name));
+        delete require.cache[file];
+        const ns = await import(file);
+        console.log("import():", JSON.stringify(ns.default), Object.keys(ns).join(), "ran:", globalThis.ran > 0);
+      `,
+      "graph.mjs": `
+        import "./dep.cjs";
+        import "./missing.mjs";
+      `,
+      "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "source: ERR_SOURCE_PHASE_NOT_DEFINED",
+      "graph: ResolveMessage",
+      'import(): {"a":1} a,default ran: true',
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a graph that evicts a module while it loads finds no record that a failed source import left", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        console.log("source:", await import.source("./data.json").then(() => "resolved", error => error.code));
+        console.log("graph:", await import("./graph.mjs").then(ns => JSON.stringify(ns.default), error => error.code));
+        console.log("data:", JSON.stringify((await import("./data.json")).default));
+      `,
+      "graph.mjs": `
+        import source mod from "./data.json";
+        import data from "./data.json";
+        import "./evict.cjs";
+        export default data;
+      `,
+      "evict.cjs": `
+        delete require.cache[require.resolve("./data.json")];
+        Bun.gc(true);
+        let garbage = [];
+        for (let i = 0; i < 100000; i++) garbage.push({ i, text: "x" + i });
+        garbage = null;
+        Bun.gc(true);
+      `,
+      "data.json": `{ "b": 2 }`,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "source: ERR_SOURCE_PHASE_NOT_DEFINED",
+      "graph: ERR_SOURCE_PHASE_NOT_DEFINED",
+      'data: {"b":2}',
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("mock.module() replaces a module after its source import has failed", async () => {
+    const { stderr, exitCode } = await run(
+      {
+        "mock.test.js": `
+          import { expect, mock, test } from "bun:test";
+          import path from "node:path";
+          test.each(["dep.cjs", "data.json"])("the mock of %s is what import() and require() give", async name => {
+            const file = path.join(import.meta.dir, name);
+            const error = await import.source(file).catch(error => error);
+            expect(error.code).toBe("ERR_SOURCE_PHASE_NOT_DEFINED");
+            mock.module(file, () => ({ default: "mocked" }));
+            const ns = await import(file);
+            expect({ keys: Object.keys(ns), default: ns.default }).toEqual({ keys: ["default"], default: "mocked" });
+            expect(require(file).default).toBe("mocked");
+            expect(globalThis.ran).toBeUndefined();
+          });
+          test("the mock of a builtin module is what import() gives", async () => {
+            const error = await import.source("node:os").catch(error => error);
+            expect(error.code).toBe("ERR_SOURCE_PHASE_NOT_DEFINED");
+            mock.module("node:os", () => ({ default: "mocked", platform: () => "mocked platform" }));
+            expect((await import("node:os")).platform()).toBe("mocked platform");
+          });
+        `,
+        "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+        "data.json": `{ "b": 2 }`,
+      },
+      "mock.test.js",
+      ["test"],
+    );
+    expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["source phase first", `import source mod from "./dep.cjs";\nimport dep from "./dep.cjs";`],
+    ["evaluation phase first", `import dep from "./dep.cjs";\nimport source mod from "./dep.cjs";`],
+  ])("a CommonJS module imported at both phases by one module runs once (%s)", async (_, imports) => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        const failed = await import("./both.mjs").then(() => "resolved", error => error.name + " " + error.code);
+        console.log("both:", failed, "ran:", globalThis.ran);
+        const ns = await import("./dep.cjs");
+        console.log("import():", JSON.stringify(ns.default), Object.keys(ns).join(), "ran:", globalThis.ran);
+      `,
+      "both.mjs": `${imports}\nconsole.log("both evaluated", mod, dep);`,
+      "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "both: SyntaxError ERR_SOURCE_PHASE_NOT_DEFINED ran: 1",
+      'import(): {"a":1} a,default ran: 1',
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["import.source() first", `[import.source(file), import(file)]`, ["rejected", "fulfilled"]],
+    ["import() first", `[import(file), import.source(file)]`, ["fulfilled", "rejected"]],
+  ])("import.source() and import() of a CommonJS module at once run it once (%s)", async (_, requests, statuses) => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        const file = "./dep.cjs";
+        for (const { status, reason, value } of await Promise.allSettled(${requests})) {
+          if (status === "rejected") console.log(status, reason.name, reason.code);
+          else console.log(status, JSON.stringify(value.default), Object.keys(value).join());
+        }
+        console.log("ran:", globalThis.ran);
+      `,
+      "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+    });
+    const lines: Record<string, string> = {
+      rejected: "rejected SyntaxError ERR_SOURCE_PHASE_NOT_DEFINED",
+      fulfilled: 'fulfilled {"a":1} a,default',
+    };
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([...statuses.map(status => lines[status]), "ran: 1"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("require() of an ES module fails on a source import of a CommonJS module that an outer require() has fetched", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.cjs": `
+          let failed;
+          try {
+            require("./graph.mjs");
+            failed = "resolved";
+          } catch (error) {
+            failed = error.code;
+          }
+          console.log("graph:", failed, "required:", globalThis.required, "ran:", globalThis.ran ?? 0);
+          console.log("then:", JSON.stringify(require("./dep.cjs")), "ran:", globalThis.ran);
+        `,
+        // trigger.cjs runs when the load of graph.mjs has fetched dep.cjs and has not made a module of it yet.
+        "graph.mjs": `
+          import "./trigger.cjs";
+          import source mod from "./dep.cjs";
+        `,
+        "trigger.cjs": `
+          try {
+            require("./inner.mjs");
+            globalThis.required = "resolved";
+          } catch (error) {
+            globalThis.required = error.code;
+          }
+        `,
+        "inner.mjs": `import source mod from "./dep.cjs";`,
+        "dep.cjs": `globalThis.ran = (globalThis.ran ?? 0) + 1;\nmodule.exports = { a: 1 };`,
+      },
+      "main.cjs",
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "graph: ERR_SOURCE_PHASE_NOT_DEFINED required: ERR_SOURCE_PHASE_NOT_DEFINED ran: 0",
+      'then: {"a":1} ran: 1',
+    ]);
+    expect(exitCode).toBe(0);
   });
 
   test("a file with invalid bytes rejects with WebAssembly.CompileError on every attempt", async () => {
     const { stdout, stderr, exitCode } = await run({
       "main.js": `
         import path from "node:path";
+        const file = path.join(import.meta.dir, "invalid.wasm");
         for (let attempt = 0; attempt < 2; attempt++) {
           const error = await import.source("./invalid.wasm").catch(error => error);
-          console.log("rejected:", error instanceof WebAssembly.CompileError);
+          // As in Node.js, the message starts with the path of the file.
+          const namesFile = error.message.startsWith(file + ": WebAssembly.Module doesn't parse");
+          console.log("rejected:", error instanceof WebAssembly.CompileError, namesFile);
         }
-        console.log("file:", (await import("./invalid.wasm")).default === path.join(import.meta.dir, "invalid.wasm"));
+        console.log("file:", (await import("./invalid.wasm")).default === file);
       `,
       "invalid.wasm": INVALID_WASM,
     });
     expect(stderr).toBe("");
-    expect(stdout.split("\n").filter(Boolean)).toEqual(["rejected: true", "rejected: true", "file: true"]);
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["rejected: true true", "rejected: true true", "file: true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a CompileError of a static source import names the file", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        console.log("main evaluated");
+        import source mod from "./invalid.wasm?query";
+      `,
+      "invalid.wasm": INVALID_WASM,
+    });
+    expect(stderr).toMatch(/CompileError: .*invalid\.wasm: WebAssembly\.Module doesn't parse/);
+    expect(stdout).toBe("");
+    expect(exitCode).toBe(1);
+  });
+
+  test("a module with a builtin import of the wrong type rejects with a CompileError that names the file", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import path from "node:path";
+        const error = await import.source("./builtin.wasm").catch(error => error);
+        console.log(error instanceof WebAssembly.CompileError, error.message.replace(import.meta.dir + path.sep, "<dir>/"));
+      `,
+      // (module (import "wasm:js-string" "length" (func)))
+      "builtin.wasm": Buffer.from([
+        ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+        ...[0x01, 0x04, 0x01, 0x60, 0x00, 0x00],
+        ...[0x02, 0x19, 0x01, 0x0e, ...Buffer.from("wasm:js-string"), 0x06, ...Buffer.from("length"), 0x00, 0x00],
+      ]),
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "true <dir>/builtin.wasm: builtin import wasm:js-string:length has an unexpected signature",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // As in Node.js, the module loader refuses names that are reserved for it. The constructor takes them.
+  test("a module with a reserved import or export name rejects with WebAssembly.LinkError", async () => {
+    const section = (id: number, ...content: number[]) => [id, content.length, ...content];
+    const name = (text: string) => [text.length, ...Buffer.from(text)];
+    const header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // (type (func (result i32)))
+    const type = section(0x01, 0x01, 0x60, 0x00, 0x01, 0x7f);
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import fs from "node:fs";
+        import path from "node:path";
+        for (const name of ["export.wasm", "import-module.wasm", "import-name.wasm", "string-constant.wasm"]) {
+          const constructed = new WebAssembly.Module(fs.readFileSync(path.join(import.meta.dir, name)));
+          const outcome = await import.source("./" + name).then(
+            mod => "resolved " + (mod instanceof WebAssembly.Module),
+            error => (error instanceof WebAssembly.LinkError) + " " + error.message,
+          );
+          console.log(name, "->", outcome, "| constructor:", constructed instanceof WebAssembly.Module);
+        }
+      `,
+      // (module (func (export "wasm:invalid") (result i32) i32.const 42))
+      "export.wasm": Buffer.from([
+        ...header,
+        ...type,
+        ...section(0x03, 0x01, 0x00),
+        ...section(0x07, 0x01, ...name("wasm:invalid"), 0x00, 0x00),
+        ...section(0x0a, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b),
+      ]),
+      // (module (import "wasm-js:invalid" "test" (func (result i32))))
+      "import-module.wasm": Buffer.from([
+        ...header,
+        ...type,
+        ...section(0x02, 0x01, ...name("wasm-js:invalid"), ...name("test"), 0x00, 0x00),
+      ]),
+      // (module (import "test" "wasm:invalid" (func (result i32))))
+      "import-name.wasm": Buffer.from([
+        ...header,
+        ...type,
+        ...section(0x02, 0x01, ...name("test"), ...name("wasm:invalid"), 0x00, 0x00),
+      ]),
+      // (module (import "wasm:js/string-constants" "wasm:hello" (global externref)))
+      // The compile options of the module loader give the global its name as a string, so the name is not reserved.
+      "string-constant.wasm": Buffer.from([
+        ...header,
+        ...section(0x02, 0x01, ...name("wasm:js/string-constants"), ...name("wasm:hello"), 0x03, 0x6f, 0x00),
+      ]),
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "export.wasm -> true Export name 'wasm:invalid' is reserved | constructor: true",
+      "import-module.wasm -> true Import module 'wasm-js:invalid' is reserved | constructor: true",
+      "import-name.wasm -> true Import name 'wasm:invalid' is reserved | constructor: true",
+      "string-constant.wasm -> resolved true | constructor: true",
+    ]);
     expect(exitCode).toBe(0);
   });
 

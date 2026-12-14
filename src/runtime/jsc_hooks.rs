@@ -4145,6 +4145,7 @@ fn web_assembly_module_source_of_file(
             global: &JSGlobalObject,
             bytes: *const u8,
             length: usize,
+            path: &bun_core::String,
         ) -> JSValue;
     }
 
@@ -4161,9 +4162,14 @@ fn web_assembly_module_source_of_file(
             }
         },
     };
-    // SAFETY: `contents` outlives the call, which keeps no pointer into it.
+    // SAFETY: `contents` and `path` outlive the call, which keeps no pointer into them.
     bun_jsc::call_zero_is_throw(global, || unsafe {
-        Bun__createWebAssemblyModuleFromBytes(global, contents.as_ptr(), contents.len())
+        Bun__createWebAssemblyModuleFromBytes(
+            global,
+            contents.as_ptr(),
+            contents.len(),
+            &bun_core::StringView::from_bytes(path),
+        )
     })
 }
 

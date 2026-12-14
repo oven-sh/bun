@@ -329,7 +329,8 @@ pub fn link_interface(input: TokenStream) -> TokenStream {
     });
 
     quote! {
-        #[repr(u8)]
+        // Word-sized: padding would keep stale stack bytes that the GC reads as a JSCell pointer.
+        #[repr(usize)]
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
         #vis enum #kind { #(#variants),* }
 

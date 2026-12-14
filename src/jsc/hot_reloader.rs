@@ -594,7 +594,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                                 // Every cached-`Entry` rewrite takes
                                                 // the per-entry mutex.
                                                 let _entry_guard = ent.lock();
-                                                ent.set_fd(Fd::INVALID);
+                                                ent.set_fd_locked(Fd::INVALID);
                                                 ent.need_stat.store(
                                                     true,
                                                     core::sync::atomic::Ordering::Release,

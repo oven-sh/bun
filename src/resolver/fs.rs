@@ -3,9 +3,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use bun_alloc::{AllocError, allocators};
-use bun_core::Generation;
 use bun_core::strings;
 use bun_core::vec::{BorrowedBuf, append_with};
+use bun_core::{AtomicFd, Generation};
 use bun_paths::MAX_PATH_BYTES;
 use bun_ptr::Interned;
 use bun_sys::{self, Fd};
@@ -99,7 +99,7 @@ pub trait EntryKindResolver {
         base: &[u8],
         existing_fd: Fd,
         store_fd: bool,
-    ) -> crate::CrateResult<EntryCache>;
+    ) -> crate::CrateResult<EntryStat>;
 }
 
 #[repr(u8)]
@@ -112,17 +112,11 @@ pub enum EntryKind {
     Dangling,
 }
 
-/// What a stat finds out about an entry.
-pub struct EntryCache {
+pub struct EntryStat {
     pub(crate) symlink: Interned,
     pub(crate) fd: Fd,
     pub(crate) kind: EntryKind,
 }
-
-#[cfg(not(windows))]
-type AtomicFd = core::sync::atomic::AtomicI32;
-#[cfg(windows)]
-type AtomicFd = core::sync::atomic::AtomicU64;
 
 pub struct Entry {
     pub dir: &'static [u8],
@@ -132,7 +126,7 @@ pub struct Entry {
     // Necessary because the hash table uses it as a key
     pub(crate) base_lowercase_: strings::StringOrTinyString,
 
-    /// The real path. Its mutex is also the one that every write to the fields below takes.
+    /// The real path. Its mutex also serializes the writes to the fields below.
     symlink: Guarded<Interned>,
     kind: AtomicU8,
     fd: AtomicFd,
@@ -142,7 +136,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Keeps the other writers of this entry out.
     #[inline]
     pub fn lock(&self) -> GuardedLock<'_, Interned, Mutex> {
         self.symlink.lock()
@@ -150,14 +143,13 @@ impl Entry {
 
     #[inline(always)]
     pub fn fd(&self) -> Fd {
-        Fd::from_native(self.fd.load(Ordering::Acquire))
+        Fd::from_native(self.fd.load(Ordering::SeqCst))
     }
 
-    /// With [`Entry::lock`] held.
     #[inline(always)]
-    pub fn set_fd(&self, fd: Fd) {
+    pub fn set_fd_locked(&self, fd: Fd) {
         debug_assert!(self.symlink.is_held_by_current_thread());
-        self.fd.store(fd.0, Ordering::Release);
+        self.fd.store(fd.0, Ordering::SeqCst);
     }
 
     #[inline]
@@ -169,7 +161,7 @@ impl Entry {
     fn cached_kind(&self) -> EntryKind {
         const DIR: u8 = EntryKind::Dir as u8;
         const FILE: u8 = EntryKind::File as u8;
-        match self.kind.load(Ordering::Acquire) {
+        match self.kind.load(Ordering::SeqCst) {
             DIR => EntryKind::Dir,
             FILE => EntryKind::File,
             _ => EntryKind::Dangling,
@@ -258,15 +250,15 @@ impl Entry {
         if !self.need_stat.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let found = fs.resolve_kind(self.dir, self.base(), self.fd(), store_fd);
-        if let Ok(found) = &found {
-            **symlink = found.symlink;
-            self.set_fd(found.fd);
-            self.kind.store(found.kind as u8, Ordering::Release);
+        let result = fs.resolve_kind(self.dir, self.base(), self.fd(), store_fd);
+        if let Ok(stat) = &result {
+            **symlink = stat.symlink;
+            self.set_fd_locked(stat.fd);
+            self.kind.store(stat.kind as u8, Ordering::SeqCst);
         }
-        // Last: a reader that sees `false` goes on to read `kind` without the lock.
+        // Release: a reader that sees `false` reads `kind` without the lock.
         self.need_stat.store(false, Ordering::Release);
-        found.map(drop)
+        result.map(drop)
     }
 }
 

@@ -1726,7 +1726,7 @@ impl<'a> Resolver<'a> {
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
                             let _entry_guard = query.entry().lock();
-                            query.entry().set_fd(file);
+                            query.entry().set_fd_locked(file);
                         }
                         Fs::FileSystem::set_max_fd(file.native());
                     }
@@ -1741,7 +1741,7 @@ impl<'a> Resolver<'a> {
                             let fd = e.fd();
                             if fd.is_valid() {
                                 fd.close();
-                                e.set_fd(FD::INVALID);
+                                e.set_fd_locked(FD::INVALID);
                             }
                         }
                     }
@@ -5721,7 +5721,7 @@ impl<'a> Resolver<'a> {
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
                             let _entry_guard = lookup.entry().lock();
-                            lookup.entry().set_fd(entries_fd);
+                            lookup.entry().set_fd_locked(entries_fd);
                         }
 
                         let mut symlink = lookup.entry().symlink(self.rfs(), self.store_fd);

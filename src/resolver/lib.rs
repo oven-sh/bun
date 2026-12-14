@@ -576,7 +576,7 @@ pub mod fs {
     // Canonical definitions live in `fs.rs` (mounted as `crate::fs_full`).
     // Re-exported here so the public path `bun_resolver::fs::*` is preserved.
     pub use crate::fs_full::{
-        DirEntry, DirEntryIterator, Entry, EntryCache, EntryKind, EntryLookup,
+        DirEntry, DirEntryIterator, Entry, EntryKind, EntryLookup, EntryStat,
         FilenameStoreAppender, dir_entry, join_dir_entry,
     };
 
@@ -997,7 +997,7 @@ pub mod fs {
         }
 
         /// lstat + (if symlink) open + fstat +
-        /// readlink to populate an `EntryCache`. Windows: `GetFileAttributesW` +
+        /// readlink to populate an `EntryStat`. Windows: `GetFileAttributesW` +
         /// (if reparse point) `CreateFileW`-follow + `GetFinalPathNameByHandle`
         /// realpath.
         pub(crate) fn kind(
@@ -1006,11 +1006,11 @@ pub mod fs {
             base: &[u8],
             existing_fd: Fd,
             store_fd: bool,
-        ) -> crate::CrateResult<EntryCache> {
+        ) -> crate::CrateResult<EntryStat> {
             #[cfg(not(windows))]
             use bun_sys::{FileKind, kind_from_mode};
 
-            let mut cache = EntryCache {
+            let mut entry_stat = EntryStat {
                 kind: EntryKind::File,
                 symlink: Interned::EMPTY,
                 fd: Fd::INVALID,
@@ -1033,12 +1033,12 @@ pub mod fs {
                 // do iff created with SYMBOLIC_LINK_FLAG_DIRECTORY; AppExec
                 // links and file symlinks don't), so this is already the
                 // correct `Entry.Kind` without following the chain.
-                cache.kind = match file.kind {
+                entry_stat.kind = match file.kind {
                     bun_sys::ExistsAtType::Directory => EntryKind::Dir,
                     bun_sys::ExistsAtType::File => EntryKind::File,
                 };
                 if !file.is_reparse_point {
-                    return Ok(cache);
+                    return Ok(entry_stat);
                 }
 
                 // For the realpath, open the path and let the kernel follow
@@ -1057,7 +1057,7 @@ pub mod fs {
                 // was permanently misclassified as `.file` — surfacing as
                 // EISDIR at module load time.
                 let Ok(wpath) = bun_sys::long_path(absolute_path_c, bun_sys::Tag::open) else {
-                    return Ok(cache);
+                    return Ok(entry_stat);
                 };
                 let owned = match w::CreateFileW(
                     &wpath,
@@ -1072,16 +1072,16 @@ pub mod fs {
                     Ok(owned) => owned,
                     Err(err) => {
                         if is_dangling_link_error(err.to_e()) {
-                            cache.kind = EntryKind::Dangling;
+                            entry_stat.kind = EntryKind::Dangling;
                         }
                         // anything else keeps the kind from the link's own directory bit
-                        return Ok(cache);
+                        return Ok(entry_stat);
                     }
                 };
                 let handle = owned.as_raw_handle();
 
                 if let Ok(info) = w::GetFileInformationByHandle(handle) {
-                    cache.kind = if info.dwFileAttributes & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    entry_stat.kind = if info.dwFileAttributes & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
                         EntryKind::Dir
                     } else {
                         EntryKind::File
@@ -1090,10 +1090,10 @@ pub mod fs {
 
                 let mut buf2 = bun_paths::path_buffer_pool::get();
                 if let Ok(real) = bun_sys::get_fd_path(Fd::from_system(handle), &mut buf2) {
-                    cache.symlink =
+                    entry_stat.symlink =
                         Interned::from_static(FilenameStore::instance().append_slice(real)?);
                 }
-                return Ok(cache);
+                return Ok(entry_stat);
             }
 
             #[cfg(not(windows))]
@@ -1127,8 +1127,8 @@ pub mod fs {
                         match result {
                             Ok(fd) => opened.insert(bun_sys::CloseOnDrop::new(fd)),
                             Err(err) if is_dangling_link_error(err.get_errno()) => {
-                                cache.kind = EntryKind::Dangling;
-                                return Ok(cache);
+                                entry_stat.kind = EntryKind::Dangling;
+                                return Ok(entry_stat);
                             }
                             Err(err) => return Err(err.into()),
                         }
@@ -1138,7 +1138,7 @@ pub mod fs {
                     let file_stat = file.stat()?;
                     symlink_buf = bun_paths::path_buffer_pool::get();
                     symlink = bun_sys::get_fd_path(file.fd(), &mut symlink_buf)?;
-                    cache.fd = opened
+                    entry_stat.fd = opened
                         .filter(|_| store_fd && !self.need_to_close_files())
                         .map_or(existing_fd, bun_sys::CloseOnDrop::into_raw);
                     file_kind = kind_from_mode(file_stat.st_mode as bun_sys::Mode);
@@ -1146,17 +1146,17 @@ pub mod fs {
 
                 debug_assert!(file_kind != FileKind::SymLink);
 
-                cache.kind = if file_kind == FileKind::Directory {
+                entry_stat.kind = if file_kind == FileKind::Directory {
                     EntryKind::Dir
                 } else {
                     EntryKind::File
                 };
                 if !symlink.is_empty() {
-                    cache.symlink =
+                    entry_stat.symlink =
                         Interned::from_static(FilenameStore::instance().append_slice(symlink)?);
                 }
 
-                Ok(cache)
+                Ok(entry_stat)
             }
         }
     }
@@ -1178,7 +1178,7 @@ pub mod fs {
             base: &[u8],
             existing_fd: bun_sys::Fd,
             store_fd: bool,
-        ) -> crate::CrateResult<EntryCache> {
+        ) -> crate::CrateResult<EntryStat> {
             self.kind(dir, base, existing_fd, store_fd)
         }
     }

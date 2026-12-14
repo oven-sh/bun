@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { run } from "./schedules";
+import { expectCompiledRaceToPrint, run } from "./schedules";
 
 const subclass = "class Bytes extends Uint8Array {}";
 const defineLength = (object: string) => `Object.defineProperty(${object}, "length", { value: 2 })`;
@@ -410,6 +410,40 @@ async function statisticOf(name: string, text: string) {
   expect(compiled).toMatchObject({ exitCode: 0 });
   return Number((compiled.stdout + compiled.stderr).match(new RegExp(`^${name} (\\d+)`, "m"))![1]);
 }
+
+// A read of it in front of the loop is a fault, after which the loop is built only as it is written.
+test.concurrent.each([
+  ["a variable", "held", "held[i & 1] * 2 > 2", "i", "[1, 1], Uint8Array.of(2, 2)"],
+  ["a field", "scanner.text", `this.text[i & 1] === "b"`, "i * weights[i & 1]", `"aa", ["b", "b"]`],
+])(
+  "a loop that indexes %s keeps its typed copy and sees another thread store another kind there",
+  async (_, place, isNew, progress, values) => {
+    const program = (beforeWrite: string) => `
+      const word = new Int32Array(new SharedArrayBuffer(8)), unknown = value => JSON.parse("0", () => value);
+      const values = unknown([${values}]);
+      let held;
+      class Scanner {
+        text = unknown(0);
+        wait(weights) {
+          for (let i = 0; i < 2e9; i++) {
+            if (${isNew}) return "seen";
+            word[i & 1] = ${progress};
+          }
+        }
+      }
+      const scanner = new Scanner();
+      ${place} = values[0];
+      const writer = new Thread(() => {
+        ${beforeWrite}
+        ${place} = values[1];
+      });
+      console.log(scanner.wait(unknown([1, 1])));
+      writer.join();`;
+    await expectCompiledRaceToPrint({ "main.mjs": program("while (Atomics.load(word, 1) < 9000);") }, "seen\n");
+    expect(await statisticOf("WalkLoopsVersioned", program(""))).toBeGreaterThan(0);
+  },
+  120_000,
+);
 
 test.concurrent(
   "Atomics under an index that may be a string are not taken to define the length of a view",

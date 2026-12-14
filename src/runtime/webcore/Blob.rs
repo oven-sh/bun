@@ -176,7 +176,7 @@ pub(crate) trait BlobExt {
     );
     fn get_content_type(&self) -> Option<Utf8Bytes<'_>>;
     fn on_structured_clone_serialize<W: bun_io::Write>(&self, writer: &mut W) -> crate::Result<()>;
-    fn from_url_encoded_form(global_this: &JSGlobalObject, bytes: Vec<u8>) -> Blob
+    fn from_url_encoded_form(bytes: Vec<u8>) -> Blob
     where
         Self: Sized;
     /// Returns the error instead of throwing it if a file-backed entry can't be read.
@@ -270,28 +270,16 @@ pub(crate) trait BlobExt {
     ) -> JsResult<RefPtr<RefCountedBlob>>
     where
         Self: Sized;
-    fn init_with_all_ascii(
-        bytes: Vec<u8>,
-        global_this: &JSGlobalObject,
-        is_all_ascii: bool,
-    ) -> Blob
+    fn init_with_all_ascii(bytes: Vec<u8>, is_all_ascii: bool) -> Blob
     where
         Self: Sized;
-    fn create_with_bytes_and_allocator(
-        bytes: Vec<u8>,
-        global_this: &JSGlobalObject,
-        was_string: bool,
-    ) -> Blob
+    fn create_with_bytes_and_allocator(bytes: Vec<u8>, was_string: bool) -> Blob
     where
         Self: Sized;
-    fn try_create(
-        bytes_: &[u8],
-        global_this: &JSGlobalObject,
-        was_string: bool,
-    ) -> Result<Blob, bun_alloc::AllocError>
+    fn try_create(bytes_: &[u8], was_string: bool) -> Result<Blob, bun_alloc::AllocError>
     where
         Self: Sized;
-    fn create(bytes_: &[u8], global_this: &JSGlobalObject, was_string: bool) -> Blob
+    fn create(bytes_: &[u8], was_string: bool) -> Blob
     where
         Self: Sized;
     /// The Blob's bytes, or `None` for a file- or S3-backed Blob, which has to be read first.
@@ -567,7 +555,7 @@ impl BlobExt for Blob {
         }
         Ok(())
     }
-    fn from_url_encoded_form(global_this: &JSGlobalObject, bytes: Vec<u8>) -> Blob {
+    fn from_url_encoded_form(bytes: Vec<u8>) -> Blob {
         let store = RefPtr::new(Store::new(
             store::Data::Bytes(store::Bytes::init(bytes)),
             bun_http_types::MimeType::Compact::from(
@@ -581,7 +569,7 @@ impl BlobExt for Blob {
         ));
         let content_type = BlobContentType::from_mime(&store.mime_type);
 
-        let blob = Blob::init_with_store(store, global_this);
+        let blob = Blob::init_with_store(store);
         blob.content_type.set(content_type);
         blob.content_type_was_set.set(true);
         blob
@@ -640,7 +628,7 @@ impl BlobExt for Blob {
                 .map(|b| b.into_vec())
                 .unwrap_or_else(|_| bun_core::out_of_memory()),
         );
-        let blob = Blob::init_with_store(store, global_this);
+        let blob = Blob::init_with_store(store);
         const CONTENT_TYPE_PREFIX: &[u8] = b"multipart/form-data; boundary=";
         let mut ct = Vec::with_capacity(CONTENT_TYPE_PREFIX.len() + boundary.len());
         ct.extend_from_slice(CONTENT_TYPE_PREFIX);
@@ -1265,7 +1253,7 @@ impl BlobExt for Blob {
         let global_this = cx.global();
 
         if self.size.get() == 0 {
-            return Ok(Blob::init_empty(global_this).into_js(global_this));
+            return Ok(Blob::default().into_js(global_this));
         }
 
         let size_i64 = i64::try_from(self.size.get()).unwrap_or(i64::MAX);
@@ -1598,7 +1586,7 @@ impl BlobExt for Blob {
         let options = options.to_js();
         let blob: Blob;
         if parts.is_undefined() && options.is_undefined() {
-            blob = Blob::init_empty(global_this);
+            blob = Blob::default();
         } else {
             blob = Blob::get::<false, true>(global_this, parts)?;
 
@@ -1628,11 +1616,7 @@ impl BlobExt for Blob {
         Ok(Blob::new(blob))
     }
 
-    fn init_with_all_ascii(
-        bytes: Vec<u8>,
-        global_this: &JSGlobalObject,
-        is_all_ascii: bool,
-    ) -> Blob {
+    fn init_with_all_ascii(bytes: Vec<u8>, is_all_ascii: bool) -> Blob {
         // avoid allocating a Blob.Store if the buffer is actually empty
         let mut store: Option<RefPtr<Store>> = None;
         let len = bytes.len();
@@ -1644,17 +1628,12 @@ impl BlobExt for Blob {
         let blob = Blob::default();
         blob.size.set(len as SizeType);
         blob.store.set(store);
-        blob.set_global_this(global_this);
         blob.charset
             .set(strings::AsciiStatus::from_bool(Some(is_all_ascii)));
         blob
     }
 
-    fn create_with_bytes_and_allocator(
-        bytes: Vec<u8>,
-        global_this: &JSGlobalObject,
-        was_string: bool,
-    ) -> Blob {
+    fn create_with_bytes_and_allocator(bytes: Vec<u8>, was_string: bool) -> Blob {
         let len = bytes.len();
         let blob = Blob::default();
         blob.size.set(len as SizeType);
@@ -1667,15 +1646,10 @@ impl BlobExt for Blob {
             blob.content_type
                 .set(BlobContentType::from_mime(&bun_http_types::MimeType::TEXT));
         }
-        blob.set_global_this(global_this);
         blob
     }
 
-    fn try_create(
-        bytes_: &[u8],
-        global_this: &JSGlobalObject,
-        was_string: bool,
-    ) -> Result<Blob, bun_alloc::AllocError> {
+    fn try_create(bytes_: &[u8], was_string: bool) -> Result<Blob, bun_alloc::AllocError> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             if memfd::should_use(bytes_) {
@@ -1684,7 +1658,7 @@ impl BlobExt for Blob {
                         store::Data::Bytes(result),
                         bun_http_types::MimeType::NONE,
                     ));
-                    let blob = Blob::init_with_store(store, global_this);
+                    let blob = Blob::init_with_store(store);
                     if was_string && blob.content_type_slice().is_empty() {
                         blob.content_type
                             .set(BlobContentType::from_mime(&bun_http_types::MimeType::TEXT));
@@ -1699,15 +1673,11 @@ impl BlobExt for Blob {
             .try_reserve_exact(bytes_.len())
             .map_err(|_| bun_alloc::AllocError)?;
         bytes.extend_from_slice(bytes_);
-        Ok(Self::create_with_bytes_and_allocator(
-            bytes,
-            global_this,
-            was_string,
-        ))
+        Ok(Self::create_with_bytes_and_allocator(bytes, was_string))
     }
 
-    fn create(bytes_: &[u8], global_this: &JSGlobalObject, was_string: bool) -> Blob {
-        bun_core::handle_oom(Self::try_create(bytes_, global_this, was_string))
+    fn create(bytes_: &[u8], was_string: bool) -> Blob {
+        bun_core::handle_oom(Self::try_create(bytes_, was_string))
     }
     fn in_memory_view(&self) -> Option<&[u8]> {
         if self.needs_to_read_file() || self.is_s3() {
@@ -1972,7 +1942,7 @@ impl BlobExt for Blob {
     ) -> JsResult<Blob> {
         let mut current = arg;
         if current.is_undefined_or_null() {
-            return Ok(Blob::init_empty(global));
+            return Ok(Blob::default());
         }
 
         let mut top_value = current;
@@ -1986,7 +1956,7 @@ impl BlobExt for Blob {
                 might_only_be_one_thing = top_iter.len == 1;
                 if top_iter.len <= 1 {
                     let Some(only) = top_iter.next()? else {
-                        return Ok(Blob::init_empty(global));
+                        return Ok(Blob::default());
                     };
                     top_value = only;
                 }
@@ -2011,14 +1981,13 @@ impl BlobExt for Blob {
                         let str = top_value.to_bun_string(global)?;
                         let bytes = str.to_owned_slice();
                         let ascii = strings::is_all_ascii(&bytes);
-                        return Ok(Blob::init_with_all_ascii(bytes, global, ascii));
+                        return Ok(Blob::init_with_all_ascii(bytes, ascii));
                     }
                 }
 
                 t if t.is_array_buffer_like() => {
                     return Blob::try_create(
                         top_value.as_array_buffer(global).unwrap().byte_slice(),
-                        global,
                         false,
                     )
                     .map_err(Into::into);
@@ -2050,7 +2019,6 @@ impl BlobExt for Blob {
                                     charset: Cell::new(blob.charset.get()),
                                     interface: Cell::new(blob.interface.get()),
                                     body_facts: Cell::new(blob.body_facts.get()),
-                                    global_this: Cell::new(blob.global_this.get()),
                                     last_modified: Cell::new(blob.last_modified.get()),
                                     name: blob.name.clone(),
                                 };
@@ -2069,11 +2037,7 @@ impl BlobExt for Blob {
                         } else {
                             let view = current.to_js_string_view(global)?;
                             if !view.is_empty() {
-                                return Ok(Blob::init_with_all_ascii(
-                                    view.to_owned_slice(),
-                                    global,
-                                    false,
-                                ));
+                                return Ok(Blob::init_with_all_ascii(view.to_owned_slice(), false));
                             }
                         }
                     }
@@ -2268,9 +2232,9 @@ impl BlobExt for Blob {
         joiner.move_to(&mut joined);
 
         if !could_have_non_ascii {
-            return Ok(Blob::init_with_all_ascii(joined, global, true));
+            return Ok(Blob::init_with_all_ascii(joined, true));
         }
-        Ok(Blob::init(joined, global))
+        Ok(Blob::init(joined))
     }
 
     // is_detached: defined once above; duplicate removed to fix E0034.
@@ -2343,7 +2307,6 @@ impl BlobExt for Blob {
                     let path = core::mem::take(p);
                     return Blob::init_with_store(
                         bun_core::handle_oom(Store::init_s3(path, None, credentials)).into(),
-                        global_this,
                     );
                 }
             }
@@ -2375,10 +2338,7 @@ impl BlobExt for Blob {
                 if let Some(file) = bun_standalone_graph::Graph::get_ref()
                     .and_then(|graph| graph.find_data(path_or_fd.path().slice()))
                 {
-                    return named(
-                        crate::api::standalone_graph_jsc::file_blob(file, global_this),
-                        written,
-                    );
+                    return named(crate::api::standalone_graph_jsc::file_blob(file), written);
                 }
 
                 core::mem::replace(path_or_fd, PathOrFileDescriptor::Path(PathLike::default()))
@@ -2387,17 +2347,14 @@ impl BlobExt for Blob {
                 if let Some(tag) = fd.stdio_tag() {
                     let vm = global_this.bun_vm();
                     let store = vm.rare_data().stdio_store(tag).clone();
-                    return Blob::init_with_store(store, global_this);
+                    return Blob::init_with_store(store);
                 }
                 PathOrFileDescriptor::Fd(*fd)
             }
         };
 
         named(
-            Blob::init_with_store(
-                bun_core::handle_oom(Store::init_file(path, None)),
-                global_this,
-            ),
+            Blob::init_with_store(bun_core::handle_oom(Store::init_file(path, None))),
             written,
         )
     }
@@ -2661,7 +2618,7 @@ pub(crate) fn on_structured_clone_deserialize(
             let bytes_len = read_number::<u32>(reader)?;
             let bytes = read_slice(reader, bytes_len as usize)?;
 
-            let mut blob = Blob::init(bytes, global_this);
+            let mut blob = Blob::init(bytes);
 
             'versions: {
                 if version == 1 {
@@ -2729,7 +2686,7 @@ pub(crate) fn on_structured_clone_deserialize(
                 }
             }
         }
-        store::SerializeTag::Empty => Blob::init_empty(global_this),
+        store::SerializeTag::Empty => Blob::default(),
         store::SerializeTag::S3 => return Err(crate::Error::InvalidValue),
     };
 
@@ -3438,7 +3395,7 @@ pub(crate) fn write_file_internal(
                     let empty = PathOrFileDescriptor::Path(PathLike::default());
                     let path = core::mem::replace(path, empty);
                     let store = bun_core::handle_oom(Store::init_file(path, None));
-                    Blob::init_with_store(store, cx.global())
+                    Blob::init_with_store(store)
                 }
                 false => try_find_or_create_file_from_path(path, cx.global())?,
             };
@@ -3614,10 +3571,7 @@ pub(crate) fn write_file_internal(
                         global_this: bun_ptr::BackRef::new(cx.global()),
                         context: cx.context().id(),
                         // Move `destination_blob` by value into the task.
-                        file_blob: core::mem::replace(
-                            &mut destination_blob,
-                            Blob::init_empty(cx.global()),
-                        ),
+                        file_blob: core::mem::take(&mut destination_blob),
                         promise: jsc::JSPromiseStrong::init(cx.global()),
                         mkdirp_if_not_exists: options.mkdirp_if_not_exists.unwrap_or(true),
                     });
@@ -4378,25 +4332,21 @@ pub(crate) extern "C" fn Blob__sharedView(
     BlobBytes::InMemory
 }
 
-fn from_bytes(
-    global_this: &JSGlobalObject,
-    bytes: &[u8],
-) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
+fn from_bytes(bytes: &[u8]) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
     if bytes.is_empty() {
-        return Blob::new(Blob::init_empty(global_this));
+        return Blob::new(Blob::default());
     }
     let store = Store::init(bytes.to_vec());
-    Blob::new(Blob::init_with_store(store, global_this))
+    Blob::new(Blob::init_with_store(store))
 }
 
 /// Same as [`from_bytes`] but stamps content_type with a copy of `mime`.
 // HOST_EXPORT(Blob__fromBytesWithType, c)
 pub(crate) fn from_bytes_with_type(
-    global_this: &JSGlobalObject,
     bytes: &[u8],
     mime: bun_core::CStrRef<'_>,
 ) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
-    let blob = from_bytes(global_this, bytes);
+    let blob = from_bytes(bytes);
     let mime_slice = mime.to_cstr().to_bytes();
     if !mime_slice.is_empty() {
         blob.content_type.set(BlobContentType::owned(mime_slice));
@@ -4412,7 +4362,6 @@ pub(crate) fn from_bytes_with_type(
 /// is transferred to the returned Blob.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
-    global_this: &JSGlobalObject,
     ptr: *mut u8,
     len: usize,
     mime: CStrRef<'_>,
@@ -4422,7 +4371,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
         // Windows Chrome backend never calls this; if it ever does, fall back to copying.
         // SAFETY: forwarded from caller's contract.
         let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
-        return from_bytes_with_type(global_this, bytes, mime);
+        return from_bytes_with_type(bytes, mime);
     }
     #[cfg(unix)]
     {
@@ -4436,7 +4385,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
             store::Data::Bytes(bytes),
             bun_http_types::MimeType::NONE,
         ));
-        let blob = Blob::init_with_store(store, global_this);
+        let blob = Blob::init_with_store(store);
         let mime_slice = mime.to_cstr().to_bytes();
         if !mime_slice.is_empty() {
             blob.content_type.set(BlobContentType::owned(mime_slice));
@@ -4815,11 +4764,7 @@ impl Any {
                 }
                 self.to_uint8_array(cx, Lifetime::Transfer)
             }
-            streams::BufferActionTag::Blob => {
-                let result = self.to_blob(cx.global());
-                result.set_global_this(cx.global());
-                Ok(result.into_js(cx.global()))
-            }
+            streams::BufferActionTag::Blob => Ok(self.to_blob().into_js(cx.global())),
             streams::BufferActionTag::ArrayBuffer => {
                 if matches!(self, Any::Blob(_)) {
                     return self
@@ -4893,21 +4838,21 @@ impl Any {
         }
     }
 
-    pub(crate) fn to_blob(&mut self, global: &JSGlobalObject) -> Blob {
+    pub(crate) fn to_blob(&mut self) -> Blob {
         if self.size() == 0 {
-            return Blob::init_empty(global);
+            return Blob::default();
         }
 
         match self {
             Any::Blob(b) => b.dupe(),
             Any::WTFStringImpl(_) => {
-                let blob = Blob::create(self.slice(), global, true);
+                let blob = Blob::create(self.slice(), true);
                 // `Blob::create(.., true)` copied the bytes, so release the string.
                 self.detach();
                 blob
             }
             Any::InternalBlob(ib) => {
-                let blob = ib.to_blob(global);
+                let blob = ib.to_blob();
                 *self = Any::Blob(Blob::default());
                 blob
             }
@@ -5094,8 +5039,8 @@ impl Internal {
     }
 
     /// Moves the bytes into a `Blob`, which can be shared.
-    pub(crate) fn to_blob(&mut self, global_this: &JSGlobalObject) -> Blob {
-        let blob = Blob::init(self.to_owned_slice(), global_this);
+    pub(crate) fn to_blob(&mut self) -> Blob {
+        let blob = Blob::init(self.to_owned_slice());
         blob.body_facts.set(self.facts);
         blob
     }

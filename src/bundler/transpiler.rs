@@ -2267,10 +2267,9 @@ impl<'a> Transpiler<'a> {
             return Ok(None);
         };
         let file_path_text: &'static [u8] = crate::linker::dupe(file_path_ref.text);
-        let file_path_ext: &'static [u8] = crate::linker::dupe(file_path_ref.name().ext);
 
         // Step 1. Parse & scan
-        let loader = self.options.loader(file_path_ext);
+        let loader = self.options.loader(file_path_ref.name().ext);
 
         let mut file_path = Fs::Path::init(file_path_text);
 
@@ -2436,15 +2435,38 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Wasm
             | options::Loader::File
             | options::Loader::Napi => {
-                output_file.value = self.build_copied_file_output(file_path_text, file_path_ext)?;
+                let bytes = match bun_sys::File::read_from(FD::cwd(), file_path_text) {
+                    Ok(bytes) => bytes.into_boxed_slice(),
+                    Err(err) => {
+                        self.log_could_not_read(file_path.pretty, err.name());
+                        return Ok(None);
+                    }
+                };
+                output_file.output_kind = options::OutputKind::Asset;
+                output_file.size = bytes.len();
+                output_file.value = crate::output_file::Value::Buffer { bytes };
             }
         }
 
         if let crate::output_file::Value::Buffer { bytes } = &output_file.value {
-            output_file.dest_path = self.transform_only_dest_path(file_path_text, loader, bytes);
+            output_file.dest_path =
+                self.transform_only_dest_path(file_path_text, &output_file, bytes);
         }
 
         Ok(Some(output_file))
+    }
+
+    #[cold]
+    fn log_could_not_read(&self, file_path_pretty: &[u8], error_name: &[u8]) {
+        self.log().add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "Could not read \"{}\": {}",
+                bstr::BStr::new(file_path_pretty),
+                bun_core::coreutils_error_map::Described(error_name),
+            ),
+        );
     }
 
     fn entry_naming_template(&self) -> options::PathTemplate {
@@ -2459,13 +2481,15 @@ impl<'a> Transpiler<'a> {
     fn transform_only_dest_path(
         &self,
         file_path_text: &[u8],
-        loader: options::Loader,
+        file: &options::OutputFile,
         output: &[u8],
     ) -> Box<[u8]> {
         let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, file_path_text);
         let pathname = Fs::PathName::init(&rel_to_root);
 
-        let ext: &[u8] = if loader == options::Loader::Css {
+        let ext: &[u8] = if file.output_kind == options::OutputKind::Asset {
+            pathname.ext_without_leading_dot()
+        } else if file.loader == options::Loader::Css {
             b"css"
         } else {
             b"js"
@@ -2490,6 +2514,9 @@ impl<'a> Transpiler<'a> {
         template
             .print(&mut dest_path, true)
             .expect("write to Vec<u8>");
+        if pathname.ext.is_empty() {
+            dest_path.pop_if(|last| *last == b'.');
+        }
         bun_paths::to_portable_in_place::<u8>(&mut dest_path);
         dest_path.into_boxed_slice()
     }
@@ -2513,15 +2540,7 @@ impl<'a> Transpiler<'a> {
         let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "Could not read \"{}\": {}",
-                        bstr::BStr::new(file_path_pretty),
-                        bun_core::coreutils_error_map::Described(err.name()),
-                    ),
-                );
+                self.log_could_not_read(file_path_pretty, err.name().as_bytes());
                 return None;
             }
         };
@@ -2602,27 +2621,5 @@ impl<'a> Transpiler<'a> {
         Some(crate::output_file::Value::Buffer {
             bytes: result.code.into_boxed_slice(),
         })
-    }
-
-    /// Cold path: `bun build` of a non-JS asset copied verbatim (`.html`,
-    /// `.wasm`, `.node`, sqlite, bunsh, generic `file`). Split out so it
-    /// isn't interleaved (post-LTO) with the hot JS/TS transpile path.
-    #[cold]
-    #[inline(never)]
-    fn build_copied_file_output(
-        &mut self,
-        file_path_text: &'static [u8],
-        file_path_ext: &[u8],
-    ) -> crate::Result<crate::output_file::Value> {
-        let hashed_name =
-            crate::Linker::get_hashed_filename(&bun_paths::fs::Path::init(file_path_text), None)?;
-        let mut pathname = Vec::with_capacity(hashed_name.len() + file_path_ext.len());
-        pathname.extend_from_slice(hashed_name);
-        pathname.extend_from_slice(file_path_ext);
-        Ok(crate::output_file::Value::Copy(
-            crate::output_file::FileOperation {
-                pathname: pathname.into_boxed_slice(),
-            },
-        ))
     }
 }

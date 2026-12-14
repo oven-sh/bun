@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, forEachLine, isLinux, isWindows, normalizeBunSnapshot, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  forEachLine,
+  isLinux,
+  isRoot,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import fs, { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path, { join } from "node:path";
 
@@ -885,6 +895,78 @@ describe.concurrent("--no-bundle with --outdir", () => {
     expect(stdout).toContain("style.css");
     expect(stdout).toContain("theme.css");
     expect(stdout).not.toMatch(/\.css\s+0 /);
+  });
+
+  describe("copies a file that is not code", () => {
+    // A byte order mark, a NUL and a byte that is not UTF-8.
+    const bytes = Buffer.from([0xef, 0xbb, 0xbf, 0x00, 0xff, 0x0d, 0x0a]);
+    const sources = ["LICENSE", "a.png", "nested/b.wasm"];
+
+    test.each([
+      [["a.png", "--outdir=dist"], ["dist/a.png"]],
+      [["LICENSE", "--outdir=dist"], ["dist/LICENSE"]],
+      [["a.png", "--outfile=dist/renamed.bin"], ["dist/renamed.bin"]],
+      [["a.png", "--outdir=dist", "--entry-naming=img/[name].[ext]"], ["dist/img/a.png"]],
+      [
+        ["a.png", "nested/b.wasm", "--outdir=dist"],
+        ["dist/a.png", "dist/nested/b.wasm"],
+      ],
+      [["a.png", "--outdir=."], []],
+    ])("%j", async (args, written) => {
+      using dir = tempDir("no-bundle-copy", Object.fromEntries(sources.map(name => [name, bytes])));
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", ...args],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toMatch(/ 7 bytes +\(asset\)/);
+
+      const files = [...new Bun.Glob("**").scanSync(String(dir))].map(name => name.replaceAll("\\", "/"));
+      expect(files.sort()).toEqual([...sources, ...written].sort());
+      expect(files.map(name => fs.readFileSync(join(String(dir), name)))).toEqual(files.map(() => bytes));
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(isWindows || isRoot)("reports one that cannot be read", async () => {
+      using dir = tempDir("no-bundle-copy-unreadable", { "a.png": bytes });
+      fs.chmodSync(join(String(dir), "a.png"), 0);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.png", "--outdir=dist"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, files: fs.readdirSync(String(dir)), exitCode }).toEqual({
+        stdout: "",
+        stderr: `error: Could not read "a.png": Permission denied (EACCES)\n`,
+        files: ["a.png"],
+        exitCode: 1,
+      });
+    });
+
+    test("to stdout without an output path", async () => {
+      using dir = tempDir("no-bundle-copy-stdout", { "a.png": bytes });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.png"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: Buffer.from(stdout), stderr, files: fs.readdirSync(String(dir)), exitCode }).toEqual({
+        stdout: bytes,
+        stderr: "",
+        files: ["a.png"],
+        exitCode: 0,
+      });
+    });
   });
 
   test.each(["base64", "dataurl"])("the %s loader is an error", async loader => {

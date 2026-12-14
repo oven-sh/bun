@@ -273,7 +273,7 @@ A few operations pause all other threads while they run. That's harmless now and
 
 In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
 
-- `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor, in code that takes any object and any key. With the key and the descriptor written in the call it usually doesn't pause, and that property is slower to access instead.
+- `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor, in code that takes any object and any key. With the key and the descriptor written in the call it usually doesn't pause, and that property is slower to access instead. The same goes for a helper function with the descriptor written in it, if you call it directly with a string literal as the key and it gets only a few kinds of objects.
 - `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
 - Replacing a function that a TypeScript `namespace` exports
 - Defining `length` on a typed array

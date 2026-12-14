@@ -37,9 +37,9 @@ impl ClassSource {
 #[derive(Clone, Copy)]
 enum OwnerShape {
     Class(ClassSource),
-    Function {
-        is_arrow: bool,
-    },
+    Function,
+    /// Has no `prototype`.
+    Arrow,
     /// The `EObject` initializer.
     Object(Expr),
 }
@@ -172,17 +172,9 @@ fn initializer_shape(value: Expr) -> Option<OwnerShape> {
     match value.data {
         ExprData::EObject(_) => Some(OwnerShape::Object(value)),
         ExprData::EClass(class) => Some(OwnerShape::Class(ClassSource::Expr(class))),
-        ExprData::EFunction(_) => Some(OwnerShape::Function { is_arrow: false }),
-        ExprData::EArrow(_) => Some(OwnerShape::Function { is_arrow: true }),
+        ExprData::EFunction(_) => Some(OwnerShape::Function),
+        ExprData::EArrow(_) => Some(OwnerShape::Arrow),
         _ => None,
-    }
-}
-
-fn function_owns_path(is_arrow: bool, keys: &[&[u8]]) -> bool {
-    match keys {
-        [_] => true,
-        [b"prototype", _] => !is_arrow,
-        _ => false,
     }
 }
 
@@ -333,8 +325,7 @@ impl<'a> Claim<'_, 'a> {
         match &stmt.data {
             StmtData::SFunction(func) => {
                 let name = func.func.name?;
-                (self.follow(name.ref_) == owner)
-                    .then_some(OwnerShape::Function { is_arrow: false })
+                (self.follow(name.ref_) == owner).then_some(OwnerShape::Function)
             }
             StmtData::SClass(class) => {
                 let name = class.class.class_name?;
@@ -364,7 +355,8 @@ impl<'a> Claim<'_, 'a> {
     /// The write reaches only objects the owner created and runs no accessor.
     fn chain_is_owned(&mut self, shape: OwnerShape, keys: &[&[u8]]) -> bool {
         match shape {
-            OwnerShape::Function { is_arrow } => function_owns_path(is_arrow, keys),
+            OwnerShape::Function => matches!(keys, [_] | [b"prototype", _]),
+            OwnerShape::Arrow => matches!(keys, [_]),
             OwnerShape::Class(source) => class_member_name(keys)
                 .is_some_and(|name| self.class_chain_declares_no_accessor(source, name)),
             OwnerShape::Object(object) => object_literal_owns_path(object, keys, self.arena),
@@ -508,9 +500,51 @@ impl<'a> Claim<'_, 'a> {
     }
 }
 
+/// The owner and the keys of `X.a.b`, if `X` is a binding that can own the write.
+fn owned_path<'a>(
+    symbols: &[js_ast::Symbol],
+    exports_ref: Ref,
+    module_ref: Ref,
+    target: Expr,
+    arena: &'a Bump,
+) -> Option<(Ref, &'a [&'a [u8]])> {
+    let root = chain_root(target)?;
+    let owner = js_ast::symbol::follow_symbols(symbols, root.ref_);
+    if owner == exports_ref
+        || owner == module_ref
+        || !can_own(&symbols[owner.inner_index() as usize])
+    {
+        return None;
+    }
+    Some((owner, member_chain_keys(target, arena)?))
+}
+
 /// Each claimed part becomes removable, and live with the part that declares its owner.
-fn register_claims(parts: &mut [js_ast::Part], source_index: js_ast::Index, claimed: &[Claimed]) {
-    for claim in claimed {
+fn claim<'a>(
+    symbols: &[js_ast::Symbol],
+    parts: &mut [js_ast::Part],
+    top_level_symbols_to_parts: &TopLevelSymbolToParts,
+    candidates: &[Candidate<'a>],
+    arena: &'a Bump,
+    stack_check: bun_core::StackCheck,
+    source_index: js_ast::Index,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let claimed = Claim {
+        symbols,
+        parts,
+        top_level_symbols_to_parts,
+        candidates,
+        arena,
+        stack_check,
+        owners: HashMap::new(),
+        parents: HashMap::new(),
+        parent_uses: None,
+    }
+    .run();
+    for claim in &claimed {
         parts[claim.part_index as usize].can_be_removed_if_unused = true;
         parts[claim.declaring_part as usize]
             .dependencies
@@ -541,12 +575,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut found: Option<Candidate<'a>> = None;
         for stmt in stmts {
             if let Some(bin) = member_assignment_stmt(stmt)
-                && let Some(candidate) = self.member_assignment(&bin, part_index)
+                && let Some((owner, keys)) = owned_path(
+                    &self.symbols,
+                    self.exports_ref,
+                    self.module_ref,
+                    bin.left,
+                    self.arena,
+                )
+                && self.expr_can_be_removed_if_unused_without_dce_check(&bin.right)
             {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(candidate);
+                found = Some(Candidate {
+                    part_index,
+                    owner,
+                    keys,
+                });
                 continue;
             }
             if !self.stmts_can_be_removed_if_unused_without_dce_check(core::slice::from_ref(stmt)) {
@@ -563,42 +608,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         top_level_symbols_to_parts: &TopLevelSymbolToParts,
         candidates: &[Candidate<'a>],
     ) {
-        if candidates.is_empty() {
-            return;
-        }
-        let claimed = Claim {
-            symbols: &self.symbols,
+        claim(
+            &self.symbols,
             parts,
             top_level_symbols_to_parts,
             candidates,
-            arena: self.arena,
-            stack_check: self.stack_check,
-            owners: HashMap::new(),
-            parents: HashMap::new(),
-            parent_uses: None,
-        }
-        .run();
-        register_claims(parts, self.source.index, &claimed);
-    }
-
-    /// `X.a.b = v` with a side-effect-free `v`, rooted at a binding that can own it.
-    fn member_assignment(&mut self, bin: &E::Binary, part_index: u32) -> Option<Candidate<'a>> {
-        let root = chain_root(bin.left)?;
-        let owner = js_ast::symbol::follow_symbols(&self.symbols, root.ref_);
-        if owner == self.exports_ref
-            || owner == self.module_ref
-            || !can_own(&self.symbols[owner.inner_index() as usize])
-        {
-            return None;
-        }
-        let keys = member_chain_keys(bin.left, self.arena)?;
-        if !self.expr_can_be_removed_if_unused_without_dce_check(&bin.right) {
-            return None;
-        }
-        Some(Candidate {
-            part_index,
-            owner,
-            keys,
-        })
+            self.arena,
+            self.stack_check,
+            self.source.index,
+        );
     }
 }

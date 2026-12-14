@@ -5054,6 +5054,15 @@ extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
         word = 0;
 }
 
+// For a frame that stays live over many collections: Bun__zeroStackBelow() runs below it, too late for its slots.
+// `bun test` starts up in 23 KB of stack in a release build with ASAN.
+extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackOfStartup()
+{
+    volatile uintptr_t words[64 * KB / sizeof(uintptr_t)];
+    for (auto& word : words)
+        word = 0;
+}
+
 // Its frame has to lie on what VM::run_gc() zeroed.
 NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {

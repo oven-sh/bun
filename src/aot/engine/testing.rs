@@ -6,9 +6,9 @@ use super::{
     AccessCountRecord, AccessRecord, AllocationRemarkRecord, BuiltinUseRecord, BunAOTBytes,
     EngineResult, FeatureUseRecord, FormBytesRecord, FunctionNameRecord, InlinedStringRecord,
     InternalErrorRecord, LayoutNameRecord, LocaleUseRecord, MissingFunctionRecord,
-    MissingModuleRecord, ModuleBytesRecord, ObfuscatedSiteRecord, ResultRecord, TypeOriginRecord,
-    TypeTestRecord, UnseenCodeRecord, UserDiagnosticRecord, WorkerEntryRecord, WorkerStartRecord,
-    WorkerURLStartRecord,
+    MissingModuleRecord, ModuleBytesRecord, ObfuscatedSiteRecord, OwnedBunAOTResult, ResultRecord,
+    TypeOriginRecord, TypeTestRecord, UnseenCodeRecord, UserDiagnosticRecord, WorkerEntryRecord,
+    WorkerStartRecord, WorkerURLStartRecord,
 };
 use crate::ir::generated::StatisticId;
 
@@ -65,7 +65,7 @@ impl Sections {
 
 pub(super) fn with_result<R>(sections: &Sections, then: impl FnOnce(&EngineResult) -> R) -> R {
     let result = ManuallyDrop::new(EngineResult {
-        result: NonNull::dangling(),
+        _result: OwnedBunAOTResult(NonNull::dangling()),
         sections: sections.as_bytes(),
     });
     then(&result)
@@ -79,7 +79,7 @@ pub(super) fn with_result_to_write<R>(
     let image = Section::Image as usize;
     bytes[image].ptr = sections.words[image].as_mut_ptr().cast::<u8>();
     let mut result = ManuallyDrop::new(EngineResult {
-        result: NonNull::dangling(),
+        _result: OwnedBunAOTResult(NonNull::dangling()),
         sections: bytes,
     });
     then(&mut result)

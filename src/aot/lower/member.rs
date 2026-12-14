@@ -2,6 +2,7 @@ mod key;
 mod reference;
 
 use bun_sema::atom::{Atom, known};
+use bun_sema::bind::Binding;
 use bun_sema::check::aot::ShapeKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
@@ -11,6 +12,7 @@ use bun_sema::program::Sym;
 
 use super::{FunctionLowering, parameters};
 use crate::builtins::id::BuiltinId;
+use crate::builtins::table;
 use crate::diagnostic_codes::Code;
 use crate::ir::generated::{BlockFrequency, ECMAMode, ModuleKind};
 use crate::ir::{BlockId, FunctionKey, PropertyKeyId, StringId, TypeTable, ValueId, VariableKey};
@@ -374,7 +376,19 @@ pub(in crate::lower) fn lower_member(
     }
     let base = lowering.lower_member_base(access, object, exit);
     let name = lowering.lower_member_key(member);
-    emit_member_read(lowering, access, base, name)
+    let value = emit_member_read(lowering, access, base, name);
+    // The getter hides the thread from code that the sharing analysis does not follow.
+    if lowering.file.inputs.options.uses_threads
+        && let (ExprKind::Ident(holder), MemberKey::Name(key)) = (hir[object].kind, member)
+        && matches!(lowering.file.bound.binding(object), Binding::Free)
+        && let Some(holder) = lowering.file.inputs.builtin_names.get(holder)
+        && let Some(key) = lowering.file.inputs.builtin_names.get(key)
+        && table::global(holder) == Some(BuiltinId::Thread)
+        && table::own_member(BuiltinId::Thread, key) == Some(BuiltinId::ThreadCurrent)
+    {
+        return lowering.emit_builtin_call(BuiltinId::PrivateGlobalsThreadBehindStandIn, &[value]);
+    }
+    value
 }
 
 pub(in crate::lower) fn lower_member_operands(

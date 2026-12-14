@@ -610,8 +610,7 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
     // Every switch asks this, and none sets the thread-locals of an `ASTMemoryAllocator` aside.
     debug_assert!(bun_ast::stmt::data::Store::memory_allocator().is_null());
     let event_loop = vm.event_loop();
-    let (polls, refs) =
-        (vm.event_loop_handle.get()).map_or((0, 0), |it| (it.poll_count(), it.active_count()));
+    let (polls, refs) = (vm.uws_loop().poll_count(), vm.uws_loop().active_count());
     let tasks = event_loop.queued_task_count()
         + event_loop.immediate_task_count()
         + usize::from(event_loop.has_yield_tasks())

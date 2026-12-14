@@ -79,9 +79,8 @@ pub(crate) mod dirent {
 #[path = "node/node_fs.rs"]
 pub(crate) mod fs;
 
-// fs.watch() / fs.watchFile() backends — declared here so `fs::watch` /
-// `fs::watch_file` can reach the real `Arguments` / `FSWatcher` /
-// `StatWatcher` types instead of opaque local stand-ins.
+// fs.watch() / fs.watchFile() backends — declared here so `fs` can reach the real
+// `Arguments` / `FSWatcher` / `StatWatcher` types instead of opaque local stand-ins.
 #[path = "node/memory_pressure.rs"]
 pub(crate) mod memory_pressure;
 #[path = "node/node_fs_binding.rs"]

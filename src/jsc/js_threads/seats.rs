@@ -252,8 +252,7 @@ impl Seats {
     fn install_poller(&self, vm: &VirtualMachine, poller: &'static Poller) {
         self.poller.set(poller);
         uws_set_loop(poller.loop_);
-        vm.event_loop_handle.set(Some(poller.loop_));
-        vm.event_loop().set_uws_loop(poller.loop_);
+        vm.set_uws_loop(poller.loop_);
     }
 
     /// Of a seat that no Thread has. Its references stay with the seat.

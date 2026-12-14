@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 import { generate } from "./module-graphs-generator.mjs";
 
 const isSlow = isDebug || isASAN;
@@ -25,7 +26,11 @@ const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe`
 const builds = {
   "compiled": ["main.mjs"],
   "during-startup": ["startup.mjs", "--aot-testing=CheckSharingAtRunTime"],
-  "with-packages-from-disk": ["packages.mjs", "--aot-allow-code-from-disk", "--external", "package/*"],
+  // A hardened build loads no code from disk.
+  ...(isHardened
+    ? { "with-packages-compiled-in": ["packages.mjs"] }
+    : { "with-packages-from-disk": ["packages.mjs", "--aot-allow-code-from-disk", "--external", "package/*"] }),
+  "after-failures": ["failures.mjs", ...(isHardened ? [] : ["--aot-allow-code-from-disk", "--external", "package/*"])],
 };
 
 async function run(...cmd: string[]) {
@@ -37,9 +42,13 @@ async function run(...cmd: string[]) {
 beforeAll(async () => {
   const withPackages = graphs.filter(({ features }) => features.includes("packages"));
   const withStartup = generate([...graphs, { seed: 7028, features: ["commonjs", "require", "untaken", "startup"] }]);
+  const features = "require cycles hoisted backthrows retries packages late".split(" ");
+  const withFailures = generate([271, 85, 160, 17, 216].slice(isSlow ? -1 : 0).map(seed => ({ seed, features })));
   dir = tempDir("threads-module-graphs", {
+    ...withFailures,
     ...withStartup,
     ...generate(graphs),
+    "failures.mjs": withFailures["main.mjs"],
     "startup.mjs": withStartup["main.mjs"],
     "packages.mjs": generate(withPackages)["main.mjs"],
   });

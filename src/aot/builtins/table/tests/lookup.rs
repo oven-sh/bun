@@ -752,6 +752,7 @@ fn platforms() {
         BuiltinId::ThreadLocal,
         BuiltinId::ConcurrentAccessError,
         BuiltinId::PrivateGlobalsAsyncContextOfThisThread,
+        BuiltinId::PrivateGlobalsThreadBehindStandIn,
         BuiltinId::EffectsOfExports,
     ];
     for id in all_ids() {

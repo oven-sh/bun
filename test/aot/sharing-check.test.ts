@@ -6,12 +6,16 @@ import { join } from "path";
 import { slot, spawned, withoutCoreDump, withoutCrashReport } from "./harness/commands";
 import { describe, test } from "./supported";
 
+// Without the flag, a debug or ASAN build writes the backtrace of a stop to stdout.
+const commandThatMayStop = (dir: string) =>
+  withoutCoreDump([join(dir, "main.exe"), "--debug-crash-handler-use-trace-string"]);
+
 async function check(...lines: string[]) {
   using dir = tempDir("sharing-check", { "main.mjs": lines.join("\n") });
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
   const flag = "--aot-testing=CheckSharingAtRunTime,ReportNoAccessAsShared";
   expect(await spawn(bunExe(), "compile", "main.mjs", flag, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
-  const { stderr, exitCode } = await spawn(...withoutCoreDump([join(String(dir), "main.exe")]));
+  const { stderr, exitCode } = await spawn(...commandThatMayStop(String(dir)));
   const failure = /sharing check failed: (.*)/.exec(stderr)?.[1];
   expect(exitCode === 0).toBe(!failure);
   return failure?.replace(/ compiled for one thread at \S*main.mjs:(\d+):\d+/g, " in line $1");
@@ -106,7 +110,7 @@ describe.concurrent("code for the main thread does not run on another", () => {
     const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
     const flags = switches.length ? [`--aot-testing=${switches}`] : [];
     expect(await spawn(bunExe(), "compile", "main.mjs", ...flags, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
-    return await spawn(...withoutCoreDump([join(String(dir), "main.exe")]));
+    return await spawn(...commandThatMayStop(String(dir)));
   }
 
   async function expectStop(name: string, ...switches: string[]) {
@@ -145,7 +149,7 @@ describe.concurrent("a module that is taken to start before any thread does not 
     const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
     const flag = `--aot-testing=AssumeModulesStartAlone${more}`;
     expect(await spawn(bunExe(), "compile", "main.mjs", flag, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
-    const { stdout, stderr, exitCode } = await spawn(...withoutCoreDump([join(String(dir), "main.exe")]));
+    const { stdout, stderr, exitCode } = await spawn(...commandThatMayStop(String(dir)));
     expect(stdout).toBe("first\n");
     expect(stderr).toMatch(/check failed in \S*main.mjs.*\s+a module that was compiled to start before any Thread/);
     expect(exitCode).not.toBe(0);

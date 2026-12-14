@@ -98,6 +98,14 @@ impl VirtualMachine {
         }
     }
 
+    /// For copying the environment. It calls [`take_realm_settings`](Self::take_realm_settings), which
+    /// leaves the values of other variables where they are.
+    #[inline]
+    pub fn latest_env_loader(&self) -> &'static bun_dotenv::Loader {
+        self.take_realm_settings();
+        self.env_loader()
+    }
+
     /// The part of [`take_realm_settings`](Self::take_realm_settings) that can be done anywhere.
     #[inline]
     pub(crate) fn take_realm_flags(&self) {

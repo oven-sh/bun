@@ -417,6 +417,25 @@ const scenarios: Record<string, () => unknown> = {
     return results;
   },
 
+  async "children get the proxy variables that another thread has changed"() {
+    const cmd = [process.env.TEST_BUN!, "-e", "console.write(process.env.https_proxy ?? 'none')"];
+    new Thread(() => (process.env.https_proxy = "a")).join();
+    const first = Bun.spawnSync(cmd).stdout.toString();
+    new Thread(() => delete process.env.https_proxy).join();
+    await using second = Bun.spawn(cmd);
+    const state = { step: 0 };
+    const advance = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+    const third = new Thread(() => {
+      advance();
+      Atomics.wait(state, "step", 1);
+      return Bun.spawnSync(cmd).stdout.toString();
+    });
+    Atomics.wait(state, "step", 0);
+    process.env.https_proxy = "b";
+    advance();
+    return [first, await second.stdout.text(), third.join()];
+  },
+
   async "settings that a joined thread has changed"() {
     using proxy = serve(() => new Response("proxied"));
     using origin = serve(() => new Response("direct"));

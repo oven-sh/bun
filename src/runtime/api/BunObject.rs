@@ -1432,7 +1432,7 @@ pub(crate) mod environment_variables {
         ptr: &mut core::mem::MaybeUninit<*const Box<[u8]>>,
     ) -> usize {
         let bun_vm = global_object.bun_vm();
-        let env = bun_vm.env_loader();
+        let env = bun_vm.latest_env_loader();
         let keys: &[Box<[u8]>] = env.map.map.keys();
         // C++ declares this out-param as `void**` and only ever round-trips it
         // back into `Bun__getEnvKey` below; the element layout is opaque to it.

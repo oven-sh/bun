@@ -55,9 +55,9 @@ pub(super) fn moved_files<'a>(
         let index = *match former_path(path) {
             Some(former) => by_path.get(&former[..])?,
             // Any other file that has stayed may be named by a relative path in a saved declaration file.
-            None => by_path
-                .get(path)
-                .filter(|_| loaded.module(id).is_lib || is_bundled(path) || is_in_package(path))?,
+            None => by_path.get(path).filter(|_| {
+                loaded.module(id).is_lib() || is_bundled(path) || is_in_package(path)
+            })?,
         } as usize;
         let (mut facts, now) = (old[index].facts, loaded.resolution(id));
         let then = loaded.resolution_with_paths(id, &former_path);

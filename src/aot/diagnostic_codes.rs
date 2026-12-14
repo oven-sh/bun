@@ -122,7 +122,9 @@ diagnostic_codes! {
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }
-    Builtins 100700..=100749 {}
+    Builtins 100700..=100749 {
+        DependencyTurnsThreadsOff = 100700, Warning, "This program is compiled without threads, because \"{0}\" may define its own global Thread. To turn threads on, add --useJSThreads to --compile-exec-argv, or pass it to bun run or bun test";
+    }
 }
 
 #[cfg(test)]

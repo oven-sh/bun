@@ -8,7 +8,8 @@ use super::written_members::holder_of;
 use crate::builtins::table::{self, BuiltinId};
 use bun_sema::atom::Atom;
 use bun_sema::bind::{AssignmentTarget, Binding};
-use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, PropKey};
+use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, PatId, PropKey};
+use bun_sema::node::NodeData;
 
 /// The globals that are not the same with and without threads.
 const GLOBALS: [BuiltinId; 6] = [
@@ -31,6 +32,10 @@ impl ThreadGlobals {
     /// A program that stores a global of that name means its own.
     pub fn need_threads(self) -> bool {
         self.used && !self.stored
+    }
+
+    pub fn is_stored(self) -> bool {
+        self.stored
     }
 
     pub fn add(&mut self, other: ThreadGlobals) {
@@ -75,7 +80,7 @@ impl Resolver<'_, '_> {
             if self.may_be_created_by_store(expr) {
                 self.output.thread_globals.stored = true;
             } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
-                self.output.thread_globals.used = true;
+                self.note_use_of_thread(NodeData::Expr(expr));
             }
         }
         if let [Some(thread), ..] = atoms {
@@ -118,7 +123,12 @@ impl Resolver<'_, '_> {
         })
     }
 
-    pub(super) fn note_thread_global_in_pattern(&mut self, holder: BuiltinId, name: Atom) {
+    pub(super) fn note_thread_global_in_pattern(
+        &mut self,
+        holder: BuiltinId,
+        name: Atom,
+        pattern: PatId,
+    ) {
         if holder != BuiltinId::GlobalThis {
             return;
         }
@@ -127,6 +137,13 @@ impl Resolver<'_, '_> {
             return;
         };
         self.output.mentions_that_observe_threads.push(None);
-        self.output.thread_globals.used |= GLOBALS[position] == BuiltinId::Thread;
+        if GLOBALS[position] == BuiltinId::Thread {
+            self.note_use_of_thread(NodeData::Pat(pattern));
+        }
+    }
+
+    fn note_use_of_thread(&mut self, node: NodeData) {
+        self.output.thread_globals.used = true;
+        self.output.uses_of_thread.push(node);
     }
 }

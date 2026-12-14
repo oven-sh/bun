@@ -315,6 +315,7 @@ pub(super) struct ResolverOutput {
     pub(super) process_reaches_code_on_its_prototypes: bool,
     pub(super) inspects_prototype_chain_of_process: bool,
     pub(super) thread_globals: super::ThreadGlobals,
+    pub(super) uses_of_thread: Vec<bun_sema::node::NodeData>,
     pub(super) mentions_that_observe_threads: Vec<Option<ExprId>>,
     pub(super) method_that_hands_out_global_object_may_come_out: bool,
     pub(super) tables_of_loaders_written: Vec<ExprId>,
@@ -1278,6 +1279,7 @@ impl<'a, 's> Resolver<'a, 's> {
                 || may_make_proxy,
             inspects_prototype_chain_of_process: output.inspects_prototype_chain_of_process,
             thread_globals: output.thread_globals,
+            uses_of_thread: output.uses_of_thread.into_boxed_slice(),
             mentions_that_observe_threads: output.mentions_that_observe_threads.into_boxed_slice(),
             method_that_hands_out_global_object_may_come_out: output
                 .method_that_hands_out_global_object_may_come_out,

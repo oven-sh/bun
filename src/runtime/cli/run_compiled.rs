@@ -724,7 +724,7 @@ fn write_to_unnamed_file(parts: &[&[u8]], first: ProgramFile) -> Maybe<Fd> {
     let mut is_last_try = false;
     loop {
         let (error, kind) = match create_unnamed_file(first) {
-            Ok((file, kind)) => match write_to_empty_file(file.fd(), parts) {
+            Ok((file, kind)) => match write_to_empty_file(file.fd(), kind, parts) {
                 Ok(()) => return Ok(file.into_raw()),
                 Err(error) => (error, kind),
             },
@@ -745,11 +745,12 @@ fn write_to_unnamed_file(parts: &[&[u8]], first: ProgramFile) -> Maybe<Fd> {
 
 /// `parts`, one behind the other.
 #[cfg(unix)]
-fn write_to_empty_file(descriptor: Fd, parts: &[&[u8]]) -> Maybe<()> {
+fn write_to_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&[u8]]) -> Maybe<()> {
     #[cfg(target_os = "linux")]
-    if copy_into_mapping_of_empty_file(descriptor, parts) {
+    if copy_into_mapping_of_empty_file(descriptor, kind, parts) {
         return Ok(());
     }
+    let _ = kind;
     write_from_position(descriptor, 0, parts)
 }
 
@@ -781,7 +782,7 @@ pub(crate) fn write_program_or_exit(parts: &[&[u8]]) -> WrittenProgram {
 ///
 /// `false`: the file holds nothing that counts, and the caller writes it.
 #[cfg(target_os = "linux")]
-fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
+fn copy_into_mapping_of_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&[u8]]) -> bool {
     const MIN_BYTES: usize = 16 << 20;
     const MIN_BYTES_OF_THREAD: usize = 4 << 20;
     let length: usize = parts.iter().map(|part| part.len()).sum();
@@ -789,7 +790,11 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
         return false;
     }
     // A store to a page that there is no room for ends the process. With the room taken first, it is an error of this call.
-    if !bun_sys::linux::fallocate(descriptor.native(), 0, length as i64) {
+    let has_room = match kind == ProgramFile::Memfd && !may_refuse_memory() {
+        true => bun_sys::ftruncate(descriptor, length as i64).is_ok(),
+        false => bun_sys::linux::fallocate(descriptor.native(), 0, length as i64),
+    };
+    if !has_room {
         return false;
     }
     let (access, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
@@ -807,8 +812,18 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
         shares.extend(target.chunks_mut(share).zip(part.chunks(share)));
         room = behind;
     }
-    for_each_on_threads(shares, |(target, source)| target.copy_from_slice(source));
+    bun_threading::work_pool::WorkPool::get().each_ptr(
+        (),
+        |(), (target, source), _| target.copy_from_slice(source),
+        &mut shares,
+    );
     true
+}
+
+#[cfg(target_os = "linux")]
+fn may_refuse_memory() -> bool {
+    let setting = File::read_from(Fd::cwd(), b"/proc/sys/vm/overcommit_memory");
+    !setting.is_ok_and(|text| matches!(text.first(), Some(b'0' | b'1')))
 }
 
 /// `run` for each of `tasks`, on this thread and on as many others as there are further tasks. Where the system has reached a limit

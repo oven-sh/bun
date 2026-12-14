@@ -1,5 +1,5 @@
 # f1 = sum
-# -- source: a-property-read-behind-its-store-in-a-loop-is-what-was-stored.mjs
+# -- source: property-read-after-its-store-in-a-loop.mjs
 # function sum(rows) { let total = 0; for (const row of rows) { row.total = row.price * row.quantity; total += row.total; } return total; }
 # const make = () => JSON.parse('[{"price":2,"quantity":3,"total":0},{"price":1.5,"quantity":4,"total":0},{"price":1,"quantity":2,"total":0}]');
 # const getter = make(); Object.defineProperty(getter[1], "total", { get() { return 100; }, set() { } });

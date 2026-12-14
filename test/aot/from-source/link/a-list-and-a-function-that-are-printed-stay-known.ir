@@ -1,6 +1,6 @@
 # `console.log(rows, twice)` reads names off what it prints that neither lists nor functions have, "stack" among them. Nothing lays one on their prototypes here, so printing gives nothing away:
 # the reads of `rows` are proven, and `twice` is called by this file alone. Before, a name that some built-in has was taken for one that may stand on any prototype: no read was proven, and `twice` could get anything.
-# The controls stand beside this file: a-list-that-is-printed-is-let-go-where-a-name-is-laid-on-its-prototype.ir and a-function-that-is-printed-is-let-go-where-a-name-is-laid-on-its-prototype.ir
+# The controls stand beside this file: printed-list-escapes-if-its-prototype-gains-a-name.ir and printed-function-escapes-if-its-prototype-gains-a-name.ir
 # f1 = twice
 # -- source: a-list-and-a-function-that-are-printed-stay-known.js
 # const place = process.argv.length - 2;

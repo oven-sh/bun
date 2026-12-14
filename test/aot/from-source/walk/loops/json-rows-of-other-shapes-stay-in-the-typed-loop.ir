@@ -1,5 +1,5 @@
 # f1 = sum
-# -- source: rows-that-json-made-otherwise-than-declared-stay-in-the-typed-loop.ts
+# -- source: json-rows-of-other-shapes-stay-in-the-typed-loop.ts
 # declare function print(...values: unknown[]): void;
 # interface Row { id: number; price: number; qty: number }
 # const read = (text: string) => JSON.parse(text) as Row[];

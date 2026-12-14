@@ -1,7 +1,7 @@
 # `Range` answers Symbol.iterator with whatever a getter on the global object gives: nobody knows what its next() does. So Array.from() lets the object go.
 # The other side stands in a-class-with-an-iterator-stays-known-where-built-ins-iterate-over-it.ir
 # L0 = Range
-# -- source: a-class-whose-iterator-is-made-out-of-sight-is-let-go-by-what-iterates-over-it.js
+# -- source: class-with-an-unknown-iterator-escapes-when-iterated.js
 # class Range {
 #   constructor(first, end) { this.first = first; this.end = end; }
 #   [Symbol.iterator]() { return globalThis[process.argv[2]](this); }

@@ -2821,6 +2821,11 @@ void JSSQLStatement::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(JSSQLStatement);
 
+JSC_DEFINE_HOST_FUNCTION(jsCreateSQLChangesTuple, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(InternalFieldTuple::create(globalObject->vm(), globalObject->internalFieldTupleStructure(), jsUndefined(), jsUndefined()));
+}
+
 JSValue createJSSQLStatementConstructor(Zig::GlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();

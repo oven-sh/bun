@@ -113,10 +113,11 @@ enum class ConnectionStatus : int32_t {
 class BunInspectorConnection : public ThreadSafeRefCounted<BunInspectorConnection>, public Inspector::FrontendChannel {
 
 public:
-    BunInspectorConnection(ScriptExecutionContextIdentifier identifier, bool shouldRefEventLoop)
+    BunInspectorConnection(ScriptExecutionContextIdentifier identifier, bool shouldRefEventLoop, bool hasFrontend)
         : Inspector::FrontendChannel()
         , scriptExecutionContextIdentifier(identifier)
         , shouldRefEventLoop(shouldRefEventLoop)
+        , hasFrontend(hasFrontend)
     {
     }
 
@@ -124,9 +125,9 @@ public:
     {
     }
 
-    static Ref<BunInspectorConnection> create(ScriptExecutionContextIdentifier identifier, bool shouldRefEventLoop)
+    static Ref<BunInspectorConnection> create(ScriptExecutionContextIdentifier identifier, bool shouldRefEventLoop, bool hasFrontend)
     {
-        return adoptRef(*new BunInspectorConnection(identifier, shouldRefEventLoop));
+        return adoptRef(*new BunInspectorConnection(identifier, shouldRefEventLoop, hasFrontend));
     }
 
     ConnectionType connectionType() const override
@@ -276,12 +277,14 @@ public:
 
         while (!isDoneProcessingEvents) {
             size_t closedCount = 0;
+            bool hasLiveFrontend = false;
             for (auto& connection : connections) {
                 ConnectionStatus status = connection->status.load();
                 if (status == ConnectionStatus::Disconnected || status == ConnectionStatus::Disconnecting) {
                     closedCount++;
                     continue;
                 }
+                hasLiveFrontend |= connection->hasFrontend;
                 connection->receiveMessagesOnInspectorThread(*global->scriptExecutionContext(), global, true);
                 if (isDoneProcessingEvents)
                     break;
@@ -290,7 +293,8 @@ public:
             if (isDoneProcessingEvents)
                 break;
 
-            if (closedCount == connections.size()) {
+            // As in Node, a connection holds a pause only if a debugger client is behind it: https://github.com/nodejs/node/blob/v26.3.0/src/inspector_agent.cc#L728-L735
+            if (!hasLiveFrontend) {
                 if (global->debugger() && global->debugger()->isPaused()) {
                     global->debugger()->continueProgram();
                 }
@@ -363,7 +367,7 @@ public:
         // not new work and must not keep us from sleeping (otherwise one
         // closed connection among several would cause us to spin). Only
         // treat a *change* in the closed count as pending work so the outer
-        // loop re-evaluates whether every connection is gone.
+        // loop re-evaluates whether a debugger client is still there.
         return closedCount != previousClosedCount;
     }
 
@@ -525,6 +529,8 @@ public:
     std::atomic<ConnectionStatus> status = ConnectionStatus::Pending;
 
     const bool shouldRefEventLoop;
+    // A debugger client reads what this connection is sent. False for the one that carries the commands of node:inspector's Session.
+    const bool hasFrontend;
     // The inspected context's thread only. inspectorConnections holds the connection while it is active.
     EventLoopKeepAlive keepAlive;
 
@@ -705,11 +711,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateConnection, (JSGlobalObject * globalObj
     bool shouldRef = !callFrame->argument(1).toBoolean(globalObject);
     JSFunction* onMessageFn = uncheckedDowncast<JSFunction>(callFrame->argument(2).toObject(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
+    bool hasFrontend = callFrame->argument(3).toBoolean(globalObject);
 
     if (!ScriptExecutionContext::exists(target) || !onMessageFn)
         return JSValue::encode(jsUndefined());
 
-    auto connection = BunInspectorConnection::create(target, shouldRef);
+    auto connection = BunInspectorConnection::create(target, shouldRef, hasFrontend);
 
     {
         Locker<Lock> locker(inspectorConnectionsLock);
@@ -999,7 +1006,7 @@ extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObje
         return;
     }
     arguments.append(portOrPathJS);
-    arguments.append(JSFunction::create(vm, debuggerGlobalObject, 3, String(), jsFunctionCreateConnection, ImplementationVisibility::Public));
+    arguments.append(JSFunction::create(vm, debuggerGlobalObject, 4, String(), jsFunctionCreateConnection, ImplementationVisibility::Public));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 1, String("send"_s), jsFunctionSend, ImplementationVisibility::Public));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 0, String("disconnect"_s), jsFunctionDisconnect, ImplementationVisibility::Public));
     arguments.append(jsBoolean(isAutomatic));

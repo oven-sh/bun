@@ -141,10 +141,10 @@ fn cost<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>, name: &str) -> bindgen::Resul
     if value.is_undefined_or_null() || (value.is_string() && !value.to_boolean()) {
         return Ok(None);
     }
-    if !value.is_number() {
+    let Some(number) = value.get_number() else {
         return Err(invalid_argument_type(heap, "hash", name, "number"));
-    }
-    Ok(Some(value.as_number()))
+    };
+    Ok(Some(number))
 }
 
 impl Algorithm {

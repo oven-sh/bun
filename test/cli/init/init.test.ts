@@ -3,6 +3,7 @@ import fs, { readdirSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import path from "path";
 import { installEnv, TestRegistry } from "registry";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
@@ -502,7 +503,7 @@ afterAll(() => {
         cmd: [bunExe(), "init", flag],
         cwd: temp,
         stdio: ["ignore", "pipe", "pipe"],
-        env: realInstallEnv,
+        env: { ...realInstallEnv, ...npmAtOneMoment() },
       });
       const [initStdout, initStderr, initExited] = await Promise.all([
         init.stdout.text(),

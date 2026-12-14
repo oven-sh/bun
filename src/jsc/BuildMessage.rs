@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use std::io::Write as _;
 
 use crate::bindgen::{JsLocal, JsScope};
 use crate::bun_string_jsc;
@@ -42,13 +41,7 @@ impl BuildMessage {
     }
 
     pub(crate) fn to_string_fn(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "BuildMessage: {}",
-            bstr::BStr::new(&self.msg.data.text)
-        )
-        .expect("infallible: in-memory write");
+        let text = format!("BuildMessage: {}", bstr::BStr::new(&self.msg.data.text)).into_bytes();
         bun_string_jsc::owned_utf8_into_js(global, text)
     }
 

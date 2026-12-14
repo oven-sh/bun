@@ -81,11 +81,8 @@ impl<'r> FileCache<'r> {
             return FileCache::default();
         };
         let printed: Vec<Problem<'r>> = printed.collect();
-        let rules: Vec<&RuleId> = (printed.iter())
-            .filter_map(|it| it.message.rule_id.as_ref())
-            .collect();
         let mut files: Vec<&FileResult> = Vec::new();
-        for Problem { result, .. } in printed {
+        for &Problem { result, .. } in &printed {
             if !files.iter().any(|it| std::ptr::eq(*it, result)) {
                 files.push(result);
             }
@@ -95,6 +92,8 @@ impl<'r> FileCache<'r> {
         let threads = (meta.pool).threads_for(files.iter().map(|it| size(it) as u64).sum());
         let mut relinted = Guarded::new(Vec::with_capacity(files.len()));
         let lint_at = |at: usize| {
+            let here = (printed.iter()).filter(|it| std::ptr::eq(it.result, files[at]));
+            let rules: Vec<&RuleId> = here.filter_map(|it| it.message.rule_id.as_ref()).collect();
             let messages = lint(files[at], &rules);
             relinted.lock().push((files[at], messages));
         };
@@ -547,6 +546,7 @@ fn write_pretty_problems(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta)
     if problems.len() <= GROUP_THRESHOLD || meta.shows_all {
         let cache = &mut FileCache::new(&mut problems.iter().copied(), meta);
         for (i, problem) in problems.into_iter().enumerate() {
+            meta.make_room(out);
             if i > 0 {
                 out.push(b'\n');
             }
@@ -718,7 +718,7 @@ fn write_agent_problem<'r>(
             let _ = writeln!(out, "<{tag}>{text}</{tag}>");
         }
     }
-    for suggestion in &message.suggestions {
+    for suggestion in message.suggestions() {
         let _ = writeln!(
             out,
             "<suggestion>{}</suggestion>",
@@ -747,6 +747,7 @@ pub(super) fn write_agent(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     if problems.len() <= GROUP_THRESHOLD || meta.shows_all {
         let cache = &mut FileCache::new(&mut problems.iter().copied(), meta);
         problems.iter().for_each(|problem| {
+            meta.make_room(out);
             write_agent_problem(out, std::slice::from_ref(problem), meta, cache)
         });
     } else {

@@ -444,5 +444,6 @@ export default {
   excuseIfQuiet,
   excuseIfThreadIsEnding,
   checkNotSpawned,
+  throwConcurrentAccessError,
   captureCallSites,
 };

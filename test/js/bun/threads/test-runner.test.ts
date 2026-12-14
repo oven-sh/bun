@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
@@ -186,6 +186,44 @@ const meet = `
     }
   };
 `;
+
+describe("a thread that uses node:test is in the file that the main thread is in", () => {
+  const testFile = `
+    import { deepStrictEqual } from "node:assert";
+    import { assert, beforeEach, mock, test } from "node:test";
+    const api = (globalThis.api ??= { ofThread: () => "real", ofMain: () => "real" });
+    // The first use in a file drops the mocks of the one before.
+    new Thread(() => void mock.method(api, "ofThread", () => "mocked")).join();
+    const atStart = api.ofMain();
+    let hooks = 0;
+    beforeEach(() => void hooks++);
+    assert.register("custom", () => "registered");
+    mock.method(api, "ofMain", () => "mocked");
+    new Thread(() => void mock.fn()).join();
+    test("state", t => {
+      deepStrictEqual(
+        [atStart, api.ofThread(), api.ofMain(), hooks, t.assert.custom?.()],
+        ["real", "mocked", "mocked", 1, "registered"],
+      );
+    });`;
+  const files = { "a.test.js": testFile, "b.test.js": testFile };
+
+  test.concurrent("from source", async () => {
+    using dir = tempDir("threads-test-runner", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--useJSThreads"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("in a compiled run", () => expectCompiledRunToPass(files), 120_000);
+});
 
 async function expectCompiledRunToPass(files: Record<string, string>, env = {}) {
   using dir = tempDir("threads-test-runner", files);

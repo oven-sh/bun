@@ -249,26 +249,6 @@ impl Pragma {
         Cow::Owned(out)
     }
 
-    /// The first member of `text` that is not an identifier, or all of `text` when it has no members (`"."`).
-    pub fn invalid_member(text: &[u8]) -> Option<&[u8]> {
-        use bun_ast::lexer_tables::{T, keyword};
-
-        let mut members = strings::tokenize(text, b".").peekable();
-        let Some(first) = members.next() else {
-            return Some(text);
-        };
-        // `first` is looked up as a variable. The exceptions are esbuild's (`ParseDefineExprOrJSON`).
-        let first_is_reserved = match keyword(first) {
-            None | Some(T::TNull | T::TThis) => false,
-            Some(T::TImport) => members.peek() != Some(&b"meta".as_slice()),
-            Some(_) => true,
-        };
-        if first_is_reserved || !is_identifier(first) {
-            return Some(first);
-        }
-        members.find(|member| !is_identifier(member))
-    }
-
     /// `"React.createElement"` => `["React", "createElement"]`, or a copy of
     /// `original` (no allocation for `Static`) when `new` names the same
     /// members. `None` when `new` has no members, for example `"."`.
@@ -327,7 +307,7 @@ pub enum MemberListOption {
 impl MemberListOption {
     /// `Err` says what `text` must be. Empty text means unset.
     pub fn check(self, text: &[u8]) -> Result<(), &'static str> {
-        if text.is_empty() || Pragma::invalid_member(text).is_none() {
+        if text.is_empty() || is_member_expression(text) {
             return Ok(());
         }
         match self {
@@ -340,6 +320,22 @@ impl MemberListOption {
             ),
         }
     }
+}
+
+fn is_member_expression(text: &[u8]) -> bool {
+    use bun_ast::lexer_tables::{T, keyword};
+
+    let mut members = strings::tokenize(text, b".").peekable();
+    let Some(first) = members.next() else {
+        return false;
+    };
+    // `first` is looked up as a variable. The exceptions are esbuild's (`ParseDefineExprOrJSON`).
+    let first_is_reserved = match keyword(first) {
+        None | Some(T::TNull | T::TThis) => false,
+        Some(T::TImport) => members.peek() != Some(&b"meta".as_slice()),
+        Some(_) => true,
+    };
+    !first_is_reserved && is_identifier(first) && members.all(is_identifier)
 }
 
 /// A JSON scalar (esbuild takes one for the fragment) that can be split on `.` and printed verbatim: no `.`, no `\` escape.

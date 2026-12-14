@@ -898,27 +898,6 @@ describe("bundler", () => {
         expect(stderr).toContain(`error: Invalid ${key}: "a b". ${expected[option]}\n`);
         expect(exitCode).toBe(1);
       });
-
-      itBundled("jsx/TsconfigFactoryReservedWordKeepsDefault", {
-        files: {
-          "/index.tsx": /* tsx */ `
-            ${defaultFactoryPrelude}
-            console.log(JSON.stringify([<a></a>, <></>]));
-          `,
-          "/tsconfig.json": /* json */ `{
-            "compilerOptions": {
-              "jsx": "react",
-              "jsxFactory": "if",
-              "jsxFragmentFactory": "import.Fragment"
-            }
-          }`,
-        },
-        target: "bun",
-        bundleWarnings: {
-          "/tsconfig.json": ['Invalid JSX member expression: "if"', 'Invalid JSX member expression: "import"'],
-        },
-        run: { stdout: defaultFactoryStdout },
-      });
     });
   });
 

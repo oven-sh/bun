@@ -2084,7 +2084,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 // it: `graph`'s, or the global object's.
 static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, std::unique_ptr<KeptCommonJSText>&& text)
 {
-    return JSC::SourceCode(
+    JSC::SourceCode code(
         JSC::SyntheticSourceProvider::createWithLazyExports(
             [graph = JSC::Weak<JSModuleGraph>(graph), text = WTF::move(text)](JSC::JSGlobalObject* lexicalGlobalObject,
                 const JSC::Identifier& moduleKey,
@@ -2152,9 +2152,13 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                             }
                         }
 
-                        // The loader can ask for the record twice.
-                        if (text && !claim.isCyclic()) [[unlikely]]
-                            text = nullptr;
+                        // The loader can ask for the record twice, which must not run a file again that has deleted itself.
+                        if (text && !claim.isCyclic()) [[unlikely]] {
+                            JSValue entryAfterRun = requireMap->get(globalObject, keyValue);
+                            RETURN_IF_EXCEPTION(scope, nullptr);
+                            if (entryAfterRun != entry)
+                                text = nullptr;
+                        }
                         claim.finish(vm);
                         RETURN_IF_EXCEPTION(scope, nullptr);
                         JSValue exports = moduleObject->exportsObject();
@@ -2173,6 +2177,9 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
             },
             sourceOrigin,
             sourceURL));
+    if (threadsEnabled()) [[unlikely]]
+        static_cast<JSC::SyntheticSourceProvider*>(code.provider())->setServesOneEntry();
+    return code;
 }
 
 std::optional<JSC::SourceCode> createCommonJSModule(

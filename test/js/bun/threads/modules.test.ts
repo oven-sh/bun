@@ -1078,6 +1078,54 @@ describe("the main thread after the first Thread", () => {
     [1],
   );
 
+  for (const [file, end] of [
+    ["a file", ""],
+    ["a file that deletes itself", "delete require.cache[__filename];"],
+  ])
+    prints(
+      `gets the exports of ${file} if a thread deletes it while it is imported again`,
+      {
+        "main.mjs": `
+          const path = require.resolve("./lib.cjs");
+          await import(path);
+          const again = import(path);
+          onThread(() => delete require.cache[path]);
+          print([(await again).value, (await import(path)).value, runs]);`,
+        "lib.cjs": `ran("lib"); exports.value = 1; ${end}`,
+      },
+      [1, 1, { lib: 2 }],
+    );
+
+  prints(
+    "does not bring back the old text of a file that a thread replaces while it is imported again",
+    {
+      "main.mjs": `
+        import { writeFileSync } from "node:fs";
+        const path = require.resolve("./lib.cjs");
+        await import(path);
+        const again = import(path);
+        onThread(() => (writeFileSync(path, "exports.value = 2;"), delete require.cache[path]));
+        await again;
+        print([require(path).value, (await import(path)).value]);`,
+      "lib.cjs": `exports.value = 1;`,
+    },
+    [2, 2],
+  );
+
+  prints(
+    "gets the exports of a file that a thread deletes before a nested require() takes them again",
+    {
+      "main.mjs": `print([require("./both.mjs").value, require("./nested.cjs").value]);`,
+      "both.mjs": `export { value } from "./lib.cjs"; import "./nested.cjs";`,
+      "nested.cjs": `
+        onThread(() => delete require.cache[require.resolve("./lib.cjs")]);
+        exports.value = require("./inner.mjs").value;`,
+      "inner.mjs": `export { value } from "./lib.cjs";`,
+      "lib.cjs": `exports.value = 1;`,
+    },
+    [1, 1],
+  );
+
   prints(
     "asks an asynchronous plugin once for a module that it cannot require",
     {

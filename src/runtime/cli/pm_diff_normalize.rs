@@ -764,8 +764,7 @@ struct Locals<'a> {
     members: Vec<u32>,
     /// 0 if the module's scope is the only one.
     nesting: u32,
-    /// Exports, which are the module's interface, and what direct eval reads by name. The parser only sees to that in
-    /// nested scopes.
+    /// Exports, which are the module's interface.
     pinned: Vec<u32>,
 }
 

@@ -677,6 +677,25 @@ const cases = {
       () => array.unshift(array.shift()),
     );
   },
+
+  hasInstanceGivesItsPlaceAway() {
+    const [says, other] = [() => false, () => true];
+    meet(
+      () => hide(Object.defineProperty(function () {}, Symbol.hasInstance, { value: says, configurable: true })),
+      constructor => check(isInstance(names, constructor), false),
+      constructor => (remove(constructor, Symbol.hasInstance), put(constructor, "other", other)),
+    );
+  },
+
+  prototypePropertyGivesItsPlaceAway() {
+    const above = Object.setPrototypeOf({ prototype: Map.prototype }, Function.prototype);
+    const arrow = round => hide(() => round);
+    meet(
+      round => Object.assign(Object.setPrototypeOf(arrow(round), above), { prototype: Set.prototype }),
+      constructor => check(isInstance(names, constructor), false),
+      constructor => (remove(constructor, "prototype"), put(constructor, "other", Array.prototype)),
+    );
+  },
 };
 
 cases[process.argv[2]]();

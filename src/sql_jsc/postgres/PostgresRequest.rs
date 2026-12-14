@@ -245,12 +245,12 @@ fn write_binary_parameter(
     value: JSValue,
 ) -> bool {
     match tag {
-        types::Tag::bool if value.is_boolean() => out.push(value.as_boolean() as u8),
-        types::Tag::int4 if value.is_int32() => {
-            out.extend_from_slice(&value.as_int32().to_be_bytes())
+        types::Tag::bool if let Some(boolean) = value.get_boolean() => out.push(boolean as u8),
+        types::Tag::int4 if let Some(int) = value.get_int32() => {
+            out.extend_from_slice(&int.to_be_bytes())
         }
-        types::Tag::float8 if value.is_number() => {
-            out.extend_from_slice(&value.as_number().to_be_bytes())
+        types::Tag::float8 if let Some(number) = value.get_number() => {
+            out.extend_from_slice(&number.to_be_bytes())
         }
         types::Tag::bytea => {
             let Some(buffer) = value.as_array_buffer(global) else {

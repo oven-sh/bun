@@ -16,6 +16,58 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-name-that-one-file-lists-behind-stars-is-not-resolved.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-read-that-meets-more-structures-than-it-remembers-answers-as-in-bun.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-require-of-a-module-looks-at-as-many-files-in-a-larger-program.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/joined-and-cut-keys.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/what-a-function-puts-in-place-of-matches.test.ts": {
+    "default": 7000,
+    "asan": 28000
+  },
+  "aot/a-class-has-any-number-of-private-names.test.ts": {
+    "default": 20000,
+    "asan": 20000
+  },
+  "aot/arguments-and-eval-as-variables.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/proof-checks-hear-a-wrong-type.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "aot/a-field-that-several-bit-operators-of-a-loop-take-is-converted-once.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/a-function-that-makes-a-large-literal-is-not-copied-into-its-callers.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/errors-of-node-fs-that-can-be-seen.test.ts": {
+    "default": 7000,
+    "asan": 7000
+  },
+  "aot/objects-created-below-one-prototype.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/trim-knows-what-the-host-answers.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
   "aot/test-file-written-by-another-program.test.ts": {
     "default": 500,
     "asan": 2000

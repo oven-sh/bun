@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d9524b372a5912c54424a413ef1e534a340005e1a4c8eea2c30566dbfb49fc6e.
+// Written against that file with the SHA-256 cb5bd4e283b5b7c4c73d5e90fd98c391dc9a2a006fae6e3462145591f5957b36.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1269,11 +1269,12 @@ function deferEndForOnreadTail(self: $Node.Socket) {
 function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
   if (USES_THREADS) {
     if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self)) {
-      // An idle socket closes quietly. node:http reports that itself, and would take an 'error' for the end of a body.
-      const isReaderBehind = self[kPausedUnref] && self.readableFlowing !== null && !self._httpMessage;
-      if (self.destroyed || !isReaderBehind) return void self.destroy();
-      self.once("error", noop);
-      return void self.destroy(new ConnResetException("The thread of this socket has ended"));
+      if (self.destroyed) return;
+      // read() fails once it has handed out what has arrived. An idle socket closes quietly.
+      if (self.readableLength !== 0) self.emit("readable");
+      else if (self[kPausedUnref]) self.read();
+      else self.destroy();
+      return;
     }
   }
   if (self.destroyed || (err && endsWithoutError(self))) return;
@@ -2811,6 +2812,16 @@ Socket.prototype[kUpgradeClientTLS] = function (
 Socket.prototype.read = function read(this: $Node.Socket, size?: number) {
   if (this[kOnreadBuffer] !== undefined && !this.connecting && !drainOnreadTail(this, true))
     readStart(this, this._handle);
+  if (USES_THREADS) {
+    if (this[kclosed] && !this[kended] && size !== 0 && require("internal/threads").wasCutOff(this)) {
+      const chunk = Duplex.prototype.read.$call(this, size);
+      if (chunk !== null || this.destroyed) return chunk;
+      // node:http reports a 'close' itself, and would take an 'error' for the end of a body.
+      if (this._httpMessage) this.destroy();
+      else this.once("error", noop).destroy(new ConnResetException("The thread of this socket has ended"));
+      return null;
+    }
+  }
   return Duplex.prototype.read.$call(this, size);
 };
 

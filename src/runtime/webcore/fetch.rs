@@ -805,29 +805,11 @@ fn fetch_impl(
         }
     }
 
-    // A dispatcher's TLS options are for the origin, and a request has one set for both handshakes.
-    if follows_dispatcher && !request_has_tls {
-        let from_env;
-        let settings = match &dispatcher_proxies {
-            _ if proxy.is_some() => None,
-            Some(settings) => Some(settings),
-            None if proxy_direct || !unix_socket_path.is_empty() => None,
-            None => {
-                from_env = http::ProxySettings::from_env(vm.env_loader());
-                from_env.as_ref()
-            }
-        };
-        if proxy.as_ref().is_some_and(|proxy| proxy.is_https())
-            || settings.is_some_and(|settings| settings.has_https_proxy_for(&url))
-        {
-            ssl_config = crate::socket::http_client_defaults(vm);
-            reject_unauthorized = vm.get_tls_reject_unauthorized();
-            session_check_server_identity = false;
-        } else if settings.is_some_and(http::ProxySettings::has_https_proxy) {
-            // A redirect can lead to the proxy.
-            reject_unauthorized |= vm.get_tls_reject_unauthorized();
-        }
-    }
+    // A dispatcher's TLS options are for the origin.
+    let proxy_tls = (follows_dispatcher && !request_has_tls).then(|| http::ProxyTls {
+        props: crate::socket::http_client_defaults(vm),
+        reject_unauthorized: vm.get_tls_reject_unauthorized(),
+    });
 
     let pool = session.map(|c| c.pool()).unwrap_or_default();
 
@@ -1568,6 +1550,7 @@ fn fetch_impl(
         url_proxy_buffer: url_proxy_buffer.into_boxed_slice(),
         signal,
         ssl_config: ssl_config.take(),
+        proxy_tls,
         upgraded_connection,
         forced_protocol,
         compress,

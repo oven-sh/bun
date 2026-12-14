@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, linkSync, symlinkSync } from "fs";
+import { once } from "events";
+import { chmodSync, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs";
+import { connect, type AddressInfo } from "net";
 import { join, sep } from "path";
+import { createServer } from "tls";
 import { bunEnv, bunExe, fakeNodeRun, isWindows, tempDir, tls } from "../../harness";
 
 describe("fake node cli", () => {
@@ -1555,6 +1558,133 @@ throw error;`,
       stdout: "DEPTH_ZERO_SELF_SIGNED_CERT\n",
       stderr: "",
       exitCode: 0,
+    });
+  });
+
+  describe("with an https: proxy, the TLS options of a dispatcher", () => {
+    const pem = (name: string) =>
+      readFileSync(join(import.meta.dir, `../../js/node/test/fixtures/keys/${name}.pem`), "utf8");
+    const files = {
+      "origin-ca.pem": pem("ca1-cert"),
+      "proxy.pem": tls.cert,
+      "key.pem": pem("agent1-key"),
+      "cert.pem": pem("agent1-cert"),
+    };
+
+    /** Asks twice, so the second request can find a pooled connection. The proxy redirects a request that is no CONNECT to the origin. */
+    async function ask(name: string, options: string, { viaRedirect = false, trustsProxy = true } = {}) {
+      using origin = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: { key: files["key.pem"], cert: files["cert.pem"] },
+        fetch: () => new Response("origin"),
+      });
+      const seen = new Set<string>();
+      await using proxy = createServer({ ...tls, requestCert: true, rejectUnauthorized: false }, socket => {
+        socket.on("error", () => {});
+        socket.once("data", head => {
+          const method = String(head).split(" ")[0];
+          seen.add(socket.getPeerCertificate()?.subject ? `${method} with a certificate` : method);
+          if (method !== "CONNECT") {
+            return socket.end(
+              `HTTP/1.1 302 Found\r\nLocation: ${origin.url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+            );
+          }
+          const upstream = connect(origin.port!, "127.0.0.1", () => {
+            socket.write("HTTP/1.1 200 OK\r\n\r\n");
+            socket.pipe(upstream).pipe(socket);
+          });
+          upstream.on("error", () => socket.destroy());
+          socket.on("close", () => upstream.destroy());
+        });
+      });
+      await once(proxy.listen(0, "127.0.0.1"), "listening");
+      const url = `https://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+      const script = `
+        const read = name => require("fs").readFileSync(name);
+        const ca = read("origin-ca.pem");
+        const pin = (host, cert) => console.log("checked", cert.subject.CN);
+        const dispatcher = new (require("undici").${name})({ connect: ${options} });
+        const ask = () => fetch("${viaRedirect ? "http://example.test/" : origin.url}", { dispatcher })
+          .then(response => response.text(), error => error.cause?.code ?? (error.cause ?? error).message);
+        ask().then(async first => console.log(first, await ask()));
+      `;
+      const inherited = Object.keys(bunEnv).filter(key => /_proxy$/i.test(key));
+      const { stdout, stderr, exitCode } = await node({ ...files, "main.js": script }, ["main.js"], undefined, {
+        ...Object.fromEntries(inherited.map(key => [key, undefined])),
+        http_proxy: url,
+        https_proxy: url,
+        no_proxy: viaRedirect ? "127.0.0.1" : undefined,
+        NODE_EXTRA_CA_CERTS: trustsProxy ? "proxy.pem" : undefined,
+      });
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return { lines: [...new Set(stdout.trim().split("\n"))], seen: [...seen] };
+    }
+
+    test("leave the connection to the proxy reusable after a redirect from a direct host", async () => {
+      using origin = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: { key: files["key.pem"], cert: files["cert.pem"] },
+        fetch: () => Response.redirect("http://example.test/"),
+      });
+      using proxy = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls,
+        fetch: (request, server) => new Response(String(server.requestIP(request)!.port)),
+      });
+      const script = `
+        const connect = { ca: require("fs").readFileSync("origin-ca.pem"), checkServerIdentity() {} };
+        const dispatcher = new (require("undici").EnvHttpProxyAgent)({ httpProxy: "${proxy.url}", noProxy: "127.0.0.1", connect });
+        const ask = () => fetch("${origin.url}", { dispatcher }).then(response => response.text());
+        ask().then(async first => console.log(first > 0, first === (await ask())));
+      `;
+      expect(
+        await node({ ...files, "main.js": script }, ["main.js"], undefined, { NODE_EXTRA_CA_CERTS: "proxy.pem" }),
+      ).toEqual({
+        stdout: "true true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    describe.each(["Agent", "EnvHttpProxyAgent"])("%s", name => {
+      describe.each([
+        ["in a tunnel", false, "CONNECT"],
+        ["after a redirect to a direct host", true, "GET"],
+      ])("apply to the origin %s", (_, viaRedirect, method) => {
+        test("which they accept", async () => {
+          expect(await ask(name, `{ ca, checkServerIdentity: pin }`, { viaRedirect })).toEqual({
+            lines: ["checked agent1", "origin origin"],
+            seen: [method],
+          });
+        });
+
+        test("which they refuse", async () => {
+          expect(await ask(name, `{ ca, checkServerIdentity: () => new Error("refused") }`, { viaRedirect })).toEqual({
+            lines: ["refused refused"],
+            seen: [method],
+          });
+        });
+      });
+
+      test.each([`{ ca: read("proxy.pem") }`, `{ rejectUnauthorized: false }`])(
+        "do not verify the proxy: %s",
+        async options => {
+          expect(await ask(name, options, { trustsProxy: false })).toEqual({
+            lines: ["DEPTH_ZERO_SELF_SIGNED_CERT DEPTH_ZERO_SELF_SIGNED_CERT"],
+            seen: [],
+          });
+        },
+      );
+
+      test("show the proxy no client certificate", async () => {
+        expect(await ask(name, `{ key: read("key.pem"), cert: read("cert.pem"), rejectUnauthorized: false }`)).toEqual({
+          lines: ["origin origin"],
+          seen: ["CONNECT"],
+        });
+      });
     });
   });
 

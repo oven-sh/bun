@@ -414,7 +414,7 @@ impl HttpThread {
             self.ensure_https_context_init();
 
             'custom_ctx: {
-                let Some(tls) = client.tls_props.clone() else {
+                let Some(tls) = client.socket_tls_props().cloned() else {
                     break 'custom_ctx;
                 };
                 if !tls.get().requires_custom_request_ctx {
@@ -427,6 +427,8 @@ impl HttpThread {
                 client.set_custom_ssl_ctx(ctx.clone());
                 return Self::dial(https_context_mut(&ctx), client);
             }
+            // The hop in front of a redirect can have had one.
+            client.custom_ssl_ctx = None;
             return Self::dial(&mut self.https_context, client);
         }
         Self::dial(&mut self.http_context, client)

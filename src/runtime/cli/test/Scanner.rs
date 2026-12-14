@@ -1,13 +1,13 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use bun_alloc::AllocError;
 use bun_bundler::Transpiler;
 use bun_bundler::options::BundleOptions;
-use bun_collections::{HashMap, index_sort};
-use bun_core::{StringOrTinyString, strings};
+use bun_collections::{StringSet, index_sort};
+use bun_core::{StringOrTinyString, UnwrapOrOom as _, strings};
 use bun_output::{declare_scope, scoped_log};
-use bun_paths::Path;
+use bun_paths::{Path, basename, components, dirname_or_root, strip_prefix};
 use bun_ptr::Interned;
 use bun_resolver::fs::{self as fs, DirEntryIterator, EntriesOption, FileSystem};
 use bun_sys::{Dir, Fd};
@@ -31,28 +31,60 @@ pub(crate) struct Scanner<'a> {
     pub(crate) search_count: usize,
     /// The directory being iterated; its fd closes once every child `ScanEntry` has been opened.
     current_dir: Option<Rc<Dir>>,
-    /// The links to directories and what is below them, shortest path first. Which path to a directory
-    /// is taken cannot depend on the order of a listing: `--shard` needs the same paths everywhere.
-    dirs_behind_links: BTreeSet<(usize, Box<[u8]>)>,
-    is_behind_link: bool,
-    scanned_behind_links: HashMap<ScannedDir<'a>, ()>,
+    /// The path passed to `scan`.
+    root_path: Path,
+    resolved_root: Option<Rc<ResolvedDir>>,
+    /// Ordered by path, shortest first, because `--shard` needs the same result for any `readdir` order.
+    symlinked_dirs_to_scan: BTreeMap<(usize, Box<[u8]>), SymlinkedScanEntry>,
+    current_symlinked_dir: Option<Rc<ResolvedDir>>,
+    /// Real paths of scanned directories that are part of a symlink cycle.
+    dirs_in_cycles: StringSet,
+    /// Targets of the `SymlinkToAncestor` entries that were scanned.
+    scanned_ancestor_targets: StringSet,
 }
 
-/// Filters and ignore patterns match a path as it is spelled. Two spellings find the same files only if
-/// both have got as far.
-#[derive(PartialEq, Eq, Hash)]
-struct ScannedDir<'a> {
+struct ResolvedDir {
     real_path: Box<[u8]>,
-    filter: FilterProgress<'a>,
-    ignore: Vec<bool>,
+    /// The directory this one was listed in, which for a symlink is not the parent of `real_path`.
+    parent: Option<Rc<ResolvedDir>>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum FilterProgress<'a> {
-    /// Every path below the directory passes.
-    Matched,
-    /// The longest start of a filter that the path of the directory ends with.
-    Started(&'a [u8]),
+impl ResolvedDir {
+    fn child_at(self: &Rc<Self>, real_path: &[u8]) -> Rc<ResolvedDir> {
+        Rc::new(ResolvedDir {
+            real_path: real_path.into(),
+            parent: Some(Rc::clone(self)),
+        })
+    }
+
+    fn child_named(self: &Rc<Self>, name: &[u8]) -> Rc<ResolvedDir> {
+        self.child_at(&Path::join(&[&self.real_path, name]))
+    }
+
+    /// Starts with `self`, like [`bun_paths::ancestors`].
+    fn ancestors(&self) -> impl Iterator<Item = &ResolvedDir> {
+        core::iter::successors(Some(self), |dir| dir.parent.as_deref())
+    }
+
+    fn is_at_or_above_ancestor(&self) -> bool {
+        (self.ancestors().skip(1))
+            .any(|ancestor| strip_prefix(&ancestor.real_path, &self.real_path).is_some())
+    }
+}
+
+/// A directory whose path below the root has a symlink in it.
+struct SymlinkedScanEntry {
+    dir: Rc<ResolvedDir>,
+    kind: SymlinkedScanEntryKind,
+}
+
+enum SymlinkedScanEntryKind {
+    Directory,
+    Symlink,
+    /// A `Symlink` whose target [`ResolvedDir::is_at_or_above_ancestor`].
+    SymlinkToAncestor,
+    /// A symlink inside a symlinked directory.
+    NestedSymlink,
 }
 
 // FIFO queue of scan entries (pop_front / push_back).
@@ -99,9 +131,12 @@ impl<'a> Scanner<'a> {
             has_iterated: false,
             search_count: 0,
             current_dir: None,
-            dirs_behind_links: BTreeSet::new(),
-            is_behind_link: false,
-            scanned_behind_links: HashMap::default(),
+            root_path: Path::new(),
+            resolved_root: None,
+            symlinked_dirs_to_scan: BTreeMap::new(),
+            current_symlinked_dir: None,
+            dirs_in_cycles: StringSet::new(),
+            scanned_ancestor_targets: StringSet::new(),
         })
     }
 
@@ -138,6 +173,10 @@ impl<'a> Scanner<'a> {
             return Err(ScanError::DoesNotExist);
         }
         let path: &[u8] = &path;
+        self.root_path = Path::from(path);
+        self.resolved_root = None;
+        self.dirs_in_cycles = StringSet::new();
+        self.scanned_ancestor_targets = StringSet::new();
 
         let root = self
             .read_dir_with_name(path, None)
@@ -205,15 +244,20 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        self.is_behind_link = true;
-        while let Some((_, path)) = self.dirs_behind_links.pop_first() {
-            if let Ok(dir) = open_dir(Fd::cwd(), &path)
-                && !self.was_scanned_behind_link(&dir, &path)?
-            {
-                self.scan_dir(dir, &path)?;
+        while let Some(((_, dir_path), entry)) = self.symlinked_dirs_to_scan.pop_first() {
+            if self.reenters_cycle(&entry) {
+                continue;
+            }
+            if let SymlinkedScanEntryKind::SymlinkToAncestor = entry.kind {
+                self.scanned_ancestor_targets.insert(&entry.dir.real_path)?;
+            }
+            if let Ok(dir) = open_dir(Fd::cwd(), &dir_path) {
+                self.current_symlinked_dir = Some(entry.dir);
+                let result = self.scan_dir(dir, &dir_path);
+                self.current_symlinked_dir = None;
+                result?;
             }
         }
-        self.is_behind_link = false;
 
         Ok(())
     }
@@ -231,54 +275,74 @@ impl<'a> Scanner<'a> {
         result.map(drop).map_err(|_| ScanError::OutOfMemory)
     }
 
-    /// Links can lead to one directory by any number of paths, or in a circle.
-    fn was_scanned_behind_link(&mut self, dir: &Dir, path: &[u8]) -> Result<bool, AllocError> {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let Ok(real_path) = bun_sys::get_fd_path(dir.fd, &mut buf) else {
-            return Ok(false);
-        };
-        let mut relative = Path::relative(self.top_level_dir(), path);
-        relative.push_trailing_sep();
-        let scanned = self.scanned_behind_links.get_or_put(ScannedDir {
-            real_path: (&*real_path).into(),
-            filter: self.filter_progress(&relative),
-            ignore: self.ignore_progress(&relative),
-        })?;
-        Ok(scanned.found_existing)
-    }
-
-    fn filter_progress(&self, dir: &[u8]) -> FilterProgress<'a> {
-        if self.does_path_match_filter(dir) {
-            return FilterProgress::Matched;
-        }
-
-        let mut started: &[u8] = b"";
-        for filter in self.filter_names {
-            if let Some(len) = (started.len() + 1..filter.len())
-                .rev()
-                .find(|&len| dir.ends_with(&filter[..len]))
+    /// `symlink_target` is empty unless `dir_path` is a symlink.
+    #[cold]
+    fn enqueue_symlinked_dir(&mut self, dir_path: &[u8], symlink_target: &[u8]) {
+        let entry = if let Some(parent) = &self.current_symlinked_dir {
+            let entry = if symlink_target.is_empty() {
+                SymlinkedScanEntry {
+                    dir: parent.child_named(basename(dir_path)),
+                    kind: SymlinkedScanEntryKind::Directory,
+                }
+            } else {
+                SymlinkedScanEntry {
+                    dir: parent.child_at(symlink_target),
+                    kind: SymlinkedScanEntryKind::NestedSymlink,
+                }
+            };
+            if let Some(cycle_start) =
+                (parent.ancestors()).position(|ancestor| ancestor.real_path == entry.dir.real_path)
             {
-                started = &filter[..len];
+                for dir in parent.ancestors().take(cycle_start + 1) {
+                    self.dirs_in_cycles.insert(&dir.real_path).unwrap_or_oom();
+                }
+                return;
             }
-        }
-        FilterProgress::Started(started)
+            entry
+        } else {
+            let parent = self.resolve_from_root(dirname_or_root(dir_path));
+            let dir = parent.child_at(symlink_target);
+            let kind = if dir.is_at_or_above_ancestor() {
+                SymlinkedScanEntryKind::SymlinkToAncestor
+            } else {
+                SymlinkedScanEntryKind::Symlink
+            };
+            SymlinkedScanEntry { dir, kind }
+        };
+        self.symlinked_dirs_to_scan
+            .insert((dir_path.len(), dir_path.into()), entry);
     }
 
-    /// Whether the start of each pattern, up to each of its `/`, matches `dir`.
-    fn ignore_progress(&self, dir: &[u8]) -> Vec<bool> {
-        let mut matches = Vec::new();
-        for pattern in self.path_ignore_patterns {
-            let mut start = Vec::new();
-            for part in pattern.pattern().split_inclusive(|&byte| byte == b'/') {
-                start.extend_from_slice(part);
-                matches.push(bun_glob::r#match(&start, dir).matches());
-                // The `/` can be between braces.
-                start.push(b'}');
-                matches.push(bun_glob::r#match(&start, dir).matches());
-                start.pop();
+    /// `dir_path` has no symlink in it below the root.
+    fn resolve_from_root(&mut self, dir_path: &[u8]) -> Rc<ResolvedDir> {
+        let root = self.resolved_root.get_or_insert_with(|| {
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let real_path = open_dir(Fd::cwd(), &self.root_path)
+                .and_then(|root| bun_sys::get_fd_path(root.fd, &mut buf))
+                .map_or(self.root_path.as_bytes(), |real_path| real_path);
+            Rc::new(ResolvedDir {
+                real_path: real_path.into(),
+                parent: None,
+            })
+        });
+        components(strip_prefix(dir_path, &self.root_path).unwrap_or_default())
+            .fold(Rc::clone(root), |dir, name| dir.child_named(name))
+    }
+
+    /// The ancestor check alone leaves n! paths through n directories that symlink to each other.
+    fn reenters_cycle(&self, entry: &SymlinkedScanEntry) -> bool {
+        let is_in_cycle = |dir: &ResolvedDir| self.dirs_in_cycles.contains(&dir.real_path);
+        is_in_cycle(&entry.dir)
+            && match entry.kind {
+                SymlinkedScanEntryKind::Directory | SymlinkedScanEntryKind::Symlink => false,
+                SymlinkedScanEntryKind::SymlinkToAncestor => {
+                    self.scanned_ancestor_targets.contains(&entry.dir.real_path)
+                }
+                SymlinkedScanEntryKind::NestedSymlink => {
+                    entry.dir.parent.as_deref().is_some_and(is_in_cycle)
+                        || entry.dir.is_at_or_above_ancestor()
+                }
             }
-        }
-        matches
     }
 
     /// `handle` stays owned by the caller; the resolver caches the listing but not the fd.
@@ -403,9 +467,9 @@ impl<'a> Scanner<'a> {
 
                 self.search_count += 1;
 
-                if self.is_behind_link || !entry.symlink(&self.fs().fs, false).is_empty() {
-                    self.dirs_behind_links
-                        .insert((dir_path.len(), dir_path.as_bytes().into()));
+                let symlink_target = entry.symlink(&self.fs().fs, false);
+                if !symlink_target.is_empty() || self.current_symlinked_dir.is_some() {
+                    self.enqueue_symlinked_dir(&dir_path, symlink_target);
                     return;
                 }
 

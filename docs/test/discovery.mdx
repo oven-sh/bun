@@ -22,7 +22,7 @@ By default, `bun test` ignores:
 - Hidden directories (those starting with a period `.`)
 - Files that don't have JavaScript-like extensions (based on available [loaders](/bundler/loaders))
 
-Symbolic links to directories are followed. When several links lead to the same directory, `bun test` searches it through the shortest path, and through the others only if a filter or an ignore pattern tells them apart.
+`bun test` follows symlinks to directories and stops at symlink cycles.
 
 ## Customizing Test Discovery
 

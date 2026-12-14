@@ -2627,15 +2627,16 @@ describe.concurrent("test file discovery (scanner)", () => {
     expect(exitCode).toBe(0);
   });
 
-  describe.concurrent("links to directories", () => {
-    const logs = (name: string) => `import { test } from "bun:test"; test("t", () => console.log("ran ${name}"));`;
+  describe.concurrent("symlinked directories", () => {
+    const testThatPrints = (name: string) =>
+      `import { test } from "bun:test"; test("t", () => console.log("ran ${name}"));`;
 
-    /** Runs in `project`. `links` maps the path of a link to its target, both relative to the directory above. */
-    async function scan(files: Record<string, string>, links: Record<string, string>, ...args: string[]) {
-      using dir = tempDir("scanner-links", { "project/package.json": "{}", ...files });
-      for (const [link, target] of Object.entries(links)) {
-        mkdirSync(dirname(join(String(dir), link)), { recursive: true });
-        symlinkSync(join(String(dir), target), join(String(dir), link), "junction");
+    /** Runs in `project`. `symlinks` maps each symlink to its target, both relative to the parent of `project`. */
+    async function runTests(files: Record<string, string>, symlinks: Record<string, string>, ...args: string[]) {
+      using dir = tempDir("scanner-symlinks", { "project/package.json": "{}", ...files });
+      for (const [symlink, target] of Object.entries(symlinks)) {
+        mkdirSync(dirname(join(String(dir), symlink)), { recursive: true });
+        symlinkSync(join(String(dir), target), join(String(dir), symlink), "junction");
       }
       await using proc = Bun.spawn({
         cmd: [bunExe(), "test", ...args],
@@ -2647,108 +2648,169 @@ describe.concurrent("test file discovery (scanner)", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       return {
         ran: [...stdout.matchAll(/^ran (\w+)/gm)].map(match => match[1]).sort(),
-        files: Number(stderr.match(/across (\d+) files?/)?.[1]),
+        fileCount: Number(stderr.match(/across (\d+) files?/)?.[1]),
         exitCode,
       };
     }
 
-    // Once by the path without links, and once through them.
-    test.each<[string, Record<string, string>]>([
-      ["to the directory itself", { "project/x": "project" }],
-      ["twice to the directory itself", { "project/x": "project", "project/y": "project" }],
-      ["from two subdirectories to the root", { "project/a/up": "project", "project/b/up": "project" }],
-      ["through another link", { "project/out": "out", "out/x": "project", "out/y": "project" }],
-    ])("ends at a circle: %s", async (_, links) => {
-      const files = { "project/a.test.ts": logs("a"), "out/.gitkeep": "" };
-      expect(await scan(files, links)).toEqual({ ran: ["a"], files: 2, exitCode: 0 });
-      expect(await scan(files, links, "a.test")).toEqual({ ran: ["a"], files: 2, exitCode: 0 });
-      expect(await scan(files, links, "./")).toEqual({ ran: ["a"], files: 2, exitCode: 0 });
+    test.each<[string, Record<string, string>, number]>([
+      ["one symlink to the root", { "project/x": "project" }, 2],
+      ["two symlinks to the root", { "project/x": "project", "project/y": "project" }, 2],
+      ["symlinks to the root in two subdirectories", { "project/a/up": "project", "project/b/up": "project" }, 2],
+      ["nested symlinks to the root", { "project/out": "out", "out/x": "project", "out/y": "project" }, 1],
+      ["two symlinks to the parent of the root", { "project/x": ".", "project/y": "." }, 1],
+    ])("terminates on a cycle: %s", async (_, symlinks, fileCount) => {
+      const files = { "project/a.test.ts": testThatPrints("a"), "out/.gitkeep": "" };
+      const runs = [runTests(files, symlinks), runTests(files, symlinks, "a.test"), runTests(files, symlinks, "./")];
+      expect(await Promise.all(runs)).toEqual(runs.map(() => ({ ran: ["a"], fileCount, exitCode: 0 })));
     });
 
-    test("ends at a circle whose links keep spelling the start of a filter", async () => {
-      const links = { "project/x": "project", "project/y": "project" };
-      expect(await scan({ "project/a.test.ts": logs("a") }, links, "x/x/a")).toEqual({
+    test("terminates when every directory has a symlink to every other directory", async () => {
+      const names = [..."abcdefghijkl"];
+      const symlinks = names.flatMap(from =>
+        names.filter(to => to !== from).map(to => [`project/${from}/${to}`, `project/${to}`]),
+      );
+      const files = Object.fromEntries(names.map(name => [`project/${name}/.gitkeep`, ""]));
+      files["project/a/a.test.ts"] = testThatPrints("a");
+      expect(await runTests(files, Object.fromEntries(symlinks))).toEqual({
         ran: ["a"],
-        files: 1,
+        fileCount: names.length,
         exitCode: 0,
       });
     });
 
-    test("finds the neighbours of the root through a link to its parent", async () => {
-      const files = { "project/a.test.ts": logs("a"), "neighbour/b.test.ts": logs("b") };
-      expect(await scan(files, { "project/up": "." })).toEqual({ ran: ["a", "b"], files: 3, exitCode: 0 });
-    });
-
-    test("scans a directory once, however many paths lead to it", async () => {
-      const links: Record<string, string> = { "project/x": "0", "project/y": "0" };
-      const files: Record<string, string> = { "6/a.test.ts": logs("a") };
-      for (let level = 0; level < 6; level++) {
-        links[`${level}/x`] = links[`${level}/y`] = String(level + 1);
-        files[`${level}/.gitkeep`] = "";
-      }
-      expect(await scan(files, links)).toEqual({ ran: ["a"], files: 1, exitCode: 0 });
-    });
-
-    describe.each(["admin", "web"])("a filter finds a file by its path through %s", app => {
-      test.each([
-        [app, ["a", "b"]],
-        [`${app}/shared`, ["a", "b"]],
-        [`${app}/shared/`, ["a", "b"]],
-        [`${app}/shared/a`, ["a"]],
-        [`${app}/shared/nested/b`, ["b"]],
-        [`${app.slice(1)}/shared/nes`, ["b"]],
-      ])("%s", async (filter, ran) => {
-        const files = { "shared/a.test.ts": logs("a"), "shared/nested/b.test.ts": logs("b") };
-        const links = { "project/admin/shared": "shared", "project/web/shared": "shared" };
-        expect(await scan(files, links, filter)).toEqual({ ran, files: ran.length, exitCode: 0 });
-      });
-    });
-
-    describe.each(["admin", "web"])("a file that is ignored by its path through %s is found by the other", app => {
-      test.each([
-        `${app}/shared/nested/**`,
-        `${app}/**/b.test.ts`,
-        `**/${app}/*/nested/**`,
-        `{${app},other}/shared/nested/**`,
-        `{other,${app}/shared/nested}/**`,
-      ])("%s", async pattern => {
-        const files = { "shared/a.test.ts": logs("a"), "shared/nested/b.test.ts": logs("b") };
-        const links = { "project/admin/shared": "shared", "project/web/shared": "shared" };
-        expect(await scan(files, links, "--path-ignore-patterns", pattern)).toEqual({
-          ran: ["a", "b"],
-          files: 3,
-          exitCode: 0,
-        });
-      });
-    });
-
-    test("ends at a circle whose links keep spelling the start of an ignore pattern", async () => {
-      const links = { "project/x": "project", "project/y": "project" };
-      expect(await scan({ "project/a.test.ts": logs("a") }, links, "--path-ignore-patterns", "**/x/y/z/**")).toEqual({
-        ran: ["a"],
-        // ., x, y and x/y
-        files: 4,
+    test("finds tests in a sibling directory once through two symlinks to the parent of the root", async () => {
+      const files = { "project/a.test.ts": testThatPrints("a"), "sibling/b.test.ts": testThatPrints("b") };
+      expect(await runTests(files, { "project/x": ".", "project/y": "." })).toEqual({
+        ran: ["a", "b"],
+        fileCount: 2,
         exitCode: 0,
       });
     });
 
-    test("--shard deals the same paths in whatever order the links are listed", async () => {
-      const files = { "project/dir/m.test.ts": logs("m"), "shared/s.test.ts": logs("s") };
-      const links = Object.fromEntries([..."nopqrstauvwxyz"].map(name => [`project/dir/${name}`, "shared"]));
-      // dir/a/s.test.ts, dir/m.test.ts
-      expect(await Promise.all([scan(files, links, "--shard=1/2"), scan(files, links, "--shard=2/2")])).toEqual([
-        { ran: ["s"], files: 1, exitCode: 0 },
-        { ran: ["m"], files: 1, exitCode: 0 },
+    test("a filter matches a path through a symlink to the root", async () => {
+      const files = { "project/a.test.ts": testThatPrints("a") };
+      expect(await runTests(files, { "project/x": "project" }, "x/a")).toEqual({
+        ran: ["a"],
+        fileCount: 1,
+        exitCode: 0,
+      });
+    });
+
+    test("a filter matches a path through a symlink to its own directory that has another symlink to it", async () => {
+      const files = { "project/pkg/a.test.ts": testThatPrints("a") };
+      const symlinks = { "project/pkg/current": "project/pkg", "project/x": "project/pkg" };
+      expect(await runTests(files, symlinks, "pkg/current/a")).toEqual({ ran: ["a"], fileCount: 1, exitCode: 0 });
+    });
+
+    test.each<[string, Record<string, string>, number]>([
+      [
+        "nested symlinks",
+        {
+          "project/a/x": "out",
+          "project/b/x": "out",
+          "out/self": "out",
+          "out/c": "project/c",
+          "project/c/self": "project/c",
+        },
+        2,
+      ],
+      [
+        "symlinks above the argument",
+        { "project/a/up": "project", "project/b/x": "out", "out/up": "project", "project/b/longer": "project" },
+        3,
+      ],
+    ])("a cycle found under one path argument does not affect the next: %s", async (_, symlinks, fileCount) => {
+      const files = { "project/c/c.test.ts": testThatPrints("c") };
+      expect(await runTests(files, symlinks, "./a", "./b")).toEqual({ ran: ["c"], fileCount, exitCode: 0 });
+    });
+
+    test("terminates when symlinked directories each have a symlink above their ancestors", async () => {
+      const names = [..."abcdefgh"];
+      const symlinks = Object.fromEntries(names.map(name => [`out/${name}/top`, "."]));
+      const files = { "sibling/a.test.ts": testThatPrints("a") };
+      expect(await runTests(files, { ...symlinks, "project/out": "out" })).toEqual({
+        ran: ["a"],
+        fileCount: 1,
+        exitCode: 0,
+      });
+    });
+
+    test("--shard does not depend on the readdir order of symlinks", async () => {
+      const files = { "project/dir/m.test.ts": testThatPrints("m"), "sibling/n.test.ts": testThatPrints("n") };
+      const symlinks = Object.fromEntries([..."nopqrstauvwxyz"].map(name => [`project/dir/${name}`, "."]));
+      // Sorted: dir/a/sibling/n.test.ts, dir/m.test.ts
+      expect(
+        await Promise.all([runTests(files, symlinks, "--shard=1/2"), runTests(files, symlinks, "--shard=2/2")]),
+      ).toEqual([
+        { ran: ["n"], fileCount: 1, exitCode: 0 },
+        { ran: ["m"], fileCount: 1, exitCode: 0 },
       ]);
     });
 
-    test("each of two filters finds a file by its own path", async () => {
-      const files = { "shared/a.test.ts": logs("a"), "shared/nested/b.test.ts": logs("b") };
-      const links = { "project/admin/shared": "shared", "project/web/shared": "shared" };
-      expect(await scan(files, links, "admin/shared/a", "web/shared/nested")).toEqual({
-        ran: ["a", "b"],
-        files: 2,
-        exitCode: 0,
+    test("follows every path when there is no cycle", async () => {
+      const symlinks: Record<string, string> = { "project/x": "0", "project/y": "0" };
+      const files: Record<string, string> = { "2/a.test.ts": testThatPrints("a") };
+      for (const level of [0, 1]) {
+        symlinks[`${level}/x`] = symlinks[`${level}/y`] = String(level + 1);
+        files[`${level}/.gitkeep`] = "";
+      }
+      expect(await runTests(files, symlinks)).toEqual({ ran: ["a"], fileCount: 8, exitCode: 0 });
+    });
+
+    test("follows both symlinks to the parent of a hidden directory, which is not a cycle", async () => {
+      const files = { "out/a.test.ts": testThatPrints("a") };
+      const symlinks = { "out/.hidden/x": "out", "out/.hidden/y": "out", "project/hidden": "out/.hidden" };
+      expect(await runTests(files, symlinks)).toEqual({ ran: ["a"], fileCount: 2, exitCode: 0 });
+    });
+
+    describe.each<[string, Record<string, string>]>([
+      ["without a cycle", {}],
+      ["that contains a cycle", { "shared/self": "shared", "shared/nested/up": "shared" }],
+    ])("two symlinks to one directory %s", (_, cycleSymlinks) => {
+      const files = { "shared/a.test.ts": testThatPrints("a"), "shared/nested/b.test.ts": testThatPrints("b") };
+      const symlinks = { "project/admin/shared": "shared", "project/web/shared": "shared", ...cycleSymlinks };
+
+      describe.each(["admin", "web"])("%s", app => {
+        test("a filter matches the path through this symlink", async () => {
+          expect(await runTests(files, symlinks, `${app}/shared/nested/b`)).toEqual({
+            ran: ["b"],
+            fileCount: 1,
+            exitCode: 0,
+          });
+        });
+
+        test("a file ignored through this symlink still runs through the other", async () => {
+          const pattern = `@(${app}/shared/nested|other)/**`;
+          expect(await runTests(files, symlinks, "--path-ignore-patterns", pattern)).toEqual({
+            ran: ["a", "b"],
+            fileCount: 3,
+            exitCode: 0,
+          });
+        });
+      });
+
+      test.each(["admin", "web"])("a filter matches the path through nested symlink %s", async app => {
+        const nestedSymlinks = { "apps/admin/shared": "shared", "apps/web/shared": "shared", "project/apps": "apps" };
+        expect(await runTests(files, { ...nestedSymlinks, ...cycleSymlinks }, `${app}/shared/nested/b`)).toEqual({
+          ran: ["b"],
+          fileCount: 1,
+          exitCode: 0,
+        });
+      });
+
+      test("--preserve-symlinks runs a file once per symlink", async () => {
+        const filesImportingParent = {
+          "shared/a.test.ts": `import { test } from "bun:test"; import app from "../app"; test("t", () => console.log("ran " + app));`,
+          "shared/nested/.gitkeep": "",
+          "project/admin/app.ts": `export default "admin";`,
+          "project/web/app.ts": `export default "web";`,
+        };
+        expect(await runTests(filesImportingParent, symlinks, "--preserve-symlinks")).toEqual({
+          ran: ["admin", "web"],
+          fileCount: 2,
+          exitCode: 0,
+        });
       });
     });
   });

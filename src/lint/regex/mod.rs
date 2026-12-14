@@ -173,7 +173,7 @@ pub fn characters_of_class(class: &[u8], flags: Flags) -> Option<bun_yarr::Chara
 fn compile(pattern: &[u8], flags: Flags) -> Result<Compiled, SyntaxError> {
     Compiled::new(Subject::new(pattern, false).text(), yarr_flags(flags)).map_err(|error| {
         SyntaxError::unsupported(match error {
-            bun_yarr::Error::TooLarge => "Regular expression too large",
+            bun_yarr::Error::TooLarge => validator::TOO_LARGE,
             bun_yarr::Error::UnknownProperty => "Invalid property name",
             bun_yarr::Error::Syntax => "JavaScriptCore does not accept it",
         })

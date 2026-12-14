@@ -216,10 +216,17 @@ mod oxc_text {
         ("Unknown modifiers", "Valid modifiers are: i, m, s");
 }
 
+pub(super) const TOO_LARGE: &str = "Regular expression too large";
+
 impl SyntaxError {
     /// The message without the regular expression: `Unterminated group`.
     pub fn reason(&self) -> &str {
         self.message.get(self.reason as usize..).unwrap_or_default()
+    }
+
+    /// The pattern may be valid. How deep it can nest depends on the build and the stack.
+    pub fn is_too_large(&self) -> bool {
+        self.reason() == TOO_LARGE
     }
 
     pub(super) fn unsupported(reason: &str) -> SyntaxError {
@@ -642,7 +649,7 @@ impl<'s, 'h> Validator<'s, 'h> {
     fn check_size(&mut self) -> Consumed<()> {
         if self.source.len() >= u32::MAX as usize / 2 {
             self.source = &[];
-            return self.raise("Regular expression too large");
+            return self.raise(TOO_LARGE);
         }
         Ok(())
     }
@@ -994,7 +1001,7 @@ impl<'s, 'h> Validator<'s, 'h> {
     /// Call on entering a group or a class. regexpp overflows its stack instead.
     fn enter(&mut self) -> Consumed<()> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
-            return self.raise("Regular expression too large");
+            return self.raise(TOO_LARGE);
         }
         Ok(())
     }
@@ -1296,6 +1303,13 @@ impl<'s, 'h> Validator<'s, 'h> {
     }
 
     fn consume_term(&mut self) -> Consumed {
+        // Most terms are a plain character, and no other term starts with one.
+        if self.consume_pattern_character() {
+            return self.consume_optional_quantifier();
+        }
+        if self.is(b'|') || self.is(b')') {
+            return Ok(false);
+        }
         if self.strict() {
             return Ok(self.consume_assertion()?
                 || (self.consume_atom()? && self.consume_optional_quantifier()?));
@@ -1306,7 +1320,9 @@ impl<'s, 'h> Validator<'s, 'h> {
     }
 
     fn consume_optional_quantifier(&mut self) -> Consumed {
-        self.consume_quantifier(false)?;
+        if matches!(u8::try_from(self.cp), Ok(b'*' | b'+' | b'?' | b'{')) {
+            self.consume_quantifier(false)?;
+        }
         Ok(true)
     }
 
@@ -1420,8 +1436,7 @@ impl<'s, 'h> Validator<'s, 'h> {
     }
 
     fn consume_atom(&mut self) -> Consumed {
-        Ok(self.consume_pattern_character()
-            || self.consume_dot()
+        Ok(self.consume_dot()
             || self.consume_reverse_solidus_atom_escape()?
             || self.consume_character_class()?.is_some()
             || self.consume_capturing_group()?
@@ -1626,12 +1641,8 @@ impl<'s, 'h> Validator<'s, 'h> {
     fn consume_extended_pattern_character(&mut self) -> bool {
         let start = self.pos();
         let cp = self.cp;
-        if cp != EOF
-            && !matches!(
-                u8::try_from(cp),
-                Ok(b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b'|')
-            )
-        {
+        // `consume_term` takes the plain ones.
+        if matches!(u8::try_from(cp), Ok(b']' | b'{' | b'}')) {
             self.advance();
             self.handler.on_character(start, self.pos(), cp as u32);
             return true;

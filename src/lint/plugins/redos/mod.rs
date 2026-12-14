@@ -8,10 +8,10 @@
 //! 3. Does the whole match fail on the slowest input of 2, or can the paths that multiply not fail at all? ([`failing`])
 //! 4. What about the paths that it does try? It stops at the first success, so `(a|a)*` is linear and `(a|a)*$` is not
 //!    ([`Automaton::tried_paths`]; Sugiyama and Minamide, 2014). If the automaton is exact, so is the answer.
-//! 5. If not, inputs that are slow for the automata are tried on the real pattern ([`measure`]).
-//! 6. Measuring is too much work for a long input. Does 3 hold for just the paths that are exact? ([`Paths::certain`])
+//! 5. If not, does 3 hold for just the paths that are exact? ([`Paths::certain`])
+//! 6. If it can be slower than that, inputs that are slow for the automata are tried on the real pattern ([`measure`]).
 //!
-//! recheck has a genetic search for 5, and timeouts. A linter has to say the same on every machine, so here the inputs
+//! recheck has a genetic search for 6, and timeouts. A linter has to say the same on every machine, so here the inputs
 //! are a fixed list, and the limit is a [`Budget`] of work.
 
 mod alphabet;
@@ -143,8 +143,10 @@ fn analyze(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
         unicode: flags.unicode,
         unicode_sets: flags.unicode_sets,
     };
-    let Ok(ast) = parse_pattern(source, mode, Options::default()) else {
-        return Verdict::Safe;
+    let ast = match parse_pattern(source, mode, Options::default()) {
+        Ok(ast) => ast,
+        Err(error) if error.is_too_large() => return Verdict::Unknown,
+        Err(_) => return Verdict::Safe,
     };
     if shortcut::is_linear(&ast, flags) {
         return Verdict::Safe;
@@ -154,10 +156,13 @@ fn analyze(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
     };
     let mut analysis = Analysis {
         pattern: &pattern,
+        reads_code_points: mode.unicode || mode.unicode_sets,
         allowed,
         runs: &RefCell::default(),
         ceiling: Complexity::Exponential,
         worst: None,
+        proved: None,
+        doubted: LINEAR,
     };
     let is_safe = if pattern.alphabet.characters.len() <= u64::BITS as usize {
         analysis.run::<1>()
@@ -165,9 +170,6 @@ fn analyze(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
         analysis.run::<WIDE>()
     };
     match analysis.worst.map(|it| attack(&pattern, it)) {
-        Some(attack) if (mode.unicode || mode.unicode_sets) && has_both_surrogates(&attack) => {
-            Verdict::Unknown
-        }
         Some(attack) => Verdict::Vulnerable(attack),
         None if is_safe == Some(true) => Verdict::Safe,
         None => Verdict::Unknown,
@@ -238,12 +240,17 @@ struct Study {
 
 struct Analysis<'a> {
     pattern: &'a Pattern,
+    reads_code_points: bool,
     allowed: Complexity,
     runs: &'a RefCell<Runs>,
     /// No input that can be measured is slower than this.
     ceiling: Complexity,
     /// The worst that is known to happen, if that is more than allowed.
     worst: Option<Witness>,
+    /// From [`Analysis::prove`], and not recorded yet.
+    proved: Option<Witness>,
+    /// The worst on an input that may not exist as a string.
+    doubted: Complexity,
 }
 
 /// How many witnesses of one automaton are measured, and with how many letters at either end.
@@ -269,7 +276,12 @@ impl Analysis<'_> {
     }
 
     fn record(&mut self, witness: Witness) {
-        if witness.complexity > self.to_beat() {
+        if witness.complexity <= self.to_beat() {
+            return;
+        }
+        if self.reads_code_points && has_both_surrogates(&attack(self.pattern, witness.clone())) {
+            self.doubted = self.doubted.max(witness.complexity);
+        } else {
             self.worst = Some(witness);
         }
     }
@@ -320,11 +332,11 @@ impl Analysis<'_> {
         if self.is_worth_measuring(bound) {
             if looks_behind {
                 self.repeat_tails::<N>(bound);
-            } else {
-                self.prove::<N>();
+            } else if let Some(witness) = self.proved.take() {
+                self.record(witness);
             }
         }
-        Some(is_complete && bound <= self.to_beat())
+        Some(is_complete && bound.max(self.doubted) <= self.to_beat())
     }
 
     fn all_paths<const N: usize>(&self, model: Model, budget: &Budget) -> Option<Paths<N>> {
@@ -333,20 +345,15 @@ impl Analysis<'_> {
     }
 
     /// Looks for an input on which the certain paths multiply and all paths fail.
-    fn prove<const N: usize>(&mut self) -> Option<()> {
-        let budget = &Budget::new();
-        let paths = self.all_paths::<N>(Model::Looped, budget)?;
-        let certain = paths.certain();
-        let ambiguity = Ambiguity::new(&certain, Wanted::All, Counted::Any, &Budget::small());
-        let witness = ambiguity
+    fn prove<const N: usize>(&self, paths: &Paths<N>) -> Option<Witness> {
+        let (certain, budget) = (paths.certain(), &Budget::new());
+        Ambiguity::new(&certain, Wanted::All, Counted::Any, &Budget::small())
             .witnesses(budget)
             .take_while(|it| it.complexity > self.to_beat())
             .find_map(|it| {
-                let suffix = failing::confirm(&paths, &it, Source::CertainPaths, budget)?;
+                let suffix = failing::confirm(paths, &it, Source::CertainPaths, budget)?;
                 Some(Witness { suffix, ..it })
-            })?;
-        self.record(witness);
-        Some(())
+            })
     }
 
     /// A lookbehind reads from its end, so the loop in `(?<=<a[^>]* b=)\w` is slow if only what follows it repeats.
@@ -453,6 +460,13 @@ impl Analysis<'_> {
         }
         if !program.differences.any() {
             bound = self.decide(&automaton, &paths, &suspects, bound);
+        }
+        if model == Model::Looped && bound > self.to_beat() {
+            self.proved = self.prove(&paths);
+            // At the bound there is nothing left to measure.
+            if let Some(witness) = self.proved.take_if(|it| it.complexity == bound) {
+                self.record(witness);
+            }
         }
         Some(Study {
             program,

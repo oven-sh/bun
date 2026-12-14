@@ -21,6 +21,16 @@ struct Jump {
     steps: u32,
 }
 
+impl Jump {
+    /// Both in one, where the outcome of the first op is already known.
+    fn then(self, next: Jump) -> Jump {
+        Jump {
+            steps: self.steps + next.steps,
+            ..next
+        }
+    }
+}
+
 /// An [`Instruction`] for which it is known whether the iteration is still empty, so there is no `Enter` or `Leave`.
 #[derive(Copy, Clone)]
 enum Op {
@@ -297,20 +307,23 @@ impl<'a> Machine<'a> {
                             steps += more;
                             break result;
                         }
-                        if matches!(self.ops[first.to as usize], Op::Read(set, _) if !reads(set, at))
-                        {
-                            Jump {
-                                steps: first.steps + second.steps,
-                                ..second
+                        let frame = Frame {
+                            op,
+                            at,
+                            captures,
+                            open: self.open.len() as u32,
+                        };
+                        match self.ops[first.to as usize] {
+                            Op::Read(set, next) if reads(set, at) => {
+                                self.stack.push(frame);
+                                at += 1;
+                                first.then(next)
                             }
-                        } else {
-                            self.stack.push(Frame {
-                                op,
-                                at,
-                                captures,
-                                open: self.open.len() as u32,
-                            });
-                            first
+                            Op::Read(..) => first.then(second),
+                            _ => {
+                                self.stack.push(frame);
+                                first
+                            }
                         }
                     }
                     Op::Look { body, .. } => {
@@ -327,12 +340,16 @@ impl<'a> Machine<'a> {
                         let other_end = self.captures.get(captures)[group as usize]
                             & !(u64::from(UNSET) << shift);
                         let mut value = other_end | (u64::from(at) << shift);
-                        if let Some(text) = text_of(input, value) {
-                            work += text.len() / 32;
-                            value = *first_capture.entry(text).or_insert(value);
+                        let text = text_of(input, value);
+                        work += text.map_or(0, |it| it.len() / 32) + self.row.len() * 2;
+                        // Most captures are thrown away by the next instruction.
+                        if !matches!(self.ops[next.to as usize], Op::Read(set, _) if !reads(set, at))
+                        {
+                            if let Some(text) = text {
+                                value = *first_capture.entry(text).or_insert(value);
+                            }
+                            captures = self.with_group(captures, group, value);
                         }
-                        work += self.row.len() * 2;
-                        captures = self.with_group(captures, group, value);
                         next
                     }
                     Op::Clear { group, next } => {

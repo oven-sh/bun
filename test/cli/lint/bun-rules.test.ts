@@ -2564,6 +2564,14 @@ describe.concurrent("bun/no-redos", () => {
     "a long text, a lookahead that succeeds and a loop after the backreference": {
       "O(n^2)": [/(?=<a)x|<(abcdefgh[^>]+)>.*<\/\1>(?:y+)+/],
     },
+    "an input that no string has does not hide one that is measured": {
+      exponential: [
+        /^(?:(?:\u{D800}\u{DC00}|\u{D800}|\u{DC00})*|(\w)\1(a+)+)$/u,
+        /^(?:(\w)\1(a+)+|(?:\u{D800}\u{DC00}|\u{D800}|\u{DC00})*)$/u,
+        /^(?:😀|😀)*$/,
+      ],
+      unknown: [/^\u{DC00}\u{D800}(?:a|a){1,40}$/u, /^(?:\u{D800}\u{DC00}|\u{D800}|\u{DC00})*$/v],
+    },
     "too many counts to unroll": {
       "O(n^2)": [/a[^a]{1,4000}a|b[^b]{1,4000}b|c[^c]{1,4000}c|foo\(\s*[^)]{1,4000}\s*\)/],
     },
@@ -2694,6 +2702,16 @@ describe.concurrent("bun/no-redos", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("a pattern that is too deep for the parser is not called safe", async () => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { reportUnknown: true }] } }),
+      "a.js": `RegExp("a+${Buffer.alloc(300_000, "(")}b${Buffer.alloc(300_000, ")")}");`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ messageId: "unknown" }]);
+    expect(exitCode).toBe(1);
+  });
+
   const doubled = (name: string, length: number) =>
     Array.from({ length }, (_, i) => `const ${name}${i + 1} = ${name}${i} + ${name}${i};`).join(" ");
 
@@ -2731,6 +2749,13 @@ describe.concurrent("bun/no-redos", () => {
     const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
     expect(reported(stdout)).toEqual(["1 bun/no-redos", "4 bun/no-redos", "8 bun/no-redos"]);
     expect(exitCode).toBe(1);
+  });
+
+  test("nothing is measured once the worst growth is proved", async () => {
+    // Measuring finds a longer input, with an `a` before each backslash.
+    expect(await analyze([/([´'])(?:(?!\1)[^\\\r\n]|\\.)*\1/])).toEqual([
+      'This regular expression can take O(n^2) time on input like `"\\\\\'".repeat(n)`.',
+    ]);
   });
 
   test("the message has an input that is slow", async () => {

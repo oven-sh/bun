@@ -335,14 +335,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
 
         if !use_system_shell {
-            // SAFETY: `MiniEventLoop` stores `env` as a raw `*mut`; the loader
-            // outlives the call (process-lifetime in `configure_env_for_run`).
-            let mini = bun_event_loop::MiniEventLoop::init_global(Some(unsafe {
-                &mut *std::ptr::from_mut::<DotEnv::Loader>(env)
-            }));
             let code = match crate::shell::Interpreter::init_and_run_from_source(
                 ctx,
-                mini,
+                env,
                 name,
                 &copy_script,
                 Some(cwd),
@@ -767,13 +762,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         use bun_options_types::context::MacroOptions;
         use bun_options_types::offline_mode::OfflineMode;
 
-        // `BundleOptions::install` is a raw `NonNull` backref into
-        // the CLI's `Box<BunInstall>` (process-lifetime).
-        // `as_deref` yields `&BunInstall`, which
-        // `NonNull::from` converts without the lifetime tie.
-        let install_ptr = ctx.install.as_deref().map(::core::ptr::NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         let offline = ctx
             .debug
@@ -882,16 +871,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
         bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
 
-        let mini = bun_event_loop::MiniEventLoop::init_global(
-            // SAFETY: `bundle.env` points to the process-lifetime DotEnv
-            // singleton (set by `Transpiler::init`).
-            Some(unsafe { &mut *bundle.env }),
-        );
-
         // `initAndRunFromFile`: read source then hand off to the interpreter.
         let src = sys::File::read_from(Fd::cwd(), entry_path)?;
 
-        crate::shell::Interpreter::init_and_run_from_file(ctx, mini, entry_path, &src)
+        crate::shell::Interpreter::init_and_run_from_file(ctx, bundle.env(), entry_path, &src)
     }
 
     /// `VirtualMachine::init`,
@@ -2176,18 +2159,18 @@ impl RunCommand {
                         let code = exit_code.code;
                         if code != 0 {
                             if !silent {
-                                let is_probably_trying_to_run_a_pkg_script =
-                                    original_script_for_bun_run.is_some()
-                                        && ((code == 1
-                                            && original_script_for_bun_run.unwrap() == b"test")
+                                let probably_a_pkg_script =
+                                    original_script_for_bun_run.filter(|&script| {
+                                        (code == 1 && script == b"test")
                                             || (code == 2
                                                 && strings::eql_any_comptime(
-                                                    original_script_for_bun_run.unwrap(),
+                                                    script,
                                                     &[b"install", b"kill", b"link"],
                                                 )
-                                                && ctx.positionals.len() == 1));
+                                                && ctx.positionals.len() == 1)
+                                    });
 
-                                if is_probably_trying_to_run_a_pkg_script {
+                                if let Some(script) = probably_a_pkg_script {
                                     // if you run something like `bun run test`,
                                     // you get a confusing message because you
                                     // don't usually think about your global
@@ -2207,7 +2190,7 @@ impl RunCommand {
                                     );
                                     bun_core::note!(
                                         "a package.json script \"{}\" was not found",
-                                        bstr::BStr::new(original_script_for_bun_run.unwrap()),
+                                        bstr::BStr::new(script),
                                     );
                                 }
                                 // 128 + 2 is the exit code of a process killed
@@ -3277,13 +3260,8 @@ impl RunCommand {
                     .ok()
                     .flatten()
                 {
-                    if let Some(entries) = bin_dir.get_entries_const() {
-                        // `.data` iteration must hold `entries_mutex`
-                        // (uncontended on this single-threaded CLI path).
-                        let _entries_lock = bun_resolver::fs::FileSystem::get()
-                            .fs
-                            .entries_mutex
-                            .lock_guard();
+                    let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                    if let Some(entries) = bin_dir.get_cached_entries(&mut entries_map) {
                         for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
@@ -3314,13 +3292,8 @@ impl RunCommand {
                 .ok()
                 .flatten()
             {
-                if let Some(entries) = dir_info.get_entries_const() {
-                    // `.data` iteration must hold `entries_mutex`
-                    // (uncontended on this single-threaded CLI path).
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
+                let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for &value in entries.data.values() {
                         let name = value.base();
                         if name[0] != b'.'
@@ -3367,11 +3340,8 @@ impl RunCommand {
                         }
                     }
 
-                    let keys = scripts.keys();
-                    let mut key_i: usize = 0;
-                    'loop_: while key_i < keys.len() {
-                        let key: &[u8] = &keys[key_i];
-                        key_i += 1;
+                    'loop_: for (key, &command) in scripts.keys().iter().zip(scripts.values()) {
+                        let key: &[u8] = key;
 
                         if FILTER == Filter::ScriptExclude {
                             for default in reject_list {
@@ -3401,7 +3371,7 @@ impl RunCommand {
                         let entry_item = results.get_or_put_assume_capacity(Box::from(key));
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
-                            let mut description: &[u8] = *scripts.get(key).unwrap();
+                            let mut description: &[u8] = command;
 
                             // When the command starts with something like
                             // NODE_OPTIONS='--max-heap-size foo' bar

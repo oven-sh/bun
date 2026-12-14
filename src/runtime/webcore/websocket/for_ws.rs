@@ -124,12 +124,18 @@ pub(crate) fn send_frame<'a>(
     fin: bool,
     compress: bool,
 ) -> Result<'a, bool> {
+    let Some(opcode) = Opcode::from_raw(opcode) else {
+        return Err((cx
+            .global()
+            .throw_invalid_arguments(format_args!("Invalid opcode")))
+        .into());
+    };
     let payload = Payload::from_js(cx, data, "send", Accept::AnyBuffer)?;
     if socket.state.get() != State::Open {
         return Ok(false);
     }
     let frame = Frame {
-        opcode: Opcode::from_raw(opcode),
+        opcode,
         fin,
         deflate: match compress {
             true => Deflate::Always,
@@ -182,7 +188,7 @@ pub(crate) fn feed<'a>(
     view.buffer(cx)?;
     let global = cx.global();
     let pinned = PinnedArrayBuffer::pin(global, view.to_js())
-        .and_then(|mut it| it.copy_if_freeable_while_pinned(global).then_some(it));
+        .and_then(|mut it| it.copy_for_call_if_freeable_while_pinned().then_some(it));
     let pinned = pinned.ok_or(bun_alloc::AllocError)?;
     if let Some(client) = stream_client(socket) {
         client.feed(pinned.slice());

@@ -553,7 +553,7 @@ function redact(url: any) {
 
 `by` after `void` applies to the call itself. The conditions that decide about the call need that origin too.
 
-A value `by guest` is opaque. Reading a property, spreading, converting, or awaiting it is an error. Comparing it with `===` and passing it to a parameter that is `by guest` are allowed.
+A value `by guest` is opaque. Reading a property, spreading, converting, or awaiting it is an error. You can compare it with `===` or with `null`, and pass it to a parameter that is `by guest`.
 
 ### Thrown values
 

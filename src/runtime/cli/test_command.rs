@@ -9,6 +9,7 @@ use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
 use bun_core::{pretty_error, pretty_errorln};
@@ -742,11 +743,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -2767,7 +2768,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -3713,7 +3714,7 @@ impl TestCommand {
         Ok(FileSystem::get()
             .filename_store
             .append_slice(resolution.path_pair.primary.text)
-            .expect("oom"))
+            .unwrap_or_oom())
     }
 
     fn never_settled<'a>(
@@ -4001,7 +4002,7 @@ impl TestCommand {
                         )
                         .as_bytes(),
                     );
-                    let top_level_dir = FileSystem::instance().top_level_dir();
+                    let top_level_dir = FileSystem::get().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);

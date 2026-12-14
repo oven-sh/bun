@@ -15,6 +15,7 @@ use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_hir::{CRATE_HIR_ID, ConstContext, HirId, ItemKind, Node};
 use rustc_lint::builtin::WARNINGS;
 use rustc_lint::{LateContext, LateLintPass, Lint, LintContext, LintId};
+use rustc_middle::ty::ImplTraitInTraitData::{Impl, Trait};
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::Span;
 
@@ -100,6 +101,7 @@ fn span_of(tcx: TyCtxt<'_>, at: &mordant_world::Location) -> Option<Span> {
 fn record(cx: &LateContext<'_>) -> Vec<u8> {
     let tcx = cx.tcx;
     let mut recorder = Recorder::new(tcx);
+    recorder.find_varying_arguments();
     for id in tcx.hir_crate_items(()).definitions() {
         match tcx.def_kind(id) {
             DefKind::Struct | DefKind::Enum | DefKind::Union => recorder.adt(id.to_def_id()),
@@ -158,12 +160,22 @@ impl<'tcx> Recorder<'tcx> {
             .erase_and_anonymize_regions(of.skip_normalization());
         let tcx = self.tcx;
         let assoc_ty = |item: &ty::AssocItem| {
-            let of_trait = item.trait_item_def_id().filter(|_| item.is_type())?;
-            let ty = tcx.type_of(item.def_id).instantiate_identity();
-            let ty = self.declared_ty(item.def_id, ty.skip_normalization());
-            Some((self.def(of_trait), ty))
+            let of_trait = item.is_type().then_some(item.def_id)?;
+            let own = tcx.impl_item_implementor_ids(id).get(&of_trait).copied();
+            let own = own.or(tcx.defaultness(of_trait).has_value().then_some(of_trait))?;
+            // An `impl Trait` that a method returns names the parameters of the method.
+            let owner = match tcx.opt_rpitit_info(own) {
+                Some(Trait { fn_def_id, .. } | Impl { fn_def_id }) => fn_def_id,
+                None => own,
+            };
+            let ty = tcx.type_of(own).instantiate_identity();
+            Some(ir::AssocTy {
+                item: self.def(of_trait),
+                owner: self.def(owner),
+                ty: self.declared_ty(own, ty.skip_normalization()),
+            })
         };
-        let items = tcx.associated_items(id).in_definition_order();
+        let items = tcx.associated_items(of.def_id).in_definition_order();
         let imp = ir::Impl {
             assoc_tys: items.filter_map(assoc_ty).collect(),
             def: self.def(id.to_def_id()),

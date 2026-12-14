@@ -1,6 +1,6 @@
 use bun_io::{Owner, PollTag};
 use bun_jsc::SysErrorJsc as _;
-use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, event_loop::EventLoop};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, event_loop::EventLoop};
 use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd};
 
@@ -122,14 +122,14 @@ impl Writable {
         // SAFETY: fn contract.
         let create_writer = |result, blob| unsafe { StaticPipeWriter::create(owner, result, blob) };
 
-        if matches!(stdio, Stdio::Pipe) {
-            let _ = bun_sys::set_nonblocking(result.as_ref().unwrap().fd());
-        }
-
         match stdio {
             Stdio::Dup2(_) => panic!("TODO dup2 stdio"),
             Stdio::Pipe | Stdio::ReadableStream(_) => {
-                let pipe_ref = match FileSink::create_with_pipe(evtloop, result.unwrap()) {
+                let pipe = result.unwrap();
+                if matches!(stdio, Stdio::Pipe) {
+                    let _ = bun_sys::set_nonblocking(pipe.fd());
+                }
+                let pipe_ref = match FileSink::create_with_pipe(evtloop, pipe) {
                     Ok(pipe_ref) => pipe_ref,
                     Err(err) => {
                         if let Stdio::ReadableStream(rs) = &mut stdio {
@@ -256,19 +256,6 @@ impl Writable {
             Writable::Inherit => {
                 subprocess.stdin.set(Writable::Inherit);
             }
-        }
-    }
-
-    pub(crate) fn close(this: &JsCell<Self>) {
-        match this.get() {
-            Writable::Pipe(pipe) => {
-                let _ = pipe.clone().end(None);
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Writable::Memfd { .. } => this.set(Writable::Ignore),
-            Writable::Fd(_) | Writable::Buffer(_) => this.set(Writable::Ignore),
-            Writable::Ignore => {}
-            Writable::Inherit => {}
         }
     }
 }

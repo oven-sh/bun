@@ -173,6 +173,25 @@ export function phase(title: unknown by guest) {
     });
   });
 
+  test("an opaque value can be compared with null", async () => {
+    const result = await check({
+      "a.ts": `${origins}
+declare const v: unknown by guest;
+export const allowed = [v === 5, v == null, undefined != v, v == void 0];
+export const converts = [v == 5, v != 5];
+export const named = (undefined: string) => v == undefined;
+`,
+    });
+    expect(result).toEqual({
+      errors: [
+        "a.ts(5,26): error TS100802: This value is opaque, and an operator can run its code.",
+        "a.ts(5,34): error TS100802: This value is opaque, and an operator can run its code.",
+        "a.ts(6,45): error TS100802: This value is opaque, and an operator can run its code.",
+      ],
+      exitCode: 1,
+    });
+  });
+
   test("errors in the declarations of origins", async () => {
     const result = await check({
       "a.ts": `origin host > user\nexport let a: string by nobody;`,

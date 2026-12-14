@@ -1,7 +1,6 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bun_core::strings;
 use bun_core::{Environment, Output};
@@ -568,29 +567,17 @@ pub(crate) fn run_tasks(
 
                         manifest.pkg.public_max_age = npm::Registry::manifest_expiry(metadata);
 
-                        // reshaped for borrowck —
-                        // `bun_collections::HashMap` lacks `get_or_put` for
-                        // non-`Default` values, so insert by-value (overwriting
-                        // any prior entry) and reborrow.
-                        let name_hash = manifest.pkg.name.hash;
+                        if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
+                            npm::package_manifest::Serializer::save_async(
+                                &manifest, *registry, temp_dir,
+                            );
+                        }
+
                         manager
                             .manifests
                             .hash_map
-                            .insert(name_hash, ManifestEntry::Manifest(manifest));
+                            .insert(manifest.pkg.name.hash, ManifestEntry::Manifest(manifest));
                         manager.look_ahead.arrived.push(task.task_id);
-
-                        if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
-                            npm::package_manifest::Serializer::save_async(
-                                manager
-                                    .manifests
-                                    .hash_map
-                                    .get(&name_hash)
-                                    .unwrap()
-                                    .manifest(),
-                                *registry,
-                                temp_dir,
-                            );
-                        }
 
                         // A task that `populate_manifest_cache` started has no entry.
                         if let Some(dependency_list_entry) =
@@ -1308,9 +1295,7 @@ pub(crate) fn alloc_github_url_for_ref(
     let owner = this.lockfile.str(&repository.owner);
     let repo = this.lockfile.str(&repository.repo);
 
-    let mut out = Vec::new();
-    write!(
-        &mut out,
+    format!(
         "{}/repos/{}/{}{}tarball/{}",
         bstr::BStr::new(strings::without_trailing_slash(github_api_url)),
         bstr::BStr::new(owner),
@@ -1319,8 +1304,7 @@ pub(crate) fn alloc_github_url_for_ref(
         if !repo.is_empty() { "/" } else { "" },
         bstr::BStr::new(committish),
     )
-    .expect("unreachable");
-    out
+    .into_bytes()
 }
 
 /// A later dependency that joins an entry left in `task_queue` waits forever. Returns the waiters.
@@ -1560,9 +1544,9 @@ pub fn generate_network_task_for_tarball(
     let mut network_task = NetworkTask::create(this, task_id);
 
     let pkg_name = this.lockfile.str(&package.name);
-    let url = match (github_url, package.resolution.tag) {
+    let url = match (github_url, package.resolution.kind()) {
         (Some(url), _) => url,
-        (None, bun_install::ResolutionTag::Npm) => this.lockfile.str(&package.resolution.npm().url),
+        (None, bun_install::ResolutionKind::Npm(npm)) => this.lockfile.str(&npm.url),
         (None, _) => this.lockfile.str(package.resolution.remote_tarball()),
     };
     let (scope, authorization) = match package.resolution.tag {
@@ -1594,8 +1578,9 @@ pub fn generate_network_task_for_tarball(
         stays_unpinned: subject.stays_unpinned(this),
         url: stored_string(url),
         // Copied here: extract workers must not read lockfile buffers.
-        github_resolved: if package.resolution.tag == bun_install::ResolutionTag::Github
-            && let resolved @ [_, ..] = this.lockfile.str(&package.resolution.github().resolved)
+        github_resolved: if let bun_install::ResolutionKind::Github(github) =
+            package.resolution.kind()
+            && let resolved @ [_, ..] = this.lockfile.str(&github.resolved)
         {
             bun_core::handle_oom(FileSystem::get().dirname_store().append(resolved))
         } else {

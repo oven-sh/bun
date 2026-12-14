@@ -461,7 +461,7 @@ impl<'p> Printer<'_, 'p, '_> {
                     let nodes = if node.types.is_empty() {
                         vec![node]
                     } else {
-                        let emitted = |text: Vec<u8>| Node::new(text, TYPE_OPERATOR);
+                        let emitted = |text: Vec<u8>| Node::new(text, TypePrecedence::TypeOperator);
                         node.types.into_iter().map(emitted).collect()
                     };
                     for node in nodes {
@@ -514,7 +514,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 }
                 Node::new(
                     cat!(b"readonly [", parts.join(&b", "[..]), b"]"),
-                    TYPE_OPERATOR,
+                    TypePrecedence::TypeOperator,
                 )
             }
             Pseudo::Object(elements) => self.pseudo_object_literal_to_node(file, elements),
@@ -855,10 +855,10 @@ impl<'p> Printer<'_, 'p, '_> {
 /// `emitPostfixTypeOperand` for the operand of a postfix type that's a parse tree node, as a reused
 /// node is (`updateNode` preserves the flags). A type query isn't parenthesized.
 fn emit_postfix_type_operand(operand: Node) -> Vec<u8> {
-    if operand.precedence == TYPE_OPERATOR && operand.text.starts_with(b"typeof ") {
+    if operand.precedence == TypePrecedence::TypeOperator && operand.text.starts_with(b"typeof ") {
         operand.text
     } else {
-        operand.emit(POSTFIX)
+        operand.emit(TypePrecedence::Postfix)
     }
 }
 
@@ -1257,7 +1257,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 {
                     return None;
                 }
-                Node::new(b"unique symbol", TYPE_OPERATOR)
+                Node::new(b"unique symbol", TypePrecedence::TypeOperator)
             }
             // `getLiteralTextOfNode`: a literal of the file is printed with its source text.
             TypeNodeKind::StringLit(_) | TypeNodeKind::NumberLit(_)
@@ -1314,15 +1314,24 @@ impl<'p> Printer<'_, 'p, '_> {
             }
             TypeNodeKind::Array(element) => {
                 let element = self.visit_existing_type_node(file, element, pos)?;
-                Node::new(cat!(emit_postfix_type_operand(element), b"[]"), POSTFIX)
+                Node::new(
+                    cat!(emit_postfix_type_operand(element), b"[]"),
+                    TypePrecedence::Postfix,
+                )
             }
             TypeNodeKind::Readonly(of) => {
                 let of = self.visit_existing_type_node(file, of, 0)?;
-                Node::new(cat!(b"readonly ", of.emit(POSTFIX)), TYPE_OPERATOR)
+                Node::new(
+                    cat!(b"readonly ", of.emit(TypePrecedence::Postfix)),
+                    TypePrecedence::TypeOperator,
+                )
             }
             TypeNodeKind::Unique(of) => {
                 let of = self.visit_existing_type_node(file, of, 0)?;
-                Node::new(cat!(b"unique ", of.emit(TYPE_OPERATOR)), TYPE_OPERATOR)
+                Node::new(
+                    cat!(b"unique ", of.emit(TypePrecedence::TypeOperator)),
+                    TypePrecedence::TypeOperator,
+                )
             }
             // nodecopy.go
             TypeNodeKind::JSDoc { ty, kind, .. } => {
@@ -1331,9 +1340,10 @@ impl<'p> Printer<'_, 'p, '_> {
                     JSDocTypeKind::Nullable => Node::union(vec![of, Node::simple(b"null")]),
                     JSDocTypeKind::NonNullable => return Some(of),
                     JSDocTypeKind::Optional => Node::union(vec![of, Node::simple(b"undefined")]),
-                    JSDocTypeKind::Variadic => {
-                        Node::new(cat!(emit_postfix_type_operand(of), b"[]"), POSTFIX)
-                    }
+                    JSDocTypeKind::Variadic => Node::new(
+                        cat!(emit_postfix_type_operand(of), b"[]"),
+                        TypePrecedence::Postfix,
+                    ),
                 }
             }
             TypeNodeKind::Tuple(elems) => {
@@ -1416,11 +1426,17 @@ impl<'p> Printer<'_, 'p, '_> {
             TypeNodeKind::Intersection(list) => {
                 let nodes = self.visit_existing_type_nodes(file, list, pos)?;
                 if self.visitor == NodeVisitor::Transformer {
-                    let parts = nodes.into_iter().map(|it| it.emit(TYPE_OPERATOR)).collect();
+                    let parts = nodes
+                        .into_iter()
+                        .map(|it| it.emit(TypePrecedence::TypeOperator))
+                        .collect();
                     let text = self.type_node_list_text(file, node, list, parts, b'&');
-                    return Some(Node::new(text, INTERSECTION));
+                    return Some(Node::new(text, TypePrecedence::Intersection));
                 }
-                Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
+                Node::new(
+                    join_nodes(nodes, b" & ", TypePrecedence::TypeOperator),
+                    TypePrecedence::Intersection,
+                )
             }
             TypeNodeKind::Fn(f) => {
                 let outer_scope = self.enter_scope_of_function(file, f, false);
@@ -1517,21 +1533,21 @@ impl<'p> Printer<'_, 'p, '_> {
                 let no = self.visit_existing_type_node(file, no, 0)?;
                 Node::new(
                     cat! {
-                        check.emit(UNION), b" extends ", extends.emit_in_extends(), b" ? ",
-                        yes.text, b" : ", no.text
+                        check.emit(TypePrecedence::Union), b" extends ", extends.emit_in_extends(),
+                        b" ? ", yes.text, b" : ", no.text
                     },
-                    CONDITIONAL,
+                    TypePrecedence::Conditional,
                 )
             }
             TypeNodeKind::Infer(tp) => {
                 let name = self.visit_type_parameter_name(file, tp);
                 if hir[tp].constraint.is_none() {
-                    Node::new(cat!(b"infer ", name), TYPE_OPERATOR)
+                    Node::new(cat!(b"infer ", name), TypePrecedence::TypeOperator)
                 } else {
                     let constraint = self.visit_existing_type_node(file, hir[tp].constraint, 0)?;
                     Node::new(
                         cat!(b"infer ", name, b" extends ", constraint.emit_in_extends()),
-                        FUNCTION,
+                        TypePrecedence::Function,
                     )
                 }
             }
@@ -1966,7 +1982,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let index = self.visit_existing_type_node(file, index, 0)?;
         Some(Node::new(
             cat!(emit_postfix_type_operand(object), b"[", index.text, b"]"),
-            POSTFIX,
+            TypePrecedence::Postfix,
         ))
     }
 
@@ -1977,8 +1993,8 @@ impl<'p> Printer<'_, 'p, '_> {
         };
         let of = self.try_visit_simple_type_node(file, of, 0)?;
         Some(Node::new(
-            cat!(b"keyof ", of.emit(TYPE_OPERATOR)),
-            TYPE_OPERATOR,
+            cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator)),
+            TypePrecedence::TypeOperator,
         ))
     }
 
@@ -2013,7 +2029,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let path: Vec<Vec<u8>> = names.iter().map(|&name| self.text(name)).collect();
         Some(Node::new(
             cat! { b"typeof ", path.join(&b"."[..]), type_arguments_text(arguments) },
-            TYPE_OPERATOR,
+            TypePrecedence::TypeOperator,
         ))
     }
 
@@ -2104,7 +2120,7 @@ impl<'p> Printer<'_, 'p, '_> {
             let name = self.type_parameter_to_name(variable);
             return Some(Node {
                 text: name.clone(),
-                precedence: NON_ARRAY,
+                precedence: TypePrecedence::NonArray,
                 reference: Some(name),
                 types: Vec::new(),
                 in_extends: None,
@@ -2128,7 +2144,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let arguments = if self.visitor == NodeVisitor::Transformer && !arguments.is_empty() {
             let parts = arguments
                 .into_iter()
-                .map(|it| it.emit(CONDITIONAL))
+                .map(|it| it.emit(TypePrecedence::Conditional))
                 .collect();
             cat!(
                 b"<",
@@ -2140,7 +2156,7 @@ impl<'p> Printer<'_, 'p, '_> {
         };
         Some(Node {
             text: cat!(path.join(&b"."[..]), arguments),
-            precedence: NON_ARRAY,
+            precedence: TypePrecedence::NonArray,
             reference: match &path[..] {
                 [only] => Some(only.clone()),
                 _ => None,

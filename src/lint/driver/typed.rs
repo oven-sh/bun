@@ -494,7 +494,7 @@ fn check_and_lint_in(
                 if has_qualifiers {
                     for message in &mut result.messages {
                         message.fix = None;
-                        message.suggestions.clear();
+                        message.take_suggestions();
                     }
                 }
                 context.promote_suggestions(&mut result);
@@ -698,8 +698,8 @@ fn note_invalid_tsconfig(context: &Context, rejected: &RejectedProgram) {
             rule_id: Some(RuleId::Unknown(b"typescript/tsconfig-error"[..].into())),
             severity: Severity::Error,
             message: match tool {
-                Tool::Oxlint => b"Invalid tsconfig".to_vec(),
-                Tool::Eslint => [&b"Invalid tsconfig: "[..], text].concat(),
+                Tool::Oxlint => b"Invalid tsconfig"[..].into(),
+                Tool::Eslint => [&b"Invalid tsconfig: "[..], text].concat().into(),
             },
             line: diagnostic.line,
             column: diagnostic.column,
@@ -763,7 +763,7 @@ fn type_error(diagnostic: &Diagnostic) -> LintMessage {
                 .into_bytes()
                 .into(),
         )),
-        message: text[..end].to_vec(),
+        message: text[..end].to_vec().into(),
         line: diagnostic.line,
         column: column(diagnostic.line, diagnostic.column),
         end: Some((
@@ -884,7 +884,7 @@ pub(crate) fn report_not_type_checked(context: &Context, results: &mut [FileResu
     let mut by_path: FxHashMap<&[u8], Vec<LintMessage>> = FxHashMap::default();
     for it in &noted {
         by_path.entry(&it.path).or_default().push(LintMessage {
-            message: it.why.error().to_vec(),
+            message: it.why.error().to_vec().into(),
             line: 1,
             column: 1,
             ..LintMessage::default()
@@ -907,8 +907,8 @@ pub(crate) fn report_not_type_checked(context: &Context, results: &mut [FileResu
 fn too_large_for_flow_analysis() -> LintMessage {
     LintMessage {
         severity: Severity::Warn,
-        message: b"This file is too large for control flow analysis. Reports from rules that need type information may be wrong or incomplete."
-            .to_vec(),
+        message: b"This file is too large for control flow analysis. Reports from rules that need type information may be wrong or incomplete."[..]
+            .into(),
         line: 1,
         column: 1,
         ..LintMessage::default()

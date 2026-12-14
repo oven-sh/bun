@@ -46,7 +46,16 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
         if op == BinOp::Comma {
             return right_value;
         }
-        if !matches!(op, BinOp::EqEqEq | BinOp::NotEqEq) {
+        // A comparison with `null` converts nothing.
+        let compares_only = match op {
+            BinOp::EqEqEq | BinOp::NotEqEq => true,
+            BinOp::EqEq | BinOp::NotEq => [left, right].iter().any(|&it| {
+                let ty = self.c.type_of_expr(self.file, it);
+                self.c.flags(ty) & tf::NULLABLE != 0
+            }),
+            _ => false,
+        };
+        if !compares_only {
             let what = match op {
                 BinOp::Instanceof => "'instanceof'",
                 _ => "an operator",

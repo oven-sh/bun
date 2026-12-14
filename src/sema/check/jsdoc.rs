@@ -345,7 +345,7 @@ fn is_object_or_object_array_type_reference(text: &[u8]) -> bool {
     let token_after = |at: usize| {
         let mut start = skip_trivia(text, at);
         if text.get(start) == Some(&b'*')
-            && (at..start).any(|i| super::spans::line_break_len(text, i) != 0)
+            && (at..start).any(|i| super::spans::is_line_break_at(text, i))
         {
             start = skip_trivia(text, start + 1);
         }
@@ -838,7 +838,7 @@ impl<'a, 's> Reader<'a, 's> {
             stale_start: start,
             pos,
             has_preceding_line_break: (full_start..start)
-                .any(|at| super::spans::line_break_len(text, at) != 0),
+                .any(|at| super::spans::is_line_break_at(text, at)),
             is_from_scan: true,
         };
         token

@@ -87,8 +87,8 @@ pub(crate) fn decode_binary_value(
             }
             if unsigned {
                 let val = reader.int::<u64>()?;
-                if val <= u32::MAX as u64 {
-                    return Ok(SQLDataCell::uint4(u32::try_from(val).expect("int cast")));
+                if let Ok(val) = u32::try_from(val) {
+                    return Ok(SQLDataCell::uint4(val));
                 }
                 if bigint {
                     return Ok(SQLDataCell::uint8(val));
@@ -98,8 +98,8 @@ pub(crate) fn decode_binary_value(
                 return Ok(SQLDataCell::string(slice));
             }
             let val = reader.int::<i64>()?;
-            if val >= i32::MIN as i64 && val <= i32::MAX as i64 {
-                return Ok(SQLDataCell::int4(i32::try_from(val).expect("int cast")));
+            if let Ok(val) = i32::try_from(val) {
+                return Ok(SQLDataCell::int4(val));
             }
             if bigint {
                 return Ok(SQLDataCell::int8(val));

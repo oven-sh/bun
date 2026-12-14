@@ -4688,8 +4688,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Removes `unwound[from..]`. Calls `forget` with each.
     fn truncate_unwound(&mut self, from: usize, mut forget: impl FnMut(&mut Self, Query)) {
-        while self.unwound.len() > from {
-            let unwound = self.unwound.pop().unwrap();
+        while self.unwound.len() > from
+            && let Some(unwound) = self.unwound.pop()
+        {
             if self.unwound_at.get(&unwound.query) == Some(&self.unwound.len()) {
                 self.unwound_at.remove(&unwound.query);
             }

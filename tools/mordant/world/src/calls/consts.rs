@@ -55,11 +55,15 @@ impl Builder<'_> {
         depth: u8,
     ) -> Option<Block> {
         for stmt in &data.stmts {
-            if let StmtKind::Assign(to, value) = &stmt.kind {
-                match (to.as_local(), self.rvalue(value, env, known, depth)) {
-                    (Some(local), Some(bits)) => known.insert(local, bits),
-                    _ => known.remove(&to.local),
-                };
+            match &stmt.kind {
+                StmtKind::Assign(to, value) if !to.is_indirect() => {
+                    match (to.as_local(), self.rvalue(value, env, known, depth)) {
+                        (Some(local), Some(bits)) => known.insert(local, bits),
+                        _ => known.remove(&to.local),
+                    };
+                }
+                StmtKind::StorageDead(_) => {}
+                _ => known.clear(),
             }
         }
         match &data.term {
@@ -128,10 +132,11 @@ impl Builder<'_> {
             }
             _ => return None,
         };
-        Some(match self.world.ty(constant.ty) {
-            TyKind::Bool => Scalar::Bool(bits != 0),
-            _ => Scalar::Bits(bits),
-        })
+        match self.world.ty(constant.ty) {
+            TyKind::Bool => Some(Scalar::Bool(bits != 0)),
+            TyKind::Int(..) | TyKind::Char => Some(Scalar::Bits(bits)),
+            _ => None,
+        }
     }
 
     fn value_of(&mut self, item: Instance, depth: u8) -> Option<u128> {

@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 use crate::resolvers::folder_resolver::is_whole_file_system;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::scoped::SetForScope;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
@@ -549,7 +550,7 @@ fn print_package_version<'a>(
     if let Ok(label) = bun_core::fmt::buf_print(buf, args) {
         return label;
     }
-    std::io::Write::write_fmt(spill, args).expect("formatting into a Vec is infallible");
+    spill.push_fmt(args);
     spill
 }
 
@@ -1125,18 +1126,18 @@ impl<'a> PackageInstaller<'a> {
         });
         let open = match kept {
             Some(open) => open,
-            None => {
-                if (tree_dir.as_ref()).is_none_or(|open| open.tree_id != tree_id) {
+            None => match tree_dir {
+                Some(open) if open.tree_id == tree_id => open,
+                _ => {
                     // Closes the other tree's first.
                     *tree_dir = None;
-                    *tree_dir = Some(TreeDir {
+                    tree_dir.insert(TreeDir {
                         tree_id,
                         dir: node_modules.make_and_open_dir(root_node_modules_folder, lockfile)?,
                         scope: Vec::new(),
-                    });
+                    })
                 }
-                tree_dir.as_mut().expect("opened above")
-            }
+            },
         };
 
         if let Some((scope, _)) = strings::split_once_char(alias, b'/')
@@ -1655,21 +1656,18 @@ impl<'a> PackageInstaller<'a> {
             b""
         };
 
-        let (patch_contents_hash, patch_name_and_version_hash, remove_patch) = 'brk: {
+        let (patch_hashes, remove_patch) = 'brk: {
             if self.manager().lockfile.patched_dependencies.count() == 0
                 && self.manager().patched_dependencies_to_remove.count() == 0
             {
-                break 'brk (None, None, false);
+                break 'brk (None, false);
             }
-            let mut name_and_version: Vec<u8> = Vec::new();
-            use std::io::Write;
-            write!(
-                &mut name_and_version,
+            let name_and_version = format!(
                 "{}@{}",
                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                 bstr::BStr::new(package_version),
             )
-            .expect("unreachable");
+            .into_bytes();
 
             let name_and_version_hash = bun_semver::string::Builder::string_hash(&name_and_version);
 
@@ -1679,7 +1677,7 @@ impl<'a> PackageInstaller<'a> {
                 .get(&name_and_version_hash)
             else {
                 let to_remove = &self.manager().patched_dependencies_to_remove;
-                break 'brk (None, None, to_remove.contains(&name_and_version_hash));
+                break 'brk (None, to_remove.contains(&name_and_version_hash));
             };
             let Some(patch_contents_hash) = patchdep.patchfile_hash() else {
                 if log_level != Options::LogLevel::Silent {
@@ -1691,12 +1689,9 @@ impl<'a> PackageInstaller<'a> {
                 }
                 return self.fail(is_pending_package_install, log_level);
             };
-            (
-                Some(patch_contents_hash),
-                Some(name_and_version_hash),
-                false,
-            )
+            (Some((patch_contents_hash, name_and_version_hash)), false)
         };
+        let (patch_contents_hash, patch_name_and_version_hash) = patch_hashes.unzip();
 
         // reshaped for borrowck — `PackageInstall` borrows several `self.*`
         // fields while subsequent code also accesses `self.manager` / `self.node_modules`
@@ -1724,31 +1719,31 @@ impl<'a> PackageInstaller<'a> {
             resolution.fmt(string_buf!(), PathSep::Posix),
         );
 
-        match resolution.tag {
-            resolution::Tag::Npm
-            | resolution::Tag::Git
-            | resolution::Tag::Github
-            | resolution::Tag::LocalTarball
-            | resolution::Tag::RemoteTarball => {
+        match resolution.kind() {
+            resolution::Kind::Npm(_)
+            | resolution::Kind::Git(_)
+            | resolution::Kind::Github(_)
+            | resolution::Kind::LocalTarball(_)
+            | resolution::Kind::RemoteTarball(_) => {
                 let (manager, buf) = (self.manager(), self.folder_path_buf.as_mut_slice());
-                let len = match resolution.tag {
-                    resolution::Tag::Npm => package_manager::cached_npm_package_folder_name(
+                let len = match resolution.kind() {
+                    resolution::Kind::Npm(npm) => package_manager::cached_npm_package_folder_name(
                         manager,
                         buf,
                         pkg_name.slice(string_buf!()),
-                        resolution.npm().version,
+                        npm.version,
                         patch_contents_hash,
                     ),
-                    resolution::Tag::Git => package_manager::cached_git_folder_name(
+                    resolution::Kind::Git(git) => package_manager::cached_git_folder_name(
                         manager,
                         buf,
-                        resolution.git(),
+                        git,
                         patch_contents_hash,
                     ),
-                    resolution::Tag::Github => package_manager::cached_github_folder_name(
+                    resolution::Kind::Github(github) => package_manager::cached_github_folder_name(
                         manager,
                         buf,
-                        resolution.github(),
+                        github,
                         patch_contents_hash,
                     ),
                     _ => package_manager::cached_tarball_folder_name(
@@ -1767,13 +1762,8 @@ impl<'a> PackageInstaller<'a> {
                 installer.cache_dir = cache.handle.fd();
                 installer.cache_dir_path = &cache.path;
             }
-            resolution::Tag::Folder | resolution::Tag::Workspace => {
+            resolution::Kind::Folder(&folder_str) | resolution::Kind::Workspace(&folder_str) => {
                 let is_workspace = resolution.tag == resolution::Tag::Workspace;
-                let folder_str = if is_workspace {
-                    *resolution.workspace()
-                } else {
-                    *resolution.folder()
-                };
                 let folder = folder_str.slice(string_buf!());
 
                 // transitive folder dependencies are not hoisted
@@ -1824,12 +1814,11 @@ impl<'a> PackageInstaller<'a> {
                 // cache_dir might not be created yet (if it's in node_modules)
                 installer.cache_dir = Fd::cwd();
             }
-            resolution::Tag::Root => {
+            resolution::Kind::Root => {
                 installer.cache_dir_subpath = bun_core::zstr!(".");
                 installer.cache_dir = Fd::cwd();
             }
-            resolution::Tag::Symlink => {
-                let folder_str = *resolution.symlink();
+            resolution::Kind::Symlink(&folder_str) => {
                 let folder = folder_str.slice(string_buf!());
                 let is_path = crate::dependency::is_link_path(folder);
 
@@ -1981,13 +1970,13 @@ impl<'a> PackageInstaller<'a> {
 
             // above checks if unpatched package is in cache, if not null apply patch in temp directory, copy
             // into cache, then install into node_modules
-            if let Some(patch_contents_hash) = installer.patch.as_ref().map(|p| p.contents_hash) {
+            if let Some((patch_contents_hash, name_and_version_hash)) = patch_hashes {
                 if installer.patched_package_missing_from_cache(self.manager_mut(), package_id) {
                     let mut task = PatchTask::new_apply_patch_hash(
                         self.manager_mut(),
                         package_id,
                         patch_contents_hash,
-                        patch_name_and_version_hash.unwrap(),
+                        name_and_version_hash,
                     );
                     if let patch_install::Callback::Apply(apply) = &mut task.callback {
                         apply.install_context = Some(patch_install::InstallContext {
@@ -2413,14 +2402,12 @@ impl<'a> PackageInstaller<'a> {
                         cause.err.name(),
                         name,
                     );
-                } else if resolution.tag == resolution::Tag::Folder
+                } else if let resolution::Kind::Folder(folder) = resolution.kind()
                     && cause.is_package_missing_from_cache()
                 {
                     bun_core::pretty_errorln!(
                         "<r><red>error<r>: Could not find folder \"file:{}\" for dependency \"{}\"",
-                        bun_core::fmt::escape_control_chars(
-                            resolution.folder().slice(string_buf!())
-                        ),
+                        bun_core::fmt::escape_control_chars(folder.slice(string_buf!())),
                         bstr::BStr::new(alias.slice(string_buf!())),
                     );
                 } else if matches!(
@@ -2534,8 +2521,10 @@ impl<'a> PackageInstaller<'a> {
             .should_ignore_lifecycle_scripts(
                 &postinstall_optimizer::PkgInfo {
                     name_hash: pkg_name_hash,
-                    version: (resolution.tag == resolution::Tag::Npm)
-                        .then(|| resolution.npm().version),
+                    version: match resolution.kind() {
+                        resolution::Kind::Npm(npm) => Some(npm.version),
+                        _ => None,
+                    },
                     version_buf: string_buf,
                 },
                 self.lockfile().packages.items_resolutions()[package_id as usize]

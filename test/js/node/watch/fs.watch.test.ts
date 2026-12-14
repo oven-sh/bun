@@ -1434,21 +1434,44 @@ describe("fs.watch", () => {
       makeTree(path.join(root, "mixed"), 0);
       const expected = ["mixed", ...listTree(path.join(root, "mixed"), "mixed")];
 
-      const events: string[] = [];
-      const { promise, resolve, reject } = Promise.withResolvers<void>();
-      const watcher = fs.watch(path.join(root, "watched"), { recursive: true }, (_type, name) => {
-        if (name === "last.txt") resolve();
-        else events.push(name!);
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const events = [];
+           const watcher = fs.watch("watched", { recursive: true }, (_type, name) => {
+             if (name !== "last.txt") return void events.push(name);
+             watcher.close();
+             console.log(JSON.stringify(events));
+           });
+           console.error("ready");`,
+        ],
+        cwd: root,
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
       });
-      watcher.on("error", reject);
+      await proc.stderr.getReader().read();
+
+      // A watch that is added before rename() has returned gets its IN_MOVE_SELF, which is one more "mixed".
+      proc.kill("SIGSTOP");
       try {
+        const tasks = `/proc/${proc.pid}/task`;
+        const runs = (task: string) => {
+          try {
+            return !/State:\s+T/.test(fs.readFileSync(`${tasks}/${task}/status`, "utf8"));
+          } catch {
+            return false; // It has ended.
+          }
+        };
+        while (fs.readdirSync(tasks).some(runs)) await new Promise(setImmediate);
         fs.renameSync(path.join(root, "mixed"), path.join(root, "watched", "mixed"));
         fs.writeFileSync(path.join(root, "watched", "last.txt"), "x");
-        await promise;
       } finally {
-        watcher.close();
+        proc.kill("SIGCONT");
       }
-      expect(events).toEqual(expected);
+      expect(await proc.stdout.json()).toEqual(expected);
+      expect(await proc.exited).toBe(0);
     },
   );
 });

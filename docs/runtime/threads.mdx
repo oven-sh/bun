@@ -199,9 +199,9 @@ Most npm packages assume one thread. Hold a `Lock` while you use one that keeps 
 
 In a compiled executable, `Atomics.load(module, "exports")` and the like throw a `TypeError`. They work on the properties of `module.exports`.
 
-They throw a `TypeError` for a `Proxy`.
+They throw a `TypeError` for a `Proxy`, which `process.env` is on Windows. `exchange` and `compareExchange` also throw one instead of storing an object in an array's `length` or in `process.env`. Convert it first. They aren't atomic on `process.env.TZ`.
 
-On the `globalThis` of a `node:vm` context they act on the object that you passed to `vm.createContext()`, so code inside and outside the context can share a counter or wait for each other. In a context, read a shared counter with `Atomics.load()`. If that object is a `Proxy`, they act on its target. They throw a `TypeError` if it has a `getOwnPropertyDescriptor` trap, and the ones that write also throw if it has a `get`, `set` or `defineProperty` trap.
+On the `globalThis` of a `node:vm` context they act on the object that you passed to `vm.createContext()`, so code inside and outside the context can share a counter or wait for each other. If that object is a `Proxy`, they act on its target. They throw a `TypeError` if it has a `getOwnPropertyDescriptor` trap, and the ones that write also throw if it has a `get`, `set` or `defineProperty` trap. In a context, read a shared counter with `Atomics.load()`.
 
 ### Lock
 
@@ -289,6 +289,7 @@ A few operations pause all other threads while they run. That's harmless now and
 | Transferring or resizing an `ArrayBuffer`                                  | Pass the buffer itself to the other thread. Use `subarray()` or `slice()` for a part of it. |
 | `RegExp.prototype.compile()`                                               | Create a new `RegExp`.                                                                      |
 | `Atomics` on the `lastIndex` of a `RegExp` or on an element of `arguments` | Keep the value in a plain object.                                                           |
+| An `Atomics` write to a `node:vm` global that the context's object lacks   | Put the property on the object that you pass to `vm.createContext()`.                       |
 | Changing the prototype of `globalThis`                                     | Change it before you start threads.                                                         |
 | Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
 | Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
@@ -338,7 +339,7 @@ const scratch = new ThreadLocal<Uint8Array>();
 const buffer = (scratch.value ??= new Uint8Array(1024));
 ```
 
-After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`. That covers what a `Proxy` would see: properties, the prototype, and so calls of its methods. It doesn't cover the objects that it refers to, or code that reaches its private fields or internal state directly, such as `Map.prototype.get.call(map)`. Nor does it cover the few native functions that add a property directly, such as `Error.captureStackTrace(object)` and `StringDecoder.call(object)`. The restriction is permanent, and makes the object slower to use. Restrict a prototype before anything inherits from it, or every array in the program can get slower. Callbacks that Bun runs for a thread after it has ended, such as a stream's `pull()`, count as that thread.
+After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`. That covers what a `Proxy` would see: properties, the prototype, and so calls of its methods. It doesn't cover the objects that it refers to, or code that reaches its private fields or internal state directly, such as `Map.prototype.get.call(map)`. Nor does it cover the few native functions that add a property directly, such as `StringDecoder.call(object)`. The restriction is permanent, and makes the object slower to use. Restrict a prototype before anything inherits from it, or every array in the program can get slower. Callbacks that Bun runs for a thread after it has ended, such as a stream's `pull()`, count as that thread.
 
 Restrict an object before you share it. A read that another thread has already started can still finish without an error, and can return a value that you stored after `Thread.restrict()` returned.
 
@@ -417,7 +418,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - In a compiled program, if a CommonJS file joins a thread that imports it back, a pending import of the file can succeed before the file ends, and so miss an error that it throws later.
 - If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
-- If a thread deletes a CommonJS file from `require.cache` while the main thread is importing it, and a nested `require()` of an ES module imports it too, both can get a module without exports. A named import then throws a `SyntaxError`.
+- If a thread deletes a CommonJS file from `require.cache` while the main thread is importing it, and a `require()` of an ES module imports it too, both can get a module without exports. A named import then throws a `SyntaxError`. The module stays empty until you delete it again.
 - If a thread rewrites a CommonJS file and deletes it from `require.cache` while the main thread is importing it, that import or a nested `require()` can run the old text. The old exports then stay in `require.cache` until you delete the file from it again.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
 - On a thread, `import()` fetches a module's imports one at a time. If a plugin's asynchronous `onLoad` or `module` callback waits for the callback of a later import to start, the `import()` hangs without an error.
@@ -700,7 +701,7 @@ A context from `tls.createSecureContext()` belongs to the thread that created it
 
 A histogram from `monitorEventLoopDelay()` measures the event loop of the thread that enabled it, and stops when that thread ends.
 
-A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`. A thread that has begun to read a response with `WebAssembly.compileStreaming()` or `instantiateStreaming()` stays alive until the result settles. In a program with threads, a stack trace can have an extra frame for the exported WebAssembly function that JavaScript called.
+A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`. A thread that has begun to read a response with `WebAssembly.compileStreaming()` or `instantiateStreaming()` stays alive until the result settles. To give up on one, abort the `fetch()` through its signal, or call `controller.error()` on a stream of your own. In a program with threads, a stack trace can have an extra frame for the exported WebAssembly function that JavaScript called.
 
 `process.stdin` belongs to the first thread that reads it, which a `"data"` listener, `resume()`, `ref()` and `Bun.stdin.stream()` count as. From then on, call its methods only on that thread. On another thread, `unref()` throws a `ConcurrentAccessError`. So do `pause()` and `close()` of a `readline` interface while the stream is flowing. An `"exit"` listener on any thread may call those two. `pause()` and `destroy()` never release stdin from another thread, and can cause an uncaught `ConcurrentAccessError`.
 

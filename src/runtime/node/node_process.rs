@@ -197,6 +197,7 @@ mod _impl {
     use bun_jsc::{
         EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc, SysErrorJsc, WebWorker,
     };
+    use bun_ptr::OptionCellExt as _;
 
     // ───────────────────────────── title ─────────────────────────────
 
@@ -611,10 +612,9 @@ mod _impl {
         match vm.set_process_cwd(on_disk) {
             bun_sys::Result::Ok(()) => {
                 bun_core::set_working_directory_in_executable(None);
-                if vm.test_isolation_enabled.get() {
-                    vm.test_isolation_state.saved_cwd.with_mut(|saved| {
-                        saved.get_or_insert(prev_cwd);
-                    });
+                let saved_cwd = &vm.test_isolation_state.saved_cwd;
+                if vm.test_isolation_enabled.get() && saved_cwd.is_none() {
+                    saved_cwd.set(Some(prev_cwd));
                 }
                 bun_string_jsc::create_utf8_for_js(
                     global_object,

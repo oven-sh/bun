@@ -64,7 +64,7 @@ pub struct JSMySQLConnection {
 
     write_buffer: JsCell<OffsetByteList>,
     has_backpressure: Cell<bool>,
-    read_buffer: JsCell<OffsetByteList>,
+    read_buffer: Cell<OffsetByteList>,
     is_reading: Cell<bool>,
     /// The handshake finished during this read; `onconnect` runs at the end of it.
     on_connect_pending: Cell<bool>,
@@ -416,7 +416,7 @@ impl JSMySQLConnection {
             statements: JsCell::default(),
             write_buffer: JsCell::default(),
             has_backpressure: Cell::new(false),
-            read_buffer: JsCell::default(),
+            read_buffer: Cell::default(),
             is_reading: Cell::new(false),
             on_connect_pending: Cell::new(false),
             auto_flush_registered: Cell::new(false),

@@ -2843,7 +2843,7 @@ pub(crate) struct FetchTaskletPromiseSettle {
 
 impl FetchTaskletPromiseSettle {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
-    pub(crate) fn run(mut self: Box<Self>) -> JsResult<()> {
+    pub(crate) fn run(self: Box<Self>) -> JsResult<()> {
         let prom = self.promise.get();
         let res = self.held.swap();
         res.ensure_still_alive();

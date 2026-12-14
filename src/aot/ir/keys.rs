@@ -74,6 +74,10 @@ pub enum LayoutKey {
         environment: u32,
     },
     ModuleInstance(FileId),
+    MorePrivateNames {
+        class: ClassRef,
+        first: MemberId,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -84,6 +88,7 @@ pub enum ClassSlot {
     StaticField(MemberId),
     PrivateMethod(MemberId),
     DecoratorState,
+    TokenOfMorePrivateNames(MemberId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -194,7 +199,7 @@ impl LayoutKey {
 
     pub fn home_file(&self) -> Option<FileId> {
         match *self {
-            LayoutKey::Class(class) => Some(class.file),
+            LayoutKey::Class(class) | LayoutKey::MorePrivateNames { class, .. } => Some(class.file),
             LayoutKey::ConstructorFunction(function) => Some(function.file),
             LayoutKey::Library(_) => None,
             LayoutKey::ObjectType { origin, .. } => match origin {
@@ -341,6 +346,10 @@ mod tests {
                 environment: 0,
             },
             LayoutKey::ModuleInstance(FILE),
+            LayoutKey::MorePrivateNames {
+                class: CLASS,
+                first: MEMBER,
+            },
         ];
         keys.extend(origins.map(|origin| LayoutKey::ObjectType {
             origin,
@@ -365,6 +374,7 @@ mod tests {
             ClassSlot::StaticField(MEMBER),
             ClassSlot::PrivateMethod(MEMBER),
             ClassSlot::DecoratorState,
+            ClassSlot::TokenOfMorePrivateNames(MEMBER),
         ];
         for slot in slots {
             let key = VariableKey::ClassSlot { class: CLASS, slot };

@@ -15,7 +15,7 @@ use crate::lower::private_names::{PrivateBinding, PrivateHolder};
 use crate::lower::scope::{
     ArgumentsObject, BindingForm, BindingRef, ScopeSlot, Storage, environments, find_entry,
 };
-use crate::lower::{FileLowering, FunctionLowering, commonjs, layouts, module};
+use crate::lower::{FileLowering, FunctionLowering, class, commonjs, layouts, module};
 use crate::modules::{ImportBinding, Shape, SyntheticExportId};
 
 type ScopeDepths = SmallVec<[(ScopeId, u32); 8]>;
@@ -454,6 +454,12 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let stored_token = class_slot(scope, ClassSlot::ClassToken);
         let token = has_instance_name.then(|| self.add_stored_operand(stored_token));
         let class_object = has_static_name.then(|| self.add_stored_operand(stored_class_object));
+        let mut tokens = vec![(ClassSlot::ClassToken, token)];
+        for first in class::list_more_private_names(self.lowering.file.hir, class) {
+            let slot = ClassSlot::TokenOfMorePrivateNames(first);
+            let token = self.add_stored_operand(class_slot(scope, slot));
+            tokens.push((slot, Some(token)));
+        }
         for (id, name) in names() {
             let file = &mut *self.lowering.file;
             let resolved = file.resolve_private_name(id);
@@ -461,12 +467,16 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             let text = file.intern_bytes(text);
             let binding = create_binding(EvalBindingKind::PrivateName, Some(text), depth);
             let binding = match resolved.holder {
-                PrivateHolder::Instance { layout, field } => EvalBinding {
-                    layout: Some(layout),
-                    field: Some(field),
-                    operand: token,
-                    ..binding
-                },
+                PrivateHolder::Instance { layout, field } => {
+                    let slot = self.lowering.file.token_slot(layout);
+                    let token = tokens.iter().find(|entry| entry.0 == slot);
+                    EvalBinding {
+                        layout: Some(layout),
+                        field: Some(field),
+                        operand: token.and_then(|entry| entry.1),
+                        ..binding
+                    }
+                }
                 PrivateHolder::ClassObject => EvalBinding {
                     operand: class_object,
                     ..binding

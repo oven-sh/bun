@@ -256,7 +256,11 @@ fn next_layout_key(key: LayoutKey) -> Option<LayoutKey> {
             environment: 1,
         },
         LayoutKey::Environment { .. } => LayoutKey::ModuleInstance(FILE),
-        LayoutKey::ModuleInstance(_) => return None,
+        LayoutKey::ModuleInstance(_) => LayoutKey::MorePrivateNames {
+            class: CLASS,
+            first: MemberId(1),
+        },
+        LayoutKey::MorePrivateNames { .. } => return None,
     })
 }
 

@@ -1591,6 +1591,10 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
 
 bool NodeVMGlobalObject::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {
+    // Base makes the same check and the same two stores, as one step.
+    if (threadsEnabled()) [[unlikely]]
+        return Base::setPrototype(object, globalObject, prototype, shouldThrowIfCantSet);
+
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* globalThis = uncheckedDowncast<NodeVMGlobalObject>(object)->globalThis();

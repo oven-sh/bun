@@ -81,6 +81,24 @@ const cases = {
       assert.strictEqual(vm.runInContext("globalThis.count", context), 2 * rounds);
     }
   },
+
+  "no prototype cycle goes through a globalThis"() {
+    for (const global of [globalThis, globalOf({})]) {
+      const object = vm.runInThisContext("({})");
+      const original = Object.getPrototypeOf(global);
+      const didSet = [];
+      race(
+        () => (didSet[0] = Reflect.setPrototypeOf(object, global)),
+        () => (didSet[1] = Reflect.setPrototypeOf(global, object)),
+        () => {
+          assert.notStrictEqual(didSet[0], didSet[1]);
+          Object.setPrototypeOf(object, original);
+          Object.setPrototypeOf(global, original);
+        },
+      );
+      assert.throws(() => Object.setPrototypeOf(global, global), { message: "cyclic __proto__ value" });
+    }
+  },
 };
 
 cases[process.argv[2]]();

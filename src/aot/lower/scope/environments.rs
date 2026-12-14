@@ -299,10 +299,13 @@ impl FileLowering<'_, '_, '_, '_> {
         has_simple_parameter_list(self.hir, function)
     }
 
-    /// Two threads may find the place of a declared function empty, and make one each.
-    pub(super) fn keeps_first_object(&self, binding: BindingRef) -> bool {
+    /// Two threads may find the place of a declared function or a template object empty, and make one each.
+    pub(in crate::lower) fn keeps_first_object(&self, binding: BindingRef) -> bool {
         self.inputs.options.uses_threads
-            && matches!(binding, BindingRef::Symbol(it) if self.scopes.function_made_at_first_read(it).is_some())
+            && match binding {
+                BindingRef::Symbol(it) => self.scopes.function_made_at_first_read(it).is_some(),
+                BindingRef::Slot(_, slot) => matches!(slot, ScopeSlot::TemplateObject(_)),
+            }
             && (self.scopes.placement(binding)).is_some_and(|it| it.storage != Storage::Local)
     }
 

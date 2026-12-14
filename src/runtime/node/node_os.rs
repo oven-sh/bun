@@ -200,8 +200,7 @@ mod _impl {
                         // hidepid mounts (common on Android) deny /proc/stat. lazyCpus in os.ts
                         // pre-creates hostCpuCount lazy proxies, so return that many stub
                         // entries (zeroed times / unknown model / speed 0) — matches Node.
-                        let count: u32 =
-                            u32::try_from(1i32.max(bun_sysconf__SC_NPROCESSORS_ONLN())).unwrap();
+                        let count: u32 = bun_sysconf__SC_NPROCESSORS_ONLN().max(1).unsigned_abs();
                         let stubs = JSValue::create_empty_array(global_this, count as usize)?;
                         let mut i: u32 = 0;
                         while i < count {
@@ -388,11 +387,9 @@ mod _impl {
         bun_sys::posix::sysctl_read_slice(c"kern.cp_times", &mut times_buf[..])
             .map_err(|_| OsError::Any)?;
 
-        let ticks: i64 = bun_sysconf__SC_CLK_TCK() as i64;
-        let mult: u64 = if ticks > 0 {
-            1000 / u64::try_from(ticks).expect("int cast")
-        } else {
-            1
+        let mult: u64 = match u64::try_from(bun_sysconf__SC_CLK_TCK()) {
+            Ok(ticks @ 1..) => 1000 / ticks,
+            _ => 1,
         };
 
         let values = JSValue::create_empty_array(global_this, ncpu as usize)?;
@@ -400,11 +397,11 @@ mod _impl {
         while i < ncpu {
             let off = i as usize * CPU_STATES;
             let times = CPUTimes {
-                user: u64::try_from(times_buf[off + 0].max(0)).expect("int cast") * mult,
-                nice: u64::try_from(times_buf[off + 1].max(0)).expect("int cast") * mult,
-                sys: u64::try_from(times_buf[off + 2].max(0)).expect("int cast") * mult,
-                irq: u64::try_from(times_buf[off + 3].max(0)).expect("int cast") * mult,
-                idle: u64::try_from(times_buf[off + 4].max(0)).expect("int cast") * mult,
+                user: times_buf[off + 0].max(0).unsigned_abs() * mult,
+                nice: times_buf[off + 1].max(0).unsigned_abs() * mult,
+                sys: times_buf[off + 2].max(0).unsigned_abs() * mult,
+                irq: times_buf[off + 3].max(0).unsigned_abs() * mult,
+                idle: times_buf[off + 4].max(0).unsigned_abs() * mult,
             };
             let cpu = JSValue::create_empty_object(global_this, 3);
             cpu.put(global_this, b"model", model);
@@ -895,24 +892,13 @@ mod _impl {
                     None
                 };
 
-                if let Some(addr_data) = maybe_ll_addr {
-                    if addr_data.len() < 6 {
-                        let mac = b"00:00:00:00:00:00";
-                        interface.put(
-                            global_this,
-                            b"mac",
-                            bun_string_jsc::create_utf8_for_js(global_this, mac)?,
-                        );
-                    } else {
-                        let mac_buf = bun_fmt::mac_address_lower(
-                            addr_data[..6].try_into().expect("len>=6 checked above"),
-                        );
-                        interface.put(
-                            global_this,
-                            b"mac",
-                            bun_string_jsc::create_utf8_for_js(global_this, &mac_buf)?,
-                        );
-                    }
+                if let Some(&mac) = maybe_ll_addr.and_then(|addr| addr.first_chunk()) {
+                    let mac_buf = bun_fmt::mac_address_lower(mac);
+                    interface.put(
+                        global_this,
+                        b"mac",
+                        bun_string_jsc::create_utf8_for_js(global_this, &mac_buf)?,
+                    );
                 } else {
                     let mac = b"00:00:00:00:00:00";
                     interface.put(
@@ -1154,7 +1140,7 @@ mod _impl {
 pub(crate) use _impl::*;
 
 #[cfg(unix)]
-fn cidr_suffix(netmask: &bun_sys::net::Address) -> Option<u8> {
+fn cidr_suffix(netmask: &bun_sys::net::Address) -> Option<u32> {
     match netmask.as_in4() {
         Some(mask) => netmask_to_cidr_suffix(mask.addr),
         None => netmask_to_cidr_suffix(u128::from_ne_bytes(netmask.as_in6()?.addr)),
@@ -1164,7 +1150,7 @@ fn cidr_suffix(netmask: &bun_sys::net::Address) -> Option<u8> {
 /// Given a netmask returns a CIDR suffix.  Returns null if the mask is not valid.
 /// `T` must be one of u32 (IPv4) or u128 (IPv6)
 #[cfg(unix)]
-fn netmask_to_cidr_suffix<T: NetmaskInt>(mask: T) -> Option<u8> {
+fn netmask_to_cidr_suffix<T: NetmaskInt>(mask: T) -> Option<u32> {
     let mask_bits = mask.swap_bytes();
 
     // Validity check: set bits should be left-contiguous
@@ -1173,7 +1159,7 @@ fn netmask_to_cidr_suffix<T: NetmaskInt>(mask: T) -> Option<u8> {
     if first_zero < T::BITS && first_zero < last_one {
         return None;
     }
-    Some(u8::try_from(first_zero).expect("int cast"))
+    Some(first_zero)
 }
 
 // Helper trait for netmask_to_cidr_suffix (u32 / u128)

@@ -1677,6 +1677,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         let global_this = self.server().global_this();
 
+        let (original_size, blob_offset) = (blob.size.get(), blob.offset.get());
         self.blob.set(AnyBlob::Blob(blob));
         let blob_ref = self.blob.get();
         let Some(crate::webcore::blob::store::Data::File(file)) =
@@ -1695,11 +1696,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 let status = errno.map_or(500, |errno| self.file_open_error_status(errno));
                 return self.fail_sendfile(js_err, status);
             }
-        };
-
-        let (original_size, blob_offset) = match blob_ref {
-            AnyBlob::Blob(b) => (b.size.get(), b.offset.get()),
-            _ => unreachable!(),
         };
 
         self.flags.set_needs_content_length(regular_size.is_some());
@@ -1756,8 +1752,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 RangeRequest::Result::None => {}
                 RangeRequest::Result::Satisfiable { start, end } => {
                     let mut sendfile = self.sendfile.get();
-                    sendfile.offset = BlobSizeType::try_from(start).unwrap();
-                    sendfile.remain = BlobSizeType::try_from(end - start + 1).unwrap();
+                    sendfile.offset = start;
+                    sendfile.remain = end - start + 1;
                     sendfile.total = stat_size;
                     self.sendfile.set(sendfile);
                     self.flags.set_needs_content_range(true);
@@ -4116,7 +4112,7 @@ impl BodyFile {
             opened,
             file_type,
             regular_size: bun_sys::S::ISREG(mode)
-                .then(|| BlobSizeType::try_from(stat.st_size.max(0)).unwrap()),
+                .then(|| BlobSizeType::try_from(stat.st_size).unwrap_or(0)),
         })
     }
 }

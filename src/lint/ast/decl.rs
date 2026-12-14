@@ -631,7 +631,7 @@ impl<'a> Key<'a> {
     }
 
     /// True if the property is named `name`.
-    #[inline]
+    #[inline(never)]
     pub fn is(self, name: &str) -> bool {
         self.name().is_some_and(|it| it.is(name))
     }
@@ -1242,7 +1242,7 @@ impl<'a> Prop<'a> {
 
     /// The object literal or the JSX element. For an [import attribute](Prop::is_import_attribute),
     /// the `Stmt` of the import or the export, or the `TypeNode` of the import type.
-    #[inline]
+    #[inline(never)]
     pub fn parent(self) -> Node<'a> {
         match self.file.bound.prop_owner.get(self.id.idx()) {
             Some(&owner) if owner.is_some() && self.file.hir.import_attributes.is_empty() => {

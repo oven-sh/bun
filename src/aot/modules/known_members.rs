@@ -1,5 +1,6 @@
 use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell, RefMut};
+use core::mem::replace;
 use core::ops::Range;
 
 use bun_core::strings;
@@ -967,21 +968,21 @@ impl<'a, 's> KnownObjects<'a, 's> {
     }
 
     fn values_of(&self, declaration: DeclarationKey) -> Evaluated {
-        if let Evaluation::Done(evaluated) = self.known.evaluation(declaration) {
-            return evaluated;
-        }
         let mut waiting: SmallVec<[DeclarationKey; 4]> = SmallVec::new();
-        waiting.push(declaration);
-        while let Some(&next) = waiting.last() {
-            if let Evaluation::Done(_) = self.known.evaluation(next) {
-                waiting.pop();
+        let mut next = declaration;
+        loop {
+            if let Evaluation::Done(evaluated) = self.known.evaluation(next) {
+                let Some(asker) = waiting.pop() else {
+                    return evaluated;
+                };
+                next = asker;
                 continue;
             }
             self.known.set_evaluation(next, Evaluation::Waiting);
             match self.compute_values(next) {
                 Ok(values) => self.known.keep(next, &values),
                 Err(asked_for) => match self.known.evaluation(asked_for) {
-                    Evaluation::NotAsked => waiting.push(asked_for),
+                    Evaluation::NotAsked => waiting.push(replace(&mut next, asked_for)),
                     Evaluation::Waiting | Evaluation::Done(_) => {
                         debug_assert!(false, "enums are made of each other");
                         let nothing = DeclarationValues {
@@ -992,12 +993,6 @@ impl<'a, 's> KnownObjects<'a, 's> {
                         self.known.keep(next, &nothing);
                     }
                 },
-            }
-        }
-        match self.known.evaluation(declaration) {
-            Evaluation::Done(evaluated) => evaluated,
-            Evaluation::NotAsked | Evaluation::Waiting => {
-                unreachable!("the loop ends when the declaration is evaluated")
             }
         }
     }

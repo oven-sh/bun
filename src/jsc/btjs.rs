@@ -5,7 +5,7 @@ use core::ffi::c_char;
 #[cfg(debug_assertions)]
 use crate::{CallFrame, VirtualMachineRef as VirtualMachine};
 #[cfg(debug_assertions)]
-use bun_core::strings;
+use bun_core::{LosslessFrom, strings};
 #[cfg(debug_assertions)]
 use bun_crash_handler::Error;
 
@@ -334,7 +334,7 @@ fn print_line_info(
             Ok(()) => {
                 if sl.column > 0 {
                     // The caret already takes one char
-                    let space_needed = usize::try_from(sl.column - 1).expect("int cast");
+                    let space_needed = usize::lossless_from(sl.column - 1);
 
                     // splatByteAll(' ', n)
                     out_stream.extend(core::iter::repeat_n(b' ', space_needed));

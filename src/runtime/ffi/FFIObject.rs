@@ -447,20 +447,18 @@ fn get_ptr_slice(
             }
 
             // NaN and every value in (-1, 1) truncate to 0 and fail this check too.
-            let length_i = value_length.to_int64();
-            if length_i <= 0 {
+            let Ok(length @ 1..) = usize::try_from(value_length.to_int64()) else {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "length must be > 0. This usually means a bug in your code."
                 )));
-            }
+            };
 
-            if length_i > i64::try_from(MAX_ADDRESSABLE_MEMORY).expect("int cast") {
+            if length > MAX_ADDRESSABLE_MEMORY {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "length exceeds max addressable memory. This usually means a bug in your code."
                 )));
             }
 
-            let length = usize::try_from(length_i).expect("int cast");
             return Ok((addr as *mut u8, length));
         }
     }

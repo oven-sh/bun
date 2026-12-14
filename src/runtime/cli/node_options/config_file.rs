@@ -119,13 +119,6 @@ fn integer(value: &JsonValue) -> Option<f64> {
 }
 
 #[optimize(size)]
-fn property<'a>(object: &'a ObjectJSON, key: &[u8]) -> Option<&'a JsonValue> {
-    (object.properties().iter())
-        .find(|property| property.key.slice() == key)
-        .map(|property| &property.value)
-}
-
-#[optimize(size)]
 fn major_version() -> f64 {
     let version = bun_core::Environment::REPORTED_NODEJS_VERSION;
     (strings::split(version.as_bytes(), b".").next())
@@ -249,7 +242,7 @@ impl Reader<'_> {
             let Some(entry) = entry.as_object() else {
                 invalid!("\"configs[{index}]\" value unexpected for {path} (should be an object)");
             };
-            let Some(version) = property(entry, b"nodeVersion") else {
+            let Some(version) = entry.get(b"nodeVersion") else {
                 invalid!("\"configs[{index}].nodeVersion\" is required for {path}");
             };
             let Some(version) = integer(version) else {
@@ -260,7 +253,7 @@ impl Reader<'_> {
             if version != major_version() {
                 continue;
             }
-            let Some(config) = property(entry, b"config") else {
+            let Some(config) = entry.get(b"config") else {
                 invalid!("\"configs[{index}].config\" is required for {path}");
             };
             let Some(config) = config.as_object() else {

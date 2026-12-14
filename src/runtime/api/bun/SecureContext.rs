@@ -21,6 +21,7 @@ use crate::socket::ssl_config::ParsedTls;
 use crate::socket::uws_jsc::create_bun_socket_error_to_js;
 use bun_boringssl_sys as boringssl;
 use bun_core::EncodedSlice;
+use bun_core::bytes_at;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::JsClass as _;
 use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
@@ -262,7 +263,7 @@ impl SecureContext {
 
         let ctx_opts = config.as_usockets();
         let d = ctx_opts.digest();
-        let key = u64::from_le_bytes(d[0..8].try_into().expect("infallible: size matches"));
+        let key = u64::from_le_bytes(bytes_at(&d, 0));
 
         let cached = cpp::Bun__SecureContextCache__get(global, key);
         if !cached.is_empty() {

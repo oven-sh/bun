@@ -1308,6 +1308,7 @@ describe("functions", () => {
     expect(options({ size: 1, callback() {} })).toEqual(["options", "options.size", "options.callback"]);
     expect(options({ size: "1", callback: {} })).toEqual(["options"]);
     expect(options([])).toEqual(["options"]);
+    expect(options({ strict: 1 })).toEqual(["options", "options.strict"]);
     expect(() => options({ strict: "1" })).toThrow("TestOtherAsNullOptions.strict must be a number");
     expect(presentArguments.length).toBe(0);
   });
@@ -3121,18 +3122,24 @@ describe("classes", () => {
 
     it("estimated_size is reported to the GC", () => {
       Bun.gc(true);
-      const before = heapStats().extraMemorySize;
-      const size = 1024 * 1024;
+      // More than everything else together, of which the next collection can free a part.
+      const size = heapStats().extraMemorySize + 512 * 1024 * 1024;
       const note = new Note("text", size);
       Bun.gc(true);
-      expect(heapStats().extraMemorySize - before).toBeGreaterThanOrEqual(size);
+      expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);
       expect(note.text).toBe("text");
     });
 
     it("creating objects with a large estimated_size triggers GC", () => {
       Bun.gc(true);
-      const count = 100;
-      for (let i = 0; i < count; i++) new Note("text", 8 * 1024 * 1024);
+      const size = 8 * 1024 * 1024;
+      let count = 100;
+      for (let i = 0; i < count; i++) new Note("text", size);
+      // Other threads mark, and the collection ends at an allocation of this one. The event loop would collect by itself.
+      for (; count < 300 && heapStats().objectTypeCounts[name] >= count; count++) {
+        Bun.sleepSync(10);
+        new Note("text", size);
+      }
       expect(heapStats().objectTypeCounts[name]).toBeLessThan(count);
     });
   });

@@ -2,11 +2,12 @@
 import { bunEnv, isMacOS } from "harness";
 import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { compilerFor, findNodeHeaders } from "../../../napi/node-napi-tests/harness";
+import { compilerFor, findNodeDir } from "../../../napi/node-napi-tests/harness";
 
 const suite = join(import.meta.dir, "../test");
-const headers = findNodeHeaders();
-if (!headers) throw new Error("The cache of node-gyp does not have the headers of Node.js");
+const nodeDir = findNodeDir();
+if (!nodeDir) throw new Error("The cache of node-gyp does not have the headers of Node.js");
+const headers = join(nodeDir, "include", "node");
 
 const addon = ["-shared", "-fPIC", `-I${headers}`, "-DNODE_GYP_MODULE_NAME=binding"];
 if (isMacOS) addon.push("-undefined", "dynamic_lookup");

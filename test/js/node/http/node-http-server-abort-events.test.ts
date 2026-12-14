@@ -1540,7 +1540,7 @@ describe("req.socket reports how the client closed the connection", () => {
         const barrier = open();
         barrier.on("error", () => {});
         barrier.resume();
-        barrier.end("GET /barrier HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        barrier.write("GET /barrier HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         await once(barrier, "close");
         client.write(head.slice(20));
       } else {

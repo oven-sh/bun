@@ -22,6 +22,33 @@ import { unsupported } from "../aot/harness/commands";
 import { buildNoThrow } from "./buildNoThrow";
 
 describe("Bun.build", () => {
+  // Making a link to a file needs a privilege on Windows.
+  test.concurrent.skipIf(isWindows).each([
+    ["--preserve-symlinks-main", ["--preserve-symlinks-main"], {}],
+    ["NODE_PRESERVE_SYMLINKS_MAIN", [], { NODE_PRESERVE_SYMLINKS_MAIN: "1" }],
+  ])("%s applies to the script, not to the entry points it builds", async (_, flags, env) => {
+    using dir = tempDir("build-preserve-symlinks-main", {
+      "src/real.js": `import "./dep.js";`,
+      "src/dep.js": `console.log("from dep");`,
+      "src/build.js": `const { outputs } = await Bun.build({ entrypoints: ["./link.js"], minify: true });
+        console.log(JSON.stringify([import.meta.file, outputs[0].path, await outputs[0].text()]));`,
+    });
+    symlinkSync(join("src", "real.js"), join(String(dir), "link.js"));
+    symlinkSync(join("src", "build.js"), join(String(dir), "start.js"));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "start.js"],
+      env: { ...bunEnv, ...env },
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify(["start.js", "src/real.js", `console.log("from dep");\n`]) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("css works", async () => {
     const dir = tempDirWithFiles("bun-build-api-css", {
       "a.css": `

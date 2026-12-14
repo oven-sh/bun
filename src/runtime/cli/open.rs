@@ -1,7 +1,7 @@
 use std::io::Write as _;
 
 use bun_core::Global;
-use bun_core::{ZStr, strings};
+use bun_core::{LosslessFrom, ZStr, strings};
 use bun_dotenv as dot_env;
 use bun_paths::{self, MAX_PATH_BYTES, Path};
 use bun_resolver::fs as Fs;
@@ -174,7 +174,7 @@ impl Editor {
                         }
                     }
                 }
-                let pos = usize::try_from(cursor.position()).expect("int cast");
+                let pos = usize::lossless_from(cursor.position());
                 if pos > 0 {
                     push_arg!(file_path_buf[0..pos]);
                 }
@@ -183,7 +183,7 @@ impl Editor {
                 cursor
                     .write_all(file)
                     .map_err(|_| crate::Error::WriteFailed)?;
-                let file_path_len = usize::try_from(cursor.position()).expect("int cast");
+                let file_path_len = usize::lossless_from(cursor.position());
 
                 let mut end_pos = file_path_len;
                 if let Some(line_) = line {
@@ -200,7 +200,7 @@ impl Editor {
                             }
                         }
 
-                        end_pos = usize::try_from(cursor.position()).expect("int cast");
+                        end_pos = usize::lossless_from(cursor.position());
                     }
                 }
 
@@ -217,7 +217,7 @@ impl Editor {
                     cursor
                         .write_all(file)
                         .map_err(|_| crate::Error::WriteFailed)?;
-                    let pos = usize::try_from(cursor.position()).expect("int cast");
+                    let pos = usize::lossless_from(cursor.position());
                     push_arg!(file_path_buf[0..pos]);
                 }
             }

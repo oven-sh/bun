@@ -49,6 +49,8 @@ function from<T extends $Node.Readable>(
           ...opts,
         });
 
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(readable);
+
   // Flag to protect against _read
   // being called before last iteration completion.
   let reading = false;
@@ -74,7 +76,10 @@ function from<T extends $Node.Readable>(
     // what unblocks a generator parked on its source, so close() can settle.
     originalDestroy.$call(this, error, destroyError => {
       const combinedError = destroyError || error;
-      PromisePrototypeThen.$call(
+      (USES_THREADS
+        ? require("internal/threads").withHandlersOnThisThread(PromisePrototypeThen)
+        : PromisePrototypeThen
+      ).$call(
         close(combinedError),
         $isCallable(cb) ? () => process.nextTick(cb, combinedError) : () => {}, // nextTick is here in case cb throws
         $isCallable(cb) ? closeError => process.nextTick(cb, aggregateTwoErrors(combinedError!, closeError)) : () => {},
@@ -137,6 +142,8 @@ function from<T extends $Node.Readable>(
 
     try {
       const res = await value;
+      if (USES_THREADS && require("internal/threads").refusesThisThread(readable))
+        await require("internal/threads").returnToThreadOf(readable);
 
       if (res === null) {
         reading = false;
@@ -150,6 +157,8 @@ function from<T extends $Node.Readable>(
 
       reading = false;
     } catch (err) {
+      if (USES_THREADS && require("internal/threads").refusesThisThread(readable))
+        await require("internal/threads").returnToThreadOf(readable);
       readable.destroy(err as Error);
     }
   }
@@ -165,6 +174,8 @@ function from<T extends $Node.Readable>(
         }
 
         const res = value && typeof (value as { then?: unknown }).then === "function" ? await value : value;
+        if (USES_THREADS && require("internal/threads").refusesThisThread(readable))
+          await require("internal/threads").returnToThreadOf(readable);
 
         if (res === null) {
           reading = false;
@@ -177,6 +188,8 @@ function from<T extends $Node.Readable>(
 
         reading = false;
       } catch (err) {
+        if (USES_THREADS && require("internal/threads").refusesThisThread(readable))
+          await require("internal/threads").returnToThreadOf(readable);
         readable.destroy(err as Error);
       }
       break;
@@ -187,6 +200,8 @@ function from<T extends $Node.Readable>(
     for (;;) {
       try {
         const { value, done } = await (iterator as AsyncIterator<unknown>).next();
+        if (USES_THREADS && require("internal/threads").refusesThisThread(readable))
+          await require("internal/threads").returnToThreadOf(readable);
 
         if (done) {
           readable.push(null);
@@ -204,6 +219,8 @@ function from<T extends $Node.Readable>(
 
         reading = false;
       } catch (err) {
+        if (USES_THREADS && require("internal/threads").refusesThisThread(readable))
+          await require("internal/threads").returnToThreadOf(readable);
         readable.destroy(err as Error);
       }
       break;

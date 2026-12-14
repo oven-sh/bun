@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 34a8dfcc1f984289548e8f0f22857f90da1f1fdea21f6d6d41ff8aee8339e494.
+// Written against that file with the SHA-256 5146d92c1ea9bffd3e34d66888f804854a498a7536ba043b32f8ff5fadcd0195.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -808,6 +808,7 @@ class Http2ServerResponse extends Stream {
     this[kTrailers] = Object.create(null);
     this[kStream] = stream;
     stream[kResponse] = this;
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.writable = true;
     this.req = stream[kRequest];
     stream.on("drain", onStreamDrain);

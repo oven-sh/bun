@@ -19,6 +19,17 @@ function refusesOtherThreads(...calls) {
   }).join();
 }
 
+// Settles once the caller is back in its event loop, and so has awaited it.
+const fromThread = (value, how = "resolve") => {
+  const settlers = Promise.withResolvers();
+  setImmediate(() => new Thread(() => settlers[how](value)));
+  return settlers.promise;
+};
+async function* yieldOnThreads(error) {
+  for (const value of "abc") yield await fromThread(value);
+  await fromThread(error, error ? "reject" : "resolve");
+}
+
 const text = stream => require("node:stream/consumers").text(stream);
 const listen = server => new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 
@@ -826,6 +837,114 @@ const cases = {
         assert.strictEqual(predicate(id), false);
       });
     });
+  },
+
+  async "Readable.from() of events that another thread emits"() {
+    const { EventEmitter, on, once } = require("node:events");
+    const emitter = new EventEmitter();
+    const seen = [];
+    const readable = require("node:stream").Readable.from(on(emitter, "x", { close: ["end"] }));
+    readable.on("data", ([value]) => seen.push([value, Thread.current.id]));
+    await new Promise(setImmediate);
+    new Thread(() => (emitter.emit("x", 1), emitter.emit("x", 2), emitter.emit("end")));
+    await once(readable, "close");
+    assert.strictEqual(seen.join(" "), "1,0 2,0");
+  },
+
+  async "Readable.from() of what other threads settle"() {
+    const { Readable } = require("node:stream");
+    const error = new Error("rejected");
+    function* promises(count, error) {
+      for (let i = 0; i < count; i++) yield fromThread("abc"[i]);
+      if (error) yield fromThread(error, "reject");
+    }
+    await race(async () => {
+      for (const source of [yieldOnThreads(), promises(3)])
+        assert.strictEqual(await text(Readable.from(source)), "abc");
+      for (const source of [yieldOnThreads(error), promises(0, error), promises(2, error)])
+        await assert.rejects(text(Readable.from(source)), error);
+      const closesElsewhere = { [Symbol.asyncIterator]: () => ({ return: () => fromThread({}) }) };
+      await new Promise(resolve => Readable.from(closesElsewhere).on("close", resolve).destroy());
+    });
+  },
+
+  async "pipeline() of what other threads settle"() {
+    const { Writable, promises } = require("node:stream");
+    const error = new Error("rejected");
+    await race(async () => {
+      let seen = "";
+      const node = () => new Writable({ write: (chunk, _, done) => ((seen += chunk), done()) });
+      const web = () => new WritableStream({ write: chunk => void (seen += chunk) });
+      for (const create of [node, web]) {
+        await promises.pipeline(yieldOnThreads(), create());
+        await assert.rejects(promises.pipeline(yieldOnThreads(error), create()), error);
+      }
+      assert.strictEqual(seen, "abcabcabcabc");
+      assert.strictEqual(await promises.pipeline(fromThread("promise"), text), "promise");
+      assert.strictEqual(await promises.pipeline([], () => fromThread("result")), "result");
+      await assert.rejects(
+        promises.pipeline([], () => fromThread(error, "reject")),
+        error,
+      );
+    });
+    const http2 = require("node:http2");
+    const server = http2.createServer((_, response) => promises.pipeline(yieldOnThreads(), response));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const client = http2.connect("http://127.0.0.1:" + server.address().port);
+    assert.strictEqual(await text(client.request()), "abc");
+    client.close();
+    server.close();
+  },
+
+  async "readable.map() to what other threads settle"() {
+    const { Readable } = require("node:stream");
+    const error = new Error("rejected");
+    const letters = () => Readable.from([..."abcdefgh"]);
+    await race(async () => {
+      for (const concurrency of [1, 3])
+        assert.strictEqual(await text(letters().map(value => fromThread(value), { concurrency })), "abcdefgh");
+      assert.strictEqual(await text(letters().filter(value => fromThread(value < "c"))), "ab");
+      assert.strictEqual(
+        await text(
+          letters()
+            .take(2)
+            .flatMap(() => yieldOnThreads()),
+        ),
+        "abcabc",
+      );
+      assert.strictEqual(
+        await text(
+          letters()
+            .take(1)
+            .flatMap(() => fromThread(letters())),
+        ),
+        "abcdefgh",
+      );
+      await assert.rejects(text(letters().map(() => fromThread(error, "reject"))), error);
+      assert.strictEqual(await letters().find(value => fromThread(value > "c")), "d");
+    });
+    for (let round = 0; round < 100; round++) {
+      const results = [0, 1, 2, 3].map(() => Promise.withResolvers());
+      const source = new Readable({ objectMode: true });
+      for (const value of [0, 1, 2, 3, null]) source.push(value);
+      const mapped = source.map(id => results[id].promise, { concurrency: 4 }).toArray();
+      await new Promise(setImmediate);
+      await race(id => results[id].resolve(id));
+      assert.deepStrictEqual(await mapped, [0, 1, 2, 3]);
+    }
+    // With nothing more to read, the stream's thread may be blocked.
+    for (const consume of [
+      fn => letters().some(fn),
+      fn => letters().some(async value => (await fn()) && value === "b", { concurrency: 2 }),
+      fn => Readable.from([0]).forEach(fn, { concurrency: 2 }),
+    ]) {
+      const { promise, resolve } = Promise.withResolvers();
+      let isDone = false;
+      consume(() => promise).then(() => (isDone = true));
+      await new Promise(setImmediate);
+      new Thread(resolve, true).join();
+      assert.strictEqual(isDone, true);
+    }
   },
 
   async "threads share a FileHandle"() {

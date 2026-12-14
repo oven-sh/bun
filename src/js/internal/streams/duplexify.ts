@@ -160,7 +160,7 @@ function duplexify(body, name?: string): $Node.Duplex {
   if (typeof then === "function") {
     let d: Duplexify;
 
-    then.$call(
+    (USES_THREADS ? require("internal/threads").withHandlersOnThisThread(then) : then).$call(
       body,
       val => {
         if (val != null) {

@@ -600,6 +600,8 @@ createServer(async (req, res) => {
 });
 ```
 
+`Readable.from()`, `pipeline()`, and `map()`, `filter()` and `flatMap()` of a stream return to the stream's thread when another thread settles a promise that they wait for. They wait while that thread is blocked. `reduce()`, an async function given to `Duplex.from()` and your own `for await` loop don't return. Nor does a `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`, so a generator in it can't go on reading its source there.
+
 Don't count on the `ConcurrentAccessError` to protect such an object from another thread:
 
 - A refused call can leave the object unusable by its owner. Examples are `close()` of an HTTP/2 session, a `WebSocketServer` or a QUIC endpoint, `abort()` of a request, and `end()` of an HTTP/2 response, whose client then never gets it.

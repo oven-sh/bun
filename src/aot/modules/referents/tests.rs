@@ -217,6 +217,64 @@ fn a_value_unless_the_exports_have_one_is_followed_in_the_body_of_a_wrapped_modu
 }
 
 #[test]
+fn exports_that_the_body_of_a_wrapped_module_stores_by_calls_are_found() {
+    let find = |exports: &str, call: &str, member: &str| {
+        let main = format!(
+            "var __commonJS = (cb, mod) => () => (mod || cb((mod = {{ exports: {{}} }}).exports, mod), mod.exports);
+            var require_tslib = __commonJS((exports, module) => {{
+                var helper;
+                (function (factory) {{
+                    factory(createExporter(globalThis, createExporter({exports})));
+                    function createExporter(exports, previous) {{
+                        return function (id, v) {{ return exports[id] = previous ? previous(id, v) : v; }};
+                    }}
+                }})(function (exporter) {{
+                    helper = function (value) {{ return 1; }};
+                    {call}
+                }});
+            }});
+            var tslib = require_tslib();
+            var found = tslib.{member};
+            export {{}};"
+        );
+        let mut found = None;
+        with_program(&[("main.mjs", main.as_str())], |program| {
+            found = Some(program.referent("main.mjs", "found"));
+        });
+        found.unwrap()
+    };
+    const CALL: &str = "exporter(\"helper\", helper);";
+    for exports in ["module.exports", "exports"] {
+        let found = find(exports, CALL, "helper");
+        assert!(
+            matches!(found, StaticReferent::Function(_)),
+            "{exports}: {found:?}"
+        );
+    }
+    for (exports, call, member) in [
+        ("module.exports", CALL, "other"),
+        ("somewhere", CALL, "helper"),
+        ("module.exports", "", "helper"),
+        (
+            "module.exports",
+            "exporter(\"helper\", helper); exporter(\"helper\", globalThis.other);",
+            "helper",
+        ),
+        (
+            "module.exports",
+            "exporter(\"helper\", helper); exports.helper = globalThis.other;",
+            "helper",
+        ),
+    ] {
+        let found = find(exports, call, member);
+        assert!(
+            matches!(found, StaticReferent::Unknown(_)),
+            "{exports}, {call}, {member}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn uncompiled_code_import_is_unknown() {
     let main = "
         import { A } from 'https://example.com/a.js';

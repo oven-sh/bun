@@ -10,7 +10,7 @@ use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     Binding, BindingInitializer, Bound, CodeUnit, Decl, FnOwner, FunctionFlags, Parent, PatParent,
-    SymbolId,
+    SymbolId, collect_exports_stored_by_calls,
 };
 use bun_sema::fold::{Constant, Decisions};
 use bun_sema::hir::{
@@ -1098,6 +1098,15 @@ impl Finder<'_, '_> {
                         .or_insert(store);
                 }
                 _ => {}
+            }
+        }
+        let find_owner = |expression: ExprId| self.find_owner_of_exports(&parameters, expression);
+        for ((body, name), value) in collect_exports_stored_by_calls(hir, self.bound, &find_owner) {
+            let key = (body, Some(name));
+            if let Some(value) = value
+                && !stores.contains_key(&key)
+            {
+                found.entry(key).or_insert(value);
             }
         }
         for (key, store) in stores {

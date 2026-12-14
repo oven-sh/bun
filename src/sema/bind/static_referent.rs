@@ -8,6 +8,8 @@ use crate::hir::{CallId, ExprId, File, FnId};
 use crate::program::{FileId, Sym};
 use smallvec::SmallVec;
 
+pub use stored_by_calls::collect_exports_stored_by_calls;
+
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ReferentCertainty {
     Expected,

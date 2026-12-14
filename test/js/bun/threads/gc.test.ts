@@ -8,6 +8,7 @@ const cases = [
   "statistics count the objects of every thread",
   "statistics count the protected objects of every thread",
   "heap snapshots have the objects of every thread",
+  "threads take heap snapshots for debugging at once",
   "a thread that waits in its event loop frees its dead objects",
   "threads collect while the main thread waits in its event loop",
   "an error keeps its stack when its function has been collected",

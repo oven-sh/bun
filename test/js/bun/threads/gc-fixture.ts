@@ -1,4 +1,5 @@
-import { heapStats, profile } from "bun:jsc";
+// @ts-expect-error generateHeapSnapshotForDebugging has no declaration.
+import { generateHeapSnapshotForDebugging, heapStats, profile } from "bun:jsc";
 import assert from "node:assert";
 import { Session } from "node:inspector/promises";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
@@ -78,6 +79,17 @@ const cases: Record<string, () => unknown> = {
       assert(new Thread(count).join() >= kept.length);
       assert(count() >= kept.length);
       assert(new Thread(() => Bun.generateHeapSnapshot()).join().nodeClassNames.includes("Kept"));
+    });
+  },
+
+  "threads take heap snapshots for debugging at once"() {
+    const barrier = { arrived: 0 };
+    inParallel(3, () => {
+      for (let round = 1; round <= 3; round++) {
+        Atomics.add(barrier, "arrived", 1);
+        while (Atomics.load(barrier, "arrived") < 3 * round);
+        assert.equal(generateHeapSnapshotForDebugging().type, "GCDebugging");
+      }
     });
   },
 

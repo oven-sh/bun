@@ -1,6 +1,8 @@
 #![allow(non_upper_case_globals, non_snake_case)]
 
 use core::ffi::{CStr, c_int};
+#[cfg(unix)]
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use const_format::{concatcp, formatcp};
@@ -78,6 +80,10 @@ pub const CRASH_HANDLER_SIGNALS: [c_int; 6] = [
     libc::SIGABRT,
     libc::SIGTRAP,
 ];
+
+/// One bit for each signal that was ignored when Bun changed its disposition at the start.
+#[cfg(unix)]
+pub static SIGNALS_IGNORED_BY_PARENT: AtomicU32 = AtomicU32::new(0);
 
 /// VEH handle returned by `AddVectoredExceptionHandler`, written by
 /// `bun_crash_handler::init()` on Windows. `raise_ignoring_panic_handler`

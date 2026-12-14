@@ -3,8 +3,8 @@ import { bunEnv, bunExe, isASAN, isWindows, makeTree, tempDirWithFiles } from "h
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { npmAtOneMoment } from "../_util/npm-at-one-moment";
-import goodSource from "./uv-stub-stuff/good_plugin.c";
-import source from "./uv-stub-stuff/plugin.c";
+import goodSource from "./uv-stub-stuff/good_plugin.c" with { type: "file" };
+import source from "./uv-stub-stuff/plugin.c" with { type: "file" };
 
 const symbols = Array.from(
   readFileSync(path.join(import.meta.dir, "../../src/runtime/napi/uv_stubs.rs"), "utf8").matchAll(/^ +(uv_\w+),/gm),

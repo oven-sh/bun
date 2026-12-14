@@ -6,11 +6,14 @@ use core::ops::Range;
 
 use crate::builtins::u32_at;
 use crate::image::Architecture;
-use crate::pe::{DataDirectory, Error, PEFile, SectionHeader, align_up_u32, is_payload_section};
+use crate::pe::{
+    DataDirectory, Error, IMAGE_DIRECTORY_ENTRY_EXCEPTION, PEFile, SectionHeader, align_up_u32,
+    is_payload_section,
+};
 use crate::pe_ranges::{
-    AMD64_FUNCTION_ENTRY_SIZE, Headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION, directory_addresses,
-    effective_virtual_size, find_directory, find_file_range, find_function_table,
-    make_room_behind_section, read_headers, widen_address_range,
+    AMD64_FUNCTION_ENTRY_SIZE, Headers, directory_addresses, effective_virtual_size,
+    find_directory, find_file_range, find_function_table, make_room_behind_section, read_headers,
+    widen_address_range,
 };
 use crate::write_struct;
 

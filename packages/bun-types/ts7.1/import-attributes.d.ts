@@ -72,6 +72,8 @@ declare module "*" with { type: "xml" } {
   export = contents;
 }
 
+declare module "*" with { type: "c" };
+
 declare module "*" with { type: "sqlite" } {
   /**
    * The database, opened with `bun:sqlite`. `embed: "true"` bundles the

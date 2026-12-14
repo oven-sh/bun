@@ -771,6 +771,8 @@ static termios termios_to_restore_later[3];
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
 
+static bool terminal_belongs_to_program = false;
+
 extern "C" void bun_restore_stdio()
 {
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
@@ -785,7 +787,7 @@ extern "C" void bun_restore_stdio()
     // run_command / bunx / lifecycle_script_runner — those are all cases
     // where Bun is the foreground session owner and the startup snapshot is
     // the state the user expects back.
-    const bool pipeline_producer = bun_stdio_tty[1] == 0;
+    const bool pipeline_producer = bun_stdio_tty[1] == 0 || terminal_belongs_to_program;
 
     // restore stdio
     for (int32_t fd = 0; fd < 3; fd++) {
@@ -875,6 +877,30 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 }
 #endif
 
+#if !OS(WINDOWS)
+static constexpr int exit_signals[] = { SIGTERM, SIGINT };
+static struct sigaction inherited_exit_actions[std::size(exit_signals)];
+
+// Undoes what bun_initialize_process has done to them and for the terminal, for a program in C that has the process to itself.
+extern "C" void bun_give_back_file_descriptors()
+{
+    terminal_belongs_to_program = true;
+    for (size_t i = 0; i < std::size(exit_signals); i++) {
+        struct sigaction now;
+        if (!sigaction(exit_signals[i], nullptr, &now) && now.sa_handler == onExitSignal)
+            sigaction(exit_signals[i], &inherited_exit_actions[i], nullptr);
+    }
+    for (int fd = 0; fd < 3; fd++) {
+        if (bun_is_stdio_null[fd])
+            close(fd);
+    }
+#if OS(LINUX)
+    for (int fd : inheritedFileDescriptors())
+        unset_cloexec(fd);
+#endif
+}
+#endif
+
 #if BUSE(HARDENED_MALLOC)
 // bun_global_allocator defines the first and WebKit's library (MimallocDomains.cpp) the second, which refers to the other two as well: a build with one of the three switched off does not link.
 extern "C" const uint8_t Bun__rustSortsIntoDomains;
@@ -948,8 +974,8 @@ extern "C" void bun_initialize_process()
         sa.sa_flags = SA_RESETHAND;
         sa.sa_handler = onExitSignal;
 
-        sigaction(SIGTERM, &sa, nullptr);
-        sigaction(SIGINT, &sa, nullptr);
+        for (size_t i = 0; i < std::size(exit_signals); i++)
+            sigaction(exit_signals[i], &sa, &inherited_exit_actions[i]);
     }
 #elif OS(WINDOWS)
     for (int fd = 0; fd <= 2; ++fd) {
@@ -1025,126 +1051,6 @@ extern "C" [[ZIG_EXPORT(nothrow)]] size_t Bun__ramSize()
 {
     // This value is cached internally.
     return WTF::ramSize();
-}
-
-extern "C" int ffi_vprintf(const char* fmt, va_list ap)
-{
-    int ret = vfprintf(stderr, fmt, ap);
-    fflush(stderr);
-    return ret;
-}
-
-extern "C" int ffi_vfprintf(FILE* stream, const char* fmt, va_list ap)
-{
-    int ret = vfprintf(stream, fmt, ap);
-    fflush(stream);
-    return ret;
-}
-
-extern "C" int ffi_printf(const char* __restrict fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vprintf(fmt, ap);
-    va_end(ap);
-    fflush(stdout);
-    return r;
-}
-
-extern "C" int ffi_fprintf(FILE* stream, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vfprintf(stream, fmt, ap);
-    va_end(ap);
-    fflush(stream);
-    return r;
-}
-
-extern "C" int ffi_scanf(const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vscanf(fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-extern "C" int ffi_fscanf(FILE* stream, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vfscanf(stream, fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-extern "C" int ffi_vsscanf(const char* str, const char* fmt, va_list ap)
-{
-    va_list ap_copy;
-    va_copy(ap_copy, ap);
-    int result = vsscanf(str, fmt, ap_copy);
-    va_end(ap_copy);
-    return result;
-}
-
-extern "C" int ffi_sscanf(const char* str, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vsscanf(str, fmt, ap);
-    va_end(ap);
-    return r;
-}
-
-extern "C" FILE* ffi_fopen(const char* path, const char* mode)
-{
-    return fopen(path, mode);
-}
-
-extern "C" int ffi_fclose(FILE* file)
-{
-    return fclose(file);
-}
-
-extern "C" int ffi_fgetc(FILE* file)
-{
-    return fgetc(file);
-}
-
-extern "C" int ffi_fputc(int c, FILE* file)
-{
-    return fputc(c, file);
-}
-
-extern "C" int ffi_ungetc(int c, FILE* file)
-{
-    return ungetc(c, file);
-}
-
-extern "C" int ffi_feof(FILE* file)
-{
-    return feof(file);
-}
-
-extern "C" int ffi_fseek(FILE* file, long offset, int whence)
-{
-    return fseek(file, offset, whence);
-}
-
-extern "C" long ffi_ftell(FILE* file)
-{
-    return ftell(file);
-}
-
-extern "C" int ffi_fflush(FILE* file)
-{
-    return fflush(file);
-}
-
-extern "C" int ffi_fileno(FILE* file)
-{
-    return fileno(file);
 }
 
 // Handle signals in bun.spawnSync.

@@ -37,6 +37,7 @@ pub fn loader_from_js(
         v,
         bun_ast::Loader::File
             | bun_ast::Loader::Napi
+            | bun_ast::Loader::C
             | bun_ast::Loader::Base64
             | bun_ast::Loader::Dataurl
             | bun_ast::Loader::Bunsh

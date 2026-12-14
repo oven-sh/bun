@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 import { npmAtOneMoment } from "../_util/npm-at-one-moment";
-import source from "./uv-stub-stuff/uv_impl.c";
+import source from "./uv-stub-stuff/uv_impl.c" with { type: "file" };
 
 // On Windows libuv defines its own error numbers, while os.constants.errno holds the C runtime's.
 const UV_EBUSY = isWindows ? -4082 : -constants.errno.EBUSY;

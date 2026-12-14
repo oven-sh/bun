@@ -9,7 +9,7 @@ const ofClassesThatNobodyMakes = [
   "Bun.sql and Bun.SQL for PostgreSQL and MySQL (sql)",
   "the Bun.$ shell (shell)",
   "Bun.build, HTML imports and the development server (bundler)",
-  "bun:ffi and its C compiler (ffi)",
+  "bun:ffi (ffi)",
   "Bun.cron (cron)",
   "Bun.udpSocket and node:dgram (udp)",
   "node:http2 (http2)",

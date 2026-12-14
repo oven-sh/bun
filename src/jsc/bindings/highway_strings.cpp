@@ -2819,6 +2819,18 @@ size_t MemMemTwoWayFallback(const Char* haystack, size_t haystack_len,
 template size_t MemMemTwoWayFallback<uint8_t>(const uint8_t*, size_t, const uint8_t*, size_t, size_t, bool);
 template size_t MemMemTwoWayFallback<uint16_t>(const uint16_t*, size_t, const uint16_t*, size_t, size_t, bool);
 
+// HWY_AVX3 is chosen for Skylake and Cascade Lake, whose clock 512-bit vectors lower.
+#if (HWY_TARGETS & HWY_AVX2) && (HWY_TARGETS & HWY_AVX3)
+template<typename Function>
+static Function OrNarrower(Function chosen, Function avx3, Function avx2)
+{
+    return chosen == avx3 ? avx2 : chosen;
+}
+#define DISPATCH_NARROW(FUNC) BUN_HWY_DISPATCH_TO(OrNarrower(HWY_DYNAMIC_POINTER(FUNC), &N_AVX3::FUNC, &N_AVX2::FUNC))
+#else
+#define DISPATCH_NARROW BUN_HWY_DISPATCH
+#endif
+
 // Define the C-callable wrappers that use BUN_HWY_DISPATCH.
 // These need to be defined *after* the HWY_EXPORT block and INSIDE namespace bun
 // so that BUN_HWY_DISPATCH(FuncImpl) correctly resolves to bun::N_*::FuncImpl.
@@ -2833,6 +2845,41 @@ void* highway_memmem(const uint8_t* haystack, size_t haystack_len, const uint8_t
 size_t highway_memrmem(const uint8_t* haystack, size_t haystack_len, const uint8_t* needle, size_t needle_len)
 {
     return BUN_HWY_DISPATCH(MemRMemImpl)(haystack, haystack_len, needle, needle_len);
+}
+
+void* highway_narrow_memmem(const uint8_t* haystack, size_t len, const uint8_t* needle, size_t needle_len)
+{
+    return DISPATCH_NARROW(MemMemImpl)(haystack, len, needle, needle_len);
+}
+
+size_t highway_narrow_memrmem(const uint8_t* haystack, size_t len, const uint8_t* needle, size_t needle_len)
+{
+    return DISPATCH_NARROW(MemRMemImpl)(haystack, len, needle, needle_len);
+}
+
+size_t highway_narrow_index_of_any_char(const uint8_t* haystack, size_t len, const uint8_t* chars, size_t chars_len)
+{
+    return DISPATCH_NARROW(IndexOfAnyCharImpl)(haystack, len, chars, chars_len);
+}
+
+size_t highway_narrow_index_of_char(const uint8_t* haystack, size_t len, uint8_t needle)
+{
+    return DISPATCH_NARROW(IndexOfCharImpl)(haystack, len, needle);
+}
+
+size_t highway_narrow_last_index_of_char(const uint8_t* haystack, size_t len, uint8_t needle)
+{
+    return DISPATCH_NARROW(LastIndexOfCharImpl)(haystack, len, needle);
+}
+
+size_t highway_narrow_index_of_not_char(const uint8_t* haystack, size_t len, uint8_t value)
+{
+    return DISPATCH_NARROW(IndexOfNotCharImpl)(haystack, len, value);
+}
+
+size_t highway_narrow_count_char(const uint8_t* haystack, size_t len, uint8_t needle)
+{
+    return DISPATCH_NARROW(CountCharImpl)(haystack, len, needle);
 }
 
 size_t highway_memmem16(const uint16_t* haystack, size_t haystack_len, const uint16_t* needle, size_t needle_len)

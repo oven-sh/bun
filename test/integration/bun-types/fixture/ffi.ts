@@ -181,3 +181,6 @@ tsd.expectType<number>(read.f32(ptr, 0));
 tsd.expectType<number>(read.f64(ptr, 0));
 tsd.expectType<number>(read.ptr(ptr, 0));
 tsd.expectType<number>(read.intptr(ptr, 0));
+
+import { add } from "./math.c";
+tsd.expectType(add).is<any>();

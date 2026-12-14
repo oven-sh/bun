@@ -159,7 +159,6 @@ export interface Config {
   smol: boolean;
   staticSqlite: boolean;
   staticLibatomic: boolean;
-  tinycc: boolean;
   valgrind: boolean;
   fuzzilli: boolean;
   /** With `fuzzilli`: only the ahead-of-time compiler reports coverage (scripts/build/fuzzilli-compiler-coverage.txt). */
@@ -323,12 +322,6 @@ export interface Config {
   cc: string;
   cxx: string;
   /**
-   * Compiler for build-time host tools (dep_host_cc codegen helpers).
-   * Same as `cc` except when cross-compiling for windows from a unix host,
-   * where `cc` is clang-cl (emits COFF) and host tools need plain clang.
-   */
-  hostCc: string;
-  /**
    * C++ driver for host-side links (cargo's host-triple linker in
    * `.cargo/config.toml` — build scripts, proc-macros). Same as `cxx`
    * except when cross-compiling for windows from a unix host.
@@ -474,7 +467,6 @@ export interface PartialConfig {
   canary?: boolean;
   staticSqlite?: boolean;
   staticLibatomic?: boolean;
-  tinycc?: boolean;
   valgrind?: boolean;
   fuzzilli?: boolean;
   fuzzilliCompilerOnly?: boolean;
@@ -502,7 +494,7 @@ export interface PartialConfig {
   webkit?: WebKitMode;
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
-   * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
+   * (e.g. `boringssl=~/code/boringssl`). `~` expands to $HOME; relative paths
    * resolve against the repo root. See `Config.localDeps`.
    */
   localDeps?: string;
@@ -557,12 +549,10 @@ export interface Toolchain extends JsToolchain {
   cc: string;
   cxx: string;
   /**
-   * Host compiler / C++ driver for build-time host tools and host-side
-   * cargo links. Only set when they differ from `cc`/`cxx` (windows
-   * cross-compile from a unix host, where cc/cxx are clang-cl);
-   * resolveConfig() falls back to `cc`/`cxx` otherwise.
+   * C++ driver for host-side cargo links. Only set when it differs from
+   * `cxx` (windows cross-compile from a unix host, where that is clang-cl);
+   * resolveConfig() falls back to `cxx` otherwise.
    */
-  hostCc: string | undefined;
   hostCxx: string | undefined;
   /**
    * Parsed clang --version (X.Y.Z). Captured during toolchain resolution
@@ -1179,10 +1169,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // failure is loud ("cannot find -l:libatomic.a") and the fix is obvious.
   const staticLibatomic = partial.staticLibatomic ?? true;
 
-  // TinyCC: off on Android (no upstream bionic support; FFI cc() falls back
-  // to dlopen-only) and FreeBSD (oven-sh/tinycc has no FreeBSD target).
-  const tinycc = partial.tinycc ?? !(abi === "android" || freebsd);
-
   const valgrind = partial.valgrind ?? false;
   const hardened = partial.hardened ?? false;
   const hardenedMalloc = partial.hardenedMalloc ?? false;
@@ -1535,7 +1521,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     smol,
     staticSqlite,
     staticLibatomic,
-    tinycc,
     valgrind,
     fuzzilli,
     hardened,
@@ -1571,7 +1556,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     vendorDir,
     cc: toolchain.cc,
     cxx: toolchain.cxx,
-    hostCc: toolchain.hostCc ?? toolchain.cc,
     hostCxx: toolchain.hostCxx ?? toolchain.cxx,
     clangVersion: toolchain.clangVersion,
     clangResourceDir: toolchain.clangResourceDir,
@@ -1776,7 +1760,7 @@ function parseLocalDeps(spec: string | undefined, cwd: string): Record<string, s
     const eq = entry.indexOf("=");
     if (eq <= 0 || eq === entry.length - 1) {
       throw new BuildError(`--local-deps: expected name=path, got '${entry}'`, {
-        hint: "Example: --local-deps=tinycc=~/code/tinycc",
+        hint: "Example: --local-deps=boringssl=~/code/boringssl",
       });
     }
     out[entry.slice(0, eq)] = expandLocalPath(entry.slice(eq + 1), cwd);

@@ -1,0 +1,16 @@
+[package]
+name = "bun_cc"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bstr.workspace = true
+bun_highway.workspace = true
+bun_sort.workspace = true
+bun_threading.workspace = true

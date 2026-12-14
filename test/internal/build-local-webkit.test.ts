@@ -46,7 +46,6 @@ function mockToolchain(): Toolchain {
   return {
     cc: "/fake/llvm/bin/clang",
     cxx: "/fake/llvm/bin/clang++",
-    hostCc: undefined,
     hostCxx: undefined,
     clangVersion: "23.1.1",
     clangResourceDir: "/fake/llvm/lib/clang/23",
@@ -940,7 +939,7 @@ describe("DirectBuild groups and steps", () => {
 });
 
 describe("what a generator reads", () => {
-  test("is reported by the scripts that bun or node runs, and declared for a dependency's own tool", () => {
+  test("is reported by the scripts that bun or node runs", () => {
     using dir = tempDir("build-generator-reads", { "src/a.c": "" });
     const buildDir = join(String(dir), "build");
     const cfg = linux({ buildDir, localDeps: `lsquic=${join(String(dir), "src")}` });
@@ -957,7 +956,6 @@ describe("what a generator reads", () => {
       build: () => ({
         kind: "direct",
         sources: ["a.c"],
-        codegen: { tool: "tool.c", args: ["in.h", "$out"], output: "out.h" },
         steps: [step("by-bun", cfg.bun), step("by-ruby", "ruby")],
       }),
       provides: () => ({ libs: [], includes: [] }),
@@ -974,7 +972,6 @@ describe("what a generator reads", () => {
     };
     for (const output of ["by-bun", "codegen", "codegen_bun"]) expect(reports(output)).toEqual([true, true]);
     expect(reports("by-ruby")).toEqual([false, false]);
-    expect(n.target(join("deps", "lsquic", "out.h")).implicitInputs).toEqual([join(String(dir), "src", "in.h")]);
   });
 });
 

@@ -29,8 +29,25 @@ const PROGRAM_HEADER_SIZE: usize = size_of::<Elf64_Phdr>();
 const PROGRAM_HEADER_ALIGNMENT: u64 = 8;
 const ROOM_NOTE_NAME: &[u8] = b"Bun\0";
 
-/// `PT_BUN_PAYLOAD`, data before the compiled code, the code, data after it.
-pub const PAYLOAD_SEGMENT_COUNT: usize = 4;
+/// `PT_BUN_PAYLOAD`, data before the compiled code, the code, data after it, and the code and the data of `NativeCode`.
+pub const PAYLOAD_SEGMENT_COUNT: usize = 6;
+pub(crate) const SEGMENT_COUNT_WITHOUT_NATIVE_CODE: usize = 4;
+
+/// `PT_BUN_PAYLOAD` and the pieces of what it spans, used or not.
+pub(crate) fn find_payload_headers(headers: &[Elf64_Phdr]) -> Option<Range<usize>> {
+    let start = headers
+        .iter()
+        .position(|header| header.p_type == PT_BUN_PAYLOAD)?;
+    let span = &headers[start];
+    let is_piece = |header: &&Elf64_Phdr| {
+        let offset = header.p_vaddr.checked_sub(span.p_vaddr);
+        let end = offset.and_then(|offset| offset.checked_add(header.p_filesz));
+        header.p_type == PT_NULL
+            || (header.p_type == PT_LOAD && end.is_some_and(|end| end <= span.p_memsz))
+    };
+    let pieces = headers[start + 1..].iter().take(PAYLOAD_SEGMENT_COUNT - 1);
+    Some(start..start + 1 + pieces.take_while(is_piece).count())
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ReservedSegment {

@@ -274,6 +274,12 @@ extern "C" fn Bun__AOT__offsetInCode(_address: *const c_void) -> i64 {
 
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
+extern "C" fn Bun__isJITPC(_address: *const c_void) -> bool {
+    false
+}
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
 extern "C" fn Bun__AOT__frameAtReturnAddress(_return_address: *const c_void) -> i64 {
     -1
 }

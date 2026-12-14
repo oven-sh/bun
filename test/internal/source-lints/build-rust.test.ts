@@ -37,7 +37,6 @@ const repoRoot = join(import.meta.dir, "..", "..", "..");
 const mockToolchain: Toolchain = {
   cc: "/fake/llvm/bin/clang",
   cxx: "/fake/llvm/bin/clang++",
-  hostCc: "/fake/llvm/bin/clang",
   hostCxx: "/fake/llvm/bin/clang++",
   clangVersion: "23.1.1",
   clangResourceDir: "/fake/llvm/lib/clang/23",

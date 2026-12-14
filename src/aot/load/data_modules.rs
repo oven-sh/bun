@@ -15,6 +15,7 @@ pub(crate) struct ParsedDataModule<'s> {
     pub hir: File<'s>,
     pub host_values: &'s [(ExprId, HostValue<'s>)],
     pub web_assembly: Option<Vec<u8>>,
+    pub may_reach_engine_from_c: bool,
     pub failure: Option<Vec<u8>>,
     pub failed_at: Option<Location>,
 }
@@ -65,6 +66,13 @@ pub(crate) fn parse_data_module<'s>(
         hir: file,
         host_values,
         web_assembly: is_web_assembly.then(|| source.contents.to_vec()),
+        may_reach_engine_from_c: matches!(
+            module,
+            Ok(DataModule::CompiledC {
+                functions: None,
+                ..
+            })
+        ),
         failure,
         failed_at,
     }

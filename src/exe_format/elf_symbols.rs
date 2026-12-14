@@ -81,6 +81,42 @@ impl<'a> SymbolTable<'a> {
     }
 }
 
+/// A table for an image at the start of the payload, with the symbols of `ahead`, whose image lies at the offset that goes with it, and those of `code` behind it.
+pub fn append_symbols(
+    ahead: Option<(&[u8], u64)>,
+    code: core::ops::Range<u64>,
+    symbols: impl Iterator<Item = [u32; 3]>,
+    names: &[u8],
+) -> Option<Vec<u8>> {
+    let (start, entries, names_ahead) = match ahead {
+        Some((table, image_offset)) => {
+            let table = SymbolTable::parse(table)?;
+            let start = image_offset + u64::from(table.code_offset);
+            (start, table.entries, table.names)
+        }
+        None => (code.start, &[][..], &[][..]),
+    };
+    let distance = u32::try_from(code.start.checked_sub(start)?).ok()?;
+    let mut table = vec![0; TABLE_HEADER_SIZE];
+    table.extend_from_slice(entries);
+    for [offset, size, name] in symbols {
+        let entry = [distance + offset, size, names_ahead.len() as u32 + name];
+        table.extend(entry.into_iter().flat_map(u32::to_le_bytes));
+    }
+    let header = [
+        ((table.len() - TABLE_HEADER_SIZE) / TABLE_ENTRY_SIZE) as u64,
+        (names_ahead.len() + names.len()) as u64,
+        start,
+        code.end - start,
+    ];
+    for (place, word) in table.as_chunks_mut().0.iter_mut().zip(header) {
+        *place = u32::try_from(word).ok()?.to_le_bytes();
+    }
+    table.extend_from_slice(names_ahead);
+    table.extend_from_slice(names);
+    Some(table)
+}
+
 pub struct SymbolsTail {
     pub bytes: Vec<u8>,
     pub offset: u64,
@@ -439,6 +475,7 @@ pub fn symbols_tail(
     mut read: impl FnMut(u64, &mut [u8]) -> bool,
     table: &[u8],
     image_offset: u64,
+    native_code_address: Option<u64>,
 ) -> Option<SymbolsTail> {
     let mut header = [0u8; size_of::<Elf64_Ehdr>()];
     if !read(0, &mut header) || validate_elf64_le(&header).is_err() {
@@ -478,7 +515,11 @@ pub fn symbols_tail(
     let count = symbols.len();
     let symbol_names = symbols.names;
     let code = symbols.code_address(bun_address, image_offset)?;
-    let code_bytes = symbols.code_size as u64;
+    // Native code need not have a frame pointer.
+    let code_bytes = match native_code_address {
+        Some(address) => address.saturating_sub(code),
+        None => symbols.code_size as u64,
+    };
 
     let symtab_size = SYMBOL_ENTRY_SIZE * (count + 1);
     let own_size = own_symbols
@@ -668,7 +709,7 @@ pub(crate) mod tests {
 
     fn create_tail(elf: &[u8], table: &[u8]) -> Option<SymbolsTail> {
         let read = |offset: u64, out: &mut [u8]| read_at(elf, offset, out);
-        symbols_tail(elf.len() as u64, read, table, IMAGE_OFFSET)
+        symbols_tail(elf.len() as u64, read, table, IMAGE_OFFSET, None)
     }
 
     fn append_symbols(elf: &[u8], table: &[u8]) -> Option<Vec<u8>> {
@@ -1048,7 +1089,7 @@ pub(crate) mod tests {
                 read_count += 1;
                 read_count - 1 != failing_read && read_at(&elf, offset, out)
             };
-            symbols_tail(elf.len() as u64, read, &table, IMAGE_OFFSET)
+            symbols_tail(elf.len() as u64, read, &table, IMAGE_OFFSET, None)
         };
         for failing_read in 0..3 {
             assert!(create_tail_with_failing_read(failing_read).is_none());

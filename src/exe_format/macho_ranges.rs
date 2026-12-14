@@ -13,11 +13,12 @@ use crate::macho_fixups::{SegmentPiece, rebuild_chained_fixups};
 use crate::macho_types::{
     CPU_TYPE_ARM64, CPU_TYPE_X86_64, CommandKind, LC, LoadCommandIterator, MH_EXECUTE, MH_MAGIC_64,
     N_SECT, N_STAB, N_TYPE, PROT, S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_16BYTE_LITERALS,
-    S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS, S_GB_ZEROFILL, S_REGULAR,
-    S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL, SECTION_TYPE, SG_READ_ONLY, command_kind,
+    S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS, S_GB_ZEROFILL,
+    S_REGULAR, S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL, SECTION_TYPE, SG_READ_ONLY, command_kind,
     dysymtab_command, linkedit_data_command, mach_header_64, nlist_64, section_64,
-    segment_command_64, symtab_command,
+    segment_command_64, symtab_command, vm_prot_t,
 };
+use crate::native_code::NativeCode;
 use crate::{align_up, read_struct, write_struct};
 
 pub(crate) const CUT_ALIGNMENT: u64 = 0x4000;
@@ -270,6 +271,131 @@ pub(crate) fn join_payload(macho: &mut dyn ImageBytes, signature: OldSignature) 
     let plan = plan_segments(macho, &parsed, pieces, removed, signature)?;
     apply_plan(macho, parsed.header_room_end, &plan);
     Ok(())
+}
+
+struct NativeSegment {
+    name: &'static [u8],
+    protection: vm_prot_t,
+    sections: &'static [(&'static [u8], u32)],
+}
+
+const NATIVE_SEGMENTS: [NativeSegment; 3] = [
+    NativeSegment {
+        name: b"__C_CONST",
+        protection: PROT::READ,
+        sections: &[(b"__const", S_REGULAR)],
+    },
+    NativeSegment {
+        name: b"__C_TEXT",
+        protection: PROT::READ | PROT::EXECUTE,
+        sections: &[(
+            b"__text",
+            S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        )],
+    },
+    NativeSegment {
+        name: b"__C_DATA",
+        protection: PROT::READ | PROT::WRITE,
+        sections: &[(b"__data", S_REGULAR), (b"__bss", S_ZEROFILL)],
+    },
+];
+
+fn has_native_segments(parsed: &Parsed) -> bool {
+    let names = parsed.segments[..parsed.linkedit].iter().rev();
+    let names = names.map(|segment| segment.command.seg_name());
+    (names.take(NATIVE_SEGMENTS.len())).eq(NATIVE_SEGMENTS.iter().rev().map(|it| it.name))
+}
+
+fn create_native_segment(
+    kind: &NativeSegment,
+    addresses: AddressRange,
+    file_offset: u64,
+    file_size: u64,
+) -> Result<NewSegment> {
+    let mut command: segment_command_64 = bun_core::ffi::zeroed();
+    command.cmd = LC::SEGMENT_64;
+    command.cmdsize = (SEGMENT_COMMAND_SIZE + SECTION_SIZE * kind.sections.len()) as u32;
+    command.segname = pad_name(kind.name);
+    (command.vmaddr, command.vmsize) = (addresses.start, addresses.len());
+    (command.fileoff, command.filesize) = (file_offset, file_size);
+    (command.maxprot, command.initprot) = (kind.protection, kind.protection);
+    command.nsects = kind.sections.len() as u32;
+    let mut sections = Vec::new();
+    for &(name, flags) in kind.sections {
+        let mut section: section_64 = bun_core::ffi::zeroed();
+        (section.sectname, section.segname) = (pad_name(name), command.segname);
+        (section.align, section.flags) = (CUT_ALIGNMENT.ilog2(), flags);
+        (section.addr, section.size, section.offset) = match is_zero_fill(&section) {
+            true => (addresses.start + file_size, addresses.len() - file_size, 0),
+            false => (addresses.start, file_size, to_u32(file_offset)?),
+        };
+        sections.push((0, section));
+    }
+    Ok(NewSegment { command, sections })
+}
+
+/// Leaves empty segments for `NativeCode` behind that of the payload, or none. The payload's takes in what those of an earlier build hold.
+pub fn prepare_for_native_code(
+    macho: &mut dyn ImageBytes,
+    is_wanted: bool,
+) -> Result<(), ImageError> {
+    let had_them = parse(macho).is_ok_and(|parsed| has_native_segments(&parsed));
+    if !had_them && !is_wanted {
+        return Ok(());
+    }
+    let parsed = parse(macho)?;
+    let linkedit = &parsed.segments[parsed.linkedit].command;
+    let linkedit_end = linkedit.fileoff.saturating_add(linkedit.filesize);
+    if linkedit_end < macho.len() as u64 {
+        macho.truncate(linkedit_end as usize);
+    }
+    join_payload(macho, OldSignature::Kept)?;
+    let parsed = parse(macho)?;
+    let old_count = if had_them { NATIVE_SEGMENTS.len() } else { 0 };
+    let payload = (parsed.linkedit.checked_sub(old_count + 1))
+        .filter(|&index| parsed.segments[index].command.segname == PAYLOAD.segment)
+        .ok_or(ImageError::MalformedHeaders)?;
+    let removed = RemovedFileRanges::new(Vec::new())?;
+    let mut pieces = split_segments(&parsed, &[], &removed)?;
+    let file_end = pieces[parsed.linkedit][0].command.fileoff;
+    pieces[payload + 1..parsed.linkedit].fill_with(Vec::new);
+    let command = &mut pieces[payload][0].command;
+    command.filesize = (file_end.checked_sub(command.fileoff))
+        .filter(|size| *size >= command.vmsize)
+        .ok_or(ImageError::MalformedHeaders)?;
+    command.vmsize = command.filesize;
+    let start = command.vmaddr + command.vmsize;
+    pieces[parsed.linkedit][0].command.vmaddr = start;
+    for kind in NATIVE_SEGMENTS.iter().filter(|_| is_wanted) {
+        let addresses = AddressRange { start, end: start };
+        pieces[payload].push(create_native_segment(kind, addresses, file_end, 0)?);
+    }
+    let plan = plan_segments(macho, &parsed, pieces, removed, OldSignature::Kept)?;
+    apply_plan(macho, parsed.header_room_end, &plan);
+    Ok(())
+}
+
+/// The commands of the segments that `prepare_for_native_code` has left, for bytes that lie in `file` and are loaded at `address`.
+pub(crate) fn native_segment_commands(
+    native: &NativeCode<'_>,
+    address: u64,
+    file: Range<u64>,
+) -> Result<Vec<u8>> {
+    let file_size = file.end - file.start;
+    let ends = [native.code, native.data, native.end.max(file_size)];
+    let (mut commands, mut start) = (Vec::new(), 0);
+    for (kind, end) in NATIVE_SEGMENTS.iter().zip(ends) {
+        let addresses = AddressRange::from_size(address + start, end - start)?;
+        let in_file = end.min(file_size) - start;
+        let segment = create_native_segment(kind, addresses, file.start + start, in_file)?;
+        append_segment(&mut commands, &segment);
+        start = end;
+    }
+    Ok(commands)
+}
+
+pub(crate) fn begins_native_segments(command: &segment_command_64) -> bool {
+    command.seg_name() == NATIVE_SEGMENTS[0].name
 }
 
 fn compute_capacity(macho: &[u8], parsed: &Parsed) -> Result<CutCapacity> {
@@ -681,15 +807,16 @@ fn rebuild_fixups(old: &[u8], parsed: &Parsed, pieces: &[Vec<NewSegment>]) -> Re
         .collect();
     let mut new_segments = Vec::new();
     for (old_index, pieces) in pieces.iter().enumerate() {
-        let old_end = old_segments[old_index].end;
+        let old = old_segments[old_index];
+        // A payload that is joined reaches behind its first segment, and none of it has a fixup. Neither has what is new.
+        let within = |address: u64| address.clamp(old.start, old.end);
         new_segments.extend(pieces.iter().map(|piece| {
             let addresses = vm_addresses(&piece.command);
             SegmentPiece {
                 old_index,
-                // A payload that is joined reaches behind its first segment, and none of it has a fixup.
                 addresses: AddressRange {
-                    start: addresses.start,
-                    end: addresses.end.min(old_end),
+                    start: within(addresses.start),
+                    end: within(addresses.end),
                 },
             }
         }));

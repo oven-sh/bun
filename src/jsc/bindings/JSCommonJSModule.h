@@ -168,6 +168,8 @@ public:
         return this->get(globalObject(), JSC::PropertyName(WebCore::clientData(vm())->builtinNames().exportsPublicName()));
     }
     void setExportsObject(JSC::JSValue exportsObject);
+    // See SyntheticModuleType::NativeCommonJS.
+    void evaluateNative(Zig::GlobalObject*, JSC::JSValue evaluate);
     JSValue filename() { return m_filename.get(); }
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
@@ -223,6 +225,12 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     JSC::JSString* specifierValue,
     Ref<JSC::SourceProvider>&& provider,
     bool ignoreESModuleAnnotation);
+
+std::optional<JSC::SourceCode> createNativeCommonJSModule(
+    Zig::GlobalObject* globalObject,
+    JSModuleGraph* graph,
+    JSC::JSString* specifierValue,
+    ResolvedSource& source);
 
 inline std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,

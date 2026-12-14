@@ -8,10 +8,12 @@ use core::ptr;
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
+#[cfg(unix)]
+pub use bun_malloc::is_thread_holding_lock;
 #[cfg(bun_locked_environment)]
 pub use bun_malloc::mi_is_read_from_environment;
 pub use bun_malloc::{
-    MI_MAX_ALIGN_SIZE, Opt, mi_collect, mi_on_thread_idle, mi_on_thread_idle_end,
+    MI_MAX_ALIGN_SIZE, Opt, mi_collect, mi_domain_room, mi_on_thread_idle, mi_on_thread_idle_end,
     mi_on_thread_idle_start, mi_process_info, mi_stats,
 };
 

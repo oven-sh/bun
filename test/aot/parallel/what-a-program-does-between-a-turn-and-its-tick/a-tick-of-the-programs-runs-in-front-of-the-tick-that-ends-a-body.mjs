@@ -102,8 +102,7 @@ function run(deed, encoding) {
       client.on("error", () => {});
       client.on("close", () => {
         clearTimeout(limit);
-        server.close();
-        setTimeout(() => resolve(log.join(" | ")), 30);
+        server.close(() => setTimeout(() => resolve(log.join(" | ")), 30));
       });
     });
   });

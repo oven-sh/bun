@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isLinux, isWindows } from "harness";
+import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isWindows } from "harness";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawned, unsupported } from "../aot/harness/commands";
@@ -16,6 +16,13 @@ console.log(await (await fetch(new URL("/path", server.url))).text());
 server.stop(true);`,
   "bundles.ts": `console.log(typeof Bun.build);
 if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]], check: true });`,
+  "main.c": `int main(void) {
+#ifdef _WIN32
+  __try { *(volatile int *)0 = 1; } __except (1) { return 42; }
+#else
+  return 42;
+#endif
+}`,
 };
 const sizeOf = (executable: string) => statSync(isWindows ? executable + ".exe" : executable).size;
 
@@ -131,6 +138,17 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
     // Where the two cuts meet inside a block of the cut's alignment, the block stays. A block is 4 KB here, and 16 KB or 64 KB elsewhere.
     if (isLinux && !isArm64) expect(Object.entries(larger).filter(([, bytes]) => bytes >= 256 * 1024)).toEqual([]);
   });
+
+  test.skipIf(!isLinux && !isMacOS && !isWindows).each([[[]], [["--trim"]]])(
+    "has room for C %j",
+    async flags => {
+      expect(await buildTemplate()).toMatchObject({ exitCode: 0 });
+      const built = await build("main.c", "c" + flags, ...flags, "--compile-executable-path", template);
+      expect(built).toMatchObject({ exitCode: 0 });
+      expect(await spawned([join(folder, "c" + flags)], folder, bunEnv)).toMatchObject({ stderr: "", exitCode: 42 });
+    },
+    600_000,
+  );
 
   test("refuses a program that needs what it no longer has, by name", async () => {
     expect(await buildTemplate()).toMatchObject({ exitCode: 0 });

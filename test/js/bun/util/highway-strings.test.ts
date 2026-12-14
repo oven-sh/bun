@@ -113,6 +113,24 @@ describe("highway byte-search kernels", () => {
     }
   });
 
+  it("the variants that stay below 512 bits", () => {
+    const pair = enc(",;");
+    for (const len of LENGTHS) {
+      for (const pos of [-1, ...positions(len)]) {
+        const h = filler(len, 1);
+        for (const at of pos < 0 ? [] : [pos, len - 1 - pos]) h.set(pair.subarray(0, len - at), at);
+        const at = `narrow len=${len} pos=${pos}`;
+        compare("indexOfChar", hw("indexOfChar", h, 0x2c, 1), refIndexOf(h, 0x2c), at);
+        compare("lastIndexOfChar", hw("lastIndexOfChar", h, 0x2c, 1), refLastIndexOf(h, 0x2c), at);
+        compare("indexOfNotChar", hw("indexOfNotChar", h, 0x2c, 1), refIndexOfNot(h, 0x2c), at);
+        compare("countChar", hw("countChar", h, 0x2c, 1), refCount(h, 0x2c), at);
+        compare("indexOfAny", hw("indexOfAny", h, pair, 1), refIndexOfAny(h, pair), at);
+        compare("memmem", hw("memmem", h, pair, 1), refMemmem(h, pair), at);
+        compare("memrmem", hw("memrmem", h, pair, 1), refMemrmem(h, pair), at);
+      }
+    }
+  });
+
   it("indexOfChar / lastIndexOfChar: single planted needle at every interesting position", () => {
     for (const len of LENGTHS) {
       for (const off of OFFSETS) {

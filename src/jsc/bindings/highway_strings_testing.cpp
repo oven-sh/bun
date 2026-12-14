@@ -33,6 +33,13 @@ extern "C" size_t highway_memrmem16(const uint16_t* haystack, size_t haystack_le
 extern "C" void highway_scanner_run_stops(const uint8_t* text, size_t text_len, uint8_t* out, size_t plane_len);
 extern "C" void highway_odd_blocks(const uint8_t* text, size_t text_len, uint64_t* out);
 extern "C" void highway_byte_bits(const uint8_t* text, size_t text_len, uint8_t byte, uint64_t* out);
+extern "C" size_t highway_narrow_index_of_char(const uint8_t* haystack, size_t len, uint8_t needle);
+extern "C" size_t highway_narrow_last_index_of_char(const uint8_t* haystack, size_t len, uint8_t needle);
+extern "C" size_t highway_narrow_index_of_not_char(const uint8_t* haystack, size_t len, uint8_t value);
+extern "C" size_t highway_narrow_count_char(const uint8_t* haystack, size_t len, uint8_t needle);
+extern "C" size_t highway_narrow_index_of_any_char(const uint8_t* haystack, size_t len, const uint8_t* chars, size_t chars_len);
+extern "C" void* highway_narrow_memmem(const uint8_t* haystack, size_t len, const uint8_t* needle, size_t needle_len);
+extern "C" size_t highway_narrow_memrmem(const uint8_t* haystack, size_t len, const uint8_t* needle, size_t needle_len);
 extern "C" size_t highway_byte_set_prefix_length(const uint8_t* text, size_t len, const uint8_t* set);
 #if CPU(X86_64)
 extern "C" bool highway_zstd_is_quicker();
@@ -51,6 +58,7 @@ namespace Bun {
 // writes its three bitmaps into `arg`, a third of the view each, and returns 0.
 // lineStarts writes uint32 offsets into `arg` and returns how many.
 // oddBlocks writes its uint64 words into `arg` and returns 0. So does byteBits, for the byte in a fourth argument.
+// A fourth argument of 1 asks for the variant of src/highway/narrow.rs, where there is one.
 // byteSetPrefixLength takes the 16 rows and the 16 columns of the set in `arg`.
 // The kernels that look for slashes ignore `arg`. commonPrefixLength compares `haystack` with `arg`.
 // zstdCountBytes adds to 256 uint32 in `arg`. zstdWriteCodes takes 3 uint64 to set, 256 uint16 and the room. Only on x64.
@@ -85,22 +93,23 @@ BUN_DEFINE_HOST_FUNCTION(Bun__highwayStringsForTesting, (JSC::JSGlobalObject * g
         return {};
     }
 
+    const bool isNarrow = callFrame->argument(3) == JSC::jsNumber(1);
     size_t result;
     if (op == "indexOfChar"_s) {
-        result = highway_index_of_char(haystack, len, byte);
+        result = (isNarrow ? highway_narrow_index_of_char : highway_index_of_char)(haystack, len, byte);
     } else if (op == "lastIndexOfChar"_s) {
-        result = highway_last_index_of_char(haystack, len, byte);
+        result = (isNarrow ? highway_narrow_last_index_of_char : highway_last_index_of_char)(haystack, len, byte);
     } else if (op == "indexOfNotChar"_s) {
-        result = highway_index_of_not_char(haystack, len, byte);
+        result = (isNarrow ? highway_narrow_index_of_not_char : highway_index_of_not_char)(haystack, len, byte);
     } else if (op == "countChar"_s) {
-        result = highway_count_char(haystack, len, byte);
+        result = (isNarrow ? highway_narrow_count_char : highway_count_char)(haystack, len, byte);
     } else if (op == "indexOfAny"_s || op == "lastIndexOfAny"_s) {
         if (needle_len < 2 || needle_len > 16) {
             throwRangeError(globalObject, scope, "char set must have 2..=16 bytes"_s);
             return {};
         }
         result = op == "indexOfAny"_s
-            ? highway_index_of_any_char(haystack, len, needle, needle_len)
+            ? (isNarrow ? highway_narrow_index_of_any_char : highway_index_of_any_char)(haystack, len, needle, needle_len)
             : highway_last_index_of_any_char(haystack, len, needle, needle_len);
     } else if (op == "indexOfUntidySlash"_s) {
         result = highway_index_of_untidy_slash(haystack, len);
@@ -117,10 +126,10 @@ BUN_DEFINE_HOST_FUNCTION(Bun__highwayStringsForTesting, (JSC::JSGlobalObject * g
     } else if (op == "memmem"_s) {
         if (!needle_len)
             RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::jsNumber(0)));
-        void* p = highway_memmem(haystack, len, needle, needle_len);
+        void* p = (isNarrow ? highway_narrow_memmem : highway_memmem)(haystack, len, needle, needle_len);
         RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::jsNumber(p ? static_cast<double>(static_cast<const uint8_t*>(p) - haystack) : -1.0)));
     } else if (op == "memrmem"_s) {
-        size_t r = highway_memrmem(haystack, len, needle, needle_len);
+        size_t r = (isNarrow ? highway_narrow_memrmem : highway_memrmem)(haystack, len, needle, needle_len);
         RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::jsNumber(r == static_cast<size_t>(-1) ? -1.0 : static_cast<double>(r))));
     } else if (op == "memmem16"_s || op == "memrmem16"_s) {
         // Byte views reinterpreted as UTF-16 code units (any alignment, odd byte

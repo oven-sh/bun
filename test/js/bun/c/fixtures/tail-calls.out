@@ -1,0 +1,97 @@
+direct flat 1
+nothing flat 500500
+branches flat 3
+cases flat 5
+drops flat 0
+in variable flat 7
+way out flat 8
+choice flat 9
+comma flat 10
+small flat -6
+middle flat 65530
+truth flat 1
+single flat 501
+real flat 251
+extended flat 1.5
+pair flat -1001
+mixed flat 5.5
+floats flat 6
+odd flat 5
+large flat 17
+widest flat 35
+complex flat 21
+rotates flat 221416
+swaps flat 91808
+reals flat 10508
+packed flat 7460
+target on stack flat 1008
+fewer flat 696
+by value 803116
+private flat 1
+on other ways flat 0
+after helper flat 2
+after result flat 2
+in helper flat 11
+must flat 0
+must by brackets flat 12
+must nothing flat 0
+must large flat 5
+must small flat 255
+must many flat 918
+must in helper flat 13
+must directly flat 14
+must itself flat 15
+must variable length flat 18
+lends flat 17
+must into flat 19
+must from frame flat 20
+must past flat 21
+must at last flat 12
+must after call flat 22
+must after return flat 23
+must by type flat 24
+must crowd flat 3003
+must for good flat 0
+never flat 0
+1
+passes address deep 500500
+passes element deep 500500
+leaves address deep 500500
+has lent deep 500500
+by pointer deep 500500
+by number deep 500500
+by choice deep 166834
+by own choice deep 166834
+by result deep 101
+parameter deep 500500
+literal deep 500500
+variable length deep 500500
+allocated deep 500500
+behind block flat 5
+behind loop flat 4
+cleans up deep 0
+works on deep 1000
+acts behind deep 1000
+stays deep 16
+stays too deep 16
+returns deep 25
+stays by pragma deep 26
+leaves again flat 27
+member flat 2
+element flat 2
+through flat 1
+value flat 5
+own argument flat 1
+narrows flat 0
+tests flat 1
+widens flat -213
+cuts flat -212
+lower half flat 0
+other half flat 213
+mirrored flat -212
+converts flat -213
+drops extended flat 212
+to variadic flat 10.5
+from variadic flat 7
+has moved 1
+hands on flat 54321

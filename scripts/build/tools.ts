@@ -242,7 +242,7 @@ function askVersion(
 }
 
 /** The tools whose output stays in the build directory from one build to the next. */
-export type IdentifiedTool = "cc" | "cxx" | "hostCc" | "nasm" | "ld";
+export type IdentifiedTool = "cc" | "cxx" | "nasm" | "ld";
 
 /**
  * `<buildDir>/toolchain-identity/<tool>.txt`: which compiler, assembler or
@@ -268,7 +268,7 @@ export function toolIdentityFile(cfg: Config, tool: IdentifiedTool): string {
 
 /** The files of `toolIdentityFile()`. An unchanged tool keeps its file's mtime and rebuilds nothing. */
 export function toolIdentities(cfg: Config): [file: string, content: string][] {
-  const tools: IdentifiedTool[] = ["cc", "cxx", "hostCc", "nasm", "ld"];
+  const tools: IdentifiedTool[] = ["cc", "cxx", "nasm", "ld"];
   return tools.flatMap(tool => {
     const path = cfg[tool];
     // Absent on this platform: no nasm, and `ld` is "" on macOS, where clang finds the linker itself.
@@ -521,7 +521,6 @@ export function resolveLlvmToolchain(
   Toolchain,
   | "cc"
   | "cxx"
-  | "hostCc"
   | "hostCxx"
   | "ar"
   | "ld"
@@ -583,16 +582,12 @@ export function resolveLlvmToolchain(
     }
   }
 
-  // Host compiler for build-time codegen tools (dep_host_cc) and host-side
-  // cargo artifacts (.cargo/config.toml linker for the host triple). Normally
-  // the same as cc/cxx, but when cross-compiling for windows from a unix
-  // host, cc/cxx are clang-cl (which defaults to a *-windows-msvc triple,
-  // emits COFF, and can't drive an ELF link) — host tools must stay on plain
-  // clang/clang++.
-  let hostCc: string | undefined;
+  // Host compiler for host-side cargo artifacts (.cargo/config.toml linker
+  // for the host triple). Normally the same as cxx, but when cross-compiling
+  // for windows from a unix host, cxx is clang-cl (which defaults to a
+  // *-windows-msvc triple, emits COFF, and can't drive an ELF link).
   let hostCxx: string | undefined;
   if (msvcTarget && os !== "windows") {
-    hostCc = findLlvmTool("clang", paths, os, { checkVersion: false, required: true })?.path;
     hostCxx = findLlvmTool("clang++", paths, os, { checkVersion: false, required: true })?.path;
   }
 
@@ -692,7 +687,6 @@ export function resolveLlvmToolchain(
     clangVersion: ccResult.version,
     clangResourceDir,
     cxx,
-    hostCc,
     hostCxx,
     ar,
     ld,

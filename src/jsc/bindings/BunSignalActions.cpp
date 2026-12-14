@@ -66,6 +66,8 @@ static Function* findNextDefinition(LibcFunction function)
     if (!found) [[unlikely]] {
         found = dlsym(RTLD_NEXT, namesOfLibcFunctions[static_cast<size_t>(function)]);
         definition.store(found, std::memory_order_relaxed);
+        if (!found)
+            dlerror();
     }
     return reinterpret_cast<Function*>(found);
 }
@@ -622,11 +624,23 @@ LIBC_FUNCTION int sigsetmask(int bits) LIBC_THROW
 extern "C" void* Bun__FFI__replaceSignalFunction(void* function)
 {
 #if DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
-    if (!JSC::AOT::Image::isRegistered()) [[likely]]
+    if (!function || !JSC::AOT::Image::isRegistered()) [[likely]]
         return function;
     for (size_t i = 0; i < Bun::numberOfLibcFunctions; i++) {
         if (function == Bun::findNextDefinition<void>(static_cast<Bun::LibcFunction>(i)))
             return Bun::replacementsOfLibcFunctions[i];
+    }
+    // These go by their caller, which a tail call hides.
+    using enum Bun::LibcFunction;
+    const std::pair<void*, Bun::LibcFunction> definedHere[] = {
+        { reinterpret_cast<void*>(::sigaction), Sigaction },
+        { reinterpret_cast<void*>(::signal), Signal },
+        { reinterpret_cast<void*>(::pthread_sigmask), PthreadSigmask },
+        { reinterpret_cast<void*>(::sigprocmask), Sigprocmask },
+    };
+    for (auto [definition, which] : definedHere) {
+        if (function == definition)
+            return Bun::replacementsOfLibcFunctions[static_cast<size_t>(which)];
     }
 #endif
     return function;

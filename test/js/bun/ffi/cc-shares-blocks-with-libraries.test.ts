@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, strictSystemAllocatorEnv, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, strictSystemAllocatorEnv, tempDir } from "harness";
 import { join } from "path";
 
 const systemCC = process.env.CC || Bun.which("cc") || Bun.which("clang") || Bun.which("gcc");
 
-// TinyCC's setjmp/longjmp error handling conflicts with ASan.
-test.skipIf(isWindows || isASAN || !systemCC)(
+test.skipIf(isWindows || !systemCC)(
   "C compiled by cc() and a shared library release and resize each other's blocks",
   async () => {
     using dir = tempDir("cc-shares-blocks", {

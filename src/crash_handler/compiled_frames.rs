@@ -18,6 +18,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> usize;
     safe fn Bun__AOT__addressOfOffsetInCode(offset: usize) -> usize;
+    safe fn Bun__isJITPC(address: *const c_void) -> bool;
 }
 
 const SECONDS_TO_DESCRIBE_FRAMES: u32 = 2;
@@ -70,7 +71,7 @@ fn describe(addresses: &[usize], buffer: &mut [u8]) -> usize {
 }
 
 #[cfg(unix)]
-fn describe_or_end_process(addresses: &[usize], buffer: &mut [u8]) -> usize {
+pub(crate) fn describe_or_end_process<R>(describe: impl FnOnce() -> R) -> R {
     unsafe extern "C" {
         safe fn alarm(seconds: core::ffi::c_uint) -> core::ffi::c_uint;
     }
@@ -78,17 +79,18 @@ fn describe_or_end_process(addresses: &[usize], buffer: &mut [u8]) -> usize {
     unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
     bun_core::signal::unblock(libc::SIGALRM);
     alarm(SECONDS_TO_DESCRIBE_FRAMES);
-    let length = describe(addresses, buffer);
+    let result = describe();
     alarm(0);
-    length
+    result
 }
 
 #[cfg(windows)]
-fn describe_or_end_process(addresses: &[usize], buffer: &mut [u8]) -> usize {
+pub(crate) fn describe_or_end_process<R>(describe: impl FnOnce() -> R) -> R {
     use bun_sys::windows::kernel32::{GetCurrentProcess, TerminateProcess};
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static IS_DONE: AtomicBool = AtomicBool::new(false);
+    IS_DONE.store(false, Ordering::Release);
     let _ = std::thread::Builder::new().spawn(|| {
         std::thread::sleep(core::time::Duration::from_secs(u64::from(
             SECONDS_TO_DESCRIBE_FRAMES,
@@ -97,9 +99,9 @@ fn describe_or_end_process(addresses: &[usize], buffer: &mut [u8]) -> usize {
             TerminateProcess(GetCurrentProcess(), 3);
         }
     });
-    let length = describe(addresses, buffer);
+    let result = describe();
     IS_DONE.store(true, Ordering::Release);
-    length
+    result
 }
 
 /// For a process that is crashing: the tables that are read may be what is broken.
@@ -111,7 +113,7 @@ pub(crate) fn write_frames_on_stack(addresses: &[usize], write: &mut dyn FnMut(&
         return;
     }
     let mut frames = [0u8; 4096];
-    let length = describe_or_end_process(addresses, &mut frames);
+    let length = describe_or_end_process(|| describe(addresses, &mut frames));
     if length > 0 {
         write(b"Compiled JavaScript on the stack:\n");
         write(&frames[..length]);
@@ -242,6 +244,18 @@ pub(crate) fn is_own_stop(
     } else {
         bytes[0] == 0xd6 || bytes[..2] == [0x0f, 0x0b]
     }
+}
+
+/// Of the executable, or what has been compiled from JavaScript.
+pub(crate) fn is_own_code(address: usize) -> bool {
+    offset_in_code(address).is_some()
+        || is_in_own_segment(address)
+        || Bun__isJITPC(address as *const c_void)
+}
+
+#[cfg(windows)]
+fn is_in_own_segment(address: usize) -> bool {
+    bun_sys::windows::exe_image_range().contains(&address)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

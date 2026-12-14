@@ -34,6 +34,9 @@ expectType(json5).is<any>();
 import feed from "./feed.rss" with { type: "xml" };
 expectType(feed).is<XML.Document>();
 
+import { add } from "./math.inc" with { type: "c" };
+expectType(add).is<any>();
+
 import db from "./app.db" with { type: "sqlite" };
 expectType(db).is<Database>();
 

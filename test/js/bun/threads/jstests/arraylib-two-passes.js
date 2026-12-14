@@ -70,3 +70,23 @@ for (const value of [1, 1.5, "one"]) {
         }
     });
 }
+
+// A sort with a comparator reads the length and then the elements. A push in between costs the array no element.
+{
+    const arrays = Array.from({ length: 10000 }, () => [3, undefined, 1]);
+    const state = { index: 0 };
+    inParallel(2, t => {
+        for (let i; (i = Atomics.load(state, "index")) < arrays.length;) {
+            if (t) {
+                arrays[i].sort((a, b) => a - b);
+                continue;
+            }
+            for (let delay = i % 32; delay--;)
+                Atomics.load(state, "index");
+            arrays[i].push(2);
+            Atomics.add(state, "index", 1);
+        }
+    });
+    for (const array of arrays)
+        shouldBe(array.sort().join(), "1,2,3,");
+}

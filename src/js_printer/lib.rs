@@ -2932,8 +2932,11 @@ pub(crate) mod __gated_printer {
             let wrap_with_to_esm = record.flags.contains(ImportRecordFlags::WRAP_WITH_TO_ESM);
 
             // Allow it to fail at runtime, if it should
-            if module_type != bundle_opts::Format::InternalBakeDev {
-                self.print(b"import(");
+            let phase = record.flags.phase();
+            if module_type != bundle_opts::Format::InternalBakeDev
+                || phase != js_ast::ImportPhase::Evaluation
+            {
+                self.print_import_call_head(phase);
                 self.print_import_record_path(record);
             } else {
                 self.print_symbol(self.options.hmr_ref);
@@ -2967,6 +2970,16 @@ pub(crate) mod __gated_printer {
             if wrap || wrap_preload {
                 self.print(b")");
             }
+        }
+
+        /// `import(`, `import.defer(` or `import.source(`.
+        fn print_import_call_head(&mut self, phase: js_ast::ImportPhase) {
+            self.print(b"import");
+            if let Some(keyword) = phase.keyword() {
+                self.print(b".");
+                self.print(keyword);
+            }
+            self.print(b"(");
         }
 
         /// Closes a `__toESM(` call: `, 1` (`isNodeMode`) for an ES module by
@@ -3578,11 +3591,13 @@ pub(crate) mod __gated_printer {
 
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
-                        if self.options.module_type == bundle_opts::Format::InternalBakeDev {
+                        if self.options.module_type == bundle_opts::Format::InternalBakeDev
+                            && e.phase == js_ast::ImportPhase::Evaluation
+                        {
                             self.print_symbol(self.options.hmr_ref);
                             self.print(b".dynamicImport(");
                         } else {
-                            self.print(b"import(");
+                            self.print_import_call_head(e.phase);
                         }
                         // TODO: leading_interior_comments
                         self.print_expr(e.expr, Level::Comma, ExprFlag::none());
@@ -6078,6 +6093,13 @@ pub(crate) mod __gated_printer {
                             .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
                     if phase_defer {
                         self.print(b" defer");
+                    }
+                    // `import source` grammatically requires one binding, which
+                    // scan_imports keeps in `default_name`.
+                    let phase_source = record.flags.contains(ImportRecordFlags::PHASE_SOURCE)
+                        && s.default_name.is_some();
+                    if phase_source {
+                        self.print(b" source");
                     }
 
                     let mut item_count: usize = 0;

@@ -1839,6 +1839,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 import_options: e_.options,
                 loc: e.loc,
                 import_loader: e_.import_record_loader(),
+                phase: e_.phase,
             };
 
             p.should_fold_typescript_constant_expressions =

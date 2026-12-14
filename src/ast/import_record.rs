@@ -116,6 +116,28 @@ bitflags::bitflags! {
         /// `require()` of an ES module that has an export named "module.exports":
         /// the call returns that export and not the namespace.
         const RETURNS_MODULE_EXPORTS = 1 << 22;
+
+        /// "import source mod from 'path'" or "import.source('path')": the value is the
+        /// compiled module (a `WebAssembly.Module`). The module at `path` is not linked
+        /// or evaluated, and its own imports are not loaded.
+        const PHASE_SOURCE = 1 << 23;
+    }
+}
+
+impl Flags {
+    pub fn phase(self) -> crate::ImportPhase {
+        if self.contains(Flags::PHASE_SOURCE) {
+            crate::ImportPhase::Source
+        } else if self.contains(Flags::PHASE_DEFER) {
+            crate::ImportPhase::Defer
+        } else {
+            crate::ImportPhase::Evaluation
+        }
+    }
+
+    pub fn set_phase(&mut self, phase: crate::ImportPhase) {
+        self.set(Flags::PHASE_DEFER, phase == crate::ImportPhase::Defer);
+        self.set(Flags::PHASE_SOURCE, phase == crate::ImportPhase::Source);
     }
 }
 

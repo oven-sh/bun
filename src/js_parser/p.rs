@@ -1396,6 +1396,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             self.import_records.items_mut()[import_record_index as usize]
                 .flags
+                .set_phase(state.phase);
+            self.import_records.items_mut()[import_record_index as usize]
+                .flags
                 .set(
                     bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
                     match state.consumer {
@@ -1449,6 +1452,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     import_record_index,
                     options: state.import_options,
                     namespace_ref,
+                    phase: state.phase,
                 },
                 state.loc,
             );
@@ -1473,6 +1477,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 options: state.import_options,
                 import_record_index: u32::MAX,
                 namespace_ref: Ref::NONE,
+                phase: state.phase,
             },
             state.loc,
         )
@@ -2479,7 +2484,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_single_line: true,
                 default_name: None,
                 star_name_loc: bun_ast::Loc::EMPTY,
-                phase_defer: false,
+                phase: bun_ast::ImportPhase::Evaluation,
             },
             bun_ast::Loc::default(),
         );
@@ -2648,7 +2653,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     is_single_line: false,
                     default_name: None,
                     star_name_loc: bun_ast::Loc::EMPTY,
-                    phase_defer: false,
+                    phase: bun_ast::ImportPhase::Evaluation,
                 },
                 bun_ast::Loc::EMPTY,
             )
@@ -4043,17 +4048,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             None
         };
 
-        // `import defer` grammatically admits only `* as ns` — no default
-        // binding, no named clause. The parser guarantees this by
+        // `import defer` grammatically admits only `* as ns` (no default
+        // binding, no named clause) and `import source` only one binding,
+        // which is kept in `default_name`. The parser guarantees this by
         // construction; assert it here so any future S::Import producer
-        // that sets `phase_defer` without upholding the shape is caught
+        // that sets `phase` without upholding the shape is caught
         // immediately rather than surfacing as odd printer output.
-        debug_assert!(
-            !stmt.phase_defer
-                || (!stmt.star_name_loc.is_empty()
+        debug_assert!(match stmt.phase {
+            bun_ast::ImportPhase::Evaluation => true,
+            bun_ast::ImportPhase::Defer =>
+                !stmt.star_name_loc.is_empty()
                     && stmt.default_name.is_none()
-                    && stmt.items.is_empty())
-        );
+                    && stmt.items.is_empty(),
+            bun_ast::ImportPhase::Source =>
+                stmt.star_name_loc.is_empty()
+                    && stmt.default_name.is_some()
+                    && stmt.items.is_empty(),
+        });
 
         stmt.import_record_index = self.add_import_record(ImportKind::Stmt, path.loc, path.text);
         self.import_records.items_mut()[stmt.import_record_index as usize]
@@ -4064,7 +4075,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         self.import_records.items_mut()[stmt.import_record_index as usize]
             .flags
-            .set(bun_ast::ImportRecordFlags::PHASE_DEFER, stmt.phase_defer);
+            .set_phase(stmt.phase);
 
         if let Some(star) = stmt.star_name_loc.to_nullable() {
             let name = self.load_name_from_ref(stmt.namespace_ref);

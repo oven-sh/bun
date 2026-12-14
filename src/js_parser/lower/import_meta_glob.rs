@@ -1278,7 +1278,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             default_name: None,
             items: js_ast::StoreSlice::EMPTY,
             is_single_line: true,
-            phase_defer: false,
+            phase: bun_ast::ImportPhase::Evaluation,
         };
         let value = if name.is_empty() {
             import.star_name_loc = loc;

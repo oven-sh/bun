@@ -156,8 +156,13 @@ impl<'a> ImportScanner<'a> {
                                 is_unused_in_typescript = false;
                             }
 
-                            // Remove the symbol if it's never used outside a dead code region
-                            if removable!(default_name.ref_) {
+                            // Remove the symbol if it's never used outside a dead code region.
+                            // The binding of `import source mod` stays: the grammar
+                            // requires it, and without it the statement would print
+                            // as an import of a module named by `source`.
+                            if removable!(default_name.ref_)
+                                && st.phase != bun_ast::ImportPhase::Source
+                            {
                                 st.default_name = None;
                             }
                         }
@@ -182,7 +187,7 @@ impl<'a> ImportScanner<'a> {
                             // defer. Keeping the binding preserves the intended
                             // semantics (the module is linked but never evaluated,
                             // since nothing touches `ns` at runtime).
-                            if removable!(st.namespace_ref) && !st.phase_defer {
+                            if removable!(st.namespace_ref) && st.phase != bun_ast::ImportPhase::Defer {
                                 // Make sure we don't remove this if it was used for a property
                                 // access while bundling
                                 let mut has_any = false;
@@ -296,7 +301,7 @@ impl<'a> ImportScanner<'a> {
                     // (see the matching guard above): converting it to a
                     // clause import would lose the defer phase entirely.
                     let convert_star_to_clause = !p.options.bundle
-                        && !st.phase_defer
+                        && st.phase != bun_ast::ImportPhase::Defer
                         && (p.symbols[namespace_ref.inner_index() as usize].use_count_estimate
                             == 0);
 

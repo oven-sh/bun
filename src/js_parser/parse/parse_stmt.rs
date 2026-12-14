@@ -1546,10 +1546,49 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         namespace_ref: p.store_name_in_ref(p.lexer.identifier),
                         star_name_loc: p.lexer.loc(),
                         import_record_index: u32::MAX,
-                        phase_defer: true,
+                        phase: bun_ast::ImportPhase::Defer,
                         ..Default::default()
                     };
                     p.lexer.expect(T::TIdentifier)?;
+                    p.lexer.expect_contextual_keyword(b"from")?;
+
+                    let path = p.parse_path()?;
+                    p.lexer.expect_or_insert_semicolon()?;
+                    return p.process_import_statement(stmt, path, loc, false);
+                }
+
+                // "import source mod from 'path'"
+                //
+                // https://tc39.es/proposal-source-phase-imports/
+                //
+                // `source` is a phase keyword only when a binding follows it.
+                // In `import source from 'x'` and `import source, {x} from 'y'`
+                // it is a default binding named `source`, and
+                // `import source from from 'x'` is a source phase import whose
+                // binding is named `from`. The raw token is compared, as for
+                // `defer`, and `export import source ...` is left to the
+                // import-equals handler in the same way.
+                if default_name_raw == b"source"
+                    && p.lexer.token == T::TIdentifier
+                    && !opts.is_export()
+                    && (!p.lexer.is_contextual_keyword(b"from")
+                        || p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"from")))
+                {
+                    if !opts.allows_esm_import_export() {
+                        p.lexer.unexpected()?;
+                        return Err(crate::Error::SyntaxError);
+                    }
+                    stmt = S::Import {
+                        namespace_ref: Ref::NONE,
+                        import_record_index: u32::MAX,
+                        default_name: Some(LocRef {
+                            loc: p.lexer.loc(),
+                            ref_: p.store_name_in_ref(p.lexer.identifier),
+                        }),
+                        phase: bun_ast::ImportPhase::Source,
+                        ..Default::default()
+                    };
+                    p.lexer.next()?;
                     p.lexer.expect_contextual_keyword(b"from")?;
 
                     let path = p.parse_path()?;

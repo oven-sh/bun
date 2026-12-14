@@ -83,7 +83,7 @@ export const MessageEvent = b.class({
     lastEventId: { internalField: "lastEventId" },
     source: { internalField: "source", ifEmpty: null },
     data: { internalField: "data" },
-    ports: { getter: b.jsArray, capability: "heap", throws: true, passThis: true },
+    ports: { getter: b.jsArray, capability: "heap", throws: true, passThis: true, threads: "any" },
     initMessageEvent: {
       args: {
         type: b.string.atom,

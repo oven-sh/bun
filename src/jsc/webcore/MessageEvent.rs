@@ -9,6 +9,7 @@ use crate::bindgen::{Error, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Re
 use crate::console_object::inspect_single_line;
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::message_port::{MessageEventInit, js_MessageEvent as js};
+use crate::js_threads::Locker;
 use crate::{BuiltinName, JSArray, JSObject, JSString, JsResult, MarkedList};
 
 pub struct MessageEvent;
@@ -79,10 +80,13 @@ impl MessageEvent {
         heap: &JsHeap<'a>,
         ports: Ports<'_, 'a>,
     ) -> Result<'a, ()> {
-        js::clear_ports(this);
         if ports.len() > 0 {
             let ports = Self::list_ports(this.realm(heap), &|index| ports.get(index))?;
+            let _locker = Locker::cell(this.to_js());
             js::set_ports(this, heap, ports);
+        } else {
+            let _locker = Locker::cell(this.to_js());
+            js::clear_ports(this);
         }
         Ok(())
     }
@@ -120,6 +124,10 @@ impl MessageEvent {
             return Ok(ports);
         }
         let ports = Self::list_ports(this.realm(heap), &|_| None)?;
+        let _locker = Locker::cell(this.to_js());
+        if let Some(of_another_thread) = js::ports(this, heap) {
+            return Ok(of_another_thread);
+        }
         js::set_ports(this, heap, ports);
         Ok(ports)
     }

@@ -649,9 +649,23 @@ impl Request {
         fetch_redirect_to_js(self.flags.redirect, cx.global())
     }
 
-    pub(crate) fn get_referrer(&self, cx: &mut JsScope<'_>) -> JSValue {
-        let _locker = self.head_lock.lock();
-        let referrer = self.headers.get().and_then(|it| it.get_other(b"referrer"));
+    pub(crate) fn get_referrer(&self, this: JsWrapper<'_, Self>, cx: &mut JsScope<'_>) -> JSValue {
+        // A claim makes the stand-in under this lock.
+        let _wrapper_locker = js_threads::Locker::cell(this.to_js());
+        let this = if js_threads::enabled() && self.sharing.get() == Sharing::Moved {
+            // SAFETY: the wrapper of `self` keeps it alive.
+            unsafe { &*js::struct_of(Self::stand_in(this.to_js())) }
+        } else {
+            self
+        };
+        let _locker = this.head_lock.lock();
+        let headers = if js_threads::enabled() {
+            // The answer must not depend on whether the handler has returned yet.
+            this.get_fetch_headers_unless_empty()
+        } else {
+            this.headers.get().map(|it| &**it)
+        };
+        let referrer = headers.and_then(|it| it.get_other(b"referrer"));
         (cx.heap
             .adopt_string(referrer.unwrap_or_else(WTFString::empty)))
         .to_js()

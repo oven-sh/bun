@@ -98,7 +98,9 @@ impl Bin {
 
                 true
             }
-            _ => false,
+            (Kind::None | Kind::File(_) | Kind::Dir(_) | Kind::NamedFile(_) | Kind::Map(_), _) => {
+                false
+            }
         }
     }
 

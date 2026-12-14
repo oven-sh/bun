@@ -259,6 +259,11 @@ const scenarios = {
     new Thread(failDuringExit());
     process.exit(42);
   },
+  async "a waitAsync() has yet to time out"() {
+    await Promise.all(Array.from({ length: 4 }, () => new Thread(() => {}).asyncJoin()));
+    Atomics.waitAsync({ value: 0 }, "value", 0, 1e6);
+    process.exit(42);
+  },
   "the main thread fails while a thread exits"() {
     failDuringExit()();
     new Thread(() => process.exit(42));

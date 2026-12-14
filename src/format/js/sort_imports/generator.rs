@@ -7,6 +7,7 @@
 use super::babel::{CommentId, ImportKind, Model, Node, SpecifierKind, Which, attribute_key_span};
 use crate::text::CommentKind;
 use bun_core::strings;
+use bun_lint::ast::import_phase_text;
 
 /// `_buf._last` after a string has been appended.
 const LAST_IS_TEXT: i32 = -1;
@@ -721,7 +722,7 @@ impl<'m, 'a> Printer<'m, 'a> {
         out.extend_from_slice(b"import ");
         if declaration.import_kind == ImportKind::Type {
             out.extend_from_slice(b"type ");
-        } else if let Some(phase) = declaration.import.phase()
+        } else if let Some(phase) = import_phase_text(declaration.import.phase())
             && declaration.span.is_some()
         {
             out.extend_from_slice(phase.as_bytes());
@@ -813,7 +814,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             self.no_indent_inner_comments_here();
             self.word(b"type");
             self.space();
-        } else if let Some(phase) = declaration.import.phase()
+        } else if let Some(phase) = import_phase_text(declaration.import.phase())
             && declaration.span.is_some()
         {
             self.no_indent_inner_comments_here();

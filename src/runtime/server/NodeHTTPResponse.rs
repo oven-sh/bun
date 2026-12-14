@@ -2040,7 +2040,7 @@ impl NodeHTTPResponse {
         if self.pending_pinned_write_len.take() > 0 {
             let owner = (self.pending_pinned_write_owner).replace(StringOrBuffer::EMPTY);
             if let StringOrBuffer::Buffer(bytes) = &owner {
-                bytes.buffer.unpin();
+                bytes.unpin();
             }
             drop(owner);
             let this_value = if js_this.is_empty() {
@@ -2438,7 +2438,7 @@ impl NodeHTTPResponse {
                 let remaining = tail.len() as c_uint;
                 debug_assert!(!is_pinned || matches!(string_or_buffer, StringOrBuffer::Buffer(_)));
                 if let StringOrBuffer::Buffer(bytes) = &mut string_or_buffer {
-                    bytes.buffer.pinned = is_pinned;
+                    bytes.pinned = is_pinned;
                 }
                 // `string_or_buffer` owns the bytes (WTFStringImpl ref /
                 // borrowed ArrayBuffer / encoded Vec); move it so it

@@ -49431,32 +49431,60 @@
     "windows-aarch64": 37000
   },
   "cli/check/differential-cases-1.test.ts": {
-    "default": 39500,
-    "asan": 2400,
-    "musl": 39700,
-    "windows": 50300,
-    "windows-aarch64": 49600
+    "default": 9800,
+    "asan": 1200,
+    "musl": 9800,
+    "windows": 23500,
+    "windows-aarch64": 23200
   },
   "cli/check/differential-cases-2.test.ts": {
-    "default": 40000,
-    "asan": 2300,
-    "musl": 41700,
-    "windows": 57400,
-    "windows-aarch64": 54200
+    "default": 23800,
+    "asan": 1200,
+    "musl": 23900,
+    "windows": 37000,
+    "windows-aarch64": 36500
   },
   "cli/check/differential-cases-3.test.ts": {
-    "default": 53300,
-    "asan": 2400,
-    "musl": 52600,
-    "windows": 69300,
-    "windows-aarch64": 71400
+    "default": 16400,
+    "asan": 1200,
+    "musl": 17100,
+    "windows": 25500,
+    "windows-aarch64": 24000
   },
   "cli/check/differential-cases-4.test.ts": {
-    "default": 32300,
-    "asan": 1100,
-    "musl": 31900,
-    "windows": 39300,
-    "windows-aarch64": 41600
+    "default": 17400,
+    "asan": 1200,
+    "musl": 18100,
+    "windows": 31400,
+    "windows-aarch64": 29700
+  },
+  "cli/check/differential-cases-5.test.ts": {
+    "default": 18500,
+    "asan": 1200,
+    "musl": 18300,
+    "windows": 27100,
+    "windows-aarch64": 27900
+  },
+  "cli/check/differential-cases-6.test.ts": {
+    "default": 24300,
+    "asan": 1200,
+    "musl": 24000,
+    "windows": 33200,
+    "windows-aarch64": 34200
+  },
+  "cli/check/differential-cases-7.test.ts": {
+    "default": 19200,
+    "asan": 600,
+    "musl": 18900,
+    "windows": 24500,
+    "windows-aarch64": 25900
+  },
+  "cli/check/differential-cases-8.test.ts": {
+    "default": 10200,
+    "asan": 600,
+    "musl": 10100,
+    "windows": 13100,
+    "windows-aarch64": 13900
   },
   "cli/check/differential.test.ts": {
     "default": 39000,

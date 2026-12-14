@@ -11666,7 +11666,8 @@ describe.concurrent("files that are formatted, or nearly", () => {
     expect(result.exitCode).toBe(0);
   });
 
-  test.skipIf(isDebug || isASAN)("take a fraction of the time", async () => {
+  // Alone: Windows charges a tick of 15.6 ms to whichever thread it finds running.
+  test.serial.skipIf(isDebug || isASAN)("take a fraction of the time", async () => {
     const files = {
       "a.js": around("h();\n")
         .repeat(6000)

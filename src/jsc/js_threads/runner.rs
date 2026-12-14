@@ -573,7 +573,7 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
     vm.attach_global(core::ptr::from_ref(global).cast_mut());
     // As the root does in `swap_global_for_test_isolation`.
     if let Some(rare) = vm.rare_data.get() {
-        rare.node_quic_callbacks.set(Default::default());
+        rare.node_quic_callbacks.clear();
     }
 }
 

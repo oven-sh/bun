@@ -350,6 +350,15 @@ unsafe extern "C" {
         heap: &JsHeap<'a>,
         property_count: usize,
     ) -> OrEmpty<Shape<'a>>;
+    safe fn JSC__Structure__forRequestHeaders<'a>(
+        heap: &JsHeap<'a>,
+        names: &FfiSlice<'_>,
+    ) -> OrEmpty<Shape<'a>>;
+    safe fn JSC__Structure__rememberForRequestHeaders(
+        heap: &JsHeap<'_>,
+        names: &FfiSlice<'_>,
+        object: New<'_, '_>,
+    );
     safe fn JSC__Structure__createWithPermanentProperties<'a>(
         heap: &JsHeap<'a>,
         prototype: JsLocal<'a, JSObject>,
@@ -403,6 +412,16 @@ impl<'a> JsHeap<'a> {
     /// What [`create_object_with_room_for`](Self::create_object_with_room_for) starts from, unless that many properties make a dictionary.
     pub fn empty_shape(&self, property_count: usize) -> Option<Shape<'a>> {
         JSC__Structure__emptyWithRoomFor(self, property_count).get()
+    }
+
+    /// What [`remember_shape_for_request_headers`](Self::remember_shape_for_request_headers) was told, unless `Object.prototype` has changed since.
+    pub fn shape_for_request_headers(&self, names: &[u8]) -> Option<Shape<'a>> {
+        JSC__Structure__forRequestHeaders(self, &names.into()).get()
+    }
+
+    /// `object` is what `req.headers` is for these names.
+    pub fn remember_shape_for_request_headers(&self, names: &[u8], object: New<'_, 'a>) {
+        JSC__Structure__rememberForRequestHeaders(self, &names.into(), object);
     }
 
     /// The properties cannot be deleted. Aborts unless the names differ, name no element and fit in a cell.

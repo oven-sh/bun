@@ -8,7 +8,7 @@ use bun_semver::{ExternalString, String as SemverString};
 
 use crate::bun_json::Expr;
 use crate::dependency::{TagExt as _, VersionTag};
-use crate::lockfile_real::package::{Diff, Package, PackageColumns, ResolverContext};
+use crate::lockfile_real::package::{Diff, Package, PackageColumns, PackageKind, ResolverContext};
 use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice, QueuedRows, StringBuilder};
 use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::{ArrivedPackage, PackageManager, RemoteTurn, enqueue, run_tasks};
@@ -225,7 +225,10 @@ impl PackageManager {
         source: &bun_ast::Source,
         resolver: &mut R,
     ) -> crate::Result<()> {
-        package.parse_from_real_manager(self, source, resolver)
+        let log = self.log;
+        let (lockfile, _, ctx) = self.parse_context_split();
+        let kind = PackageKind::Other;
+        package.parse(lockfile, ctx, log, source, resolver, kind, Features::NPM)
     }
 
     /// Parses the package.json of an extracted package and adds what its `file:` folders depend on.
@@ -505,10 +508,11 @@ impl PackageManager {
             // Errors in the package.json are reported when the package is added.
             let parsed = listed.package.parse(
                 &mut listed.lockfile,
-                self,
+                self.parse_context(),
                 &bun_ast::Log::init(),
                 &source,
                 &mut OnlyDependencies,
+                PackageKind::Other,
                 Features::NPM,
             );
             if parsed.is_ok() {

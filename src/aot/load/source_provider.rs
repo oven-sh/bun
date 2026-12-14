@@ -11,8 +11,7 @@ use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
 use bun_js_parser::{
-    Define, ExpandedImportMetaGlob, ImportMetaGlobHost, Parser, ParserOptions,
-    record_import_meta_globs,
+    Define, ExpandedImportMetaGlob, Parser, ParserOptions, record_import_meta_globs,
 };
 use bun_options_types::jsx;
 use bun_react_compiler::{Observer, observe};
@@ -360,7 +359,9 @@ pub fn compile_components_without_bundler(
     define: Option<&Define>,
     observer: &mut dyn Observer,
 ) -> bool {
-    observe(observer, || parse_without_bundler(file, define, None))
+    observe(observer, || {
+        parse_without_bundler(file, define, /* expand_import_meta_glob */ false)
+    })
 }
 
 pub fn expand_globs_without_bundler(
@@ -369,7 +370,7 @@ pub fn expand_globs_without_bundler(
 ) -> Vec<ExpandedImportMetaGlob> {
     let mut expanded = Vec::new();
     record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(ImportMetaGlobHost::WITHOUT_ALIASES))
+        parse_without_bundler(file, define, /* expand_import_meta_glob */ true)
     });
     expanded
 }
@@ -377,7 +378,7 @@ pub fn expand_globs_without_bundler(
 pub fn create_parser_options(
     loader: Loader,
     settings: &TranspileSettings,
-) -> ParserOptions<'static> {
+) -> ParserOptions<'static, 'static> {
     let mut pragma = jsx::Pragma::default();
     apply_jsx_settings(&mut pragma, &settings.jsx);
     let mut options = ParserOptions::init(pragma, loader);
@@ -399,7 +400,7 @@ pub fn create_parser_options(
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost<'_>>,
+    expand_import_meta_glob: bool,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
@@ -409,7 +410,7 @@ fn parse_without_bundler(
     options.bundle = true;
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
-    options.import_meta_glob = glob_host;
+    options.expand_import_meta_glob = expand_import_meta_glob;
     let features = &mut options.features;
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;

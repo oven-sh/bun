@@ -272,7 +272,7 @@ pub struct Worker {
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
-    ast_memory_store: bun_ast::ASTMemoryAllocator,
+    ast_memory_store: bun_ast::ASTMemoryAllocator<'static>,
 
     /// `ThreadPoolLib.Thread.current` — `None` when called off a pool thread.
     /// `ParentRef` (not raw `*mut`) because the pool-owned `Thread` strictly
@@ -347,7 +347,7 @@ impl Worker {
         WORKER_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
         Output::Source::configure_thread();
         let heap = AliasableBox::new(ThreadLocalArena::new());
-        // SAFETY: `heap` is the last field to drop, so it outlives the transpilers that borrow the
+        // SAFETY: `heap` is the last field to drop, so it outlives the fields that borrow the
         // arena and the log allocated in it. A `Worker` is used by one thread at a time.
         let arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
         let log = arena.alloc(bun_ast::Log::init());
@@ -375,6 +375,17 @@ impl Worker {
     }
 
     pub(crate) fn transpiler_for_target(&mut self, target: Target) -> &mut Transpiler<'static> {
+        self.transpiler_and_main_resolver(target).0
+    }
+
+    /// The resolver is `None` if `target` selects `self.transpiler`, which owns it.
+    pub(crate) fn transpiler_and_main_resolver(
+        &mut self,
+        target: Target,
+    ) -> (
+        &mut Transpiler<'static>,
+        Option<&mut bun_resolver::Resolver<'static>>,
+    ) {
         if target == Target::Browser && self.transpiler.options.target != target {
             let (arena, log) = (self.arena(), self.transpiler.log());
             let other = self.other_transpiler.get_or_insert_with(|| {
@@ -382,9 +393,9 @@ impl Worker {
                 Box::new(Transpiler::for_worker(client, arena, log))
             });
             debug_assert!(other.options.target == target);
-            return other;
+            return (other, Some(&mut self.transpiler.resolver));
         }
 
-        &mut self.transpiler
+        (&mut self.transpiler, None)
     }
 }

@@ -351,6 +351,11 @@ impl RuntimeBindings<'_> {
         self.depends_on_sloppy_mode
     }
 
+    /// The goal of a file that was just bound.
+    pub fn reset_module_goal(&mut self) {
+        self.goal = ModuleGoal::default();
+    }
+
     pub fn set_module_goal(&mut self, format: ModuleFormat, has_sloppy_functions: bool) {
         self.goal = match format {
             ModuleFormat::CommonJs => ModuleGoal::Script,
@@ -701,8 +706,11 @@ impl Bound<'_> {
     pub fn stores_to(&self, symbol: SymbolId) -> &[SymbolStore] {
         let stores = &self.runtime.references.stores[..];
         let start = stores.partition_point(|store| store.symbol < symbol);
-        let len = stores[start..].partition_point(|store| store.symbol == symbol);
-        &stores[start..start + len]
+        let from = &stores[start..];
+        if from.first().is_none_or(|store| store.symbol != symbol) {
+            return &[];
+        }
+        &from[..from.partition_point(|store| store.symbol == symbol)]
     }
 
     #[inline]

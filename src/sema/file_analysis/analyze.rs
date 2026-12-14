@@ -1,5 +1,5 @@
 use super::{
-    AnalyzedAgain, AnalyzedAgainFrom, ChangeTree, FileAnalysis, FileInputs,
+    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, TreeChanges,
     has_live_top_level_await,
 };
 use crate::atom::Interner;
@@ -35,23 +35,40 @@ pub(super) fn run<'s>(
     file: &FileInputs<'s>,
     atoms: &Interner<'s>,
     arena: &'s Arena,
-    change_tree: Option<ChangeTree<'_, 's>>,
+    changes: Option<&mut dyn TreeChanges<'s>>,
 ) -> (Bound<'s>, FileAnalysis<'s>) {
     let names_in_place = inputs.names_in_place();
     let mut bound = bind(hir, options, inputs, atoms, arena);
     if bound.ran_out_of_stack {
         return (bound, FileAnalysis::default());
     }
-    let mut folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
-    if let Some(change_tree) = change_tree
-        && let Some(format) = find_format_by_syntax(hir)
-        && (format == ModuleFormat::CommonJs || hir.strictness == Strictness::BySyntax)
-        && macro_import_symbols(hir, &bound).is_empty()
-    {
+    let known_format = find_format_by_syntax(hir).filter(|&format| {
+        format == ModuleFormat::CommonJs || hir.strictness == Strictness::BySyntax
+    });
+    let mut changes = changes.filter(|_| macro_import_symbols(hir, &bound).is_empty());
+    if let (Some(changes), Some(format)) = (&mut changes, known_format) {
         loop {
-            let has_sloppy_functions = hir.makes_sloppy_functions();
-            bound.runtime.set_module_goal(format, has_sloppy_functions);
-            if !change_tree(hir, &bound, &folded.decisions) {
+            bound
+                .runtime
+                .set_module_goal(format, hir.makes_sloppy_functions());
+            if !changes.change_bound_tree(hir, &bound) {
+                break;
+            }
+            drop(bound);
+            bound = bind(hir, options, inputs, atoms, arena);
+            if bound.ran_out_of_stack {
+                return (bound, FileAnalysis::default());
+            }
+        }
+        bound.runtime.reset_module_goal();
+    }
+    let mut folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+    if let (Some(changes), Some(format)) = (changes, known_format) {
+        loop {
+            bound
+                .runtime
+                .set_module_goal(format, hir.makes_sloppy_functions());
+            if !changes.change_folded_tree(hir, &bound, &folded.decisions) {
                 break;
             }
             drop(bound);
@@ -61,8 +78,7 @@ pub(super) fn run<'s>(
             }
             folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
         }
-        // The goal of a file that was just bound.
-        bound.runtime.set_module_goal(ModuleFormat::CommonJs, false);
+        bound.runtime.reset_module_goal();
     }
     let mut scan = scan_folded_file(hir, &bound, inputs, file, &folded, atoms, arena);
     let decision = decide_format(hir, &bound, &folded, &scan);

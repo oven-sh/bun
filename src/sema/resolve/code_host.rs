@@ -305,6 +305,16 @@ pub trait CodeHost: Host {
         Vec::new()
     }
 
+    /// Makes constants of the variables of the top of a file that are assigned where they are declared alone.
+    fn declare_constants<'s>(
+        &self,
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
     /// Writes the copies of factories into a tree. See `hir::CopiedFactory`.
     fn copy_factories<'s>(
         &self,

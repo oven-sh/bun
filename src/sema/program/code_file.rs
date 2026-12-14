@@ -4,8 +4,8 @@ use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode, ParsedCodeFile
 use super::*;
 use crate::bind::{BindOptions, RuntimeBindOptions};
 use crate::file_analysis::{
-    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, analyze_file, analyze_file_again,
-    analyze_file_with_changes,
+    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, TreeChanges, analyze_file,
+    analyze_file_again, analyze_file_with_changes,
 };
 use crate::fold::{Constant, Decisions, FoldInputs, StoredByMocks};
 use crate::hir_from_data::HostValue;
@@ -488,35 +488,72 @@ fn analyze<'s, 'r>(
     (bound, analyzed)
 }
 
-/// The changes of a tree for which the host asks nothing of the imports.
 #[derive(Default)]
-struct LateChanges {
-    are_evals_settled: bool,
-    are_factories_copied: bool,
+struct ChangesMade {
+    has_settled_evals: bool,
+    has_declared_constants: bool,
+    has_copied_factories: bool,
 }
 
-impl LateChanges {
-    fn change<'s>(
+/// The changes of a tree for which the host asks nothing of the imports.
+struct ChangesOfHost<'c, 'a, 's, 'r> {
+    made: &'c mut ChangesMade,
+    context: &'c CodeLoadContext<'a, 's, 'r>,
+    arena: &'s Arena,
+    payload: &'c mut Option<HostPayload>,
+}
+
+impl<'s> ChangesOfHost<'_, '_, 's, '_> {
+    fn settle_evals(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        if hir.known_evaluations.is_empty()
+            || std::mem::replace(&mut self.made.has_settled_evals, true)
+        {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        let settled = host.find_settled_evals(hir, bound, atoms);
+        if settled.is_empty() {
+            return false;
+        }
+        hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), self.arena);
+        true
+    }
+
+    fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        let host = self.context.host;
+        !std::mem::replace(&mut self.made.has_declared_constants, true)
+            && host.declare_constants(hir, bound, self.payload) == TreeChange::Changed
+    }
+
+    fn copy_factories(
         &mut self,
-        context: &CodeLoadContext<'_, 's, '_>,
-        arena: &'s Arena,
-        (hir, payload): (&mut hir::File<'s>, &mut Option<HostPayload>),
+        hir: &mut hir::File<'s>,
         bound: &Bound<'s>,
         decisions: &Decisions<'s>,
     ) -> bool {
-        let (host, atoms) = (context.host, &context.atoms);
-        if !hir.known_evaluations.is_empty()
-            && !std::mem::replace(&mut self.are_evals_settled, true)
-        {
-            let settled = host.find_settled_evals(hir, bound, atoms);
-            if !settled.is_empty() {
-                hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), arena);
-                return true;
-            }
-        }
-        !std::mem::replace(&mut self.are_factories_copied, true)
-            && host.copy_factories(arena, atoms, hir, bound, decisions, payload)
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        !std::mem::replace(&mut self.made.has_copied_factories, true)
+            && host.copy_factories(self.arena, atoms, hir, bound, decisions, self.payload)
                 == TreeChange::Changed
+    }
+}
+
+impl<'s> TreeChanges<'s> for ChangesOfHost<'_, '_, 's, '_> {
+    fn change_bound_tree(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        self.settle_evals(hir, bound) || self.declare_constants(hir, bound)
+    }
+
+    fn change_folded_tree(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if self.settle_evals(hir, bound) {
+            return true;
+        }
+        let has_declared = self.declare_constants(hir, bound);
+        self.copy_factories(hir, bound, decisions) || has_declared
     }
 }
 
@@ -535,7 +572,7 @@ fn analyze_with_host<'s>(
     let settings = tree.request.settings;
     let resolve = |specifier: &[u8]| resolve_macro_import(context, path, specifier);
     let mut is_transformed = false;
-    let mut late_changes = LateChanges::default();
+    let mut changes_made = ChangesMade::default();
     if let Some(module_format) = find_format_by_syntax(&tree.hir) {
         let mut request = EarlyTransformRequest {
             path,
@@ -553,14 +590,14 @@ fn analyze_with_host<'s>(
         let (bound, analysis) = match is_transformed {
             false => analyze_file(&mut tree.hir, bind, fold, file, atoms, arena),
             true => {
-                let payload = &mut tree.payload;
-                let mut change_tree =
-                    |hir: &mut hir::File<'s>, bound: &Bound<'s>, decisions: &Decisions<'s>| {
-                        let tree = (hir, &mut *payload);
-                        late_changes.change(context, arena, tree, bound, decisions)
-                    };
+                let mut changes = ChangesOfHost {
+                    made: &mut changes_made,
+                    context,
+                    arena,
+                    payload: &mut tree.payload,
+                };
                 let hir = &mut tree.hir;
-                analyze_file_with_changes(hir, bind, fold, file, atoms, arena, &mut change_tree)
+                analyze_file_with_changes(hir, bind, fold, file, atoms, arena, &mut changes)
             }
         };
         if bound.ran_out_of_stack {
@@ -606,8 +643,13 @@ fn analyze_with_host<'s>(
                 TreeChange::Unchanged => {}
             }
         }
-        let changed = (&mut tree.hir, &mut tree.payload);
-        if late_changes.change(context, arena, changed, &bound, &analysis.decisions) {
+        let mut changes = ChangesOfHost {
+            made: &mut changes_made,
+            context,
+            arena,
+            payload: &mut tree.payload,
+        };
+        if changes.change_folded_tree(&mut tree.hir, &bound, &analysis.decisions) {
             continue;
         }
         return (bound, analysis, file.host_values);

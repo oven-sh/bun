@@ -1204,6 +1204,11 @@ impl LoadHost<'_> {
         }
     }
 
+    /// A coverage report counts the lines of a factory.
+    fn may_copy_factories(&self, source: &ParsedSource) -> bool {
+        source.kind == SourceKind::Program && !self.input.options.aot.counts_executions
+    }
+
     /// The contents of a file that the executable holds where the module at `path` reads it: one of its own package, or an
     /// asset.
     fn read_embedded_file(&self, path: &[u8], file: &[u8]) -> Option<Vec<u8>> {
@@ -2103,6 +2108,18 @@ impl CodeHost for LoadHost<'_> {
         }
     }
 
+    fn declare_constants<'s>(
+        &self,
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        match self.may_copy_factories(parsed_source_mut(payload)) {
+            true => declare_constants(hir, bound),
+            false => TreeChange::Unchanged,
+        }
+    }
+
     fn copy_factories<'s>(
         &self,
         arena: &'s Arena,
@@ -2112,26 +2129,16 @@ impl CodeHost for LoadHost<'_> {
         decisions: &Decisions<'s>,
         payload: &mut Option<HostPayload>,
     ) -> TreeChange {
-        let source = parsed_source_mut(payload);
-        // A coverage report counts the lines of a factory.
-        match source.kind == SourceKind::Program && !self.input.options.aot.counts_executions {
-            true => {
-                let runs_tests = self.input.options.load.runs_tests();
-                let declared = declare_constants(hir, bound);
-                let copied = copied_factories::copy_factories(arena, atoms, hir, bound, decisions);
-                let change = match copied {
-                    // A test may replace the functions of `Object`.
-                    TreeChange::Unchanged if !runs_tests => {
-                        construct_objects_created_below(arena, atoms, hir, bound)
-                    }
-                    change => change,
-                };
-                match change {
-                    TreeChange::Unchanged => declared,
-                    change => change,
-                }
+        if !self.may_copy_factories(parsed_source_mut(payload)) {
+            return TreeChange::Unchanged;
+        }
+        let runs_tests = self.input.options.load.runs_tests();
+        match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
+            // A test may replace the functions of `Object`.
+            TreeChange::Unchanged if !runs_tests => {
+                construct_objects_created_below(arena, atoms, hir, bound)
             }
-            false => TreeChange::Unchanged,
+            change => change,
         }
     }
 

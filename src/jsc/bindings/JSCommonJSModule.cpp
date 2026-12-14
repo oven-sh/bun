@@ -106,8 +106,13 @@ void noteOriginalUnderPreloadMock(GlobalObject*, const WTF::String& originalKey)
 namespace Bun {
 using namespace JSC;
 
+static Identifier pathToClaim(JSGlobalObject* globalObject, JSModuleGraph* graph, const Identifier& key)
+{
+    return ModuleClaim::pathIn(globalObject->vm(), graph ? graph->loader()->moduleScope() : globalObject->globalScope(), key);
+}
+
 // With threads, the entry of a require map is added, evaluated and, if that fails, removed under a claim on its key.
-static void claimPath(JSGlobalObject* globalObject, ModuleClaim& claim, JSValue path)
+static void claimPath(JSGlobalObject* globalObject, JSModuleGraph* graph, ModuleClaim& claim, JSValue path)
 {
     if (!threadsEnabled()) [[likely]]
         return;
@@ -115,7 +120,7 @@ static void claimPath(JSGlobalObject* globalObject, ModuleClaim& claim, JSValue 
     auto scope = DECLARE_THROW_SCOPE(vm);
     Identifier key = path.toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, );
-    RELEASE_AND_RETURN(scope, claim.acquire(vm, key));
+    RELEASE_AND_RETURN(scope, claim.acquire(vm, pathToClaim(globalObject, graph, key)));
 }
 
 static bool canPerformFastEnumeration(Structure* s)
@@ -1744,7 +1749,7 @@ static JSValue waitForRequireMapEntry(Zig::GlobalObject* globalObject, JSValue i
 
     Identifier key = id.toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    ModuleClaim::waitFor(vm, key.impl());
+    ModuleClaim::waitFor(vm, pathToClaim(globalObject, module->moduleGraph(), key).impl());
     RETURN_IF_EXCEPTION(scope, {});
     JSValue entryNow = requireMapOf(globalObject, module->moduleGraph())->get(globalObject, id);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1764,7 +1769,7 @@ static NEVER_INLINE EncodedJSValue requireCommonJSWithThreads(Zig::GlobalObject*
     JSMap* requireMap = requireMapOf(globalObject, child->moduleGraph());
 
     ModuleClaim claim;
-    claimPath(globalObject, claim, specifierValue);
+    claimPath(globalObject, child->moduleGraph(), claim, specifierValue);
     RETURN_IF_EXCEPTION(throwScope, {});
     JSValue result = requireMap->get(globalObject, specifierValue);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -1947,7 +1952,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     ModuleLocker moduleLocker;
     ModuleClaim claim;
-    claimPath(globalObject, claim, requireMapKey);
+    claimPath(globalObject, graph, claim, requireMapKey);
     RETURN_IF_EXCEPTION(scope, {});
     JSMap* requireMap = requireMapOf(globalObject, graph);
     JSValue entry = requireMap->get(globalObject, requireMapKey);
@@ -2036,7 +2041,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 // The loader reaches this from its pipeline, which carries no async context:
                 // the module's code runs in its graph's (what it opens is the graph's).
                 ModuleGraphContextScope graphContext(globalObject, graph.get());
-                ModuleClaim claim { vm, moduleKey };
+                ModuleClaim claim;
+                claimPath(globalObject, graph.get(), claim, keyValue);
                 RETURN_IF_EXCEPTION(scope, nullptr);
                 JSMap* requireMap = requireMapOf(globalObject, graph.get());
                 JSValue entry = requireMap->get(globalObject, keyValue);
@@ -2126,7 +2132,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     ModuleLocker moduleLocker;
     ModuleClaim claim;
-    claimPath(globalObject, claim, requireMapKey);
+    claimPath(globalObject, graph, claim, requireMapKey);
     RETURN_IF_EXCEPTION(scope, {});
     JSMap* requireMap = requireMapOf(globalObject, graph);
     JSValue entry = requireMap->get(globalObject, requireMapKey);

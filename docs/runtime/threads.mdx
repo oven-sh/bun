@@ -570,7 +570,7 @@ await new Thread(async () => {
 
 The thread that settles the promise must then wait with `asyncJoin()`. If it calls `join()`, neither can continue.
 
-An idle socket that is unref'd emits `"close"` without `"end"`, so a `for await` over it throws.
+An idle socket that is unref'd emits `"close"` without `"end"` or `"error"`. A `for await`, `pipeline()` or HTTP request that is waiting on it fails. The thread doesn't report that error as uncaught, because the main thread would have exited in its place. If `fn` rejects with it, `asyncJoin()` does too.
 
 A timer that a `"close"` listener starts while its thread is ending never fires. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done.
 

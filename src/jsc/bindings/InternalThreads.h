@@ -5,8 +5,13 @@
 // The native half of src/js/internal/threads.ts.
 namespace Bun {
 
+// Whether it comes from the closing of an unref'd socket, at the end of a Thread. The main thread would have exited instead,
+// so on a Thread it is never uncaught.
+extern "C" bool Bun__JSThreads__isExcusedError(JSC::EncodedJSValue errorOrException);
+
 JSC_DECLARE_HOST_FUNCTION(jsIsOnSpawnedThread);
 JSC_DECLARE_HOST_FUNCTION(jsIsThreadEnding);
+JSC_DECLARE_HOST_FUNCTION(jsExcuseError);
 JSC_DECLARE_HOST_FUNCTION(jsIsOfAnotherThread);
 JSC_DECLARE_HOST_FUNCTION(jsTakeOwnership);
 JSC_DECLARE_HOST_FUNCTION(jsMarkAsOfThisThread);

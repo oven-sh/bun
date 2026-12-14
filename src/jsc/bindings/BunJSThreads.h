@@ -34,6 +34,8 @@ struct ThreadState {
     JSC::JSCell* ownerOfRejectedPromises { nullptr };
     // For Bindgen::takeOwnership() of the cells of this heap, by any thread.
     std::atomic<JSC::JSWeakMap*> ownersOfCells { nullptr };
+    // Only its VM adds to it.
+    std::atomic<JSC::JSWeakMap*> excusedErrors { nullptr };
     unsigned numberOfEventLoops { 0 };
     // Pointers, so that a program without these modules links none of their code.
     void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };

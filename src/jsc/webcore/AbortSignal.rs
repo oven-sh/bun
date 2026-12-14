@@ -182,8 +182,13 @@ pub(crate) fn create_common_reason<'a>(
         }
     };
     let message = heap.create_latin1_string(message.as_bytes());
-    let reason = DOMException::create_with_code(heap, code as u8, message);
-    reason.as_value().as_value()
+    let error = DOMException::create_with_code(heap, code as u8, message);
+    let error = error.as_value().as_value();
+    // A Thread only ends with a request in flight if the server is unref'd.
+    if crate::js_threads::enabled() && matches!(reason, CommonAbortReason::ConnectionClosed) {
+        crate::js_threads::runner::excuse_error_if_ending(error.to_js());
+    }
+    error
 }
 
 impl AbortSignal {

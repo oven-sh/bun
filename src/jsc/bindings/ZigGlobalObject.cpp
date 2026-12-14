@@ -1658,6 +1658,8 @@ static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* global
     if (!Bun::isInHeapOfAnotherVM(promise)) {
         if (ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
             return true;
+        if (vm.isThreadVM() && Bun::Bun__JSThreads__isExcusedError(JSValue::encode(promise->result())))
+            return true;
         Bun::markAsOfThisThread(globalObject, promise);
         return false;
     }

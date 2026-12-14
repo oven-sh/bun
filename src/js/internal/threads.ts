@@ -4,6 +4,8 @@
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
 /** While it closes what did not keep it alive. */
 const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
+/** No Thread reports it as uncaught or unhandled. It must be new. */
+const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
 const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsTakeOwnership", 1);
@@ -337,17 +339,28 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
   prototype.listen = listen;
 }
 
-const socketsCutOff = new SafeWeakMap<object, true>();
+const socketsCutOff = new SafeWeakMap<object, boolean>();
 
 /** Whether the reads of a socket are over because its thread is ending, and not because its peer has finished. */
-function cutsOff(socket: object): boolean {
+function cutsOff(socket: object, isUnrefed: boolean): boolean {
   if (!isThreadEnding()) return false;
-  WeakMapPrototypeSet.$call(socketsCutOff, socket, true);
+  WeakMapPrototypeSet.$call(socketsCutOff, socket, isUnrefed);
   return true;
 }
 
 function wasCutOff(socket: unknown): boolean {
-  return WeakMapPrototypeGet.$call(socketsCutOff, socket as object) === true;
+  return WeakMapPrototypeGet.$call(socketsCutOff, socket as object) !== undefined;
+}
+
+/** For an error about the closing of `socket`. True if that was unref'd when its thread ended. */
+function excuseIfUnrefed(socket: unknown, error: object): boolean {
+  if (WeakMapPrototypeGet.$call(socketsCutOff, socket as object) !== true) return false;
+  excuseError(error);
+  return true;
+}
+
+function excuseIfThreadIsEnding(error: object): void {
+  if (isThreadEnding()) excuseError(error);
 }
 
 function checkNotSpawned(what: string): void {
@@ -395,6 +408,8 @@ export default {
   guardListen,
   cutsOff,
   wasCutOff,
+  excuseIfUnrefed,
+  excuseIfThreadIsEnding,
   checkNotSpawned,
   captureCallSites,
 };

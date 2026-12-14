@@ -1859,7 +1859,7 @@ impl VirtualMachine {
         if self.is_shutting_down() || !self.script_allowed() || err.is_termination_exception() {
             return true;
         }
-        if self.is_js_thread_being_ended() {
+        if self.is_js_thread_being_ended() || self.excuses_error(err) {
             return true;
         }
 

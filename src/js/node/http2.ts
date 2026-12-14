@@ -1926,6 +1926,7 @@ function makeHttp2Ping(callback) {
 function cancelPendingPings(callbacks): void {
   if (!callbacks) return;
   const err = $ERR_HTTP2_PING_CANCEL();
+  if (USES_THREADS) require("internal/threads").excuseIfThreadIsEnding(err);
   for (let i = 0; i < callbacks.length; i++) {
     process.nextTick(callbacks[i][0], err);
   }
@@ -5136,9 +5137,14 @@ function settleUnreadClosedStreams(
 function streamCancel(stream: Http2Stream) {
   if (USES_THREADS) {
     // close() would end the readable side as if it were whole.
-    if (!stream.closed && require("internal/threads").wasCutOff(stream[bunHTTP2Session]?.[bunHTTP2Socket])) {
+    const socket = stream[bunHTTP2Session]?.[bunHTTP2Socket];
+    if (!stream.closed && require("internal/threads").wasCutOff(socket)) {
+      const error = streamErrorFromCode(NGHTTP2_CANCEL);
+      require("internal/threads").excuseIfUnrefed(socket, error);
+      const request = stream[kRequest];
+      if (request && !request._readableState.ended) request._readableState.errored ??= error;
       stream.once("error", () => {});
-      return void stream.destroy(streamErrorFromCode(NGHTTP2_CANCEL));
+      return void stream.destroy(error);
     }
   }
   stream.close(NGHTTP2_CANCEL);
@@ -5598,6 +5604,7 @@ class ClientHttp2Session extends Http2Session {
     this.#parser?.readHeldInput();
     const parser = this.#parser;
     const err = this.connecting ? $ERR_SOCKET_CLOSED() : null;
+    if (USES_THREADS && err) require("internal/threads").excuseIfUnrefed(this[bunHTTP2Socket], err);
     // Read before streamCancel, which can close the last open stream.
     const closedAndIdle = this.#isClosedAndIdle();
     const unread = unreadClosedStreams(parser);
@@ -5997,6 +6004,7 @@ class ClientHttp2Session extends Http2Session {
     this.#pendingRequests = null;
     if (pendingRequests === null || pendingRequests.size === 0) return;
     const cancelError = createPendingStreamCancelError(error);
+    if (USES_THREADS) require("internal/threads").excuseIfUnrefed(this[bunHTTP2Socket], cancelError);
     const sessionCode = this[kGoawayCode] || code;
     for (const req of pendingRequests) {
       if (!req.destroyed) {

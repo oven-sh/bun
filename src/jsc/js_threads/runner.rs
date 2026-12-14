@@ -38,6 +38,8 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__resume(vm: &VM);
     safe fn Bun__JSThreads__willUseEventLoop();
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
+    safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
+    safe fn Bun__JSThreads__isExcusedError(error: JSValue) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -184,6 +186,11 @@ impl VirtualMachine {
     /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
     pub(crate) fn is_js_thread_being_ended(&self) -> bool {
         self.is_js_thread() && Bun__JSThreads__areTerminating(self.jsc_vm())
+    }
+
+    /// See `InternalThreads.h`.
+    pub(crate) fn excuses_error(&self, error: JSValue) -> bool {
+        self.is_js_thread() && Bun__JSThreads__isExcusedError(error)
     }
 
     /// Threads share the exit code.
@@ -802,7 +809,7 @@ fn close_what_is_left(vm: &VirtualMachine) {
     for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
-            || !vm.is_event_loop_alive_despite_errors()
+            || !(vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises())
             || vm.event_loop().has_concurrent_tasks()
             || seats::has_news()
         {
@@ -815,6 +822,13 @@ fn close_what_is_left(vm: &VirtualMachine) {
 // HOST_EXPORT(Bun__JSThreads__isEnding, c)
 pub fn is_ending(vm: &VirtualMachine) -> bool {
     vm.is_ending_js_thread.get()
+}
+
+pub(crate) fn excuse_error_if_ending(error: JSValue) {
+    let vm = VirtualMachine::get();
+    if is_ending(vm) {
+        Bun__JSThreads__excuseError(vm.global(), error);
+    }
 }
 
 /// False if a task has come whose sender did not see that.

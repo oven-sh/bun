@@ -2,6 +2,7 @@
 #include "InternalThreads.h"
 
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "GeneratedBlob.h"
 #include "JSNextTickQueue.h"
 #include "RemovableFeatures.h"
@@ -10,6 +11,7 @@
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
+#include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
@@ -28,6 +30,42 @@ extern "C" bool Bun__JSThreads__isEnding(void* bunVM);
 JSC_DEFINE_HOST_FUNCTION(jsIsThreadEnding, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(Bun__JSThreads__isEnding(WebCore::clientData(globalObject->vm())->bunVM)));
+}
+
+extern "C" NEVER_INLINE void Bun__JSThreads__excuseError(JSGlobalObject* globalObject, EncodedJSValue encodedError)
+{
+    VM& vm = globalObject->vm();
+    JSObject* error = JSValue::decode(encodedError).getObject();
+    if (!error || !vm.isThreadVM() || &error->owningVM() != &vm)
+        return;
+    auto& slot = threadState(vm)->excusedErrors;
+    JSWeakMap* errors = slot;
+    if (!errors) {
+        vm.heap.protect(errors = JSWeakMap::create(vm, globalObject->weakMapStructure()));
+        slot = errors;
+    }
+    CellLocker locker { errors };
+    errors->set(vm, error, jsBoolean(true));
+}
+
+extern "C" NEVER_INLINE bool Bun__JSThreads__isExcusedError(EncodedJSValue errorOrException)
+{
+    JSValue value = JSValue::decode(errorOrException);
+    if (!value)
+        return false;
+    auto* exception = dynamicDowncast<JSC::Exception>(value);
+    JSObject* error = (exception ? exception->value() : value).getObject();
+    if (!error || !error->owningVM().isThreadVM())
+        return false;
+    JSWeakMap* errors = threadState(error->owningVM())->excusedErrors;
+    return errors && errors->get(error).isTrue();
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsExcuseError, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    if (threadsEnabled())
+        Bun__JSThreads__excuseError(globalObject, JSValue::encode(callFrame->argument(0)));
+    return encodedJSUndefined();
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))

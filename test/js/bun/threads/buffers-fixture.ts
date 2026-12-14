@@ -1,7 +1,8 @@
 import { cc, dlopen, JSCallback, read, type Pointer } from "bun:ffi";
 import assert from "node:assert/strict";
+import { randomFill } from "node:crypto";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import { openSync, read as readInto, readv, writeFileSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 
 function inParallel<T>(count: number, fn: (index: number) => T): T[] {
@@ -16,6 +17,34 @@ function inParallel<T>(count: number, fn: (index: number) => T): T[] {
       }),
   );
   return threads.map(thread => thread.join());
+}
+
+// Returns the bytes of the memory where the view was.
+async function fillWhileOwnerGrows(fill: (view: Uint8Array, callback: (error: Error | null) => void) => void) {
+  // Only the first few memories keep their address when they grow.
+  const memories = Array.from({ length: 10 }, () => new WebAssembly.Memory({ initial: 17 }));
+  const results: Buffer[] = [];
+  for (const memory of [memories[0], memories[9]]) {
+    const view = new Uint8Array(memory.buffer, 8, 1 << 20);
+    const state = { step: "new" };
+    const thread = new Thread(() => {
+      const { promise, resolve } = Promise.withResolvers();
+      fill(view, resolve);
+      Atomics.store(state, "step", "started");
+      while (Atomics.load(state, "step") !== "grown");
+      return promise.finally(() => Atomics.store(state, "step", "filled"));
+    });
+    while (Atomics.load(state, "step") !== "started");
+    memory.grow(1);
+    Atomics.store(state, "step", "grown");
+    // It has no buffer now, and moves while the thread copies into it.
+    for (let i = 0; i < 50 && Atomics.load(state, "step") !== "filled"; i++) memory.grow(1);
+    assert.ifError(await thread.asyncJoin());
+    const bytes = Buffer.from(memory.buffer);
+    assert.deepEqual([bytes[7], bytes[8 + (1 << 20)]], [0, 0]);
+    results.push(bytes.subarray(8, 8 + (1 << 20)));
+  }
+  return results;
 }
 
 export const cases: Record<string, () => unknown> = {
@@ -74,6 +103,24 @@ export const cases: Record<string, () => unknown> = {
       thread.join();
       assert.deepEqual(outcome, [timeout > 1 ? "ok" : "timed-out", thread.id]);
     }
+  },
+
+  async "fs.read() and fs.readv() fill another thread's WebAssembly.Memory that grows meanwhile"() {
+    const contents = Buffer.alloc(1 << 20, "abcdefg");
+    writeFileSync("contents", contents);
+    const fd = openSync("contents", "r");
+    const results = [
+      ...(await fillWhileOwnerGrows((view, callback) => readInto(fd, view, 0, view.length, 0, callback))),
+      ...(await fillWhileOwnerGrows((view, callback) => readv(fd, [view], 0, callback))),
+    ];
+    assert.deepEqual(
+      results.map(bytes => bytes.equals(contents)),
+      [true, true, true, true],
+    );
+  },
+
+  async "crypto.randomFill() fills another thread's WebAssembly.Memory that grows meanwhile"() {
+    for (const bytes of await fillWhileOwnerGrows(randomFill)) assert.equal(bytes.indexOf(Buffer.alloc(16)), -1);
   },
 
   async "each thread instantiates WebAssembly for itself"() {

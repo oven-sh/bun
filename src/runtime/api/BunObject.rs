@@ -523,7 +523,7 @@ fn enable_ansi_colors(_global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
 pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
     let vm = global_this.bun_vm();
     // If JS has set it to a custom value, use that one
-    if let Some(overridden_main) = vm.overridden_main.get().get() {
+    if let Some(overridden_main) = vm.overridden_main.get() {
         return overridden_main;
     }
     // No entry module (`bun bake`): an empty string, as `Bun.main` is always a string.
@@ -599,7 +599,10 @@ pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
 
 // HOST_EXPORT(BunObject_setter_main, jsc)
 pub(crate) fn set_main(global_this: &JSGlobalObject, new_value: JSValue) -> bool {
-    (global_this.bun_vm().overridden_main).with_mut(|main| main.set(global_this, new_value));
+    global_this
+        .bun_vm()
+        .overridden_main
+        .set(global_this, new_value);
     true
 }
 
@@ -1279,10 +1282,9 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // types are in scope and store the cached value through the public
     // `RareData.s3_default_client: Strong` field.
     use crate::webcore::s3_client::S3Client;
-    use bun_jsc::StrongOptional;
     let vm = global_this.bun_vm();
     let rare = vm.rare_data();
-    if let Some(v) = rare.s3_default_client.get().get() {
+    if let Some(v) = rare.s3_default_client.get() {
         return Ok(v);
     }
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
@@ -1315,8 +1317,7 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     };
     let js_client = <S3Client as bun_jsc::JsClass>::to_js(client, global_this);
     js_client.ensure_still_alive();
-    rare.s3_default_client
-        .set(StrongOptional::create(js_client, global_this));
+    rare.s3_default_client.set(global_this, js_client);
     Ok(js_client)
 }
 
@@ -1392,7 +1393,7 @@ fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JS
         let file: &GraphFile = &unsorted_files[*index as usize];
         // `file_blob` keeps the embedded path (minus the `/$bunfs/root/` prefix)
         // as the blob name, preserving any subdirectory from the asset template.
-        let blob = crate::api::standalone_graph_jsc::file_blob(file, global_this);
+        let blob = crate::api::standalone_graph_jsc::file_blob(file);
         array.put_index(global_this, i as u32, blob.into_js(global_this))?;
     }
 
@@ -1972,7 +1973,7 @@ mod stdio_stores {
             s.get_or_insert_with(|| build_store(fd_number, is_atty))
                 .clone()
         });
-        Blob::init_with_store(store, global_this).into_js(global_this)
+        Blob::init_with_store(store).into_js(global_this)
     }
 
     pub(super) fn stdin(global_this: &JSGlobalObject) -> JSValue {

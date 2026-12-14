@@ -14,7 +14,7 @@ use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
 use bun_core::strings;
 use bun_core::{self, Output, ZStr, zstr};
 use bun_event_loop::EventLoopHandle;
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{
     DependencyID, PackageID, PackageManager, invalid_dependency_id, invalid_package_id,
 };
@@ -583,21 +583,19 @@ fn build_package_json(
         version.clear();
         tarball.clear();
         requested_range.clear();
-        match pkg_res.tag {
-            ResolutionTag::Npm => {
-                let npm = pkg_res.npm();
+        match pkg_res.kind() {
+            ResolutionKind::Npm(npm) => {
                 write!(&mut version, "{}", npm.version.fmt(string_buf))?;
                 append_without_url_userinfo(&mut tarball, npm.url.slice(string_buf));
             }
-            tag => {
-                if tag == ResolutionTag::Folder {
+            kind => {
+                if pkg_res.tag == ResolutionTag::Folder {
                     resolved.extend_from_slice(b"file:");
                 }
                 write!(&mut resolved, "{}", pkg_res.fmt_url(string_buf))?;
                 append_without_url_credentials(&mut version, &resolved);
-                match tag {
-                    ResolutionTag::Github => {
-                        let repository = pkg_res.github();
+                match kind {
+                    ResolutionKind::Github(repository) => {
                         let commit = if repository.resolved.is_empty() {
                             repository.committish.slice(string_buf)
                         } else {
@@ -610,7 +608,7 @@ fn build_package_json(
                             ),
                         );
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         tarball.extend_from_slice(&version);
                     }
                     _ => {}

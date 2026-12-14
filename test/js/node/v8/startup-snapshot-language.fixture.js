@@ -329,12 +329,19 @@ const check = (name, f) => checks.push([name, f]);
   g.prototype.x = 1;
   const done = g();
   [...done];
+  const asyncDone = ag();
+  asyncDone.next().then(() => asyncDone.next());
   check("gen", async () => {
     assert.deepEqual([...g()], [1]);
     assert.equal(g().x, 1);
     assert.equal(await a(), 2);
     for await (const v of ag()) assert.equal(v, 3);
-    assert(done.next().done);
+    for (const finished of [done, asyncDone]) {
+      assert.deepEqual(await finished.next(), { value: undefined, done: true });
+      assert.deepEqual(await finished.return(4), { value: 4, done: true });
+      await assert.rejects(async () => finished.throw(new Error("thrown")), /thrown/);
+      for await (const v of finished) assert.fail(v);
+    }
   });
 }
 {

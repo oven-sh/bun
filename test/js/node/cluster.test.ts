@@ -716,6 +716,7 @@ const disconnected = new Promise(function poll(resolve) {
 // The end of the channel and the end of the process reach a busy primary in either order, in Node too.
 const exitBehindDisconnect = `
 process.on("exit", () => {
+  if (process.connected) return;
   const deadline = Date.now() + 120_000;
   while (!process.getBuiltinModule("node:fs").existsSync("disconnected") && Date.now() < deadline);
 });`;

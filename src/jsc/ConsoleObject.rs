@@ -530,9 +530,7 @@ fn with_console_sink(
 ) -> JsResult<()> {
     let _stream_lock = ConsoleStreamLock::acquire(stream);
     // The bun test reporter's `onBeforePrint`, through `RuntimeHooks` (a forward dep).
-    if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-        (hooks.console_on_before_print)();
-    }
+    (crate::virtual_machine::runtime_hooks().console_on_before_print)();
     let mut native = vm_console(global).writer_for(stream);
     let result = f(&mut native);
     let _ = native.flush();
@@ -626,8 +624,8 @@ fn write_message(
                 }
             }
             if let Some(colors_prop) = opts.get(global, b"colors")? {
-                if colors_prop.is_boolean() {
-                    print_options.enable_colors = colors_prop.to_boolean();
+                if let Some(colors) = colors_prop.get_boolean() {
+                    print_options.enable_colors = colors;
                 }
             }
         }
@@ -2420,9 +2418,9 @@ pub mod formatter {
                                     // will coerce the argument to a string first.
                                     // As an optimization, we can check if the
                                     // argument is a number and skip such coercion.
-                                    if next_value.is_int32() {
+                                    if let Some(int) = next_value.get_int32() {
                                         // Already an int, parseInt will parse to itself.
-                                        break 'brk i64::from(next_value.as_int32());
+                                        break 'brk i64::from(int);
                                     }
 
                                     'double_convert: {
@@ -2489,8 +2487,7 @@ pub mod formatter {
                                 // 2. Otherwise, let converted be the result of
                                 //    Call(%parseFloat%, undefined, [current]).
                                 let converted: f64 = 'brk: {
-                                    if next_value.is_int32() {
-                                        let int = next_value.as_int32();
+                                    if let Some(int) = next_value.get_int32() {
                                         writer.add_for_new_line(if i != 0 {
                                             bun_core::fmt::digit_count(int)
                                         } else {
@@ -2500,8 +2497,8 @@ pub mod formatter {
                                         i += 1;
                                         continue 'outer;
                                     }
-                                    if next_value.is_number() {
-                                        break 'brk next_value.as_number();
+                                    if let Some(number) = next_value.get_number() {
+                                        break 'brk number;
                                     }
                                     if next_value.is_symbol() {
                                         break 'brk f64::NAN;
@@ -3344,16 +3341,9 @@ pub mod formatter {
                 Tag::Boolean => self.print_boolean::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::GlobalObject => self.print_global_object::<ENABLE_ANSI_COLORS>(writer_),
                 Tag::Map => self.print_map_like::<ENABLE_ANSI_COLORS, false>(writer_, value),
-                Tag::MapIterator => self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(
-                    writer_,
-                    value,
-                    "MapIterator",
-                ),
-                Tag::SetIterator => self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(
-                    writer_,
-                    value,
-                    "SetIterator",
-                ),
+                Tag::MapIterator | Tag::SetIterator => {
+                    self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(writer_, value, format)
+                }
                 Tag::Set => self.print_set::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::ToJSON => self.print_to_json::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::JSON => self.print_json::<ENABLE_ANSI_COLORS>(writer_, value, js_type),
@@ -4517,11 +4507,9 @@ pub mod formatter {
             // the high tier owns the downcasts. Hook returns `true` when it
             // formatted `value`; otherwise we fall through to the generic
             // object printer below.
-            if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-                let handled = (hooks.console_print_runtime_object)(self, writer_, value, C)?;
-                if handled {
-                    return Ok(());
-                }
+            let hooks = crate::virtual_machine::runtime_hooks();
+            if (hooks.console_print_runtime_object)(self, writer_, value, C)? {
+                return Ok(());
             }
 
             if js_type != jsc::JSType::DOMWrapper {
@@ -4613,8 +4601,9 @@ pub mod formatter {
             &mut self,
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
-            label: &'static str,
+            tag: Tag,
         ) -> JsResult<()> {
+            let label: &'static str = tag.into();
             if self.depth > self.max_depth {
                 return self.print_depth_exceeded_marker::<C>(writer_, label);
             }
@@ -4641,7 +4630,7 @@ pub mod formatter {
                         return Ok(());
                     }
                     // Only the MapIterator case writes a trailing space.
-                    if count > 0 && label == "MapIterator" {
+                    if count > 0 && tag == Tag::MapIterator {
                         let _ = writer_.write_all(b" ");
                     }
                 } else {

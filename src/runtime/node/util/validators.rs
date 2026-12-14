@@ -135,17 +135,12 @@ pub(crate) fn validate_integer(
     name: &str,
     range: RangeInclusive<i64>,
 ) -> JsResult<i64> {
-    if !value.is_number() {
+    let Some(num) = value.get_number() else {
         return Err(global_this.throw_invalid_argument_type_value(name, "number", value));
-    }
+    };
 
     if !value.is_integer() {
-        return Err(throw_range_error_msg(
-            global_this,
-            value.as_number(),
-            name,
-            b"an integer",
-        ));
+        return Err(throw_range_error_msg(global_this, num, name, b"an integer"));
     }
 
     let (min, max) = range.into_inner();
@@ -159,8 +154,6 @@ pub(crate) fn validate_integer(
     );
 
     let (min, max) = (min as f64, max as f64);
-
-    let num = value.as_number();
 
     if num < min || num > max {
         let range = format!(">= {min} && <= {max}");
@@ -182,15 +175,14 @@ pub(crate) fn validate_int32(
     range: RangeInclusive<i32>,
 ) -> JsResult<i32> {
     let (min, max) = range.into_inner();
-    if !value.is_number() {
+    let Some(num) = value.get_number() else {
         return Err(throw_err_invalid_arg_type(
             global_this,
             name,
             "number",
             value,
         ));
-    }
-    let num = value.as_number();
+    };
     // Number.isInteger semantics like Node's validateInt32: -0 and integral doubles
     // outside the int52 range are integers; the range check below rejects out-of-range.
     if !num.is_finite() || num.fract() != 0.0 {
@@ -227,15 +219,14 @@ pub(crate) fn validate_uint32(
     name: impl fmt::Display + Copy,
     greater_than_zero: bool,
 ) -> JsResult<u32> {
-    if !value.is_number() {
+    let Some(num) = value.get_number() else {
         return Err(throw_err_invalid_arg_type(
             global_this,
             name,
             "number",
             value,
         ));
-    }
-    let num = value.as_number();
+    };
     if !num.is_finite() || num.fract() != 0.0 {
         let mut formatter = jsc::ConsoleObject::Formatter::new(global_this);
         return Err(throw_range_error(
@@ -286,15 +277,15 @@ pub(crate) fn validate_boolean(
     value: JSValue,
     name: impl fmt::Display,
 ) -> JsResult<bool> {
-    if !value.is_boolean() {
+    let Some(boolean) = value.get_boolean() else {
         return Err(throw_err_invalid_arg_type(
             global_this,
             name,
             "boolean",
             value,
         ));
-    }
-    Ok(value.as_boolean())
+    };
+    Ok(boolean)
 }
 
 bitflags::bitflags! {

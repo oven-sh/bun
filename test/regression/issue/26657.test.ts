@@ -148,11 +148,9 @@ describe("bun update -i select all with 'A' key", () => {
     }
     expect(installExitCode).toBe(0);
 
-    // Get the installed version
-    const installedPkgJson = JSON.parse(
-      readFileSync(join(String(dir), "node_modules", "no-deps", "package.json"), "utf8"),
-    );
-    const currentVersion = installedPkgJson.version;
+    const installed = () =>
+      JSON.parse(readFileSync(join(String(dir), "node_modules", "no-deps", "package.json"), "utf8")).version;
+    expect(installed()).toBe("1.1.0");
 
     // Now run update --interactive with 'A' to select all
     await using updateProc = Bun.spawn({
@@ -175,20 +173,9 @@ describe("bun update -i select all with 'A' key", () => {
         updateProc.exited,
       ]);
 
-      // If there were packages shown in the list, they should have been processed
-      // The key assertion: we should NOT see "Selected X packages" followed by "No packages selected"
-      const selectedMatch = stdout.match(/Selected (\d+) package/);
-      if (selectedMatch) {
-        const selectedCount = parseInt(selectedMatch[1], 10);
-        if (selectedCount > 0) {
-          // If packages were selected, they should have been processed (check before exitCode)
-          expect(stdout).not.toContain("No packages selected for update");
-          expect(stderr).not.toContain("No packages selected for update");
-        }
-      }
-
-      // The command should succeed without "No packages selected for update" error
-      // (unless there are genuinely no outdated packages, which is a valid state)
+      expect(stdout).toContain("Selected 1 package to update");
+      expect(stdout + stderr).not.toContain("No packages selected for update");
+      expect(installed()).toBe("2.0.0");
       expect(exitCode).toBe(0);
     } catch (err) {
       updateProc.stdin.end();

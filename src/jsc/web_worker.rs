@@ -462,7 +462,7 @@ impl WebWorker {
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         let is_node_worker = plan.options.kind == WorkerKind::Node;
         let own_exec_argv = plan.options.exec_argv.as_deref();
         let has_own_options = plan.has_own_node_options || own_exec_argv.is_some();
@@ -924,7 +924,6 @@ impl WebWorker {
         let options = virtual_machine::Options {
             args: init.transform_options,
             cli_args: Some(init.cli_args),
-            graph: crate::virtual_machine::standalone_module_graph(),
             ..Default::default()
         };
         let dot_slash = OnceCell::new();
@@ -1008,7 +1007,7 @@ impl WebWorker {
         if (self.node_options().is_some() || self.exec_argv().is_some())
             && crate::virtual_machine::standalone_module_graph().is_none()
         {
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            let hooks = runtime_hooks();
             (hooks.gate_builtins_of_worker)(vm);
         }
         vm.load_extra_env();
@@ -1424,7 +1423,7 @@ fn without_options_of_default_file(text: Vec<u8>) -> Option<Vec<u8>> {
         return None;
     }
     // What no Worker takes was added for other programs too.
-    let refusal = (runtime_hooks()?.check_node_worker_options)(Some(own), &[]);
+    let refusal = (runtime_hooks().check_node_worker_options)(Some(own), &[]);
     refusal.is_none().then(|| own.to_vec())
 }
 
@@ -1511,7 +1510,7 @@ fn resolve_entry_point_specifier<'s>(
     // this arm and report "Blob URL is missing".
     const BLOB_SPECIFIER_LEN: usize = b"blob:".len() + crate::uuid::UUID::STRING_LENGTH;
     if str.len() >= BLOB_SPECIFIER_LEN && str.starts_with(b"blob:") {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         if (hooks.has_blob_url)(&str[b"blob:".len()..]) {
             // A text that the program writes out is an entry point of a program compiled ahead of time.
             let entry = crate::compiled_program::program_of_executable().and_then(|program| {

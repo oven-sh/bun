@@ -119,7 +119,7 @@ impl<'a> JsLocal<'a> {
 
     #[inline]
     pub fn as_int32(self) -> Option<i32> {
-        self.0.is_int32().then(|| self.0.as_int32())
+        self.0.get_int32()
     }
 
     #[inline]

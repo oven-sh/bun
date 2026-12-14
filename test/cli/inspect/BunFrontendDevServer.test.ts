@@ -1061,13 +1061,13 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
     const pending = new Map<number, (msg: any) => void>();
     const firstDevServerEvent = Promise.withResolvers<string>();
     const firstHttpServerEvent = Promise.withResolvers<string>();
-    const clientDisconnected = Promise.withResolvers<void>();
+    const clientDisconnected = Promise.withResolvers<string>();
     ws.addEventListener("message", ({ data }) => {
       const msg = JSON.parse(String(data));
       if (msg.id !== undefined) pending.get(msg.id)?.(msg);
       else if (msg.method?.startsWith("BunFrontendDevServer.")) firstDevServerEvent.resolve(msg.method);
       else if (msg.method?.startsWith("HTTPServer.")) firstHttpServerEvent.resolve(msg.method);
-      if (msg.method === "BunFrontendDevServer.clientDisconnected") clientDisconnected.resolve();
+      if (msg.method === "BunFrontendDevServer.clientDisconnected") clientDisconnected.resolve(msg.method);
     });
     const send = (method: string) => {
       const id = nextId++;
@@ -1101,7 +1101,7 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
     };
     // Otherwise it can be the first event of the next session.
     hmr.close();
-    await Promise.race([clientDisconnected.promise, timeout]);
+    expect(await Promise.race([clientDisconnected.promise, timeout])).toBe("BunFrontendDevServer.clientDisconnected");
 
     const closed = Promise.withResolvers<void>();
     ws.addEventListener("close", () => closed.resolve());

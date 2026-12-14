@@ -2064,7 +2064,7 @@ private:
         put(record, variables.size());
         for (auto [offset, key, attributes] : variables) {
             if (key->isSymbol() && !isSymbolOfEveryProcess(vm, static_cast<SymbolImpl&>(*key)))
-                return refuse("The frame of a generator or an async function"_s);
+                return refuse("A scope with a variable that is named by a symbol"_s);
             putKey(record, key);
             put(record, offset);
             put(record, attributes);

@@ -90,10 +90,11 @@ bun_core::declare_scope!(cache, visible);
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
-/// Version 55: An entry has the place of the URL of the source's `sourceMappingURL` comment.
-/// Version 56: ModuleInfo has a fetch kind for `import source`.
-/// Version 57: As `node`, "ffi" is printed as it is written.
-const EXPECTED_VERSION: u32 = 57;
+/// Version 55: After `emitDecoratorMetadata` names an export of a merged namespace, later uses are printed as its property.
+/// Version 56: An entry has the place of the URL of the source's `sourceMappingURL` comment.
+/// Version 57: ModuleInfo has a fetch kind for `import source`.
+/// Version 58: As `node`, "ffi" is printed as it is written.
+const EXPECTED_VERSION: u32 = 58;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -890,7 +891,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
     fn get(
         &mut self,
         source: &Source<'_>,
-        parser_options: &ParserOptions<'_>,
+        parser_options: &ParserOptions<'_, '_>,
         used_jsx: bool,
     ) -> CacheLookup<'_> {
         if !FeatureFlags::RUNTIME_TRANSPILER_CACHE {

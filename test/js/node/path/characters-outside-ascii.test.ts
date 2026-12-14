@@ -1,10 +1,7 @@
-import { serialize } from "bun:jsc";
+import { jscInternals } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
 import { isDebug, isWindows } from "harness";
 import { posix, win32 } from "node:path";
-
-// A string is serialized with one byte or two for each character, as it is held.
-const isWide = (text: string) => serialize(text).byteLength > serialize("x".repeat(text.length)).byteLength;
 
 // The result is 8-bit if the arguments are, and equals that of the same call with an ASCII letter in place of the character.
 test.each([
@@ -15,7 +12,7 @@ test.each([
   let withLetter: string[] = [];
   let withCharacter: string[] = [];
   function check(call: string, answer: string) {
-    if (isWide(answer)) wrong.push(`${call}: ${JSON.stringify(answer)}`);
+    if (jscInternals.isUTF16String(answer)) wrong.push(`${call}: ${JSON.stringify(answer)}`);
     withCharacter.push(answer.replaceAll("é", "x"));
   }
   // All lengths take a minute on a debug build.

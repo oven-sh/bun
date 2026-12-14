@@ -117,8 +117,11 @@ bitflags::bitflags! {
         /// the call returns that export and not the namespace.
         const RETURNS_MODULE_EXPORTS = 1 << 22;
 
+        /// Dev server: a stylesheet failed, and `path` got its path in place of the specifier.
+        const HAS_PATH_OF_FAILED_STYLESHEET = 1 << 23;
+
         /// "import source x from 'path'"
-        const PHASE_SOURCE = 1 << 23;
+        const PHASE_SOURCE = 1 << 24;
     }
 }
 

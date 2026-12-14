@@ -444,7 +444,10 @@ impl Response {
         self.status_code()
     }
 
-    fn get_or_create_headers(&self, global_this: &JSGlobalObject) -> JsResult<&HeadersRef> {
+    pub(crate) fn get_or_create_headers(
+        &self,
+        global_this: &JSGlobalObject,
+    ) -> JsResult<&HeadersRef> {
         if self.get_init_headers().is_none() {
             let headers = HeadersRef::create_empty();
             let result = self

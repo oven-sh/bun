@@ -39,8 +39,7 @@ pub struct HookConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExhaustiveEffectDepsMode {
-    Off,
+pub enum ExhaustiveDepsReportMode {
     All,
     MissingOnly,
     ExtraOnly,
@@ -71,7 +70,7 @@ pub struct EnvironmentConfig {
     pub enable_preserve_existing_memoization_guarantees: bool,
     pub validate_preserve_existing_memoization_guarantees: bool,
     pub validate_exhaustive_memoization_dependencies: bool,
-    pub validate_exhaustive_effect_dependencies: ExhaustiveEffectDepsMode,
+    pub validate_exhaustive_effect_dependencies: Option<ExhaustiveDepsReportMode>,
 
     // TODO: flowTypeProvider — requires JS function callback.
     pub enable_optional_dependencies: bool,
@@ -150,7 +149,7 @@ impl Default for EnvironmentConfig {
             enable_preserve_existing_memoization_guarantees: true,
             validate_preserve_existing_memoization_guarantees: true,
             validate_exhaustive_memoization_dependencies: false,
-            validate_exhaustive_effect_dependencies: ExhaustiveEffectDepsMode::Off,
+            validate_exhaustive_effect_dependencies: None,
             enable_optional_dependencies: true,
             enable_name_anonymous_functions: false,
             validate_hooks_usage: true,

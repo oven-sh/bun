@@ -304,8 +304,8 @@ fn apply_options(img: &mut Image, global: &JSGlobalObject, opt: JSValue) -> JsRe
         return Ok(());
     }
     if let Some(v) = opt.get(global, "maxPixels")? {
-        if v.is_number() {
-            img.max_pixels = coerce_int!(u64, v.as_number(), 0.0, 1e15);
+        if let Some(v) = v.get_number() {
+            img.max_pixels = coerce_int!(u64, v, 0.0, 1e15);
         }
     }
     if let Some(v) = opt.get(global, "autoOrient")? {
@@ -411,19 +411,19 @@ impl Image {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
         let (width, height, opt) = (width.to_js(), height.to_js(), options.to_js());
-        if !width.is_number() {
+        let Some(width) = width.get_number() else {
             return Err(
                 global.throw_invalid_arguments(format_args!("image.resize() expects a width in pixels as its first argument: resize(width, height?, options?)"))
             );
-        }
+        };
         // 0x3FFF² is the max_pixels default; capping each side at 0x3FFFF (≈262k)
         // keeps every downstream u32 product in range without a per-stage check.
         let mut r = Resize {
-            w: coerce_int!(u32, width.as_number(), 1.0, 0x3FFFF as f64),
+            w: coerce_int!(u32, width, 1.0, 0x3FFFF as f64),
             // 0 height = preserve aspect ratio (resolved at execute time once the
             // source dimensions are known).
-            h: if height.is_number() {
-                coerce_int!(u32, height.as_number(), 0.0, 0x3FFFF as f64)
+            h: if let Some(height) = height.get_number() {
+                coerce_int!(u32, height, 0.0, 0x3FFFF as f64)
             } else {
                 0
             },
@@ -452,13 +452,13 @@ impl Image {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
         let degrees = degrees.to_js();
-        if !degrees.is_number() {
+        let Some(degrees) = degrees.get_number() else {
             return Err(global
                 .throw_invalid_arguments(format_args!("rotate(degrees) expects 90, 180 or 270")));
-        }
+        };
         // coerce_int for the same NaN/Inf/huge-finite reasons as everywhere else;
         // ±1e15 is plenty of headroom for "any multiple of 90 a user might pass".
-        let raw: i64 = coerce_int!(i64, degrees.as_number(), -1e15, 1e15);
+        let raw: i64 = coerce_int!(i64, degrees, -1e15, 1e15);
         let Ok(deg @ (0 | 90 | 180 | 270)) = u16::try_from(raw.rem_euclid(360)) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "rotate: only multiples of 90 are supported"
@@ -491,8 +491,7 @@ impl Image {
             // Clamp finite + bounded so Infinity doesn't reach ModulateImpl as
             // f32 +Inf (0×Inf = NaN → static_cast<u8>(NaN) is UB).
             if let Some(v) = options.get(global, "brightness")? {
-                if v.is_number() {
-                    let x = v.as_number();
+                if let Some(x) = v.get_number() {
                     m.brightness = if x.is_finite() {
                         x.clamp(0.0, 1e4) as f32
                     } else {
@@ -501,8 +500,7 @@ impl Image {
                 }
             }
             if let Some(v) = options.get(global, "saturation")? {
-                if v.is_number() {
-                    let x = v.as_number();
+                if let Some(x) = v.get_number() {
                     m.saturation = if x.is_finite() {
                         x.clamp(0.0, 1e4) as f32
                     } else {
@@ -536,24 +534,24 @@ impl Image {
         enc.max_bytes = None;
         if options.is_object() {
             if let Some(q) = options.get(global, "quality")? {
-                if q.is_number() {
-                    enc.quality = coerce_int!(u8, q.as_number(), 1.0, 100.0);
+                if let Some(q) = q.get_number() {
+                    enc.quality = coerce_int!(u8, q, 1.0, 100.0);
                 }
             }
             if let Some(l) = options.get(global, "lossless")? {
                 enc.lossless = l.to_boolean();
             }
             if let Some(c) = options.get(global, "compressionLevel")? {
-                if c.is_number() {
-                    enc.compression_level = coerce_int!(i8, c.as_number(), 0.0, 9.0);
+                if let Some(c) = c.get_number() {
+                    enc.compression_level = coerce_int!(i8, c, 0.0, 9.0);
                 }
             }
             if let Some(p) = options.get(global, "palette")? {
                 enc.palette = p.to_boolean();
             }
             if let Some(c) = options.get(global, "colors")? {
-                if c.is_number() {
-                    enc.colors = coerce_int!(u16, c.as_number(), 2.0, 256.0);
+                if let Some(c) = c.get_number() {
+                    enc.colors = coerce_int!(u16, c, 2.0, 256.0);
                 }
             }
             if let Some(d) = options.get(global, "dither")? {
@@ -565,12 +563,12 @@ impl Image {
             if fmt == codecs::Format::Jpeg
                 && let Some(m) = options.get(global, "maxBytes")?
             {
-                if !(m.is_number() && m.as_number() >= 0.0) {
+                let Some(m) = m.get_number().filter(|&m| m >= 0.0) else {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "jpeg(): options.maxBytes must be a number >= 0"
                     )));
-                }
-                enc.max_bytes = Some(coerce_int!(u64, m.as_number(), 0.0, 1e15));
+                };
+                enc.max_bytes = Some(coerce_int!(u64, m, 0.0, 1e15));
             }
         }
         self.update_pipeline(|p| p.output = Some(enc));
@@ -1700,7 +1698,7 @@ impl PipelineTask {
                         promise.settle(global, JSValue::create_buffer(global, out))?
                     }
                     Deliver::Blob => {
-                        let blob = Blob::init(out, global);
+                        let blob = Blob::init(out);
                         blob.content_type
                             .set(crate::webcore::blob::BlobContentType::Static(
                                 format.mime().as_bytes(),

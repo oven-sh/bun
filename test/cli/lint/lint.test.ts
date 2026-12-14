@@ -10,6 +10,7 @@ import {
   isMusl,
   isWindows,
   normalizeBunSnapshot,
+  reservePids,
   runCommandMaxRSS,
   tempDir,
   withoutAsanQuarantine,
@@ -13853,6 +13854,7 @@ foo(b)
         const pid = Number(readFileSync(file, "utf8"));
         try {
           expect(isRunning(pid)).toBe(true);
+          reservePids(pid);
           proc.kill("SIGKILL");
           await proc.exited;
           expect(await until(() => !isRunning(pid))).toBe(true);

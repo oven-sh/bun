@@ -60,6 +60,8 @@
 
 namespace Bun::StartupSnapshot {
 
+static constexpr unsigned frameSlotsOfCompletedGenerator = 0;
+
 // After the first failure every read answers zero or null, and whoever gets null stops.
 class Reader {
     WTF_FORBID_HEAP_ALLOCATION;
@@ -1009,12 +1011,12 @@ private:
         case Record::Promise:
             return *m_newPromises.add(JSPromise::create(vm, globalObject->promiseStructure())).iterator;
         case Record::CompletedGenerator: {
-            auto* generator = JSGenerator::create(vm, globalObject->generatorStructure());
+            auto* generator = JSGenerator::create(vm, globalObject->generatorStructure(), frameSlotsOfCompletedGenerator);
             generator->setState(static_cast<int32_t>(JSGenerator::State::Completed));
             return generator;
         }
         case Record::CompletedAsyncGenerator: {
-            auto* generator = JSAsyncGenerator::create(vm, globalObject->asyncGeneratorStructure());
+            auto* generator = JSAsyncGenerator::create(vm, globalObject->asyncGeneratorStructure(), frameSlotsOfCompletedGenerator);
             generator->setState(static_cast<int32_t>(JSAsyncGenerator::AsyncGeneratorState::Completed));
             return generator;
         }

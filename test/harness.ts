@@ -257,6 +257,22 @@ export function nodeExeAtLeast(version: string): string | null {
   }
 }
 
+let openProcess: ((access: number, inherit: number, pid: number) => bigint) | undefined;
+
+/**
+ * For processes that are running now, and that the test signals or asks for after they may have ended. Windows gives the
+ * pid to another process as soon as no handle to the old one is open. This opens one, for the life of this process.
+ */
+export function reservePids(...pids: number[]) {
+  if (!isWindows) return;
+  openProcess ??= require("bun:ffi").dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "i64" },
+  }).symbols.OpenProcess;
+  for (const pid of pids) {
+    if (!openProcess!(0x100000 /* SYNCHRONIZE */, 0, pid)) throw new Error(`Process ${pid} is gone`);
+  }
+}
+
 let abiMatchingNode: Promise<string> | undefined;
 
 /**
@@ -1524,9 +1540,27 @@ export function toBeWorkspaceLink(actual: any, expectedLinkPath: string) {
   return { pass, message };
 }
 
+function listFDs(): string[] {
+  if (isMacOS) return fs.readdirSync("/dev/fd");
+  // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+  const open = new Set(
+    fs.readdirSync("/proc/self/fd").filter(fd => {
+      try {
+        return !fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith("/sys/");
+      } catch {
+        return false;
+      }
+    }),
+  );
+  // That of the listing itself, so that getMaxFD() sees the gaps fill up.
+  let lowestFree = 0;
+  while (open.has(String(lowestFree))) lowestFree++;
+  return [...open, String(lowestFree)];
+}
+
 export function getFDCount(): number {
   if (isMacOS || isLinux) {
-    return fs.readdirSync(isMacOS ? "/dev/fd" : "/proc/self/fd").length;
+    return listFDs().length;
   }
 
   const maxFD = openSync("/dev/null", "r");
@@ -1538,7 +1572,7 @@ export function getMaxFD(): number {
   if (isMacOS || isLinux) {
     let max = -1;
     // https://github.com/python/cpython/commit/e21a7a976a7e3368dc1eba0895e15c47cb06c810
-    for (let entry of fs.readdirSync(isMacOS ? "/dev/fd" : "/proc/self/fd")) {
+    for (let entry of listFDs()) {
       const fd = parseInt(entry.trim(), 10);
       if (Number.isSafeInteger(fd) && fd >= 0) {
         max = Math.max(max, fd);
@@ -2333,10 +2367,12 @@ export function waitForFileToExist(path: string, interval_ms: number) {
 /** Linux only. `state` is the third field of `/proc/<pid>/task/<tid>/stat`: "T" is stopped, "Z" is a zombie. */
 export async function untilEveryThreadIs(state: string, pid: number) {
   const states = () =>
-    fs.readdirSync(`/proc/${pid}/task`).map(tid => {
+    fs.readdirSync(`/proc/${pid}/task`).map((tid, _, listed) => {
       try {
         const stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
-        return stat[stat.lastIndexOf(")") + 2];
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        // The listing ends early at a thread that goes away meanwhile.
+        return Number(fields[17]) === listed.length ? fields[0] : "?";
       } catch {
         return "X";
       }

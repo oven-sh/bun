@@ -198,12 +198,12 @@ impl ReadableStream {
         global_this: &JSGlobalObject,
     ) -> Option<webcore::blob::Any> {
         let mut blob = match self.tag_if_unstarted()?.source().get() {
-            Source::Blob(blobby) => blobby.to_any_blob(global_this)?,
+            Source::Blob(blobby) => blobby.to_any_blob()?,
             Source::File(blobby) => {
                 let webcore::file_reader::Lazy::Blob(store) = blobby.lazy.get() else {
                     return None;
                 };
-                let blob = Blob::init_with_store(store.clone(), global_this);
+                let blob = Blob::init_with_store(store.clone());
                 // The window `from_blob_copy_ref` moved onto the reader.
                 if let Some(offset) = blobby.start_offset {
                     blob.offset.set(offset as webcore::blob::SizeType);
@@ -222,7 +222,7 @@ impl ReadableStream {
             }
             // Closed before anything read from it: the same store-less empty Blob `new Blob([])` gives.
             Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
-                webcore::blob::Any::Blob(Blob::init_empty(global_this))
+                webcore::blob::Any::Blob(Blob::default())
             }
             Source::JavaScript => return None,
         };
@@ -525,7 +525,7 @@ impl ReadableStream {
         bytes: impl Into<Vec<u8>>,
         recommended_chunk_size: webcore::blob::SizeType,
     ) -> JsResult<JSValue> {
-        let blob = Blob::init(bytes.into(), cx.global());
+        let blob = Blob::init(bytes.into());
         Self::from_blob_copy_ref(cx, &blob, recommended_chunk_size)
     }
 
@@ -627,7 +627,7 @@ impl ReadableStream {
                     cx.vm().event_loop_ptr(),
                 )),
                 buffered: bun_jsc::JsCell::new(bytes),
-                read_error: bun_jsc::JsCell::new(Some(err)),
+                read_error: Cell::new(Some(err)),
                 // The reader never starts: a sink attached later ends with the error.
                 done: Cell::new(true),
                 ..Default::default()
@@ -1012,8 +1012,7 @@ impl<C: SourceContext> NewSource<C> {
         }
         self.cancelled.set(true);
         C::on_cancel(self);
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     fn is_reader_live(&self) -> bool {

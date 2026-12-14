@@ -1279,11 +1279,11 @@ impl Expect {
 
         // Parse and validate the custom matcher result, which should conform to: { pass: boolean, message?: () => string }
         let is_valid = 'valid: {
-            if result.is_object() {
+            if let Some(object) = result.get_object() {
                 if let Some(pass_value) = result.get(global_this, "pass")? {
                     pass = pass_value.to_boolean();
 
-                    if let Some(message_value) = result.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
+                    if let Some(message_value) = object.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
                         if !message_value.is_string() && !message_value.is_callable() {
                             break 'valid false;
                         }
@@ -2017,6 +2017,26 @@ impl ExpectMatcherContext {
 
 const NO_VISUAL_DIFFERENCE: &[u8] = b"Compared values have no visual difference.";
 
+/// What `getType` in @jest/get-type returns.
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+enum JestType {
+    Undefined,
+    Null,
+    Array,
+    Boolean,
+    Function,
+    Number,
+    String,
+    BigInt,
+    Symbol,
+    RegExp,
+    Map,
+    Set,
+    Date,
+    Object,
+}
+
 #[derive(Clone, Copy)]
 enum HintColor {
     Dim,
@@ -2181,34 +2201,33 @@ impl ExpectMatcherUtils {
         Self::color_text(cx.global(), texts, HintColor::Received)
     }
 
-    /// Mirrors `getType` in @jest/get-type.
     #[optimize(size)]
-    fn type_name(value: JSValue) -> &'static str {
+    fn jest_type(value: JSValue) -> JestType {
         if value.is_undefined() {
-            "undefined"
+            JestType::Undefined
         } else if value.is_null() {
-            "null"
+            JestType::Null
         } else if value.is_array() {
-            "array"
+            JestType::Array
         } else if value.is_boolean() {
-            "boolean"
+            JestType::Boolean
         } else if value.is_callable() {
-            "function"
+            JestType::Function
         } else if value.is_number() {
-            "number"
+            JestType::Number
         } else if value.is_string_literal() {
-            "string"
+            JestType::String
         } else if value.is_big_int() {
-            "bigint"
+            JestType::BigInt
         } else if value.is_symbol() {
-            "symbol"
+            JestType::Symbol
         } else {
             match value.js_type() {
-                bun_jsc::JSType::RegExpObject => "regexp",
-                bun_jsc::JSType::Map => "map",
-                bun_jsc::JSType::Set => "set",
-                bun_jsc::JSType::JSDate => "date",
-                _ => "object",
+                bun_jsc::JSType::RegExpObject => JestType::RegExp,
+                bun_jsc::JSType::Map => JestType::Map,
+                bun_jsc::JSType::Set => JestType::Set,
+                bun_jsc::JSType::JSDate => JestType::Date,
+                _ => JestType::Object,
             }
         }
     }
@@ -2230,7 +2249,7 @@ impl ExpectMatcherUtils {
         let text = if value.is_undefined_or_null() {
             format!("{name} has value: {printed}")
         } else {
-            format!("{name} has type:  {}\n{name} has value: {printed}", Self::type_name(value))
+            format!("{name} has type:  {}\n{name} has value: {printed}", <&str>::from(Self::jest_type(value)))
         };
         bun_string_jsc::create_utf8_for_js(global_this, text.as_bytes())
     }
@@ -2254,17 +2273,17 @@ impl ExpectMatcherUtils {
         if Expect::is_asymmetric_matcher(expected) {
             return Ok(JSValue::NULL);
         }
-        let (expected_type, received_type) = (Self::type_name(expected), Self::type_name(received));
+        let (expected_type, received_type) = (Self::jest_type(expected), Self::jest_type(received));
         if expected_type != received_type {
             out.extend_from_slice(b"  Comparing two different types of values. Expected ");
-            HintColor::Expected.paint(&mut out, expected_type.as_bytes());
+            HintColor::Expected.paint(&mut out, <&str>::from(expected_type).as_bytes());
             out.extend_from_slice(b" but received ");
-            HintColor::Received.paint(&mut out, received_type.as_bytes());
+            HintColor::Received.paint(&mut out, <&str>::from(received_type).as_bytes());
             out.push(b'.');
             return bun_string_jsc::create_utf8_for_js(global_this, &out);
         }
 
-        if expected_type != "string" {
+        if expected_type != JestType::String {
             return Self::diff_text(global_this, &DiffFormatter::new(global_this, received, expected, false)?);
         }
         let (expected, received) = (expected.to_bun_string(global_this)?, received.to_bun_string(global_this)?);

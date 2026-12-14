@@ -352,11 +352,7 @@ pub(crate) fn resolve_worker_url<'a>(
     Ok(url)
 }
 
-pub(crate) fn script_of_url(
-    cx: &mut bun_jsc::bindgen::JsScope<'_>,
-    url: &[u8],
-    allows_blob_without_type: bool,
-) -> Option<BunString> {
+pub(crate) fn script_of_url(url: &[u8], allows_blob_without_type: bool) -> Option<BunString> {
     use crate::webcore::BlobExt as _;
     let decode = |bytes: &[u8]| BunString::clone_utf8(strings::without_utf8_bom(bytes));
     let Some(blob_id) = url.strip_prefix(b"blob:") else {
@@ -366,7 +362,7 @@ pub(crate) fn script_of_url(
     };
     let end = strings::index_of_char_usize(blob_id, b'#').unwrap_or(blob_id.len());
     crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
-        .resolve_and_dupe(&blob_id[..end], cx.global())
+        .resolve_and_dupe(&blob_id[..end])
         .filter(|blob| !blob.needs_to_read_file() && !blob.is_s3())
         .filter(|blob| match blob.content_type() {
             b"" => allows_blob_without_type,

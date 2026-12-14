@@ -2313,8 +2313,8 @@ impl<'a> Serializer<'_, 'a> {
                     self.out.untagged_string(self.world.heap(), &string);
                 }
             }
-            _ if value.to_js().is_number() => {
-                let bits = value.to_js().as_number().to_bits();
+            _ if let Some(number) = value.to_js().get_number() => {
+                let bits = number.to_bits();
                 self.out.writer.tagged_u64(tag::NUMBER_OBJECT, bits);
             }
             _ if value.to_js().as_boolean() => self.out.writer.u8(tag::TRUE_OBJECT),

@@ -2609,30 +2609,26 @@ it.concurrent.skipIf(isWindows)(
         Bun.gc(true);
       }
 
-      // Count live mimalloc pages across the size bins of small blocks. Each leaked
-      // TCPSocket struct is ~300-400 bytes; 8k of them fill ~25 pages
-      // (release). Unlike RSS this is the allocator's own bookkeeping, so
-      // it's independent of OS page reclamation.
+      // Live mimalloc pages by size of block. Unlike RSS this is the allocator's own
+      // bookkeeping, so it's independent of OS page reclamation.
       // JSC takes the 16 KB blocks of its heap from mimalloc too. They come and go
       // about 20 pages at a time, in any round, so they don't count.
-      function pageCount() {
-        return heapStats().mimalloc.page_bins.reduce((a, b) => (b.block_size < 16384 ? a + b.current : a), 0);
+      function pageCounts() {
+        return heapStats().mimalloc.page_bins.map(bin => (bin.block_size < 16384 ? bin.current : 0));
       }
 
       // Warm up with the SAME workload as the measured run: on builds where
       // JSC shares mimalloc, its heap keeps growing until the first full-size
       // batch, so equal batches make the delta isolate the per-run leak.
       await run(${iterations});
-      const before = pageCount();
+      const before = pageCounts();
       await run(${iterations});
-      const after = pageCount();
-      console.log(JSON.stringify({ before, after, delta: after - before }));
+      console.log(JSON.stringify(pageCounts().map((after, bin) => after - before[bin])));
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
       env: {
         ...bunEnv,
-        BUN_GARBAGE_COLLECTOR_LEVEL: "0",
         ...(isASAN && {
           BUN_DESTRUCT_VM_ON_EXIT: "1",
           ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
@@ -2645,9 +2641,8 @@ it.concurrent.skipIf(isWindows)(
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     // LeakSanitizer reports to stderr.
     expect(stderr).toBe("");
-    const { before, after, delta } = JSON.parse(stdout.trim().split("\n").pop()!);
-    // Without the balancing deref: +31 to +39 pages (release, x64). With it: -3 to +7.
-    expect(delta, `mimalloc page count: ${before} -> ${after}`).toBeLessThan(20);
+    // The leaked structs are of one size: 31 pages (release, x64). A thread that starts adds a page to many sizes, 4 at most.
+    expect(Math.max(...JSON.parse(stdout))).toBeLessThan(12);
     expect(exitCode).toBe(0);
   },
   60_000,

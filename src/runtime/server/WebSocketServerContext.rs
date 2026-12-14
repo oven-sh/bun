@@ -217,8 +217,8 @@ fn deflate_option(
     let Some(value) = per_message_deflate.get_truthy(global_object, key)? else {
         return Ok(None);
     };
-    if value.is_boolean() {
-        return Ok(Some(if value.to_boolean() { shared } else { 0 }));
+    if let Some(enabled) = value.get_boolean() {
+        return Ok(Some(if enabled { shared } else { 0 }));
     }
     if value.is_string() {
         let name = value.to_js_string_view(global_object)?;
@@ -340,40 +340,40 @@ pub(crate) fn on_create(
 
     if let Some(value) = object.get(global_object, "closeOnBackpressureLimit")? {
         if !value.is_undefined_or_null() {
-            if !value.is_boolean() {
+            let Some(value) = value.get_boolean() else {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "websocket expects closeOnBackpressureLimit to be a boolean"
                 )));
-            }
+            };
 
-            server.close_on_backpressure_limit = value.to_boolean();
+            server.close_on_backpressure_limit = value;
         }
     }
 
     if let Some(value) = object.get(global_object, "sendPings")? {
         if !value.is_undefined_or_null() {
-            if !value.is_boolean() {
+            let Some(value) = value.get_boolean() else {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "websocket expects sendPings to be a boolean"
                 )));
-            }
+            };
 
-            server.send_pings_automatically = value.to_boolean();
+            server.send_pings_automatically = value;
         }
     }
 
     if let Some(value) = object.get(global_object, "publishToSelf")? {
         if !value.is_undefined_or_null() {
-            if !value.is_boolean() {
+            let Some(value) = value.get_boolean() else {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "websocket expects publishToSelf to be a boolean"
                 )));
-            }
+            };
 
             server
                 .handler
                 .flags
-                .set(HandlerFlags::PUBLISH_TO_SELF, value.to_boolean());
+                .set(HandlerFlags::PUBLISH_TO_SELF, value);
         }
     }
 

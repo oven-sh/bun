@@ -893,11 +893,9 @@ impl AsyncPrefixExpression {
     /// branch with no hashing.
     #[inline]
     pub(crate) fn find(ident: &[u8]) -> AsyncPrefixExpression {
-        if ident.len() != 5 {
+        let Ok(arr) = <&[u8; 5]>::try_from(ident) else {
             return AsyncPrefixExpression::None;
-        }
-        // `try_into().unwrap()` folds away — len just checked.
-        let arr: &[u8; 5] = ident.try_into().unwrap();
+        };
         match arr {
             b"async" => AsyncPrefixExpression::IsAsync,
             b"await" => AsyncPrefixExpression::IsAwait,
@@ -1690,8 +1688,8 @@ impl Default for DeferredArrowArgErrors {
 
 pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1711,8 +1709,8 @@ pub fn new_lazy_export_ast<'bump>(
 
 pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1727,8 +1725,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
         runtime_api_call,
         symbols,
     );
-    let result = match result {
-        Ok(r) => r,
+    let mut ast = match result {
+        Ok(ast) => ast,
         Err(err) => {
             if temp_log.errors.get() == 0 {
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
@@ -1739,14 +1737,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
     };
 
     temp_log.append_to(log_to_copy_into);
-    match result {
-        crate::Result::Ast(mut ast) => {
-            ast.has_lazy_export = true;
-            Ok(Some(*ast))
-        }
-        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("lazy_export_ast returns Result::Ast"),
-    }
+    ast.has_lazy_export = true;
+    Ok(Some(*ast))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

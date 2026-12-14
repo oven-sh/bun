@@ -1,6 +1,6 @@
 //! Node's `internalBinding('quic').Session` analog (node/src/quic/session.{h,cc}).
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
 use std::collections::VecDeque;
@@ -11,9 +11,11 @@ use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
+    StrongOptional,
 };
 
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr, StreamKind};
+use bun_ptr::{OptionCellExt as _, VecCellExt as _};
 use bun_uws::TlsRole;
 
 use super::callbacks;
@@ -326,7 +328,7 @@ pub(crate) struct QuicSession {
     pub(super) mini_conn: lsquic::HandleCell<lsquic::MiniConn>,
     /// The owning endpoint (raw pointer; the JS-side Strong keeps it alive).
     endpoint: Cell<*mut QuicEndpoint>,
-    endpoint_js: JsCell<Option<Strong>>,
+    endpoint_js: StrongOptional,
     /// `None` for a version negotiation probe, which never handshakes.
     engine: Option<Rc<Engine>>,
     local_addr: Cell<PathAddr>,
@@ -335,17 +337,17 @@ pub(crate) struct QuicSession {
     state: Cell<*mut SessionState>,
     stats: Cell<*mut u64>,
     events: JsCell<Vec<SessionEvent>>,
-    origin_buf: JsCell<Vec<u8>>,
+    origin_buf: Cell<Vec<u8>>,
     deferred_aborts: JsCell<Vec<DeferredAbort>>,
     write_marker: Cell<u64>,
     /// A graceful close requested while a dispatch was on the stack: applied
     /// on the next depth-0 pass so its GOAWAY/CONNECTION_CLOSE does not share
     /// a flight with data written by the same dispatch (node's close lands an
     /// RTT after the data because its stream close is ack-gated).
-    pending_graceful: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
+    pending_graceful: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
     pub(super) verneg: Cell<Option<(u32, u32)>>,
-    peer_close: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
-    self_close: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
+    peer_close: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
+    self_close: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
     datagram_drop_newest: Cell<bool>,
     qlog_enabled: Cell<bool>,
     qlog_fin_sent: Cell<bool>,
@@ -355,7 +357,7 @@ pub(crate) struct QuicSession {
     ticket_delivered: Cell<bool>,
     pending_tickets: JsCell<VecDeque<(u64, Vec<u8>)>>,
     close_after_streams: Cell<bool>,
-    final_conn_status: JsCell<Option<(c_int, Vec<u8>, Option<u64>)>>,
+    final_conn_status: Cell<Option<(c_int, Vec<u8>, Option<u64>)>>,
     pending_local_bidi: JsCell<VecDeque<super::stream::Key>>,
     pending_local_uni: JsCell<VecDeque<super::stream::Key>>,
     streams: JsCell<Vec<(super::stream::Key, *mut super::stream::QuicStream)>>,
@@ -367,14 +369,14 @@ pub(crate) struct QuicSession {
     announced: Cell<bool>,
     /// The server name and the protocol that a server session took from the ClientHello.
     client_hello: JsCell<Option<(Option<Vec<u8>>, Vec<u8>)>>,
-    deferred_close: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
+    deferred_close: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
     handshake_pending_ok: Cell<bool>,
     reject_unverified_peer: Cell<bool>,
     peer_cert_rejected: Cell<bool>,
-    hsk_snapshot: JsCell<Option<HskSnapshot>>,
+    hsk_snapshot: OnceCell<HskSnapshot>,
     close_reported: Cell<bool>,
     destroyed: Cell<bool>,
-    application_options_js: JsCell<Option<Strong>>,
+    application_options_js: StrongOptional,
     pub(crate) this_value: JsCell<JsRef>,
     global: Cell<*const JSGlobalObject>,
 }
@@ -390,20 +392,20 @@ impl QuicSession {
             conn: lsquic::HandleCell::empty(),
             mini_conn: lsquic::HandleCell::empty(),
             endpoint: Cell::new(null_mut()),
-            endpoint_js: JsCell::new(None),
+            endpoint_js: StrongOptional::empty(),
             engine,
             local_addr: Cell::new(PathAddr::default()),
             remote_addr: Cell::new(PathAddr::default()),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             events: JsCell::new(Vec::new()),
-            origin_buf: JsCell::new(Vec::new()),
+            origin_buf: Cell::new(Vec::new()),
             deferred_aborts: JsCell::new(Vec::new()),
             write_marker: Cell::new(0),
-            pending_graceful: JsCell::new(None),
+            pending_graceful: Cell::new(None),
             verneg: Cell::new(None),
-            peer_close: JsCell::new(None),
-            self_close: JsCell::new(None),
+            peer_close: Cell::new(None),
+            self_close: Cell::new(None),
             datagram_drop_newest: Cell::new(false),
             qlog_enabled: Cell::new(false),
             qlog_fin_sent: Cell::new(false),
@@ -412,7 +414,7 @@ impl QuicSession {
             ticket_delivered: Cell::new(false),
             pending_tickets: JsCell::new(VecDeque::new()),
             close_after_streams: Cell::new(false),
-            final_conn_status: JsCell::new(None),
+            final_conn_status: Cell::new(None),
             pending_local_bidi: JsCell::new(VecDeque::new()),
             pending_local_uni: JsCell::new(VecDeque::new()),
             streams: JsCell::new(Vec::new()),
@@ -422,14 +424,14 @@ impl QuicSession {
             close_when_bound: Cell::new(false),
             announced: Cell::new(false),
             client_hello: JsCell::new(None),
-            deferred_close: JsCell::new(None),
+            deferred_close: Cell::new(None),
             handshake_pending_ok: Cell::new(false),
             reject_unverified_peer: Cell::new(true),
             peer_cert_rejected: Cell::new(false),
-            hsk_snapshot: JsCell::new(None),
+            hsk_snapshot: OnceCell::new(),
             close_reported: Cell::new(false),
             destroyed: Cell::new(false),
-            application_options_js: JsCell::new(None),
+            application_options_js: StrongOptional::empty(),
             this_value: JsCell::new(JsRef::empty()),
             global: Cell::new(core::ptr::from_ref(global)),
         }
@@ -499,8 +501,7 @@ impl QuicSession {
         )]
         this.stats.set(stats_ptr.cast::<u64>());
         this.endpoint.set(core::ptr::from_ref(endpoint).cast_mut());
-        this.endpoint_js
-            .set(Some(Strong::create(endpoint_handle, global)));
+        this.endpoint_js.set(global, endpoint_handle);
         this_value.set_js_ref_strong(global);
         this.write_stat(IDX_STATS_SESSION_CREATED_AT, now_ns());
         let _ = this.vtable;
@@ -549,7 +550,7 @@ impl QuicSession {
         if self.close_when_bound.get() {
             // Carry the user's {type, code, reason} through rather than
             // sending a bare close.
-            if let Some((kind, code, reason)) = self.pending_graceful.with_mut(Option::take) {
+            if let Some((kind, code, reason)) = self.pending_graceful.take() {
                 self.apply_graceful_close(kind, code, reason);
             }
         }
@@ -615,8 +616,7 @@ impl QuicSession {
             .get(global, "application")?
             .filter(|v| v.is_object())
         {
-            self.application_options_js
-                .set(Some(Strong::create(app, global)));
+            self.application_options_js.set(global, app);
         }
         Ok(())
     }
@@ -1256,8 +1256,7 @@ impl QuicSession {
                     JSValue::js_boolean(enable_connect_protocol),
                 );
                 put("enableDatagrams", JSValue::js_boolean(enable_datagrams));
-                self.application_options_js
-                    .set(Some(Strong::create(options, global)));
+                self.application_options_js.set(global, options);
                 if self.has_listener(LISTENER_FLAG_APPLICATION) {
                     callbacks::call(global, "onSessionApplication", self.handle(), &[options]);
                 }
@@ -1402,7 +1401,6 @@ impl QuicSession {
                     || self
                         .hsk_snapshot
                         .get()
-                        .as_ref()
                         .is_some_and(|s| s.peer_cert_der.is_some())
             } else {
                 true
@@ -1415,7 +1413,6 @@ impl QuicSession {
         let max_datagram_size = self
             .hsk_snapshot
             .get()
-            .as_ref()
             .filter(|_| ok)
             .and_then(|s| s.peer_transport_params.as_ref())
             .map_or(0, datagram_budget);
@@ -1433,25 +1430,21 @@ impl QuicSession {
         // non-zero `handshakeCompletedAt`. Node stamps them only on success.
         self.write_stat(IDX_STATS_SESSION_HANDSHAKE_COMPLETED_AT, now_ns());
         self.write_stat(IDX_STATS_SESSION_HANDSHAKE_CONFIRMED_AT, now_ns());
-        let (snap_sni, snap_cipher, alpn_bytes, snap_validation, early_data, have_peer_cert) = {
-            let s = self.hsk_snapshot.get();
-            match s.as_ref() {
+        let (snap_sni, snap_cipher, alpn_bytes, snap_validation, early_data, have_peer_cert) =
+            match self.hsk_snapshot.get() {
                 Some(s) => (
-                    s.sni.clone(),
-                    s.cipher.clone(),
-                    s.alpn.clone(),
+                    s.sni.as_deref(),
+                    s.cipher.as_deref(),
+                    s.alpn.as_deref(),
                     s.validation,
                     s.early_data,
                     s.peer_cert_der.is_some(),
                 ),
                 None => (None, None, None, None, tls::EarlyData::NotAttempted, false),
-            }
-        };
-        let sni = opt_bytes_to_js(global, snap_sni.as_deref());
-        let cipher = opt_bytes_to_js(global, snap_cipher.as_deref());
-        let alpn = alpn_bytes
-            .map(|b| bun_string_jsc::create_utf8_for_js(global, &b).or_report())
-            .unwrap_or(JSValue::UNDEFINED);
+            };
+        let sni = opt_bytes_to_js(global, snap_sni);
+        let cipher = opt_bytes_to_js(global, snap_cipher);
+        let alpn = opt_bytes_to_js(global, alpn_bytes);
         let cipher_version = bun_core::String::static_("TLSv1.3")
             .to_js(global)
             .or_report();
@@ -1509,13 +1502,11 @@ impl QuicSession {
         // Matching Node: the server session exists and then closes with a
         // certificate_required transport error.
         if !cert_ok && !self.destroyed.get() && self.conn.get().is_some() {
-            self.self_close.with_mut(|s| {
-                *s = Some((
-                    ErrorKind::Transport,
-                    CRYPTO_ERROR_CERTIFICATE_REQUIRED,
-                    b"peer did not provide a certificate".to_vec(),
-                ));
-            });
+            self.self_close.set(Some((
+                ErrorKind::Transport,
+                CRYPTO_ERROR_CERTIFICATE_REQUIRED,
+                b"peer did not provide a certificate".to_vec(),
+            )));
             if let Some(c) = self.conn() {
                 c.abort_error(
                     ErrorKind::Transport,
@@ -1533,7 +1524,6 @@ impl QuicSession {
             && self
                 .hsk_snapshot
                 .get()
-                .as_ref()
                 .is_some_and(|s| s.validation.is_some())
     }
 
@@ -1548,19 +1538,18 @@ impl QuicSession {
         let ephemeral = ssl.and_then(tls::ephemeral_key_info);
         let early_data = ssl.map_or(tls::EarlyData::NotAttempted, tls::early_data_info);
         let peer_transport_params = conn.peer_transport_params();
-        self.hsk_snapshot.with_mut(|s| {
-            *s = Some(HskSnapshot {
-                sni,
-                cipher,
-                alpn,
-                validation,
-                peer_cert_der,
-                local_cert_der,
-                ephemeral,
-                early_data,
-                peer_transport_params,
-            });
+        let set = self.hsk_snapshot.set(HskSnapshot {
+            sni,
+            cipher,
+            alpn,
+            validation,
+            peer_cert_der,
+            local_cert_der,
+            ephemeral,
+            early_data,
+            peer_transport_params,
         });
+        debug_assert!(set.is_ok());
     }
 
     /// Deliver one qlog chunk (RFC 7464 JSON-SEQ records) via
@@ -1593,10 +1582,7 @@ impl QuicSession {
         // Take the close reason before emit_qlog: that runs onSessionQlog,
         // which is user JS and drains microtasks, so a destroy() from inside
         // it would swap the reason this close reports.
-        let taken = self
-            .peer_close
-            .with_mut(Option::take)
-            .or_else(|| self.self_close.with_mut(Option::take));
+        let taken = self.peer_close.take().or_else(|| self.self_close.take());
         if self.qlog_enabled.get() {
             let t = now_ns() / 1_000_000;
             let chunk = format!(
@@ -1609,7 +1595,7 @@ impl QuicSession {
             Some((ErrorKind::Application, code, reason)) => (1, code, Some(reason)),
             None => match self
                 .final_conn_status
-                .with_mut(Option::take)
+                .take()
                 .or_else(|| self.conn().map(|c| c.status()))
             {
                 Some(status) => map_conn_status(status, self.handshake_reported.get()),
@@ -1676,8 +1662,8 @@ impl QuicSession {
             // what makes the pointer it snapshotted safe to skip.
             unsafe { (*ep).unregister_session(core::ptr::from_ref(self).cast_mut()) };
         }
-        self.endpoint_js.set(None);
-        self.application_options_js.set(None);
+        self.endpoint_js.clear();
+        self.application_options_js.clear();
         self.this_value.with_mut(|r| r.downgrade());
     }
 
@@ -1707,9 +1693,7 @@ impl QuicSession {
                 .map(|v| bun_core::String::from_js(v, global).map(|s| s.to_owned_slice()))
                 .transpose()?
                 .unwrap_or_default();
-            self.self_close.with_mut(|s| {
-                *s = Some((kind, code, reason.clone()));
-            });
+            self.self_close.set(Some((kind, code, reason.clone())));
         }
         reason.push(0);
         Ok((kind, code, reason))
@@ -1723,11 +1707,9 @@ impl QuicSession {
                 c.going_away();
             }
             self.close_after_streams.set(true);
-            self.deferred_close
-                .with_mut(|d| *d = Some((kind, code, reason)));
+            self.deferred_close.set(Some((kind, code, reason)));
         } else if self.any_stream_undelivered() {
-            self.deferred_close
-                .with_mut(|d| *d = Some((kind, code, reason)));
+            self.deferred_close.set(Some((kind, code, reason)));
         } else {
             self.apply_close(kind, code, &reason);
         }
@@ -1742,7 +1724,7 @@ impl QuicSession {
         if self.conn.get().is_none() {
             return false;
         }
-        if let Some((kind, code, reason)) = self.pending_graceful.with_mut(Option::take) {
+        if let Some((kind, code, reason)) = self.pending_graceful.take() {
             self.apply_graceful_close(kind, code, reason);
             return true;
         }
@@ -1782,7 +1764,7 @@ impl QuicSession {
     }
 
     pub(super) fn maybe_finish_deferred_close(&self) {
-        if self.deferred_close.get().is_none() || self.destroyed.get() {
+        if self.deferred_close.is_none() || self.destroyed.get() {
             return;
         }
         if self.any_stream_undelivered() {
@@ -1791,7 +1773,7 @@ impl QuicSession {
         if self.close_after_streams.get() && self.has_opened_stream() {
             return;
         }
-        if let Some((kind, code, reason)) = self.deferred_close.with_mut(Option::take) {
+        if let Some((kind, code, reason)) = self.deferred_close.take() {
             self.apply_close(kind, code, &reason);
             self.schedule_process();
         }
@@ -1811,8 +1793,7 @@ impl QuicSession {
             self.with_state(|s| s.graceful_close = 1);
             if self.conn.get().is_none() {
                 if self.is_server() && !self.close_reported.get() {
-                    self.pending_graceful
-                        .with_mut(|p| *p = Some((kind, code, reason)));
+                    self.pending_graceful.set(Some((kind, code, reason)));
                     self.close_when_bound.set(true);
                 } else {
                     self.report_close(global);
@@ -1820,8 +1801,7 @@ impl QuicSession {
             } else {
                 let scope_held = self.endpoint_ref().is_some_and(|ep| ep.scope_held());
                 if scope_held {
-                    self.pending_graceful
-                        .with_mut(|p| *p = Some((kind, code, reason)));
+                    self.pending_graceful.set(Some((kind, code, reason)));
                 } else {
                     self.apply_graceful_close(kind, code, reason);
                 }
@@ -1885,7 +1865,7 @@ impl QuicSession {
         }
         let direction = direction.to_js();
         let body = body.to_js();
-        let unidirectional = direction.is_number() && direction.as_number() == 1.0;
+        let unidirectional = direction.get_number() == Some(1.0);
         let (qs, handle) = self.create_stream(global, this_value.to_js())?;
         let key = qs.key;
         if unidirectional {
@@ -2018,10 +1998,9 @@ impl QuicSession {
         if let Some(der) = self
             .hsk_snapshot
             .get()
-            .as_ref()
-            .and_then(|s| s.local_cert_der.clone())
+            .and_then(|s| s.local_cert_der.as_deref())
         {
-            return ArrayBuffer::create_buffer(global, &der);
+            return ArrayBuffer::create_buffer(global, der);
         }
         Ok(JSValue::UNDEFINED)
     }
@@ -2034,10 +2013,9 @@ impl QuicSession {
         if let Some(der) = self
             .hsk_snapshot
             .get()
-            .as_ref()
-            .and_then(|s| s.peer_cert_der.clone())
+            .and_then(|s| s.peer_cert_der.as_deref())
         {
-            return ArrayBuffer::create_buffer(global, &der);
+            return ArrayBuffer::create_buffer(global, der);
         }
         Ok(JSValue::UNDEFINED)
     }
@@ -2052,7 +2030,7 @@ impl QuicSession {
         if self.with_state(|s| s.handshake_completed) == 0 {
             return None;
         }
-        let snapshot = self.hsk_snapshot.get().as_ref()?;
+        let snapshot = self.hsk_snapshot.get()?;
         Some(f(snapshot.sni.as_deref(), snapshot.alpn.as_deref()))
     }
     pub(crate) fn get_servername(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -2075,7 +2053,7 @@ impl QuicSession {
         let ssl = self.conn().and_then(lsquic::Conn::ssl);
         let Some((kind, name, bits)) = ssl
             .and_then(tls::ephemeral_key_info)
-            .or_else(|| self.hsk_snapshot.get().as_ref().and_then(|s| s.ephemeral))
+            .or_else(|| self.hsk_snapshot.get().and_then(|s| s.ephemeral))
         else {
             return Ok(JSValue::UNDEFINED);
         };
@@ -2103,7 +2081,7 @@ impl QuicSession {
         self.application_options_object(cx.global())
     }
     fn application_options_object(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        if let Some(stored) = self.application_options_js.get().as_ref().map(Strong::get) {
+        if let Some(stored) = self.application_options_js.get() {
             if !stored.is_empty_or_undefined_or_null() {
                 return Ok(stored);
             }
@@ -2119,8 +2097,7 @@ impl QuicSession {
         obj.put(global, b"qpackBlockedStreams", big(0)?);
         obj.put(global, b"enableConnectProtocol", JSValue::js_boolean(false));
         obj.put(global, b"enableDatagrams", JSValue::js_boolean(true));
-        self.application_options_js
-            .set(Some(Strong::create(obj, global)));
+        self.application_options_js.set(global, obj);
         Ok(obj)
     }
     /// Build the `{__proto__: null, ...BigInt fields, disableActiveMigration}`
@@ -2217,7 +2194,6 @@ impl QuicSession {
         match self
             .hsk_snapshot
             .get()
-            .as_ref()
             .and_then(|s| s.peer_transport_params.as_ref())
         {
             Some(tp) => Self::transport_params_to_js(global, tp),
@@ -2296,13 +2272,11 @@ impl QuicSession {
         self.note_handshake_ok(conn);
         if self.peer_verification_refused() {
             self.peer_cert_rejected.set(true);
-            self.self_close.with_mut(|s| {
-                *s = Some((
-                    ErrorKind::Transport,
-                    CRYPTO_ERROR_BAD_CERTIFICATE,
-                    b"peer certificate verification failed".to_vec(),
-                ));
-            });
+            self.self_close.set(Some((
+                ErrorKind::Transport,
+                CRYPTO_ERROR_BAD_CERTIFICATE,
+                b"peer certificate verification failed".to_vec(),
+            )));
             conn.abort_error(
                 ErrorKind::Transport,
                 CRYPTO_ERROR_BAD_CERTIFICATE,
@@ -2468,12 +2442,11 @@ impl QuicSession {
 
     pub(super) extern "C" fn on_origin(&self, chunk: FfiSlice<'_>, fin: c_int) {
         let bytes = chunk.as_slice();
-        self.origin_buf.with_mut(|b| {
-            let room = MAX_ORIGIN_BYTES.saturating_sub(b.len());
-            b.extend_from_slice(&bytes[..bytes.len().min(room)]);
-        });
+        let room = MAX_ORIGIN_BYTES.saturating_sub(self.origin_buf.len());
+        self.origin_buf
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
         if fin != 0 {
-            let payload = self.origin_buf.with_mut(core::mem::take);
+            let payload = self.origin_buf.take();
             self.push_event(SessionEvent::Origin(payload));
         }
     }

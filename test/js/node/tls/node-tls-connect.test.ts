@@ -837,38 +837,32 @@ for (const { name, connect } of tests) {
       10_000,
     ); // 10 seconds because uWS sometimes is not that precise with timeouts
 
-    itNetwork("should be able to transfer data", done => {
-      const socket = connect(
-        {
-          port: 443,
-          host: "bun.com",
-          servername: "bun.com",
-        },
-        () => {
-          let data = "";
-          socket.on("data", chunk => {
-            data += chunk.toString();
-          });
-          socket.on("end", () => {
-            if (data.indexOf("HTTP/1.1 200 OK") !== -1) {
-              done();
-            } else {
-              done(new Error(`missing expected HTTP response, got: ${data.slice(0, 200)}`));
-            }
-          });
-          socket.write("GET / HTTP/1.1\r\n");
-          socket.write("Host: bun.com\r\n");
-          socket.write("User-Agent: Bun/1.0\r\n");
-          socket.write("Accept: */*\r\n");
-          socket.write("Accept-Encoding: identity\r\n");
-          socket.write("Connection: close\r\n");
-          socket.write("\r\n");
-        },
-      );
-      socket.on("error", err => {
-        socket.end();
-        done(err);
+    it("should be able to transfer data", async () => {
+      const body = Buffer.alloc(256 * 1024, "0123456789abcdef!").toString();
+      await using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: COMMON_CERT,
+        fetch: () => new Response(body),
       });
+      const socket = connect({ port: server.port!, host: "127.0.0.1", servername: "localhost", ca: COMMON_CERT.cert });
+      try {
+        await once(socket, "secureConnect");
+        let data = "";
+        socket.on("data", chunk => (data += chunk));
+        socket.write("GET / HTTP/1.1\r\n");
+        socket.write("Host: localhost\r\n");
+        socket.write("User-Agent: Bun/1.0\r\n");
+        socket.write("Accept: */*\r\n");
+        socket.write("Accept-Encoding: identity\r\n");
+        socket.write("Connection: close\r\n");
+        socket.write("\r\n");
+        await once(socket, "end");
+        expect(data).toStartWith("HTTP/1.1 200 OK\r\n");
+        expect(data.endsWith("\r\n\r\n" + body)).toBe(true);
+      } finally {
+        socket.destroy();
+      }
     });
   });
 }
@@ -6516,6 +6510,8 @@ describe("tls.connect() attaches onConnectEnd to 'end' exactly once", () => {
         port: portOf(server),
         rejectUnauthorized: false,
         autoSelectFamily: true,
+        // The refusal ends the first attempt, however late it is.
+        autoSelectFamilyAttemptTimeout: 2 ** 31 - 1,
         lookup: lookupIPv6LoopbackFirst,
       } as tls.ConnectionOptions);
       try {

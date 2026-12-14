@@ -63,7 +63,6 @@ export const resolveWorkerURL = b.fn({
 export const scriptOfURL = b.fn({
   args: { url: b.string.utf8, allowsBlobWithoutType: b.bool },
   returns: b.string.optional,
-  capability: "js",
 });
 
 export const normalizeEncoding = b.fn({

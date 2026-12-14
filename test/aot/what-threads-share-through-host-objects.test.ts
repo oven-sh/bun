@@ -1,6 +1,6 @@
 // Ways from one thread to another through host objects. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import { analyze, expectAsListed, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -181,10 +181,10 @@ test.concurrent.each([
 });
 
 test.concurrent("a thread that may print an instance does not read the statics of its class", async () => {
-  const result = await analyze(`class Job { static cache = new Map(); run() {} }
+  const program = `class Job { static cache = new Map(); run() {} }
     const thread = new Thread(() => { if (Date.now() < 0) throw new Error("failed", { cause: new Job() }); });
     Job.cache.set(0, 0);
     thread.join();
-    console.log(Job.cache.size === 1);`);
-  expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+    console.log(Job.cache.size === 1);`;
+  await expectAsListed("the statics of a printed instance", program);
 });

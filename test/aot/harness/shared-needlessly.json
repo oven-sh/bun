@@ -222,6 +222,23 @@
       "aot: sharing: a thread may run untracked code"
     ]
   },
+  "apart: timers and ticks": {
+    "needless": [
+      "function note(list, done) { done(list.push({})); }",
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "await new Promise(done => setTimeout(note, 1, own, done));",
+      "await new Promise(done => process.nextTick(note, own, done));",
+      "await new Promise(done => { const timer = setInterval(() => (clearInterval(timer), note(own, done)), 1); });",
+      "return (await sleep(1, own)).length === 3;",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:13:21",
+      "aot: sharing: a thread may run untracked code at main.mjs:13:33"
+    ]
+  },
   "fetch": {
     "needless": [
       "const later = (callback, value) => void fetch(\"data:,a\").then(response => response.text()).then(() => callback(value));",
@@ -311,7 +328,11 @@
     ]
   },
   "promises, timers and generators inside a thread": {
-    "needless": ["list.push(+error.message);", "console.log((await thread.asyncJoin()).join() === \"0,1,2,3,4\");"],
+    "needless": [
+      "await Promise.reject(new RangeError(\"4\"));",
+      "list.push(+error.message);",
+      "console.log((await thread.asyncJoin()).join() === \"0,1,2,3,4\");"
+    ],
     "untracked": [
       "aot: sharing: a thread may run untracked code at main.mjs:16:21",
       "aot: sharing: a thread may run untracked code at main.mjs:16:22",
@@ -320,12 +341,17 @@
   },
   "reads that fill caches, by many threads at once": {
     "needless": [
+      "class Point {",
+      "#hidden = [1];",
+      "constructor(x) { this.x = x; this.y = x + 0.5; }",
+      "get sum() { return this.x + this.y + this.#hidden[0]; }",
       "ints.push(i);",
       "doubles.push(i / 2);",
       "holes[3] = n;",
       "return { ints, doubles, holes, byName, byNumber, byText, byObject, key, set: new Set(ints), empty: new Map(), emptySet: new Set(), weak: new WeakMap([[key, n]]),",
       "literal: [1, 2, 3], tree: { list: [{ a: 1 }], b: \"b\" }, parsed: JSON.parse('{\"p\":[1,{\"q\":2}]}'), date: new Date(n * 1e9), bytes: new Uint8Array(ints), add: x => x + n };",
       "for (let i = 0; i < list.length; i++) sum += list[i] * 1.5;",
+      "let sum = scale(it.ints) + scale(it.doubles) + scale(it.literal) + it.add(1) + it.key.sum + Point.origin.x;",
       "for (const set of [it.set, it.emptySet]) for (const value of set.union(set)) sum += value + set.has(value) + Array.from(set).length;",
       "sum += list.slice().push({}) + [...list].push(0.5) + list.concat(list).length + list.toSorted().indexOf(2) + list.join().length + list.map(x => x).length + (Math.max(...list) || 0);",
       "for (const name in object) sum += name.length + Object.hasOwn(object, name);",
@@ -336,10 +362,19 @@
       "console.log(threads.every(thread => thread.join() === expected) && !expected.includes(\"NaN\"));"
     ],
     "untracked": [
-      "aot: sharing: a thread may run untracked code at main.mjs:39:18",
-      "aot: sharing: a thread may run untracked code at main.mjs:39:23",
-      "aot: sharing: a thread may run untracked code at main.mjs:39:46"
+      "aot: sharing: a thread may run untracked code at main.mjs:31:91",
+      "aot: sharing: a thread may run untracked code at main.mjs:31:101",
+      "aot: sharing: a thread may run untracked code at main.mjs:31:107"
     ]
+  },
+  "the statics of a printed instance": {
+    "needless": [
+      "class Job { static cache = new Map(); run() {} }",
+      "const thread = new Thread(() => { if (Date.now() < 0) throw new Error(\"failed\", { cause: new Job() }); });",
+      "Job.cache.set(0, 0);",
+      "console.log(Job.cache.size === 1);"
+    ],
+    "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:1:7"]
   },
   "typed arrays, dictionaries and the host": {
     "needless": [
@@ -359,6 +394,7 @@
     "needless": [
       "for (const text of words) for (const word of text.split(/ /)) counts.set(word, (counts.get(word) ?? 0) + 1);",
       "return [...counts].sort((a, b) => b[1] - a[1]);",
+      "const lists = await Promise.all(threads.map(thread => thread.asyncJoin()));",
       "console.log(lists.every(list => list.shift()[1] === 100));"
     ],
     "untracked": [

@@ -635,6 +635,33 @@ const cases = {
     }
   },
 
+  async "events.once() and on() leave no listener of a signal if another thread emits"() {
+    const events = require("node:events");
+    const { signal } = new AbortController();
+    const countListeners = () => events.getEventListeners(signal, "abort").length;
+    const wait = async () => {
+      const emitter = new events();
+      const emit = (...args) => new Thread(() => void emitter.emit(...args)).join();
+      const leaves = async count => {
+        for (let i = 0; i < 1000 && countListeners() !== count; i++) await new Promise(setImmediate);
+        assert.strictEqual(countListeners(), count);
+      };
+      const first = events.once(emitter, "event", { signal });
+      const second = events.once(emitter, "event", { signal });
+      const iterator = events.on(emitter, "event", { close: ["close"], signal });
+      assert.strictEqual(countListeners(), 3);
+      emit("event", 1);
+      assert.deepStrictEqual(await Promise.all([first, second]), [[1], [1]]);
+      await leaves(1);
+      emit("close");
+      assert.deepStrictEqual((await iterator.next()).value, [1]);
+      assert.strictEqual((await iterator.next()).done, true);
+      await leaves(0);
+    };
+    await wait();
+    await new Thread(wait).asyncJoin();
+  },
+
   // Each runs code of the program while a listener is added or removed, here code that wants a Lock whose holder uses another emitter.
   async "the code that an emitter's listeners run can wait for a thread that uses another emitter"() {
     const EventEmitter = require("node:events");

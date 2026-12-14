@@ -1,5 +1,12 @@
 // The steps of node:events that have to be atomic where threads share an emitter. emit() needs no lock: a list of listeners is replaced, never changed.
-const { lock, unlock, exclusively, currentThread } = require("internal/threads");
+const {
+  lock,
+  unlock,
+  exclusively,
+  currentThread,
+  markAsOfThisThread,
+  leavesCallToItsThread,
+} = require("internal/threads");
 const { FixedQueue } = require("internal/fixed_queue");
 
 // Every emitter has the same lock, so no code of the program may run under it: that can wait for a thread that wants the lock.
@@ -235,7 +242,9 @@ class Wait {
   isOver = false;
   #removeFromSignal: (() => void) | undefined;
 
+  /** Only the thread that waits can remove its "abort" listener. */
   didListenToSignal(remove: () => void): void {
+    markAsOfThisThread(remove);
     const isOver = exclusively(() => {
       this.#removeFromSignal = remove;
       return this.isOver;
@@ -252,7 +261,7 @@ class Wait {
       this.isOver = true;
       return this.#removeFromSignal;
     });
-    remove?.();
+    if (remove !== undefined && !leavesCallToItsThread(remove)) remove();
   }
 }
 

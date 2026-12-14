@@ -555,7 +555,22 @@ A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()`
 
 That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created.
 
-A thread closes its connections when it ends. A `node:net` socket or a download that is waiting for a slow reader doesn't keep its thread alive, and neither does a promise that another thread will settle. So if the reader waits for only such a promise, the thread ends and the read fails, with `ECONNRESET` or an `AbortError`. Wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()` instead, which keep the thread alive. An idle socket that is unref'd emits `"close"` without `"end"`, so a `for await` over it throws.
+A thread closes its connections when it ends. A `node:net` socket or a download that is waiting for a slow reader doesn't keep its thread alive, and neither does a promise that another thread will settle. So if the reader waits for only such a promise, the thread ends and the read fails, with `ECONNRESET` or an `AbortError`. That happens even while the thread's own `async` function is awaiting the transfer.
+
+To avoid it, have the reader wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
+
+```ts
+await new Thread(async () => {
+  using keepAlive = setInterval(() => {}, 60_000);
+  const { body } = await fetch(url);
+  // The main thread settles the promise that save() returns.
+  await body.pipeTo(new WritableStream({ write: chunk => save(chunk) }));
+}).asyncJoin();
+```
+
+The thread that settles the promise must then wait with `asyncJoin()`. If it calls `join()`, neither can continue.
+
+An idle socket that is unref'd emits `"close"` without `"end"`, so a `for await` over it throws.
 
 A timer that a `"close"` listener starts while its thread is ending never fires. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done.
 

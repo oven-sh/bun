@@ -884,6 +884,41 @@ const cases = {
     });
   },
 
+  async "a destroyed ZIP archive closes its sources while another thread makes entries"() {
+    process.removeAllListeners("warning");
+    const { ZipEntry, createZipArchive } = require("node:zlib");
+    const { Readable } = require("node:stream");
+    const make = () => ZipEntry.createSymlink("link", "target");
+    const destroy = entries => new Promise(resolve => createZipArchive(entries()).on("close", resolve).destroy());
+
+    const sources = Array.from({ length: 24 }, () => new Readable({ read() {} }));
+    await destroy(function* () {
+      for (const entry of sources.map((source, i) => ZipEntry.createStream("file" + i, source))) {
+        new Thread(make).join();
+        yield entry;
+      }
+    });
+    assert.strictEqual(sources.filter(source => !source.destroyed).length, 0);
+
+    // It gives up on an iterator without an end, whichever thread makes the entries.
+    for (const next of [make, () => new Thread(make).join()]) {
+      let taken = 0;
+      await destroy(function* () {
+        while (taken++ < 100) yield next();
+      });
+      assert.strictEqual(taken, 16);
+    }
+
+    let left = 24;
+    await destroy(function* () {
+      for (const entry of new Thread(() => Array.from({ length: 24 }, make)).join()) {
+        left--;
+        yield entry;
+      }
+    });
+    assert.strictEqual(left, 0);
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

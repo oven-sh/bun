@@ -101,6 +101,35 @@ let hasWarned = false;
 /** Without those that a `ZipBuffer` or a `ZipFile` holds on to. */
 let entriesMade = 0;
 
+// With threads, in place of `entriesMade`.
+type Maker = { entriesMade: number };
+const origins: WeakMap<WeakKey, { maker: Maker; serial: number }> = USES_THREADS
+  ? new (require("internal/primordials").SafeWeakMap)()
+  : undefined!;
+let lastSerial = 0;
+
+function newMaker(): Maker {
+  return { entriesMade: 0 };
+}
+
+function currentMaker() {
+  return require("internal/threads").ofThread(newMaker);
+}
+
+function nextSerial() {
+  return require("internal/threads").exclusively(() => ++lastSerial);
+}
+
+function noteOrigin(entry: ZipEntry) {
+  origins.set(entry, { maker: currentMaker(), serial: nextSerial() });
+  return entry;
+}
+
+function wasMadeElsewhereAfter(serial: number, entry: ZipEntry) {
+  const origin = origins.get(entry);
+  return origin !== undefined && origin.serial > serial && origin.maker !== currentMaker();
+}
+
 function noop() {}
 
 function warn() {
@@ -655,6 +684,10 @@ class ZipEntry {
       const member = createMember(filename, comment, isSymlink, mode, modified);
       const entry = new ZipEntry(kToken, member, StringPrototypeToWellFormed.$call(filename), null, null);
       entry.#modified = modified;
+      if (USES_THREADS) {
+        currentMaker().entriesMade++;
+        return noteOrigin(entry);
+      }
       entriesMade++;
       return entry;
     };
@@ -717,8 +750,9 @@ function* readEntries(buffer: Binary) {
   const index = readIndex(archive);
   index.check();
   const names = index.names();
-  for (let i = 0; i < names.length; i++, entriesMade++) {
-    yield new ZipEntry(kToken, index.member(i)!, names[i], archive, null);
+  for (let i = 0; i < names.length; i++, USES_THREADS ? currentMaker().entriesMade++ : entriesMade++) {
+    if (USES_THREADS) yield noteOrigin(new ZipEntry(kToken, index.member(i)!, names[i], archive, null));
+    else yield new ZipEntry(kToken, index.member(i)!, names[i], archive, null);
   }
 }
 
@@ -770,6 +804,30 @@ class Queue {
     if (!$isCallable(this.#entries?.[SymbolIterator])) return;
     // An iterator that makes its entries as it goes, or repeats them, need not have an end.
     const seen = new Set<unknown>();
+    if (USES_THREADS) {
+      let serial = nextSerial();
+      for (let needless = 0; needless < kMaxNeedlessEntries;) {
+        const maker = currentMaker();
+        const before = maker.entriesMade;
+        const next = this.next() as IteratorResult<unknown>;
+        if (next.done) return;
+        const entry = next.value;
+        if (
+          maker.entriesMade !== before ||
+          !isEntry(entry) ||
+          seen.$has(entry) ||
+          wasMadeElsewhereAfter(serial, entry)
+        ) {
+          needless++;
+          // A batch counts once.
+          serial = nextSerial();
+        }
+        seen.$add(entry);
+        yield entry;
+      }
+      this.#iterator!.return?.();
+      return;
+    }
     for (let needless = 0; needless < kMaxNeedlessEntries;) {
       const before = entriesMade;
       const next = this.next() as IteratorResult<unknown>;

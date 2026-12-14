@@ -134,9 +134,12 @@ impl VirtualMachine {
     /// Before resolving or transpiling.
     #[inline]
     pub fn take_loader_settings(&self) {
-        if let Some(group) = self.js_thread_group()
-            && group.loader.version.load(Ordering::Acquire) != self.loader_settings_version.get()
-        {
+        let Some(group) = self.js_thread_group() else {
+            return;
+        };
+        // Auto-install and macros use the proxy variables.
+        self.take_realm_settings();
+        if group.loader.version.load(Ordering::Acquire) != self.loader_settings_version.get() {
             group.loader.copy_to(self);
         }
     }

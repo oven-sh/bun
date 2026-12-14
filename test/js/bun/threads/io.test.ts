@@ -85,6 +85,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       "TLS defaults": ["refused refused", "trusted trusted", "refused refused", "trusted trusted", "refused refused"],
       "proxy variables": ["direct direct", "proxied proxied", "direct direct"],
       "settings that a joined thread has changed": "proxied",
+      "children get the proxy variables that another thread has changed": ["a", "none", "b"],
       "TLS over a duplex of another thread": "ConcurrentAccessError",
       "CSRF secret": perThread(() => true),
       "Postgres": [3, 3, 3, 3, 3],
@@ -224,5 +225,44 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       stderr: "",
       exitCode: 0,
     });
+  });
+});
+
+test.concurrent.each(
+  Object.entries({
+    "a Worker": `await new Promise((onmessage, onerror) => Object.assign(new Worker("./worker.js"), { onmessage, onerror })).then(it => it.data)`,
+    "a ShadowRealm": `new ShadowRealm().evaluate("process.env.HTTP_PROXY")`,
+    "Bun.build()": `await (await Bun.build({ entrypoints: ["./worker.js"], env: "inline" })).outputs[0].text()`,
+    "auto-install": `require("from-registry")`,
+  }),
+)("%s gets the proxy variables that a joined thread has changed", async (_, expression) => {
+  const serve = (fetch: (request: Request) => Response) => Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
+  using registry = serve(() => new Response(null, { status: 404 }));
+  const manifest = { name: "from-registry", version: "1.0.0", dist: { tarball: `${registry.url}package.tgz` } };
+  using proxy = serve(({ url }) =>
+    url.endsWith(".tgz")
+      ? new Response(tarball)
+      : Response.json({ name: manifest.name, "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": manifest } }),
+  );
+  const files = {
+    "package/package.json": JSON.stringify(manifest),
+    "package/index.js": `module.exports = "${proxy.url}";`,
+  };
+  const tarball: Uint8Array<ArrayBuffer> = Bun.gzipSync(await new Bun.Archive(files).bytes());
+  using dir = tempDir("threads-proxy", {
+    "worker.js": `postMessage(process.env.HTTP_PROXY);`,
+    "index.js": `new Thread(() => (process.env.HTTP_PROXY = "${proxy.url}")).join(); console.log(${expression});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "--install=fallback", "index.js"],
+    env: { ...env, BUN_CONFIG_REGISTRY: registry.url.href, BUN_INSTALL_CACHE_DIR: join(String(dir), "cache") },
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: expect.stringContaining(proxy.url.href),
+    stderr: "",
+    exitCode: 0,
   });
 });

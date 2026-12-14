@@ -461,6 +461,54 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     }
   });
 
+  test.skipIf(!isLinux)("--isolate loses no heir on a carrier that goes idle while it terminates others", async () => {
+    const carriers = 128;
+    const header = `${prelude}
+      import { test } from "bun:test";
+      const leaveChild = onExit => new Thread(() => {
+        const child = Bun.spawn(["sleep", "100"], { stdio: ["ignore", "ignore", "ignore"], onExit });
+        child.unref();
+        return child.pid;
+      }).asyncJoin();`;
+    using dir = tempDir("threads-isolated-spared", {
+      "a.test.js": `${header}
+        // The termination goes through these carriers first.
+        for (let step = 1; step < ${carriers}; step++) {
+          new Thread(() => (go(step), Atomics.wait({ never: 0 }, "never", 0)));
+          until(step);
+        }
+        test("ends with one heir behind another", async () => {
+          // Some heirs are still to start when the termination does. No result depends on that.
+          function onExit() {
+            go(${carriers});
+            for (const end = performance.now() + 0.2; performance.now() < end; );
+          }
+          const pids = [];
+          for (let i = 0; i < 8; i++) pids.push(await leaveChild(onExit));
+          // Keeps the last carrier until they have been reaped.
+          new Thread(() => {
+            for (const pid of pids) process.kill(pid);
+            for (const pid of pids) try { for (;;) process.kill(pid, 0); } catch {}
+          });
+          until(${carriers});
+        });`,
+      "b.test.js": `${header}
+        test("hears of its own child", async () => {
+          process.kill(await leaveChild(() => go(1)));
+          await poll(() => state.step);
+          expect(state.step).toBe(1);
+        });`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    const env = {
+      BUN_JSC_jsThreadCarriers: String(carriers),
+      BUN_JSC_jsThreadTimeSlice: "1000000000",
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+    };
+    expect(await run(cmd, env)).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
+  });
+
   test.skipIf(isWindows)("--isolate keeps an heir from calling into a file that has finished", async () => {
     const header = `${prelude}
       import { test } from "bun:test";

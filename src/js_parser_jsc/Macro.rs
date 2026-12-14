@@ -49,7 +49,6 @@ fn call_macro(
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
-    last_argument: Option<&[u8]>,
 ) -> crate::Result<Expr> {
     if bun_jsc::compiled_program::compiled_program()
         .is_some_and(|program| !bun_jsc::compiled_program::admits_unknown_javascript(program))
@@ -159,6 +158,7 @@ fn call_macro(
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
+    let last_argument = host.macro_last_argument;
     match Invocation::post_and_wait(thread, input_specifier, function_name, args, last_argument) {
         Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
@@ -181,7 +181,6 @@ fn __bun_call_macro(
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
-    last_argument: Option<&[u8]>,
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
     bun_removable_features::call_removable_or!(
@@ -205,7 +204,6 @@ fn __bun_call_macro(
         import_range,
         caller,
         function_name,
-        last_argument,
     )
     .map_err(|e| {
         // visit_expr only prints a fallback "This macro threw an exception" when

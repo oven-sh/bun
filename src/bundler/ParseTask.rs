@@ -2029,9 +2029,10 @@ pub mod parse_worker {
             task.known_target
         };
         let (transpiler, main_resolver) = this.transpiler_and_main_resolver(transpiler_target);
-        let mut host = ParserHost::new(transpiler, transpiler.log());
         // Globs use the resolver of `task.known_target`.
-        host.glob_resolver = main_resolver.filter(|_| task.known_target != transpiler_target);
+        let glob_resolver = main_resolver.filter(|_| task.known_target != transpiler_target);
+        let mut host = ParserHost::new(transpiler, transpiler.log());
+        host.glob_resolver = glob_resolver;
         let topts = host.options;
         // SAFETY: the AST borrows names from both tables. The worker owns them and does not
         // mutate them until the bundle ends.

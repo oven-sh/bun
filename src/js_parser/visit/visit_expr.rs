@@ -748,7 +748,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     record.range,
                     caller,
                     name,
-                    self.options.macro_last_argument,
                 );
             }
         };

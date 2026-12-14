@@ -141,8 +141,6 @@ pub struct Options<'a, 'log> {
     pub code_splitting: bool,
     pub package_version: &'a [u8],
 
-    /// A structured clone, for every macro call.
-    pub macro_last_argument: Option<&'log [u8]>,
     pub macro_remap: Option<&'a MacroRemap>,
 
     pub warn_about_unbundled_modules: bool,
@@ -192,8 +190,7 @@ impl Options<'_, '_> {
     ///
     /// Intentionally NOT carried over (lazy-export / `lazy_export_ast` does
     /// not consult them):
-    /// - `macro_last_argument`, `macro_remap` — macro evaluation runs only on the full
-    ///   parse path.
+    /// - `macro_remap` — macro evaluation runs only on the full parse path.
     /// - `features.replace_exports` — visit-pass-only; the lazy stub has no
     ///   user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
@@ -256,7 +253,6 @@ impl Options<'_, '_> {
             bundle: self.bundle,
             code_splitting: self.code_splitting,
             package_version: self.package_version,
-            macro_last_argument: None,
             macro_remap: None,
             warn_about_unbundled_modules: self.warn_about_unbundled_modules,
             allow_unresolved: self.allow_unresolved,
@@ -336,7 +332,6 @@ impl Options<'_, '_> {
             bundle: false,
             code_splitting: false,
             package_version: b"",
-            macro_last_argument: None,
             macro_remap: None,
             warn_about_unbundled_modules: true,
             allow_unresolved: &options::AllowUnresolved::DEFAULT,
@@ -370,7 +365,6 @@ pub trait Host {
         import_range: bun_ast::Range,
         caller: Expr,
         function_name: &[u8],
-        last_argument: Option<&[u8]>,
     ) -> Result<Expr, Error>;
 
     /// (absolute directory, glob relative to it)

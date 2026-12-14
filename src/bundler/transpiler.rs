@@ -33,6 +33,8 @@ pub struct ParserHost<'host, 'a> {
     env: *const dot_env::Loader,
     /// Also for the caller of `new`, whose transpiler stays borrowed.
     pub options: &'host options::BundleOptions<'a>,
+    /// A structured clone, for every macro call.
+    pub macro_last_argument: Option<&'host [u8]>,
 }
 
 impl<'host, 'a> ParserHost<'host, 'a> {
@@ -43,6 +45,7 @@ impl<'host, 'a> ParserHost<'host, 'a> {
             resolver_log,
             env: transpiler.env,
             options: &transpiler.options,
+            macro_last_argument: None,
         }
     }
 
@@ -64,7 +67,6 @@ bun_core::declare_linked! {
         import_range: bun_ast::Range,
         caller: bun_ast::Expr,
         function_name: &[u8],
-        last_argument: Option<&[u8]>,
     ) -> Result<bun_ast::Expr, js_ast::Error>;
 }
 
@@ -79,7 +81,6 @@ impl js_ast::Host for ParserHost<'_, '_> {
         import_range: bun_ast::Range,
         caller: bun_ast::Expr,
         function_name: &[u8],
-        last_argument: Option<&[u8]>,
     ) -> Result<bun_ast::Expr, js_ast::Error> {
         __bun_call_macro(
             self,
@@ -91,7 +92,6 @@ impl js_ast::Host for ParserHost<'_, '_> {
             import_range,
             caller,
             function_name,
-            last_argument,
         )
     }
 
@@ -1178,7 +1178,6 @@ impl<'a> Transpiler<'a> {
                     bundle: false,
                     code_splitting: false,
                     package_version: b"",
-                    macro_last_argument: this_parse.macro_last_argument,
                     macro_remap: None,
                     warn_about_unbundled_modules: !target.is_bun(),
                     allow_unresolved: &p_opts::AllowUnresolved::DEFAULT,
@@ -1272,6 +1271,7 @@ impl<'a> Transpiler<'a> {
                 };
 
                 let mut host = ParserHost::new(self, log);
+                host.macro_last_argument = this_parse.macro_last_argument;
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.

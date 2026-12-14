@@ -607,7 +607,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         && name != b"__proto__"
                                         && value.can_be_inlined_from_property_access()
                                     {
-                                        return Some(value);
+                                        let loc = value.loc.to_nullable().unwrap_or(loc);
+                                        return Some(Expr { loc, ..value });
                                     }
                                 }
                             }

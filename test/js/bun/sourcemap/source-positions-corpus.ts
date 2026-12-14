@@ -287,7 +287,6 @@ export const cases: Record<string, Case> = {
  1|};
 `,
   },
-  // Where a constant is inlined, its value has the position of its declaration.
   "inlined.ts": {
     functions: "1/2",
     lines: `
@@ -1045,6 +1044,16 @@ export const cases: Record<string, Case> = {
  1|try { tooEarly; let tooEarly = 1; } catch (e) { caught(e, "tooEarly"); }
  1|try { throw new RangeError("thrown"); } catch (e) { caught(e, "RangeError"); }
  1|try { null!.ofNull; } catch (e) { caught(e, "null!"); }
+`,
+  },
+  "thrown-inlined.ts": {
+    functions: "0/0",
+    lines: `
+ 1|const L: any = 3, K = "key";
+ 1|const empty: any = {};
+ 1|try { L(); } catch (e) { caught(e, "L()"); }
+ 1|try { empty[K](); } catch (e) { caught(e, "K]()"); }
+ 1|try { empty instanceof L; } catch (e) { caught(e, "L;"); }
 `,
   },
   "common.cjs": {

@@ -4,7 +4,6 @@ use bun_ast::E;
 use bun_collections::{DynamicBitSet, StringArrayHashMap, StringHashMap};
 use bun_core::strings;
 use bun_install_types::DependencyGroup;
-use bun_paths::resolve_path;
 use bun_semver::{self as Semver, String as SemverString};
 use bun_sys::{Fd, File, O};
 
@@ -172,7 +171,7 @@ fn unverified_packages(migrator: &Migrator<'_>) -> Vec<PackageID> {
     let (resolutions, metas) = (packages.items_resolution(), packages.items_meta());
     let without_url = (0..resolutions.len() as PackageID).filter(|&id| {
         let res = &resolutions[id as usize];
-        res.tag == resolution::Tag::Npm && res.npm().url.is_empty()
+        matches!(res.kind(), resolution::Kind::Npm(npm) if npm.url.is_empty())
     });
     let mut ids: Vec<PackageID> = (migrator.unverifiable.iter())
         .map(|&j| migrator.entry_package_ids[j as usize])
@@ -188,7 +187,7 @@ fn unverified_packages(migrator: &Migrator<'_>) -> Vec<PackageID> {
 pub(super) fn migrate_packages(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     packages_properties: &[E::PropertyJSON],
     workspace_map: Option<&WorkspaceMap>,
@@ -443,9 +442,9 @@ impl<'a> Migrator<'a> {
             res.fmt_for_debug(self.this.buffers.string_bytes.as_slice())
         );
 
-        if res.tag == resolution::Tag::Npm {
+        if let Some(npm) = res.try_npm_mut() {
             let buf = self.this.buffers.string_bytes.as_slice();
-            let url = res.npm().url.slice(buf);
+            let url = npm.url.slice(buf);
             let configured_registry = self.manager.scope_for_package_name(name).url.href();
             if !lockfile::bun_lock::url_is_under_registry(url, configured_registry)
                 && !lockfile::bun_lock::url_is_under_registry(
@@ -456,7 +455,7 @@ impl<'a> Migrator<'a> {
             {
                 // A tarball from that host could not be verified. With an empty URL, the package is
                 // downloaded from the configured registry instead.
-                res.npm_mut().url = SemverString::default();
+                npm.url = SemverString::default();
                 self.unverifiable.push(j);
             }
         }
@@ -1145,7 +1144,7 @@ impl<'a> Migrator<'a> {
 pub(super) fn apply_root_overrides(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     dir: Fd,
     workspace_map: Option<&WorkspaceMap>,
     abs_lockfile_path: &[u8],
@@ -1158,14 +1157,10 @@ pub(super) fn apply_root_overrides(
     };
     drop(file);
 
-    let mut package_json_path_buf = bun_paths::path_buffer_pool::get();
-    let package_json_path = resolve_path::join_string_buf::<bun_paths::platform::Auto>(
-        &mut package_json_path_buf[..],
-        &[
-            bun_paths::dirname(abs_lockfile_path).unwrap_or_default(),
-            b"package.json",
-        ],
-    );
+    let package_json_path: &[u8] = &bun_paths::Path::join(&[
+        bun_paths::dirname_or_root(abs_lockfile_path),
+        b"package.json",
+    ]);
     let source = bun_ast::Source::init_path_string(package_json_path, contents.as_slice());
     let arena = bun_alloc::Arena::new();
     let Ok(parsed) = bun_json::parse_package_json_utf8_with_opts(

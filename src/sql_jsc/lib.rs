@@ -1,4 +1,5 @@
 #![warn(unused_must_use)]
+#![feature(arbitrary_self_types)]
 
 // ──────────────────────────────────────────────────────────────────────────
 // Module tree wired with explicit `#[path]` attrs (files use PascalCase
@@ -14,6 +15,8 @@ pub(crate) mod generated_bindgen;
 
 pub mod jsc;
 pub use jsc::{JSGlobalObject, JSValue};
+
+pub enum LinkedSignatures {}
 
 pub mod mysql;
 pub mod postgres;

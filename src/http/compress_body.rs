@@ -1,14 +1,15 @@
 //! Automatic request-body compression for `fetch({ compress })`.
 //!
 //! Runs on the HTTP thread inside `HTTPClient::compress_body_for_send()` so it can reuse
-//! [`LibdeflateState`]'s 512 KiB scratch buffer and cached compressor
+//! [`CompressorState`]'s 512 KiB scratch buffer and cached compressor
 //! (the same struct that backs the response-decompression fast path).
-//! gzip/deflate go through `bun_deflate`; brotli/zstd use their one-shot
+//! gzip/deflate go through `one_shot`; brotli/zstd take one call of their
 //! encoders. Only buffered bodies reach this — streams and sendfile are
 //! filtered out on the JS thread.
 
-use crate::http_thread::LibdeflateState;
-use bun_deflate::{Compressor, Format, Level, Output};
+use crate::http_thread::{CompressorState, SHARED_BUFFER_LEN};
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{Compressor, Level, Output};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum CompressEncoding {
@@ -38,11 +39,11 @@ pub struct CompressOption {
 /// The level of the cached compressor, so the common `compress: true` / `compress: "gzip"` path reuses its memory.
 pub const DEFAULT_DEFLATE_LEVEL: i32 = 6;
 pub const DEFAULT_BROTLI_QUALITY: i32 = 6;
-pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+pub const DEFAULT_ZSTD_LEVEL: i32 = bun_zstd::DEFAULT_LEVEL;
 
 /// Where [`compress_into`] put its output.
 pub(crate) enum CompressOutput {
-    /// Output is in `LibdeflateState::shared_buffer[..len]`. Valid only until
+    /// Output is in `CompressorState::shared_buffer[..len]`. Valid only until
     /// the next use of `shared_buffer` (i.e. the current synchronous callback).
     Shared(usize),
     /// Output is in the caller's `spill` Vec.
@@ -54,7 +55,7 @@ pub(crate) enum CompressOutput {
 /// otherwise allocates into `spill` (cleared first). Callers that need the
 /// output to outlive the current callback must copy `Shared` into owned storage.
 pub(crate) fn compress_into(
-    state: &mut LibdeflateState,
+    state: &mut CompressorState,
     input: &[u8],
     opt: &CompressOption,
     spill: &mut Vec<u8>,
@@ -62,13 +63,15 @@ pub(crate) fn compress_into(
     spill.clear();
     match opt.encoding {
         CompressEncoding::Gzip | CompressEncoding::Deflate => {
-            let gzip = opt.encoding == CompressEncoding::Gzip;
             // HTTP "deflate" is the zlib-wrapped DEFLATE stream (RFC 9110 §8.4.1.2).
-            let format = if gzip { Format::Gzip } else { Format::Zlib };
-            match compress_libdeflate_fast(state, input, format, opt.level) {
+            let container = match opt.encoding {
+                CompressEncoding::Gzip => Container::Gzip,
+                _ => Container::Zlib,
+            };
+            match deflate_to_shared_buffer(state, input, container, opt.level) {
                 Some(n) => Ok(CompressOutput::Shared(n)),
                 None => {
-                    compress_zlib_streaming(input, gzip, opt.level, spill)?;
+                    compress_zlib_streaming(input, container, opt.level, spill)?;
                     Ok(CompressOutput::Spilled)
                 }
             }
@@ -89,13 +92,13 @@ pub(crate) fn compress_into(
 /// when the bound exceeds the shared buffer, the compressor can't be allocated,
 /// or the output doesn't fit. The caller falls back to
 /// [`compress_zlib_streaming`].
-fn compress_libdeflate_fast(
-    state: &mut LibdeflateState,
+fn deflate_to_shared_buffer(
+    state: &mut CompressorState,
     input: &[u8],
-    format: Format,
+    container: Container,
     level: Option<i32>,
 ) -> Option<usize> {
-    if bun_deflate::compress_bound(input.len(), format) > state.shared_buffer.len() {
+    if bun_zlib::one_shot::compress_bound(input.len(), container) > SHARED_BUFFER_LEN {
         return None;
     }
 
@@ -105,117 +108,93 @@ fn compress_libdeflate_fast(
         DEFAULT_DEFLATE_LEVEL => &mut state.compressor,
         _ => &mut Compressor::default(),
     };
-    let output = Output::Slice(&mut state.shared_buffer[..]);
+    state.shared_buffer.clear();
+    let output = Output::Vec {
+        vec: &mut state.shared_buffer,
+        limit: SHARED_BUFFER_LEN,
+    };
     compressor
-        .compress(input, format, Level::new(level)?, output)
+        .compress(input, container, Level::new(level)?, output)
         .ok()
 }
 
 /// Slow path for gzip/deflate when the one-shot bound exceeds the
-/// shared buffer: streaming zlib `deflate(Z_FINISH)` into a Vec that grows in
-/// 64 KiB steps so the allocation tracks the actual compressed size, not the
-/// worst-case bound.
+/// shared buffer: streaming deflate into a Vec that grows as needed, so the
+/// allocation tracks the actual compressed size, not the worst-case bound.
 fn compress_zlib_streaming(
     input: &[u8],
-    gzip: bool,
+    container: Container,
     level: Option<i32>,
     out: &mut Vec<u8>,
 ) -> crate::Result<()> {
-    use bun_zlib::{DeflateEncoder, FlushValue, ReturnCode};
+    use bun_zlib::deflate::{Deflater, Flush, Options};
 
-    // gzip wrapper: +16; HTTP "deflate" is the zlib-wrapped stream
-    // (RFC 9110 §8.4.1.2): plain 15.
-    let window_bits = if gzip { 15 + 16 } else { 15 };
-    // `bun_deflate` accepts 0..=12; zlib only 0..=9.
+    // `one_shot` accepts 0..=12; zlib only 0..=9.
     let level = level.unwrap_or(DEFAULT_DEFLATE_LEVEL).min(9);
-    let mut encoder = DeflateEncoder::new(level, window_bits, 8, 0).map_err(|err| match err {
-        bun_zlib::ZlibError::OutOfMemory => crate::Error::Alloc(bun_alloc::AllocError),
-        _ => crate::Error::CompressionFailed,
-    })?;
-
-    // `avail_in` is `c_uint`; `step()` clamps to u32::MAX per call so a
-    // ≥4 GiB body isn't truncated — we loop until `remaining` is empty.
-    let mut remaining = input;
-    loop {
-        let flush = if remaining.len() <= u32::MAX as usize {
-            FlushValue::Finish
-        } else {
-            FlushValue::NoFlush
+    let result = level.try_into().and_then(|level| {
+        let options = Options {
+            level,
+            ..Default::default()
         };
-        let reserve = if out.capacity() == out.len() {
-            64 * 1024
-        } else {
-            0
-        };
-        let (consumed, rc) = encoder.step(remaining, out, reserve, flush);
-        remaining = &remaining[consumed..];
-        match rc {
-            ReturnCode::StreamEnd => return Ok(()),
-            ReturnCode::Ok => continue,
-            ReturnCode::MemError => {
-                out.clear();
-                return Err(crate::Error::Alloc(bun_alloc::AllocError));
-            }
-            _ => {
-                out.clear();
-                return Err(crate::Error::CompressionFailed);
-            }
+        Deflater::new(container, options)?.deflate_to_vec(input, out, Flush::Finish)
+    });
+    result.map_err(|error| {
+        out.clear();
+        match error {
+            bun_zlib::Error::Alloc(error) => crate::Error::Alloc(error),
+            _ => crate::Error::CompressionFailed,
         }
-    }
+    })
 }
 
 fn compress_brotli(
-    state: &mut LibdeflateState,
-    input: &[u8],
+    state: &mut CompressorState,
+    mut input: &[u8],
     level: Option<i32>,
     spill: &mut Vec<u8>,
 ) -> crate::Result<CompressOutput> {
-    use bun_brotli::c;
-    let quality = level.unwrap_or(DEFAULT_BROTLI_QUALITY);
-    let window = c::BROTLI_DEFAULT_WINDOW;
-    let mode = c::BrotliEncoderMode::generic;
-
-    let bound = bun_brotli::encode_bound(input.len());
-    if bound.is_some_and(|bound| bound <= state.shared_buffer.len()) {
-        if let Some(n) =
-            bun_brotli::encode(quality, window, mode, input, &mut state.shared_buffer[..])
-        {
-            return Ok(CompressOutput::Shared(n));
-        }
-    }
-
-    let cap = bound.unwrap_or(input.len() + 1024);
-    spill
-        .try_reserve_exact(cap)
-        .map_err(|_| bun_alloc::AllocError)?;
-    match bun_brotli::encode_append(quality, window, mode, input, spill) {
-        Some(_) => Ok(CompressOutput::Spilled),
-        None => Err(crate::Error::CompressionFailed),
+    use bun_brotli::{EncodeError, EncodeStatus, Encoder, Operation};
+    use bun_core::vec::{BorrowedCursor, append_with};
+    let bound = bun_brotli::max_compressed_size(input.len());
+    let mut encoder = Encoder::with_quality(level.unwrap_or(DEFAULT_BROTLI_QUALITY));
+    let compress =
+        |output: BorrowedCursor<'_, u8>| encoder.compress(Operation::Finish, &mut input, output);
+    let (result, output) = if bound <= SHARED_BUFFER_LEN {
+        let shared = &mut state.shared_buffer;
+        shared.clear();
+        let result = append_with(shared, usize::MAX, compress);
+        (result, CompressOutput::Shared(shared.len()))
+    } else {
+        spill
+            .try_reserve_exact(bound)
+            .map_err(|_| bun_alloc::AllocError)?;
+        (append_with(spill, bound, compress), CompressOutput::Spilled)
+    };
+    match result {
+        Ok(EncodeStatus::Done) => Ok(output),
+        Err(EncodeError::OutOfMemory) => Err(bun_alloc::AllocError.into()),
+        _ => Err(crate::Error::CompressionFailed),
     }
 }
 
 fn compress_zstd(
-    state: &mut LibdeflateState,
+    state: &mut CompressorState,
     input: &[u8],
     level: Option<i32>,
     spill: &mut Vec<u8>,
 ) -> crate::Result<CompressOutput> {
+    let level = level.unwrap_or(DEFAULT_ZSTD_LEVEL);
     let bound = bun_zstd::compress_bound(input.len());
-    if bun_zstd::is_error(bound) {
-        return Err(crate::Error::CompressionFailed);
-    }
-    if bound <= state.shared_buffer.len() {
-        return match bun_zstd::compress(&mut state.shared_buffer[..], input, level) {
-            bun_zstd::Result::Success(n) => Ok(CompressOutput::Shared(n)),
-            bun_zstd::Result::Err(_) => Err(crate::Error::CompressionFailed),
-        };
-    }
-
-    spill
-        .try_reserve_exact(bound)
-        .map_err(|_| bun_alloc::AllocError)?;
-    match bun_zstd::compress_append(spill, input, level) {
-        bun_zstd::Result::Success(_) => Ok(CompressOutput::Spilled),
-        bun_zstd::Result::Err(_) => Err(crate::Error::CompressionFailed),
-    }
+    let result = if bound.is_some_and(|bound| bound <= SHARED_BUFFER_LEN) {
+        let shared = &mut state.shared_buffer;
+        shared.clear();
+        bun_zstd::compress_append(shared, input, level)
+            .map(|()| CompressOutput::Shared(shared.len()))
+    } else {
+        bun_zstd::compress_append(spill, input, level).map(|()| CompressOutput::Spilled)
+    };
+    result.map_err(|error| match error {
+        bun_zstd::Error::MemoryAllocation => bun_alloc::AllocError.into(),
+        _ => crate::Error::CompressionFailed,
+    })
 }

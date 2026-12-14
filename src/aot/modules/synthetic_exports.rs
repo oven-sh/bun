@@ -49,7 +49,7 @@ pub(super) fn number_synthetic_exports(
 ) -> SyntheticExports {
     let mut found = collect_synthetic_export_keys(modules, tables, imports, commonjs);
     for &key in replaced.names {
-        found.add(key, false);
+        found.add(key, Presence::Optional);
     }
     found.add_names_behind(modules, tables, commonjs);
     let SyntheticExportKeys {
@@ -85,6 +85,12 @@ pub(super) fn number_synthetic_exports(
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Presence {
+    Required,
+    Optional,
+}
+
 #[derive(Default)]
 struct SyntheticExportKeys {
     keys: Vec<SyntheticExportKey>,
@@ -93,18 +99,18 @@ struct SyntheticExportKeys {
 }
 
 impl SyntheticExportKeys {
-    fn add(&mut self, key: SyntheticExportKey, is_required: bool) {
+    fn add(&mut self, key: SyntheticExportKey, presence: Presence) {
         if self.key_set.insert(key) {
             self.keys.push(key);
         }
-        if is_required {
+        if presence == Presence::Required {
             self.required.insert(key);
         }
     }
 
     fn add_resolution(&mut self, resolution: Resolution) {
         if let Resolution::Synthetic { module, name } = resolution {
-            self.add((module, name), false);
+            self.add((module, name), Presence::Optional);
         }
     }
 
@@ -136,19 +142,28 @@ fn collect_synthetic_export_keys(
 ) -> SyntheticExportKeys {
     let mut keys = SyntheticExportKeys::default();
     for file_imports in imports {
-        let symbols = file_imports.bindings.iter().map(|it| (it.1, true));
-        let members = file_imports.members.iter().map(|it| (it.1, false));
-        let jsx = file_imports.jsx.iter().map(|it| (it.binding, true));
+        let symbols = file_imports
+            .bindings
+            .iter()
+            .map(|it| (it.1, Presence::Required));
+        let members = file_imports
+            .members
+            .iter()
+            .map(|it| (it.1, Presence::Optional));
+        let jsx = file_imports
+            .jsx
+            .iter()
+            .map(|it| (it.binding, Presence::Required));
         let named = file_imports.named_members.iter();
         let named = named.filter_map(|it| match it.1 {
-            NamedMember::Binding(binding) => Some((binding, false)),
+            NamedMember::Binding(binding) => Some((binding, Presence::Optional)),
             NamedMember::Fixed(_) => None,
         });
-        for (binding, is_required) in symbols.chain(members).chain(jsx).chain(named) {
+        for (binding, presence) in symbols.chain(members).chain(jsx).chain(named) {
             match binding {
                 PendingBinding::Synthetic { module, name }
                 | PendingBinding::CapturedBuiltin { module, name, .. } => {
-                    keys.add((module, name), is_required);
+                    keys.add((module, name), presence);
                 }
                 PendingBinding::Bound(_) => {}
             }
@@ -157,9 +172,11 @@ fn collect_synthetic_export_keys(
     for &file in &modules.record_files {
         for &(_, resolved) in tables.names(file) {
             match resolved.resolution {
-                Resolution::Synthetic { module, name } => keys.add((module, name), true),
+                Resolution::Synthetic { module, name } => {
+                    keys.add((module, name), Presence::Required)
+                }
                 Resolution::RuntimeMember { module, name } => {
-                    keys.add((ModuleRef::Runtime(module), name), true);
+                    keys.add((ModuleRef::Runtime(module), name), Presence::Required);
                 }
                 Resolution::Variable(_)
                 | Resolution::Namespace { .. }
@@ -173,7 +190,7 @@ fn collect_synthetic_export_keys(
     }
     for named in tables.statements_ahead_of_stars() {
         if let Resolution::Synthetic { module, name } = named {
-            keys.add((module, name), true);
+            keys.add((module, name), Presence::Required);
         }
     }
     for (module, name) in commonjs.names_read_by_own_text() {

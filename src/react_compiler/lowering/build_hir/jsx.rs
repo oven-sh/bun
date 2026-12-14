@@ -22,7 +22,7 @@ use crate::lowering::hir_builder::{HirBuilder, convert_loc};
 use crate::program::JsxImportKind;
 
 fn estring_to_store_str(s: &E::EString) -> StoreStr {
-    if s.is_utf16 {
+    if s.is_utf16() {
         super::helpers::arena_str(&bun_core::strings::to_utf8_alloc(s.slice16()))
     } else if s.next.is_some() {
         // `<a {...{ ["b" + "c"]: d }} />`: the parser inlines the spread, and joins the key into a rope.
@@ -142,6 +142,11 @@ fn lower_jsx_member_expression(
             )?
         }
     };
+    if expr.is_import_property_use {
+        builder
+            .environment_mut()
+            .note_import_property_target(&object);
+    }
     let value = InstructionValue::PropertyLoad {
         object,
         property: PropertyLiteral::String(StoreStr::new(expr.name.slice())),

@@ -1,10 +1,10 @@
 use bun_ast::{Loader, Log};
 use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
-use bun_core::ZBox;
-use bun_paths::platform::Auto;
-use bun_paths::resolve_path::{join_abs_string, platform_to_posix_in_place, relative_platform};
+use bun_paths::Path;
+use bun_sema_driver::declaration_imports::declares_globals;
 use bun_sema_driver::typed_files::javascript_path_beside;
 
+use super::declarations::name_source;
 use crate::cli::check_command::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, take_module_types,
     typed_files_for_build, warn_unless_package_states,
@@ -13,6 +13,7 @@ use crate::cli::check_command::{
 pub(crate) struct TypedOutputs<'a> {
     pub(crate) working_directory: &'a [u8],
     pub(crate) outdir: &'a [u8],
+    pub(crate) writes_to_outdir: bool,
     pub(crate) tsconfig: Option<&'a [u8]>,
     pub(crate) conditions: &'a [Box<[u8]>],
     pub(crate) loaders: &'a bun_ast::LoaderHashTable,
@@ -21,20 +22,15 @@ pub(crate) struct TypedOutputs<'a> {
     pub(crate) writes_package_json: bool,
 }
 
-/// `index.aot.ts`: `index.js` with its types, which `--aot` compiles.
-pub(crate) fn is_typed_file(file: &OutputFile) -> bool {
-    file.output_kind == OutputKind::Asset
-        && file.loader == Loader::Ts
-        && javascript_path_beside(&file.dest_path).is_some()
-}
-
 pub(crate) fn add_typed_files(
     request: &TypedOutputs<'_>,
-    log: &mut Log,
+    log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> CompilerOptions {
-    let outdir = join_abs_string::<Auto>(request.working_directory, &[request.outdir]).to_vec();
-    let path_of = |file: &OutputFile| join_abs_string::<Auto>(&outdir, &[&file.dest_path]).to_vec();
+    let mut outdir = Path::resolve(&[request.working_directory, request.outdir]);
+    // Makes `from_native` convert the last name as a directory, like in the paths below it.
+    outdir.push_trailing_sep();
+    let path_of = |file: &OutputFile| Path::resolve(&[&outdir, &file.dest_path]).to_vec();
     let text_of = |file: &OutputFile| match &file.value {
         OutputFileValue::Buffer { bytes } => Some(bytes.to_vec()),
         OutputFileValue::Saved(_) => {
@@ -52,6 +48,10 @@ pub(crate) fn add_typed_files(
     for file in output_files.iter() {
         let is_code = matches!(file.output_kind, OutputKind::EntryPoint | OutputKind::Chunk);
         if !is_code || !file.loader.is_javascript_like() {
+            continue;
+        }
+        // The type checker reads `\` as a separator.
+        if cfg!(not(windows)) && bun_core::strings::contains_char(&file.dest_path, b'\\') {
             continue;
         }
         let source_map = output_files.get(file.source_map_index as usize);
@@ -82,7 +82,7 @@ pub(crate) fn add_typed_files(
         })
         .collect();
     let modules = take_module_types();
-    let typed_files = typed_files_for_build(
+    let mut typed_files = typed_files_for_build(
         &TypedFilesRequest {
             cwd: request.working_directory,
             tsconfig: request.tsconfig,
@@ -94,6 +94,17 @@ pub(crate) fn add_typed_files(
         },
         log,
     );
+    for typed in &mut typed_files.files {
+        let javascript = javascript_path_beside(&typed.path);
+        let own = (written.iter()).filter(|it| javascript.as_ref() == Some(&it.path));
+        let source = own.chain(&written).find_map(|it| it.entry_point);
+        if let Some(source) = source
+            && request.writes_to_outdir
+            && declares_globals(&typed.path, &typed.text)
+        {
+            name_source(&mut typed.text, &typed.path, source, false);
+        }
+    }
     drop(javascript);
     drop(written);
     if request.drops_source_maps {
@@ -103,13 +114,14 @@ pub(crate) fn add_typed_files(
         warn_unless_package_states(&outdir, &typed_files.compiler_options, log);
     }
     for typed in typed_files.files {
-        let mut path = relative_platform::<Auto, false>(&outdir, &typed.path).to_vec();
-        platform_to_posix_in_place::<u8>(&mut path);
         output_files.push(OutputFile {
             loader: Loader::Ts,
             input_loader: Loader::Ts,
-            output_kind: OutputKind::Asset,
-            dest_path: path.into_boxed_slice(),
+            output_kind: OutputKind::AotSource,
+            dest_path: Path::relative(&outdir, &typed.path)
+                .into_portable()
+                .as_bytes()
+                .into(),
             size: typed.text.len(),
             size_without_sourcemap: typed.text.len(),
             value: OutputFileValue::Buffer {
@@ -129,8 +141,7 @@ fn without_debug_id(text: &[u8]) -> Option<&[u8]> {
 }
 
 fn drop_source_maps(outdir: &[u8], output_files: &mut Vec<OutputFile>) {
-    let path_of =
-        |file: &OutputFile| ZBox::from_bytes(join_abs_string::<Auto>(outdir, &[&file.dest_path]));
+    let path_of = |file: &OutputFile| Path::resolve(&[outdir, &file.dest_path]);
     for file in output_files.iter_mut() {
         if file.source_map_index == u32::MAX {
             continue;

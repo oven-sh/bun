@@ -1,6 +1,7 @@
 //! Build failures: collecting, indexing and sending them to clients.
 
 use super::*;
+use bun_core::fmt::PushFmt as _;
 
 impl DevServer {
     pub(super) fn encode_serialized_failures(
@@ -50,8 +51,7 @@ impl DevServer {
         let mut buf: Vec<u8> = Vec::with_capacity(2048);
 
         let page_title = "Build Failed";
-        write!(
-            buf,
+        buf.push_fmt(format_args!(
             concat!(
                 "<!doctype html>\n",
                 "<html lang=\"en\">\n",
@@ -66,8 +66,7 @@ impl DevServer {
                 "<script>let error=Uint8Array.from(atob(\"",
             ),
             page_title
-        )
-        .unwrap();
+        ));
 
         self.encode_serialized_failures(failures, &mut buf, inspector_agent)?;
 
@@ -84,7 +83,7 @@ impl DevServer {
 
         StaticRoute::send_blob_then_deinit(
             resp,
-            crate::webcore::blob::Any::from_array_list(buf),
+            crate::webcore::blob::Any::from_owned_slice(buf),
             crate::server::static_route::InitFromBytesOptions {
                 mime_type: Some(&MimeType::HTML),
                 server: self.server,
@@ -162,7 +161,7 @@ impl DevServer {
             let route_bundle::Data::Html(html) = &route_bundle.data else {
                 continue;
             };
-            if html.bundled_html_text.is_some() {
+            if html.bundled_html.is_some() {
                 continue;
             }
             let file_index = html.bundled_file;
@@ -295,7 +294,7 @@ impl DevServer {
                     route_bundle::State::PossibleBundlingFailures;
             }
 
-            self.publish(HmrTopic::Errors, &payload, Opcode::BINARY);
+            self.publish(HmrTopic::Errors, &payload, Opcode::Binary);
         } else if !self.graphs.incremental_result.failures_removed.is_empty() {
             let mut payload: Vec<u8> = Vec::with_capacity(
                 ::core::mem::size_of::<MessageId>()
@@ -315,7 +314,7 @@ impl DevServer {
                 payload.extend_from_slice(&removed.get_owner().encode().bits().to_le_bytes());
             }
 
-            self.publish(HmrTopic::Errors, &payload, Opcode::BINARY);
+            self.publish(HmrTopic::Errors, &payload, Opcode::Binary);
         }
 
         self.graphs.incremental_result.failures_removed.clear();
@@ -396,7 +395,7 @@ impl DevServer {
         &mut self,
         abs_path: &[u8],
         graph: bake::Graph,
-    ) -> crate::Result<&mut Log> {
+    ) -> crate::Result<&Log> {
         debug_assert!(self.current_bundle.is_some());
 
         let _g = self.graph_safety_lock.guard();

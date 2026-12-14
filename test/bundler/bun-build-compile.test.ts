@@ -12,6 +12,7 @@ import {
   isPosix,
   isWindows,
   tempDir,
+  unprivilegedSpawnOptions,
 } from "harness";
 import {
   chmodSync,
@@ -23,6 +24,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -32,6 +34,20 @@ import { isHardened, locksEnvironment } from "../aot/hardened";
 
 // harness.ts takes the variable out of bunEnv where the environment is locked. An executable that is not compiled ahead of time reads it there too.
 const envWithInternals = { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" };
+
+// Linux 6.18 refuses to write to the executable of a process with threads for some milliseconds after its end.
+function replaceExecutable(path: string, bytes: Buffer) {
+  rmSync(path);
+  writeFileSync(path, bytes, { mode: 0o755 });
+}
+
+// An order file is written under a temporary name, the time XOR the pid, which two runs that end together can share.
+let recordings = 0;
+function orderFileBelow(dir: string) {
+  const folder = join(dir, `order-${recordings++}`);
+  mkdirSync(folder);
+  return join(folder, "app.order");
+}
 
 describe("Bun.build compile", () => {
   test("compile with current platform target string", async () => {
@@ -63,6 +79,89 @@ describe("Bun.build compile", () => {
     // Verify that we do write it to the outdir.
     expect(result.outputs[0].path.replaceAll("\\", "/")).toStartWith(outdir.replaceAll("\\", "/"));
     expect(exists).toBe(true);
+  });
+
+  test.concurrent.skipIf(isWindows)("a name with a backslash finds the embedded file before the disk", async () => {
+    using dir = tempDir("build-compile-backslash", {
+      "index.js": `
+        const name = process.argv[2];
+        require(name);
+        new Worker(name);`,
+      "a/b.js": `console.log("a/b");`,
+      "c\\d/e.js": `console.log("c\\\\d/e");`,
+      "away/a\\b.js": `console.log("from the working directory");`,
+    });
+    const outfile = join(String(dir), "app");
+    const entrypoints = ["index.js", "a/b.js", "c\\d/e.js"].map(name => join(String(dir), name));
+    await Bun.build({ entrypoints, compile: { outfile } });
+
+    for (const [name, found] of [
+      ["./a\\b.js", "a/b"],
+      ["./c\\d/e.js", "c\\d/e"],
+    ]) {
+      const cwd = join(String(dir), "away");
+      await using proc = Bun.spawn({ cmd: [outfile, name], cwd, env: bunEnv, stderr: "inherit" });
+      expect(await proc.stdout.text()).toBe(`${found}\n${found}\n`);
+      expect(await proc.exited).toBe(0);
+    }
+  });
+
+  test.concurrent.each([
+    ["..", {}, "app/src/out/dist"],
+    // On POSIX the name is that of the directory, which `/` does not have.
+    ...(isWindows ? [["/index.js", { "/index.js": "" }, "app/src/out/dist/index"] as const] : []),
+  ])("names the executable of the entry point %s without an outfile", async (entry, files, expected) => {
+    using dir = tempDir("build-compile-default-name", { "app/index.js": "", "app/src/out": {} });
+    const options = { entrypoints: [entry], files, outdir: "out/dist", compile: true };
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-p", `(await Bun.build(${JSON.stringify(options)})).outputs[0].path`],
+      cwd: join(String(dir), "app", "src"),
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    expect(await proc.stdout.text()).toBe(join(String(dir), expected) + (isWindows ? ".exe\n" : "\n"));
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["whole", (tgz: Uint8Array) => tgz, "InvalidElfFile", ["not an executable"]],
+    ["cut short", (tgz: Uint8Array) => tgz.subarray(0, -1), "appears to be corrupted", []],
+    ["damaged", (tgz: Uint8Array) => tgz.fill(0, -8), "appears to be corrupted", []],
+  ])("the download of another platform's executable is %s", async (_, spoil, message, cached) => {
+    const tar = await new Bun.Archive({ "package/bin/bun": "not an executable" }).bytes();
+    using server = Bun.serve({ port: 0, fetch: () => new Response(spoil(Bun.gzipSync(tar))) });
+    using dir = tempDir("build-compile-download", { "app.js": "", "cache": {} });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", `--target=bun-linux-${isArm64 ? "x64" : "arm64"}`, "app.js"],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_INSTALL_CACHE_DIR: join(String(dir), "cache"),
+        BUN_COMPILE_TARGET_TARBALL_URL: server.url.href,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(message);
+    const files = readdirSync(join(String(dir), "cache"));
+    expect(files.map(name => readFileSync(join(String(dir), "cache", name), "utf8"))).toEqual(cached);
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("the download goes to the cache that `bun install` uses", async () => {
+    const tar = await new Bun.Archive({ "package/bin/bun": "not an executable" }).bytes();
+    using server = Bun.serve({ port: 0, fetch: () => new Response(Bun.gzipSync(tar)) });
+    using dir = tempDir("build-compile-cache-backslash", { "app/app.js": "", "cache": {} });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", `--target=bun-linux-${isArm64 ? "x64" : "arm64"}`, "app.js"],
+      cwd: join(String(dir), "app"),
+      env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: "..\\cache", BUN_COMPILE_TARGET_TARBALL_URL: server.url.href },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    expect(await proc.exited).toBe(1);
+    expect(readdirSync(join(String(dir), "cache"))).toHaveLength(1);
   });
 
   test.skipIf(!isLinux)("the executable can be started when it was written as descriptor 0, 1 or 2", async () => {
@@ -877,7 +976,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             edited++;
           }
           expect(edited).toBe(1);
-          writeFileSync(outfile, file);
+          replaceExecutable(outfile, file);
 
           const unused = await record("unused.order");
           // app.js ran from its bytecode; lazy.js is neither evaluated nor not, and none of its functions is listed.
@@ -1156,19 +1255,21 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
         });
         const [, , buildExit] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
         expect(buildExit).toBe(0);
-        const record = async (argv: string[], out: string) => {
+        const record = async (argv: string[]) => {
+          const out = orderFileBelow(workerCwd);
           await using proc = Bun.spawn({
             cmd: [join(workerCwd, exe("app")), ...argv],
-            env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(workerCwd, out) },
+            env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: out },
             stdout: "pipe",
             stderr: "pipe",
           });
           const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-          const lines = (await Bun.file(join(workerCwd, out)).text()).split("\n");
+          const lines = (await Bun.file(out).text()).split("\n");
           const of = (kind: string) =>
             new Set(lines.filter(line => line.startsWith(kind + " ")).map(line => line.slice(2)));
           const other = lines.filter(line => !/^(v3|[FSMNK] [0-9a-f]{16}|)$/.test(line));
           return {
+            out,
             stdout,
             exitCode,
             other,
@@ -1178,7 +1279,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             notDecoded: of("K"),
           };
         };
-        const [alone, withWorker] = await Promise.all([record([], "alone.order"), record(["worker"], "worker.order")]);
+        const [alone, withWorker] = await Promise.all([record([]), record(["worker"])]);
         expect({ stdout: alone.stdout, exitCode: alone.exitCode, other: alone.other }).toEqual({
           stdout: "MAINMAIN no worker\n",
           exitCode: 0,
@@ -1200,7 +1301,14 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
 
         // bytecodeOrderStats() counts per thread, in a Worker too.
         await using ordered = Bun.spawn({
-          cmd: [bunExe(), "build", ...workerBuildArgs, "--bytecode-order=worker.order", "--outfile", exe("ordered")],
+          cmd: [
+            bunExe(),
+            "build",
+            ...workerBuildArgs,
+            `--bytecode-order=${withWorker.out}`,
+            "--outfile",
+            exe("ordered"),
+          ],
           env: bunEnv,
           cwd: workerCwd,
           stdout: "pipe",
@@ -1662,21 +1770,22 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
           "SIGWINCH: the recording goes on",
           async () => {
             const dir = built;
-            const record = async (argv: string[], name: string) => {
+            const record = async (argv: string[]) => {
+              const out = orderFileBelow(dir);
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), ...argv],
-                env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(dir, name) },
+                env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: out },
                 stdout: "pipe",
                 stderr: "pipe",
               });
               const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-              const lines = (await Bun.file(join(dir, name)).text()).split("\n");
+              const lines = (await Bun.file(out).text()).split("\n");
               return { stdout, exitCode, decoded: lines.filter(line => line.startsWith("F ")).length };
             };
-            const winch = await record(["SIGWINCH"], "SIGWINCH.order");
+            const winch = await record(["SIGWINCH"]);
             expect({ stdout: winch.stdout, exitCode: winch.exitCode }).toEqual({ stdout: "ran\nafter\n", exitCode: 0 });
             // One more function than a run that ends at the signal: the one that ran after it.
-            const term = await record(["SIGTERM"], "SIGTERM-compared.order");
+            const term = await record(["SIGTERM"]);
             expect(winch.decoded).toBeGreaterThan(term.decoded);
           },
           60_000,
@@ -1689,7 +1798,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             "sent %s: the recording is there",
             async how => {
               const dir = built;
-              const out = join(dir, `${signal}-${how.replaceAll(" ", "-")}.order`);
+              const out = orderFileBelow(dir);
               const onTerminal = how.endsWith("on a terminal");
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), signal, how],
@@ -1847,7 +1956,7 @@ server.close();`;
           const { recordAt, regionEnds } = linkedLayout(outfile);
           const file = readFileSync(outfile);
           file.writeUInt32LE(regionEnds[1] + 1, recordAt + 8);
-          writeFileSync(outfile, file);
+          replaceExecutable(outfile, file);
           const edited = await runInternals(outfile);
           expect({ joined: edited.joined, fromBytecode: edited.fromBytecode }).toEqual({
             joined: unordered.joined,
@@ -2152,6 +2261,29 @@ export function inOther() {
     expect(appExitCode).toBe(0);
   });
 
+  // https://github.com/oven-sh/bun/issues/14020. Only macOS clones the executable, mode included.
+  test.skipIf(!isMacOS)("compile from a read-only executable leaves no temporary file", async () => {
+    using dir = tempDir("build-compile-read-only", { "cwd/app.js": `console.log("read-only");` });
+    const cwd = join(String(dir), "cwd");
+    const readOnly = join(String(dir), "bun");
+    cpSync(bunExe(), readOnly, { dereference: true });
+    chmodSync(readOnly, 0o555);
+    using unprivileged = unprivilegedSpawnOptions(String(dir));
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", `--compile-executable-path=${readOnly}`, "app.js"],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      ...unprivileged,
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(readdirSync(cwd).sort()).toEqual(["app", "app.js"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("compile with embedded resources uses correct module prefix", async () => {
     using dir = tempDir("build-compile-embedded-resources", {
       "app.js": `
@@ -2174,6 +2306,7 @@ export function inOther() {
     // Test with default target (current platform)
     const result = await Bun.build({
       entrypoints: [join(dir + "", "app.js")],
+      outdir: String(dir),
       compile: {
         outfile: "app-with-resources",
       },
@@ -2181,7 +2314,7 @@ export function inOther() {
 
     expect(result.success).toBe(true);
     expect(result.outputs.length).toBe(1);
-    expect(result.outputs[0].path).toEndWith(isWindows ? "app-with-resources.exe" : "app-with-resources");
+    expect(result.outputs[0].path).toBe(join(String(dir), isWindows ? "app-with-resources.exe" : "app-with-resources"));
 
     // The test passes if compilation succeeds - the actual embedded resource
     // path handling is verified by the successful compilation
@@ -2431,6 +2564,14 @@ if (isLinux) {
         }
       }
       expect(foundBunSection).toBe(true);
+    });
+
+    // The payload goes behind .bss, which then has to be in the file.
+    test.skipIf(isDebug || isASAN)("a compiled binary is not much larger than Bun", async () => {
+      using dir = tempDir("build-compile-size", { "app.js": `console.log("hi");` });
+      const outfile = join(String(dir), "app");
+      await Bun.build({ entrypoints: [join(String(dir), "app.js")], compile: { outfile } });
+      expect((await Bun.file(outfile).stat()).size - Bun.file(process.execPath).size).toBeLessThan(4 * 2 ** 20);
     });
 
     // Regression guard for #29963. WSL1's kernel ELF loader rejects `execve`

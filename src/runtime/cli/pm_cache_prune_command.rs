@@ -27,13 +27,13 @@ fn read_entries(dir: &Dir, path: &[u8]) -> Option<Vec<Entry>> {
             Ok(Some(entry)) => {
                 let name = ZBox::from_bytes(entry.name.slice_u8());
                 // DT_UNKNOWN: NFS, FUSE and bind mounts do not fill d_type.
-                let kind = if entry.kind == EntryKind::Unknown {
+                let kind = if entry.kind() == EntryKind::Unknown {
                     match bun_sys::lstatat(dir.fd(), &name) {
                         Ok(st) => bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode),
                         Err(_) => EntryKind::Unknown,
                     }
                 } else {
-                    entry.kind
+                    entry.kind()
                 };
                 entries.push(Entry { name, kind });
             }

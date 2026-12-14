@@ -6,10 +6,9 @@ use bun_ast::base::RefTag;
 use bun_ast::server_component_boundary;
 use bun_ast::symbol;
 use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, Symbol};
-use bun_collections::{AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
-use bun_core::RawSlice;
+use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
+use core::sync::atomic::AtomicU32;
 
-use crate::IndexStringMap::IndexStringMap;
 use crate::{ImportTracker, Index, JSAst, Part, Ref, UseDirective, import_record, index, part};
 // `items_<field>()` column accessors — bring the `*ListExt` traits into scope.
 // Note: `BundledAstColumns` is emitted by `bun_collections::multi_array_columns!`
@@ -19,25 +18,20 @@ bun_core::declare_scope!(LinkerGraph, visible);
 
 pub mod entry_point {
     use bun_collections::MultiArrayList;
-    use bun_core::RawSlice;
 
     #[derive(Default)]
-    pub struct EntryPoint {
-        pub output_path: RawSlice<u8>,
+    pub struct EntryPoint<'a> {
+        pub output_path: &'a [u8],
         pub source_index: crate::IndexInt,
     }
 
-    pub type List = MultiArrayList<EntryPoint>;
+    pub type List<'a> = MultiArrayList<EntryPoint<'a>>;
 
     bun_collections::multi_array_columns! {
-        pub trait EntryPointColumns for EntryPoint {
-            output_path: RawSlice<u8>,
+        pub trait EntryPointColumns ['a] for EntryPoint<'a> {
+            output_path: &'a [u8],
             source_index: crate::IndexInt,
         }
-    }
-
-    impl EntryPoint {
-        pub type Kind = Kind;
     }
 
     #[repr(u8)]
@@ -221,8 +215,8 @@ pub struct LinkerGraph<'a> {
     /// tree-shaking visited-check doesn't pull a full 272-byte `Part` into
     /// cache for a 1-bit answer.
     pub(crate) parts_live: Vec<AutoBitSet>,
-    pub(crate) entry_points: entry_point::List,
-    pub(crate) symbols: symbol::Map,
+    pub(crate) entry_points: entry_point::List<'a>,
+    pub(crate) symbols: symbol::Map<'a>,
 
     /// The bundle's arena, `BundleV2.graph.heap`.
     bump: &'a Arena,
@@ -272,10 +266,10 @@ impl Drop for LinkerGraph<'_> {
 }
 
 // SAFETY: workers share `&LinkerGraph`. What is not `Sync` on its own:
-// - The `MultiArrayList`s. Workers write their columns through `split_raw()` and
+// - The `MultiArrayList`s. Workers write their columns through `items_raw()` and
 //   `ast.get()`, and each task writes only the rows of its own file or chunk. The gap:
 //   a file in two `internal_bake_dev` chunks has its import records written by both.
-//   Nothing writes `Part.scopes` or the `symbols` column of `ast` while workers run.
+//   Nothing writes the `module_scope` or `symbols` column of `ast` while workers run.
 // - `Symbol.link`, a `Cell` that `follow()` writes only to shorten a chain.
 //   `LinkerContext::link()` shortens them all with `follow_all()` before workers
 //   follow any. The dev server skips `link()`: its links come from the parser and
@@ -329,12 +323,12 @@ fn runtime_function(named_exports: &[bundled_ast::NamedExports], name: &[u8]) ->
         .ref_
 }
 
-pub(crate) fn generate_new_symbol(
-    symbols: &mut symbol::Map,
+pub(crate) fn generate_new_symbol<'a>(
+    symbols: &mut symbol::Map<'a>,
     module_scopes: &mut [bun_ast::Scope],
     source_index: u32,
     kind: symbol::Kind,
-    original_name: &[u8],
+    original_name: &'a [u8],
 ) -> Ref {
     let source_symbols = &mut symbols.symbols_for_source.slice_mut()[source_index as usize];
 
@@ -347,10 +341,7 @@ pub(crate) fn generate_new_symbol(
     // TODO: will this crash on resize due to using threadlocal mimalloc heap?
     source_symbols.push(Symbol {
         kind,
-        // Note: `Symbol.original_name` is a `StoreStr` —
-        // arena-owned slice whose lifetime is erased;
-        // caller guarantees it outlives the symbol table.
-        original_name: bun_ast::StoreStr::new(original_name),
+        original_name,
         ..Default::default()
     });
 
@@ -559,7 +550,7 @@ impl<'a> LinkerGraph<'a> {
     /// Shared-ref view of a symbol that is known to exist (the `Ref` was
     /// produced by the symbol table itself).
     #[inline]
-    pub(crate) fn symbol(&self, ref_: Ref) -> &Symbol {
+    pub(crate) fn symbol(&self, ref_: Ref) -> &Symbol<'a> {
         self.symbols
             .get_const(ref_)
             .expect("infallible: ref in symbol table")
@@ -569,7 +560,7 @@ impl<'a> LinkerGraph<'a> {
         &mut self,
         source_index: u32,
         kind: symbol::Kind,
-        original_name: &[u8],
+        original_name: &'a [u8],
     ) -> Ref {
         generate_new_symbol(
             &mut self.symbols,
@@ -657,10 +648,10 @@ impl<'a> LinkerGraph<'a> {
     pub(crate) fn load(
         &mut self,
         entry_points: &[Index],
-        sources: &[bun_ast::Source],
+        sources: &[bun_ast::Source<'a>],
         scb: &server_component_boundary::List,
         dynamic_import_entry_points: &[index::Int],
-        entry_point_original_names: &IndexStringMap,
+        entry_point_original_names: &ArrayHashMap<index::Int, &'a [u8]>,
     ) -> Result<(), crate::Error> {
         self.files.set_capacity(sources.len())?;
         for _ in sources {
@@ -686,13 +677,10 @@ impl<'a> LinkerGraph<'a> {
                 entry_point_kinds[source.index.0 as usize] = entry_point::Kind::UserSpecified;
 
                 // Check if this entry point has an original name (from virtual entry resolution)
-                let output_path = match entry_point_original_names.get(i.get()) {
-                    Some(original_name) => RawSlice::new(original_name),
-                    None => RawSlice::new(source.path.text),
-                };
+                let original_name = entry_point_original_names.get(&i.get()).copied();
                 self.entry_points.append_assume_capacity(EntryPoint {
                     source_index: source.index.0,
-                    output_path,
+                    output_path: original_name.unwrap_or(source.path.text),
                 });
             }
 
@@ -709,7 +697,7 @@ impl<'a> LinkerGraph<'a> {
 
                 self.entry_points.append_assume_capacity(EntryPoint {
                     source_index: id,
-                    output_path: RawSlice::new(source.path.text),
+                    output_path: source.path.text,
                 });
             }
 
@@ -803,9 +791,7 @@ impl<'a> LinkerGraph<'a> {
         }
 
         {
-            // Note: `Vec::clone` requires `T: Clone` which `Symbol` does not
-            // derive (it carries a raw `*const [u8]`), so spell out the
-            // bitwise copy explicitly — `Symbol` has no `Drop` impl.
+            // `Symbol` is not `Clone`, so the bitwise copy is spelled out.
             let src_symbols: &[symbol::List] = self.ast.items_symbols();
             let mut symbols: symbol::NestedList = Vec::with_capacity(src_symbols.len());
             for src in src_symbols {
@@ -997,7 +983,7 @@ pub struct File {
     /// This is also initialized for files that are a SCB's generated
     /// reference, pointing to its destination. This forms a lookup map from
     /// a Source.Index to its output path inb reakOutputIntoPieces
-    pub entry_point_chunk_index: u32,
+    pub entry_point_chunk_index: AtomicU32,
 
     pub line_offset_table: bun_sourcemap::line_offset_table::List<bun_alloc::AstAlloc>,
     pub quoted_source_contents: Option<bun_alloc::AstVec<u8>>,
@@ -1007,8 +993,8 @@ impl Default for File {
     fn default() -> Self {
         Self {
             entry_bits: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
-            entry_point_kind: EntryPoint::Kind::None,
-            entry_point_chunk_index: 0,
+            entry_point_kind: entry_point::Kind::None,
+            entry_point_chunk_index: AtomicU32::new(0),
             line_offset_table: bun_sourcemap::line_offset_table::List::new_in(bun_alloc::AstAlloc),
             quoted_source_contents: None,
         }
@@ -1020,8 +1006,8 @@ pub(crate) type FileList = MultiArrayList<File>;
 bun_collections::multi_array_columns! {
     pub trait FileColumns for File {
         entry_bits: AutoBitSet,
-        entry_point_kind: EntryPoint::Kind,
-        entry_point_chunk_index: u32,
+        entry_point_kind: entry_point::Kind,
+        entry_point_chunk_index: AtomicU32,
         line_offset_table: bun_sourcemap::line_offset_table::List<bun_alloc::AstAlloc>,
         quoted_source_contents: Option<bun_alloc::AstVec<u8>>,
     }

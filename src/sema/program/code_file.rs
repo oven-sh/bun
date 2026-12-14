@@ -12,8 +12,8 @@ use crate::import_sites::{AutomaticJsx, JsxMode, find_exported_requires};
 use crate::module_format::{DeclaredModuleType, ModuleFormat, find_format_by_syntax};
 use crate::resolve::{
     CodeImportForm, CodeImportKind, CodeParseRequest, CodeRequest, CodeResolution,
-    EarlyTransformRequest, HostPayload, HostResolution, JsxRuntime, JsxSettings, MacroRequest,
-    ParsedCode, TransformRequest, TranspileSettings, TreeChange,
+    EarlyTransformRequest, HostPayload, HostResolution, JsDocComments, JsxRuntime, JsxSettings,
+    MacroRequest, ParsedCode, TransformRequest, TranspileSettings, TreeChange, basename,
 };
 use std::cmp::Ordering;
 
@@ -109,9 +109,8 @@ pub(super) fn load_code_file<'s, 'r>(
         let was_script =
             is_script_for_project && !tree.hir.has_module_syntax && !imports_jsx_factory;
         mark_as_module(&mut tree.hir);
-        tree.hir.is_script_for_project = was_script && tree.hir.is_forced_module;
-        tree.hir.is_script_with_code =
-            tree.hir.is_script_for_project && tree.hir.declares_beside_code();
+        tree.hir.script_for_project =
+            (was_script && tree.hir.is_forced_module).then(|| tree.hir.script_content());
     }
     if tree.hir.text.is_empty() && tree.hir.source_len as usize == tree.text.len() {
         tree.hir.text = std::mem::take(&mut tree.text);
@@ -269,7 +268,7 @@ pub(super) fn analyze_code_file_again<'s, 'r>(
         is_library: context.host.is_library_file(key.path),
         host_values: previous.host_values,
         jsx: previous.jsx_mode,
-        own_name: arena.alloc_slice_copy(bun_paths::basename_posix(key.path)),
+        own_name: arena.alloc_slice_copy(basename(key.path)),
     };
     let AnalyzedAgain {
         analysis,
@@ -340,7 +339,10 @@ fn accept_tree<'s, 'r>(
         path,
         loader: key.loader,
         options: parse_options_of(context, path, settings, is_javascript),
-        reads_jsdoc: is_javascript,
+        jsdoc: match is_javascript {
+            true => JsDocComments::Read,
+            false => JsDocComments::Ignored,
+        },
         settings,
         declared_module_type: declared_module_type_of(context, path, is_only_imported),
     };
@@ -461,7 +463,7 @@ fn analyze<'s, 'r>(
         is_library: host.is_library_file(path),
         host_values: tree.host_values,
         jsx: jsx_mode,
-        own_name: arena.alloc_slice_copy(bun_paths::basename_posix(path)),
+        own_name: arena.alloc_slice_copy(basename(path)),
     };
     let fold = fold_inputs_of(context, arena, stored_by_mocks);
     let (bound, analysis, host_values) =
@@ -478,7 +480,8 @@ fn analyze<'s, 'r>(
         is_package_type_module: resolver.is_package_type_module(path),
         package: resolver.enclosing_package(path),
         side_effects: resolver.declared_side_effects(path),
-        is_aot_source: !tree.request.reads_jsdoc && resolver.is_in_aot_package(path),
+        is_aot_source: tree.request.jsdoc == JsDocComments::Ignored
+            && resolver.is_in_aot_package(path),
         import_meta_main,
     };
     (bound, analyzed)
@@ -606,6 +609,7 @@ pub(super) fn import_meta_main(
     let (is_entry_point, count) = (context.is_entry_point(file), context.entry_point_count());
     match (is_entry_point, count) {
         _ if context.host.may_any_file_become_main_module() => None,
+        (false, _) if context.is_entry_point_by_another_loader(file) => None,
         (false, _) => Some(false),
         (true, 1) if file.path.len() != key.path.len() => None,
         // A worker that runs the entry point is not the main module.

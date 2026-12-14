@@ -17,13 +17,13 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Config } from "./config.ts";
+import { linksWithLld, type Config } from "./config.ts";
 import {
   overridesDarwinAllocator,
   replacedLibcAllocationSymbols,
   replacedOperatorNewSymbols,
-} from "./deps/mimalloc.ts";
-import { definesLibcFunctions, libcFunctionsScriptPath, versionScriptPath } from "./flags.ts";
+} from "./darwin-allocator.ts";
+import { definesLibcFunctions, libcFunctionsScriptPath, rustLtoInLink, versionScriptPath } from "./flags.ts";
 
 export type BinaryFormat = "elf" | "macho" | "pe";
 
@@ -97,6 +97,8 @@ export interface BinaryExpectations {
   /** Undefined dynamic symbols that must not appear (`*` wildcards). */
   forbiddenImports: string[];
   requiredImports?: string[];
+  /** Texts that the file must hold somewhere, byte for byte. */
+  requiredStrings?: string[];
   /**
    * The exact set of imported symbols, for a program small enough that every import is a decision (the Windows
    * `.bin/` shim). Undefined = only `forbiddenImports` is checked.
@@ -107,7 +109,7 @@ export interface BinaryExpectations {
   /**
    * Allowed static initializers (`*` wildcards over the symbol each
    * .init_array / __init_offsets entry points at). Ours is a codebase with
-   * none of its own; the runtime's (mimalloc, libstdc++'s locale tables,
+   * none of its own; the runtime's (libstdc++'s locale tables,
    * crt) are listed. Undefined = not checkable on this format (PE).
    *
    * Not a list to grow: an initializer from bun/JSC/WTF code is a bug
@@ -123,6 +125,7 @@ export interface BinaryExpectations {
    *
    * A match means that something reachable calls it: find the caller. In the
    * engine it belongs under `#if ASSERT_ENABLED`, in Rust behind the feature.
+   * It also has what LTO has to inline: see `inlinedSymbols()`.
    */
   forbiddenSymbols?: string[];
   elf?: {
@@ -231,8 +234,7 @@ function runtimeInitializers(cfg: Config): string[] {
   const musl = cfg.linux && cfg.abi === "musl";
   const android = cfg.linux && cfg.abi === "android";
 
-  // mimalloc's process attach hook: every target.
-  const initializers = ["_ZL17mi_process_attachv"];
+  const initializers: string[] = [];
   if (gnu || musl) {
     // crtbegin.o (GCC's crt objects).
     initializers.push("frame_dummy");
@@ -299,6 +301,20 @@ function requiredImports(cfg: Config): string[] {
   return [
     "__stack_chk_fail",
     ...(cfg.abi === "gnu" && cfg.release && !cfg.asan ? ["__memcpy_chk", "__snprintf_chk"] : []),
+  ];
+}
+
+/**
+ * The allocator, WebKit and Rust are compiled apart, and each keeps kinds of memory apart only if it was compiled for that.
+ * Each has a message that only such a build has, which is also how anyone can tell from the file that ships. (The
+ * source of each is checked in test/internal/build-hardened-flags.test.ts where it is at hand.)
+ */
+function requiredStrings(cfg: Config): string[] {
+  if (!cfg.hardenedMalloc || cfg.asan) return [];
+  return [
+    "the address window of domain",
+    "error: no memory for the heaps of WebKit's allocator",
+    "error: no memory for the heaps of Bun's allocator",
   ];
 }
 
@@ -406,6 +422,14 @@ function testOnlySymbols(cfg: Config): string[] | undefined {
 }
 
 /**
+ * An `always_inline` C++ function that only Rust calls. It stays behind if the CPU features of the two halves do not
+ * let LTO inline it: rustCpuTargetFlags() in rust.ts.
+ */
+function inlinedSymbols(cfg: Config): string[] {
+  return cfg.lto && rustLtoInLink(cfg) && linksWithLld(cfg) && !cfg.hardened ? ["*highway_brotli_short_codes"] : [];
+}
+
+/**
  * The Windows `.bin/` shim (src/install/windows-shim): `bun install` writes a copy of it next to every package
  * binary, and it runs on every `bun run` of one. It is freestanding: no CRT, no allocator, no formatting machinery,
  * raw NT calls. Everything here is that property stated as a check.
@@ -487,7 +511,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
     ...(cfg.abi === "android" ? ["liblog.so"] : []),
   ];
   const staticInitializers = cfg.asan ? undefined : runtimeInitializers(cfg);
-  const forbiddenSymbols = testOnlySymbols(cfg);
+  const forbiddenSymbols = testOnlySymbols(cfg)?.concat(inlinedSymbols(cfg));
 
   switch (format) {
     case "elf": {
@@ -544,6 +568,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         ...(pinned && { maxSymbolVersions, versionNames }),
         forbiddenImports: forbiddenImports(cfg),
         requiredImports: requiredImports(cfg),
+        requiredStrings: requiredStrings(cfg),
         ...(staticInitializers && { staticInitializers }),
         ...(forbiddenSymbols && { forbiddenSymbols }),
         elf: {
@@ -606,7 +631,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
           ],
           // Node-API and the V8 / node C++ embedder API are exported from the
           // source with __declspec(dllexport) (NAPI_EXTERN, BUN_EXPORT), the
-          // C++ ones under their MSVC-mangled names; symbols.def adds libuv.
+          // C++ ones under their MSVC-mangled names; symbols.def adds uv_*.
           patterns: [
             "napi_*",
             "node_api_*",
@@ -626,16 +651,16 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
             "IPHLPAPI.DLL",
             "KERNEL32.dll",
             "OLEAUT32.dll",
-            "SHELL32.dll",
             "USER32.dll",
             "USERENV.dll",
             "WS2_32.dll",
             "WSOCK32.dll",
             "api-ms-win-core-synch-l1-2-0.dll",
             "bcryptprimitives.dll",
-            "dbghelp.dll",
             "ntdll.dll",
             "ole32.dll",
+            // Only debug builds keep the WTF code that imports these.
+            ...(cfg.debug ? ["SHELL32.dll", "dbghelp.dll"] : []),
           ],
           exact: true,
           allowed: sanitizerLibs,

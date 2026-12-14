@@ -15,9 +15,14 @@ use super::wire;
 use crate::ast::File;
 use crate::code_path;
 use crate::estree::{Dialect, NodeType, Nodes, Object, Sink, VNode, Value};
+use crate::language::Tool;
 use crate::selector::{EsNode, Selector};
 use crate::span::Span;
+use bun_collections::recycle_vec;
 use bun_core::strings::Utf16OffsetTable;
+use bun_sort::SortByNumber;
+use std::cell::RefCell;
+use std::mem::take;
 
 /// The meaning of the number in a word.
 #[derive(Copy, Clone)]
@@ -167,6 +172,33 @@ struct Tree {
     extra: Vec<u8>,
 }
 
+thread_local! {
+    /// Empty lists. New ones for each file would leave the allocator with free memory for every size that a file has had.
+    static SPARE: RefCell<(Vec<VNode<'static>>, Tree)> = RefCell::default();
+}
+
+fn give_back<T>(mut list: Vec<T>, spare: &mut Vec<T>) {
+    if list.capacity() * size_of::<T>() <= 4 << 20 {
+        list.clear();
+        *spare = list;
+    }
+}
+
+/// For a thread that is done with linting
+pub fn drop_spare_lists() {
+    drop(SPARE.take());
+}
+
+impl Drop for Numbered<'_> {
+    fn drop(&mut self) {
+        SPARE.with_borrow_mut(|(nodes, tree)| {
+            give_back(recycle_vec(take(&mut self.nodes)), nodes);
+            give_back(take(&mut self.types), &mut tree.types);
+            give_back(take(&mut self.parents), &mut tree.parents);
+        });
+    }
+}
+
 /// The slot that a node's number gets written to.
 #[derive(Copy, Clone)]
 enum Slot {
@@ -191,6 +223,7 @@ pub(super) struct Writer<'a, 's> {
     text: &'a [u8],
     dialect: Dialect,
     shortens_nodes: bool,
+    tool: Tool,
     offsets: &'s Utf16OffsetTable,
     selectors: &'s [Option<&'s Selector>],
     /// The nodes that match each of `selectors`.
@@ -317,6 +350,13 @@ impl<'a> Writer<'a, '_> {
     }
 
     pub(super) fn into_numbered(self) -> Numbered<'a> {
+        SPARE.with_borrow_mut(|(_, tree)| {
+            give_back(self.tree.starts, &mut tree.starts);
+            give_back(self.tree.ends, &mut tree.ends);
+            give_back(self.tree.fields, &mut tree.fields);
+            give_back(self.tree.lists, &mut tree.lists);
+            give_back(self.tree.strings, &mut tree.strings);
+        });
         Numbered {
             nodes: self.nodes,
             types: self.tree.types,
@@ -343,11 +383,14 @@ impl<'a> Writer<'a, '_> {
         self.tree.ends.push(self.offsets.to_utf16(span.end));
         self.tree.parents.push(parent);
         let open_before = self.open.len();
-        let without_typescript =
-            self.dialect == Dialect::Espree || (self.shortens_nodes && is_short(node_type));
+        // A short node has espree's fields.
+        let dialect = match self.shortens_nodes && is_short(node_type) {
+            true => Dialect::Espree,
+            false => self.dialect,
+        };
         node_type.emit_fields(
             node,
-            without_typescript,
+            dialect,
             &mut Fields {
                 writer: self,
                 id,
@@ -390,6 +433,12 @@ impl<'a> Writer<'a, '_> {
                 let digits = self.string(digits, span);
                 self.tree.lists.push(digits);
                 word(Tag::BigInt, self.tree.lists.len() - 1)
+            }
+            // oxlint keeps which flags there are, and writes them in the order of the alphabet.
+            Value::Object(Object::Regex { pattern, flags }) if self.tool == Tool::Oxlint => {
+                let mut sorted = flags.to_vec();
+                sorted.sort_numbers();
+                self.pair(Tag::RegExpParts, Some(pattern), &sorted, span)
             }
             Value::Object(Object::Regex { pattern, flags }) => {
                 self.pair(Tag::RegExpParts, Some(pattern), flags, span)
@@ -499,7 +548,7 @@ impl<'a> Writer<'a, '_> {
 /// a node of a JavaScript file has them anyway: an `Identifier` has `decorators`, `optional` and `typeAnnotation`.
 /// There they're always `[]`, `false` and `null`, which `layouts.rs` sends once per type.
 pub(super) fn shortens_nodes(file: &File) -> bool {
-    file.language().is_oxlint && file.is_javascript()
+    file.language().is_oxlint() && file.is_javascript()
 }
 
 /// The types whose TypeScript-only fields are the same in every node of a JavaScript file, because anything that would
@@ -538,15 +587,17 @@ pub(super) fn walk<'a, 's>(
     offsets: &'s Utf16OffsetTable,
     selectors: &'s [Option<&'s Selector>],
 ) -> Writer<'a, 's> {
+    let (nodes, tree) = SPARE.take();
     let mut writer = Writer {
         text: file.text(),
         dialect: Dialect::of(file),
         shortens_nodes: shortens_nodes(file),
+        tool: file.language().tool(),
         offsets,
         selectors,
         matches: vec![Vec::new(); selectors.len()],
-        nodes: Vec::new(),
-        tree: Tree::default(),
+        nodes: recycle_vec(nodes),
+        tree,
         extra_units: 0,
         open: Vec::new(),
     };
@@ -575,6 +626,16 @@ impl Writer<'_, '_> {
             alternates.len() as u32,
             0,
         ];
+        let words = [
+            &tree.starts,
+            &tree.ends,
+            &tree.parents,
+            &tree.fields,
+            &tree.lists,
+            &tree.strings,
+        ];
+        let words = HEADER + alternates.len() + words.iter().map(|it| it.len()).sum::<usize>();
+        out.reserve_exact(4 * words + 8 * tree.numbers.len() + tree.types.len() + tree.extra.len());
         wire::words(out, &header);
         for number in &tree.numbers {
             out.extend_from_slice(&number.to_le_bytes());

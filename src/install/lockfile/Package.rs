@@ -4,24 +4,28 @@ use core::mem;
 use bun_collections::{ArrayHashMap, AutoBitSet, MultiArrayList, StringSet, index_sort};
 use bun_core::strings;
 use bun_core::{Global, Output};
-use bun_paths::{self as path, MAX_PATH_BYTES, resolve_path};
+use bun_paths::{self as path, Path};
 use bun_resolver::fs::FileSystem;
 use bun_semver::semver_query::Wildcard;
 use bun_semver::version::VersionInt;
 use bun_semver::{self as semver, ExternalString, String, Version as SemverVersion};
 
 use crate::bun_json::{E, Expr, ExprData};
-use crate::dependency::{Behavior, DependencyExt as _, TagExt as _};
+#[cfg(windows)]
+use crate::dependency::TagExt as _;
+use crate::dependency::{Behavior, DependencyExt as _};
 use crate::lockfile_real as lockfile;
 use crate::lockfile_real::{
     Cloner, DependencySlice, Lockfile, PackageIDSlice, PatchedDep, PendingResolution, Stream,
     StringBuilder, TrustedDependenciesSet,
 };
-use crate::resolution_real::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::resolution_real::{
+    Kind as ResolutionKind, ResolutionType, Tag as ResolutionTag, TaggedValue,
+};
 use crate::versioned_url::VersionedURLType;
 use crate::{
     self as install, Aligner, Bin, Dependency, ExternalStringList, ExternalStringMap, Features,
-    Npm, PackageID, PackageManager, PackageNameHash, TruncatedPackageNameHash, bin,
+    Npm, PackageID, PackageKind, PackageManager, PackageNameHash, TruncatedPackageNameHash, bin,
     default_trusted_dependencies, dependency, initialize_store, invalid_package_id,
 };
 
@@ -106,8 +110,8 @@ pub(crate) fn value_loc_of(source: &bun_ast::Source, key_loc: bun_ast::Loc) -> b
 
 /// Finds `"name"` in the file on disk. The cached tree can be of an edit that is not written.
 fn name_range_on_disk(source: &bun_ast::Source) -> bun_ast::Range {
-    let mut log = bun_ast::Log::init();
-    let Ok(json) = crate::bun_json::ParsedJson::parse_package_json(source, &mut log) else {
+    let log = bun_ast::Log::init();
+    let Ok(json) = crate::bun_json::ParsedJson::parse_package_json(source, &log) else {
         return bun_ast::Range::NONE;
     };
     match json.root.as_property(b"name") {
@@ -117,31 +121,21 @@ fn name_range_on_disk(source: &bun_ast::Source) -> bun_ast::Range {
 }
 
 /// Returns the path in the form that `dependency::Value::Folder` has in local packages, or `None` if it
-/// doesn't fit in `buf`.
-pub(crate) fn folder_relative_to_top_level_dir<'a>(
-    pkg_dir: &[u8],
-    folder: &[u8],
-    buf: &'a mut [u8],
-) -> Option<&'a [u8]> {
+/// is too long. `folder` is as the package.json in `pkg_dir` spells it.
+pub(crate) fn folder_relative_to_top_level_dir(pkg_dir: &[u8], folder: &[u8]) -> Option<Path> {
     let top_level_dir = FileSystem::get().top_level_dir();
-    let joined = resolve_path::join_abs_string_buf_checked::<path::platform::Auto>(
-        top_level_dir,
-        buf,
-        &[pkg_dir, folder],
-    )?;
-    let relative = resolve_path::relative(top_level_dir, joined);
+    let joined = lockfile::join_top_level_dir(&[pkg_dir, &path::from_portable(folder)])?;
+    let mut relative = Path::relative(top_level_dir, &joined).into_portable();
     // empty when the package depends on itself
-    let relative: &[u8] = if relative.is_empty() { b"." } else { relative };
-    let len = relative.len();
-    buf.get_mut(..len)?.copy_from_slice(relative);
-    #[cfg(windows)]
-    path::dangerously_convert_path_to_posix_in_place::<u8>(&mut buf[..len]);
-    Some(&buf[..len])
+    if relative.is_empty() {
+        relative.set(b".");
+    }
+    relative.check_len().ok()
 }
 
 #[cold]
 fn invalid_trusted_dependencies(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     loc: bun_ast::Loc,
 ) -> crate::Error {
@@ -157,16 +151,18 @@ fn invalid_trusted_dependencies(
 /// Warns once per file, because a workspace that changed is parsed twice into the same log.
 #[cold]
 fn warn_ignored_patched_dependencies(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
 ) {
     const TEXT: &[u8] =
         b"ignoring \"patchedDependencies\" in workspace package, move it to the root package.json";
-    let warned = log.msgs.iter().any(|msg| {
-        *msg.data.text == *TEXT
-            && (msg.data.location.as_ref())
-                .is_some_and(|location| *location.file == *source.path.text)
+    let warned = log.msgs.with_taken(|msgs| {
+        msgs.iter().any(|msg| {
+            *msg.data.text == *TEXT
+                && (msg.data.location.as_ref())
+                    .is_some_and(|location| *location.file == *source.path.text)
+        })
     });
     if !warned {
         log.add_range_warning(Some(source), source.range_of_string(key_loc), TEXT);
@@ -177,7 +173,7 @@ fn warn_ignored_patched_dependencies(
 /// `Some`.
 pub(crate) fn parse_append_trusted_dependencies(
     trusted_dependencies: &mut Option<TrustedDependenciesSet>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     json: Expr,
     bump: &bun_alloc::Arena,
@@ -293,9 +289,6 @@ pub trait ResolverContext {
     fn check_bundled_dependencies(&self) -> bool {
         false
     }
-
-    /// Counts strings to be appended by `resolve`.
-    fn count(&mut self, _builder: &mut StringBuilder<'_>, _json: &Expr) {}
 
     /// Produces the package's `Resolution`. Only called when `!is_void()`.
     fn resolve(
@@ -439,31 +432,14 @@ impl Package<u64> {
             self.dependencies.len,
         );
 
-        builder.count(self.name.slice(old_string_buf));
-        self.resolution.count(old_string_buf, &mut *builder);
-        self.meta.count(old_string_buf, &mut *builder);
-        self.scripts.count(old_string_buf, &mut *builder);
-        for patched_dep in old.patched_dependencies.values() {
-            builder.count(patched_dep.path.slice(old.buffers.string_bytes.as_slice()));
-        }
-        let new_extern_string_count =
-            self.bin
-                .count(old_string_buf, old_extern_string_buf, &mut *builder) as usize;
         let old_dependencies: &[Dependency] =
             self.dependencies.get(old.buffers.dependencies.as_slice());
         let old_resolutions: &[PackageID] =
             self.resolutions.get(old.buffers.resolutions.as_slice());
 
-        for dependency in old_dependencies {
-            dependency.count(old_string_buf, &mut *builder);
-        }
-
-        builder.allocate()?;
-
         // should be unnecessary, but Just In Case
         new.buffers.dependencies.reserve(old_dependencies.len());
         new.buffers.resolutions.reserve(old_dependencies.len());
-        new.buffers.extern_strings.reserve(new_extern_string_count);
 
         let prev_len = new.buffers.dependencies.len() as u32;
         let end = prev_len + (old_dependencies.len() as u32);
@@ -481,9 +457,6 @@ impl Package<u64> {
         debug_assert_eq!(new.buffers.dependencies.len(), end as usize);
         debug_assert_eq!(new.buffers.resolutions.len(), end as usize);
 
-        let new_extern_strings_start = new.buffers.extern_strings.len();
-        bun_core::vec::grow_default(&mut new.buffers.extern_strings, new_extern_string_count);
-
         let id = new.packages.len() as PackageID;
 
         let pkg_value = Package {
@@ -491,8 +464,7 @@ impl Package<u64> {
             bin: self.bin.clone_with_buffers(
                 old_string_buf,
                 old_extern_string_buf,
-                new_extern_strings_start as u32,
-                &mut new.buffers.extern_strings[new_extern_strings_start..],
+                &mut new.buffers.extern_strings,
                 &mut *builder,
             ),
             name_hash: self.name_hash,
@@ -515,8 +487,6 @@ impl Package<u64> {
                 )?;
             }
         }
-
-        builder.clamp();
 
         let new_package = new.append_package_with_id(&pkg_value, id)?;
 
@@ -567,79 +537,53 @@ impl Package<u64> {
 
     pub(crate) fn from_npm(
         lockfile: &mut Lockfile,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         log_level: crate::LogLevel,
         manifest: &Npm::PackageManifest,
         version: SemverVersion,
         package_version_ptr: &Npm::PackageVersion,
         features: Features,
-    ) -> crate::Result<Self> {
+    ) -> Self {
         #[allow(non_snake_case)]
         let FEATURES = features;
         let mut package = Self::default();
 
         let package_version = *package_version_ptr;
 
-        let dependency_groups: &[DependencyGroup] = &{
-            let mut out: Vec<DependencyGroup> = Vec::with_capacity(4);
+        let dependency_groups: &[(&DependencyGroup, &ExternalStringMap)] = &{
+            let mut out = Vec::with_capacity(4);
             if FEATURES.dependencies {
-                out.push(DependencyGroup::DEPENDENCIES);
+                out.push((
+                    &DependencyGroup::DEPENDENCIES,
+                    &package_version.dependencies,
+                ));
             }
             if FEATURES.dev_dependencies {
-                out.push(DependencyGroup::DEV);
+                out.push((&DependencyGroup::DEV, &package_version.dev_dependencies));
             }
             if FEATURES.optional_dependencies {
-                out.push(DependencyGroup::OPTIONAL);
+                out.push((
+                    &DependencyGroup::OPTIONAL,
+                    &package_version.optional_dependencies,
+                ));
             }
             if FEATURES.peer_dependencies {
-                out.push(DependencyGroup::PEER);
+                out.push((&DependencyGroup::PEER, &package_version.peer_dependencies));
             }
             out
         };
 
         let mut string_builder = crate::string_builder!(lockfile);
 
-        let mut total_dependencies_count: u32 = 0;
-        let bin_extern_strings_count: u32;
+        let mut total_dependencies_count: u32 = (dependency_groups.iter())
+            .map(|(_, map)| map.value.len)
+            .sum();
 
-        // --- Counting
-        {
-            string_builder.count(manifest.name());
-            version.count(&manifest.string_buf, &mut string_builder);
-
-            for group in dependency_groups {
-                let map: ExternalStringMap = package_version.dep_group(group.field);
-                let keys = map.name.get(&manifest.external_strings);
-                let version_strings = map.value.get(&manifest.external_strings_for_versions);
-                total_dependencies_count += map.value.len;
-
-                debug_assert_eq!(keys.len(), version_strings.len());
-                for (key, ver) in keys.iter().zip(version_strings.iter()) {
-                    string_builder.count(key.slice(&manifest.string_buf));
-                    string_builder.count(ver.slice(&manifest.string_buf));
-                }
-            }
-
-            bin_extern_strings_count = package_version.bin.count(
-                &manifest.string_buf,
-                &manifest.extern_strings_bin_entries,
-                &mut string_builder,
-            );
-        }
-
-        string_builder.count(manifest.str(&package_version_ptr.tarball_url));
-
-        string_builder.allocate()?;
-        let extern_strings_list = &mut lockfile.buffers.extern_strings;
         let dependencies_list = &mut lockfile.buffers.dependencies;
         let resolutions_list = &mut lockfile.buffers.resolutions;
         dependencies_list.reserve(total_dependencies_count as usize);
         resolutions_list.reserve(total_dependencies_count as usize);
-        let extern_old_len = extern_strings_list.len();
-        let extern_strings_slice =
-            bun_core::vec::grow_default(extern_strings_list, bin_extern_strings_count as usize);
 
-        // -- Cloning
         {
             let package_name: ExternalString =
                 string_builder.append::<ExternalString>(manifest.name());
@@ -665,8 +609,7 @@ impl Package<u64> {
             let dependencies = &mut dependencies_list[dep_start..total_len];
 
             total_dependencies_count = 0;
-            for group in dependency_groups {
-                let map: ExternalStringMap = package_version.dep_group(group.field);
+            for (group, map) in dependency_groups {
                 let keys = map.name.get(&manifest.external_strings);
                 let version_strings = map.value.get(&manifest.external_strings_for_versions);
 
@@ -752,7 +695,7 @@ impl Package<u64> {
                             Some(name.hash),
                             sliced.slice,
                             &sliced,
-                            Some(&mut *log),
+                            Some(log),
                             // An `npm:` alias in a registry manifest applies to this dependency
                             // only, so it is not registered as one of the project's aliases.
                             None,
@@ -783,8 +726,7 @@ impl Package<u64> {
             package.bin = package_version.bin.clone_with_buffers(
                 &manifest.string_buf,
                 &manifest.extern_strings_bin_entries,
-                extern_old_len as u32,
-                extern_strings_slice,
+                &mut lockfile.buffers.extern_strings,
                 &mut string_builder,
             );
 
@@ -814,8 +756,7 @@ impl Package<u64> {
             // Shrink off the unused default-initialized tail (`new_length <= total_len`).
             dependencies_list.truncate(new_length);
 
-            string_builder.clamp();
-            return Ok(package);
+            package
         }
     }
 }
@@ -926,8 +867,8 @@ impl DiffSummary {
         if self.first_change.is_some() {
             return;
         }
-        let workspace: &[u8] = match owner.resolution.tag {
-            ResolutionTag::Workspace => owner.resolution.workspace().slice(buf),
+        let workspace: &[u8] = match owner.resolution.kind() {
+            ResolutionKind::Workspace(workspace) => workspace.slice(buf),
             _ => b"",
         };
         self.first_change = Some(ChangedDependency {
@@ -970,7 +911,7 @@ impl DiffSummary {
 impl Diff {
     pub(crate) fn generate(
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         from_lockfile: &mut Lockfile,
         to_lockfile: &mut Lockfile,
         from: &Package,
@@ -995,7 +936,7 @@ impl Diff {
     // The root summary's `remove` is the count of distinct names removed across root + workspaces.
     fn generate_inner(
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         from_lockfile: &mut Lockfile,
         to_lockfile: &mut Lockfile,
         from: &Package,
@@ -1021,9 +962,11 @@ impl Diff {
         let none_named = pm.update_requests.is_empty();
         let named_update_here = none_named
             || crate::update_scope::UpdateScope::of(&*pm).contains_workspace(
-                from.resolution.tag == ResolutionTag::Root,
-                from.name_hash,
-                from.name.slice(from_buf!()),
+                crate::package_manager::Importer::new(
+                    from.resolution.tag,
+                    from.name_hash,
+                    from.name.slice(from_buf!()),
+                ),
             );
         // Re-derived after each package.json parse, which may grow `to_lockfile`'s dependencies.
         let mut to_deps: bun_ptr::RawSlice<Dependency> = to
@@ -1376,7 +1319,7 @@ impl Diff {
                     let (source_ref, json_root): (bun_ptr::ParentRef<bun_ast::Source>, Expr) =
                         match pm
                             .workspace_package_json_cache
-                            .get_with_path(&mut *log, package_json_path.slice(), Default::default())
+                            .get_with_path(log, &package_json_path, Default::default())
                             .unwrap()
                         {
                             Ok(entry) => (bun_ptr::ParentRef::new(&entry.source), entry.root),
@@ -1438,11 +1381,8 @@ impl Diff {
                         && !from_pkg.scripts.filled
                         && workspace_pkg.scripts.has_any()
                     {
-                        let mut builder = from_lockfile.string_builder();
-                        workspace_pkg.scripts.count(to_buf!(), &mut builder);
-                        builder.allocate()?;
-                        let scripts = workspace_pkg.scripts.clone_into(to_buf!(), &mut builder);
-                        builder.clamp();
+                        let scripts = (workspace_pkg.scripts)
+                            .clone_into(to_buf!(), &mut from_lockfile.string_builder());
                         let member = from_resolutions[i] as usize;
                         from_lockfile.packages.items_scripts_mut()[member] = scripts;
                         from_lockfile.packages.items_meta_mut()[member]
@@ -1659,7 +1599,7 @@ impl Diff {
     #[inline(never)]
     fn generate_folder(
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         from_lockfile: &mut Lockfile,
         to_lockfile: &mut Lockfile,
         from_package_id: PackageID,
@@ -1675,20 +1615,19 @@ impl Diff {
         ]) else {
             return Ok(None);
         };
-        let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), package_json_path.slice())
-        else {
+        let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &package_json_path) else {
             return Ok(None);
         };
         let source =
-            bun_ast::Source::init_path_string(package_json_path.slice(), contents.as_slice());
+            bun_ast::Source::init_path_string(package_json_path.as_bytes(), contents.as_slice());
         let mut folder_pkg = Package::default();
         // Its messages point into `source`. The resolver reports them when it reads the directory.
-        let mut parse_log = bun_ast::Log::init();
+        let parse_log = bun_ast::Log::init();
         if folder_pkg
             .parse(
                 to_lockfile,
                 pm,
-                &mut parse_log,
+                &parse_log,
                 &source,
                 &mut (),
                 Features::FOLDER,
@@ -1713,7 +1652,7 @@ impl Diff {
 
     #[cold]
     #[inline(never)]
-    fn warn_folder_is_out_of_date(log: &mut bun_ast::Log, lockfile: &Lockfile, folder: PackageID) {
+    fn warn_folder_is_out_of_date(log: &bun_ast::Log, lockfile: &Lockfile, folder: PackageID) {
         log.add_warning_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -1737,16 +1676,15 @@ impl Diff {
         to_buf: &[u8],
     ) -> bool {
         let packages = &from_lockfile.packages;
-        let (Some(resolution), Some(npm)) = (
-            packages.items_resolution().get(locked as usize),
+        let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
+            (packages.items_resolution().get(locked as usize)).map(ResolutionType::kind),
             to_dep.version.try_npm(),
         ) else {
             return false;
         };
         let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        resolution.tag == ResolutionTag::Npm
-            && (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
-            && (npm.version).satisfies(resolution.npm().version, to_buf, from_buf)
+        (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
+            && (npm.version).satisfies(resolved.version, to_buf, from_buf)
     }
 
     /// The parsed root has no row for a dependency that is also in `optionalDependencies`, so this
@@ -1754,7 +1692,7 @@ impl Diff {
     #[cold]
     fn is_still_in_root_manifest(
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         dep: &Dependency,
         buf: &[u8],
     ) -> bool {
@@ -1770,7 +1708,7 @@ impl Diff {
         };
         let Ok(entry) = pm
             .workspace_package_json_cache
-            .get_with_path(log, path.slice(), Default::default())
+            .get_with_path(log, &path, Default::default())
             .unwrap()
         else {
             return false;
@@ -1850,22 +1788,21 @@ impl Diff {
         let packages = &from_lockfile.packages;
         let to_buf = to_lockfile.buffers.string_bytes.as_slice();
         let declared = to_lockfile.catalogs.resolve_range(to_buf, to_dep);
-        let (Some(resolution), Some(npm)) = (
-            packages.items_resolution().get(locked as usize),
+        let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
+            (packages.items_resolution().get(locked as usize)).map(ResolutionType::kind),
             declared.try_npm(),
         ) else {
             return false;
         };
         let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        resolution.tag == ResolutionTag::Npm
-            // bun.lock binds rows by name, so an optional row that never resolved can point anywhere.
-            && !to_dep.behavior.is_peer()
+        // bun.lock binds rows by name, so an optional row that never resolved can point anywhere.
+        !to_dep.behavior.is_peer()
             && !to_dep.behavior.is_optional()
             // `*` can pin the prerelease that `latest` points at, which no range "satisfies".
-            && !resolution.npm().version.tag.has_pre()
+            && !resolved.version.tag.has_pre()
             && (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
             && !to_lockfile.overrides.has_rule_for_name(to_dep.name_hash)
-            && !(npm.version).satisfies(resolution.npm().version, to_buf, from_buf)
+            && !(npm.version).satisfies(resolved.version, to_buf, from_buf)
             // A name in two groups gets one version, which only has to fit one of the ranges.
             && (to_deps.iter())
                 .filter(|other| {
@@ -2004,7 +1941,7 @@ impl Package<u64> {
         &mut self,
         lockfile: &mut Lockfile,
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         resolver: &mut R,
         features: Features,
@@ -2027,7 +1964,7 @@ impl Package<u64> {
     }
 
     /// Borrow-splitting bridge for `processDependencyList`, with `Features::NPM`. Borrowck
-    /// rejects passing `manager.lockfile`, `manager`, `manager.log` as three separate args
+    /// rejects passing `manager.lockfile` and `manager` as separate args
     /// overlapping `&mut self`, so split via raw pointer here.
     pub(crate) fn parse_from_real_manager<R: ResolverContext>(
         &mut self,
@@ -2035,11 +1972,10 @@ impl Package<u64> {
         source: &bun_ast::Source,
         resolver: &mut R,
     ) -> crate::Result<()> {
-        let log = manager.log_mut();
+        let log = manager.log;
         let lockfile: *mut Lockfile = &raw mut *manager.lockfile;
         // SAFETY: the `Box<Lockfile>` allocation lies outside `*manager`. `parse_with_json`
-        // derefs `pm.lockfile` only under `Features::workspaces`, which `NPM` does not set,
-        // and never `pm.log`.
+        // derefs `pm.lockfile` only under `Features::workspaces`, which `NPM` does not set.
         let lockfile = unsafe { &mut *lockfile };
         self.parse(lockfile, manager, log, source, resolver, Features::NPM)
     }
@@ -2050,7 +1986,7 @@ impl Package<u64> {
         linked_members: &mut lockfile::LinkedMembers,
         duplicate_checker_map: &mut lockfile::DuplicateCheckerMap,
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         group: &DependencyGroup,
         string_builder: &mut StringBuilder<'_>,
@@ -2065,7 +2001,7 @@ impl Package<u64> {
         let nameless_alias = dependency::nameless_npm_alias(version);
         if external_alias.value.is_empty() || nameless_alias.is_some() {
             // Packages that others publish do have these, and that is not this project's error.
-            if !(features.is_main || features.is_workspace) {
+            if !features.kind.is_project() {
                 log.add_warning_fmt_no_excerpt(
                     source,
                     key_loc,
@@ -2108,14 +2044,20 @@ impl Package<u64> {
                 | dependency::version::Tag::Folder
                 | dependency::version::Tag::Symlink
                 | dependency::version::Tag::Tarball => {
+                    let to_posix = |path: &mut [u8]| {
+                        path::to_portable_in_place(path);
+                        if let [drive, b':', b'/', ..] = path {
+                            drive.make_ascii_uppercase();
+                        }
+                    };
                     if String::can_inline(version) {
                         let mut copy = string_builder.append::<String>(version);
-                        path::dangerously_convert_path_to_posix_in_place::<u8>(&mut copy.bytes);
+                        to_posix(&mut copy.bytes);
                         break 'brk copy;
                     } else {
                         let str_ = string_builder.append::<String>(version);
                         let ptr = str_.ptr();
-                        path::dangerously_convert_path_to_posix_in_place::<u8>(
+                        to_posix(
                             &mut string_builder.string_bytes
                                 [ptr.off as usize..(ptr.off + ptr.len) as usize],
                         );
@@ -2137,10 +2079,10 @@ impl Package<u64> {
             sliced.slice,
             tag,
             &sliced,
-            Some(&mut *log),
+            Some(log),
             // Only the project's own `npm:` aliases are registered. An alias that another package
             // declares applies to that dependency only.
-            (features.is_main || features.is_workspace).then_some(&mut *pm),
+            features.kind.is_project().then_some(&mut *pm),
         )
         .unwrap_or_default();
         let mut workspace_range: Option<(semver::query::Group, &[u8])> = None;
@@ -2200,7 +2142,7 @@ impl Package<u64> {
             );
         }
 
-        let unsafe_folder_path = |log: &mut bun_ast::Log, buf: &[u8]| {
+        let unsafe_folder_path = |log: &bun_ast::Log, buf: &[u8]| {
             log.add_error_fmt(
                 source,
                 value_loc_of(source, key_loc),
@@ -2216,17 +2158,16 @@ impl Package<u64> {
         match dependency_version.value {
             // Cache packages (`Features::NPM`) keep these package-relative, like `from_npm`.
             dependency::Value::Folder(target) | dependency::Value::Symlink(target)
-                if (features.is_main || features.is_workspace || features.is_folder)
+                if features.kind != PackageKind::Other
                     && (!is_link || dependency::is_link_path(target.slice(buf))) =>
             {
-                let mut folder_buf = bun_paths::path_buffer_pool::get();
                 let Some(relative) = folder_relative_to_top_level_dir(
-                    source.path.name().dir,
+                    workspace_map::package_json_dir(source),
                     target.slice(buf),
-                    &mut folder_buf.0,
                 ) else {
                     return Err(unsafe_folder_path(log, buf));
                 };
+                let relative = relative.as_bytes();
                 dependency_version.value = if is_link {
                     let path = dependency::link_path_for_lockfile(relative);
                     dependency::Value::Symlink(string_builder.append::<String>(&path))
@@ -2273,7 +2214,7 @@ impl Package<u64> {
                         path.slice,
                         dependency::version::Tag::Workspace,
                         &path,
-                        Some(&mut *log),
+                        Some(log),
                         Some(&mut *pm),
                     ) {
                         dependency_version.value = dep.value;
@@ -2285,7 +2226,7 @@ impl Package<u64> {
                 // is not added to `workspace_paths`.
                 let mut version_buf: &[u8] = buf;
                 if workspace_path.is_none()
-                    && (features.is_main || features.is_workspace)
+                    && features.kind.is_project()
                     && tag.is_none()
                     && name_hash != 0
                     && name_hash == pm.workspace_root_name_hash
@@ -2293,7 +2234,7 @@ impl Package<u64> {
                     workspace_path = Some(String::from(b"."));
                     version_buf = &pm.workspace_root_version;
                     let parsed = SemverVersion::parse_utf8(version_buf);
-                    workspace_version = (parsed.valid && parsed.wildcard == Wildcard::None)
+                    workspace_version = (parsed.is_valid() && parsed.wildcard == Wildcard::None)
                         .then(|| parsed.version.min());
                 }
                 if let Some(path) = workspace_path {
@@ -2335,25 +2276,28 @@ impl Package<u64> {
                     }
 
                     dependency_version.value = dependency::Value::Workspace(path);
-                } else if features.is_main || features.is_workspace {
+                } else if features.kind.is_project() {
                     let workspace = workspace_str.slice(buf);
-                    let mut relative_buf;
+                    let relative_path;
                     // An empty spec names no workspace and no path, so it resolves like `*`.
                     let relative: &[u8] = if workspace == b"*"
                         || strings::trim(workspace, &strings::WHITESPACE_CHARS).is_empty()
                     {
                         b"*"
                     } else {
-                        relative_buf = bun_paths::path_buffer_pool::get();
+                        let dir = workspace_map::package_json_dir(source);
                         // `.` for `workspace:.` in the root package.json
-                        match folder_relative_to_top_level_dir(
-                            source.path.name().dir,
-                            workspace,
-                            &mut relative_buf.0,
-                        ) {
-                            Some(relative) => relative,
-                            None => return Err(unsafe_folder_path(log, buf)),
-                        }
+                        let Some(path) = (if tag.is_some() {
+                            // The path of a directory that "workspaces" led to, not a spelling.
+                            let member_dir = path::Path::resolve(&[dir, workspace]);
+                            folder_relative_to_top_level_dir(&member_dir, b".")
+                        } else {
+                            folder_relative_to_top_level_dir(dir, workspace)
+                        }) else {
+                            return Err(unsafe_folder_path(log, buf));
+                        };
+                        relative_path = path;
+                        &relative_path
                     };
                     let path = string_builder.append::<String>(relative);
                     let buf = string_builder.string_bytes.as_slice();
@@ -2427,7 +2371,7 @@ impl Package<u64> {
             name_hash: external_alias.hash,
             version: dependency_version,
         };
-        if !(FEATURES.is_main || FEATURES.is_workspace) {
+        if !FEATURES.kind.is_project() {
             lockfile::CatalogMap::strip_reference(&mut this_dep);
         }
 
@@ -2494,7 +2438,7 @@ impl Package<u64> {
         &mut self,
         lockfile: &mut Lockfile,
         pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         json: Expr,
         resolver: &mut dyn ResolverContext,
@@ -2509,7 +2453,7 @@ impl Package<u64> {
         let mut string_builder = crate::string_builder!(lockfile);
         let mut total_dependencies_count: u32 = 0;
 
-        self.meta.origin = if FEATURES.is_main {
+        self.meta.origin = if FEATURES.kind == PackageKind::Main {
             install::Origin::Local
         } else {
             install::Origin::Npm
@@ -2517,13 +2461,14 @@ impl Package<u64> {
         self.name = String::default();
         self.name_hash = 0;
 
-        // -- Count the sizes
         let name: &[u8] = 'name: {
             if let Some(name_q) = json.as_property(b"name") {
                 if let Some(name) = name_q.expr.as_utf8(&bump) {
                     if !name.is_empty() {
                         // Non-root names become bun.lock `packages` keys, read back only if safe.
-                        if FEATURES.is_main || dependency::is_safe_lockfile_package_name(name) {
+                        if FEATURES.kind == PackageKind::Main
+                            || dependency::is_safe_lockfile_package_name(name)
+                        {
                             break 'name name;
                         }
                         if resolver.fallback_name().is_none() {
@@ -2546,67 +2491,6 @@ impl Package<u64> {
                 None => b"",
             }
         };
-        if !name.is_empty() {
-            string_builder.count(name);
-        }
-
-        if FEATURES.patched_dependencies {
-            if let Some(patched_deps) = json.as_property(b"patchedDependencies") {
-                if let Some(rows) = JsonObjectStringRows::new(&patched_deps.expr, &bump) {
-                    for (_, value, _) in rows {
-                        if let Some(value) = value {
-                            string_builder.count(value);
-                        }
-                    }
-                }
-            }
-        }
-
-        if !FEATURES.is_main {
-            if let Some(version_q) = json.as_property(b"version") {
-                if let Some(version_str) = version_q.expr.as_utf8(&bump) {
-                    string_builder.count(version_str);
-                }
-            }
-        }
-        'bin: {
-            if let Some(bin) = json.as_property(b"bin") {
-                if let Some(rows) = JsonObjectStringRows::new(&bin.expr, &bump) {
-                    for (k, v, _) in rows {
-                        let Some(v) = v else {
-                            continue;
-                        };
-                        string_builder.count(k);
-                        string_builder.count(v);
-                    }
-                    break 'bin;
-                }
-                if bin.expr.is_string() {
-                    if let Some(str_) = bin.expr.as_utf8(&bump) {
-                        // The build pass reads `directories.bin` when `bin` is empty.
-                        if !str_.is_empty() {
-                            string_builder.count(str_);
-                            break 'bin;
-                        }
-                    }
-                }
-            }
-
-            if let Some(dirs) = json.as_property(b"directories") {
-                if let Some(bin_prop) = dirs.expr.as_property(b"bin") {
-                    if let Some(str_) = bin_prop.expr.as_utf8(&bump) {
-                        string_builder.count(str_);
-                        break 'bin;
-                    }
-                }
-            }
-        }
-
-        Scripts::parse_count(&mut string_builder, json);
-
-        if !resolver.is_void() {
-            resolver.count(&mut string_builder, &json);
-        }
 
         let dependency_groups: Vec<DependencyGroup> = {
             let mut out: Vec<DependencyGroup> = Vec::with_capacity(5);
@@ -2661,8 +2545,6 @@ impl Package<u64> {
                         let key: &[u8] = bump.alloc_slice_copy(key);
                         optional_peer_dependencies
                             .put_assume_capacity(semver::string::Builder::string_hash(key), key);
-                        string_builder.count(key);
-                        string_builder.count(b"*");
                         total_dependencies_count += 1;
                     });
             }
@@ -2702,7 +2584,6 @@ impl Package<u64> {
                             arr,
                             source,
                             dependencies_q.loc,
-                            Some(&mut string_builder),
                             missing_workspace,
                         )?;
                         break 'brk;
@@ -2728,7 +2609,10 @@ impl Package<u64> {
                                     } else {
                                         value_loc_of(source, packages_query.loc)
                                     };
-                                if !packages_expr.is_array() {
+                                let Some(packages_arr) = workspace_map::NamesArray::from_expr(
+                                    &packages_expr,
+                                    packages_loc,
+                                ) else {
                                     let _ = log.add_error_fmt(
                                         source,
                                         packages_loc,
@@ -2737,19 +2621,13 @@ impl Package<u64> {
                                         ),
                                     );
                                     return Err(crate::Error::InvalidPackageJSON);
-                                }
-                                let packages_arr = workspace_map::NamesArray::from_expr(
-                                    &packages_expr,
-                                    packages_loc,
-                                )
-                                .expect("is_array was checked above");
+                                };
                                 total_dependencies_count += workspace_names.process_names_array(
                                     &mut pm.workspace_package_json_cache,
                                     log,
                                     packages_arr,
                                     source,
                                     packages_loc,
-                                    Some(&mut string_builder),
                                     missing_workspace,
                                 )?;
                             }
@@ -2801,8 +2679,8 @@ impl Package<u64> {
                             break 'brk;
                         }
                         let count = rows.len() as u32;
-                        for (key, value, key_loc) in rows {
-                            let Some(value) = value else {
+                        for (_, value, key_loc) in rows {
+                            if value.is_none() {
                                 let _ = bun_ast::add_error_pretty!(
                                     log,
                                     source,
@@ -2811,19 +2689,6 @@ impl Package<u64> {
                                     bstr::BStr::new(group.prop)
                                 );
                                 return Err(crate::Error::InvalidPackageJSON);
-                            };
-
-                            string_builder.count(key);
-                            string_builder.count(value);
-
-                            // If it's a folder or workspace, pessimistically assume we will need a maximum path
-                            match dependency::version::Tag::infer(dependency::trim_literal(value)) {
-                                dependency::version::Tag::Folder
-                                | dependency::version::Tag::Workspace
-                                | dependency::version::Tag::Symlink => {
-                                    string_builder.cap += MAX_PATH_BYTES;
-                                }
-                                _ => {}
                             }
                         }
                         total_dependencies_count += count;
@@ -2863,26 +2728,7 @@ impl Package<u64> {
             )?;
         }
 
-        if FEATURES.is_main {
-            lockfile.overrides.parse_count(
-                pm,
-                log,
-                source,
-                &workspace_names,
-                json,
-                &mut string_builder,
-            );
-
-            if let Some(workspaces_expr) = json.get(b"workspaces") {
-                lockfile
-                    .catalogs
-                    .parse_count(workspaces_expr, &mut string_builder);
-            }
-
-            // Count catalog strings in top-level package.json as well, since parseAppend
-            // might process them later if no catalogs were found in workspaces
-            lockfile.catalogs.parse_count(json, &mut string_builder);
-
+        if FEATURES.kind == PackageKind::Main {
             lockfile.package_extensions.parse(log, source, &json);
 
             install::postinstall_optimizer::PostinstallOptimizer::from_package_json(
@@ -2891,7 +2737,6 @@ impl Package<u64> {
             )?;
         }
 
-        string_builder.allocate()?;
         lockfile
             .buffers
             .dependencies
@@ -2915,7 +2760,7 @@ impl Package<u64> {
             self.name_hash = external_string.hash;
         }
 
-        if !FEATURES.is_main {
+        if FEATURES.kind != PackageKind::Main {
             if !resolver.is_void() {
                 self.resolution = resolver.resolve(&mut string_builder, &json)?;
             }
@@ -2943,7 +2788,7 @@ impl Package<u64> {
                     }
                 }
             }
-        } else if FEATURES.is_workspace {
+        } else if FEATURES.kind == PackageKind::Workspace {
             if let Some(patched_deps) = json.as_property(b"patchedDependencies") {
                 warn_ignored_patched_dependencies(log, source, patched_deps.loc);
             }
@@ -2953,12 +2798,11 @@ impl Package<u64> {
             if let Some(bin) = json.as_property(b"bin") {
                 if let Some(rows) = JsonObjectStringRows::new(&bin.expr, &bump) {
                     // npm (normalize-package-bin) skips an entry whose value is not a string.
-                    let mut entries = rows.filter_map(|(k, v, _)| Some((k, v?)));
-                    match entries.clone().count() {
-                        0 => {}
-                        1 => {
-                            let (bin_name, value) = entries.next().expect("counted: one entry");
-
+                    let entries = rows.filter_map(|(k, v, _)| Some((k, v?)));
+                    let mut counted = entries.clone();
+                    match (counted.next(), counted.count()) {
+                        (None, _) => {}
+                        (Some((bin_name, value)), 0) => {
                             self.bin = Bin {
                                 tag: bin::Tag::NamedFile,
                                 value: bin::Value::init_named_file([
@@ -2968,9 +2812,9 @@ impl Package<u64> {
                                 ..Default::default()
                             };
                         }
-                        n => {
+                        (Some(_), others) => {
                             let current_len = lockfile.buffers.extern_strings.len();
-                            let count = n * 2;
+                            let count = (others + 1) * 2;
                             lockfile.buffers.extern_strings.reserve_exact(count);
                             let extern_strings = bun_core::vec::grow_default(
                                 &mut lockfile.buffers.extern_strings,
@@ -3042,7 +2886,7 @@ impl Package<u64> {
         if !resolver.is_void() {
             let has_scripts = self.scripts.has_any()
                 || self.scripts.wants_default_node_gyp(
-                    source.path.name().dir,
+                    workspace_map::package_json_dir(source),
                     Some(scripts::gypfile_from_json(json)),
                 );
             self.meta.set_has_install_script(has_scripts);
@@ -3082,7 +2926,7 @@ impl Package<u64> {
             }
         }
 
-        if FEATURES.is_main {
+        if FEATURES.kind == PackageKind::Main {
             pm.workspace_root_name_hash = self.name_hash;
             let version = json.get(b"version").and_then(|v| v.as_utf8(&bump));
             pm.workspace_root_version = version.unwrap_or_default().into();
@@ -3128,13 +2972,11 @@ impl Package<u64> {
                                     continue;
                                 }
                                 if strings::eql_long(&value.name, &entry.name) {
-                                    let note_abs_path = bun_core::ZBox::from_bytes(
-                                        resolve_path::join_abs_string_z::<path::platform::Auto>(
-                                            root_dir,
-                                            &[note_path, b"package.json"],
-                                        )
-                                        .as_bytes(),
-                                    );
+                                    let note_abs_path = path::Path::resolve(&[
+                                        root_dir,
+                                        note_path,
+                                        b"package.json",
+                                    ]);
 
                                     let note_src = match bun_ast::to_source(
                                         &note_abs_path,
@@ -3161,13 +3003,7 @@ impl Package<u64> {
                             break 'notes notes;
                         };
 
-                        let abs_path = bun_core::ZBox::from_bytes(
-                            resolve_path::join_abs_string_z::<path::platform::Auto>(
-                                root_dir,
-                                &[path_, b"package.json"],
-                            )
-                            .as_bytes(),
-                        );
+                        let abs_path = path::Path::resolve(&[root_dir, path_, b"package.json"]);
 
                         let src = match bun_ast::to_source(&abs_path, Default::default()) {
                             Ok(s) => s,
@@ -3215,7 +3051,7 @@ impl Package<u64> {
                                 .value
                                 .sliced(string_builder.string_bytes.as_slice());
                             let result = SemverVersion::parse(sliced);
-                            if result.valid && result.wildcard == Wildcard::None {
+                            if result.is_valid() && result.wildcard == Wildcard::None {
                                 break 'brk Some(result.version.min());
                             }
                         }
@@ -3290,9 +3126,7 @@ impl Package<u64> {
                             let mut dep = dep_;
                             if group.behavior.is_peer()
                                 && (optional_peer_dependencies.swap_remove(&external_name.hash)
-                                    || (!FEATURES.is_main
-                                        && !FEATURES.is_workspace
-                                        && key == b"bun"))
+                                    || (!FEATURES.kind.is_project() && key == b"bun"))
                             {
                                 dep.behavior.insert(Behavior::OPTIONAL);
                             }
@@ -3366,7 +3200,7 @@ impl Package<u64> {
             .append(&mut package_dependencies);
 
         // This function depends on package.dependencies being set, so it is done at the very end.
-        if FEATURES.is_main {
+        if FEATURES.kind == PackageKind::Main {
             lockfile.overrides.parse_append(
                 pm,
                 lockfile.buffers.dependencies.as_slice(),
@@ -3411,7 +3245,6 @@ impl Package<u64> {
             );
         }
 
-        string_builder.clamp();
         Ok(())
     }
 }
@@ -3470,7 +3303,7 @@ pub mod serializer {
                     })?;
                 }
             } else {
-                // SAFETY: these fields have explicit padding, and `bin::Value::init_*` sets every byte.
+                // SAFETY: these fields have explicit padding.
                 let bytes = unsafe { list.column_bytes(field as usize) };
                 bun_output::scoped_log!(
                     Lockfile,
@@ -3572,21 +3405,19 @@ pub mod serializer {
                     dependencies: old.dependencies,
                     resolutions: old.resolutions,
                     scripts: old.scripts,
-                    resolution: Resolution::init(match old.resolution.tag {
-                        ResolutionTag::Root => TaggedValue::Root,
-                        ResolutionTag::Npm => TaggedValue::Npm(old.resolution.npm().migrate()),
-                        ResolutionTag::Folder => TaggedValue::Folder(*old.resolution.folder()),
-                        ResolutionTag::LocalTarball => {
-                            TaggedValue::LocalTarball(*old.resolution.local_tarball())
+                    resolution: Resolution::init(match old.resolution.kind() {
+                        ResolutionKind::Root => TaggedValue::Root,
+                        ResolutionKind::Npm(npm) => TaggedValue::Npm(npm.migrate()),
+                        ResolutionKind::Folder(folder) => TaggedValue::Folder(*folder),
+                        ResolutionKind::LocalTarball(tarball) => {
+                            TaggedValue::LocalTarball(*tarball)
                         }
-                        ResolutionTag::Github => TaggedValue::Github(*old.resolution.github()),
-                        ResolutionTag::Git => TaggedValue::Git(*old.resolution.git()),
-                        ResolutionTag::Symlink => TaggedValue::Symlink(*old.resolution.symlink()),
-                        ResolutionTag::Workspace => {
-                            TaggedValue::Workspace(*old.resolution.workspace())
-                        }
-                        ResolutionTag::RemoteTarball => {
-                            TaggedValue::RemoteTarball(*old.resolution.remote_tarball())
+                        ResolutionKind::Github(github) => TaggedValue::Github(*github),
+                        ResolutionKind::Git(git) => TaggedValue::Git(*git),
+                        ResolutionKind::Symlink(symlink) => TaggedValue::Symlink(*symlink),
+                        ResolutionKind::Workspace(workspace) => TaggedValue::Workspace(*workspace),
+                        ResolutionKind::RemoteTarball(tarball) => {
+                            TaggedValue::RemoteTarball(*tarball)
                         }
                         _ => {
                             return Err(crate::Error::LockfileValidationFailedInvalidResolutionTag);

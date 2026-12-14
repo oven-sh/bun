@@ -1,5 +1,4 @@
 use core::mem;
-use core::ptr::NonNull;
 
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, event_loop::EventLoop};
 use bun_sys::{self, Fd};
@@ -9,7 +8,7 @@ use crate::node::types::FdJsc as _;
 use crate::api::bun_spawn::stdio::Stdio;
 use crate::webcore::ReadableStream;
 use bun_io::max_buf;
-use bun_ptr::RefPtr;
+use bun_ptr::{Attached, ParentRef, RefPtr};
 
 use super::subprocess_pipe_reader::PipeReader;
 use super::{StdioResult, Subprocess};
@@ -17,7 +16,7 @@ use super::{StdioResult, Subprocess};
 pub(crate) enum Readable {
     Fd(Fd),
     /// Becomes `Buffer` or `Errored` when the read ends.
-    Pipe(RefPtr<PipeReader>),
+    Pipe(Attached<PipeReader>),
     Inherit,
     Ignore,
     Closed,
@@ -31,7 +30,7 @@ impl Readable {
     /// A ref of the caller's own, for a call that can end the read and so replace `self`.
     pub(crate) fn pipe(&self) -> Option<RefPtr<PipeReader>> {
         match self {
-            Readable::Pipe(pipe) => Some(pipe.clone()),
+            Readable::Pipe(pipe) => Some(RefPtr::clone(pipe)),
             _ => None,
         }
     }
@@ -63,16 +62,12 @@ impl Readable {
     pub(crate) fn init(
         stdio: &Stdio,
         event_loop: &EventLoop,
-        process: NonNull<Subprocess<'static>>,
+        process: ParentRef<Subprocess>,
         result: StdioResult,
         max_size: Option<&max_buf::OwnerRef>,
-        _is_sync: bool,
     ) -> Readable {
-        #[cfg(unix)]
-        {
-            if matches!(stdio, Stdio::Pipe) {
-                let _ = bun_sys::set_nonblocking(result.as_ref().unwrap().fd());
-            }
+        if matches!(stdio, Stdio::Pipe) {
+            let _ = bun_sys::set_nonblocking(result.as_ref().unwrap().fd());
         }
 
         match stdio {
@@ -81,17 +76,7 @@ impl Readable {
             Stdio::Fd(fd) => Readable::Fd(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Stdio::Memfd(_) => unreachable!("Memfd at stdout/stderr"),
-            Stdio::Dup2(dup2) => {
-                #[cfg(unix)]
-                {
-                    let _ = dup2;
-                    panic!("TODO: implement dup2 support in Stdio readable");
-                }
-                #[cfg(not(unix))]
-                {
-                    Readable::Fd(dup2.out.to_fd())
-                }
-            }
+            Stdio::Dup2(_) => panic!("TODO: implement dup2 support in Stdio readable"),
             Stdio::Pipe => {
                 Readable::Pipe(PipeReader::create(event_loop, process, result, max_size))
             }
@@ -99,12 +84,7 @@ impl Readable {
             Stdio::Capture => panic!("TODO: implement capture support in Stdio readable"),
             Stdio::ReadableStream(..) => {
                 // Nothing reads it, but closing it would fail the child's writes.
-                #[cfg(unix)]
                 let _ = result.map(bun_sys::File::into_raw);
-                #[cfg(windows)]
-                if let StdioResult::Buffer(pipe) = result {
-                    let _ = pipe.into_raw();
-                }
                 Readable::Ignore
             }
             // Rejected at i < 3 in Stdio::extract(); stdout/stderr never see this.
@@ -115,56 +95,39 @@ impl Readable {
     pub(crate) fn close(this: &JsCell<Self>) {
         match this.get() {
             Readable::Fd(_) => this.set(Readable::Closed),
-            Readable::Pipe(pipe) => PipeReader::close(&pipe.clone()),
+            Readable::Pipe(pipe) => RefPtr::clone(pipe).close(),
             _ => {}
         }
     }
 
     pub(crate) fn finalize(&mut self) {
-        match self {
-            Readable::Fd(_) => {
-                *self = Readable::Closed;
-            }
-            Readable::Pipe(_) => {
-                let Readable::Pipe(pipe) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
-                pipe.finalize();
-            }
-            Readable::Buffer(_) | Readable::Errored(..) => {
-                *self = Readable::Closed;
-            }
-            _ => {}
+        if let Readable::Pipe(pipe) = self {
+            pipe.finalize();
         }
+        *self = Readable::Closed;
     }
 
-    pub(crate) fn to_js(&mut self, cx: &bun_jsc::JsThread<'_>, _exited: bool) -> JsResult<JSValue> {
-        match self {
-            Readable::Fd(fd) => Ok(fd.to_js(cx.global())),
-            Readable::Pipe(_) => {
-                let Readable::Pipe(pipe) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
-                pipe.to_js(cx)
+    pub(crate) fn to_js(&mut self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
+        match mem::replace(self, Readable::Closed) {
+            Readable::Fd(fd) => {
+                *self = Readable::Fd(fd);
+                Ok(fd.to_js(cx.global()))
             }
-            Readable::Buffer(_) => {
-                let Readable::Buffer(buffer) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
-
+            Readable::Pipe(pipe) => pipe.to_js(cx),
+            Readable::Buffer(buffer) => {
                 if buffer.is_empty() {
                     return ReadableStream::empty(cx.global());
                 }
 
                 ReadableStream::from_owned_slice(cx, buffer.into_vec(), 0)
             }
-            Readable::Errored(..) => {
-                let Readable::Errored(buffer, err) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
+            Readable::Errored(buffer, err) => {
                 ReadableStream::from_bytes_then_error(cx, buffer.into_vec(), err)
             }
-            _ => Ok(JSValue::UNDEFINED),
+            other => {
+                *self = other;
+                Ok(JSValue::UNDEFINED)
+            }
         }
     }
 
@@ -172,16 +135,12 @@ impl Readable {
         match self {
             Readable::Fd(fd) => Ok(fd.to_js(global)),
             Readable::Pipe(_) => {
-                let Readable::Pipe(pipe) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
-                pipe.detach();
+                *self = Readable::Closed;
                 Ok(JSValue::UNDEFINED)
             }
-            Readable::Buffer(_) => {
-                let Readable::Buffer(buffer) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
+            Readable::Buffer(buffer) => {
+                let buffer = mem::take(buffer);
+                *self = Readable::Closed;
                 JSValue::create_buffer_from_box(global, buffer)
             }
             _ => Ok(JSValue::UNDEFINED),

@@ -99,15 +99,10 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "asked only of a value made of the file's own `__filename` or `__dirname`, and it only chooses the equalities that also compare the file's other path. A function of the program with such a name changes no answer: whole paths are compared",
   },
   {
-    paths: /^src\/aot\/lower\/call\/assignment_to_new_object\.rs$/,
-    lines: /b"__assign"/,
-    reason:
-      "a guess at what a call calls: the call compares its callee with the built-in `Object.assign`. A function of the program with such a name changes no answer",
-  },
-  {
     paths: /^src\/(?:aot\/compile\/bind_stage|sema\/import_sites\/call_sites)\.rs$/,
-    lines: /\.ends_with\(b"\.wasm"\)/,
-    reason: "whether a string ends as the name of a WebAssembly file does is a question about a path",
+    lines: /\.ends_with\(b"(?:\.wasm|package\.json)"\)/,
+    reason:
+      "whether a string ends as the name of a WebAssembly file or of a package.json does is a question about a path",
   },
   {
     paths: /^src\/aot\/load\/test_runner_names\.rs$/,
@@ -305,7 +300,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths:
-      /^src\/aot\/(builtins\/resolve\/module_objects|load\/loader_aliases|lower\/commonjs\/exports|modules\/(referents|wrapped))\.rs$/,
+      /^src\/aot\/(builtins\/resolve\/module_objects|load\/loader_aliases|lower\/commonjs\/exports|modules\/(quiet_files|referents|wrapped))\.rs$/,
     lines: /known::(?:require|exports)\b/,
     reason:
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
@@ -437,6 +432,11 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "an answer of `typeof` that a `switch` writes out: the value of a string. A value is no name",
   },
   {
+    paths: /^src\/aot\/lower\/scope\/eval\.rs$/,
+    lines: /known::arguments\b/,
+    reason: "the text of an eval, which no binder has seen: all that follows is that the text is left to the run time",
+  },
+  {
     paths: /^src\/aot\/lower\/member\.rs$/,
     lines: /known::(?:arguments|caller)\b/,
     reason:
@@ -472,9 +472,40 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "a member of a function in hand",
   },
   {
+    paths: /^src\/aot\/modules\/quiet_files\.rs$/,
+    lines: /^PropKey::Name\(name\) if .*== b"value"$/,
+    reason:
+      "a key of the descriptor that is written in a call of the built-in `Object.defineProperty`, which find_locked_builtin() finds: the language reads `value` off it",
+  },
+  {
+    paths: /^src\/sema\/import_sites\/made_requires\.rs$/,
+    lines: /name == known::__defineGetter__ \|\| name == known::__defineSetter__/,
+    reason:
+      "members that define accessors: a function that the program calls one of them on is not taken to be only called or read. A function of the program with such a name only takes that answer away",
+  },
+  {
     paths: /^src\/sema\/import_sites\/made_requires\.rs$/,
     lines: /MemberKey::Name\(known::createRequire\)/,
     reason: "an export of `node:module`: the module that the name is read off is asked next",
+  },
+  {
+    paths: /^src\/aot\/load\/contents\/held_requires\.rs$/,
+    lines:
+      /^let Some\(\(object, MemberKey::Name\(known::require\)\)\) = |obj == value && name == known::bind =>|^Some\(\(function, MemberKey::Name\(known::call\)\)\) => \{$|properties\.any\(\|it\| matches!\(it\.key, PropKey::Name\(known::createRequire\)\)\)$/,
+    reason:
+      "`module.require` and `import.meta.require`, whose object is asked next, and the members `bind` and `call` of a function in hand: what is found only names more files that a `require` may ask for. A pattern that takes `createRequire` out of an object only has the file read for one",
+  },
+  {
+    paths: /^src\/aot\/load\/contents\/scan\.rs$/,
+    lines:
+      /^ExprKind::Ident\(known::require \| known::module\)$|^Some\(\(_, MemberKey::Name\(known::(?:require|createRequire)\)\)\) => \{$/,
+    reason: "places that may hold a `require`: held_requires.rs asks the binding or the object of each",
+  },
+  {
+    paths: /^src\/bundler\/aot\/defines\.rs$/,
+    lines: /contains_char\((?:path|atoms\.bytes\(name\)), b'\.'\)/,
+    reason:
+      "whether a name that the build's --define gives is a dotted path: the text is the build's, not a name of the program",
   },
   {
     paths: /^src\/aot\/known_helpers\/private_state\.rs$/,

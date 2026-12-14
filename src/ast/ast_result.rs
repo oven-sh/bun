@@ -65,7 +65,7 @@ pub struct Ast<'a> {
     pub parts: PartList<'a>,
     // This list may be mutated later, so we should store the capacity
     pub symbols: SymbolList<'a>,
-    pub module_scope: Scope,
+    pub module_scope: Scope<'a>,
     pub char_freq: Option<bun_alloc::AstBox<CharFreq>>,
     pub scope_uses: ScopeUseList,
     pub exports_ref: Ref,
@@ -106,6 +106,8 @@ pub struct Ast<'a> {
     pub import_meta_ref: Ref,
     /// Output depends on more than the source text (macros, `import.meta.glob`), so don't cache it.
     pub depends_on_more_than_source: bool,
+    /// See `Symbol::is_deferred_require`.
+    pub has_deferred_requires: bool,
 }
 
 // `parts`/`symbols`/`import_records` are now `ArenaVec`s and need an allocator,
@@ -151,6 +153,7 @@ impl<'a> Ast<'a> {
             has_commonjs_export_names: false,
             import_meta_ref: Ref::NONE,
             depends_on_more_than_source: false,
+            has_deferred_requires: false,
         }
     }
 }
@@ -200,6 +203,7 @@ pub struct ScopeUseSpan {
     pub first: u32,
     pub last: u32,
 }
+bun_sort::number_key! { ScopeUseSpan: (u32, u32, u32), |it| (it.symbol, it.first, it.last); }
 
 impl ScopeUseSpan {
     pub const fn whole_file(symbol: u32) -> ScopeUseSpan {

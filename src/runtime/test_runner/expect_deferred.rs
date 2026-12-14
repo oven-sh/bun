@@ -47,7 +47,7 @@ pub(crate) enum Settled {
 
 impl Settled {
     /// `Err` is the promise to wait for.
-    fn of(global: &JSGlobalObject, promise: Option<AnyPromise>) -> Result<Self, AnyPromise> {
+    fn of<'a>(global: &JSGlobalObject, promise: Option<AnyPromise<'a>>) -> Result<Self, AnyPromise<'a>> {
         let Some(promise) = promise else {
             return Ok(Self::NotAPromise);
         };
@@ -563,8 +563,8 @@ impl Pass {
         question: Question,
         ask: &mut dyn FnMut() -> JsResult<JSValue>,
     ) -> JsResult<Settled> {
-        let promise = Self::once(global, question, ask)?.as_any_promise();
-        Settled::of(global, promise).map_err(|pending| Self::wait_for(global, pending))
+        let promise = Self::once(global, question, ask)?;
+        Settled::of(global, promise.as_any_promise()).map_err(|pending| Self::wait_for(global, pending))
     }
 
     /// Throws an `ExpectDeferred`, which makes the running matcher return a promise and re-run once `promise` settles.
@@ -727,10 +727,9 @@ impl ExpectDeferred {
             }
         };
 
-        let Some(promise_ptr) = promise.as_promise() else {
+        let Some(settle) = promise.as_promise() else {
             return Ok(());
         };
-        let settle = JSPromise::opaque_mut(promise_ptr);
         let held = this.held.take();
         let error = match result {
             Ok(returned) if returned == promise => {
@@ -827,11 +826,12 @@ impl ExpectDeferred {
         if let Some(index) = held.and_then(|held| held.unclaimed) {
             buntest.unclaimed.remove(index);
         }
-        let Some(promise) = js::promise_get_cached(deferred).and_then(JSValue::as_promise) else {
+        let promise = js::promise_get_cached(deferred).unwrap_or_default();
+        let Some(promise) = promise.as_promise() else {
             return Ok(());
         };
         let error = buntest.unclaimed.ended_error(global);
-        JSPromise::opaque_mut(promise).reject_as_handled(global, error)
+        promise.reject_as_handled(global, error)
     }
 
     pub(crate) fn settle_ended(buntest: &BunTest, global: &JSGlobalObject) -> JsResult<()> {
@@ -921,7 +921,7 @@ pub(crate) fn poll_once(cx: &mut JsScope<'_>, callback: JsLocal<'_>, check: JsLo
     let global = cx.global();
     let (function, check) = (callback.to_js(), check.to_js());
     let value = function.call(global, JSValue::UNDEFINED, &[])?;
-    match Expect::promise_to_await(global, value)? {
+    match Expect::promise_to_await(global, &value)? {
         Some(promise) => Ok(ExpectDeferred__then(global, promise.as_value(), check)),
         None => check.call(global, JSValue::UNDEFINED, &[value]),
     }
@@ -1141,12 +1141,19 @@ impl Expect {
         let global = cx.global();
         let kept = expect_js::result_value_get_cached(this_value);
         let first_call = kept.is_none();
-        let promise = match kept {
+        let (received, returned);
+        let promise = match &kept {
             Some(kept) => kept.as_any_promise(),
             None => {
-                let received =
+                received =
                     expect_js::captured_value_get_cached(this_value).unwrap_or(JSValue::UNDEFINED);
-                let promise = Self::received_promise(global, received)?;
+                let promise = match Self::promise_to_await(global, &received)? {
+                    None if received.is_callable() => {
+                        returned = received.call(global, JSValue::UNDEFINED, &[])?;
+                        Self::promise_to_await(global, &returned)?
+                    }
+                    promise => promise,
+                };
                 expect_js::result_value_set_cached(
                     this_value,
                     global,

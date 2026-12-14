@@ -1,7 +1,6 @@
 //! bun_collections — crate root. Thin re-export hub.
 
 #![feature(
-    allocator_ext,
     type_info,
     adt_const_params,
     unsized_const_params,
@@ -14,7 +13,6 @@
 pub mod hive_array;
 pub mod index_sort;
 mod multi_array_list;
-mod once_map;
 pub mod vec_ext;
 // `bounded_array` moved down to `bun_core` (cycle-break for the
 // `bun_string → bun_core` merge — `bun_core::string::immutable` needs it).
@@ -35,7 +33,6 @@ pub use bounded_array::BoundedArray;
 pub use hive_array::{Fallback as HiveArrayFallback, HiveArray, HiveRef, HiveRefHandle, HiveSlot};
 pub use linear_fifo::LinearFifo;
 pub use multi_array_list::MultiArrayList;
-pub use once_map::OnceMap;
 #[doc(hidden)]
 pub use paste::paste as __mal_paste;
 pub use vec_ext::{ByteVecExt, OffsetByteList, VecExt, recycle_vec};

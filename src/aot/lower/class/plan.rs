@@ -1,6 +1,7 @@
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
 use bun_sema::hir::{
-    self, ClassId, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId, PropKey, Span,
+    self, ClassId, ClassSide, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId,
+    PropKey, Span,
 };
 use bun_sema::program::{CompiledModule, FileId};
 use smallvec::{SmallVec, smallvec};
@@ -9,7 +10,7 @@ use super::constructor::find_initial_fields;
 use super::{
     ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics, FieldValue,
     FieldsInConstructor, InitializerCall, InjectionPoint, KeyThatHoldsDecorators,
-    PrintedForEachObject,
+    PrintedConstructor, PrintedForEachObject,
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
@@ -37,6 +38,11 @@ pub(in crate::lower) fn decorators_of<'h>(
 
 pub(in crate::lower) fn has_decorators(hir: &hir::File<'_>, modifiers: Span<ModifierId>) -> bool {
     decorators_of(hir, modifiers).next().is_some()
+}
+
+/// The slot is undefined until the decorators have run, and what they run may read it.
+pub(in crate::lower) fn is_filled_by_decorators(hir: &hir::File<'_>, slot: ClassSlot) -> bool {
+    matches!(slot, ClassSlot::PrivateMethod(member) if has_decorators(hir, hir[member].modifiers))
 }
 
 pub(in crate::lower) fn is_declaration_only(hir: &hir::File<'_>, member: MemberId) -> bool {
@@ -71,9 +77,9 @@ pub(in crate::lower) fn brand_is_of_methods(
     class: ClassId,
 ) -> bool {
     let has_private_method = bound.runtime.is_computed()
-        && bound
-            .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static && !matches!(name.members, PrivateMembers::Field(_)));
+        && bound.private_names_of_class(class).any(|(_, name)| {
+            name.side == ClassSide::Instance && !matches!(name.members, PrivateMembers::Field(_))
+        });
     has_private_method
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -91,7 +97,7 @@ pub(in crate::lower) fn has_instance_brand(
     let has_private_name = bound.runtime.is_computed()
         && bound
             .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static);
+            .any(|(_, name)| name.side == ClassSide::Instance);
     has_private_name
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -500,7 +506,8 @@ fn find_what_standard_decorators_print(
         waits_for_field = is_decorated(member);
         printed.stands_at_statement |= waits_for_field;
     }
-    printed.makes_constructor = waits_for_field || (runs_before_first_field && !has_field);
+    printed.constructor =
+        PrintedConstructor::made_if(waits_for_field || (runs_before_first_field && !has_field));
     printed
 }
 
@@ -586,19 +593,20 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     let printed = match plan.transform {
         ClassTransform::Standard => find_what_standard_decorators_print(hir, class),
         _ if plan.field_semantics == FieldSemantics::Assign => PrintedForEachObject {
-            makes_constructor: runtime_members(hir, class).any(is_instance_field),
+            constructor: PrintedConstructor::made_if(
+                runtime_members(hir, class).any(is_instance_field),
+            ),
             ..PrintedForEachObject::default()
         },
         ClassTransform::Legacy => PrintedForEachObject {
-            makes_constructor: moves_fields,
+            constructor: PrintedConstructor::made_if(moves_fields),
             stands_at_statement: moves_fields && plan.constructor.is_none(),
             ..PrintedForEachObject::default()
         },
         ClassTransform::None => PrintedForEachObject::default(),
     };
     PrintedForEachObject {
-        written_constructor: plan.constructor,
-        makes_constructor: printed.makes_constructor && plan.constructor.is_none(),
+        constructor: (plan.constructor).map_or(printed.constructor, PrintedConstructor::Written),
         ..printed
     }
 }

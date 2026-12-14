@@ -5,7 +5,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use std::io::Write as _;
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
 use bstr::BStr;
 
@@ -262,7 +262,7 @@ impl Source {
 
     pub(crate) fn add(
         &self,
-        state: &mut TCC::State,
+        state: &TCC::State,
         current_file_for_errors: &mut ZBox,
     ) -> crate::Result<()> {
         match self {
@@ -334,7 +334,7 @@ mod stdarg {
             static FFI_STDERRP: AtomicPtr<c_void>;
         }
 
-        pub(super) fn inject(state: &mut TCC::State) {
+        pub(super) fn inject(state: &TCC::State) {
             // Taking addresses of process-global FILE* pointers; the statics
             // live for the process and we never form a Rust reference to them
             // (only a raw `*const c_void` for tcc_add_symbol).
@@ -356,7 +356,7 @@ mod stdarg {
     #[cfg(not(target_os = "macos"))]
     mod mac {
         use super::*;
-        pub(super) fn inject(_: &mut TCC::State) {}
+        pub(super) fn inject(_: &TCC::State) {}
     }
 
     /// Compiled C code allocates with the allocator of the libraries it calls, so either may release the other's
@@ -374,7 +374,7 @@ mod stdarg {
         linked
     }
 
-    pub(super) fn inject(state: &mut TCC::State) {
+    pub(super) fn inject(state: &TCC::State) {
         state
             .add_symbols(&[
                 // printf family
@@ -457,7 +457,7 @@ static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR: OnceLock<bun_core::ZBox> = OnceLock::n
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static CACHED_DEFAULT_SYSTEM_LIBRARY_DIR: OnceLock<bun_core::ZBox> = OnceLock::new();
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR_ONCE: Once = Once::new();
+static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR_ONCE: std::sync::Once = std::sync::Once::new();
 
 impl CompileC {
     /// # Safety
@@ -636,7 +636,7 @@ impl CompileC {
         };
 
         // TODO: correctly handle invalid user-provided options
-        let mut state = match TCC::OwnedState::init::<CompileC, true>(&TCC::Config {
+        let state = match TCC::OwnedState::init::<CompileC, true>(&TCC::Config {
             options: Some(compile_options),
             output_type: TCC::OutputFormat::Memory,
             err: TCC::ConfigErr {
@@ -654,21 +654,14 @@ impl CompileC {
             }
         };
 
-        if let Some(compiler_rt_dir) = CompilerRT::dir() {
-            if state.add_sys_include_path(compiler_rt_dir).is_err() {
-                bun_output::scoped_log!(TCC, "TinyCC failed to add sysinclude path");
-            }
-        }
-
-        if let Some(node_dir) = CompilerRT::node_dir() {
-            if state.add_sys_include_path(node_dir).is_err() {
+        for dir in CompilerRT::include_dirs().into_iter().flatten() {
+            if state.add_sys_include_path(dir.as_zstr()).is_err() {
                 bun_output::scoped_log!(TCC, "TinyCC failed to add sysinclude path");
             }
         }
 
         #[cfg(target_os = "macos")]
         {
-            let mut pathbuf = bun_paths::path_buffer_pool::get();
             'add_system_include_dir: {
                 let dirs_to_try: [&[u8]; 2] = [
                     env_var::SDKROOT.get().unwrap_or(b""),
@@ -678,23 +671,16 @@ impl CompileC {
                 ];
 
                 for sdkroot in dirs_to_try {
-                    if !sdkroot.is_empty() {
-                        let include_dir = path::resolve_path::join_abs_string_buf_z::<
-                            path::platform::Auto,
-                        >(
-                            sdkroot, pathbuf.as_mut_slice(), &[b"usr", b"include"]
-                        );
-                        if state.add_sys_include_path(include_dir).is_err() {
+                    // It can be the name of an SDK.
+                    if path::is_absolute(sdkroot) {
+                        let include_dir = path::Path::resolve(&[sdkroot, b"usr/include"]);
+                        if state.add_sys_include_path(&include_dir).is_err() {
                             global_this.throw(format_args!("TinyCC failed to add sysinclude path"));
                             return Err(crate::Error::JSError);
                         }
 
-                        let lib_dir = path::resolve_path::join_abs_string_buf_z::<
-                            path::platform::Auto,
-                        >(
-                            sdkroot, pathbuf.as_mut_slice(), &[b"usr", b"lib"]
-                        );
-                        if state.add_library_path(lib_dir).is_err() {
+                        let lib_dir = path::Path::resolve(&[sdkroot, b"usr/lib"]);
+                        if state.add_library_path(&lib_dir).is_err() {
                             global_this.throw(format_args!("TinyCC failed to add library path"));
                             return Err(crate::Error::JSError);
                         }
@@ -801,7 +787,7 @@ impl CompileC {
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
 
-        CompilerRT::define(&mut state);
+        CompilerRT::define(&state);
 
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
@@ -827,7 +813,7 @@ impl CompileC {
 
         if self
             .source
-            .add(&mut state, &mut self.current_file_for_errors)
+            .add(&state, &mut self.current_file_for_errors)
             .is_err()
         {
             if !self.deferred_errors.is_empty() {
@@ -838,8 +824,8 @@ impl CompileC {
             }
         }
 
-        CompilerRT::inject(&mut state);
-        stdarg::inject(&mut state);
+        CompilerRT::inject(&state);
+        stdarg::inject(&state);
 
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
@@ -888,7 +874,7 @@ impl CompileC {
                 ));
                 return Err(crate::Error::JSError);
             };
-            entry.value_ptr.symbol_from_dynamic_library = Some(sym.as_ptr().cast::<c_void>());
+            entry.value_ptr.symbol_from_dynamic_library = Some(sym.as_ptr());
         }
 
         self.error_check()
@@ -1027,18 +1013,15 @@ impl FFI {
         let symbols_object: JSValue = object
             .get_own(global_this, &bun_core::StringView::borrow_utf8(b"symbols"))?
             .unwrap_or(JSValue::UNDEFINED);
-        if symbols_object.is_empty() || !symbols_object.is_object() {
+        let Some(symbols) = symbols_object.get_object() else {
             return Err(global_this.throw_invalid_argument_type_value(
                 b"symbols",
                 b"object",
                 symbols_object,
             ));
-        }
+        };
 
-        // SAFETY: already checked that symbols_object is an object
-        if let Some(val) = generate_symbols(global_this, &mut compile_c.symbols.map, unsafe {
-            &*symbols_object.get_object().unwrap()
-        })? {
+        if let Some(val) = generate_symbols(global_this, &mut compile_c.symbols.map, symbols)? {
             return Err(global_this.throw_value(val));
         }
 
@@ -1224,9 +1207,8 @@ impl FFI {
                     return Err(global_this.throw_value(res));
                 }
                 Step::Pending => {
-                    return Err(
-                        global_this.throw(format_args!("Failed to compile (nothing happend!)"))
-                    );
+                    return Err(global_this
+                        .throw(format_args!("Failed to compile: TinyCC produced no output")));
                 }
                 Step::Compiled(compiled) => {
                     let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
@@ -1394,8 +1376,6 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object` keeps it alive.
-        let obj = unsafe { &*obj };
         if let Some(val) = generate_symbols(global, &mut symbols, obj)? {
             // an error while validating symbols
             // keys/arg_types freed by Drop
@@ -1412,7 +1392,9 @@ impl FFI {
             let mut arraylist: Vec<u8> = Vec::new();
             if function.print_source_code(&mut arraylist).is_err() {
                 // an error while generating source code
-                return Ok(global.create_error_instance(format_args!("Error while printing code")));
+                return Ok(global.create_error_instance(format_args!(
+                    "Failed to generate the FFI wrapper code"
+                )));
             }
             strs.push(bun_core::String::clone_utf8(&arraylist));
         }
@@ -1489,7 +1471,9 @@ impl FFI {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         let Some(name_slice) = name else {
-            return Err(global.throw_invalid_arguments(format_args!("Expected string")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "dlopen() expects a library path or name as its first argument"
+            )));
         };
         let object_value = symbols.to_js();
         jsc::mark_binding();
@@ -1502,7 +1486,7 @@ impl FFI {
             return Ok(invalid_options_arg(global));
         };
 
-        let mut filepath_buf = bun_paths::path_buffer_pool::get();
+        let extracted;
         let name: &[u8] = 'brk: {
             let ext: &[u8] = match () {
                 // Android shared libraries are `.so` (ELF, same as Linux/FreeBSD).
@@ -1522,17 +1506,9 @@ impl FFI {
             // can't see the bunfs virtual FS. The helper lives in
             // `crate::jsc_hooks` — same crate, so a direct call.
             let _ = vm;
-            if let Some(len) = crate::jsc_hooks::resolve_embedded_file_to_buf(
-                name_slice,
-                ext,
-                &mut filepath_buf[..],
-            ) {
-                // NUL-terminate in place so `DynLib::open`
-                // can pass the slice to libc without copying. `resolve_*_to_buf`
-                // is bounded by `Fs::FileSystem::tmpname` + a tmpdir join (both
-                // fit in `PATH_MAX`), so `filepath_buf[len]` is in bounds.
-                filepath_buf[len] = 0;
-                break 'brk &filepath_buf[0..len];
+            if let Some(path) = crate::jsc_hooks::resolve_embedded_file(name_slice, ext) {
+                extracted = path;
+                break 'brk &extracted;
             }
 
             break 'brk name_slice;
@@ -1543,8 +1519,7 @@ impl FFI {
         }
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object_value` keeps it alive.
-        if let Some(val) = generate_symbols(global, &mut symbols, unsafe { &*object })? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1561,12 +1536,10 @@ impl FFI {
                 Ok(d) => break 'brk d,
                 Err(_) => {
                     // if that fails, try resolving the filepath relative to the current working directory
-                    let mut backup_buf = bun_paths::path_buffer_pool::get();
-                    let backup_name =
-                        Fs::FileSystem::get().abs_buf_checked(&[name], &mut backup_buf[..]);
-                    match backup_name.map(open) {
-                        Some(Ok(d)) => break 'brk d,
-                        Some(Err(_)) | None => {
+                    let cwd = Fs::FileSystem::get().top_level_dir();
+                    match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
+                        Ok(d) => break 'brk d,
+                        Err(_) => {
                             // Then, if that fails, report an error with the library name and system error
                             let dlerror_msg = get_dl_error();
 
@@ -1600,15 +1573,15 @@ impl FFI {
         let this_value = FFI::default().into_js_wrapper(global);
         let js_object = this_value.to_js();
         let _js_object_guard = js_object.protected();
-        // SAFETY: the struct is stored inline in the wrapper, which `this_value` keeps alive.
-        let lib = unsafe { this_value.payload_ptr().as_ref() };
 
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
             // Reshaped for borrowck — clone base_name to drop &function borrow
 
             // optional if the user passed "ptr"
-            if function.symbol_from_dynamic_library.is_none() {
+            let target = if let Some(target) = function.symbol_from_dynamic_library {
+                target
+            } else {
                 let Some(resolved_symbol) = dylib.lookup(&function_name) else {
                     let ret = global.to_invalid_arguments(format_args!(
                         "Symbol \"{}\" not found in \"{}\"",
@@ -1618,16 +1591,14 @@ impl FFI {
                     return Ok(ret);
                 };
 
-                function.symbol_from_dynamic_library =
-                    Some(Bun__FFI__replaceSignalFunction(resolved_symbol));
-            }
+                *function
+                    .symbol_from_dynamic_library
+                    .insert(Bun__FFI__replaceSignalFunction(resolved_symbol))
+            };
 
             if let Some(err) = function.reject_napi_types_error(global) {
                 return Ok(err);
             }
-            let target = function
-                .symbol_from_dynamic_library
-                .expect("symbol was resolved above");
             let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
             let cb =
                 match create_jsc_ffi_function(global, &symbol_name, function, target, js_object) {
@@ -1649,6 +1620,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
+        let lib = this_value.payload_guard();
         lib.dylib.set(Some(dylib));
         lib.functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
@@ -1671,8 +1643,7 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object_value` keeps it alive.
-        if let Some(val) = generate_symbols(global, &mut symbols, unsafe { &*object })? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1687,24 +1658,21 @@ impl FFI {
         let this_value = FFI::default().into_js_wrapper(global);
         let js_object = this_value.to_js();
         let _js_object_guard = js_object.protected();
-        // SAFETY: the struct is stored inline in the wrapper, which `this_value` keeps alive.
-        let lib = unsafe { this_value.payload_ptr().as_ref() };
 
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
 
-            if function.symbol_from_dynamic_library.is_none() {
+            let Some(target) = function.symbol_from_dynamic_library else {
                 let ret = global.to_invalid_arguments(format_args!(
                     "Symbol \"{}\" is missing a \"ptr\" field. When using linkSymbols() or CFunction(), you must provide a \"ptr\" field with the memory address of the native function.",
                     BStr::new(function_name.as_bytes())
                 ));
                 return Ok(ret);
-            }
+            };
 
             if let Some(err) = function.reject_napi_types_error(global) {
                 return Ok(err);
             }
-            let target = function.symbol_from_dynamic_library.expect("checked above");
             let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
             let cb =
                 match create_jsc_ffi_function(global, &symbol_name, function, target, js_object) {
@@ -1725,7 +1693,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
-        lib.functions.set(symbols);
+        this_value.payload_guard().functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
         Ok(js_object)
     }
@@ -1804,9 +1772,9 @@ pub(super) fn generate_symbol_for_function(
                     abi_types.push(t);
                     continue;
                 } else {
-                    return Ok(Some(
-                        global.create_error_instance(format_args!("invalid ABI type")),
-                    ));
+                    return Ok(Some(global.create_error_instance(format_args!(
+                        "invalid FFI type: expected a type name or an FFIType value"
+                    ))));
                 }
             }
 
@@ -2036,7 +2004,7 @@ impl Function {
         } else {
             zstr!("-std=c11 -nostdlib -Wl,--export-all-symbols")
         };
-        let mut state = match TCC::OwnedState::init::<Function, false>(&TCC::Config {
+        let state = match TCC::OwnedState::init::<Function, false>(&TCC::Config {
             options: Some(tcc_options),
             output_type: TCC::OutputFormat::Memory,
             err: TCC::ConfigErr {
@@ -2059,7 +2027,7 @@ impl Function {
             }
         }
 
-        CompilerRT::define(&mut state);
+        CompilerRT::define(&state);
 
         if state
             .compile_string(ZStr::from_slice_with_nul(&source_code[..]))
@@ -2069,7 +2037,7 @@ impl Function {
             return Ok(());
         }
 
-        CompilerRT::inject(&mut state);
+        CompilerRT::inject(&state);
         // `symbol_from_dynamic_library` is a dlsym'd address; valid for the
         // loaded library's lifetime, which outlives the TCC state.
         if state
@@ -2092,7 +2060,7 @@ impl Function {
         };
 
         self.step = Step::Compiled(Compiled {
-            ptr: symbol.as_ptr().cast::<c_void>(),
+            ptr: symbol.as_ptr(),
             ..Default::default()
         });
         self.state = Some(state);
@@ -2332,10 +2300,8 @@ use super::abi_type::ABIType;
 
 struct CompilerRT;
 
-// Process-lifetime singleton — PORTING.md §Forbidden: use OnceLock, never
-// `static mut` + leak.
-static COMPILER_RT_DIR: OnceLock<bun_core::ZBox> = OnceLock::new();
-static COMPILER_RT_NODE_DIR: OnceLock<bun_core::ZBox> = OnceLock::new();
+/// Where `CompilerRtSources::SOURCES` and `CompilerRtSources::NODE_HEADERS` were staged.
+type CompilerRtDirs = [ZBox; 2];
 
 struct CompilerRtSources;
 impl CompilerRtSources {
@@ -2363,42 +2329,33 @@ impl CompilerRtSources {
     ];
 }
 
-static CREATE_COMPILER_RT_DIR_ONCE: Once = Once::new();
-
 impl CompilerRT {
-    fn create_compiler_rt_dir() {
-        // `bun_resolver::fs::FileSystem` (the inline canonical surface) doesn't
-        // yet expose an inherent `tmpdir()`; reuse the crate-local
-        // `FileSystemTmpdirExt` shim already in service for `jsc_hooks`.
-        use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
-        let Ok(tmpdir) = Fs::FileSystem::get().tmpdir() else {
-            return;
-        };
+    fn create_compiler_rt_dir() -> Option<CompilerRtDirs> {
+        let mut path =
+            bun_paths::Path::resolve_as_os(bun_core::top_level_dir(), Fs::RealFS::tmpdir_path());
+        let tmpdir = bun_sys::Dir::open(&path).ok()?;
 
         // Prefer the reusable per-user directory; if it cannot be safely
         // populated, fall back to a freshly created, randomly named one.
         #[cfg(unix)]
-        if let Some(bun_cc) = Self::open_owned_compiler_rt_dir(&tmpdir)
-            && Self::populate_compiler_rt_dir(&bun_cc)
+        if let Some((bun_cc, name)) = Self::open_owned_compiler_rt_dir(&tmpdir)
+            && let Ok(dirs) = Self::populate_compiler_rt_dir(&bun_cc, &path.push_scoped(&name))
         {
-            return;
+            return Some(dirs);
         }
         for _ in 0..8 {
-            let Some(name) = Self::fresh_compiler_rt_dir_name() else {
-                return;
-            };
+            let name = Self::fresh_compiler_rt_dir_name()?;
             match bun_sys::mkdirat(tmpdir.fd(), name.as_zstr(), 0o700) {
                 Ok(()) => {}
                 Err(err) if err.get_errno() == bun_sys::E::EEXIST => continue,
-                Err(_) => return,
+                Err(_) => return None,
             }
             let dir_flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NOFOLLOW;
-            let Ok(dir) = tmpdir.open_at_with(name.as_bytes(), dir_flags) else {
-                return;
-            };
-            let _ = Self::populate_compiler_rt_dir(&dir);
-            return;
+            let dir = tmpdir.open_at_with(name.as_bytes(), dir_flags).ok()?;
+            path.push(name.as_bytes());
+            return Self::populate_compiler_rt_dir(&dir, &path).ok();
         }
+        None
     }
 
     /// Random name for a freshly created header directory. The Windows shape
@@ -2426,46 +2383,36 @@ impl CompilerRT {
         }
     }
 
-    /// Stage every header into `bun_cc` and publish its path; returns false
-    /// (leaving nothing published) if any entry could not be written -- e.g.
-    /// a pre-planted symlinked entry refused by the no-follow write.
-    fn populate_compiler_rt_dir(bun_cc: &bun_sys::Dir) -> bool {
+    /// Stage every header into `bun_cc`; fails if any entry could not be written --
+    /// e.g. a pre-planted symlinked entry refused by the no-follow write.
+    fn populate_compiler_rt_dir(
+        bun_cc: &bun_sys::Dir,
+        path: &ZStr,
+    ) -> bun_sys::Result<CompilerRtDirs> {
         for (name, source) in CompilerRtSources::SOURCES {
-            if !Self::write_compiler_rt_file(bun_cc, name.as_bytes(), source) {
-                return false;
-            }
+            Self::write_compiler_rt_file(bun_cc, name.as_bytes(), source)?;
         }
-        let Ok(node_dir) = bun_cc.make_open_path(b"node", bun_sys::OpenDirOptions::default())
-        else {
-            return false;
-        };
+        let node_dir = bun_cc.make_open_path(b"node", bun_sys::OpenDirOptions::default())?;
         for (name, source) in CompilerRtSources::NODE_HEADERS {
-            if !Self::write_compiler_rt_file(&node_dir, name.as_bytes(), source) {
-                return false;
-            }
+            Self::write_compiler_rt_file(&node_dir, name.as_bytes(), source)?;
         }
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let Ok(path) = bun_sys::get_fd_path(bun_cc.fd(), &mut path_buf) else {
-            return false;
-        };
-        // `ZBox::from_bytes` panics on OOM.
-        let path = ZBox::from_bytes(&*path);
-        let Ok(node_path) = bun_sys::get_fd_path(node_dir.fd(), &mut path_buf) else {
-            return false;
-        };
-        let node_path = ZBox::from_bytes(&*node_path);
-        let _ = COMPILER_RT_DIR.set(path);
-        let _ = COMPILER_RT_NODE_DIR.set(node_path);
-        true
+        Ok([
+            path.to_zbox(),
+            bun_paths::Path::from_parts(&[path, b"node"]).to_zbox(),
+        ])
     }
 
     /// Write one staged header without following a pre-planted symlinked
     /// entry inside the header directory.
-    fn write_compiler_rt_file(dir: &bun_sys::Dir, name: &[u8], source: &[u8]) -> bool {
+    fn write_compiler_rt_file(
+        dir: &bun_sys::Dir,
+        name: &[u8],
+        source: &[u8],
+    ) -> bun_sys::Result<()> {
         #[cfg(unix)]
         {
-            let Ok(file) = dir.open_file(
+            let file = dir.open_file(
                 name,
                 bun_sys::O::WRONLY
                     | bun_sys::O::CREAT
@@ -2473,15 +2420,13 @@ impl CompilerRT {
                     | bun_sys::O::CLOEXEC
                     | bun_sys::O::NOFOLLOW,
                 0o644,
-            ) else {
-                return false;
-            };
-            file.write_all(source).is_ok()
+            )?;
+            file.write_all(source)
         }
         #[cfg(windows)]
         {
             let name_z = ZBox::from_bytes(name);
-            bun_sys::File::write_file(dir.fd(), name_z.as_zstr(), source).is_ok()
+            bun_sys::File::write_file(dir.fd(), name_z.as_zstr(), source)
         }
     }
 
@@ -2490,7 +2435,7 @@ impl CompilerRT {
     /// group or others, so a pre-planted or shared entry is never used to
     /// stage compiler headers.
     #[cfg(unix)]
-    fn open_owned_compiler_rt_dir(tmpdir: &bun_sys::Dir) -> Option<bun_sys::Dir> {
+    fn open_owned_compiler_rt_dir(tmpdir: &bun_sys::Dir) -> Option<(bun_sys::Dir, Vec<u8>)> {
         let uid = bun_sys::c::getuid();
         let mut dir_name = Vec::new();
         write!(&mut dir_name, "bun-cc-{uid}").ok()?;
@@ -2512,23 +2457,12 @@ impl CompilerRT {
         if st.st_uid != uid || (st.st_mode & (libc::S_IWGRP | libc::S_IWOTH)) != 0 {
             return None;
         }
-        Some(dir)
+        Some((dir, dir_name))
     }
 
-    pub(crate) fn dir() -> Option<&'static ZStr> {
-        CREATE_COMPILER_RT_DIR_ONCE.call_once(Self::create_compiler_rt_dir);
-        COMPILER_RT_DIR
-            .get()
-            .map(|b| b.as_zstr())
-            .filter(|d| !d.is_empty())
-    }
-
-    pub(crate) fn node_dir() -> Option<&'static ZStr> {
-        CREATE_COMPILER_RT_DIR_ONCE.call_once(Self::create_compiler_rt_dir);
-        COMPILER_RT_NODE_DIR
-            .get()
-            .map(|b| b.as_zstr())
-            .filter(|d| !d.is_empty())
+    fn include_dirs() -> Option<&'static CompilerRtDirs> {
+        static DIRS: OnceLock<Option<CompilerRtDirs>> = OnceLock::new();
+        DIRS.get_or_init(Self::create_compiler_rt_dir).as_ref()
     }
 
     #[inline(never)]
@@ -2546,7 +2480,7 @@ impl CompilerRT {
         }
     }
 
-    pub(crate) fn define(state: &mut TCC::State) {
+    pub(crate) fn define(state: &TCC::State) {
         #[cfg(target_arch = "x86_64")]
         {
             state.define_symbol(zstr!("NEEDS_COMPILER_RT_FUNCTIONS"), zstr!("1"));
@@ -2564,43 +2498,37 @@ impl CompilerRT {
         let offsets = Bun__FFI__offsets();
         state.define_symbols(&[
             (
-                "Bun_FFI_PointerOffsetToArgumentsList",
+                zstr!("Bun_FFI_PointerOffsetToArgumentsList"),
                 bun_jsc::sizes::BUN_FFI_POINTER_OFFSET_TO_ARGUMENTS_LIST as i64,
             ),
             (
-                "Bun_FFI_PointerOffsetToArgumentCountIncludingThis",
+                zstr!("Bun_FFI_PointerOffsetToArgumentCountIncludingThis"),
                 offsets.call_frame_argument_count_including_this_slot as i64,
             ),
             (
-                "JSArrayBufferView__offsetOfLength",
+                zstr!("JSArrayBufferView__offsetOfLength"),
                 offsets.js_array_buffer_view_offset_of_length as i64,
             ),
             (
-                "JSArrayBufferView__offsetOfVector",
+                zstr!("JSArrayBufferView__offsetOfVector"),
                 offsets.js_array_buffer_view_offset_of_vector as i64,
             ),
             (
-                "JSCell__offsetOfType",
+                zstr!("JSCell__offsetOfType"),
                 offsets.js_cell_offset_of_type as i64,
             ),
             (
-                "JSTypeArrayBufferViewMin",
+                zstr!("JSTypeArrayBufferViewMin"),
                 jsc::JSType::MIN_TYPED_ARRAY.0 as i64,
             ),
             (
-                "JSTypeArrayBufferViewMax",
+                zstr!("JSTypeArrayBufferViewMax"),
                 jsc::JSType::MAX_TYPED_ARRAY.0 as i64,
             ),
         ]);
     }
 
-    pub(crate) fn inject(state: &mut TCC::State) {
-        state
-            .add_symbol(zstr!("memset"), Self::memset as *const c_void)
-            .expect("unreachable");
-        state
-            .add_symbol(zstr!("memcpy"), Self::memcpy as *const c_void)
-            .expect("unreachable");
+    pub(crate) fn inject(state: &TCC::State) {
         // Re-declare the C++ NapiHandleScope hooks locally — the canonical
         // declarations live in `crate::napi::napi_body` which is private, and
         // we only need the symbol addresses to hand to TCC. The canonical
@@ -2611,43 +2539,36 @@ impl CompilerRT {
             fn NapiHandleScope__close(env: *mut napi::NapiEnv, current: *mut c_void);
             fn NapiEnv__throwPendingException(env: *mut napi::NapiEnv) -> bool;
         }
-        state
-            .add_symbol(
+        for (name, address) in [
+            (zstr!("memset"), Self::memset as *const c_void),
+            (zstr!("memcpy"), Self::memcpy as *const c_void),
+            (
                 zstr!("NapiHandleScope__open"),
                 NapiHandleScope__open as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("NapiHandleScope__close"),
                 NapiHandleScope__close as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("NapiEnv__throwPendingException"),
                 NapiEnv__throwPendingException as *const c_void,
-            )
-            .expect("unreachable");
-
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("JSVALUE_TO_SLOT_SLOW"),
                 exposed_to_ffi::JSVALUE_TO_SLOT_SLOW as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("INT64_TO_JSVALUE_SLOW"),
                 WORKAROUND.int64_to_jsvalue as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("UINT64_TO_JSVALUE_SLOW"),
                 WORKAROUND.uint64_to_jsvalue as *const c_void,
-            )
-            .expect("unreachable");
+            ),
+        ] {
+            state.add_symbol(name, address).expect("unreachable");
+        }
     }
 }
 

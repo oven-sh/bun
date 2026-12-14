@@ -1,7 +1,9 @@
 use core::cmp::Ordering;
 
 use bun_collections::index_sort;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{Output, strings};
+use bun_paths::Path;
 use bun_semver::{ExternalString, String as SemverString};
 
 use crate::bun_json::Expr;
@@ -12,7 +14,9 @@ use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::{ArrivedPackage, PackageManager, RemoteTurn, enqueue, run_tasks};
 use crate::package_manager_task as Task;
 use crate::repository_real::{RepositoryExt as _, locked_scp_like};
-use crate::resolution::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::resolution::{
+    Kind as ResolutionKind, ResolutionType, Tag as ResolutionTag, TaggedValue,
+};
 use crate::{
     Dependency, DependencyID, ExtractData, ExtractDataJson, Features, INVALID_PACKAGE_ID,
     PackageID, Resolution, TaskCallbackContext, dependency,
@@ -65,32 +69,23 @@ impl<'a> ResolverContext for GitResolver<'a> {
         true
     }
 
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.resolved);
-        builder.count(self.locked_repo.as_deref().unwrap_or_default());
-    }
-
     fn resolve(
         &mut self,
         builder: &mut StringBuilder<'_>,
         _json: &Expr,
     ) -> Result<ResolutionType<u64>, crate::Error> {
-        // `git` and `github` share the `Repository` payload in the value union,
-        // so writing through `.github` is correct for both tags.
-        // SAFETY: caller guarantees `tag` is `.git` or `.github` (see
-        // `process_extracted_tarball_package`); both store a `Repository`.
-        let mut repo = *self.resolution.repository();
+        let (mut repo, tagged): (_, fn(_) -> _) = match self.resolution.kind() {
+            ResolutionKind::Git(&repo) => (repo, TaggedValue::Git),
+            ResolutionKind::Github(&repo) => (repo, TaggedValue::Github),
+            // Only constructed inside the `.git | .github` arm of
+            // `process_extracted_tarball_package`; any other tag is a bug.
+            _ => unreachable!(),
+        };
         repo.resolved = builder.append::<SemverString>(self.resolved);
         if let Some(locked) = &self.locked_repo {
             repo.repo = builder.append::<SemverString>(locked);
         }
-        Ok(ResolutionType::init(match self.resolution.tag {
-            ResolutionTag::Git => TaggedValue::Git(repo),
-            ResolutionTag::Github => TaggedValue::Github(repo),
-            // Only constructed inside the `.git | .github` arm of
-            // `process_extracted_tarball_package`; any other tag is a bug.
-            _ => unreachable!(),
-        }))
+        Ok(ResolutionType::init(tagged(repo)))
     }
 
     fn fallback_name(&self) -> Option<Vec<u8>> {
@@ -110,10 +105,6 @@ struct TarballResolver<'a> {
 impl<'a> ResolverContext for TarballResolver<'a> {
     fn check_bundled_dependencies(&self) -> bool {
         true
-    }
-
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.url);
     }
 
     fn resolve(
@@ -142,8 +133,8 @@ impl<'a> ResolverContext for TarballResolver<'a> {
 fn read_contained_package_json(package_dir: &[u8], folder: &[u8]) -> bun_sys::Maybe<Vec<u8>> {
     use bun_sys::O;
     let mut dir = bun_sys::Dir::open(package_dir)?;
-    for component in strings::split_any(folder, b"/\\") {
-        if !matches!(component, b"" | b".") {
+    for component in bun_paths::components(folder) {
+        if component != b"." {
             dir = dir.open_at_with(component, O::RDONLY | O::CLOEXEC | O::NOFOLLOW)?;
         }
     }
@@ -183,7 +174,7 @@ impl PackageManager {
             }
             if existing.resolution.tag.is_tarball() && existing.meta.integrity.tag.is_supported() {
                 let name = self.lockfile.str(&existing.name).to_vec();
-                self.log_mut().add_warning_fmt(
+                self.log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
@@ -213,7 +204,7 @@ impl PackageManager {
             if data.integrity.tag.is_supported() {
                 package.meta.integrity = data.integrity;
             }
-            package = self.lockfile.append_package(&package).expect("unreachable");
+            package = self.lockfile.append_package(&package).unwrap_or_oom();
             *package_id = package.meta.id;
         }
 
@@ -283,7 +274,7 @@ impl PackageManager {
             {
                 continue;
             }
-            let folder = folder.slice(buf).to_vec();
+            let folder = bun_paths::from_portable(folder.slice(buf)).into_owned();
             // The resolver rejects a folder outside the package, so its package.json is not read.
             if crate::bin::bin_target_escapes_package_dir(&folder) {
                 continue;
@@ -292,7 +283,7 @@ impl PackageManager {
                 Ok(json) => json,
                 Err(err) => {
                     if row.behavior.is_required() {
-                        self.log_mut().add_error_fmt(
+                        self.log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
@@ -312,7 +303,7 @@ impl PackageManager {
             };
             let path = bun_resolver::fs::FileSystem::get()
                 .dirname_store()
-                .append(&[package_dir, b"/", &folder, b"/package.json"].concat())?;
+                .append(&Path::from_parts(&[package_dir, &folder, b"package.json"]))?;
             let source = bun_ast::Source::init_path_string(path, &json[..]);
 
             for declared in parse(self, &source)? {
@@ -366,19 +357,16 @@ impl PackageManager {
         base: &[u8],
     ) -> Result<Dependency, bun_alloc::AllocError> {
         let folder = folder.slice(self.lockfile.buffers.string_bytes.as_slice());
+        let folder: &[u8] = &bun_paths::from_portable(folder);
         // An absolute path is left as it is, and the resolver rejects it.
         if bun_paths::is_absolute(folder) {
             return Ok(row);
         }
-        let joined = [base, b"/", folder].concat();
-        let mut spill = Vec::new();
-        let literal = [
-            b"file:".as_slice(),
-            bun_paths::resolve_path::normalize_string_spill::<true, bun_paths::platform::Loose>(
-                &mut spill, &joined,
-            ),
-        ]
-        .concat();
+        let joined = Path::join(&[base, folder]).into_portable();
+        let literal = match bun_paths::without_trailing_sep(&joined) {
+            b"." => b"file:".to_vec(),
+            joined => [b"file:", joined].concat(),
+        };
         let literal = self.lockfile.string_buf().append(&literal)?;
         let sliced = literal.sliced(self.lockfile.buffers.string_bytes.as_slice());
         let version = dependency::parse_with_tag(
@@ -387,7 +375,7 @@ impl PackageManager {
             sliced.slice,
             VersionTag::infer(sliced.slice),
             &sliced,
-            Some(self.log_mut()),
+            Some(self.log),
             None,
         )
         .unwrap_or_default();
@@ -402,14 +390,13 @@ impl PackageManager {
         data: &ExtractData,
         log_level: LogLevel,
     ) -> Option<Package> {
-        match resolution.tag {
-            ResolutionTag::Git | ResolutionTag::Github => {
+        match resolution.kind() {
+            ResolutionKind::Git(repository) | ResolutionKind::Github(repository) => {
                 let package = 'package: {
-                    let fallback_name: Vec<u8> = resolution
-                        .repository()
+                    let fallback_name: Vec<u8> = repository
                         .fallback_package_name(self.lockfile.buffers.string_bytes.as_slice())
                         .to_vec();
-                    let repo = self.lockfile.str(&resolution.repository().repo);
+                    let repo = self.lockfile.str(&repository.repo);
                     let mut resolver = GitResolver {
                         resolved: &data.resolved,
                         resolution,
@@ -424,7 +411,10 @@ impl PackageManager {
                                 let string_buf = self.lockfile.buffers.string_bytes.as_slice();
                                 Output::err(
                                     err,
-                                    "failed to parse package.json for <b>{}<r>",
+                                    bun_core::pretty_str!(
+                                        stderr,
+                                        "failed to parse package.json for <b>{}<r>"
+                                    ),
                                     format_args!(
                                         "{}",
                                         bun_core::fmt::for_terminal(resolution.fmt_url(string_buf))
@@ -441,11 +431,6 @@ impl PackageManager {
                     {
                         let mut builder = self.lockfile.string_builder();
 
-                        builder.count(&fallback_name);
-                        resolver.count(&mut builder, &Expr::default());
-
-                        bun_core::handle_oom(builder.allocate());
-
                         let name = builder.append::<ExternalString>(&fallback_name);
                         pkg.name = name.value;
                         pkg.name_hash = name.hash;
@@ -460,7 +445,7 @@ impl PackageManager {
 
                 Some(self.append_extracted_package(package, data, package_id))
             }
-            ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+            ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                 let json = data.json.as_ref().unwrap();
                 let mut package = Package::default();
 
@@ -521,7 +506,7 @@ impl PackageManager {
             let parsed = listed.package.parse(
                 &mut listed.lockfile,
                 self,
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &source,
                 &mut OnlyDependencies,
                 Features::NPM,
@@ -626,7 +611,11 @@ impl PackageManager {
         match *item {
             TaskCallbackContext::Dependency(dependency_id)
             | TaskCallbackContext::RootDependency(dependency_id) => {
-                let is_root = matches!(item, TaskCallbackContext::RootDependency(_));
+                let asked_by = if matches!(item, TaskCallbackContext::RootDependency(_)) {
+                    enqueue::AskedBy::RuntimeImport
+                } else {
+                    enqueue::AskedBy::PackageJson
+                };
                 // Cloned out of the buffer, which the enqueue can grow.
                 let dependency = self.lockfile.buffers.dependencies[dependency_id as usize].clone();
                 let resolution = self.lockfile.buffers.resolutions[dependency_id as usize];
@@ -637,15 +626,10 @@ impl PackageManager {
                     &dependency,
                     resolution,
                     install_peer,
-                    if is_root {
-                        PackageManager::assign_root_resolution
-                    } else {
-                        PackageManager::assign_resolution
-                    },
-                    is_root,
+                    asked_by,
                 )?;
                 // An import of the runtime has put itself on the list of the task it waits for.
-                if row != enqueue::Row::Done && !is_root {
+                if row != enqueue::Row::Done && asked_by == enqueue::AskedBy::PackageJson {
                     (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
                         rows: DependencySlice::new(dependency_id, 1),
                         install_peer,
@@ -676,7 +660,7 @@ impl PackageManager {
     pub(crate) fn is_ready_for_peers(&self) -> bool {
         self.has_peers_to_process()
             // An error ends the install, so the peers are not worth their requests.
-            && !self.log_mut().has_errors()
+            && !self.log.has_errors()
     }
 
     /// Queues the deferred peers for `drain_dependency_list`, in `peer_batch_order`. The first

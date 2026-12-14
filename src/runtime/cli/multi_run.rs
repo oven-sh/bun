@@ -21,10 +21,9 @@ use crate::run_command::{ConfigureEnvOptions, RunCommand};
 
 // `bun.spawn` (Process/Status/SpawnOptions/Rusage/spawnProcess) —
 // lives under crate::api::bun::process.
-#[cfg(unix)]
 use crate::api::bun::process::SpawnResultExt as _;
 use crate::api::bun::process::{
-    self as spawn, Rusage, SpawnOptions, SpawnProcessResult, Status, event_loop_handle_to_ctx,
+    self as spawn, SpawnOptions, SpawnResult, Status, event_loop_handle_to_ctx,
 };
 use bun_collections::index_sort;
 use bun_dotenv::Loader as DotEnvLoader;
@@ -86,17 +85,16 @@ impl Shared {
 struct ScriptOutput<'a> {
     shared: &'a Shared,
     config: &'a ScriptConfig,
-    is_stderr: bool,
+    destination: Destination,
     line_buffer: Vec<u8>,
 }
 
 impl ScriptOutput<'_> {
     /// Child stdout -> parent stdout, child stderr -> parent stderr
     fn writer(&self) -> &'static OutputWriter {
-        if self.is_stderr {
-            Output::error_writer()
-        } else {
-            Output::writer()
+        match self.destination {
+            Destination::Stderr => Output::error_writer(),
+            Destination::Stdout => Output::writer(),
         }
     }
 
@@ -134,13 +132,13 @@ pub(crate) struct PipeReader<'a> {
 }
 
 impl<'a> PipeReader<'a> {
-    fn new(shared: &'a Shared, config: &'a ScriptConfig, is_stderr: bool) -> Self {
+    fn new(shared: &'a Shared, config: &'a ScriptConfig, destination: Destination) -> Self {
         Self {
             reader: BufferedReader::init(),
             output: ScriptOutput {
                 shared,
                 config,
-                is_stderr,
+                destination,
                 line_buffer: Vec::new(),
             },
         }
@@ -157,7 +155,10 @@ impl<'a> PipeReader<'a> {
 
     /// After the exit: a leftover child may hold the pipe open, so its EOF may never come.
     fn drain_and_close(&mut self) {
-        // Windows has no synchronous drain.
+        #[cfg(windows)]
+        if let Some(event) = self.reader.try_read() {
+            self.read(Some(event));
+        }
         #[cfg(unix)]
         if !self.reader.is_done() && self.reader.get_fd() != bun_sys::Fd::INVALID {
             self.read(None);
@@ -200,7 +201,7 @@ impl<'a> ProcessHandle<'a> {
 
         let start_time = Instant::now();
         let envp;
-        let mut spawned: SpawnProcessResult = {
+        let mut spawned: SpawnResult = {
             let original_path: Box<[u8]> = env.map.get(b"PATH").map(Box::from).unwrap_or_default();
             let _ = env.map.put(b"PATH", &self.config.path);
             let mut env = scopeguard::guard(env, move |env| {
@@ -224,41 +225,15 @@ impl<'a> ProcessHandle<'a> {
             unsafe { pipe.reader.set_owner(owner) };
         }
 
-        #[cfg(windows)]
-        {
-            if let spawn::WindowsStdioResult::Buffer(pipe) = stdout_pipe {
-                self.stdout_reader
-                    .reader
-                    .set_source(bun_io::Source::Pipe(pipe));
-            }
-            if let spawn::WindowsStdioResult::Buffer(pipe) = stderr_pipe {
-                self.stderr_reader
-                    .reader
-                    .set_source(bun_io::Source::Pipe(pipe));
-            }
-        }
-
-        #[cfg(unix)]
         for (pipe, file) in [
             (&self.stdout_reader, stdout_pipe),
             (&self.stderr_reader, stderr_pipe),
         ] {
-            if let Some(fd) = file.map(bun_sys::File::into_raw) {
-                let _ = bun_sys::set_nonblocking(fd);
+            if let Some(file) = file {
+                let _ = bun_sys::set_nonblocking(file.fd());
                 let event_loop = self.shared.event_loop.as_event_loop_ctx();
-                let _ = pipe.reader.start(event_loop, fd, true)?;
+                let _ = pipe.reader.start_exclusive_pipe(event_loop, file)?;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            self.stdout_reader
-                .reader
-                .start_with_current_pipe()
-                .map_err(Error::from)?;
-            self.stderr_reader
-                .reader
-                .start_with_current_pipe()
-                .map_err(Error::from)?;
         }
 
         self.process = Some(ProcessSlot {
@@ -268,23 +243,16 @@ impl<'a> ProcessHandle<'a> {
             end_time: None,
         });
         let self_ptr = std::ptr::from_mut::<Self>(self);
-        // Not a borrow of the slot, which the exit handler borrows again.
-        let process = self.process.as_ref().unwrap().process.this_ptr();
+        let process = &self.process.as_ref().unwrap().process;
         // SAFETY: `self` is the live `ProcessHandle` slot in `State.handles`;
         // it lives for the whole event loop and outlives `process`.
         process.set_exit_handler(unsafe {
             bun_spawn::ProcessExit::new(bun_spawn::ProcessExitKind::MultiRunHandle, self_ptr)
         });
 
-        match spawn::Process::watch_or_reap(process) {
-            Ok(_) => {}
-            Err(err) => {
-                if !process.has_exited() {
-                    // SAFETY: all-zero is a valid Rusage (POD C struct)
-                    let rusage = bun_core::ffi::zeroed::<Rusage>();
-                    spawn::Process::on_exit(process, Status::Err(err), &rusage);
-                }
-            }
+        let mut rusage = bun_core::ffi::zeroed();
+        if let Some(exit) = process.watch_or_exit(&mut rusage) {
+            exit.dispatch(&rusage);
         }
 
         Ok(())
@@ -293,7 +261,7 @@ impl<'a> ProcessHandle<'a> {
 
 bun_spawn::link_impl_ProcessExit! {
     MultiRunHandle for ProcessHandle<'static> => |this| {
-        on_process_exit(status, _rusage) => {
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(Tools, {
             let (shared, slot) = ((*this).shared, (*this).process.as_mut().unwrap());
             if !status.is_ok() {
                 shared.has_failure.set(true);
@@ -301,11 +269,11 @@ bun_spawn::link_impl_ProcessExit! {
             shared.has_exits.set(true);
             slot.status = status;
             slot.end_time = Some(Instant::now());
-        },
+        }),
     }
 }
 
-use bun_core::output::ansi;
+use bun_core::output::{Destination, ansi};
 const COLORS: [&[u8]; 6] = [
     ansi::CYAN.as_bytes(),
     ansi::YELLOW.as_bytes(),
@@ -337,8 +305,12 @@ impl<'a> State<'a> {
         self.remaining_scripts += 1;
         // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
         let env = unsafe { &mut *self.env };
-        if self.handles[index].start(self.shell_bin, env).is_err() {
-            bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
+        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Failed to start <b>{}<r>: {}",
+                bstr::BStr::new(&self.handles[index].config.label),
+                bstr::BStr::new(err.name()),
+            );
             Global::exit(1);
         }
     }
@@ -660,8 +632,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
         // If it looks like a file path, prefix with bun executable
         let is_file = !raw_name.is_empty()
             && (raw_name[0] == b'.'
-                || raw_name[0] == b'/'
-                || (cfg!(windows) && raw_name[0] == b'\\')
+                || bun_paths::is_sep(raw_name[0])
                 || has_runnable_extension(raw_name));
         let command_z: Box<[u8]> = if is_file {
             let bun_path: &[u8] = bun::self_exe_path().map(|z| z.as_bytes()).unwrap_or(b"bun");
@@ -733,7 +704,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     }
 
     // Set up the transpiler/environment
-    let _ = bun_resolver::fs::FileSystem::init(None)?;
+    bun_resolver::fs::FileSystem::init(None)?;
     let mut this_transpiler_slot = None;
     let (this_transpiler, _) = RunCommand::configure_env_for_run(
         ctx,
@@ -746,14 +717,9 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     )?;
     let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    // SAFETY: transpiler.env is a process-lifetime *mut Loader set in init.
-    let env_ptr: *mut DotEnvLoader = this_transpiler.env;
-    let event_loop = bun_event_loop::MiniEventLoop::init_global(
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; no other borrow of it is live yet.
-        Some(unsafe { &mut *env_ptr }),
-    );
+    let event_loop = bun_event_loop::MiniEventLoop::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
-    // (which escape libuv's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
+    // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
     // --no-orphans: register the macOS kqueue parent watch on this MiniEventLoop
     // (the VirtualMachine.init path is never reached for --parallel). Linux is
@@ -762,9 +728,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         EventLoopHandle::init_mini(event_loop),
     ));
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; the &mut borrow passed to
-        // init_global above has been released, so this read does not alias a live &mut.
-        let path_env = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
+        let path_env = this_transpiler.env().get(b"PATH").unwrap_or(b"");
         Some(RunCommand::find_shell(path_env, cwd).ok_or(crate::Error::MissingShell)?)
     } else {
         None
@@ -887,7 +851,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         let root_dir_info = match this_transpiler.resolver.read_dir_info(cwd) {
             Ok(Some(info)) => info,
             Ok(None) | Err(_) => {
-                bun_core::pretty_errorln!("<r><red>error<r>: Failed to read directory");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Failed to read the directory {}",
+                    bun_core::fmt::quote(cwd)
+                );
                 Global::exit(1);
             }
         };
@@ -968,8 +935,8 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         handles.push(ProcessHandle {
             shared: &shared,
             config,
-            stdout_reader: PipeReader::new(&shared, config, false),
-            stderr_reader: PipeReader::new(&shared, config, true),
+            stdout_reader: PipeReader::new(&shared, config, Destination::Stdout),
+            stderr_reader: PipeReader::new(&shared, config, Destination::Stderr),
             process: None,
             finished: false,
             options: SpawnOptions {
@@ -977,12 +944,9 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                 stdout: spawn::Stdio::Buffer,
                 stderr: spawn::Stdio::Buffer,
                 cwd: config.cwd.clone(),
-                #[cfg(windows)]
-                windows: spawn::WindowsOptions {
-                    loop_: EventLoopHandle::init_mini(event_loop),
-                    ..Default::default()
-                },
                 stream: true,
+                #[cfg(windows)]
+                inherited_handles: bun_sys::windows::process::InheritedHandles::All,
                 ..Default::default()
             },
         });
@@ -995,7 +959,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         aborted: false,
         no_exit_on_error: ctx.no_exit_on_error,
         sequential: ctx.sequential,
-        env: env_ptr,
+        env: this_transpiler.env,
     };
 
     state.start(0);

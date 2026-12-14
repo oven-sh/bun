@@ -12,48 +12,53 @@ import {
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { constants } from "os";
 import { join } from "path";
 
 const { parseLockfile } = install_test_helpers;
 
+// Goes on only when both scripts have started.
+const meet = (name: string) => `
+  await Bun.write("../${name}.started", "");
+  const both = () => ["x", "y"].every(name => require("fs").existsSync("../" + name + ".started"));
+  for (const deadline = Date.now() + 20_000; !both() && Date.now() < deadline; ) await Bun.sleep(5);
+  console.log("${name}", both() ? "met the other" : "was alone");
+`;
+
 const cwd_root = tempDirWithFiles("testworkspace", {
   packages: {
     pkga: {
       "index.js": "console.log('pkga');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('x'); }",
+      "meet.js": meet("x"),
       "package.json": JSON.stringify({
         name: "pkga",
         scripts: {
           present: "echo scripta",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
     scoped: {
       "index.js": "console.log('pkga');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('x'); }",
+      "meet.js": meet("x"),
       "package.json": JSON.stringify({
         name: "@scoped/scoped",
         scripts: {
           present: "echo scriptd",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
     pkgb: {
       "index.js": "console.log('pkgb');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('y'); }",
+      "meet.js": meet("y"),
       "package.json": JSON.stringify({
         name: "pkgb",
         scripts: {
           present: "echo scriptb",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
@@ -297,10 +302,11 @@ describe("bun", () => {
   });
 
   test("run in parallel", () => {
+    for (const name of ["x", "y"]) rmSync(join(cwd_packages, `${name}.started`), { force: true });
     runInCwdSuccess({
       cwd: cwd_root,
       pattern: "pkg*",
-      target_pattern: [/x[\s\S]*y[\s\S]*x/],
+      target_pattern: [/x met the other/, /y met the other/],
       antipattern: [/scripta/, /scriptb/, /scriptc/],
       command: ["long"],
     });
@@ -711,7 +717,7 @@ describe("bun", () => {
   test("respects --elide-lines argument", () => {
     runElideLinesTest({
       elideLines: 15,
-      target_pattern: [/\[5 lines elided\]/, /(?:log_line[\s\S]*?){20}/],
+      target_pattern: [/\[5 lines elided\](?:[^\n]*\n[^\n]*log_line){15}/],
     });
   });
 
@@ -1194,9 +1200,9 @@ describe.concurrent("a '!' entry in \"workspaces\"", () => {
 
 // #20319: on Windows, `bun --filter` / `bun run --parallel` spawn each script
 // as `bun exec "<script>"` with CREATE_NO_WINDOW, so the user's Ctrl+C never
-// reaches the scripts and cleanup is entirely on the parent. libuv's global
+// reaches the scripts and cleanup is entirely on the parent. The global
 // spawn Job is KILL_ON_CLOSE | SILENT_BREAKAWAY_OK, so membership only
-// propagates one hop: as soon as the tree contains a non-libuv spawner
+// propagates one hop: as soon as the tree contains a non-Bun spawner
 // (cmd.exe, a `.cmd` bin shim, node.exe), everything below it escapes and keeps
 // its port bound after the parent exits.
 //
@@ -1616,6 +1622,50 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each([
+  ["!./packages\\x", "x"],
+  ["!.\\packages\\x", "x"],
+  ["!{packages\\x}", "x"],
+  ["!{<dir>/packages\\x}", "x"],
+  ...(isWindows ? [] : [["!./packages/\\[b\\]", "[b]"]]),
+  ...(isWindows ? [] : [["!./packages/b\\\\c", "b\\c"]]),
+  ...(isWindows ? [] : [["!{<dir>/packages/b\\c}", "b\\c"]]),
+])("--filter %s excludes the member", async (filter, folder) => {
+  const member = (name: string) => JSON.stringify({ name, scripts: { present: `echo ran-${name}` } });
+  using dir = tempDir("filter-negated-backslash", {
+    "package.json": JSON.stringify({ name: "ws", workspaces: ["packages/*", "packagesx"] }),
+    "packages/a/package.json": member("a"),
+    "packagesx/package.json": member("c"),
+    [`packages/${folder}/package.json`]: member("b"),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", "--filter", "*", "--filter", filter.replace("<dir>", () => String(dir)), "present"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.match(/ran-\w/g)?.sort()).toEqual(["ran-a", "ran-c"]);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("--filter ./a\\x does not select ax", async () => {
+  using dir = tempDir("filter-missing-backslash", {
+    "package.json": JSON.stringify({ name: "ws", workspaces: ["*"] }),
+    "ax/package.json": JSON.stringify({ name: "ax", scripts: { present: "echo ran" } }),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", "--filter", "./a\\x", "present"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+});
+
 // Windows paths can't be as long as MAX_PATH_BYTES.
 describe.concurrent.skipIf(isWindows)("workspace paths longer than the path buffer", () => {
   const workspace = {
@@ -1658,6 +1708,21 @@ describe.concurrent.skipIf(isWindows)("workspace paths longer than the path buff
     mkdirSync(join(root, "packages", name));
 
     const { stdout, stderr, exitCode } = await runFilter(root);
+    expect(stderr).toContain("ENAMETOOLONG");
+    expect(stdout).toContain("ok present: ok-ran");
+    expect(exitCode).toBe(0);
+  });
+
+  test("reports a directory below ** that is too deep and still runs the members", async () => {
+    using root = tempDir("filter-deep-tree", {
+      ...workspace,
+      "package.json": JSON.stringify({ name: "ws", workspaces: ["packages/**"] }),
+    });
+    const deep = makeDirectoryOfLength(join(String(root), "packages"), MAX_PATH_BYTES - 2);
+    expect(spawnSync({ cmd: ["mkdir", "-p", "below/it"], cwd: deep }).exitCode).toBe(0);
+
+    const { stdout, stderr, exitCode } = await runFilter(String(root));
+    spawnSync({ cmd: ["rm", "-r", "below"], cwd: deep });
     expect(stderr).toContain("ENAMETOOLONG");
     expect(stdout).toContain("ok present: ok-ran");
     expect(exitCode).toBe(0);

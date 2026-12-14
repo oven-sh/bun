@@ -119,6 +119,9 @@ async function formatChecked(files: Record<string, string>, args: string[], opti
 const slowdown = (odd: { cpu: number }, plain: { cpu: number }) =>
   odd.cpu / Math.max(plain.cpu, isWindows ? 1 / 64 : 0);
 
+/** What's already formatted is formatted too. */
+const formatsAll = { BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT: "1" };
+
 /** True if the temporary directory is inside a repository. */
 const isInRepository = (function look(directory: string): boolean {
   const isRoot = [".git", ".jj"].some(name => existsSync(join(directory, name)));
@@ -949,6 +952,87 @@ describe.concurrent("bun fmt", () => {
     const checked = await format(files, [...flags, "--debug-check"]);
     expect(checked.stderr).toBe("");
     expect(checked.exitCode).toBe(0);
+  });
+
+  test("formats the syntax that's new in TypeScript 7.1", async () => {
+    // The attributes of an ambient module are printed like those of an import.
+    const rows = [
+      [
+        `declare module '*.css' with {"type":'css'} { const sheet: CSSStyleSheet; export default sheet }`,
+        `declare module "*.css" with { type: "css" } {\n  const sheet: CSSStyleSheet;\n  export default sheet;\n}`,
+      ],
+      [`declare module "a" with {type:"text",}`, `declare module "a" with { type: "text" };`],
+      [`declare module "a" with {type:"text";};`, `declare module "a" with { type: "text" };`],
+      [`declare module "a"\n  with {\n    type: "text"\n  }\n  {}`, `declare module "a" with { type: "text" } {}`],
+      [`declare module "a" with {};`, `declare module "a" with {};`],
+      [`declare module "a" with { b: "c"; 'd-e': "f" } {}`, `declare module "a" with { b: "c", "d-e": "f" } {}`],
+      [`declare module "a" with { b: "c"\n  d: "e" };`, `declare module "a" with { b: "c", d: "e" };`],
+      [`declare module "a" with {\n  b: "c", d: "e" } {}`, `declare module "a" with {\n  b: "c",\n  d: "e",\n} {}`],
+      [
+        `declare module "a" with { type: "text", ${Buffer.alloc(30, "b")}: "${Buffer.alloc(30, "c")}" };`,
+        `declare module "a" with {\n  type: "text",\n  ${Buffer.alloc(30, "b")}: "${Buffer.alloc(30, "c")}",\n};`,
+      ],
+      [
+        `declare module "a" /* 1 */ with /* 2 */ { /* 3 */ type /* 4 */ : /* 5 */ "b" /* 6 */ } /* 7 */ { /* 8 */ }`,
+        `declare module "a" /* 1 */ with /* 2 */ {\n  /* 3 */ type /* 4 */: /* 5 */ "b" /* 6 */,\n} /* 7 */ {\n  /* 8 */\n}`,
+      ],
+      [`declare module "a" with { /* 1 */ };`, `declare module "a" with {/* 1 */};`],
+      [
+        `declare module "a" with { b: "c", // 1\n  d: "e" };`,
+        `declare module "a" with {\n  b: "c", // 1\n  d: "e",\n};`,
+      ],
+      [`declare module "a" // 1\n  with { type: "b" } {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`declare module "a" with // 1\n  { type: "b" } {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`declare module "a" with { type: "b" } // 1\n  {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`import   source   a   from   './a.wasm'`, `import source a from "./a.wasm";`],
+      [
+        `import source /* 1 */ a /* 2 */ from "a" with {type:'b'}`,
+        `import source /* 1 */ a /* 2 */ from "a" with { type: "b" };`,
+      ],
+      [
+        `import source from "a"; import source source from "a"`,
+        `import source from "a";\nimport source source from "a";`,
+      ],
+      [`a = import . source ( './a.wasm' )`, `a = import.source("./a.wasm");`],
+      [`a = import.source(/* 1 */ "a", {with:{type:"b"}})`, `a = import.source(/* 1 */ "a", { with: { type: "b" } });`],
+      [
+        `class A { #a = 1; b(c: A) { let d: typeof   this . #a; let e: typeof c.#a.f; let g: typeof c.h.#a<string> } }`,
+        `class A {\n  #a = 1;\n  b(c: A) {\n    let d: typeof this.#a;\n    let e: typeof c.#a.f;\n    let g: typeof c.h.#a<string>;\n  }\n}`,
+      ],
+    ];
+    // A declaration file has no statements.
+    const extensions = (code: string) => [
+      "ts",
+      "tsx",
+      "mts",
+      "cts",
+      ...(/^(declare|import) /.test(code) ? ["d.ts"] : []),
+    ];
+    const names = rows.flatMap(([code], index) => extensions(code).map(extension => `${index}.${extension}`));
+    const column = (at: 0 | 1) => Object.fromEntries(names.map(name => [name, rows[parseInt(name)][at] + "\n"]));
+    const result = await formatChecked(column(0), [], { reads: names });
+    expect(result.files).toEqual(column(1));
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    expect((await format(column(1), ["--check"])).exitCode).toBe(0);
+    // An oxfmt config selects another dialect of the parser.
+    const oxfmt = { ".oxfmtrc.json": "{}\n" };
+    expect((await format({ ...oxfmt, ...column(0) }, ["--debug-check"])).exitCode).toBe(0);
+    const withOxfmt = await format({ ...oxfmt, ...column(0) }, [], { reads: names });
+    expect(withOxfmt.exitCode).toBe(0);
+    const again = await format({ ...oxfmt, ...(withOxfmt.files as Record<string, string>) }, ["--check"]);
+    expect(again.exitCode).toBe(0);
+
+    const options = [
+      ["--no-semi", `declare module "a" with { b: "c", "d-e": "f" }\n`],
+      ["--single-quote", `declare module 'a' with { b: 'c', 'd-e': 'f' };\n`],
+      ["--quote-props=consistent", `declare module "a" with { "b": "c", "d-e": "f" };\n`],
+      ["--no-bracket-spacing", `declare module "a" with {b: "c", "d-e": "f"};\n`],
+      ["--print-width=30", `declare module "a" with {\n  b: "c",\n  "d-e": "f",\n};\n`],
+      ["--print-width=30 --trailing-comma=none", `declare module "a" with {\n  b: "c",\n  "d-e": "f"\n};\n`],
+    ];
+    const stdin = `declare module "a" with { b: "c", "d-e": "f" };\n`;
+    const printed = options.map(([flags]) => format({}, [...flags.split(" "), "--stdin-filepath=a.d.ts"], { stdin }));
+    expect((await Promise.all(printed)).map(it => it.raw)).toEqual(options.map(it => it[1]));
   });
 
   test("keeps two comments before an arrow function's `=>` on the same line", async () => {
@@ -5846,6 +5930,20 @@ exports.format = async text => "by Prettier";
     expect(await format(files, args, { stdin: ugly })).toMatchObject({ raw: formatted, exitCode: 0 });
   });
 
+  test.each([
+    "C:\\p\\node_modules\\@ianvs\\prettier-plugin-sort-imports\\lib\\index.js",
+    "C:/p/node_modules/@ianvs/prettier-plugin-sort-imports/lib/index.js",
+    "C:\\p\\node_modules/@prettier\\plugin-oxc/index.js",
+    "C:\\p\\node_modules\\a\\node_modules\\@prettier\\plugin-oxc\\index.js",
+    "C:\\p\\node_modules\\prettier-plugin-tailwindcss\\dist\\index.mjs",
+    "@trivago/prettier-plugin-sort-imports",
+  ])("a built-in plugin is recognized by the path of a file in its package: %s", async plugin => {
+    const result = await format({ "a.js": ugly }, ["--plugin", plugin], { reads: ["a.js"] });
+    expect(result.stderr).not.toContain("does not include the plugin");
+    expect(result.files["a.js"]).toBe(formatted);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("an unsupported plugin in an override only skips the files that the override matches", async () => {
     const overrides = [{ files: "legacy/**", options: { plugins: ["prettier-plugin-brace-style"] } }];
     const files = { ".prettierrc": JSON.stringify({ overrides }), "a.js": ugly, "legacy/b.js": ugly };
@@ -5911,6 +6009,25 @@ exports.format = async text => "by Prettier";
     const result = await format(files, [], { reads: ["a.js", "b.astro", "c.svelte"] });
     expect(result.files).toEqual({ "a.js": formatted, "b.astro": files["b.astro"], "c.svelte": files["c.svelte"] });
     expect(result.stderr).toContain("does not support its language yet: 1 .astro\n");
+    expect(result.exitCode).toBe(2);
+  });
+
+  // Each registers a parser and a printer under new names, for these file names only.
+  test.each<[string, string[]]>([
+    ["prettier-plugin-ember-template-tag", [".gjs", ".gts"]],
+    ["@shopify/prettier-plugin-liquid", [".liquid"]],
+    ["prettier-plugin-blade", [".blade.php"]],
+    ["prettier-plugin-edgejs", [".edge"]],
+    ["prettier-plugin-sql-cst", [".sql", ".sqlite", ".bigquery"]],
+    ["prettier-plugin-terraform-formatter", [".tf"]],
+    ["@zackad/prettier-plugin-twig", [".twig"]],
+  ])("%s only adds a language", async (plugin, endings) => {
+    const others = Object.fromEntries(endings.map(ending => [`b${ending}`, "b   b\n"]));
+    const files = { ".prettierrc": JSON.stringify({ plugins: [plugin] }), "a.js": ugly, ...others };
+    const result = await format(files, [], { reads: ["a.js", ...Object.keys(others)] });
+    expect(result.files).toEqual({ "a.js": formatted, ...others });
+    expect(result.stderr).toContain(`Not installed: prettier, ${plugin}\n`);
+    expect(result.stderr).not.toContain("does not include");
     expect(result.exitCode).toBe(2);
   });
 
@@ -6356,6 +6473,94 @@ exports.format = async text => "by Prettier";
     });
   });
 
+  // The time of the last access tells that a file has been read, where the file system keeps it.
+  const unread = (path: string) => utimesSync(path, 1, Date.now() / 1000);
+  const keepsAccessTime = (() => {
+    if (!isLinux) return false;
+    using dir = tempDir("format-atime", { a: "a" });
+    unread(join(String(dir), "a"));
+    readFileSync(join(String(dir), "a"));
+    return statSync(join(String(dir), "a")).atimeMs > 1000;
+  })();
+  /** `saved` is written once `bun fmt` has read `read`. */
+  async function formatWhileSaving(files: Record<string, string>, flags: string[], read: string, saved: string[]) {
+    const all = {
+      ...files,
+      "z/prettier.config.cjs": `const fs = require("fs");
+const isRead = () => fs.statSync(__dirname + "/../${read}").atimeMs > 1000;
+const end = Date.now() + ${keepsAccessTime ? 20_000 : 0};
+while (!isRead() && Date.now() < end) Bun.sleepSync(1);
+fs.writeFileSync(__dirname + "/was-read.txt", String(isRead()));
+fs.writeFileSync(__dirname + "/../${saved[0]}", ${JSON.stringify(saved[1])});
+module.exports = {};
+`,
+      ".prettierignore": "*.cjs\n",
+      "z/b.js": "b;\n",
+      // Enough for the search to go on on several threads.
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // Enough for each thread to take files. If one alone does, it isn't woken for a file that another thread finds.
+      "large.js": "//" + Buffer.alloc(4 * 32 * 1024, "-").toString() + "\n",
+    };
+    const result = await format(all, [...flags, "--threads=4", "."], {
+      reads: [...Object.keys(files), "z/was-read.txt"],
+      before: dir => unread(join(dir, read)),
+    });
+    if (keepsAccessTime) expect(result.files["z/was-read.txt"]).toBe("true");
+    return result;
+  }
+
+  test.each([
+    ["before( 1 )\n", "after( 2 )\n", [], "after(2);\n", 0],
+    ["before(1);\n", "after( 2 )\n", [], "after(2);\n", 0],
+    ["before(\n", "after( 2 )\n", [], "after(2);\n", 0],
+    ["before(1);\n", "after( 2 )\n", ["--check"], "after( 2 )\n", 1],
+    ["before( 1 )\n", "after(2);\n", ["--check"], "after(2);\n", 0],
+  ])("a file that is saved while the search goes on: %j, %j, %j", async (before, saved, flags, after, exitCode) => {
+    const result = await formatWhileSaving({ "a.js": before }, flags, "a.js", ["a.js", saved]);
+    expect(result.files["a.js"]).toBe(after);
+    expect(result.exitCode).toBe(exitCode);
+  });
+
+  test("a tsconfig.json that is saved while the search goes on", async () => {
+    const files = {
+      ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }\n`,
+      "tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }\n`,
+      "a.tsx": `import React from "react";\nexport const a = <a />;\n`,
+      // `a.tsx` has to wait for the end of the search. This is found after it, and doesn't.
+      "y/.prettierrc": "{}\n",
+      "y/b.js": "b;\n",
+    };
+    const saved = ["tsconfig.json", `{ "compilerOptions": { "jsx": "react" } }\n`];
+    const result = await formatWhileSaving(files, [], "y/b.js", saved);
+    expect(result.files["a.tsx"]).toBe(files["a.tsx"]);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test.skipIf(!keepsAccessTime)("a file that is found last doesn't wait for the end of the search", async () => {
+    const all = {
+      // So little that one thread alone takes files.
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // By the time this is read, that thread has nothing left to do.
+      "y/.editorconfig": Buffer.alloc(8 << 20, "#\n").toString(),
+      "y/b.js": "b;\n",
+      "z/prettier.config.cjs": `const fs = require("fs");
+const isRead = () => fs.statSync(__dirname + "/../y/b.js").atimeMs > 1000;
+const end = Date.now() + 20_000;
+while (!isRead() && Date.now() < end) Bun.sleepSync(1);
+fs.writeFileSync(__dirname + "/was-read.txt", String(isRead()));
+module.exports = {};
+`,
+      "z/b.js": "b;\n",
+      ".prettierignore": "*.cjs\n",
+    };
+    const result = await format(all, ["--threads=4", "."], {
+      reads: ["z/was-read.txt"],
+      before: dir => unread(join(dir, "y/b.js")),
+    });
+    expect(result.files["z/was-read.txt"]).toBe("true");
+    expect(result.exitCode).toBe(0);
+  });
+
   test.each([
     ["arrays", (depth: number) => Buffer.alloc(depth, "[").toString() + Buffer.alloc(depth, "]").toString()],
     [
@@ -6768,6 +6973,26 @@ exports.format = async text => "by Prettier";
     expect(result.exitCode).toBe(2);
   });
 
+  test("Flow: a spread in an object type can be a union that starts with `|`", async () => {
+    const code = `// @flow
+type A = {|
+  a: 1,
+  ...
+    | {|
+        b: 2,
+      |}
+    | {||},
+|};
+type B = {
+  ...C | D,
+};
+`;
+    const files = { "a.js": code.replace("...C | D", "...| C | D") };
+    const result = await format(files, ["a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual({ "a.js": code });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("Flow: a declared function has no body", async () => {
     const code = `// @flow
 declare function f(x: number): string;
@@ -6833,6 +7058,30 @@ type V = { m<T extends string>(x: T): T, n<T: string>(x: T): T };
     },
   );
 
+  test("Flow: with --arrow-parens=avoid, the function type of an indexer keeps its parentheses", async () => {
+    const code = `// @flow
+type A = {|
+  [name: string]: (B) => { [string]: mixed },
+  [string]: (B) => C,
+  a: B => C,
+  [[slot]]: B => C,
+  +b: B => C,
+  m(): B => C,
+|};
+declare class D {
+  [k: string]: (B) => C;
+  static [k: string]: (B) => C;
+  a: B => C;
+}
+interface I {
+  [k: string]: (B) => C;
+}
+`;
+    const result = await format({ "a.js": code }, ["--arrow-parens=avoid", "--check", "a.js"]);
+    expect(result.stderr).not.toContain("a.js");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("Flow: a type guard as the return type of an arrow function gets no parentheses", async () => {
     // Prettier 3.9.9 prints `(x: mixed): (x is { a: () => void }) => true`, which its `flow` parser can't parse.
     const code = `// @flow
@@ -6874,6 +7123,12 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     ["a.ts", "type T<in out A, const B_ = 1> = A;"],
     ["a.ts", "interface I<const A> {}"],
     ["a.ts", "function f<in A>() {}"],
+    ["a.ts", "({ a? });"],
+    ["a.ts", "({ a?: 1 });"],
+    ["a.ts", "({ a! });"],
+    ["a.ts", "({ a!: 1 });"],
+    ["a.ts", "({ a?() {} });"],
+    ["a.ts", "({ a? } = b);"],
   ])("with an .oxfmtrc.json, code that OXC's parser rejects is a syntax error: %s: %j", async (name, code) => {
     const files = { [name]: code + "\n" };
     const result = await format({ ...files, ".oxfmtrc.json": "{}\n" }, [name], { reads: [name] });
@@ -7009,6 +7264,46 @@ try {
     expect(result.files["a.js"]).toBe(code);
     // Wall-clock time is meaningless on a busy machine. It took 8 seconds in a release build when it was quadratic.
     expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 3);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test.each([
+    [
+      "names in a pattern with `quoteProps: consistent`",
+      "a.js",
+      { quoteProps: "consistent" },
+      30_000,
+      (list: (item: (i: number) => string) => string) => [
+        `const {\n${list(i => `  "a${i}": b${i},\n`)}} = o;\n({\n${list(i => `  c${i}: d${i},\n`)}  "e-f": g,\n} = o);\n`,
+        `const {\n${list(i => `  a${i}: b${i},\n`)}} = o;\n({\n${list(i => `  "c${i}": d${i},\n`)}  "e-f": g,\n} = o);\n`,
+      ],
+    ],
+    [
+      "groups of unused imports with prettier-plugin-organize-imports",
+      "a.ts",
+      { plugins: ["prettier-plugin-organize-imports"] },
+      100_000,
+      (list: (item: (i: number) => string) => string) => [
+        `${list(i => `import a${i} from "m${i}";\n\n`)}declare module "m7" {}\n`,
+        `import a7 from "m7";\n\ndeclare module "m7" {}\n`,
+      ],
+    ],
+    [
+      "dots in a Markdown link",
+      "a.md",
+      {},
+      300_000,
+      (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+  ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
+    const length = isDebug || isASAN ? count / 10 : count;
+    const [before, after] = texts(item => Array.from({ length }, (_, i) => item(i)).join(""));
+    const result = await format({ [name]: before, ".prettierrc": JSON.stringify(options) }, [name], {
+      reads: [name],
+      env: formatsAll,
+    });
+    expect(result.files[name] === after).toBe(true);
+    expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 5);
     expect(result.exitCode).toBe(0);
   });
 
@@ -7553,16 +7848,17 @@ try {
       "// Returns the sum.\nfunction add(first, second) {\n  const sum = first + second; // a number\n  return [sum, { first, second }];\n}\n\n";
     const length = Math.ceil(texts.reduce((sum, text) => sum + Buffer.byteLength(text), 0) / texts.length);
     for (const configuration of [{}, { ".oxfmtrc.json": "{}\n" }]) {
-      const run = (text: (index: number) => string) =>
+      const run = (text: (index: number) => string, env = {}) =>
         format(
           {
             ...configuration,
             ...Object.fromEntries(shapes.map(([ending], index) => [`${index}.${ending}`, text(index)])),
           },
           ["--check", "--log-level", "silent"],
+          { env },
         );
       const odd = await run(index => texts[index]);
-      const plain = await run(() => ordinary.repeat(length / ordinary.length));
+      const plain = await run(() => ordinary.repeat(length / ordinary.length), formatsAll);
       // 2.3 to 3 on Linux and 8.3 on Windows when all is well. One shape that takes quadratic time adds 9 or more.
       expect(slowdown(odd, plain)).toBeLessThan(isWindows ? 16 : 8);
     }
@@ -8456,6 +8752,21 @@ try {
       });
     });
 
+    test("prettier-plugin-organize-imports: a Flow function type whose parameter has no name", async () => {
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "a.js": `// @flow\nimport b from "b";\nimport a from "a";\nexport type T = (A) => B;\nexport default [a, b];\n`,
+        },
+        [],
+        { reads: ["a.js"] },
+      );
+      expect(files).toEqual({
+        "a.js": `// @flow\nimport a from "a";\nimport b from "b";\nexport type T = (A) => B;\nexport default [a, b];\n`,
+      });
+      expect(exitCode).toBe(0);
+    });
+
     // TypeScript 6.0.3 follows them all. For two that extend each other, it reports the cycle and uses the options of
     // both.
     test("prettier-plugin-organize-imports: follows a chain of tsconfig.json `extends` of any length", async () => {
@@ -8477,6 +8788,29 @@ try {
         { reads: ["chain/a.tsx", "circle/a.tsx"] },
       );
       expect(files).toEqual({ "chain/a.tsx": jsx, "circle/a.tsx": jsx });
+    });
+
+    test("prettier-plugin-organize-imports: a backslash separates in `extends`", async () => {
+      const jsx = `import React from "react";\nexport const a = <div />;\n`;
+      const { files } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "base.json": `{ "compilerOptions": { "jsx": "react" } }`,
+          "relative/a.tsx": jsx,
+          "relative/tsconfig.json": JSON.stringify({ extends: "..\\base.json" }),
+          "rooted/a.tsx": jsx,
+        },
+        [],
+        {
+          reads: ["relative/a.tsx", "rooted/a.tsx"],
+          before: dir =>
+            writeFileSync(
+              join(dir, "rooted", "tsconfig.json"),
+              JSON.stringify({ extends: join(dir, "base.json").replaceAll("/", "\\") }),
+            ),
+        },
+      );
+      expect(files).toEqual({ "relative/a.tsx": jsx, "rooted/a.tsx": jsx });
     });
 
     test("reads .editorconfig unless --no-editorconfig is passed", async () => {
@@ -9566,7 +9900,7 @@ describe.concurrent("path handling", () => {
       stderr: "inherit",
     });
     const stdout = await proc.stdout.text();
-    const { config } = JSON.parse(stdout.slice(stdout.lastIndexOf("<marker>") + "<marker>".length));
+    const { config } = JSON.parse(stdout.split("<marker>").at(-2)!);
     // Nothing is installed there, so each group gets an error.
     expect(config.groups.map(({ error, ...which }: { error: string }) => [typeof error, which])).toEqual(
       groups.map(({ classes, ...which }) => ["string", which]),
@@ -11258,5 +11592,99 @@ describe.concurrent("[fmt] in bunfig.toml", () => {
       "experimental-cli",
       "lsp",
     ]);
+  });
+});
+
+describe.concurrent("files that are formatted, or nearly", () => {
+  const around = (text: string) => {
+    const settled = Array.from({ length: 8 }, (_, i) => `function f${i}(a) {\n  return a + ${i};\n}\n`).join("\n");
+    return `${settled}\n${text}\n${settled.replaceAll("function f", "function g")}`;
+  };
+  const cases: [name: string, text: string, options?: object][] = [
+    ["a.ts", "export const shown = (\n  n: number,\n): number => (n > 0 ? Math.floor(n) : 0);\n", { printWidth: 44 }],
+    ["a.js", "h();\n", { useTabs: true }],
+    ["a.js", "h();\n", { tabWidth: 4 }],
+    ["a.ts", "export const shown = (\n  n: number,\n): number => (n > 0 ? Math.floor(n) : 0);\n", { printWidth: 43 }],
+    ["a.ts", "const inked = columns.flatMap(\n  (count, x) => (count > 0 ? [x] : []),\n);\n", { printWidth: 43 }],
+    ["a.ts", "const inked = columns.flatMap(\n  (count, x) => (count > 0 ? [x] : []),\n);\n", { printWidth: 42 }],
+    [
+      "a.tsx",
+      `mock(\n  "../../a/long/enough/path/to/a/module",\n  <T,>() => ({\n    a: 1,\n  }),\n);\n`,
+      { printWidth: 50 },
+    ],
+    ["a.ts", "function h(\n  a: A,\n): (\n  b: B,\n\n  c: C,\n) => D {\n  return a;\n}\n"],
+    ["a.ts", "h(() => ({}.x as Api).size());\n"],
+    ["a.ts", "h(() => ({ a: 1 } as unknown as Api).size() + 1);\n"],
+    ["a.ts", "({ a: 1 } as any, b);\n"],
+    ["a.tsx", `const a = <span extends className="a" />;\n`],
+    ["a.js", "async(...() => {});\n"],
+    ["a.js", "async ()\n{\n  d;\n}\n"],
+    ["a.js", "const // a\n// b\nv = 1,\n  w = 2;\n"],
+    ["a.ts", "class C {\n  export // a\n  constructor() {}\n}\n", { semi: false }],
+    ["a.js", "function h() {\n  one();\n  two( );\n  three();\n}\n"],
+    ["a.js", "h(() => {\n  one();\n\n\n  two();\n});\n"],
+    ["a.js", "debugger;\nh( );\n"],
+    ["a.js", "let f0;\n"],
+    ["a.js", "export const a = 1;\nexport { b as a };\n"],
+    ["a.js", "// prettier-ignore\nh( );\n"],
+    ["a.js", "h();\n", { endOfLine: "crlf" }],
+    ["a.jsx", 'const a = (\n  <a>\n    b{" "}\n    <c />\n  </a>\n);\n'],
+    ["a.js", "const a = css`\n  color:red;\n`;\n"],
+    ["a.ts", "function h({\n  a,\n  b, // c\n}: {/* d */}) {}\n"],
+    ["a.jsx", "h = import(<a />);\n"],
+    ["a.js", "h(\n  function () {\n    return a;\n  },\n  b /* c */\n);\n", { trailingComma: "none" }],
+  ];
+  test.each([".prettierrc", ".oxfmtrc.json"])("are treated like any other file with %s", async configuration => {
+    const files: Record<string, string> = {};
+    cases.forEach(([name, text, options = {}], i) => {
+      files[`${i}/${configuration}`] = JSON.stringify(options);
+      files[`${i}/alone.${name}`] = text;
+      files[`${i}/among.${name}`] = around(text);
+      files[`${i}/crlf.${name}`] = around(text).replaceAll("\n", "\r\n");
+    });
+    const reads = Object.keys(files);
+    const results = [];
+    for (const env of [{}, formatsAll]) {
+      const runs = await Promise.all([format(files, ["-l"], { env }), format(files, [], { env, reads })]);
+      results.push(runs.map(({ cpu, raw, ...rest }) => rest));
+    }
+    expect(results[0]).toEqual(results[1]);
+    expect(results[0][0].stdout).toContain("0/among.a.ts");
+  });
+
+  test("are written whether they're found early or late", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 40; i++)
+      files[
+        `${Array(i % 8)
+          .fill("d")
+          .join("/")}/${i}.js`.replace(/^\//, "")
+      ] = `f( ${i} )`;
+    const reads = Object.keys(files);
+    const result = await format(files, [], { reads });
+    expect(Object.values(result.files)).toEqual(reads.map(it => `f(${/(\d+)\.js/.exec(it)![1]});\n`));
+    expect(result.exitCode).toBe(0);
+  });
+
+  // Alone: Windows charges a tick of 15.6 ms to whichever thread it finds running.
+  test.serial.skipIf(isDebug || isASAN)("take a fraction of the time", async () => {
+    const files = {
+      "a.js": around("h();\n")
+        .repeat(6000)
+        .replace(/function \w+/g, "x = function ")
+        .replace(/^}$/gm, "};"),
+    };
+    // What else the machine does only adds to a run, so the least counts.
+    let [start, settled, all] = [Infinity, Infinity, Infinity];
+    for (let i = 0; i < 3; i++) {
+      const runs = [
+        await format({ "a.js": formatted }, ["-l"]),
+        await format(files, ["-l"]),
+        await format(files, ["-l"], { env: formatsAll }),
+      ];
+      expect(runs.map(it => it.stdout)).toEqual(["", "", ""]);
+      [start, settled, all] = [start, settled, all].map((least, i) => Math.min(least, runs[i].cpu));
+    }
+    expect(all - start).toBeGreaterThan(1.5 * (settled - start));
   });
 });

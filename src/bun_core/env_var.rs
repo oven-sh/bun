@@ -64,6 +64,8 @@ new!(pub BUN_CONFIG_DISABLE_ioctl_ficlonerange: boolean, "BUN_CONFIG_DISABLE_ioc
 //
 // It's unclear why this was done.
 new!(pub BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS: unsigned, "BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS", { default: 30 });
+// RFC 8305 §5 connection attempt delay; 0 dials the first four addresses at once instead.
+new!(pub BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS: unsigned, "BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS", { default: 250 });
 // Idle timeout for HTTP client sockets (fetch / `bun install`), in seconds.
 // The timer is armed when the socket opens and re-armed on every read/write;
 // if it fires the request fails with `error.Timeout`. Covers the TLS
@@ -111,6 +113,10 @@ new!(pub BUN_DEBUG_TEST_AOT_WORDS: string, "BUN_DEBUG_TEST_AOT_WORDS", {});
 new!(pub BUN_DEBUG_TEST_AOT_PROGRAM_FILE: string, "BUN_DEBUG_TEST_AOT_PROGRAM_FILE", {});
 // How long `bun check` runs before it draws its progress line (default 300), so a test can see the line on a small project.
 new!(pub BUN_DEBUG_TEST_CHECK_PROGRESS_DELAY_MS: unsigned, "BUN_DEBUG_TEST_CHECK_PROGRESS_DELAY_MS", {});
+// How long `bun check --runExternalCode` waits for a content mapper's first answer (default 5000), so a test doesn't.
+new!(pub BUN_DEBUG_TEST_CONTENT_MAPPER_TIMEOUT_MS: unsigned, "BUN_DEBUG_TEST_CONTENT_MAPPER_TIMEOUT_MS", {});
+// How long a client waits for a busy Windows named pipe, so a test does not take half a minute.
+new!(pub BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: unsigned, "BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS", { default: 30_000 });
 new!(pub BUN_DEV_SERVER_TEST_RUNNER: string, "BUN_DEV_SERVER_TEST_RUNNER", {});
 // Debug-only: when set, `NumberRenamer` dumps the symbol table before
 // renaming (`src/js_printer/renamer.rs`). Presence-checked, value ignored.
@@ -179,7 +185,7 @@ new!(pub DO_NOT_TRACK: boolean, "DO_NOT_TRACK", { default: false });
 platform_specific_new!(pub DYLD_ROOT_PATH: string, posix = "DYLD_ROOT_PATH", windows = None, {});
 // TODO(markovejnovic): We should support enums in this library, and force_color's usage is,
 // indeed, an enum. The 80-20 is to make it an unsigned value (which also works well).
-new!(pub FORCE_COLOR: unsigned, "FORCE_COLOR", { deser: { error_handling: TruthyCast, empty_string_as: Value(1) } });
+new!(pub FORCE_COLOR: unsigned, "FORCE_COLOR", { deser: { error_handling: TruthyCast { empty_string_as: 1 } } });
 platform_specific_new!(pub fpath: string, posix = "fpath", windows = None, {});
 new!(pub GIT_SHA: string, "GIT_SHA", {});
 new!(pub GITHUB_ACTIONS: boolean, "GITHUB_ACTIONS", { default: false });
@@ -189,9 +195,11 @@ new!(pub GITHUB_SERVER_URL: string, "GITHUB_SERVER_URL", {});
 new!(pub GITHUB_SHA: string, "GITHUB_SHA", {});
 new!(pub GITHUB_WORKSPACE: string, "GITHUB_WORKSPACE", {});
 platform_specific_new!(pub HOME: string, posix = "HOME", windows = "USERPROFILE", {});
+new!(pub HOSTALIASES: string, "HOSTALIASES", {});
 new!(pub HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET: string, "HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", {});
 new!(pub IS_BUN_AUTO_UPDATE: boolean, "IS_BUN_AUTO_UPDATE", { default: false });
 new!(pub JENKINS_URL: string, "JENKINS_URL", {});
+new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});
 // Dump mimalloc statistics at the end of the process. Note that this is not the same as
 // `MIMALLOC_VERBOSE`, documented here: https://microsoft.github.io/mimalloc/environment.html
 new!(pub MI_VERBOSE: boolean, "MI_VERBOSE", { default: false });
@@ -225,6 +233,7 @@ new!(pub npm_package_json: string, "npm_package_json", {});
 new!(pub PATH: string, "PATH", {});
 platform_specific_new!(pub PWD: string, posix = "PWD", windows = None, {});
 new!(pub REPL_ID: boolean, "REPL_ID", { default: false });
+new!(pub RES_OPTIONS: string, "RES_OPTIONS", {});
 new!(pub RUNNER_DEBUG: boolean, "RUNNER_DEBUG", { default: false });
 platform_specific_new!(pub SDKROOT: string, posix = "SDKROOT", windows = None, {});
 platform_specific_new!(pub SHELL: string, posix = "SHELL", windows = None, {});
@@ -276,6 +285,8 @@ pub mod feature_flag {
 
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_ADDRCONFIG, "BUN_FEATURE_FLAG_DISABLE_ADDRCONFIG", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER, "BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER", {});
+    new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE, "BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE", {});
+    new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT, "BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_ISOLATION_SOURCE_CACHE, "BUN_FEATURE_FLAG_DISABLE_ISOLATION_SOURCE_CACHE", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_DNS_CACHE, "BUN_FEATURE_FLAG_DISABLE_DNS_CACHE", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_FETCH_TLS_SESSION_CACHE, "BUN_FEATURE_FLAG_DISABLE_FETCH_TLS_SESSION_CACHE", {});
@@ -330,6 +341,7 @@ pub mod feature_flag {
     new_feature_flag!(pub BUN_FEATURE_FLAG_FORCE_WINDOWS_JUNCTIONS, "BUN_FEATURE_FLAG_FORCE_WINDOWS_JUNCTIONS", {});
     new_feature_flag!(pub BUN_INSTRUMENTS, "BUN_INSTRUMENTS", {});
     new_feature_flag!(pub BUN_INTERNAL_BUNX_HAS_COPY, "BUN_INTERNAL_BUNX_HAS_COPY", {});
+    new_feature_flag!(pub BUN_INTERNAL_CHECK_COMPRESSION, "BUN_INTERNAL_CHECK_COMPRESSION", {});
     // Debug-only fault injection for test/js/bun/spawn/spawn-pipe-start-error.test.ts.
     new_feature_flag!(pub BUN_INTERNAL_FAIL_PIPE_READER_START, "BUN_INTERNAL_FAIL_PIPE_READER_START", {});
     // Test-only: bypass the stdin isatty gate in `bun update --interactive` so
@@ -340,7 +352,6 @@ pub mod feature_flag {
     new_feature_flag!(pub BUN_INTERNAL_SUPPRESS_CRASH_ON_UV_STUB, "BUN_INTERNAL_SUPPRESS_CRASH_ON_UV_STUB", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_LAST_MODIFIED_PRETEND_304, "BUN_FEATURE_FLAG_LAST_MODIFIED_PRETEND_304", {});
     new_feature_flag!(pub BUN_NO_CODESIGN_MACHO_BINARY, "BUN_NO_CODESIGN_MACHO_BINARY", {});
-    new_feature_flag!(pub BUN_FEATURE_FLAG_NO_LIBDEFLATE, "BUN_FEATURE_FLAG_NO_LIBDEFLATE", {});
     new_feature_flag!(pub BUN_TRACE, "BUN_TRACE", {});
 }
 
@@ -562,29 +573,17 @@ pub(crate) mod kind {
             /// If this library fails to parse the value as an integer and truthy cast is
             /// enabled, truthy values will be set to 1 or 0.
             ///
-            /// Note: Most values are considered truthy, except for "", "0", "false", "no",
-            /// and "off".
-            TruthyCast,
-        }
-
-        /// Control what empty strings are treated as.
-        #[derive(Clone, Copy)]
-        pub(crate) enum EmptyStringAs {
-            /// Empty strings are handled as the given value.
-            Value(ValueType),
-            /// Empty strings are treated as deserialization errors.
-            Erroneous,
+            /// Note: Most values are considered truthy, except for "0", "false", "no", and "off".
+            TruthyCast { empty_string_as: ValueType },
         }
 
         #[derive(Clone, Copy)]
         pub(crate) struct DeserOpts {
             pub error_handling: ErrorHandling,
-            pub empty_string_as: EmptyStringAs,
         }
         impl DeserOpts {
             const DEFAULT: Self = Self {
                 error_handling: ErrorHandling::DebugWarn,
-                empty_string_as: EmptyStringAs::Erroneous,
             };
         }
 
@@ -630,15 +629,7 @@ pub(crate) mod kind {
                 };
 
                 if raw_env == b"" {
-                    match self.ip.opts.deser.empty_string_as {
-                        EmptyStringAs::Value(v) => {
-                            self.value.store(v, Ordering::Relaxed);
-                            return Some(v);
-                        }
-                        EmptyStringAs::Erroneous => {
-                            return self.handle_error(raw_env, "is an empty string");
-                        }
-                    }
+                    return self.handle_error(raw_env, "is an empty string");
                 }
 
                 // Distinguishes Overflow vs InvalidCharacter; '-0'→0, '-N'→Overflow,
@@ -664,12 +655,12 @@ pub(crate) mod kind {
             fn handle_error(&self, raw_env: &[u8], reason: &'static str) -> Option<ValueType> {
                 match self.ip.opts.deser.error_handling {
                     ErrorHandling::DebugWarn => {
-                        crate::output::debug_warn(format_args!(
+                        crate::debug_warn!(
                             "Environment variable '{}' has value '{}' which {}.",
                             bstr::BStr::new(self.ip.var_name),
                             bstr::BStr::new(raw_env),
                             reason,
-                        ));
+                        );
                         self.value.store(NOT_SET_SENTINEL, Ordering::Relaxed);
                         None
                     }
@@ -677,14 +668,13 @@ pub(crate) mod kind {
                         self.value.store(NOT_SET_SENTINEL, Ordering::Relaxed);
                         None
                     }
-                    ErrorHandling::TruthyCast => {
-                        if super::boolean::string_is_truthy(raw_env) {
-                            self.value.store(1, Ordering::Relaxed);
-                            Some(1)
-                        } else {
-                            self.value.store(0, Ordering::Relaxed);
-                            Some(0)
-                        }
+                    ErrorHandling::TruthyCast { empty_string_as } => {
+                        let value = match raw_env {
+                            [] => empty_string_as,
+                            _ => super::boolean::string_is_truthy(raw_env).into(),
+                        };
+                        self.value.store(value, Ordering::Relaxed);
+                        Some(value)
                     }
                 }
             }
@@ -933,19 +923,10 @@ macro_rules! __unsigned_opts {
     ({ default: $d:expr }) => {
         $crate::env_var::kind::unsigned::CtorOptions::DEFAULT
     };
-    ({ deser: { error_handling: $eh:ident } }) => {
+    ({ deser: { error_handling: $($eh:tt)+ } }) => {
         $crate::env_var::kind::unsigned::CtorOptions {
             deser: $crate::env_var::kind::unsigned::DeserOpts {
-                error_handling: $crate::env_var::kind::unsigned::ErrorHandling::$eh,
-                empty_string_as: $crate::env_var::kind::unsigned::EmptyStringAs::Erroneous,
-            },
-        }
-    };
-    ({ deser: { error_handling: $eh:ident, empty_string_as: Value($v:expr) } }) => {
-        $crate::env_var::kind::unsigned::CtorOptions {
-            deser: $crate::env_var::kind::unsigned::DeserOpts {
-                error_handling: $crate::env_var::kind::unsigned::ErrorHandling::$eh,
-                empty_string_as: $crate::env_var::kind::unsigned::EmptyStringAs::Value($v),
+                error_handling: $crate::env_var::kind::unsigned::ErrorHandling::$($eh)+,
             },
         }
     };

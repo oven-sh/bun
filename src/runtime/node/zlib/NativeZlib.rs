@@ -1,9 +1,12 @@
-use core::ffi::{CStr, c_int};
+use core::ffi::c_int;
 
 use bun_core::vec::BorrowedCursor;
-use bun_zlib as c;
+use bun_zlib::deflate::{self, Flush};
+use bun_zlib::{Deflater, GZIP_ID, Inflater, inflate};
 
-use crate::node::node_zlib_binding::{CompressionContext, Error};
+use crate::node::node_zlib_binding::{
+    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen, Z_BUF_ERROR,
+};
 
 mod _impl {
     use super::*;
@@ -26,7 +29,7 @@ mod _impl {
     impl NativeZlib {
         pub(crate) fn constructor(mode: u8) -> Self {
             Self {
-                stream: Cell::new(Some(Stream::new(Context::new(c::NodeMode::from_int(mode))))),
+                stream: Cell::new(Some(Stream::new(Context::new(NodeMode::from_int(mode))))),
                 pending_close: Cell::new(false),
                 closed: Cell::new(false),
             }
@@ -100,8 +103,7 @@ mod _impl {
                         ));
                     }
                 };
-                // `deflateSetDictionary`/`inflateSetDictionary` take a `uInt`
-                // length; reject anything larger before `Context::init` copies it.
+                // As for zlib, which takes the length in 32 bits.
                 if dictionary_buf.byte_len > u32::MAX as usize {
                     return Err(global.throw_range_error(
                         dictionary_buf.byte_len as i64,
@@ -122,7 +124,7 @@ mod _impl {
                 write_callback.with_async_context_if_needed(global),
             );
 
-            let result = self.borrow_idle_stream(global)?.context.init(
+            let result = self.borrow_idle_stream(global)?.context_to_init().init(
                 level,
                 window_bits,
                 mem_level,
@@ -163,36 +165,98 @@ pub(crate) use _impl::NativeZlib;
 // ─── non-JSC body (real): zlib stream Context ─────────────────────────────
 
 enum State {
-    Deflate(c::DeflateEncoder),
-    Inflate(c::InflateDecoder),
+    Deflate(Box<Deflater>),
+    Inflate(Box<Inflater>),
+}
+
+/// Input for a deflater, until it is worth the way to another thread.
+#[derive(Default)]
+struct PutAside {
+    bytes: Vec<u8>,
+    read: usize,
+    takes_next: bool,
+}
+
+impl PutAside {
+    fn deflate(
+        &mut self,
+        deflater: &mut Deflater,
+        input: &mut &[u8],
+        mut out: BorrowedCursor<'_, u8>,
+        flush: Flush,
+    ) -> bun_zlib::Result<()> {
+        if self.takes_next && self.bytes.try_reserve(input.len()).is_ok() {
+            if deflater.deflate(&mut &[][..], out, flush)? == deflate::Status::NeedsInput {
+                self.bytes.extend_from_slice(core::mem::take(input));
+            }
+            return Ok(());
+        }
+        if let Some(mut left @ [_, ..]) = self.bytes.get(self.read..) {
+            let flush = if input.is_empty() { flush } else { Flush::None };
+            deflater.deflate(&mut left, out.reborrow(), flush)?;
+            self.read = self.bytes.len() - left.len();
+            if !left.is_empty() {
+                return Ok(());
+            }
+            *self = Self::default();
+            if input.is_empty() {
+                return Ok(());
+            }
+        }
+        deflater.deflate(input, out, flush).map(drop)
+    }
 }
 
 pub(crate) struct Context {
-    mode: c::NodeMode,
-    /// `None` until `init()`: what would call zlib fails with `StreamError`.
+    mode: NodeMode,
+    /// `None` until `init()`: what needs it fails with `Z_STREAM_ERROR`.
     state: Option<State>,
-    err: c::ReturnCode,
-    flush: c::FlushValue,
+    flush: Flush,
+    level: c_int,
+    /// With a smaller one, it depends on the room that a call has how far back a match may reach.
+    has_largest_window: bool,
     dictionary: Vec<u8>,
-    gzip_id_bytes_read: u8,
-    avail_in: usize,
-    avail_out: usize,
+    put_aside: PutAside,
+    max_put_aside: usize,
+    write_result: Result<[usize; 2], Error>,
+}
+
+const Z_MEM_ERROR: c_int = -4;
+
+/// `default` is for what zlib has no message of its own for.
+fn zlib_error(error: bun_zlib::Error, default: &'static str) -> Error {
+    use bun_zlib::Error::*;
+    let (err, code) = match error {
+        InvalidParameter | InvalidState | Internal => (-2, c"Z_STREAM_ERROR"),
+        Damaged(_) | WrongDictionary => (-3, c"Z_DATA_ERROR"),
+        Alloc(_) => (Z_MEM_ERROR, c"Z_MEM_ERROR"),
+        InputAfterFinish => (Z_BUF_ERROR, c"Z_BUF_ERROR"),
+    };
+    let msg = match error {
+        Damaged(damage) => damage.message(),
+        InvalidState => "stream error",
+        InputAfterFinish => "buffer error",
+        _ => default,
+    };
+    Error {
+        msg: msg.as_bytes(),
+        err,
+        code,
+    }
 }
 
 impl Context {
-    const GZIP_HEADER_ID1: u8 = 0x1f;
-    const GZIP_HEADER_ID2: u8 = 0x8b;
-
-    fn new(mode: c::NodeMode) -> Self {
+    fn new(mode: NodeMode) -> Self {
         Self {
             mode,
             state: None,
-            err: c::ReturnCode::Ok,
-            flush: c::FlushValue::NoFlush,
+            flush: Flush::None,
+            level: 0,
+            has_largest_window: false,
             dictionary: Vec::new(),
-            gzip_id_bytes_read: 0,
-            avail_in: 0,
-            avail_out: 0,
+            put_aside: PutAside::default(),
+            max_put_aside: 0,
+            write_result: Ok([0, 0]),
         }
     }
 
@@ -203,213 +267,313 @@ impl Context {
         mem_level: c_int,
         strategy: c_int,
         dictionary: &[u8],
-    ) -> Result<(), c::ZlibError> {
-        use c::NodeMode::*;
-        self.flush = c::FlushValue::NoFlush;
-        self.err = c::ReturnCode::Ok;
-
-        let window_bits_actual = match self.mode {
-            NONE => unreachable!(),
-            DEFLATE | INFLATE => window_bits,
-            GZIP | GUNZIP => window_bits + 16,
-            UNZIP => window_bits + 32,
-            DEFLATERAW | INFLATERAW => -window_bits,
-            BROTLI_DECODE | BROTLI_ENCODE => unreachable!(),
-            ZSTD_COMPRESS | ZSTD_DECOMPRESS => unreachable!(),
-        };
-
+    ) -> bun_zlib::Result<()> {
+        use NodeMode::*;
+        self.flush = Flush::None;
+        self.level = level;
+        self.has_largest_window = matches!(window_bits, 0 | 15);
+        self.max_put_aside = 1 << window_bits.min(mem_level.saturating_add(7)).clamp(0, 15);
         self.dictionary = dictionary.to_vec();
 
+        let window_bits = match self.mode {
+            GZIP | GUNZIP => window_bits.saturating_add(16),
+            UNZIP { .. } => window_bits.saturating_add(32),
+            DEFLATERAW | INFLATERAW => window_bits.saturating_neg(),
+            _ => window_bits,
+        };
+
         // `init` is JS-reachable twice on one handle: free the previous state first.
-        self.state = None;
+        (self.state, self.put_aside) = (None, PutAside::default());
         self.state = Some(match self.mode {
-            DEFLATE | GZIP | DEFLATERAW => State::Deflate(c::DeflateEncoder::new(
-                level,
-                window_bits_actual,
-                mem_level,
-                strategy,
-            )?),
-            _ => State::Inflate(c::InflateDecoder::new(window_bits_actual)?),
+            DEFLATE | GZIP | DEFLATERAW => {
+                let (container, window_bits) = match window_bits {
+                    ..0 => (deflate::Container::Raw, window_bits.saturating_neg()),
+                    0..16 => (deflate::Container::Zlib, window_bits),
+                    16.. => (deflate::Container::Gzip, window_bits - 16),
+                };
+                let small = |n| u8::try_from(n).map_err(|_| bun_zlib::Error::InvalidParameter);
+                let options = deflate::Options {
+                    level: level.try_into()?,
+                    strategy: strategy.try_into()?,
+                    window_bits: small(window_bits)?,
+                    memory_level: small(mem_level)?,
+                };
+                State::Deflate(Deflater::new(container, options)?)
+            }
+            _ => State::Inflate(Box::new(Inflater::from_zlib_window_bits(window_bits)?)),
         });
 
-        let _ = self.set_dictionary();
-        Ok(())
+        match self.set_dictionary() {
+            Err(Error {
+                err: Z_MEM_ERROR, ..
+            }) => Err(bun_alloc::AllocError.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn is_gzip(&self, input: &[u8]) -> bool {
+        matches!(self.mode, NodeMode::GUNZIP | NodeMode::UNZIP { .. })
+            && input.starts_with(&GZIP_ID)
     }
 
     fn set_dictionary(&mut self) -> Result<(), Error> {
-        use c::NodeMode::*;
+        use NodeMode::*;
         if self.dictionary.is_empty() {
             return Ok(());
         }
-        self.err = match (self.mode, &mut self.state) {
-            (DEFLATE | DEFLATERAW, Some(State::Deflate(encoder))) => {
-                encoder.set_dictionary(&self.dictionary)
+        match (self.mode, &mut self.state) {
+            (DEFLATE | DEFLATERAW, Some(State::Deflate(deflater))) => {
+                deflater.set_dictionary(&self.dictionary)
             }
-            (INFLATERAW, Some(State::Inflate(decoder))) => decoder.set_dictionary(&self.dictionary),
-            _ => c::ReturnCode::Ok,
-        };
-        if self.err != c::ReturnCode::Ok {
-            return Err(self.error_for_message(c"Failed to set dictionary"));
+            (INFLATERAW, Some(State::Inflate(inflater))) => {
+                inflater.set_dictionary(&self.dictionary)
+            }
+            _ => Ok(()),
         }
-        Ok(())
+        .map_err(|error| Error {
+            msg: b"Failed to set dictionary",
+            ..zlib_error(error, "")
+        })
     }
 
     fn set_params(&mut self, level: c_int, strategy: c_int) -> Result<(), Error> {
-        use c::NodeMode::*;
-        self.err = match (self.mode, &mut self.state) {
-            (DEFLATE | DEFLATERAW, Some(State::Deflate(encoder))) => {
-                encoder.set_params(level, strategy)
+        if !matches!(self.mode, NodeMode::DEFLATE | NodeMode::DEFLATERAW) {
+            return Ok(());
+        }
+        let mut set = || match &mut self.state {
+            // Like Node, it keeps quiet about parameters that cannot change in the middle of a block.
+            Some(State::Deflate(deflater)) => {
+                let (level, strategy) = (level.try_into()?, strategy.try_into()?);
+                if !self.put_aside.bytes.is_empty() && deflater.changes_method(level, strategy) {
+                    return Ok(false);
+                }
+                deflater.set_params(level, strategy)
             }
-            (DEFLATE | DEFLATERAW, _) => c::ReturnCode::StreamError,
-            _ => c::ReturnCode::Ok,
+            _ => Err(bun_zlib::Error::Internal),
         };
-        if self.err != c::ReturnCode::Ok && self.err != c::ReturnCode::BufError {
-            return Err(self.error_for_message(c"Failed to set parameters"));
+        if set().map_err(|error| zlib_error(error, "Failed to set parameters"))? {
+            self.level = level;
         }
         Ok(())
-    }
-
-    fn error_for_message(&self, default: &'static CStr) -> Error {
-        let message = match &self.state {
-            Some(State::Deflate(encoder)) => encoder.error_message(),
-            Some(State::Inflate(decoder)) => decoder.error_message(),
-            None => None,
-        };
-        Error {
-            msg: message.unwrap_or(default),
-            err: self.err as c_int,
-            code: match self.err {
-                c::ReturnCode::Ok => c"Z_OK",
-                c::ReturnCode::StreamEnd => c"Z_STREAM_END",
-                c::ReturnCode::NeedDict => c"Z_NEED_DICT",
-                c::ReturnCode::ErrNo => c"Z_ERRNO",
-                c::ReturnCode::StreamError => c"Z_STREAM_ERROR",
-                c::ReturnCode::DataError => c"Z_DATA_ERROR",
-                c::ReturnCode::MemError => c"Z_MEM_ERROR",
-                c::ReturnCode::BufError => c"Z_BUF_ERROR",
-                c::ReturnCode::VersionError => c"Z_VERSION_ERROR",
-            },
-        }
     }
 
     /// Resolves `UNZIP` to `GUNZIP` or `INFLATE` once the first bytes tell which it is.
     fn detect_gzip_header(&mut self, input: &[u8]) {
+        let NodeMode::UNZIP { gzip_id_bytes_read } = &mut self.mode else {
+            return;
+        };
         let mut header = input.iter().copied();
-        if self.gzip_id_bytes_read == 0 {
+        if *gzip_id_bytes_read == 0 {
             match header.next() {
-                Some(Self::GZIP_HEADER_ID1) => self.gzip_id_bytes_read = 1,
+                Some(byte) if byte == GZIP_ID[0] => *gzip_id_bytes_read = 1,
                 Some(_) => {
-                    self.mode = c::NodeMode::INFLATE;
+                    self.mode = NodeMode::INFLATE;
                     return;
                 }
                 None => return,
             }
         }
         match header.next() {
-            Some(Self::GZIP_HEADER_ID2) => self.mode = c::NodeMode::GUNZIP,
-            Some(_) => self.mode = c::NodeMode::INFLATE,
+            Some(byte) if byte == GZIP_ID[1] => self.mode = NodeMode::GUNZIP,
+            Some(_) => self.mode = NodeMode::INFLATE,
             None => {}
+        }
+    }
+
+    fn step(&mut self, input: &mut &[u8], mut out: BorrowedCursor<'_, u8>) -> Result<(), Error> {
+        const Z_NEED_DICT: c_int = 2;
+        let failed = |error| zlib_error(error, "Zlib error");
+        let inflater = match &mut self.state {
+            None => return Err(failed(bun_zlib::Error::Internal)),
+            Some(State::Deflate(deflater)) => {
+                let result = self.put_aside.deflate(deflater, input, out, self.flush);
+                return result.map_err(failed);
+            }
+            Some(State::Inflate(inflater)) => inflater,
+        };
+        let mut gives_dictionary = self.mode != NodeMode::INFLATERAW;
+        loop {
+            let status = if self.flush == Flush::Block {
+                inflater.inflate_block(input, out.reborrow())
+            } else {
+                inflater.inflate(input, out.reborrow())
+            };
+            match status.map_err(failed)? {
+                inflate::Status::NeedsDictionary => {
+                    let needs = |message| Error::init(message, Z_NEED_DICT, c"Z_NEED_DICT");
+                    if self.dictionary.is_empty() {
+                        return Err(needs(c"Missing dictionary"));
+                    }
+                    let result = if gives_dictionary {
+                        inflater.set_dictionary(&self.dictionary)
+                    } else {
+                        Err(bun_zlib::Error::WrongDictionary)
+                    };
+                    result.map_err(|error| match error {
+                        bun_zlib::Error::WrongDictionary => needs(c"Bad dictionary"),
+                        error => failed(error),
+                    })?;
+                }
+                // Another member of the archive, or trailing garbage. Trailing zero bytes are padding.
+                inflate::Status::StreamEnd
+                    if self.mode == NodeMode::GUNZIP
+                        && input.first().is_some_and(|&byte| byte != 0) =>
+                {
+                    inflater.reset();
+                    gives_dictionary = false;
+                }
+                inflate::Status::NeedsInput
+                    if self.flush == Flush::Finish && out.capacity() != 0 =>
+                {
+                    let message = c"unexpected end of file";
+                    return Err(Error::init(message, Z_BUF_ERROR, c"Z_BUF_ERROR"));
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Returns what is left of `input`.
+fn inflate_all(
+    inflater: &mut Inflater,
+    mut input: &[u8],
+    out: &mut Vec<u8>,
+    max: usize,
+    is_gzip: bool,
+    mut dictionary: &[u8],
+) -> Option<usize> {
+    inflate::reserve_for(input, is_gzip, out, max).ok()?;
+    // Beyond it, the chunks may matter.
+    inflater.keep_to_window();
+    loop {
+        match inflater
+            .inflate_to_vec(&mut input, out, max - out.len())
+            .ok()?
+        {
+            inflate::Status::NeedsDictionary if !dictionary.is_empty() => {
+                inflater.set_dictionary(dictionary).ok()?;
+            }
+            inflate::Status::StreamEnd if is_gzip && input.first().is_some_and(|&it| it != 0) => {
+                inflater.reset();
+                inflater.keep_to_window();
+                dictionary = &[];
+            }
+            inflate::Status::StreamEnd => return Some(input.len()),
+            _ => return None,
         }
     }
 }
 
 impl CompressionContext for Context {
-    fn reset(&mut self) -> Result<(), Error> {
-        self.err = match (self.mode, &mut self.state) {
-            (c::NodeMode::UNZIP, _) => c::ReturnCode::Ok,
-            (_, Some(State::Deflate(encoder))) => encoder.reset(),
-            (_, Some(State::Inflate(decoder))) => decoder.reset(),
-            (_, None) => c::ReturnCode::StreamError,
-        };
-        if self.err != c::ReturnCode::Ok {
-            return Err(self.error_for_message(c"Failed to reset stream"));
+    const SWAPS_MEMORY: bool = false;
+
+    fn can_do_all_work(&self, _: usize) -> bool {
+        match self.is_encoder() {
+            // Stored blocks end where the chunks do.
+            true => self.level != 0,
+            false => self.has_largest_window,
+        }
+    }
+
+    fn announced_len(&self, input: &[u8]) -> usize {
+        let trailer = input.last_chunk().filter(|_| self.is_gzip(input));
+        trailer.map_or(0, |&len| u32::from_le_bytes(len) as usize)
+    }
+
+    fn do_all_work(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        max: usize,
+    ) -> Option<Result<usize, Error>> {
+        let is_gzip = self.is_gzip(input);
+        match self.state.as_mut()? {
+            State::Deflate(deflater) => Some(match deflater.deflate_whole(input, out) {
+                Ok(()) => Ok(0),
+                Err(error) => Err(zlib_error(error, "Zlib error")),
+            }),
+            State::Inflate(inflater) => {
+                let left = inflate_all(inflater, input, out, max, is_gzip, &self.dictionary);
+                if left.is_none() {
+                    inflater.reset();
+                    return self.set_dictionary().err().map(Err);
+                }
+                left.map(Ok)
+            }
+        }
+    }
+
+    fn quick_input_len(&self) -> Option<usize> {
+        match self.level {
+            _ if !self.is_encoder() => Some(6144),
+            7.. => Some(2048),
+            _ => Some(4096),
+        }
+    }
+
+    fn can_just_copy(&mut self, in_len: usize, _: usize) -> bool {
+        self.put_aside.takes_next = self.is_encoder()
+            && self.can_do_all_work(in_len)
+            && (self.flush, self.put_aside.read) == (Flush::None, 0)
+            && !matches!(self.write_result, Ok([0, left]) if left != 0)
+            && in_len != 0
+            && self.put_aside.bytes.len() + in_len <= self.max_put_aside;
+        self.put_aside.takes_next
+    }
+
+    fn is_encoder(&self) -> bool {
+        matches!(self.state, Some(State::Deflate(_)))
+    }
+
+    fn swap_memory(&mut self, _: &mut SpareCodecMemory) {}
+
+    fn free_state(&mut self) {
+        (self.state, self.dictionary) = (None, Vec::new());
+        self.put_aside = PutAside::default();
+    }
+
+    fn reset(&mut self, _: Unseen) -> Result<(), Error> {
+        self.put_aside = PutAside::default();
+        match (self.mode, &mut self.state) {
+            (NodeMode::UNZIP { .. }, _) => {}
+            (_, Some(State::Deflate(deflater))) => deflater.reset(),
+            (_, Some(State::Inflate(inflater))) => inflater.reset(),
+            (_, None) => {
+                return Err(zlib_error(
+                    bun_zlib::Error::Internal,
+                    "Failed to reset stream",
+                ));
+            }
         }
         self.set_dictionary()
     }
 
     fn flush_value_is_valid(flush: u32) -> bool {
-        flush <= 6
+        flush <= 5
     }
 
     fn set_flush(&mut self, flush: c_int) {
-        // Checked conversion;
-        // transmuting an arbitrary c_int into a Rust enum is UB.
+        self.put_aside.takes_next = false;
         self.flush = match flush {
-            0 => c::FlushValue::NoFlush,
-            1 => c::FlushValue::PartialFlush,
-            2 => c::FlushValue::SyncFlush,
-            3 => c::FlushValue::FullFlush,
-            4 => c::FlushValue::Finish,
-            5 => c::FlushValue::Block,
-            6 => c::FlushValue::Trees,
+            0 => Flush::None,
+            1 => Flush::Partial,
+            2 => Flush::Sync,
+            3 => Flush::Full,
+            4 => Flush::Finish,
+            5 => Flush::Block,
             _ => unreachable!("invalid zlib flush value: {flush}"),
         };
     }
 
     fn do_work(&mut self, mut input: &[u8], mut out: BorrowedCursor<'_, u8>) {
-        if self.mode == c::NodeMode::UNZIP {
-            self.detect_gzip_header(input);
-        }
-
-        match &mut self.state {
-            None => self.err = c::ReturnCode::StreamError,
-            Some(State::Deflate(encoder)) => {
-                let consumed;
-                (consumed, self.err) = encoder.step_into(input, out.reborrow(), self.flush);
-                input = &input[consumed..];
-            }
-            Some(State::Inflate(decoder)) => {
-                let mut step = |decoder: &mut c::InflateDecoder, input: &mut &[u8]| {
-                    let (consumed, err) = decoder.step_into(input, out.reborrow(), self.flush);
-                    *input = &input[consumed..];
-                    err
-                };
-                self.err = step(decoder, &mut input);
-
-                if self.mode != c::NodeMode::INFLATERAW
-                    && self.err == c::ReturnCode::NeedDict
-                    && !self.dictionary.is_empty()
-                {
-                    self.err = match decoder.set_dictionary(&self.dictionary) {
-                        c::ReturnCode::Ok => step(decoder, &mut input),
-                        c::ReturnCode::DataError => c::ReturnCode::NeedDict,
-                        err => err,
-                    };
-                }
-                while self.mode == c::NodeMode::GUNZIP
-                    && self.err == c::ReturnCode::StreamEnd
-                    && input.first().is_some_and(|&byte| byte != 0)
-                {
-                    // Another member of the archive, or trailing garbage. Trailing zero bytes are padding.
-                    let _ = decoder.reset();
-                    self.err = step(decoder, &mut input);
-                }
-            }
-        }
-
-        self.avail_in = input.len();
-        self.avail_out = out.capacity();
+        self.detect_gzip_header(input);
+        self.write_result = self
+            .step(&mut input, out.reborrow())
+            .map(|()| [out.capacity(), input.len()]);
     }
 
-    fn write_result(&self) -> Result<[u32; 2], Error> {
-        match self.err {
-            c::ReturnCode::Ok | c::ReturnCode::BufError => {
-                if self.avail_out != 0 && self.flush == c::FlushValue::Finish {
-                    return Err(self.error_for_message(c"unexpected end of file"));
-                }
-            }
-            c::ReturnCode::StreamEnd => {}
-            c::ReturnCode::NeedDict => {
-                if self.dictionary.is_empty() {
-                    return Err(self.error_for_message(c"Missing dictionary"));
-                } else {
-                    return Err(self.error_for_message(c"Bad dictionary"));
-                }
-            }
-            _ => {
-                return Err(self.error_for_message(c"Zlib error"));
-            }
-        }
-        Ok([self.avail_out, self.avail_in].map(|n| u32::try_from(n).expect("int cast")))
+    fn write_result(&self) -> Result<[usize; 2], Error> {
+        self.write_result
     }
 }

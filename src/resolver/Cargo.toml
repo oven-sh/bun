@@ -10,6 +10,7 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 strum.workspace = true
 bstr.workspace = true
 scopeguard.workspace = true
@@ -35,6 +36,7 @@ bun_removable_features.workspace = true
 bun_resolve_builtins.workspace = true
 bun_js_parser.workspace = true
 bun_ast.workspace = true
+bun_node_path.workspace = true
 bun_options_types.workspace = true
 bun_paths.workspace = true
 bun_perf.workspace = true

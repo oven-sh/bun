@@ -1,4 +1,4 @@
-use bun_sema::hir::{self, ClassId, Flags, MemberId, MemberKind, PropKey};
+use bun_sema::hir::{self, ClassId, ClassSide, MemberId, MemberKind, PropKey};
 use bun_sema::util::SharedSort;
 use rustc_hash::FxHashMap;
 
@@ -64,7 +64,7 @@ fn create_decoration(hir: &hir::File<'_>, member: MemberId) -> Option<Decoration
     Some(Decoration {
         member,
         kind,
-        is_static: node.flags.contains(Flags::STATIC),
+        side: ClassSide::of(node.flags),
         is_private,
         initializers: None,
     })

@@ -6,6 +6,7 @@ mod members;
 mod plan;
 mod slots;
 
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -32,7 +33,7 @@ pub(in crate::lower) use self::plan::{
     find_fields_under_signed_members, find_keys_that_hold_decorators,
     find_what_is_printed_for_each_object, has_decorators, has_instance_brand,
     has_private_static_storage, is_auto_accessor, is_declaration_only, is_decorated_private_name,
-    is_derived_class, is_printed_as_getter_and_setter, runtime_members,
+    is_derived_class, is_filled_by_decorators, is_printed_as_getter_and_setter, runtime_members,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -42,10 +43,26 @@ pub(in crate::lower) enum ClassTransform {
     Legacy,
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(in crate::lower) enum PrintedConstructor {
+    #[default]
+    None,
+    Written(FnId),
+    Made,
+}
+
+impl PrintedConstructor {
+    fn made_if(is_needed: bool) -> PrintedConstructor {
+        match is_needed {
+            true => PrintedConstructor::Made,
+            false => PrintedConstructor::None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::lower) struct PrintedForEachObject {
-    pub(in crate::lower) written_constructor: Option<FnId>,
-    pub(in crate::lower) makes_constructor: bool,
+    pub(in crate::lower) constructor: PrintedConstructor,
     pub(in crate::lower) stands_at_statement: bool,
     pub(in crate::lower) fields_given_a_value: SmallVec<[MemberId; 2]>,
 }
@@ -221,7 +238,7 @@ pub(in crate::lower) fn find_this_super_returns(
     places.extend(returns.map(|id| hir[id].loc.pos));
     let evals = bound.runtime.eval_scopes().iter();
     places.extend(evals.map(|entry| hir[entry.0].pos));
-    places.sort_unstable();
+    places.sort_numbers();
     places
 }
 

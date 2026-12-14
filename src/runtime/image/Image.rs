@@ -70,7 +70,7 @@ pub(crate) struct Image {
     /// Strong→wrapper→sourceJS-slot chain is what keeps the borrowed ArrayBuffer
     /// alive across the WorkPool roundtrip; switching to weak when idle lets GC
     /// collect the wrapper.
-    this_ref: JsCell<JsRef>,
+    pub(crate) this_ref: JsCell<JsRef>,
     pending_tasks: Cell<u32>,
 }
 
@@ -412,7 +412,7 @@ impl Image {
         let (width, height, opt) = (width.to_js(), height.to_js(), options.to_js());
         if !width.is_number() {
             return Err(
-                global.throw_invalid_arguments(format_args!("resize(width, height?, options?)"))
+                global.throw_invalid_arguments(format_args!("image.resize() expects a width in pixels as its first argument: resize(width, height?, options?)"))
             );
         }
         // 0x3FFF² is the max_pixels default; capping each side at 0x3FFFF (≈262k)
@@ -458,13 +458,12 @@ impl Image {
         // coerce_int for the same NaN/Inf/huge-finite reasons as everywhere else;
         // ±1e15 is plenty of headroom for "any multiple of 90 a user might pass".
         let raw: i64 = coerce_int!(i64, degrees.as_number(), -1e15, 1e15);
-        let deg: u32 = u32::try_from(raw.rem_euclid(360)).unwrap();
-        if deg != 0 && deg != 90 && deg != 180 && deg != 270 {
+        let Ok(deg @ (0 | 90 | 180 | 270)) = u16::try_from(raw.rem_euclid(360)) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "rotate: only multiples of 90 are supported"
             )));
-        }
-        self.update_pipeline(|p| p.rotate = u16::try_from(deg).expect("int cast"));
+        };
+        self.update_pipeline(|p| p.rotate = deg);
         Ok(this_value)
     }
 
@@ -533,6 +532,7 @@ impl Image {
                     ..Default::default()
                 });
         enc.format = fmt;
+        enc.max_bytes = None;
         if options.is_object() {
             if let Some(q) = options.get(global, "quality")? {
                 if q.is_number() {
@@ -560,6 +560,16 @@ impl Image {
             }
             if let Some(p) = options.get(global, "progressive")? {
                 enc.progressive = p.to_boolean();
+            }
+            if fmt == codecs::Format::Jpeg
+                && let Some(m) = options.get(global, "maxBytes")?
+            {
+                if !(m.is_number() && m.as_number() >= 0.0) {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "jpeg(): options.maxBytes must be a number >= 0"
+                    )));
+                }
+                enc.max_bytes = Some(coerce_int!(u64, m.as_number(), 0.0, 1e15));
             }
         }
         self.update_pipeline(|p| p.output = Some(enc));
@@ -702,13 +712,7 @@ impl Image {
                             // SAFETY: classifier guarantees `ptr[0..len]` is
                             // valid for the duration of this call (JS thread).
                             let copied = unsafe { bun_core::ffi::slice(ptr, len) }.to_vec();
-                            Ok((
-                                Input {
-                                    copied: Some(copied),
-                                    ..Default::default()
-                                },
-                                Pin::NONE,
-                            ))
+                            Ok((Input::Copied(copied), Pin::NONE))
                         }
                     }
                     // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
@@ -724,10 +728,7 @@ impl Image {
                             // Js side, or the sync caller's scope).
                             let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
                             Ok((
-                                Input {
-                                    bytes: bun_ptr::RawSlice::new(bytes),
-                                    ..Default::default()
-                                },
+                                Input::Borrowed(bun_ptr::RawSlice::new(bytes)),
                                 if kind == 2 { Pin(v) } else { Pin::NONE },
                             ))
                         }
@@ -738,17 +739,11 @@ impl Image {
             // SAFETY: `Owned` bytes outlive the task because `this_ref` is held
             // Strong while pending_tasks > 0 (see `schedule()`).
             Source::Owned(b) => Ok((
-                Input {
-                    bytes: bun_ptr::RawSlice::new(b.as_slice()),
-                    ..Default::default()
-                },
+                Input::Borrowed(bun_ptr::RawSlice::new(b.as_slice())),
                 Pin::NONE,
             )),
             Source::Path(p) => Ok((
-                Input {
-                    path: Some(std::ptr::from_ref::<ZStr>(p.as_zstr())),
-                    ..Default::default()
-                },
+                Input::Path(std::ptr::from_ref::<ZStr>(p.as_zstr())),
                 Pin::NONE,
             )),
             // schedule() peels this off before pin_for_task is reached.
@@ -867,7 +862,6 @@ impl Image {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
-        let this_value = this_value.to_js();
         // Header-only probe is a few dozen byte reads — when the bytes are already
         // in memory it's cheaper to do it inline than to bounce off the WorkPool
         // (~0.4 ms roundtrip). Path-backed sources still go async for the file I/O.
@@ -878,7 +872,7 @@ impl Image {
         let view;
         let bytes: Option<&[u8]> = match self.source.get() {
             Source::JsBuffer => {
-                view = js::source_js_get_cached(this_value)
+                view = js::source_js_get_cached(this_value.to_js())
                     .and_then(|v: JSValue| v.as_array_buffer(global));
                 view.as_ref().map(ArrayBuffer::byte_slice)
             }
@@ -926,7 +920,7 @@ impl Image {
     ) -> JsResult<JSValue> {
         self.schedule(
             &cx.js_thread(),
-            this_value.to_js(),
+            this_value,
             Kind::Encode(self.pipeline.get().output),
             Deliver::Uint8Array,
         )
@@ -939,7 +933,7 @@ impl Image {
     ) -> JsResult<JSValue> {
         self.schedule(
             &cx.js_thread(),
-            this_value.to_js(),
+            this_value,
             Kind::Encode(self.pipeline.get().output),
             Deliver::Buffer,
         )
@@ -952,7 +946,7 @@ impl Image {
     ) -> JsResult<JSValue> {
         self.schedule(
             &cx.js_thread(),
-            this_value.to_js(),
+            this_value,
             Kind::Encode(self.pipeline.get().output),
             Deliver::Blob,
         )
@@ -965,7 +959,7 @@ impl Image {
     ) -> JsResult<JSValue> {
         self.schedule(
             &cx.js_thread(),
-            this_value.to_js(),
+            this_value,
             Kind::Encode(self.pipeline.get().output),
             Deliver::Base64,
         )
@@ -980,7 +974,7 @@ impl Image {
     ) -> JsResult<JSValue> {
         self.schedule(
             &cx.js_thread(),
-            this_value.to_js(),
+            this_value,
             Kind::Encode(self.pipeline.get().output),
             Deliver::DataUrl,
         )
@@ -1011,7 +1005,7 @@ impl Image {
                 )));
             }
         }
-        self.schedule(&cx, this_value.to_js(), Kind::Placeholder, Deliver::DataUrl)
+        self.schedule(&cx, this_value, Kind::Placeholder, Deliver::DataUrl)
     }
 
     /// Terminal: encode and write to `path` on the work pool (no round-trip of
@@ -1062,7 +1056,7 @@ impl Image {
         }
         self.schedule(
             &cx,
-            this_value.to_js(),
+            this_value,
             Kind::Encode(output),
             Deliver::WriteDest(Strong::create(dest, global)),
         )
@@ -1073,14 +1067,25 @@ impl Image {
     fn schedule(
         &self,
         cx: &bun_jsc::JsThread<'_>,
-        this_value: JSValue,
+        this_value: JsWrapper<'_, Self>,
         kind: Kind,
         deliver: Deliver,
     ) -> JsResult<JSValue> {
-        if matches!(self.source.get(), Source::Blob(_)) {
-            return BlobReadChain::start(self, cx, this_value, kind, deliver);
+        let pending = PendingTask::new(self, this_value, cx.global());
+        if let Source::Blob(blob) = self.source.get() {
+            return BlobReadChain::start(blob.get(), cx, pending, kind, deliver);
         }
-        let (input, pin) = match self.pin_for_task(this_value, cx.global()) {
+        Self::schedule_pipeline(cx, pending, kind, deliver)
+    }
+
+    fn schedule_pipeline(
+        cx: &bun_jsc::JsThread<'_>,
+        pending: PendingTask,
+        kind: Kind,
+        deliver: Deliver,
+    ) -> JsResult<JSValue> {
+        let this = pending.image(cx);
+        let (input, pin) = match this.pin_for_task(this.this_ref.get().get(), cx.global()) {
             Ok(i) => i,
             Err(PinError::Detached) => {
                 drop(deliver);
@@ -1096,11 +1101,11 @@ impl Image {
             }
         };
         let work = PipelineTask {
-            pipeline: self.pipeline.get(),
+            pipeline: this.pipeline.get(),
             input,
             kind,
-            max_pixels: self.max_pixels,
-            auto_orient: self.auto_orient,
+            max_pixels: this.max_pixels,
+            auto_orient: this.auto_orient,
             result: TaskResult::Err(codecs::Error::DecodeFailed),
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
@@ -1112,7 +1117,7 @@ impl Image {
                 promise,
                 deliver,
                 _pin: pin,
-                image: PendingTask::new(self, this_value, cx.global()),
+                image: pending,
             },
         );
         Ok(promise_value)
@@ -1204,7 +1209,7 @@ impl Image {
 // ───────────────────────────── worker task ──────────────────────────────────
 
 /// `.blob` source: ask the Blob for its bytes via the store-agnostic
-/// `Blob.readBytesToHandler` (file → ReadFile/ReadFileUV, S3 → S3.download,
+/// `Blob.readBytesToHandler` (file → ReadFile, S3 → S3.download,
 /// memory → dupe), receive the owned `[]u8` directly — never wrapped in a
 /// JSValue — swap it into `image.source = .owned`, and re-enter `schedule()`.
 /// Promise-of-promise flattens, so the caller sees one `await` for
@@ -1223,19 +1228,15 @@ struct BlobReadChain {
 
 impl BlobReadChain {
     fn start(
-        image: &Image,
+        blob_js: JSValue,
         cx: &bun_jsc::JsThread<'_>,
-        this_value: JSValue,
+        pending: PendingTask,
         kind: Kind,
         deliver: Deliver,
     ) -> JsResult<JSValue> {
         // `deliver` may carry a `.write_dest` Strong; on these defensive
         // early-returns the chain is never created so its Drop can't free it.
         // (Same contract as schedule()'s detached-buffer branch.)
-        let Source::Blob(strong) = image.source.get() else {
-            unreachable!()
-        };
-        let blob_js = strong.get();
         let Some(blob) = blob_js.as_class_ref::<Blob>() else {
             drop(deliver);
             return Err(cx
@@ -1249,7 +1250,7 @@ impl BlobReadChain {
         }
 
         let chain = Box::new(BlobReadChain {
-            image: PendingTask::new(image, this_value, cx.global()),
+            image: pending,
             global: bun_ptr::BackRef::new(cx.global()),
             context: cx.context().id(),
             kind,
@@ -1287,17 +1288,14 @@ impl BlobReadChain {
                 // `.owned`; that buffer is then *borrowed* by `pin_for_task`
                 // into a worker-thread PipelineTask. A later resolver MUST NOT
                 // drop the source (it would free what the worker is reading)
-                // — drop the redundant read instead and re-enter `schedule()`
+                // — drop the redundant read instead and schedule the pipeline
                 // on the already-swapped source.
                 if matches!(image.source.get(), Source::Blob(_)) {
                     image.source.set(Source::Owned(bytes));
                 } else {
                     drop(bytes);
                 }
-                let this_value = image.this_ref.get().get();
-                // Source is now `.owned`; this re-entry takes the regular path. If `schedule()` threw,
-                // `deliver` was already dropped there and the pending exception is the rejection.
-                let inner = image.schedule(&cx, this_value, kind, deliver);
+                let inner = Image::schedule_pipeline(&cx, self.image, kind, deliver);
                 outer.settle(global, inner)
             }
             ReadBytesResult::Err(e) => {
@@ -1359,11 +1357,9 @@ pub(crate) struct PendingTask(jsc::JsPtr<Image>);
 // SAFETY: the Image is stored inline in its wrapper, which the Strong we hold keeps alive.
 unsafe impl bun_jsc::job::JsAffine for PendingTask {}
 impl PendingTask {
-    fn new(image: &Image, this_value: JSValue, global: &JSGlobalObject) -> Self {
+    fn new(image: &Image, this_value: JsWrapper<'_, Image>, global: &JSGlobalObject) -> Self {
         if image.pending_tasks.get() == 0 {
-            image
-                .this_ref
-                .with_mut(|r| r.set_strong(this_value, global));
+            this_value.set_js_ref_strong(global);
         }
         image.pending_tasks.set(image.pending_tasks.get() + 1);
         // SAFETY: see the JsAffine note.
@@ -1400,34 +1396,15 @@ impl jsc::JobContext for PipelineTask {
 }
 
 /// Bytes for the worker: a pinned/owned slice, a copy, or a path to read there.
-pub(crate) struct Input {
+pub(crate) enum Input {
     // Borrows pinned ArrayBuffer or `image.source.owned`; the owning `Image`
     // is held via BACKREF for the task's lifetime — `RawSlice` invariant.
-    bytes: bun_ptr::RawSlice<u8>,
+    Borrowed(bun_ptr::RawSlice<u8>),
     // Borrows `image.source.path` (NUL-terminated); the owning `Image` is
-    // held via BACKREF for the task's lifetime, same as `bytes` above.
-    path: Option<*const ZStr>,
+    // held via BACKREF for the task's lifetime, same as `Borrowed` above.
+    Path(*const ZStr),
     /// FastTypedArray inputs are tiny and GC-movable: copied instead of pinned.
-    copied: Option<Vec<u8>>,
-}
-
-impl Default for Input {
-    fn default() -> Self {
-        Self {
-            bytes: bun_ptr::RawSlice::EMPTY,
-            path: None,
-            copied: None,
-        }
-    }
-}
-
-impl Input {
-    fn slice(&self) -> &[u8] {
-        if let Some(c) = &self.copied {
-            return c.as_slice();
-        }
-        self.bytes.slice()
-    }
+    Copied(Vec<u8>),
 }
 
 #[derive(bun_jsc::JsAffine)]
@@ -1480,8 +1457,13 @@ impl PipelineTask {
         // `self.input` was prepared on the JS thread by `pin_for_task`: either a
         // pinned ArrayBuffer slice (pin lives until `then()` unpins), an owned
         // buffer, or a path to read here.
-        let owned_file: Option<Vec<u8>>;
-        let input: &[u8] = if let Some(p) = self.input.path {
+        let owned_file: Vec<u8>;
+        let input: &[u8] = 'input: {
+            let p = match &self.input {
+                Input::Borrowed(bytes) => break 'input bytes.slice(),
+                Input::Copied(bytes) => break 'input bytes,
+                Input::Path(p) => *p,
+            };
             // SAFETY: `p` borrows `image.source.path`, which outlives the task
             // because `this_ref` is held Strong while pending_tasks > 0.
             let p: &ZStr = unsafe { &*p };
@@ -1494,15 +1476,8 @@ impl PipelineTask {
             //   • st_size cap → file-based decompression-bomb fails up
             //     front with a clear error instead of materialising a
             //     multi-GB encoded buffer before `maxPixels` even runs.
-            // O_NONBLOCK so the open itself can't block on a FIFO. POSIX-only:
-            // on Windows it omits FILE_SYNCHRONOUS_IO_NONALERT (overlapped
-            // handle) and the subsequent sync read fails EINVAL. Windows has
-            // no open-blocking FIFOs in the same sense; the !S_ISREG check
-            // below still rejects pipes/devices.
-            #[cfg(unix)]
+            // O_NONBLOCK so the open itself can't block on a FIFO.
             let oflags = sys::O::RDONLY | sys::O::NONBLOCK;
-            #[cfg(not(unix))]
-            let oflags = sys::O::RDONLY;
             let file = match sys::File::openat(sys::Fd::cwd(), p, oflags, 0) {
                 sys::Result::Ok(f) => f,
                 sys::Result::Err(e) => {
@@ -1527,20 +1502,18 @@ impl PipelineTask {
                 });
                 return;
             }
-            if u64::try_from(st.st_size.max(0)).expect("int cast") > MAX_INPUT_FILE_BYTES {
+            if u64::try_from(st.st_size).is_ok_and(|size| size > MAX_INPUT_FILE_BYTES) {
                 self.result = TaskResult::Err(codecs::Error::TooManyPixels);
                 return;
             }
             match file.read_to_end() {
-                Ok(bytes) => owned_file = Some(bytes),
+                Ok(bytes) => owned_file = bytes,
                 Err(e) => {
                     self.result = TaskResult::IoErr(e.with_path(p.as_bytes()));
                     return;
                 }
             }
-            owned_file.as_deref().unwrap()
-        } else {
-            self.input.slice()
+            &owned_file
         };
 
         // Header-only fast path for `.metadata()` — Sharp parses just the
@@ -1581,7 +1554,13 @@ impl PipelineTask {
         // can be over-shrunk and then upscaled, throwing away detail.
         // (flip/flop are pure mirrors that never change w/h, so the hint
         //  stays valid through them.)
-        let hint: codecs::DecodeHint = if let Some(r) = self.pipeline.resize {
+        let hint: codecs::DecodeHint = if matches!(self.kind, Kind::Placeholder) {
+            // It is of the source, whatever the pipeline does.
+            codecs::DecodeHint {
+                target_w: MAX_PLACEHOLDER_INPUT,
+                target_h: MAX_PLACEHOLDER_INPUT,
+            }
+        } else if let Some(r) = self.pipeline.resize {
             let mut tw = r.w;
             // r.h==0 means "preserve aspect" — constrain on width only.
             let mut th = if r.h != 0 { r.h } else { r.w };
@@ -1624,23 +1603,25 @@ impl PipelineTask {
             }
         }
 
-        if matches!(self.kind, Kind::Metadata) {
-            // Reached only for HEIC/AVIF (probe fell through).
-            self.result = TaskResult::Meta {
-                w: decoded.width,
-                h: decoded.height,
-                format: src_format,
-            };
-            return;
-        }
-
-        if matches!(self.kind, Kind::Placeholder) {
-            self.result = match make_placeholder(&decoded.rgba, decoded.width, decoded.height) {
-                Ok(r) => r,
-                Err(e) => TaskResult::Err(e),
-            };
-            return;
-        }
+        let enc_opt = match self.kind {
+            Kind::Metadata => {
+                // Reached only for HEIC/AVIF (probe fell through).
+                self.result = TaskResult::Meta {
+                    w: decoded.width,
+                    h: decoded.height,
+                    format: src_format,
+                };
+                return;
+            }
+            Kind::Placeholder => {
+                self.result = match make_placeholder(&decoded.rgba, decoded.width, decoded.height) {
+                    Ok(r) => r,
+                    Err(e) => TaskResult::Err(e),
+                };
+                return;
+            }
+            Kind::Encode(enc_opt) => enc_opt,
+        };
 
         if let Err(e) = self.apply_pipeline(&mut decoded) {
             self.result = TaskResult::Err(e);
@@ -1652,10 +1633,7 @@ impl PipelineTask {
         // "HEIC/AVIF require macOS or Windows" message, which is wrong twice
         // over. Emit PNG instead — it's the lossless, everywhere-supported
         // default Sharp uses for the same case.
-        let Kind::Encode(enc_opt) = &self.kind else {
-            unreachable!()
-        };
-        let enc: codecs::EncodeOptions = enc_opt.unwrap_or(codecs::EncodeOptions {
+        let enc = enc_opt.unwrap_or_else(|| codecs::EncodeOptions {
             format: match src_format {
                 codecs::Format::Bmp | codecs::Format::Tiff | codecs::Format::Gif => {
                     codecs::Format::Png
@@ -1721,7 +1699,7 @@ impl PipelineTask {
                         promise.settle(global, JSValue::create_buffer(global, out))?
                     }
                     Deliver::Blob => {
-                        let blob = Blob::init(out, global);
+                        let blob = Blob::init(out);
                         blob.content_type
                             .set(crate::webcore::blob::BlobContentType::Static(
                                 format.mime().as_bytes(),
@@ -1817,7 +1795,7 @@ impl PipelineTask {
     fn apply_pipeline(&self, d: &mut codecs::Decoded) -> Result<(), codecs::Error> {
         let p = &self.pipeline;
         if p.rotate != 0 {
-            let next = codecs::rotate(&d.rgba, d.width, d.height, u32::from(p.rotate))?;
+            let next = codecs::rotate(&d.rgba, d.width, d.height, p.rotate)?;
             // Assignment drops
             // the old `Vec<u8>`/owned buffer.
             d.rgba = next.rgba;
@@ -1825,11 +1803,11 @@ impl PipelineTask {
             d.height = next.height;
         }
         if p.flip {
-            let next = codecs::flip(&d.rgba, d.width, d.height, false)?;
+            let next = codecs::flip(&d.rgba, d.width, d.height, codecs::Mirror::Vertical)?;
             d.rgba = next;
         }
         if p.flop {
-            let next = codecs::flip(&d.rgba, d.width, d.height, true)?;
+            let next = codecs::flip(&d.rgba, d.width, d.height, codecs::Mirror::Horizontal)?;
             d.rgba = next;
         }
         if let Some(r) = p.resize {
@@ -1859,6 +1837,9 @@ impl PipelineTask {
     }
 }
 
+/// ThumbHash takes no more than this on a side.
+const MAX_PLACEHOLDER_INPUT: u32 = 100;
+
 /// `.placeholder()` body — runs on the worker. Input is the decoded RGBA
 /// at source size; output is a PNG of the ThumbHash render, ready for the
 /// `.dataurl` deliver. ThumbHash needs ≤100×100, so first downscale with
@@ -1866,19 +1847,18 @@ impl PipelineTask {
 /// cell" — Lanczos would ring into the DCT). The hash itself stays on
 /// the worker stack; only the rendered PNG crosses back.
 fn make_placeholder(rgba: &[u8], sw: u32, sh: u32) -> Result<TaskResult, codecs::Error> {
-    const MAX_IN: u32 = 100;
     let mut w = sw;
     let mut h = sh;
     let mut owned: Option<Vec<u8>> = None;
     let mut pixels: &[u8] = rgba;
-    if w > MAX_IN || h > MAX_IN {
+    if w > MAX_PLACEHOLDER_INPUT || h > MAX_PLACEHOLDER_INPUT {
         let r = (w as f32) / (h as f32);
         if r > 1.0 {
-            w = MAX_IN;
-            h = 1u32.max(((MAX_IN as f32) / r).round() as u32);
+            w = MAX_PLACEHOLDER_INPUT;
+            h = 1u32.max(((MAX_PLACEHOLDER_INPUT as f32) / r).round() as u32);
         } else {
-            h = MAX_IN;
-            w = 1u32.max(((MAX_IN as f32) * r).round() as u32);
+            h = MAX_PLACEHOLDER_INPUT;
+            w = 1u32.max(((MAX_PLACEHOLDER_INPUT as f32) * r).round() as u32);
         }
         owned = Some(codecs::resize(rgba, sw, sh, w, h, codecs::Filter::Box)?);
         pixels = owned.as_deref().unwrap();
@@ -1905,12 +1885,14 @@ fn resolve_resize(r: Resize, sw: u32, sh: u32) -> (u32, u32) {
     // Widen before multiplying — `r.w` is user-controlled and `sh` is
     // bounded only by `max_pixels`, so the u32 product can wrap; and the
     // quotient can exceed u32 for tall-thin sources (1×5M with .resize(1k)
-    // → 5e9), so clamp to the same per-side cap `resize` uses before the
-    // narrowing cast. The maxPixels guard then rejects the product.
+    // → 5e9), so clamp to the same per-side cap `resize` uses. The
+    // maxPixels guard then rejects the product.
     let mut h: u32 = if r.h != 0 {
         r.h
     } else {
-        u32::try_from((0x3FFFFu64).min(1u64.max((r.w as u64) * (sh as u64) / (sw as u64)))).unwrap()
+        u32::try_from((r.w as u64) * (sh as u64) / (sw as u64))
+            .unwrap_or(u32::MAX)
+            .clamp(1, 0x3FFFF)
     };
     if r.fit == Fit::Inside {
         // Shrink the box so the source's aspect ratio is preserved and
@@ -1932,18 +1914,14 @@ fn apply_orientation(
     orient: exif::Orientation,
 ) -> Result<(), codecs::Error> {
     let t = orient.transform();
-    if t.flip {
-        let next = codecs::flip(&d.rgba, d.width, d.height, false)?;
-        d.rgba = next;
-    }
-    if t.flop {
-        let next = codecs::flip(&d.rgba, d.width, d.height, true)?;
+    if let Some(mirror) = t.mirror {
+        let next = codecs::flip(&d.rgba, d.width, d.height, mirror)?;
         d.rgba = next;
     }
     if t.rotate != 0 {
         // Swap pixel slots only — `next` carries no ICC profile, and the
         // one on `d` (set by decode) must survive EXIF auto-orient.
-        let next = codecs::rotate(&d.rgba, d.width, d.height, u32::from(t.rotate))?;
+        let next = codecs::rotate(&d.rgba, d.width, d.height, t.rotate)?;
         d.rgba = next.rgba;
         d.width = next.width;
         d.height = next.height;

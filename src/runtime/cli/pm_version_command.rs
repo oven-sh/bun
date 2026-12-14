@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use bstr::BStr;
 
 use crate::api::bun::process::Status as ProcStatus;
@@ -16,7 +14,7 @@ use bun_install::LogLevel;
 use bun_install::PackageManager;
 use bun_js_printer as JSPrinter;
 use bun_parsers::json as JSON;
-use bun_paths::{resolve_path as path, resolve_path::platform as path_platform};
+use bun_paths::Path;
 use bun_semver as Semver;
 use bun_sys::{self, Fd};
 use bun_which::which;
@@ -174,7 +172,7 @@ impl Version {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = fmt_bytes(format_args!("{}.{}.{}", self.major, self.minor, self.patch));
+        let mut bytes = format!("{}.{}.{}", self.major, self.minor, self.patch).into_bytes();
         if !self.prerelease.is_empty() {
             bytes.push(b'-');
             bytes.extend_from_slice(&self.prerelease.join(&b'.'));
@@ -199,18 +197,9 @@ impl PmVersionCommand {
 
         let (version_type, new_version) = Self::parse_version_argument(positionals[1]);
 
-        // Bun's shell runs the scripts with the global `MiniEventLoop`'s environment, which only
-        // the first `init_global` call sets. On Windows, spawning git would otherwise be that call.
-        bun_event_loop::MiniEventLoop::init_global(Some(pm.env_mut()));
-
         Self::verify_git(&package_json_dir, pm);
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let package_json_path = path::join_abs_string_buf_z::<path_platform::Auto>(
-            &package_json_dir,
-            &mut path_buf.0,
-            &[b"package.json"],
-        );
+        let package_json_path = &Path::from_parts(&[&package_json_dir, b"package.json"]);
 
         let package_json_contents = match bun_sys::File::read_from(Fd::cwd(), package_json_path) {
             Ok(c) => c,
@@ -232,8 +221,7 @@ impl PmVersionCommand {
                 ..JSON::PACKAGE_JSON_OPTS
             },
             &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
+            ctx.log,
             &json_bump,
         ) {
             Ok(r) => r,
@@ -243,12 +231,12 @@ impl PmVersionCommand {
             }
         };
 
-        let mut json = json_result.root;
+        let json = json_result.root;
 
-        if !matches!(json.data, ExprData::EObject(_)) {
+        let Some(mut root_object) = json.data.e_object() else {
             Output::err_generic("Failed to parse package.json: root must be an object", ());
             Global::exit(1);
-        }
+        };
 
         let dry_run = pm.options.dry_run;
         let scripts_obj = (pm.options.do_.run_scripts() && !dry_run)
@@ -289,7 +277,10 @@ impl PmVersionCommand {
 
         if let Some(version) = current_version {
             if !pm.options.allow_same_version && version == new_version_str.as_slice() {
-                Output::err_generic("Version not changed", ());
+                Output::err_generic(
+                    "version not changed: package.json is already at {}. Pass --allow-same-version to allow this",
+                    (bstr::BStr::new(version),),
+                );
                 Global::exit(1);
             }
         }
@@ -323,10 +314,7 @@ impl PmVersionCommand {
 
         run_script(b"preversion")?;
 
-        json.data
-            .e_object_mut()
-            .expect("checked e_object above")
-            .put_string(&json_bump, b"version", &new_version_str)?;
+        root_object.put_string(&json_bump, b"version", &new_version_str)?;
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -372,25 +360,10 @@ impl PmVersionCommand {
     }
 
     fn find_package_dir(start_dir: &[u8]) -> Vec<u8> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let mut current_dir = start_dir;
-
-        loop {
-            let package_json_path_z = path::join_abs_string_buf_z::<path_platform::Auto>(
-                current_dir,
-                &mut path_buf.0,
-                &[b"package.json"],
-            );
-            if bun_sys::exists_at(Fd::cwd(), package_json_path_z) {
-                return current_dir.to_vec();
-            }
-
-            let parent = path::dirname::<path_platform::Auto>(current_dir);
-            if parent == current_dir {
-                return start_dir.to_vec();
-            }
-            current_dir = parent;
-        }
+        bun_paths::ancestors(start_dir)
+            .find(|dir| bun_sys::exists_at(Fd::cwd(), &Path::from_parts(&[dir, b"package.json"])))
+            .unwrap_or(start_dir)
+            .to_vec()
     }
 
     fn verify_git(cwd: &[u8], pm: &mut PackageManager) {
@@ -398,11 +371,8 @@ impl PmVersionCommand {
             return;
         }
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let git_dir_path =
-            path::join_abs_string_buf_z::<path_platform::Auto>(cwd, &mut path_buf.0, &[b".git"]);
         // `.git` is a file, not a directory, in a linked worktree or a submodule.
-        if !bun_sys::exists_z(git_dir_path) {
+        if !bun_sys::exists_z(&Path::from_parts(&[cwd, b".git"])) {
             pm.options.git_tag_version = false;
         } else if !pm.options.force && !Self::is_git_clean(cwd) {
             Output::err_generic("Git working directory not clean.", ());
@@ -427,12 +397,7 @@ impl PmVersionCommand {
     }
 
     fn get_current_version(ctx: &command::ContextData, cwd: &[u8]) -> Option<Vec<u8>> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let package_json_path = path::join_abs_string_buf_z::<path_platform::Auto>(
-            cwd,
-            &mut path_buf.0,
-            &[b"package.json"],
-        );
+        let package_json_path = &Path::from_parts(&[cwd, b"package.json"]);
 
         let package_json_contents = bun_sys::File::read_from(Fd::cwd(), package_json_path).ok()?;
 
@@ -441,13 +406,7 @@ impl PmVersionCommand {
             &*package_json_contents,
         );
         let json_bump = Arena::new();
-        let json = JSON::parse_package_json_utf8(
-            &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
-            &json_bump,
-        )
-        .ok()?;
+        let json = JSON::parse_package_json_utf8(&package_json_source, ctx.log, &json_bump).ok()?;
 
         match json.get(b"version")?.data {
             ExprData::EString(s) => Some(s.data.to_vec()),
@@ -526,8 +485,8 @@ impl PmVersionCommand {
         preid: &[u8],
         cwd: &[u8],
     ) -> Vec<u8> {
-        if version_type == VersionType::Specific {
-            return specific_version.unwrap().to_vec();
+        if let Some(version) = specific_version {
+            return version.to_vec();
         }
 
         if version_type == VersionType::FromGit {
@@ -549,20 +508,15 @@ impl PmVersionCommand {
         next.to_bytes()
     }
 
-    fn find_git<'a>(
-        path_buf: &'a mut bun_paths::PathBuffer,
-        cwd: &[u8],
-        used_for: &str,
-    ) -> &'a [u8] {
-        let Some(git_path) = which(path_buf, env_var::PATH.get().unwrap_or(b""), cwd, b"git")
-        else {
+    fn find_git(cwd: &[u8], used_for: &str) -> bun_paths::Path {
+        let Some(git_path) = which(env_var::PATH.get().unwrap_or(b""), cwd, b"git") else {
             Output::err_generic(
                 "git must be installed to use `bun pm version {}`",
                 (used_for,),
             );
             Global::exit(1);
         };
-        git_path.as_bytes()
+        git_path
     }
 
     /// Runs `argv` in `cwd` with its stdout buffered.
@@ -578,15 +532,12 @@ impl PmVersionCommand {
             stdin: Stdio::Ignore,
             cwd: Box::<[u8]>::from(cwd),
             envp: None,
-            #[cfg(windows)]
-            windows: spawn_windows_options(),
             ..Default::default()
         })
     }
 
     fn is_git_clean(cwd: &[u8]) -> bool {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let git_path = Self::find_git(&mut path_buf, cwd, "--git-tag-version");
+        let git_path: &[u8] = &Self::find_git(cwd, "--git-tag-version");
 
         match Self::spawn_git(&[git_path, b"status", b"--porcelain"], cwd, Stdio::Ignore) {
             Ok(Ok(result)) => result.is_ok() && result.stdout.is_empty(),
@@ -602,8 +553,7 @@ impl PmVersionCommand {
     }
 
     fn get_version_from_git(cwd: &[u8]) -> Vec<u8> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let git_path = Self::find_git(&mut path_buf, cwd, "from-git");
+        let git_path: &[u8] = &Self::find_git(cwd, "from-git");
 
         // Like `npm version from-git`, `--match` skips tags that are not versions, like `nightly`.
         let argv: [&[u8]; 5] = [
@@ -666,8 +616,7 @@ impl PmVersionCommand {
     }
 
     fn git_commit_and_tag(version: &[u8], custom_message: Option<&[u8]>, cwd: &[u8]) {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let git_path = Self::find_git(&mut path_buf, cwd, "--git-tag-version");
+        let git_path: &[u8] = &Self::find_git(cwd, "--git-tag-version");
 
         let staged = Self::run_git("add", &[git_path, b"add", b"package.json"], cwd);
         if !staged.is_ok() {
@@ -679,7 +628,7 @@ impl PmVersionCommand {
             Global::exit(1);
         }
 
-        let tag_name = fmt_bytes(format_args!("v{}", BStr::new(version)));
+        let tag_name = format!("v{}", BStr::new(version)).into_bytes();
         let commit_message: Vec<u8> = match custom_message {
             Some(msg) => strings::replace_owned(msg, b"%s", version),
             None => tag_name.clone(),
@@ -696,22 +645,5 @@ impl PmVersionCommand {
             Output::err_generic("Git tag failed", ());
             Global::exit(1);
         }
-    }
-}
-
-fn fmt_bytes(args: core::fmt::Arguments<'_>) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.write_fmt(args).expect("unreachable");
-    v
-}
-
-#[cfg(windows)]
-#[inline]
-fn spawn_windows_options() -> crate::api::bun::process::WindowsOptions {
-    crate::api::bun::process::WindowsOptions {
-        loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-            None,
-        )),
-        ..Default::default()
     }
 }

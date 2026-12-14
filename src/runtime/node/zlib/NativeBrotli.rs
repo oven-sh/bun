@@ -1,27 +1,33 @@
 use core::ffi::c_int;
 
-use bun_brotli::{Allocator, InitError, OwnedDecoder, OwnedEncoder, c};
-type Op = c::BrotliEncoderOperation;
+use bun_brotli::{DecodeError, DecodeStatus, Decoder, Encoder, Operation};
+
+use crate::node::node_zlib_binding::{NodeMode, Z_BUF_ERROR};
 
 // ─── type defs (real) ─────────────────────────────────────────────────────
 
-enum State {
-    Encoder(OwnedEncoder),
-    Decoder(OwnedDecoder),
+enum Codec {
+    Encoder {
+        state: Option<Box<Encoder>>,
+        encoded: bool,
+    },
+    Decoder {
+        state: Option<Box<Decoder>>,
+        needs_input: bool,
+        /// Outlives `reset()`, like in node.
+        error: Option<DecodeError>,
+    },
 }
 
 pub(crate) struct Context {
-    mode: bun_zlib::NodeMode,
-    state: Option<State>,
+    codec: Codec,
 
     avail_in: usize,
     avail_out: usize,
 
-    flush: Op,
-
-    /// The encoder's `BROTLI_BOOL`, or the decoder's `BrotliDecoderResult` as an integer.
-    last_result: c_int,
-    error: c::BrotliDecoderErrorCode2,
+    flush: Operation,
+    quality: u32,
+    has_dictionary: bool,
 }
 
 // ─── the class + Context method bodies ────────────────────────────────────
@@ -29,14 +35,14 @@ pub(crate) struct Context {
 mod _impl {
     use super::*;
     use core::cell::Cell;
-    use core::ffi::{CStr, c_uint};
+    use core::ffi::c_uint;
 
     use bun_core::vec::BorrowedCursor;
     use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
     use bun_jsc::{ErrorCode, JsResult};
 
     use crate::node::node_zlib_binding::{
-        CompressionContext, CompressionStreamImpl as _, Error, Stream,
+        CompressionContext, CompressionStreamImpl as _, Error, SpareCodecMemory, Stream, Unseen,
     };
     use crate::node::util::validators;
 
@@ -52,7 +58,7 @@ mod _impl {
 
     impl NativeBrotli {
         pub(crate) fn constructor(mode: u8) -> Self {
-            let mode = bun_zlib::NodeMode::from_int(mode);
+            let mode = NodeMode::from_int(mode);
             Self {
                 stream: Cell::new(Some(Stream::new(Context::new(mode)))),
                 pending_close: Cell::new(false),
@@ -62,12 +68,13 @@ mod _impl {
         }
 
         /// Per-mode external-allocation footprint, fixed at construction.
-        fn external_size_for(mode: bun_zlib::NodeMode) -> usize {
-            const ENCODER_STATE_SIZE: usize = 5143; // sizeof(BrotliEncoderStateStruct)
-            const DECODER_STATE_SIZE: usize = 855; // sizeof(BrotliDecoderStateStruct)
+        fn external_size_for(mode: NodeMode) -> usize {
+            // What a stream takes depends on its parameters and input, so these only pace the collector.
+            const ENCODER_ESTIMATE: usize = 5143;
+            const DECODER_ESTIMATE: usize = 855;
             match mode {
-                bun_zlib::NodeMode::BROTLI_ENCODE => ENCODER_STATE_SIZE,
-                bun_zlib::NodeMode::BROTLI_DECODE => DECODER_STATE_SIZE,
+                NodeMode::BROTLI_ENCODE => ENCODER_ESTIMATE,
+                NodeMode::BROTLI_DECODE => DECODER_ESTIMATE,
                 _ => 0,
             }
         }
@@ -89,11 +96,9 @@ mod _impl {
         ) -> JsResult<bool> {
             let global_this = cx.global();
             let this_value = this_value.to_js();
-            let mode = self.borrow_idle_stream(global_this)?.context.mode;
-            let feature = if mode == bun_zlib::NodeMode::BROTLI_ENCODE {
-                bun_removable_features::Feature::BrotliEncoder
-            } else {
-                bun_removable_features::Feature::BrotliDecoder
+            let feature = match self.borrow_idle_stream(global_this)?.context.codec {
+                Codec::Encoder { .. } => bun_removable_features::Feature::BrotliEncoder,
+                Codec::Decoder { .. } => bun_removable_features::Feature::BrotliDecoder,
             };
             if bun_removable_features::is_removed(feature) {
                 return Err(crate::removed_feature::throw_for_removed_feature(
@@ -182,7 +187,7 @@ mod _impl {
             );
 
             let mut stream = self.borrow_idle_stream(global_this)?;
-            if let Err(err) = stream.context.init(dictionary) {
+            if let Err(err) = stream.context_to_init().init(dictionary) {
                 drop(stream);
                 self.emit_error(global_this, this_value, &err);
                 return Ok(false);
@@ -214,15 +219,25 @@ mod _impl {
     }
 
     impl Context {
-        fn new(mode: bun_zlib::NodeMode) -> Self {
+        fn new(mode: NodeMode) -> Self {
             Self {
-                mode,
-                state: None,
+                codec: if mode == NodeMode::BROTLI_ENCODE {
+                    Codec::Encoder {
+                        state: None,
+                        encoded: false,
+                    }
+                } else {
+                    Codec::Decoder {
+                        state: None,
+                        needs_input: false,
+                        error: None,
+                    }
+                },
                 avail_in: 0,
                 avail_out: 0,
-                flush: Op::process,
-                last_result: 0,
-                error: c::BrotliDecoderErrorCode2::NO_ERROR,
+                flush: Operation::Process,
+                quality: 0,
+                has_dictionary: false,
             }
         }
 
@@ -230,47 +245,122 @@ mod _impl {
             // Mirrors node's Init(): free the previous instance and dictionary
             // before building new ones. `init` is JS-reachable twice on one
             // handle, and ResetStream() lands here with no dictionary.
-            self.state = None;
-            let state = match self.mode {
-                bun_zlib::NodeMode::BROTLI_ENCODE => {
-                    OwnedEncoder::with_dictionary(Allocator::Bun, dictionary).map(State::Encoder)
+            self.free_state();
+            self.quality = bun_brotli::MAX_QUALITY.cast_unsigned();
+            self.has_dictionary = !dictionary.is_empty();
+            let error = |message| Error::init(message, -1, c"ERR_ZLIB_DICTIONARY_LOAD_FAILED");
+            match &mut self.codec {
+                Codec::Encoder { state, .. } => {
+                    let encoder = Encoder::with_dictionary(dictionary).map(Box::new);
+                    let message = c"Failed to prepare brotli dictionary";
+                    *state = Some(encoder.ok_or_else(|| error(message))?);
                 }
-                bun_zlib::NodeMode::BROTLI_DECODE => {
-                    OwnedDecoder::with_dictionary(Allocator::Bun, dictionary).map(State::Decoder)
+                Codec::Decoder { state, .. } => {
+                    let decoder = Decoder::with_dictionary(dictionary).map(Box::new);
+                    let message = c"Failed to attach brotli dictionary";
+                    *state = Some(decoder.ok_or_else(|| error(message))?);
                 }
-                _ => unreachable!(),
-            };
-            self.state = Some(state.map_err(|err| match err {
-                InitError::CreateInstance => Error::init(
-                    c"Could not initialize Brotli instance",
-                    -1,
-                    c"ERR_ZLIB_INITIALIZATION_FAILED",
-                ),
-                InitError::PrepareDictionary => Error::init(
-                    c"Failed to prepare brotli dictionary",
-                    -1,
-                    c"ERR_ZLIB_DICTIONARY_LOAD_FAILED",
-                ),
-                InitError::AttachDictionary => Error::init(
-                    c"Failed to attach brotli dictionary",
-                    -1,
-                    c"ERR_ZLIB_DICTIONARY_LOAD_FAILED",
-                ),
-            })?);
+            }
             Ok(())
         }
 
         fn set_params(&mut self, key: c_uint, value: u32) -> bool {
-            match &mut self.state {
-                Some(State::Encoder(encoder)) => encoder.set_parameter(key, value),
-                Some(State::Decoder(decoder)) => decoder.set_parameter(key, value),
-                None => unreachable!(),
+            const BROTLI_PARAM_QUALITY: c_uint = 1;
+            if key == BROTLI_PARAM_QUALITY {
+                self.quality = value;
+            }
+            match &mut self.codec {
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => it.set_parameter(key, value),
+                Codec::Decoder {
+                    state: Some(it), ..
+                } => it.set_parameter(key, value),
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => {
+                    unreachable!()
+                }
             }
         }
     }
 
     impl CompressionContext for Context {
-        fn reset(&mut self) -> Result<(), Error> {
+        fn do_all_work(
+            &mut self,
+            input: &[u8],
+            out: &mut Vec<u8>,
+            max: usize,
+        ) -> Option<Result<usize, Error>> {
+            match &mut self.codec {
+                Codec::Encoder { state, encoded } => {
+                    *encoded = state.as_mut()?.compress_whole(input, out).is_ok();
+                    Some(self.write_result().map(|_| 0))
+                }
+                Codec::Decoder { state, .. } => {
+                    let read = state.as_mut()?.decompress_whole(input, out, max)?;
+                    Some(Ok(input.len() - read))
+                }
+            }
+        }
+
+        fn quick_input_len(&self) -> Option<usize> {
+            match self.quality {
+                _ if !self.is_encoder() => Some(6144),
+                _ if self.has_dictionary => None,
+                0..6 => Some(4096),
+                6..10 => Some(2048),
+                _ => Some(128),
+            }
+        }
+
+        fn fills_window_first(&self) -> bool {
+            !self.is_encoder()
+        }
+
+        fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool {
+            match &self.codec {
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => false,
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => self.flush == Operation::Process && in_len < it.room_in_block().min(1 << 18),
+                Codec::Decoder {
+                    state: Some(it),
+                    needs_input,
+                    ..
+                } => (*needs_input && in_len == 0) || it.only_flushes(out_len),
+            }
+        }
+
+        fn is_eager(&self) -> bool {
+            self.is_encoder() && self.quality < 2
+        }
+
+        fn is_encoder(&self) -> bool {
+            matches!(self.codec, Codec::Encoder { .. })
+        }
+
+        fn swap_memory(&mut self, spare: &mut SpareCodecMemory) {
+            match &mut self.codec {
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => {}
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => it.swap_memory(&mut spare.brotli_encoder),
+                Codec::Decoder {
+                    state: Some(it), ..
+                } => it.swap_tables(&mut spare.brotli_decoder),
+            }
+        }
+
+        fn free_state(&mut self) {
+            match &mut self.codec {
+                Codec::Encoder { state, .. } => *state = None,
+                Codec::Decoder { state, .. } => *state = None,
+            }
+        }
+
+        fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
+            if let Codec::Decoder { error, .. } = &mut self.codec {
+                error.take_if(|_| dropped.error);
+            }
             // Matches node's `BrotliContext::ResetStream()`, which calls `Init()`
             // with its default (empty) dictionary — a reset drops the dictionary.
             // `init` frees the previous state and dictionary itself.
@@ -282,45 +372,43 @@ mod _impl {
         }
 
         fn set_flush(&mut self, flush: c_int) {
-            // Caller passes a valid BrotliEncoderOperation discriminant (Node
-            // zlib constants 0..=3). Exhaustive match — `Op` is `#[repr(u32)]`
-            // so the prior `c_int` bit-cast was a width hazard anyway. Out-of-
-            // range traps.
             self.flush = match flush {
-                0 => Op::process,
-                1 => Op::flush,
-                2 => Op::finish,
-                3 => Op::emit_metadata,
-                n => unreachable!("invalid BrotliEncoderOperation {n}"),
+                0 => Operation::Process,
+                1 => Operation::Flush,
+                2 => Operation::Finish,
+                3 => Operation::EmitMetadata,
+                n => unreachable!("invalid BROTLI_OPERATION {n}"),
             };
         }
 
         fn do_work(&mut self, mut input: &[u8], mut out: BorrowedCursor<'_, u8>) {
-            match &mut self.state {
-                // Driven before `init()`.
-                None => {}
-                Some(State::Encoder(encoder)) => {
-                    let (consumed, ok) = encoder.step(input, out.reborrow(), self.flush);
-                    input = &input[consumed..];
-                    self.last_result = c_int::from(ok);
+            // No state: driven before `init()`, or after it failed.
+            match &mut self.codec {
+                Codec::Encoder { state, encoded } => {
+                    *encoded = state.as_mut().is_some_and(|encoder| {
+                        let result = encoder.compress(self.flush, &mut input, out.reborrow());
+                        result.is_ok()
+                    });
                 }
-                Some(State::Decoder(decoder)) => {
-                    let (consumed, result) = decoder.step(input, out.reborrow());
-                    input = &input[consumed..];
-                    self.last_result = result as c_int;
-                    if result == c::BrotliDecoderResult::err {
-                        self.error = decoder.error_code();
-                    }
+                Codec::Decoder { state: None, .. } => {}
+                Codec::Decoder {
+                    state: Some(decoder),
+                    needs_input,
+                    error,
+                } => {
+                    let result = decoder.decompress(&mut input, out.reborrow());
+                    *needs_input = result == Ok(DecodeStatus::NeedsInput);
+                    *error = result.err().or(*error);
                 }
             }
             self.avail_in = input.len();
             self.avail_out = out.capacity();
         }
 
-        fn write_result(&self) -> Result<[u32; 2], Error> {
-            match self.mode {
-                bun_zlib::NodeMode::BROTLI_ENCODE => {
-                    if self.last_result == 0 {
+        fn write_result(&self) -> Result<[usize; 2], Error> {
+            match self.codec {
+                Codec::Encoder { encoded, .. } => {
+                    if !encoded {
                         return Err(Error::init(
                             c"Compression failed",
                             -1,
@@ -328,72 +416,29 @@ mod _impl {
                         ));
                     }
                 }
-                bun_zlib::NodeMode::BROTLI_DECODE => {
-                    if self.error != c::BrotliDecoderErrorCode2::NO_ERROR {
+                Codec::Decoder {
+                    needs_input, error, ..
+                } => {
+                    if let Some(error) = error {
                         return Err(Error::init(
                             c"Decompression failed",
-                            self.error as i32,
-                            code_for_error(self.error),
+                            error as i32,
+                            error.code(),
                         ));
-                    } else if self.flush == Op::finish
-                        && self.last_result == c::BrotliDecoderResult::needs_more_input as c_int
-                    {
+                    } else if self.flush == Operation::Finish && needs_input {
                         return Err(Error::init(
                             c"unexpected end of file",
-                            bun_zlib::ReturnCode::BufError as i32,
+                            Z_BUF_ERROR,
                             c"Z_BUF_ERROR",
                         ));
                     }
                 }
-                _ => unreachable!(),
             }
-            Ok([self.avail_out, self.avail_in].map(|n| u32::try_from(n).expect("int cast")))
+            Ok([self.avail_out, self.avail_in])
         }
     }
 
     crate::__impl_compression_stream!(NativeBrotli, Context, js_NativeBrotli);
-
-    fn code_for_error(err: c::BrotliDecoderErrorCode2) -> &'static CStr {
-        // Node builds these as `"ERR_" + <brotli enum suffix>` where the suffix
-        // keeps its leading underscore (`_ERROR_FORMAT_*`), yielding codes like
-        // `ERR__ERROR_FORMAT_PADDING_2` (double underscore). Match node exactly.
-        // Rust has no enum reflection — expand the table by hand. Keep in sync
-        // with `bun_brotli::c::BrotliDecoderErrorCode2`.
-        use c::BrotliDecoderErrorCode2 as E;
-        match err {
-            E::NO_ERROR => c"ERR__NO_ERROR",
-            E::SUCCESS => c"ERR__SUCCESS",
-            E::NEEDS_MORE_INPUT => c"ERR__NEEDS_MORE_INPUT",
-            E::NEEDS_MORE_OUTPUT => c"ERR__NEEDS_MORE_OUTPUT",
-            E::ERROR_FORMAT_EXUBERANT_NIBBLE => c"ERR__ERROR_FORMAT_EXUBERANT_NIBBLE",
-            E::ERROR_FORMAT_RESERVED => c"ERR__ERROR_FORMAT_RESERVED",
-            E::ERROR_FORMAT_EXUBERANT_META_NIBBLE => c"ERR__ERROR_FORMAT_EXUBERANT_META_NIBBLE",
-            E::ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET => c"ERR__ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET",
-            E::ERROR_FORMAT_SIMPLE_HUFFMAN_SAME => c"ERR__ERROR_FORMAT_SIMPLE_HUFFMAN_SAME",
-            E::ERROR_FORMAT_CL_SPACE => c"ERR__ERROR_FORMAT_CL_SPACE",
-            E::ERROR_FORMAT_HUFFMAN_SPACE => c"ERR__ERROR_FORMAT_HUFFMAN_SPACE",
-            E::ERROR_FORMAT_CONTEXT_MAP_REPEAT => c"ERR__ERROR_FORMAT_CONTEXT_MAP_REPEAT",
-            E::ERROR_FORMAT_BLOCK_LENGTH_1 => c"ERR__ERROR_FORMAT_BLOCK_LENGTH_1",
-            E::ERROR_FORMAT_BLOCK_LENGTH_2 => c"ERR__ERROR_FORMAT_BLOCK_LENGTH_2",
-            E::ERROR_FORMAT_TRANSFORM => c"ERR__ERROR_FORMAT_TRANSFORM",
-            E::ERROR_FORMAT_DICTIONARY => c"ERR__ERROR_FORMAT_DICTIONARY",
-            E::ERROR_FORMAT_WINDOW_BITS => c"ERR__ERROR_FORMAT_WINDOW_BITS",
-            E::ERROR_FORMAT_PADDING_1 => c"ERR__ERROR_FORMAT_PADDING_1",
-            E::ERROR_FORMAT_PADDING_2 => c"ERR__ERROR_FORMAT_PADDING_2",
-            E::ERROR_FORMAT_DISTANCE => c"ERR__ERROR_FORMAT_DISTANCE",
-            E::ERROR_FORMAT_BLOCK_SWITCH => c"ERR__ERROR_FORMAT_BLOCK_SWITCH",
-            E::ERROR_COMPOUND_DICTIONARY => c"ERR__ERROR_COMPOUND_DICTIONARY",
-            E::ERROR_DICTIONARY_NOT_SET => c"ERR__ERROR_DICTIONARY_NOT_SET",
-            E::ERROR_INVALID_ARGUMENTS => c"ERR__ERROR_INVALID_ARGUMENTS",
-            E::ERROR_ALLOC_CONTEXT_MODES => c"ERR__ERROR_ALLOC_CONTEXT_MODES",
-            E::ERROR_ALLOC_TREE_GROUPS => c"ERR__ERROR_ALLOC_TREE_GROUPS",
-            E::ERROR_ALLOC_CONTEXT_MAP => c"ERR__ERROR_ALLOC_CONTEXT_MAP",
-            E::ERROR_ALLOC_RING_BUFFER_1 => c"ERR__ERROR_ALLOC_RING_BUFFER_1",
-            E::ERROR_ALLOC_RING_BUFFER_2 => c"ERR__ERROR_ALLOC_RING_BUFFER_2",
-            E::ERROR_ALLOC_BLOCK_TYPE_TREES => c"ERR__ERROR_ALLOC_BLOCK_TYPE_TREES",
-            E::ERROR_UNREACHABLE => c"ERR__ERROR_UNREACHABLE",
-        }
-    }
 } // mod _impl
 
 pub(crate) use _impl::NativeBrotli;

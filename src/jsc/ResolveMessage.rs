@@ -46,7 +46,7 @@ fn import_kind_label(kind: ImportKind) -> &'static [u8] {
 /// relative, separator-led, and ASCII-letter drive forms are path-like; everything else is a
 /// package. Unlike `bun_paths::is_absolute`, the drive byte must be alphabetic.
 fn is_bare_esm_specifier(s: &[u8]) -> bool {
-    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    use bun_paths::portable::is_sep;
     match s {
         [] | [b'.'] | [b'.', b'.'] => return false,
         [b, ..] if is_sep(*b) => return false,
@@ -221,13 +221,7 @@ impl ResolveMessage {
         // Keep `String(err)` consistent with `err.message`/`err.stack`, which
         // route through `node_message()` for the reshaped module-not-found
         // cases.
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "ResolveMessage: {}",
-            bstr::BStr::new(&self.get_message())
-        )
-        .expect("infallible: in-memory write");
+        let text = format!("ResolveMessage: {}", bstr::BStr::new(&self.get_message())).into_bytes();
         bun_string_jsc::owned_utf8_into_js(global, text)
     }
 

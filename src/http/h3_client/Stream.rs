@@ -13,6 +13,14 @@ use super::ClientSession;
 use crate::h3_client as h3;
 use crate::{Headers, InFlightRequest};
 
+#[derive(Clone, Copy)]
+pub(crate) enum RequestBody {
+    // BACKREF: borrows the request body owned by `client`; not freed here.
+    // `RawSlice` carries the outlives-holder invariant.
+    Bytes(bun_ptr::RawSlice<u8>),
+    Stream,
+}
+
 pub struct Stream {
     // BACKREF: owned by `session.pending`; session outlives every Stream it holds.
     pub(crate) session: bun_ptr::BackRef<ClientSession, bun_ptr::Mut>,
@@ -24,34 +32,28 @@ pub struct Stream {
     pub(crate) body_buffer: Vec<u8>,
     pub(crate) status_code: u16,
 
-    // BACKREF: borrows the request body owned by `client`; not freed here.
-    // `RawSlice` carries the outlives-holder invariant.
-    pub(crate) pending_body: bun_ptr::RawSlice<u8>,
+    pub(crate) request_body: RequestBody,
     pub(crate) headers_sent: bool,
     pub(crate) request_body_done: bool,
-    pub(crate) is_streaming_body: bool,
     pub(crate) headers_delivered: bool,
-    pub(crate) read_paused: bool,
     /// The origin did not process the request. It ended the stream with
     /// H3_REQUEST_REJECTED, or the stream is above the id in its GOAWAY.
     pub(crate) peer_rejected: bool,
 }
 
 impl Stream {
-    pub(crate) fn new(session: &mut ClientSession, client: InFlightRequest) -> Stream {
+    pub(crate) fn new(session: &mut ClientSession) -> Stream {
         Stream {
             session: bun_ptr::BackRef::new_mut(session),
-            client: Some(client),
+            client: None,
             qstream: None,
             decoded_headers: Headers::default(),
             body_buffer: Vec::new(),
             status_code: 0,
-            pending_body: bun_ptr::RawSlice::EMPTY,
+            request_body: RequestBody::Bytes(bun_ptr::RawSlice::EMPTY),
             headers_sent: false,
             request_body_done: false,
-            is_streaming_body: false,
             headers_delivered: false,
-            read_paused: false,
             peer_rejected: false,
         }
     }
@@ -64,10 +66,8 @@ impl Stream {
     /// `self`, so the returned `&mut` does not alias `self`. HTTP-thread-only.
     #[inline]
     pub(crate) fn qstream_mut<'s>(&self) -> Option<&'s mut quic::Stream> {
-        // Route through the shared `client_session::quic_stream_mut` accessor;
-        // see INVARIANT above.
-        self.qstream
-            .map(|qs| super::client_session::quic_stream_mut(qs.as_ptr()))
+        // SAFETY: see INVARIANT above.
+        self.qstream.map(|mut qs| unsafe { qs.as_mut() })
     }
 
     /// Mutable access to the owning `ClientSession`.

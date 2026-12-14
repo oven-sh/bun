@@ -1,11 +1,14 @@
 use crate::lockfile::package::PackageColumns as _;
 
 use bstr::BStr;
+use std::borrow::Cow;
 
 use bun_ast::{Loc, Log, Range, Source};
 use bun_core::ZBox;
+use bun_core::bytes_at;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
+use bun_patch::SkipReason;
 use bun_paths as path;
 use bun_resolver::fs::FileSystem;
 use bun_semver::String as SemverString;
@@ -18,14 +21,13 @@ use crate::package_manager::{self, INBOX};
 use crate::resolution::{Resolution, Tag as ResolutionTag};
 use crate::{DependencyID, PackageID, PackageManager, lockfile::Package};
 
-// The directory handles on `PatchTask`/`ApplyPatch` are *borrowed views* of the
-// process-wide cache/temp directory descriptors. Store the raw `Fd`
+// The directory handle on `ApplyPatch` is a *borrowed view* of the
+// process-wide cache directory descriptor. Store the raw `Fd`
 // so the task's drop never closes a descriptor it doesn't own. Use
 // `Dir::borrow(&fd)` where a `&Dir` is needed.
 
 pub struct PatchTask {
-    /// Borrowed view of the process-wide temp directory fd (see comment at top of file).
-    pub(crate) tempdir: Fd,
+    pub(crate) tempdir: &'static TemporaryDirectory,
     pub(crate) project_dir: &'static [u8],
     pub(crate) callback: Callback,
     pub(crate) task: ThreadPoolTask,
@@ -35,14 +37,7 @@ pub struct PatchTask {
 
 bun_threading::intrusive_work_task!(PatchTask, task);
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue(PatchTask, .next)`.
-unsafe impl bun_threading::Linked for PatchTask {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(PatchTask, next: bun_threading::Link<Self>);
 
 pub enum Callback {
     CalcHash(CalcPatchHash),
@@ -105,29 +100,23 @@ pub struct InstallContext {
 }
 
 /// A relative path in `patchedDependencies` is resolved against the project directory.
-fn resolve_patchfile_path<'a>(
-    buf: &'a mut [u8],
-    spill: &'a mut Vec<u8>,
-    project_dir: &[u8],
-    patchfile_path: &[u8],
-) -> &'a ZStr {
-    let base: &[u8] = if path::is_absolute(patchfile_path) {
-        b""
-    } else {
-        project_dir
+fn resolve_patchfile_path(project_dir: &[u8], patchfile_path: &[u8]) -> path::Path {
+    let resolve = |spelling: &[u8]| match path::is_absolute(spelling) {
+        true => path::Path::join(&[spelling]),
+        false => path::Path::join(&[project_dir, spelling]),
     };
-    path::resolve_path::join_z_buf_spill::<path::platform::Auto>(
-        buf,
-        spill,
-        &[base, patchfile_path],
-    )
+    let as_written = resolve(patchfile_path);
+    match path::from_portable(patchfile_path) {
+        Cow::Owned(converted) if !sys::exists_z(&as_written) => resolve(&converted),
+        _ => as_written,
+    }
 }
 
 /// Returns `None` after logging a parse error. `log` copies the lines it quotes from `source`, so
 /// `log` may outlive `source`.
 pub(crate) fn parse_patch_source<'a>(
     source: &'a Source<'a>,
-    log: &mut Log,
+    log: &Log,
 ) -> Option<bun_patch::PatchFile<'a>> {
     let at = |offset: usize| Range {
         loc: Loc {
@@ -141,7 +130,7 @@ pub(crate) fn parse_patch_source<'a>(
             log.add_range_error_fmt(
                 Some(source),
                 at(e.offset),
-                format_args!("failed to parse patchfile: {}", <&'static str>::from(e.err)),
+                format_args!("failed to parse patchfile: {}", e.err),
             );
             return None;
         }
@@ -162,7 +151,7 @@ pub(crate) fn parse_patch_source<'a>(
             format_args!(
                 "skipping {}: {}",
                 subject,
-                if section.is_binary {
+                if section.reason == SkipReason::BinaryContent {
                     "binary file, content not in patch"
                 } else {
                     "no applicable changes"
@@ -179,7 +168,7 @@ pub(crate) fn hash_patch(contents: &[u8]) -> u64 {
     hasher.update(contents);
     let mut digest = [0u8; bun_sha_hmac::sha::hashers::SHA1::DIGEST];
     hasher.r#final(&mut digest);
-    u64::from_le_bytes(digest[0..8].try_into().unwrap())
+    u64::from_le_bytes(bytes_at(&digest, 0))
 }
 
 /// Exits before any linker runs when a patch file is missing, because the patched package in
@@ -226,19 +215,14 @@ impl OwnedTask for PatchTask {
         // There are no early returns in the body, so the ordering
         // (body → push → wake) is inlined below.
         match &mut self.callback {
-            Callback::CalcHash(_) => {
-                let result = self.calc_hash();
-                if let Callback::CalcHash(ch) = &mut self.callback {
-                    ch.result = result;
-                }
-                // Reshaped for borrowck — `calc_hash` borrows `&mut self`, so we
-                // cannot hold a `&mut ch` across the call.
+            Callback::CalcHash(calc_hash) => {
+                calc_hash.result = Self::calc_hash(calc_hash, self.project_dir);
             }
             Callback::Apply(_) => {
                 bun_core::handle_oom(self.apply());
             }
         }
-        INBOX.patch_tasks.push(bun_core::heap::into_raw_nn(self));
+        INBOX.patch_tasks.push(self);
         INBOX.wake();
     }
 }
@@ -249,11 +233,14 @@ impl PatchTask {
         manager: &mut PackageManager,
         log_level: LogLevel,
     ) -> Result<(), crate::Error> {
-        let result = if matches!(self.callback, Callback::CalcHash(_)) {
-            self.run_from_main_thread_calc_hash(manager, log_level)
-        } else {
-            self.run_from_main_thread_apply();
-            Ok(())
+        let result = match &mut self.callback {
+            Callback::CalcHash(calc_hash) => {
+                Self::run_from_main_thread_calc_hash(calc_hash, manager, log_level)
+            }
+            Callback::Apply(apply) => {
+                Self::run_from_main_thread_apply(apply);
+                Ok(())
+            }
         };
         if self.pre {
             let _ = manager
@@ -263,11 +250,8 @@ impl PatchTask {
         result
     }
 
-    fn run_from_main_thread_apply(&mut self) {
-        let Callback::Apply(apply) = &mut self.callback else {
-            unreachable!()
-        };
-        if apply.logger.errors > 0 {
+    fn run_from_main_thread_apply(apply: &mut ApplyPatch) {
+        if apply.logger.has_errors() {
             Output::err_generic(
                 "failed to apply patchfile ({})",
                 format_args!("{}", BStr::new(&apply.patchfilepath)),
@@ -277,15 +261,12 @@ impl PatchTask {
     }
 
     fn run_from_main_thread_calc_hash(
-        &mut self,
+        calc_hash: &mut CalcPatchHash,
         manager: &mut PackageManager,
         log_level: LogLevel,
     ) -> Result<(), crate::Error> {
         // TODO only works for npm package
         // need to switch on version.tag and handle each case appropriately
-        let Callback::CalcHash(calc_hash) = &mut self.callback else {
-            unreachable!()
-        };
         match calc_hash.result {
             Some(hash) => {
                 let gop = bun_core::handle_oom(
@@ -309,7 +290,10 @@ impl PatchTask {
                         let _ = calc_hash.logger.print(Output::error_writer());
                     } else {
                         Output::err_generic(
-                            "Failed to calculate hash for patch <b>{}<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Failed to calculate hash for patch <b>{}<r>"
+                            ),
                             format_args!("{}", BStr::new(&calc_hash.patchfile_path)),
                         );
                     }
@@ -349,20 +333,22 @@ impl PatchTask {
                     );
                     debug_assert!(!manager.network_dedupe_map.contains_key(&task_id));
 
-                    let is_required = dep_behavior.is_required();
-                    let network_task: *mut crate::NetworkTask =
-                        match package_manager::generate_network_task_for_tarball(
-                            manager,
-                            task_id,
-                            None,
-                            is_required,
-                            dep_id,
-                            &pkg,
-                        ) {
-                            // --offline and not cached: already reported / skipped; nothing to patch
-                            Err(crate::network_task::ForTarballError::Offline) => return Ok(()),
-                            other => other?.unwrap_or_else(|| unreachable!()),
-                        };
+                    let requirement = dep_behavior.requirement();
+                    let network_task = match package_manager::generate_network_task_for_tarball(
+                        manager,
+                        task_id,
+                        None,
+                        requirement,
+                        crate::package_manager_task::Subject::Package {
+                            id: pkg_id,
+                            reached_by: dep_id,
+                        },
+                        &pkg,
+                    ) {
+                        // --offline and not cached: already reported / skipped; nothing to patch
+                        Err(crate::network_task::ForTarballError::Offline) => return Ok(()),
+                        other => other?.unwrap_or_else(|| unreachable!()),
+                    };
                     if manager.get_preinstall_state(pkg_meta_id) == PreinstallState::Extract {
                         manager.set_preinstall_state(pkg_meta_id, PreinstallState::Extracting);
                         package_manager::enqueue_network_task(manager, network_task);
@@ -401,15 +387,8 @@ impl PatchTask {
         let dir = self.project_dir;
         let patchfile_path = &patch.patchfilepath;
 
-        let mut absolute_patchfile_path_buf = bun_paths::path_buffer_pool::get();
-        let mut absolute_patchfile_path_spill = Vec::new();
         // 1. Parse the patch file
-        let absolute_patchfile_path = resolve_patchfile_path(
-            &mut absolute_patchfile_path_buf.0,
-            &mut absolute_patchfile_path_spill,
-            dir,
-            patchfile_path,
-        );
+        let absolute_patchfile_path: &ZStr = &resolve_patchfile_path(dir, patchfile_path);
         // TODO: can the patch file be anything other than utf-8?
 
         let patchfile_txt =
@@ -434,14 +413,17 @@ impl PatchTask {
                 Err(_no_space_left) => unreachable!(),
             };
 
-        let system_tmpdir = self.tempdir;
+        let system_tmpdir = self.tempdir.handle.fd();
         let staging = StagedEntry::new(system_tmpdir, tempdir_name);
 
         // 3. copy the unpatched files into temp dir
         let unpatched: &ZStr = patch.cache_dir_subpath_without_patch_hash.as_zstr();
         let mut files = PackageFiles {
             cache_dir: patch.cache_dir,
+            cache_dir_path: &self.tempdir.cache.path,
             cache_dir_subpath: unpatched,
+            #[cfg(windows)]
+            destination_dir_path: &self.tempdir.path,
             destination_dir_subpath: tempdir_name,
         };
         let copied = files.install(
@@ -480,7 +462,7 @@ impl PatchTask {
                     log.add_sys_error(
                         &e,
                         format_args!(
-                            "failed trying to open temporary dir to apply patch to package: {}",
+                            "failed to open the temporary folder to apply the patch to {}",
                             bun_core::fmt::for_terminal(BStr::new(unpatched.as_bytes()))
                         ),
                     );
@@ -491,7 +473,7 @@ impl PatchTask {
             // 4. apply patch
             if let Err(e) = patchfile.apply(patch_pkg_dir.fd()) {
                 log.add_error_fmt_opts(
-                    format_args!("failed applying patch file: {}", e),
+                    format_args!("failed to apply the patch file: {}", e),
                     Default::default(),
                 );
                 return Ok(());
@@ -504,7 +486,7 @@ impl PatchTask {
             if let Err(e) = sys::File::write_file(&patch_pkg_dir, buntag_zstr, b"") {
                 log.add_error_fmt_opts(
                     format_args!(
-                        "failed adding bun tag: {}",
+                        "failed to write the patch marker file: {}",
                         e.with_path(buntag_zstr.as_bytes())
                     ),
                     Default::default(),
@@ -519,34 +501,26 @@ impl PatchTask {
         if let Err(mut e) = staging.publish(patch.cache_dir, cache_dir_subpath_z, &|_| true) {
             e.err = e.err.with_path(cache_dir_subpath_z.as_bytes());
             log.add_error_fmt_opts(
-                format_args!("renaming changes to cache dir: {}", e),
+                format_args!(
+                    "failed to move the patched package into the cache directory: {}",
+                    e
+                ),
                 Default::default(),
             );
         }
         Ok(())
     }
 
-    pub(crate) fn calc_hash(&mut self) -> Option<u64> {
-        let Callback::CalcHash(calc_hash) = &mut self.callback else {
-            unreachable!()
-        };
+    fn calc_hash(calc_hash: &mut CalcPatchHash, dir: &[u8]) -> Option<u64> {
         if calc_hash.result.is_some() {
             return calc_hash.result;
         }
         let log = &mut calc_hash.logger;
 
-        let dir = self.project_dir;
         let patchfile_path = &calc_hash.patchfile_path;
 
-        let mut absolute_patchfile_path_buf = bun_paths::path_buffer_pool::get();
-        let mut absolute_patchfile_path_spill = Vec::new();
         // parse the patch file
-        let absolute_patchfile_path = resolve_patchfile_path(
-            &mut absolute_patchfile_path_buf.0,
-            &mut absolute_patchfile_path_spill,
-            dir,
-            patchfile_path,
-        );
+        let absolute_patchfile_path: &ZStr = &resolve_patchfile_path(dir, patchfile_path);
 
         let stat: sys::Stat = match sys::stat(absolute_patchfile_path) {
             sys::Result::Err(e) => {
@@ -616,11 +590,9 @@ impl PatchTask {
             .unwrap_or_else(|| panic!("This is a bug"));
         let patchfile_path: Box<[u8]> =
             Box::from(patchdep.path.slice(&manager.lockfile.buffers.string_bytes));
-        // The field is only ever consumed as a byte slice (`join_z_buf` input,
-        // log formatting), so no trailing NUL is needed.
 
         let result = (manager.pending_patch_commit).patch_hash(name_and_version_hash);
-        let tempdir = manager.get_temporary_directory().handle.fd();
+        let tempdir = manager.get_temporary_directory();
         Box::new(PatchTask {
             tempdir,
             callback: Callback::CalcHash(CalcPatchHash {
@@ -687,7 +659,7 @@ impl PatchTask {
             ZBox::from_bytes(&cache_dir_subpath_bytes[..patch_hash_idx]);
         let cache_dir = stuff.cache_dir;
 
-        let tempdir = pkg_manager.get_temporary_directory().handle.fd();
+        let tempdir = pkg_manager.get_temporary_directory();
         Box::new(PatchTask {
             tempdir,
             callback: Callback::Apply(ApplyPatch {
@@ -714,4 +686,5 @@ impl PatchTask {
 use crate::PreinstallState;
 use crate::package_install::{InstallResult, Method as InstallMethod, PackageFiles};
 use crate::package_manager::Options::LogLevel;
+use crate::package_manager::directories::TemporaryDirectory;
 use crate::package_manager_task::Id as TaskId;

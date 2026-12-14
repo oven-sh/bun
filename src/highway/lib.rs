@@ -1,7 +1,21 @@
 // Direct `extern "C"` re-exports of the Google Highway SIMD C++ helpers.
 // Per crate map: `bun.highway.*` → `bun_highway::*` (same C++ backing).
+#![feature(allocator_ext, core_io_borrowed_buf, fn_align, hint_prefetch)]
 
+pub mod brotli;
+pub mod brotli_decoder;
+pub mod brotli_quick;
+pub mod checksums;
+pub mod deflate;
+pub mod inflate;
+pub mod unzstd;
 pub mod webp;
+pub mod zlib;
+pub mod zstd;
+pub mod zstd_ladder;
+pub mod zstd_stages;
+
+use std::io::BorrowedCursor;
 
 unsafe extern "C" {
     fn highway_index_of_char(haystack: *const u8, haystack_len: usize, needle: u8) -> usize;
@@ -77,6 +91,8 @@ unsafe extern "C" {
 
     fn highway_scanner_run_stops(text: *const u8, text_len: usize, out: *mut u8, plane_len: usize);
 
+    fn highway_byte_bits(text: *const u8, text_len: usize, byte: u8, out: *mut u64);
+
     fn highway_odd_blocks(text: *const u8, text_len: usize, out: *mut u64);
 
     fn highway_index_of_newline_or_non_ascii(haystack: *const u8, haystack_len: usize) -> usize;
@@ -138,6 +154,14 @@ unsafe extern "C" {
 
     fn highway_copy_ascii_prefix(src: *const u8, len: usize, dst: *mut u8) -> usize;
 
+    fn highway_index_of_first_ascii_upper(input: *const u8, len: usize) -> usize;
+
+    fn highway_index_of_first_ascii_upper16(input: *const u16, len: usize) -> usize;
+
+    fn highway_lower_ascii(src: *const u8, len: usize, dst: *mut u8);
+
+    fn highway_lower_ascii16(src: *const u16, len: usize, dst: *mut u16);
+
     fn highway_encode_hex_lower(input: *const u8, len: usize, output: *mut u8);
 
     fn highway_decode_hex8(input: *const u8, output: *mut u8, out_len: usize) -> usize;
@@ -150,9 +174,9 @@ unsafe extern "C" {
 
     fn highway_xxhash64(input: *const u8, len: usize, seed: u64) -> u64;
 
-    fn highway_xxhash64_reset(state: *mut u8, seed: u64);
-    fn highway_xxhash64_update(state: *mut u8, input: *const u8, len: usize);
-    fn highway_xxhash64_digest(state: *const u8) -> u64;
+    safe fn highway_xxhash64_reset(state: &mut XxHash64State, seed: u64);
+    fn highway_xxhash64_update(state: &mut XxHash64State, input: *const u8, len: usize);
+    safe fn highway_xxhash64_digest(state: &XxHash64State) -> u64;
 
     fn highway_parse_mappings(
         bytes: *const u8,
@@ -271,10 +295,6 @@ unsafe extern "C" {
         masks: *mut u64,
         bit_planes: bool,
     );
-
-    fn highway_crc32(crc: u32, bytes: *const u8, len: usize) -> u32;
-
-    fn highway_adler32(bytes: *const u8, len: usize) -> u32;
 }
 
 // NOTE: every public wrapper below is `#[inline(always)]`. They are thin
@@ -345,21 +365,17 @@ pub fn index_of_char(haystack: &[u8], needle: u8) -> Option<usize> {
     if scalar_only(haystack.len()) {
         return haystack.iter().position(|&b| b == needle);
     }
-    // SAFETY: haystack.ptr/len are a valid readable range.
-    let result = unsafe { highway_index_of_char(haystack.as_ptr(), haystack.len(), needle) };
-    let found = found_at(result, haystack.len());
+    let found = index_of_char_shared(haystack, needle);
     debug_assert!(found.is_none_or(|i| haystack[i] == needle));
     found
 }
 
 /// [`index_of_char`] of bytes that another thread may be writing. The byte found can have changed by the time this returns.
-///
-/// # Safety
-/// `len` bytes at `haystack` are readable.
 #[inline(always)]
-pub unsafe fn index_of_char_raw(haystack: *const u8, len: usize, needle: u8) -> Option<usize> {
-    // SAFETY: the caller's.
-    found_at(unsafe { highway_index_of_char(haystack, len, needle) }, len)
+pub fn index_of_char_shared(haystack: &[u8], needle: u8) -> Option<usize> {
+    // SAFETY: haystack.ptr/len are a valid readable range.
+    let result = unsafe { highway_index_of_char(haystack.as_ptr(), haystack.len(), needle) };
+    found_at(result, haystack.len())
 }
 
 #[inline(always)]
@@ -696,8 +712,8 @@ impl ByteSet {
     }
 
     #[inline(always)]
-    pub fn contains(&self, byte: u8) -> bool {
-        self.is_member[usize::from(byte)]
+    pub const fn contains(&self, byte: u8) -> bool {
+        self.is_member[byte as usize]
     }
 
     /// How many members `text` starts with.
@@ -712,6 +728,24 @@ impl ByteSet {
         let len = unsafe { highway_byte_set_prefix_length(text.as_ptr(), text.len(), self) };
         debug_assert_eq!(len, scalar());
         len
+    }
+
+    #[inline]
+    pub fn contains_all(&self, text: &[u8]) -> bool {
+        if scalar_only(text.len()) {
+            return (text.iter()).fold(true, |all, &byte| all & self.contains(byte));
+        }
+        self.prefix_len(text) == text.len()
+    }
+
+    /// [`Self::prefix_len`] for a loop over many short runs, each of which would pay for a call.
+    #[inline]
+    pub fn short_prefix_len(&self, text: &[u8]) -> usize {
+        let (head, rest) = text.split_at(text.len().min(SCALAR_CUTOFF - 1));
+        match self.prefix_len(head) {
+            len if len < head.len() => len,
+            len => len + self.prefix_len(rest),
+        }
     }
 }
 
@@ -766,6 +800,13 @@ impl ScannerStopsBuffer {
         self.filled(text)
     }
 
+    /// The memory that the stops of `text` take more than those of any text so far.
+    pub fn reserve(&mut self, text: &[u8]) -> &mut [core::mem::MaybeUninit<u8>] {
+        let more = (3 * Self::plane_len(text)).saturating_sub(self.planes.len());
+        self.planes.reserve(more);
+        &mut self.planes.spare_capacity_mut()[..more]
+    }
+
     /// The text of the last call is no longer held on to.
     pub fn forget(&mut self) {
         self.filled_for = None;
@@ -818,6 +859,15 @@ impl Stops<'_> {
         }
     }
 
+    /// The bits of the 64 bytes from `64 * index` on.
+    #[inline(always)]
+    pub fn block(self, index: usize) -> u64 {
+        match self.0.get(index * 8..index * 8 + 8) {
+            Some(bits) => u64::from_le_bytes(bits.try_into().unwrap_or_default()),
+            None => u64::MAX,
+        }
+    }
+
     /// How many bytes there are from `pos` to the next stop. Exact below 57; anything higher only
     /// says that there are at least 57.
     #[inline(always)]
@@ -836,6 +886,15 @@ impl Stops<'_> {
             pos += 56;
         }
     }
+}
+
+/// Fills `out` with one bit for every byte of `text`, the lowest bit of the first word first: whether
+/// it is `byte`. The bits past the end of the text are clear.
+pub fn byte_bits(text: &[u8], byte: u8, out: &mut Vec<u64>) {
+    out.clear();
+    out.resize(text.len().div_ceil(64), 0);
+    // SAFETY: `text` is readable, and the kernel writes a word for every block of 64 bytes, whole or not.
+    unsafe { highway_byte_bits(text.as_ptr(), text.len(), byte, out.as_mut_ptr()) };
 }
 
 /// Fills `out` with one bit for every 64 bytes of `text`, the lowest bit of the first word first:
@@ -1091,22 +1150,70 @@ pub fn count_slashes(path: &[u8]) -> usize {
 // `&[u16]` requires
 // 2-byte alignment. Callers with unaligned data must go through the raw extern.
 #[inline(always)]
-pub fn copy_u16_to_u8(input: &[u16], output: &mut [u8]) {
-    let output = &mut output[..input.len()];
-    // SAFETY: input.ptr/len readable, output.ptr writable for input.len() bytes.
-    unsafe { highway_copy_u16_to_u8(input.as_ptr(), input.len(), output.as_mut_ptr()) }
+pub fn copy_u16_to_u8(input: &[u16], mut output: BorrowedCursor<'_, u8>) {
+    assert!(input.len() <= output.capacity());
+    // SAFETY: input.ptr/len readable; the kernel writes all of input.len() bytes, which have room.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_copy_u16_to_u8(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
+}
+
+#[inline]
+pub fn has_ascii_uppercase(input: &[u8]) -> bool {
+    if scalar_only(input.len()) {
+        return input.iter().any(u8::is_ascii_uppercase);
+    }
+    // SAFETY: input.ptr/len are a valid readable range.
+    unsafe { highway_index_of_first_ascii_upper(input.as_ptr(), input.len()) != input.len() }
+}
+
+#[inline]
+pub fn has_ascii_uppercase16(input: &[u16]) -> bool {
+    // SAFETY: input.ptr/len are a valid readable range.
+    unsafe { highway_index_of_first_ascii_upper16(input.as_ptr(), input.len()) != input.len() }
+}
+
+#[inline]
+pub fn copy_ascii_lowercase(input: &[u8], mut output: BorrowedCursor<'_, u8>) {
+    if scalar_only(input.len()) {
+        return (input.iter()).for_each(|it| output.append(&[it.to_ascii_lowercase()]));
+    }
+    assert!(input.len() <= output.capacity());
+    // SAFETY: input.ptr/len readable; the kernel writes all of input.len() bytes, which have room.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_lower_ascii(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
+}
+
+#[inline]
+pub fn copy_ascii_lowercase16(input: &[u16], mut output: BorrowedCursor<'_, u16>) {
+    assert!(input.len() <= output.capacity());
+    // SAFETY: as in `copy_ascii_lowercase`.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_lower_ascii16(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
 }
 
 #[inline(always)]
-pub fn copy_ascii_prefix(src: &[u8], dst: &mut [u8]) -> usize {
-    let len = src.len().min(dst.len());
+pub fn copy_ascii_prefix(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let len = src.len().min(dst.capacity());
     if len == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable and `dst` writable for at least `len` bytes;
-    // the kernel reads and writes at most `len` bytes of each.
-    let copied = unsafe { highway_copy_ascii_prefix(src.as_ptr(), len, dst.as_mut_ptr()) };
+    // the kernel reads and writes at most `len` bytes of each, and has written `copied`.
+    let copied = unsafe {
+        let copied = highway_copy_ascii_prefix(src.as_ptr(), len, dst.as_mut().as_mut_ptr().cast());
+        dst.advance(copied);
+        copied
+    };
 
     debug_assert!(copied <= len);
     debug_assert!(copied == len || src[copied] >= 0x80);
@@ -1314,29 +1421,19 @@ impl XxHash64State {
     #[inline(always)]
     pub fn new(seed: u64) -> Self {
         let mut state = Self { _storage: [0; 10] };
-        // SAFETY: `state` is exactly `sizeof(XXH64State)` bytes of writable,
-        // 8-aligned storage; the kernel only writes within it.
-        unsafe { highway_xxhash64_reset(state._storage.as_mut_ptr().cast(), seed) };
+        highway_xxhash64_reset(&mut state, seed);
         state
     }
 
     #[inline(always)]
     pub fn update(&mut self, bytes: &[u8]) {
-        // SAFETY: `self._storage` is a valid XXH64State; `bytes.ptr/len` are a
-        // valid readable range (never dereferenced when empty).
-        unsafe {
-            highway_xxhash64_update(
-                self._storage.as_mut_ptr().cast(),
-                bytes.as_ptr(),
-                bytes.len(),
-            )
-        };
+        // SAFETY: `bytes.ptr/len` are a valid readable range (never dereferenced when empty).
+        unsafe { highway_xxhash64_update(self, bytes.as_ptr(), bytes.len()) };
     }
 
     #[inline(always)]
     pub fn digest(&self) -> u64 {
-        // SAFETY: `self._storage` is a valid XXH64State; digest only reads it.
-        unsafe { highway_xxhash64_digest(self._storage.as_ptr().cast()) }
+        highway_xxhash64_digest(self)
     }
 }
 
@@ -1376,32 +1473,34 @@ pub fn count_mapping_delims(bytes: &[u8]) -> usize {
     unsafe { highway_count_mapping_delims(bytes.as_ptr(), bytes.len()) }
 }
 
-/// JSON structural index (simdjson-style stage 1) for one chunk of a document.
+/// JSON structural index (simdjson-style stage 1) for one chunk of a document. Returns the flags; an oddity appends nothing.
 #[inline(always)]
 pub fn json_structural_index_chunk(
     chunk: &[u8],
     base_offset: usize,
-    out: &mut [core::mem::MaybeUninit<u32>],
+    mut out: BorrowedCursor<'_, u32>,
     dirty: &mut [u64],
     state: &mut [u64; 3],
-) -> (usize, u32) {
-    assert!(out.len() >= chunk.len() + 66);
+) -> u32 {
+    assert!(out.capacity() >= chunk.len() + 66);
     assert!(dirty.len() >= (chunk.len().div_ceil(64)).div_ceil(64));
     assert!(base_offset.is_multiple_of(4096));
     let mut flags: u32 = 0;
     // SAFETY: the slices satisfy the kernel's size requirements (asserted above).
-    let n = unsafe {
-        highway_json_index_chunk(
+    // It returns how many indices it wrote to the start of `out`.
+    unsafe {
+        let n = highway_json_index_chunk(
             chunk.as_ptr(),
             chunk.len(),
             base_offset,
-            out.as_mut_ptr().cast::<u32>(),
+            out.as_mut().as_mut_ptr().cast::<u32>(),
             dirty.as_mut_ptr(),
             state.as_mut_ptr(),
             &raw mut flags,
-        )
-    };
-    (n, flags)
+        );
+        out.advance(n);
+    }
+    flags
 }
 
 /// XML structural index (stage 1) for one chunk of a document.
@@ -1409,19 +1508,21 @@ pub fn json_structural_index_chunk(
 pub fn xml_structural_index_chunk(
     chunk: &[u8],
     base_offset: usize,
-    out: &mut [core::mem::MaybeUninit<u32>],
+    mut out: BorrowedCursor<'_, u32>,
     state: &mut [u64; 3],
-) -> usize {
-    assert!(out.len() >= chunk.len() + 64);
+) {
+    assert!(out.capacity() >= chunk.len() + 64);
     // SAFETY: `out` has room for one index per byte plus a full trailing block (asserted above).
+    // The kernel returns how many it wrote to the start.
     unsafe {
-        highway_xml_index_chunk(
+        let n = highway_xml_index_chunk(
             chunk.as_ptr(),
             chunk.len(),
             base_offset,
-            out.as_mut_ptr().cast::<u32>(),
+            out.as_mut().as_mut_ptr().cast::<u32>(),
             state.as_mut_ptr(),
-        )
+        );
+        out.advance(n);
     }
 }
 
@@ -1430,19 +1531,21 @@ pub fn xml_structural_index_chunk(
 pub fn xml_structural_index16_chunk(
     chunk: &[u16],
     base_offset: usize,
-    out: &mut [core::mem::MaybeUninit<u32>],
+    mut out: BorrowedCursor<'_, u32>,
     state: &mut [u64; 3],
-) -> usize {
-    assert!(out.len() >= chunk.len() + 64);
+) {
+    assert!(out.capacity() >= chunk.len() + 64);
     // SAFETY: `out` has room for one index per unit plus a full trailing block (asserted above).
+    // The kernel returns how many it wrote to the start.
     unsafe {
-        highway_xml_index16_chunk(
+        let n = highway_xml_index16_chunk(
             chunk.as_ptr(),
             chunk.len(),
             base_offset,
-            out.as_mut_ptr().cast::<u32>(),
+            out.as_mut().as_mut_ptr().cast::<u32>(),
             state.as_mut_ptr(),
-        )
+        );
+        out.advance(n);
     }
 }
 
@@ -1725,12 +1828,7 @@ pub unsafe fn parse_mappings(
     }
 }
 
-/// Continues gzip's CRC-32 over `bytes`. It starts as 0.
-#[inline(always)]
-pub fn crc32(crc: u32, bytes: &[u8]) -> u32 {
-    // SAFETY: the kernel reads `bytes.len()` bytes.
-    unsafe { highway_crc32(crc, bytes.as_ptr(), bytes.len()) }
-}
+pub use checksums::crc32;
 
 /// zlib's Adler-32 of `bytes`.
 #[inline(always)]
@@ -1745,31 +1843,45 @@ pub fn adler32(bytes: &[u8]) -> u32 {
         }
         return (high << 16) | low;
     }
-    // SAFETY: the kernel reads `bytes.len()` bytes.
-    unsafe { highway_adler32(bytes.as_ptr(), bytes.len()) }
+    checksums::adler32(1, bytes)
 }
 
 /// Compiles a function, and what is inlined into it, a second time for CPUs that have BMI2.
+///
+/// `|has_bmi2|` before the body names a `bool` that is constant in each of the two.
 #[macro_export]
 macro_rules! with_bmi2 {
-    ($(#[$meta:meta])* fn $name:ident($($arg:ident: $type:ty),* $(,)?) -> $result:ty $body:block) => {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident$(<$lifetime:lifetime>)?($($arg:ident: $type:ty),* $(,)?) $(-> $result:ty)? $body:block
+    ) => {
+        $crate::with_bmi2! {
+            $(#[$meta])*
+            fn $name$(<$lifetime>)?($($arg: $type),*) $(-> $result)? |_has_bmi2| $body
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        fn $name:ident$(<$lifetime:lifetime>)?($($arg:ident: $type:ty),* $(,)?) $(-> $result:ty)?
+        |$has_bmi2:ident| $body:block
+    ) => {
         $(#[$meta])*
         #[inline(always)]
-        fn $name($($arg: $type),*) -> $result {
+        fn $name$(<$lifetime>)?($($arg: $type),*) $(-> $result)? {
             #[inline(always)]
-            fn body($($arg: $type),*) -> $result $body
+            fn body$(<$lifetime>)?($has_bmi2: bool, $($arg: $type),*) $(-> $result)? $body
 
             #[inline(never)]
-            fn baseline($($arg: $type),*) -> $result {
-                body($($arg),*)
+            fn baseline$(<$lifetime>)?($($arg: $type),*) $(-> $result)? {
+                body(false, $($arg),*)
             }
 
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             if ::std::is_x86_feature_detected!("bmi2") {
                 #[target_feature(enable = "bmi2")]
                 #[inline(never)]
-                fn bmi2($($arg: $type),*) -> $result {
-                    body($($arg),*)
+                fn bmi2$(<$lifetime>)?($($arg: $type),*) $(-> $result)? {
+                    body(true, $($arg),*)
                 }
                 // SAFETY: the CPU has BMI2.
                 return unsafe { bmi2($($arg),*) };
@@ -1777,6 +1889,52 @@ macro_rules! with_bmi2 {
             baseline($($arg),*)
         }
     };
+}
+
+/// The same for generic code, with BMI1 and LZCNT too. `run` and what it calls have to be `#[inline(always)]`.
+#[inline(always)]
+pub fn with_bmi2<R>(run: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+    {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+        #[rustc_align(64)]
+        fn bmi2<R>(run: impl FnOnce() -> R) -> R {
+            run()
+        }
+        // SAFETY: the CPU has the three features.
+        return unsafe { bmi2(run) };
+    }
+    out_of_line(run)
+}
+
+/// The same with AVX2 too, for the kernels in [`brotli`] that get inlined, and for wider stores to tables.
+#[inline(always)]
+pub fn with_avx2<R>(run: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+    {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        #[rustc_align(64)]
+        fn avx2<R>(run: impl FnOnce() -> R) -> R {
+            run()
+        }
+        // SAFETY: the CPU has the four features.
+        return unsafe { avx2(run) };
+    }
+    out_of_line(run)
+}
+
+/// In a function of its own, which is aligned: the speed of its loops does not depend on what is linked before it.
+#[inline(never)]
+#[rustc_align(64)]
+pub fn out_of_line<R>(run: impl FnOnce() -> R) -> R {
+    run()
 }
 
 #[cfg(test)]

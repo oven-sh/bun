@@ -21,7 +21,7 @@ use crate::package_manager_real::{
 use crate::update_scope::UpdateScope;
 use crate::{
     DependencyID, DependencyVersionTag, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
-    PackageNameHash, ResolutionTag, invalid_package_id,
+    PackageNameHash, Resolution, ResolutionKind, ResolutionTag, invalid_package_id,
 };
 
 /// Root/workspace dependency rows as loaded from bun.lock, taken before the differ re-enqueues them.
@@ -166,12 +166,12 @@ fn rows_between(manager: &mut PackageManager, pairs: Vec<(PackageID, PackageID)>
             let lockfile: &Lockfile = &manager.lockfile;
             let buf = lockfile.buffers.string_bytes.as_slice();
             let pkg_res = lockfile.packages.items_resolution();
-            if pkg_res[old as usize].tag != ResolutionTag::Npm {
+            let ResolutionKind::Npm(old_npm) = pkg_res[old as usize].kind() else {
                 continue;
-            }
+            };
             (
                 Box::<[u8]>::from(lockfile.packages.items_name()[old as usize].slice(buf)),
-                text(pkg_res[old as usize].npm().version.fmt(buf)),
+                text(old_npm.version.fmt(buf)),
                 text(pkg_res[new as usize].npm().version.fmt(buf)),
             )
         };
@@ -471,7 +471,7 @@ pub(crate) fn enqueue_peer_rows(
 
 /// Pending log lines go to stderr; `--silent` drops everything but errors. An error among them fails the install here, because the reset below hides it from `install_with_manager`.
 fn print_log(manager: &PackageManager) -> crate::Result<()> {
-    let log = manager.log_mut();
+    let log = manager.log;
     let failed = log.has_errors();
     if manager.options.log_level != LogLevel::Silent || failed {
         log.print(Output::error_writer())?;
@@ -558,10 +558,10 @@ pub(crate) fn register_moved(
     let names = lockfile.packages.items_name();
     let res = lockfile.packages.items_resolution();
     for &pkg_id in moved {
-        if (pkg_id as usize) >= res.len() || res[pkg_id as usize].tag != ResolutionTag::Npm {
+        let Some(ResolutionKind::Npm(npm)) = res.get(pkg_id as usize).map(Resolution::kind) else {
             continue;
-        }
-        let current = res[pkg_id as usize].npm().version;
+        };
+        let current = npm.version;
         let entry = updating.get_or_put(names[pkg_id as usize].slice(buf))?;
         if entry.found_existing {
             let info = &*entry.value_ptr;
@@ -587,7 +587,7 @@ fn text(value: impl core::fmt::Display) -> Box<[u8]> {
 }
 
 fn sort_dedup_rows(rows: &mut Vec<Row>) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup_by(|a, b| a.name == b.name && a.from == b.from && a.to == b.to);
 }
 
@@ -706,7 +706,7 @@ pub(crate) fn print_kept_patched(manager: &mut PackageManager) {
 /// `bun update`, once everything is resolved: a dependency whose source could not be read kept the package of bun.lock (`Scratch::refreshing`), which the warning about the failed read does not say. Each such package gets the line that `warn_unchecked` prints for a package whose manifest could not be fetched. A command that has failed by now saves nothing, and gets no such line.
 pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
     if manager.subcommand != crate::Subcommand::Update
-        || manager.log_mut().has_errors()
+        || manager.log.has_errors()
         || manager.update_requests.iter().any(|request| request.failed)
     {
         return;
@@ -722,8 +722,8 @@ pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
             )
         })
         .collect();
-    index_sort::sort_vec_unstable_by(&mut kept, |a, b| a.cmp(b));
-    let log = manager.log_mut();
+    index_sort::sort_slice_unstable_by(&mut kept, |a, b| a.cmp(b));
+    let log = manager.log;
     for (name, resolution) in kept {
         log.add_warning_fmt(
             None,
@@ -740,26 +740,22 @@ pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
 /// Returns the source of the root package.json and its `patchedDependencies` object.
 fn root_patched_dependencies<'a>(
     cache: &'a mut WorkspacePackageJSONCache,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     root_package_json_path: &[u8],
     root_dir: &[u8],
 ) -> Option<(&'a bun_ast::Source<'a>, bun_ast::Expr)> {
-    let mut path: &[u8] = root_package_json_path;
-    let mut path_buf = bun_paths::path_buffer_pool::get();
     // Auto-install does not call `init`, so the path is empty. It uses the package.json next to the
     // lockfile that it loaded.
-    if path.is_empty() {
-        path = bun_paths::resolve_path::join_abs_string_buf::<bun_paths::platform::Auto>(
-            root_dir,
-            &mut path_buf.0,
-            &[b"package.json"],
-        );
-    }
+    let path = if root_package_json_path.is_empty() {
+        bun_paths::Path::resolve(&[root_dir, b"package.json"])
+    } else {
+        bun_paths::Path::from(root_package_json_path)
+    };
     let opts = GetJsonOptions {
         init_reset_store: false,
         ..Default::default()
     };
-    let GetJsonResult::Entry(entry) = cache.get_with_path(log, path, opts) else {
+    let GetJsonResult::Entry(entry) = cache.get_with_path(log, &path, opts) else {
         return None;
     };
     let patched = entry.root.get_object(b"patchedDependencies")?;
@@ -769,7 +765,7 @@ fn root_patched_dependencies<'a>(
 /// The `patchedDependencies` keys, read from the root package.json because the lockfile only stores
 /// their hashes.
 pub(crate) fn patched_dependency_keys(manager: &mut PackageManager) -> Vec<Box<[u8]>> {
-    let log = manager.log_mut();
+    let log = manager.log;
     let path = manager.root_package_json_path.as_bytes();
     let root_dir = manager.root_dir.dir;
     let Some((_, patched)) = root_patched_dependencies(
@@ -788,7 +784,7 @@ pub(crate) fn patched_dependency_keys(manager: &mut PackageManager) -> Vec<Box<[
 /// A `patchedDependencies` key without a version matches no package, so its patch is never applied.
 #[cold]
 fn warn_patch_key_without_version(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
     name: &[u8],
@@ -831,7 +827,7 @@ pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
     {
         return;
     }
-    let log = manager.log_mut();
+    let log = manager.log;
     let path = manager.root_package_json_path.as_bytes();
     let root_dir = manager.root_dir.dir;
     let Some((source, patched)) = root_patched_dependencies(
@@ -915,17 +911,16 @@ fn newest_allowed(manager: &mut PackageManager, pkg_id: PackageID) -> Option<Box
     let buf = lockfile.buffers.string_bytes.as_slice();
     let pkg = pkg_id as usize;
     let res = lockfile.packages.items_resolution();
-    if pkg >= res.len() || res[pkg].tag != ResolutionTag::Npm {
+    let ResolutionKind::Npm(npm) = res.get(pkg)?.kind() else {
         return None;
-    }
-    let current = res[pkg].npm().version;
+    };
+    let current = npm.version;
     let name = lockfile.packages.items_name()[pkg].slice(buf);
-    let manifest: &PackageManifest = manager.manifests.by_name_hash_allow_expired(
+    let (manifest, _) = manager.manifests.by_name_hash_allow_expired(
         cache_ctx,
         manager.options.scope_for_package_name(name),
         name,
         lockfile.packages.items_name_hash()[pkg],
-        Some(&mut false),
         min_age.is_some(),
     )?;
     let manifest_buf: &[u8] = &manifest.string_buf;
@@ -975,47 +970,47 @@ fn warn_unchecked(
     if unchecked.is_empty() {
         return;
     }
-    let log = manager.log_mut();
+    let log = manager.log;
     let silent = manager.options.log_level == LogLevel::Silent;
-    let mut used = DynamicBitSet::init_empty(log.msgs.len()).unwrap_or_oom();
-    for (name, version) in unchecked {
-        let reason = log
-            .msgs
-            .iter()
-            .enumerate()
-            .skip(msgs_before)
-            .find(|(_, msg)| msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name));
-        if let Some((i, _)) = reason {
-            used.set(i);
+    log.msgs.with_taken(|msgs| {
+        let mut used = DynamicBitSet::init_empty(msgs.len()).unwrap_or_oom();
+        for (name, version) in unchecked {
+            let reason =
+                msgs.iter().enumerate().skip(msgs_before).find(|(_, msg)| {
+                    msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name)
+                });
+            if let Some((i, _)) = reason {
+                used.set(i);
+            }
+            if silent {
+                continue;
+            }
+            match reason {
+                Some((_, msg)) => bun_core::warn!(
+                    "{}@{} was not checked for updates: {}",
+                    BStr::new(name),
+                    BStr::new(version),
+                    BStr::new(&msg.data.text)
+                ),
+                None => bun_core::warn!(
+                    "{}@{} was not checked for updates",
+                    BStr::new(name),
+                    BStr::new(version)
+                ),
+            }
         }
-        if silent {
-            continue;
+        let consumed = used.count();
+        if consumed == 0 {
+            return;
         }
-        match reason {
-            Some((_, msg)) => bun_core::warn!(
-                "{}@{} was not checked for updates: {}",
-                BStr::new(name),
-                BStr::new(version),
-                BStr::new(&msg.data.text)
-            ),
-            None => bun_core::warn!(
-                "{}@{} was not checked for updates",
-                BStr::new(name),
-                BStr::new(version)
-            ),
-        }
-    }
-    let consumed = used.count();
-    if consumed == 0 {
-        return;
-    }
-    let mut i = 0usize;
-    log.msgs.retain(|_| {
-        let keep = !used.is_set(i);
-        i += 1;
-        keep
+        let mut i = 0usize;
+        msgs.retain(|_| {
+            let keep = !used.is_set(i);
+            i += 1;
+            keep
+        });
+        log.warnings.update(|n| n.saturating_sub(consumed as u32));
     });
-    log.warnings = log.warnings.saturating_sub(consumed as u32);
 }
 
 /// The fetch failures name the package as a URL segment (`/` + name, `/` encoded as `%2f`) or after `manifest `, followed by a space, an escape, or the end.
@@ -1177,10 +1172,10 @@ fn plan_edges(
                 slot
             } else {
                 let pkg_id = target as usize;
-                if res[pkg_id].tag != ResolutionTag::Npm {
+                let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                     instance_of[pkg_id] = SKIP;
                     continue;
-                }
+                };
                 let held = has_patches
                     && lockfile.patched_dependencies.contains(
                         &Semver::string::Builder::string_hash(&dedupe::label(lockfile, target)),
@@ -1191,7 +1186,7 @@ fn plan_edges(
                 instance_of[pkg_id] = instances.len() as u32;
                 instances.push(Instance {
                     pkg_id: target,
-                    current: res[pkg_id].npm().version,
+                    current: npm.version,
                     wants: Vec::new(),
                     held,
                 });
@@ -1241,7 +1236,7 @@ fn plan_edges(
     }
 
     let ids: Vec<PackageID> = instances.iter().map(|inst| inst.pkg_id).collect();
-    let msgs_before = manager.log_mut().msgs.len();
+    let msgs_before = manager.log.msgs.len();
     populate_manifest_cache::populate_manifest_cache(manager, Packages::Exact(&ids))?;
 
     let cache_ctx = manager.manifest_disk_cache_ctx();
@@ -1260,15 +1255,12 @@ fn plan_edges(
             continue;
         }
         let name = pkg_names[inst.pkg_id as usize].slice(buf);
-        let mut expired = false;
         let scope = manager.options.scope_for_package_name(name);
-        let Some(manifest) = manager.manifests.by_name_allow_expired(
-            cache_ctx,
-            scope,
-            name,
-            Some(&mut expired),
-            min_age.is_some(),
-        ) else {
+        let Some((manifest, _)) =
+            manager
+                .manifests
+                .by_name_allow_expired(cache_ctx, scope, name, min_age.is_some())
+        else {
             let entry = (Box::from(name), text(inst.current.fmt(buf)));
             if !unchecked.contains(&entry) {
                 unchecked.push(entry);
@@ -1321,7 +1313,7 @@ fn plan_edges(
             moved.push(inst.pkg_id);
         }
     }
-    index_sort::sort_vec_unstable_by(&mut unchecked, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut unchecked, |a, b| a.cmp(b));
     warn_unchecked(manager, msgs_before, &unchecked);
     print_log(manager)?;
 

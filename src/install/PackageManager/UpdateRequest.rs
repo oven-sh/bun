@@ -1,7 +1,7 @@
 use crate::lockfile::package::PackageColumns as _;
-use std::io::Write as _;
 
 use bun_ast::{Loc, Log};
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_js_parser as js_ast;
@@ -31,7 +31,6 @@ pub struct UpdateRequest {
     /// invariant; see `version_buf()`).
     pub(crate) version_buf: bun_ptr::RawSlice<u8>,
     pub(crate) package_id: PackageID,
-    pub(crate) is_aliased: bool,
     pub failed: bool,
     /// This must be cloned to handle when the AST store resets.
     /// ARENA-owned (AST `Expr.Data` store);
@@ -47,7 +46,6 @@ impl Default for UpdateRequest {
             version: dependency::Version::default(),
             version_buf: bun_ptr::RawSlice::EMPTY,
             package_id: INVALID_PACKAGE_ID,
-            is_aliased: false,
             failed: false,
             e_string: None,
         }
@@ -66,17 +64,11 @@ pub struct UpdateRequestIndex(
     >,
 );
 
-/// Park CLI-lifetime bytes in a process-lifetime static so LSan sees them as
-/// reachable. `UpdateRequest::name`/`version_buf` store raw `&'static`/
+/// Leaks `b`. `UpdateRequest::name`/`version_buf` store raw `&'static`/
 /// `RawSlice` views because they may later be repointed at lockfile buffers.
 fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
-    static ANCHOR: bun_threading::Guarded<Vec<Box<[u8]>>> = bun_threading::Guarded::new(Vec::new());
-    let ptr: *const [u8] = &raw const *b;
-    ANCHOR.lock().push(b);
-    // SAFETY: `b`'s heap allocation is owned by `ANCHOR` for the rest of the
-    // process. `Box<[u8]>` is a fat pointer; pushing it into the Vec moves
-    // only the pointer, not the heap data.
-    unsafe { &*ptr }
+    bun_core::asan::ignore_object(b.as_ptr().cast());
+    Box::leak(b)
 }
 
 impl UpdateRequest {
@@ -94,6 +86,11 @@ impl UpdateRequest {
         // outlives-holder invariant; `Default` seeds it as `EMPTY` and every
         // assignment is `RawSlice::new(&[u8])`.
         self.version_buf.slice()
+    }
+
+    #[inline]
+    pub(crate) fn is_aliased(&self) -> bool {
+        !self.name.is_empty()
     }
 
     #[inline]
@@ -119,7 +116,7 @@ impl UpdateRequest {
     }
 
     pub(crate) fn get_name(&self) -> &[u8] {
-        if self.is_aliased {
+        if self.is_aliased() {
             self.name
         } else {
             self.version.literal.slice(self.version_buf())
@@ -141,7 +138,7 @@ impl UpdateRequest {
     /// `self` needs to be a pointer! If `self` is a copy and the name returned from
     /// resolved_name is inlined, you will return a pointer to stack memory.
     pub(crate) fn get_resolved_name<'a>(&'a self, lockfile: &'a Lockfile) -> &'a [u8] {
-        if self.is_aliased {
+        if self.is_aliased() {
             self.name
         } else if let Some(name) = self.get_name_in_lockfile(lockfile) {
             name
@@ -154,7 +151,7 @@ impl UpdateRequest {
 
     pub fn parse<'a>(
         pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -164,7 +161,7 @@ impl UpdateRequest {
     }
     pub fn parse_with_error<'a>(
         mut pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -175,25 +172,15 @@ impl UpdateRequest {
         // remove
         'outer: for positional in positionals {
             let mut input: Vec<u8> = strings::trim(positional, b" \n\r\t").to_vec();
-            {
-                // Replacing "\\\\" (2 bytes) with "/" (1 byte) never grows the string, so a
-                // buffer of `input.len` bytes is always sufficient. Previously this was a
-                // fixed `[2048]u8` stack array which overflowed for longer positionals.
-                let mut temp = vec![0u8; input.len()];
-                // `strings::replace` returns the replacement count.
-                let len = strings::replace(&input, b"\\\\", b"/", &mut temp);
-                let new_len = input.len() - len;
-                let input2 = &mut temp[..new_len];
-                bun_paths::resolve_path::platform_to_posix_in_place(input2);
-                input[..new_len].copy_from_slice(input2);
-                input.truncate(new_len);
+            if cfg!(windows) || !input.starts_with(b"/") {
+                input = strings::replace_owned(&input, b"\\\\", b"/");
             }
+            bun_paths::to_portable_in_place(&mut input);
             match subcommand {
                 Subcommand::Link | Subcommand::Unlink => {
                     if !input.starts_with(b"link:") {
                         let mut buf = Vec::with_capacity(input.len() * 2 + 6);
-                        write!(&mut buf, "{0}@link:{0}", bstr::BStr::new(&input))
-                            .expect("unreachable");
+                        buf.push_fmt(format_args!("{0}@link:{0}", bstr::BStr::new(&input)));
                         input = buf;
                     }
                 }
@@ -232,7 +219,7 @@ impl UpdateRequest {
                 value,
                 None,
                 &SlicedString::init(input, value),
-                Some(&mut *log),
+                Some(log),
                 pm.as_deref_mut(),
             )
             .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
@@ -248,7 +235,7 @@ impl UpdateRequest {
                     input,
                     None,
                     &SlicedString::init(input, input),
-                    Some(&mut *log),
+                    Some(log),
                     pm.as_deref_mut(),
                 )
                 .filter(|ver| {
@@ -277,7 +264,6 @@ impl UpdateRequest {
                 ..UpdateRequest::default()
             };
             if let Some(name) = alias {
-                request.is_aliased = true;
                 request.name = anchor_cli_bytes(name.to_vec().into_boxed_slice());
                 request.name_hash = StringBuilder::string_hash(name);
             } else {
@@ -298,7 +284,7 @@ impl UpdateRequest {
 }
 
 #[cold]
-fn unrecognised_format(log: &mut Log, positional: &[u8], fatal: bool) -> crate::Error {
+fn unrecognised_format(log: &Log, positional: &[u8], fatal: bool) -> crate::Error {
     let positional = bun_core::fmt::for_terminal(bstr::BStr::new(positional));
     if fatal {
         Output::err_generic(

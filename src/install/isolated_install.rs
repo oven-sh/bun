@@ -26,6 +26,7 @@ use crate::lockfile::package::PackageColumns as _;
 use std::io::Write as _;
 use std::sync::atomic::Ordering;
 
+use crate::resolvers::folder_resolver::is_whole_file_system;
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_collections::linear_fifo::DynamicBuffer;
@@ -33,9 +34,9 @@ use bun_collections::{
     ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, LinearFifo, StringArrayHashMap,
     index_sort,
 };
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
-use bun_paths::path_options::AssumeOk as _;
-use bun_paths::{self as paths, AutoAbsPath as AbsPath, AutoRelPath};
+use bun_paths::{self as paths, Path};
 use bun_semver as semver;
 use bun_sys::{self as sys, Fd};
 use bun_wyhash::{Wyhash, Wyhash11};
@@ -333,17 +334,15 @@ pub fn store_folders(
         };
         let holder_res = &pkg_resolutions[store.ids(holder).pkg_id as usize];
         let mut entry_dir: Vec<u8> = Vec::new();
-        match holder_res.tag {
-            ResolutionTag::Root => {}
-            ResolutionTag::Workspace => {
-                entry_dir.extend_from_slice(lockfile.str(holder_res.workspace()));
+        match holder_res.kind() {
+            ResolutionKind::Root => {}
+            ResolutionKind::Workspace(workspace) => {
+                entry_dir.extend_from_slice(lockfile.str(workspace));
             }
-            _ => write!(
-                entry_dir,
+            _ => entry_dir.push_fmt(format_args!(
                 "node_modules/.bun/{}",
                 store::entry::fmt_store_path(holder, &store, lockfile),
-            )
-            .expect("formatting into a Vec is infallible"),
+            )),
         }
         folders.push(StoreFolder {
             dep_id,
@@ -572,8 +571,8 @@ fn build_store(
         let mut own_peers =
             DynamicBitSetList::init_empty(lockfile.packages.len(), peer_name_count)?;
         let mut provides = DynamicBitSetList::init_empty(lockfile.packages.len(), peer_name_count)?;
-        for pkg_idx in 0..lockfile.packages.len() {
-            let pkg_id: PackageID = u32::try_from(pkg_idx).expect("int cast");
+        let pkg_count = PackageID::try_from(lockfile.packages.len()).expect("int cast");
+        for pkg_id in 0..pkg_count {
             let deps = pkg_dependency_slices[pkg_id as usize];
             for dep_id in deps.begin()..deps.end() {
                 let dep = &dependencies[dep_id as usize];
@@ -604,8 +603,7 @@ fn build_store(
         let mut changed = true;
         while changed {
             changed = false;
-            for pkg_idx in 0..lockfile.packages.len() {
-                let pkg_id: PackageID = u32::try_from(pkg_idx).expect("int cast");
+            for pkg_id in 0..pkg_count {
                 let deps = pkg_dependency_slices[pkg_id as usize];
 
                 scratch.copy_from(&own_peers.at(pkg_id));
@@ -1330,12 +1328,10 @@ fn build_store(
                 hasher.update(pkg_name.slice(string_buf));
                 let pkg_res = &pkg_resolutions[peer_ids.pkg_id as usize];
                 res_fmt_buf.clear();
-                write!(
-                    &mut res_fmt_buf,
+                res_fmt_buf.push_fmt(format_args!(
                     "{}",
                     pkg_res.fmt(string_buf, bun_fmt::PathSep::Posix)
-                )
-                .expect("Vec<u8> write is infallible");
+                ));
                 hasher.update(&res_fmt_buf);
             }
             break 'peer_hash store::entry::PeerHash::from(hasher.final_());
@@ -1444,32 +1440,30 @@ pub(crate) fn move_node_modules_aside(
     keep_links: bool,
     log_level: LogLevel,
 ) -> Option<OldModules> {
-    let mut old_modules = AutoRelPath::from(b"node_modules").assume_ok();
+    let mut old_modules = Path::from(b"node_modules");
     let rand = fast_random();
-    old_modules
-        .append_fmt(format_args!(
-            "{}{}",
-            OldModules::PREFIX,
-            bun_fmt::hex_lower(bun_core::bytes_of(&rand))
-        ))
-        .assume_ok();
-    if sys::mkdirat(Fd::cwd(), old_modules.slice_z(), 0o755).is_err() {
+    old_modules.push_fmt(format_args!(
+        "{}{}",
+        OldModules::PREFIX,
+        bun_fmt::hex_lower(bun_core::bytes_of(&rand))
+    ));
+    if sys::mkdirat(Fd::cwd(), &old_modules, 0o755).is_err() {
         return None;
     }
     let old_modules_name = old_modules.basename().to_vec();
     let mut not_cleared: Vec<Box<[u8]>> = Vec::new();
     // Nothing is moved out of a `node_modules` that is a symlink. See `LinkedNodeModules`.
     // Returns `None` if `node_modules` does not exist.
-    let mut is_linked = |node_modules: &mut AutoRelPath| {
-        let is_linked = LinkedNodeModules::is_at(node_modules.slice_z())?;
-        if is_linked && holds_a_tree(node_modules.slice(), &old_modules_name) {
-            not_cleared.push(node_modules.slice().into());
+    let mut is_linked = |node_modules: &bun_core::ZStr| {
+        let is_linked = LinkedNodeModules::is_at(node_modules)?;
+        if is_linked && holds_a_tree(node_modules, &old_modules_name) {
+            not_cleared.push(node_modules.as_bytes().into());
         }
         Some(is_linked)
     };
 
-    let mut node_modules = AutoRelPath::from(b"node_modules").assume_ok();
-    if is_linked(&mut node_modules) == Some(false) {
+    let mut node_modules = Path::from(b"node_modules");
+    if is_linked(&node_modules) == Some(false) {
         move_entries_aside(&mut node_modules, &mut old_modules, keep_links, log_level);
     }
 
@@ -1478,31 +1472,26 @@ pub(crate) fn move_node_modules_aside(
         if lockfile.is_member_path_outside(workspace_path) {
             continue;
         }
-        let mut workspace_node_modules = AutoRelPath::from(workspace_path).assume_ok();
-        workspace_node_modules.append(b"node_modules").assume_ok();
-        if is_linked(&mut workspace_node_modules) != Some(false) {
+        let mut workspace_node_modules = Path::from_parts(&[workspace_path, b"node_modules"]);
+        if is_linked(&workspace_node_modules) != Some(false) {
             continue;
         }
 
         // Don't use the folder's name, because `apps/web` and `packages/web` would collide.
-        let old_modules_len = old_modules.len();
-        old_modules
-            .append_fmt(format_args!(".old_{i}_modules"))
-            .assume_ok();
+        let mut old_workspace_modules = old_modules.save();
+        old_workspace_modules.push_fmt(format_args!(".old_{i}_modules"));
 
         move_entries_aside(
             &mut workspace_node_modules,
-            &mut old_modules,
+            &mut old_workspace_modules,
             false,
             log_level,
         );
-        let _ = sys::rmdir(workspace_node_modules.slice_z());
-
-        old_modules.set_length(old_modules_len);
+        let _ = sys::rmdir(&workspace_node_modules);
     }
     LinkedNodeModules::warn_not_cleared(log_level, &not_cleared);
 
-    if sys::rmdir(old_modules.slice_z()).is_ok() {
+    if sys::rmdir(&old_modules).is_ok() {
         // nothing was there
         return None;
     }
@@ -1543,51 +1532,37 @@ fn holds_a_tree(node_modules: &[u8], old_modules_name: &[u8]) -> bool {
 
 /// Creates `to` and moves every entry that a linker created from `from` into it. `to` may be a
 /// directory inside `from`.
-fn move_entries_aside(
-    from: &mut AutoRelPath,
-    to: &mut AutoRelPath,
-    keep_links: bool,
-    log_level: LogLevel,
-) {
-    let Ok(dir) = sys::Dir::open(from.slice()) else {
+fn move_entries_aside(from: &mut Path, to: &mut Path, keep_links: bool, log_level: LogLevel) {
+    let Ok(dir) = sys::Dir::open(from) else {
         return;
     };
-    let _ = sys::mkdirat(Fd::cwd(), to.slice_z(), 0o755);
+    let _ = sys::mkdirat(Fd::cwd(), to, 0o755);
     let mut iter = sys::iterate_dir(dir.fd());
     while let Ok(Some(entry)) = iter.next() {
         let name = entry.name.slice_u8();
         if !is_a_linkers(name) || name == to.basename() {
             continue;
         }
-        if keep_links && entry.kind == sys::EntryKind::SymLink {
+        if keep_links && entry.kind() == sys::EntryKind::SymLink {
             continue;
         }
 
-        let (from_len, to_len) = (from.len(), to.len());
-        let moved = if from.try_append(name).is_err() || to.try_append(name).is_err() {
-            Err(sys::Error::from_code(
-                sys::E::ENAMETOOLONG,
-                sys::Tag::rename,
-            ))
-        } else if entry.kind == sys::EntryKind::Directory && name[0] == b'@' {
-            move_entries_aside(from, to, keep_links, log_level);
-            let _ = sys::rmdir(from.slice_z());
-            Ok(())
-        } else {
-            move_or_delete(from.slice_z(), to.slice_z())
-        };
-        if let Err(err) = moved
+        let mut from = from.push_scoped(name);
+        let mut to = to.push_scoped(name);
+        let is_scope = entry.kind() == sys::EntryKind::Directory && name[0] == b'@';
+        // A scope that is too long to open falls through, so that the failure is reported.
+        if is_scope && from.len() < paths::MAX_PATH_BYTES {
+            move_entries_aside(&mut from, &mut to, keep_links, log_level);
+            let _ = sys::rmdir(&from);
+        } else if let Err(err) = move_or_delete(&from, &to)
             && log_level != LogLevel::Silent
         {
             bun_core::warn!(
                 "{}: failed to remove {} (installed by another linker)",
                 BStr::new(err.name()),
-                BStr::new(from.slice()),
+                BStr::new(from.as_bytes()),
             );
         }
-
-        from.set_length(from_len);
-        to.set_length(to_len);
     }
 }
 
@@ -1648,16 +1623,16 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
     for &node_id in store.entries.items_node_id() {
         let pkg_id = node_pkg_ids[node_id.get() as usize];
         let pkg_res = &pkg_resolutions[pkg_id as usize];
-        if pkg_res.tag != ResolutionTag::Symlink {
+        let ResolutionKind::Symlink(symlink) = pkg_res.kind() else {
             continue;
-        }
-        let target = pkg_res.symlink().slice(string_buf);
+        };
+        let target = symlink.slice(string_buf);
         let name = BStr::new(pkg_names[pkg_id as usize].slice(string_buf));
         let base_len = if !crate::dependency::is_link_path(target) {
             crate::package_manager_real::directories::global_link_dir_path(manager).len() + 1
         } else if !lockfile.is_trusted_folder_package(pkg_id) {
             Output::err_generic(
-                "refusing to link dependency <b>{}<r> to \"{}\": {}",
+                bun_core::pretty_str!(stderr, "refusing to link dependency <b>{}<r> to \"{}\": {}"),
                 (
                     name,
                     bun_core::fmt::escape_control_chars(target),
@@ -1674,7 +1649,7 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
         if base_len + target.len() >= bun_paths::MAX_PATH_BYTES {
             Output::err(
                 "ENAMETOOLONG",
-                "link path for package <b>{}<r> is too long",
+                bun_core::pretty_str!(stderr, "link path for package <b>{}<r> is too long"),
                 (name,),
             );
             Output::flush();
@@ -1713,7 +1688,9 @@ pub(crate) fn install_isolated_packages(
         manager.warn_incorrect_peers(&peers_served_in(&store, &*lockfile, Some(&linked)));
     }
 
-    let global_store_path: Option<Vec<u8>> = if manager.options.enable.global_virtual_store() {
+    let has_global_store = manager.options.enable.global_virtual_store()
+        && package_manager::node_can_import_from(&manager.get_cache_directory().path);
+    let global_store_path: Option<Path> = if has_global_store {
         'global_store_path: {
             let store::entry::EntryColumnsMut {
                 entry_hash: entry_hashes,
@@ -1884,14 +1861,11 @@ pub(crate) fn install_isolated_packages(
                 let mut work: Vec<WorkFrame> = Vec::new();
 
                 let mut index_counter: u32 = 0;
-                for root in 0..n as usize {
-                    if tarjan_index[root] != u32::MAX {
+                for root in 0..n {
+                    if tarjan_index[root as usize] != u32::MAX {
                         continue;
                     }
-                    work.push(WorkFrame {
-                        v: u32::try_from(root).expect("int cast"),
-                        child: 0,
-                    });
+                    work.push(WorkFrame { v: root, child: 0 });
                     while !work.is_empty() {
                         let frame_idx = work.len() - 1;
                         let v = work[frame_idx].v;
@@ -1905,17 +1879,15 @@ pub(crate) fn install_isolated_packages(
                         let deps = entry_dependencies[v as usize].slice();
                         let mut recursed = false;
                         while (work[frame_idx].child as usize) < deps.len() {
-                            let w = deps[work[frame_idx].child as usize].entry_id.get() as usize;
-                            if tarjan_index[w] == u32::MAX {
+                            let w = deps[work[frame_idx].child as usize].entry_id.get();
+                            if tarjan_index[w as usize] == u32::MAX {
                                 work[frame_idx].child += 1;
-                                work.push(WorkFrame {
-                                    v: u32::try_from(w).expect("int cast"),
-                                    child: 0,
-                                });
+                                work.push(WorkFrame { v: w, child: 0 });
                                 recursed = true;
                                 break;
-                            } else if on_stack[w] {
-                                lowlink[v as usize] = lowlink[v as usize].min(tarjan_index[w]);
+                            } else if on_stack[w as usize] {
+                                lowlink[v as usize] =
+                                    lowlink[v as usize].min(tarjan_index[w as usize]);
                             }
                             work[frame_idx].child += 1;
                         }
@@ -2010,24 +1982,16 @@ pub(crate) fn install_isolated_packages(
 
             // <cache_dir>/links — created lazily by the first task that misses.
             let cache_dir_path = &manager.get_cache_directory().path;
-            // Own a Vec<u8> with a trailing NUL so it can be re-borrowed as
-            // a `&ZStr` for `Installer.global_store_path` below.
-            let joined = paths::resolve_path::join_abs_string::<paths::platform::Auto>(
-                cache_dir_path,
-                &[b"links"],
-            );
-            let mut owned = joined.to_vec();
-            owned.push(0);
-            break 'global_store_path Some(owned);
+            break 'global_store_path Some(Path::resolve(&[cache_dir_path, b"links"]));
         }
     } else {
         None
     };
 
     let linked = {
-        let mut node_modules = AbsPath::init_top_level_dir();
-        node_modules.append(b"node_modules").assume_ok();
-        LinkedNodeModules::at(node_modules.slice_z())
+        let mut node_modules = Path::from_top_level_dir();
+        node_modules.push(b"node_modules");
+        LinkedNodeModules::at(&node_modules)
     };
 
     // setup node_modules/.bun
@@ -2118,10 +2082,8 @@ pub(crate) fn install_isolated_packages(
         let entry_nested_folder = entries.items_nested_folder();
 
         // The columns sliced here are never mutated through `installer.lockfile`.
-        let lockfile_ptr: *mut Lockfile = lockfile;
-        let lockfile_ref = bun_ptr::BackRef::<Lockfile>::from(
-            core::ptr::NonNull::new(lockfile_ptr).expect("lockfile BACKREF non-null"),
-        );
+        let lockfile_ptr = core::ptr::NonNull::from(lockfile);
+        let lockfile_ref = bun_ptr::BackRef::<Lockfile>::from(lockfile_ptr);
         let lockfile_ro: &Lockfile = lockfile_ref.get();
         let string_buf = &lockfile_ro.buffers.string_bytes[..];
 
@@ -2134,9 +2096,10 @@ pub(crate) fn install_isolated_packages(
 
         let tasks_in_flight = bun_threading::WaitGroup::init();
 
-        let tasks: Box<[installer::Task]> = (0..store.entries.len())
+        let entry_count = u32::try_from(store.entries.len()).expect("int cast");
+        let tasks: Box<[installer::Task]> = (0..entry_count)
             .map(|i| installer::Task {
-                entry_id: store::entry::Id::from(u32::try_from(i).expect("int cast")),
+                entry_id: store::entry::Id::from(i),
                 // Patched below once `installer` has an address. It's never dereferenced before
                 // that.
                 installer: bun_ptr::BackRef::from(core::ptr::NonNull::dangling()),
@@ -2154,12 +2117,12 @@ pub(crate) fn install_isolated_packages(
             })
             .collect();
 
-        let installed = DynamicBitSet::init_empty(lockfile.packages.len())?;
+        let installed = DynamicBitSet::init_empty(pkgs.len())?;
         let trusted_dependencies_from_update_requests =
             manager.find_trusted_dependencies_from_update_requests();
         let manager_ptr: *mut PackageManager = manager;
         let mut installer = store::Installer {
-            lockfile: lockfile_ptr,
+            lockfile: lockfile_ptr.as_ptr(),
             manager: manager_ptr,
             installed,
             store: &store,
@@ -2174,9 +2137,7 @@ pub(crate) fn install_isolated_packages(
             is_new_bun_modules,
             linked,
             staging_lock: Default::default(),
-            global_store_path: global_store_path
-                .as_deref()
-                .map(bun_core::ZStr::from_slice_with_nul),
+            global_store_path: global_store_path.as_deref(),
             global_store_tmp_suffix: fast_random(),
             summary: crate::package_install::Summary {
                 old_modules,
@@ -2232,26 +2193,23 @@ pub(crate) fn install_isolated_packages(
         }
 
         // add the pending task count upfront
-        installer
-            .manager()
-            .increment_pending_tasks(u32::try_from(store.entries.len()).expect("int cast"));
+        installer.manager().increment_pending_tasks(entry_count);
         // `link:` entries go first, because `Installer::start_link_task` must run before the tasks
         // of their dependents start.
-        let is_link = |&entry: &usize| {
-            let pkg_id = node_pkg_ids[entry_node_ids[entry].get() as usize];
+        let is_link = |&entry: &u32| {
+            let pkg_id = node_pkg_ids[entry_node_ids[entry as usize].get() as usize];
             pkg_resolutions[pkg_id as usize].tag == ResolutionTag::Symlink
         };
-        let links = (0..store.entries.len()).filter(is_link);
-        let others = (0..store.entries.len()).filter(|entry| !is_link(entry));
+        let links = (0..entry_count).filter(is_link);
+        let others = (0..entry_count).filter(|entry| !is_link(entry));
         let mut folder_name_buf = bun_paths::path_buffer_pool::get();
-        for _entry_id in links.chain(others) {
-            let entry_id = store::entry::Id::from(u32::try_from(_entry_id).expect("int cast"));
+        for entry_id in links.chain(others).map(store::entry::Id::from) {
             let store::Ids { dep_id, pkg_id } = store.ids(entry_id);
             let pkg_name = pkg_names[pkg_id as usize];
             let pkg_res: Resolution = pkg_resolutions[pkg_id as usize];
 
-            match pkg_res.tag {
-                ResolutionTag::Root => {
+            match pkg_res.kind() {
+                ResolutionKind::Root => {
                     if dep_id == invalid_dependency_id {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
                         installer.start_task(entry_id);
@@ -2261,15 +2219,14 @@ pub(crate) fn install_isolated_packages(
                     // copied the project into the store, so that copy is deleted.
                     if !is_new_bun_modules {
                         use bun_sys::FdExt as _;
-                        let mut old_copy: AbsPath = AbsPath::init_top_level_dir();
                         let _ = installer
-                            .append_local_store_entry_path(&mut old_copy, entry_id)
-                            .and_then(|()| Fd::cwd().delete_tree(old_copy.slice()));
+                            .abs_local_store_entry_path(entry_id)
+                            .and_then(|old_copy| Fd::cwd().delete_tree(&old_copy));
                     }
                     installer.set_step(entry_id, Step::Done);
                     installer.on_task_complete(entry_id, CompleteState::Skipped);
                 }
-                ResolutionTag::Workspace => {
+                ResolutionKind::Workspace(_) => {
                     // if injected=true this might be false
                     if !seen_workspace_ids.get_or_put(pkg_id)?.found_existing {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
@@ -2279,28 +2236,32 @@ pub(crate) fn install_isolated_packages(
                     installer.set_step(entry_id, Step::Done);
                     installer.on_task_complete(entry_id, CompleteState::Skipped);
                 }
-                ResolutionTag::Symlink => {
+                ResolutionKind::Symlink(_) => {
                     // Same target check as the hoisted linker's `install_from_link`.
-                    let mut link_target = bun_paths::AutoAbsPath::init_top_level_dir();
                     match installer
-                        .append_store_path(&mut link_target, entry_id)
-                        .and_then(|()| expect_directory(link_target.slice_z()))
+                        .abs_store_path(entry_id)
+                        .and_then(|target| expect_directory(&target).map(|()| target))
                     {
-                        Ok(()) => installer.start_link_task(entry_id, link_target.slice_z()),
+                        Ok(target) => installer.start_link_task(entry_id, &target),
                         Err(err) => installer.on_task_fail(entry_id, &TaskError::LinkPackage(err)),
                     }
                 }
-                ResolutionTag::Folder => {
+                ResolutionKind::Folder(folder) => {
                     // linked by the packages containing it (`Installer::symlink_dependencies`)
                     let nested = entry_nested_folder[entry_id.get() as usize];
-                    let folder = pkg_res.folder().slice(string_buf);
-                    // The resolver rejects these, so only an edited or old lockfile gets here.
-                    let refused = crate::bin::bin_target_escapes_package_dir(folder)
-                        && (nested || !lockfile_ro.is_trusted_folder_package(pkg_id));
+                    let folder = folder.slice(string_buf);
+                    // The resolver rejects most of these, so they come from an edited or old lockfile.
+                    let refused = match nested || !lockfile_ro.is_trusted_folder_package(pkg_id) {
+                        true => crate::bin::bin_target_escapes_package_dir(folder),
+                        false => is_whole_file_system(folder),
+                    };
                     if nested || refused {
                         let state = if refused {
                             Output::err_generic(
-                                "refusing to install dependency <b>{}<r> with unsafe folder path \"{}\"",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "refusing to install dependency <b>{}<r> with unsafe folder path \"{}\""
+                                ),
                                 (
                                     BStr::new(pkg_name.slice(string_buf)),
                                     bun_core::fmt::escape_control_chars(folder),
@@ -2321,12 +2282,10 @@ pub(crate) fn install_isolated_packages(
 
                     // folders are always hardlinked to keep them up-to-date
                     if !is_new_bun_modules && !installer.manager().options.enable.force_install() {
-                        let mut store_path: AbsPath = AbsPath::init_top_level_dir();
-                        if installer
-                            .append_real_store_path(&mut store_path, entry_id, Which::Final)
-                            .is_ok()
+                        if let Ok(store_path) =
+                            installer.abs_real_store_path(entry_id, Which::Final)
                             && let (Ok(src), Ok(dest)) =
-                                (sys::Dir::open(folder), sys::Dir::open(store_path.slice()))
+                                (sys::Dir::open(folder), sys::Dir::open(&store_path))
                             && crate::package_install::is_linked_folder(&src, &dest)
                         {
                             installer.start_relink_task(entry_id);
@@ -2336,11 +2295,11 @@ pub(crate) fn install_isolated_packages(
                     installer.start_task(entry_id);
                 }
 
-                ResolutionTag::Npm
-                | ResolutionTag::Git
-                | ResolutionTag::Github
-                | ResolutionTag::LocalTarball
-                | ResolutionTag::RemoteTarball => {
+                ResolutionKind::Npm(_)
+                | ResolutionKind::Git(_)
+                | ResolutionKind::Github(_)
+                | ResolutionKind::LocalTarball(_)
+                | ResolutionKind::RemoteTarball(_) => {
                     let patch_info = match installer.package_patch_info(pkg_id) {
                         Ok(patch_info) => patch_info,
                         Err(err) => {
@@ -2359,45 +2318,39 @@ pub(crate) fn install_isolated_packages(
                         || (is_new_bun_modules && !uses_global_store)
                         || matches!(patch_info, PatchInfo::Remove)
                         || 'needs_install: {
-                            let mut store_path: AbsPath = AbsPath::init_top_level_dir();
                             if uses_global_store {
                                 // Global entries are built under a per-process
                                 // staging path and renamed into place as the
                                 // final step, so the directory existing at its
                                 // final path is the completeness signal.
                                 break 'needs_install !installer
-                                    .append_global_store_entry_path(&mut store_path, entry_id, Which::Final)
-                                    .and_then(|()| sys::directory_exists_at(Fd::cwd(), store_path.slice_z()))
+                                    .global_store_entry_path(entry_id, Which::Final)
+                                    .and_then(|entry| sys::directory_exists_at(Fd::cwd(), &entry))
                                     .unwrap_or(false);
                             }
                             // Likewise, the package directory appears here only once fully linked.
-                            if installer.append_local_store_entry_path(&mut store_path, entry_id).is_err() {
+                            let Ok(mut store_path) = installer.abs_local_store_entry_path(entry_id) else {
                                 break 'needs_install true;
-                            }
+                            };
                             let local_entry_len = store_path.len();
-                            if store_path.try_append(b"node_modules").is_err()
-                                || store_path.try_append(pkg_name.slice(string_buf)).is_err()
-                            {
-                                break 'needs_install true;
-                            }
-                            let package_len = store_path.len();
+                            store_path.push(b"node_modules");
+                            store_path.push(pkg_name.slice(string_buf));
                             let mut hash_buf: install::BuntagHashBuf = Default::default();
                             let marker = installer::installed_marker(pkg_res.tag, &patch_info, &mut hash_buf);
                             // `exists` follows the link of an entry that left the global store.
-                            if store_path.try_append(marker).is_err() || !sys::exists_z(store_path.slice_z()) {
+                            if !sys::exists_z(&store_path.push_scoped(marker)) {
                                 break 'needs_install true;
                             }
                             // Like the hoisted linker, replace a tarball copy that holds other bytes than bun.lock pins.
                             if matches!(pkg_res.tag, ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball) {
-                                store_path.set_length(package_len);
-                                let is_current = store_path.try_append(crate::package_install::BUN_TAG).is_ok()
-                                    && sys::File::read_from(Fd::cwd(), store_path.slice()).is_ok_and(|tag| {
-                                        crate::package_install::tarball_tag_matches(
-                                            &tag,
-                                            &pkgs.items_meta()[pkg_id as usize].integrity,
-                                            installer.manager().skips_verify(pkg_res.tag),
-                                        )
-                                    });
+                                let tag_path = store_path.push_scoped(crate::package_install::BUN_TAG);
+                                let is_current = sys::File::read_from(Fd::cwd(), &tag_path).is_ok_and(|tag| {
+                                    crate::package_install::tarball_tag_matches(
+                                        &tag,
+                                        &pkgs.items_meta()[pkg_id as usize].integrity,
+                                        installer.manager().skips_verify(pkg_res.tag),
+                                    )
+                                });
                                 if !is_current {
                                     break 'needs_install true;
                                 }
@@ -2405,19 +2358,19 @@ pub(crate) fn install_isolated_packages(
                             if cfg!(windows) {
                                 // The `..` check below does not work on Windows, which removes `..`
                                 // from a path before it follows links.
-                                store_path.set_length(local_entry_len);
-                                break 'needs_install installer::is_link(store_path.slice_z()) == Some(true);
+                                store_path.truncate(local_entry_len);
+                                break 'needs_install installer::occupant(&store_path)
+                                    == installer::Occupant::Link;
                             }
                             // `..` goes up from a symlink's target. If part of this path is a link
                             // out of the store, going back up does not reach `node_modules/.bun`.
-                            store_path.set_length(package_len);
                             let up: &[u8] = if bun_core::strings::contains_char(pkg_name.slice(string_buf), b'/') {
                                 b"../../../.."
                             } else {
                                 b"../../.."
                             };
-                            store_path.try_append(up).is_err()
-                                || !sys::stat(store_path.slice_z()).is_ok_and(|st| Some((st.st_dev, st.st_ino)) == store_inode)
+                            store_path.push(up);
+                            !sys::stat(&store_path).is_ok_and(|st| Some((st.st_dev, st.st_ino)) == store_inode)
                         };
 
                     if !needs_install {
@@ -2597,4 +2550,4 @@ pub(crate) fn install_isolated_packages(
 // ───────────────────────────────────────────────────────────────────────────
 
 use crate::dependency::VersionTag;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};

@@ -67,11 +67,11 @@ impl Mutex {
 
     /// Debug-only check that the calling thread already holds this mutex.
     /// Intended for `debug_assert!`-ing a "caller must hold the lock" contract
-    /// (e.g. the resolver's `entries_mutex`). In release builds the locking-thread
+    /// (e.g. the resolver's `entries`). In release builds the locking-thread
     /// id is not tracked, so this just returns `true` to make the assert a
     /// no-op there.
     #[inline]
-    pub fn is_held_by_current_thread(&self) -> bool {
+    pub(crate) fn is_held_by_current_thread(&self) -> bool {
         #[cfg(debug_assertions)]
         {
             self.impl_.locking_thread.load(Ordering::Relaxed) == current_thread_id()
@@ -288,6 +288,15 @@ impl DarwinImpl {
 }
 
 #[cfg(not(any(windows, target_vendor = "apple")))]
+static SPINS: AtomicU32 = AtomicU32::new(0);
+
+/// For a process whose threads are all busy, and hold their locks for less time than a sleep and a wake-up take.
+pub fn spin_before_sleeping() {
+    #[cfg(not(any(windows, target_vendor = "apple")))]
+    SPINS.store(100, Ordering::Relaxed);
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
 #[derive(Default)]
 pub struct FutexImpl {
     state: AtomicU32,
@@ -342,6 +351,13 @@ impl FutexImpl {
 
     #[cold]
     fn lock_slow(&self) {
+        for _ in 0..SPINS.load(Ordering::Relaxed) {
+            if self.state.load(Ordering::Relaxed) == Self::UNLOCKED && self.try_lock() {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+
         // Avoid doing an atomic swap below if we already know the state is contended.
         // An atomic swap unconditionally stores which marks the cache-line as modified unnecessarily.
         if self.state.load(Ordering::Relaxed) == Self::CONTENDED {

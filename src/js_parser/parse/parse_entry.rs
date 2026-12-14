@@ -1,5 +1,6 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
+use bun_sort::SharedSort;
 
 use crate::Error;
 use crate::Macro::{MacroContext, MacroRemap};
@@ -21,11 +22,12 @@ use crate::parser::{
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::{B, E, Expr, G, S, Stmt};
 
-// Named instantiations of `P<'_, TS, SCAN>`.
-pub type JavaScriptParser<'a> = P<'a, false, false>;
-pub type TSXParser<'a> = P<'a, true, false>;
+// Named instantiations of `P<'_, TS>`.
+pub type JavaScriptParser<'a, 'log> = P<'a, 'log, false>;
+pub type TSXParser<'a, 'log> = P<'a, 'log, true>;
 
 // In AST crates, ListManaged(T) backed by the arena → bumpalo Vec.
 type BumpVec<'bump, T> = bun_alloc::ArenaVec<'bump, T>;
@@ -33,7 +35,7 @@ type BumpVec<'bump, T> = bun_alloc::ArenaVec<'bump, T>;
 /// What `Parser::parse_only` parsed.
 pub struct ParsedOnly<'p, 'a> {
     pub stmts: &'p [js_ast::Stmt],
-    p: &'p P<'a, false, false>,
+    p: &'p P<'a, 'p, false>,
 }
 
 impl<'a> ParsedOnly<'_, 'a> {
@@ -103,19 +105,14 @@ pub fn parse_only_text<R>(
     options.jsc_builtin_syntax = jsc_builtin_syntax;
     options.suppress_warnings_about_weird_code = true;
     let define = Define::default();
-    let mut log = bun_ast::Log::init();
-    let parser = Parser::init(options, &mut log, &source, &define, &arena).ok()?;
+    let log = bun_ast::Log::init();
+    let parser = Parser::init(options, &log, &source, &define, &arena).ok()?;
     parser.parse_only(f).ok()
 }
 
-pub struct Parser<'a> {
+pub struct Parser<'a, 'log> {
     pub(crate) options: Options<'a>,
-    pub(crate) lexer: js_lexer::Lexer<'a>,
-    /// Raw pointer alias of `lexer.log`. Rust
-    /// cannot hold two live `&'a mut Log`, so both the parser- and lexer-side
-    /// handles are `NonNull` and dereferenced at use sites (see `log_mut` /
-    /// `Lexer::log()`). The pointee outlives `'a` (see `init`).
-    pub(crate) log: core::ptr::NonNull<bun_ast::Log>,
+    pub(crate) lexer: js_lexer::Lexer<'a, 'log>,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) define: &'a Define,
     pub(crate) bump: &'a Arena,
@@ -158,7 +155,7 @@ pub struct Options<'a> {
     pub transform_only: bool,
 
     /// `None` leaves `import.meta.glob()` calls untouched.
-    pub import_meta_glob: Option<crate::ImportMetaGlobHost>,
+    pub import_meta_glob: Option<crate::ImportMetaGlobHost<'a>>,
 
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
@@ -192,7 +189,7 @@ impl<'a> Options<'a> {
     /// the struct-literal below has no `..Default::default()` tail. Callers
     /// take this snapshot *before* moving `opts` into `parse()`.
     ///
-    /// Intentionally NOT carried over (lazy-export / `into_lazy_export_ast` does
+    /// Intentionally NOT carried over (lazy-export / `lazy_export_ast` does
     /// not consult them):
     /// - `macro_context`, `macro_remap` — macro evaluation runs only on the full
     ///   parse path.
@@ -222,8 +219,7 @@ impl<'a> Options<'a> {
                 auto_import_jsx: f.auto_import_jsx,
                 allow_runtime: f.allow_runtime,
                 inlining: f.inlining,
-                inject_jest_globals: f.inject_jest_globals,
-                is_test_entry_point: f.is_test_entry_point,
+                test_role: f.test_role,
                 vitest_globals: f.vitest_globals,
                 own_test_globals: f.own_test_globals,
                 no_macros: f.no_macros,
@@ -240,6 +236,8 @@ impl<'a> Options<'a> {
                 replace_exports: Default::default(),
                 dont_bundle_twice: f.dont_bundle_twice,
                 code_coverage: f.code_coverage,
+                lists_loads: f.lists_loads,
+                defers_requires: f.defers_requires,
                 unwrap_commonjs_packages: f.unwrap_commonjs_packages,
                 commonjs_at_runtime: f.commonjs_at_runtime,
                 unwrap_commonjs_to_esm: f.unwrap_commonjs_to_esm,
@@ -383,19 +381,16 @@ pub struct ParsedForCache {
 }
 
 // ── live `Parser::init` ───────────────────────────────────────────────────
-// The two aliasing `Log` handles (parser + lexer) are modeled as
-// `NonNull<Log>` on both sides — neither stores a long-lived `&mut`, so no
-// Stacked-Borrows tag is invalidated when accesses interleave.
-impl<'a> Parser<'a> {
+impl<'a, 'log> Parser<'a, 'log> {
     pub fn init(
         options: Options<'a>,
-        log: &mut bun_ast::Log,
+        log: &'log bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
         bump: &'a Arena,
-    ) -> Result<Parser<'a>, Error> {
+    ) -> Result<Parser<'a, 'log>, Error> {
         source.check_parseable_len(log, "File")?;
-        let orig_error_count = log.errors;
+        let orig_error_count = log.errors.get();
         let mut lexer = js_lexer::Lexer::init_without_reading(log, source, bump);
         // Must be set before the priming `next()` so leading comments are seen.
         lexer.track_comments = options.features.minify_identifiers;
@@ -403,16 +398,12 @@ impl<'a> Parser<'a> {
         lexer.jsc_builtin_syntax = options.jsc_builtin_syntax;
         lexer.step();
         lexer.next()?;
-        // Copy the lexer's `NonNull<Log>` so both handles share one provenance
-        // chain (the `&'a mut Log` was consumed by `Lexer::init`).
-        let log_ptr = lexer.log;
         Ok(Parser {
             options,
             bump,
             lexer,
             define,
             source,
-            log: log_ptr,
             orig_error_count,
         })
     }
@@ -424,7 +415,7 @@ impl<'a> Parser<'a> {
 // append_part, to_ast, …}` (gated in P.rs); the full ported body is preserved
 // per-method-gated in the impl block below and replaces this stub once that
 // surface lands.
-impl<'a> Parser<'a> {
+impl<'a, 'log> Parser<'a, 'log> {
     pub fn parse(self) -> Result<crate::Result<'a>, Error> {
         self.parse_with_cache(None)
     }
@@ -461,7 +452,6 @@ impl<'a> Parser<'a> {
     pub fn parse_only<R>(self, f: impl FnOnce(&ParsedOnly<'_, 'a>) -> R) -> Result<R, Error> {
         let p = &mut JavaScriptParser::init(
             self.bump,
-            self.log,
             self.source,
             self.define,
             self.lexer,
@@ -471,7 +461,7 @@ impl<'a> Parser<'a> {
         if p.lexer.token == js_lexer::T::THashbang {
             p.lexer.next()?;
         }
-        if p.log().errors > self.orig_error_count {
+        if p.log().errors.get() > self.orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
         let mut opts = ParseStatementOptions {
@@ -481,7 +471,7 @@ impl<'a> Parser<'a> {
         };
         let stmts = p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
         // What the parser only logs is still an error: the statements are its best guess.
-        if p.log().errors > self.orig_error_count {
+        if p.log().errors.get() > self.orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
         Ok(f(&ParsedOnly {
@@ -507,14 +497,16 @@ impl<'a> Parser<'a> {
         self,
         scan_pass: &mut ScanPassResult<'a>,
     ) -> Result<(), Error> {
-        let p = &mut P::<TS, true>::init(
+        let p = &mut P::<TS>::init(
             self.bump,
-            self.log,
             self.source,
             self.define,
             self.lexer,
             self.options,
         );
+        p.scan_only = true;
+        p.fn_or_arrow_data_parse.allow_await = crate::AwaitOrYield::AllowExpr;
+        p.fn_or_arrow_data_parse.is_top_level = true;
 
         // `p` holds the result's containers while it scans.
         p.import_records =
@@ -533,7 +525,7 @@ impl<'a> Parser<'a> {
     }
 
     #[cold]
-    fn scan_imports_with<const TS: bool>(p: &mut P<'a, TS, true>) -> Result<(), Error> {
+    fn scan_imports_with<const TS: bool>(p: &mut P<'a, '_, TS>) -> Result<(), Error> {
         // The problem with our scan pass approach is type-only imports.
         // We don't have accurate symbol counts.
         // So we don't have a good way to distinguish between a type-only import and not.
@@ -641,21 +633,16 @@ impl<'a> Parser<'a> {
 
         Ok(())
     }
+}
 
-    pub(crate) fn into_lazy_export_ast(
-        self,
+impl<'a> JavaScriptParser<'a, '_> {
+    pub(crate) fn lazy_export_ast(
+        &mut self,
         expr: Expr,
         runtime_api_call: &'static [u8],
         symbols: js_ast::symbol::List<'a>,
     ) -> Result<crate::Result<'a>, Error> {
-        let p = &mut JavaScriptParser::init(
-            self.bump,
-            self.log,
-            self.source,
-            self.define,
-            self.lexer,
-            self.options,
-        );
+        let p = self;
 
         // Instead of doing "should_fold_typescript_constant_expressions or features.minify_syntax"
         // Let's enable this flag file-wide
@@ -709,7 +696,7 @@ impl<'a> Parser<'a> {
 
         let exports_kind: js_ast::ExportsKind = 'brk: {
             if matches!(expr.data, js_ast::ExprData::EUndefined(_)) {
-                let ext = self.source.path.name().ext;
+                let ext = p.source.path.name().ext;
                 if ext == b".cjs" {
                     break 'brk js_ast::ExportsKind::Cjs;
                 }
@@ -779,7 +766,7 @@ enum DateTimeLowerContainer {
 /// shaking may drop unused exports. Iterative: deep dotted TOML headers nest
 /// objects far beyond safe recursion depth.
 fn lower_date_time_literals<'a>(
-    p: &mut JavaScriptParser<'a>,
+    p: &mut JavaScriptParser<'a, '_>,
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
 ) -> Result<(), Error> {
@@ -805,13 +792,13 @@ fn lower_date_time_literals<'a>(
 }
 
 fn lower_one_date_time_literal<'a>(
-    p: &mut JavaScriptParser<'a>,
+    p: &mut JavaScriptParser<'a, '_>,
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
     work: &mut Vec<DateTimeLowerContainer>,
 ) -> Result<(), Error> {
     match expr.data {
-        js_ast::ExprData::EString(str) if str.toml_datetime.is_some() => {
+        js_ast::ExprData::EString(str) if str.toml_datetime().is_some() => {
             let ref_ = match *temporal_ref {
                 Some(ref_) => ref_,
                 None => {
@@ -823,7 +810,7 @@ fn lower_one_date_time_literal<'a>(
             };
             let (class, text) = {
                 let str = str.get();
-                let kind = str.toml_datetime.expect("infallible: guard checked");
+                let kind = str.toml_datetime().expect("infallible: guard checked");
                 (kind.temporal_class(), str.slice8())
             };
             let loc = expr.loc;
@@ -868,7 +855,7 @@ fn lower_one_date_time_literal<'a>(
     Ok(())
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'log> Parser<'a, 'log> {
     fn _parse<const TS: bool>(
         self,
         cache: Option<&mut dyn TranspilerCache>,
@@ -878,17 +865,13 @@ impl<'a> Parser<'a> {
         let Parser {
             options,
             lexer,
-            log,
             source,
             define,
             bump,
             orig_error_count,
         } = self;
 
-        // `P.log` and `Lexer.log` are both `NonNull<Log>` (see P.rs / lexer.rs
-        // field docs), so handing the same raw pointer to both is defined —
-        // no `&mut` is materialized.
-        let p = &mut P::<TS, false>::init(bump, log, source, define, lexer, options);
+        let p = &mut P::<TS>::init(bump, source, define, lexer, options);
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);
@@ -912,7 +895,7 @@ impl<'a> Parser<'a> {
         }
 
         // The first token may already have logged an error; halt before the early returns below.
-        if p.log().errors > orig_error_count {
+        if p.log().errors.get() > orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
 
@@ -991,7 +974,7 @@ impl<'a> Parser<'a> {
         // In a number of situations, we continue to parsing despite errors so that we can report more errors to the user
         //   Example where NOT halting causes a crash: A TS enum with a number literal as a member name
         //     https://discord.com/channels/876711213126520882/876711213126520885/1039325382488371280
-        if p.log().errors > orig_error_count {
+        if p.log().errors.get() > orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
 
@@ -1037,7 +1020,6 @@ impl<'a> Parser<'a> {
         let mut before = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut after = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut parts = BumpVec::<js_ast::Part>::with_capacity_in(stmts.len() + 2, p.arena);
-        // (Element ownership is transferred into `parts` below via bitwise copy + set_len(0).)
         let mut hoisted_mocks = BumpVec::<js_ast::Part>::new_in(p.arena);
         let mut imports_after_hoisted_mocks = BumpVec::<js_ast::Part>::new_in(p.arena);
 
@@ -1110,11 +1092,12 @@ impl<'a> Parser<'a> {
             // When tree shaking is disabled, everything comes in a single part
             p.append_part(&mut parts, stmts)?;
         } else {
-            let mock_hoist_order = if p.options.features.inject_jest_globals || asks_uses_test_api {
-                p.plan_mock_hoisting(stmts)
-            } else {
-                None
-            };
+            let mock_hoist_order =
+                if p.options.features.test_role.injects_globals() || asks_uses_test_api {
+                    p.plan_mock_hoisting(stmts)
+                } else {
+                    None
+                };
 
             // Preprocess TypeScript enums to improve code generation. Otherwise
             // uses of an enum before that enum has been declared won't be inlined:
@@ -1125,37 +1108,21 @@ impl<'a> Parser<'a> {
             // The TypeScript compiler itself contains code with this pattern, so
             // it's important to implement this optimization.
 
-            // `Loc` lacks `Hash` (logger crate), so the
-            // `scopes_in_order_for_enum` lookups linear-scan `keys()` —
-            // fine at small N (one
-            // entry per top-level `enum`). `scope_order_to_visit` is
-            // `&'a [_]` (a `Copy` cursor) so save/restore is a plain value
-            // copy.
             let arena = p.arena;
             let mut preprocessed_enums: BumpVec<BumpVec<'a, js_ast::Part>> = BumpVec::new_in(arena);
             let mut preprocessed_enum_i: usize = 0;
-            if p.scopes_in_order_for_enum.count() > 0 {
+            if p.has_enum_stmts {
                 for stmt in stmts.iter_mut() {
                     if matches!(stmt.data, js_ast::StmtData::SEnum(_)) {
-                        let old_scopes_in_order = p.scope_order_to_visit;
-                        let idx = p
-                            .scopes_in_order_for_enum
-                            .keys()
-                            .iter()
-                            .position(|k| *k == stmt.loc)
-                            .expect("enum scope-order entry recorded during parse");
-                        // Map stores `&'a [ScopeOrder]`; shared borrow may freely alias the inner
-                        // re-lookup performed by `append_part → visit_stmts`.
-                        p.scope_order_to_visit = p.scopes_in_order_for_enum.values()[idx];
+                        p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc);
 
                         let mut enum_parts = BumpVec::<js_ast::Part>::new_in(arena);
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
                         p.append_part(&mut enum_parts, sliced)?;
                         preprocessed_enums.push(enum_parts);
-
-                        p.scope_order_to_visit = old_scopes_in_order;
                     }
                 }
+                p.current_scope.next_child = 0;
             }
 
             // When tree shaking is enabled, each top-level statement is potentially a separate part.
@@ -1253,15 +1220,7 @@ impl<'a> Parser<'a> {
                         }
                         preprocessed_enum_i += 1;
 
-                        let idx = p
-                            .scopes_in_order_for_enum
-                            .keys()
-                            .iter()
-                            .position(|k| *k == stmt.loc)
-                            .expect("enum scope-order entry");
-                        let enum_scope_count = p.scopes_in_order_for_enum.values()[idx].len();
-                        // Advance the shared-slice cursor past this enum's scopes.
-                        p.scope_order_to_visit = &p.scope_order_to_visit[enum_scope_count..];
+                        p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc) + 1;
                     }
                     _ => {
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
@@ -1271,15 +1230,41 @@ impl<'a> Parser<'a> {
             }
         }
 
+        debug_assert!(p.has_visited_child_scopes());
         visit_tracer.end();
 
         // If there were errors while visiting, also halt here
-        if p.log().errors > orig_error_count {
+        if p.log().errors.get() > orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
 
         // `perf::Ctx` ends the span in its `Drop` impl — bind it for the rest of `_parse`.
         let _postvisit_tracer = bun_core::perf::trace("JSParser::postvisit");
+
+        if p.import_meta_ref.is_valid() {
+            p.warn_about_import_metas();
+            let (ref_, loc) = (p.import_meta_ref, bun_ast::Loc::EMPTY);
+            let decls = G::DeclList::init_one(G::Decl {
+                binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                value: None,
+            });
+            let local = S::Local {
+                decls,
+                ..Default::default()
+            };
+            let mut declared_symbols =
+                bun_ast::DeclaredSymbolList::init_capacity(1).expect("unreachable");
+            declared_symbols.append_assume_capacity(DeclaredSymbol {
+                ref_,
+                is_top_level: true,
+            });
+            before.push(js_ast::Part {
+                stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
+                declared_symbols,
+                can_be_removed_if_unused: true,
+                ..Default::default()
+            });
+        }
 
         let mut uses_dirname =
             p.symbols.as_slice()[p.dirname_ref.inner_index() as usize].use_count_estimate > 0;
@@ -1422,7 +1407,9 @@ impl<'a> Parser<'a> {
                         tracked == 0
                     }) || symbol.must_not_be_renamed()
                         || symbol.has_link()
-                        || scope.is_some_and(|s| s.contains_direct_eval)
+                        || scope.is_some_and(|s| {
+                            p.scope_contains_direct_eval.get(s as usize) == Some(&true)
+                        })
                         || p.dynamic_import_escaped_records
                             .contains_key(&import_record_id)
                 };
@@ -1500,7 +1487,7 @@ impl<'a> Parser<'a> {
                 if rec.escaped {
                     continue;
                 }
-                rec.aliases.sort_by(|a, b| a.slice().cmp(b.slice()));
+                rec.aliases.shared_sort_by(|a, b| a.slice().cmp(b.slice()));
                 rec.aliases.dedup_by(|a, b| a.slice() == b.slice());
                 let aliases = arena.alloc_slice_copy(&rec.aliases);
                 let items = arena.alloc_slice_copy(&rec.items);
@@ -1989,7 +1976,6 @@ impl<'a> Parser<'a> {
                         || uses_dirname
                         || uses_filename
                         || (!p.options.bundle
-                            // SAFETY: `module_scope` is non-null after `prepare_for_visit_pass`.
                             && p.module_scope().strict_mode
                                 == bun_ast::StrictModeKind::ExplicitStrictMode)
                     {
@@ -2148,7 +2134,7 @@ impl<'a> Parser<'a> {
 
         // Auto inject jest globals into the test file
         'outer: {
-            if !p.options.features.inject_jest_globals {
+            if !p.options.features.test_role.injects_globals() {
                 break 'outer;
             }
 
@@ -2362,7 +2348,6 @@ impl<'a> Parser<'a> {
                     &mut before,
                     None,
                     b"import_",
-                    true,
                     js_ast::PartTag::Runtime,
                 )
                 .expect("unreachable");
@@ -2396,7 +2381,6 @@ impl<'a> Parser<'a> {
                     &mut before,
                     None,
                     b"",
-                    false,
                     js_ast::PartTag::JsxImport,
                 )
                 .expect("unreachable");
@@ -2409,7 +2393,6 @@ impl<'a> Parser<'a> {
                     &mut before,
                     None,
                     b"",
-                    false,
                     js_ast::PartTag::JsxImport,
                 )
                 .expect("unreachable");
@@ -2424,7 +2407,6 @@ impl<'a> Parser<'a> {
                 &mut before,
                 None,
                 b"import_",
-                false,
                 js_ast::PartTag::None,
             )
             .expect("unreachable");
@@ -2566,7 +2548,9 @@ impl<'a> Parser<'a> {
         }
         // A test entry point gets its own cache key.
         debug_assert!(
-            uses_test_api || p.options.features.is_test_entry_point || !p.did_apply_test_feature
+            uses_test_api
+                || p.options.features.test_role == TestRunRole::EntryPoint
+                || !p.did_apply_test_feature
         );
 
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
@@ -2647,7 +2631,7 @@ impl<'a> Parser<'a> {
         }
 
         // If there were errors during to_ast, also halt here
-        if p.log().errors > orig_error_count {
+        if p.log().errors.get() > orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
 

@@ -330,9 +330,7 @@ declare module "bun:jsc" {
 
   /**
    * Runs every pending microtask right now: promise reactions,
-   * `queueMicrotask()` callbacks, and `process.nextTick()` callbacks. The event
-   * loop does not run: the callbacks of completed I/O, messages, and timers wait
-   * until the current callback returns.
+   * `queueMicrotask()` callbacks, and `process.nextTick()` callbacks.
    *
    * Microtasks normally run only after the current script or callback
    * finishes; this lets synchronous code observe their effects immediately.

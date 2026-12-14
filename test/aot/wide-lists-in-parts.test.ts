@@ -1,11 +1,12 @@
-// The type of a list with objects of more than 1,001 classes is more than the checker computes. A file that is lowered in parts
-// and holds such a list is lowered as a whole: each part gave up, and the build did not end.
+// The type of a list with objects of more than 1,001 classes is more than the checker computes. In a file that is lowered in parts
+// each part gave up, and the build did not end.
 import { describe, expect } from "bun:test";
 import { bunExe, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { slot, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
+import "./harness/real-executables";
 import { run } from "./harness/run";
 
 const numbers = (count: number) => Array.from({ length: count }, (_, i) => i);

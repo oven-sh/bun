@@ -5,13 +5,12 @@
 use bstr::BStr;
 use bun_sys::E;
 
-use crate::shell::builtin::Builtin;
+use crate::shell::builtin::{Arg, Builtin, IoKind, Kind};
 use crate::shell::interpreter::{Interpreter, NodeId};
 use crate::shell::yield_::Yield;
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let args = Builtin::of(interp, cmd).args();
-    let shell = &mut interp.as_cmd_mut(cmd).shell;
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let shell = Builtin::shell_mut(interp, cmd);
     let home;
     let (result, dir) = match args {
         [] => {
@@ -22,22 +21,21 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
             (shell.change_cwd(&home), &home[..])
         }
         // Still the one that was tried if this fails.
-        [dir] if dir.get() == b"-" => (shell.change_prev_cwd(), shell.prev_cwd()),
-        [dir] => (shell.change_cwd(dir), dir.get()),
+        [dir] if dir == b"-" => (shell.change_prev_cwd(), shell.prev_cwd()),
+        [dir] => (shell.change_cwd(dir), &dir[..]),
         _ => return Builtin::fail(interp, cmd, format_args!("too many arguments\n")),
     };
     let Err(err) = result else {
         return Builtin::done(interp, cmd, 0);
     };
     let dir = BStr::new(dir);
-    match err.get_errno() {
-        E::ENOTDIR | E::ENOENT => {
-            Builtin::fail(interp, cmd, format_args!("not a directory: {dir}\n"))
-        }
-        E::ENAMETOOLONG => Builtin::fail(interp, cmd, format_args!("file name too long\n")),
+    let message = match err.get_errno() {
+        E::ENOTDIR | E::ENOENT => Kind::Cd.message(format_args!("not a directory: {dir}\n")),
+        E::ENAMETOOLONG => Kind::Cd.message(format_args!("file name too long\n")),
         _ => {
             let words = BStr::new(err.msg().unwrap_or_else(|| err.name()));
-            Builtin::fail(interp, cmd, format_args!("{words}: {dir}\n"))
+            Kind::Cd.message(format_args!("{words}: {dir}\n"))
         }
-    }
+    };
+    Builtin::finish(interp, cmd, IoKind::Stderr, &message, 1)
 }

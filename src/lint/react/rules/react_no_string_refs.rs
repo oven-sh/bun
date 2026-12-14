@@ -38,7 +38,7 @@ impl Rule for NoStringRefs {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         let mut on = On::new();
         if file.mentions("ref") {
             on = on.exprs(&[ExprTag::Jsx]);
@@ -55,7 +55,7 @@ impl Rule for NoStringRefs {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
         // oxlint skips files that can't contain JSX.
-        (!file.language().is_oxlint || is_jsx(file)).then(State::default)
+        (!file.language().is_oxlint() || is_jsx(file)).then(State::default)
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -72,9 +72,9 @@ impl NoStringRefs {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let message = if is_oxlint { OXLINT_STRING_IN_REF_DEPRECATED } else { STRING_IN_REF_DEPRECATED };
-        for attribute in jsx.attrs().iter().filter(|it| self.is_literal_ref_attribute(*it, is_oxlint)) {
+        let tool = cx.language().tool();
+        let message = if tool == Tool::Oxlint { OXLINT_STRING_IN_REF_DEPRECATED } else { STRING_IN_REF_DEPRECATED };
+        for attribute in jsx.attrs().iter().filter(|it| self.is_literal_ref_attribute(*it, tool)) {
             cx.report(attribute, message);
         }
     }
@@ -83,7 +83,7 @@ impl NoStringRefs {
         let Some(object) = member.object().filter(|it| it.tag() == ExprTag::This) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let node = Node::Expr(member);
         // oxlint's AST has a node for parentheses, and it accepts `this["refs"]`. upstream accepts `this[refs]` and
         // `this.#refs`.
@@ -110,14 +110,14 @@ impl NoStringRefs {
         }
     }
 
-    fn is_literal_ref_attribute(&self, attribute: Prop, is_oxlint: bool) -> bool {
+    fn is_literal_ref_attribute(&self, attribute: Prop, tool: Tool) -> bool {
         if !attribute.key().is_some_and(|key| key.is("ref")) {
             return false;
         }
         match get_prop_value(attribute) {
             Some(AttributeValue::StringLiteral(_)) => true,
             // oxlint's AST has a node for parentheses.
-            Some(AttributeValue::ExpressionContainer(e)) if !(is_oxlint && e.is_parenthesized()) => {
+            Some(AttributeValue::ExpressionContainer(e)) if !(tool == Tool::Oxlint && e.is_parenthesized()) => {
                 e.tag() == ExprTag::String || self.no_template_literals && e.tag() == ExprTag::Template
             }
             _ => false,

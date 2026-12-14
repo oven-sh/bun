@@ -33,7 +33,9 @@ test("PerformanceObserver without disconnect() does not leak Performance when Wo
           w.onmessage = resolve;
           w.onerror = reject;
         });
-        await w.terminate();
+        const closed = new Promise(resolve => w.addEventListener("close", resolve));
+        w.terminate();
+        await closed;
       }
 
       async function runBatch(n) {

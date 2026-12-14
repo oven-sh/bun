@@ -9,7 +9,7 @@ use bun_core::{Global, Output, prettyln};
 use bun_http as http;
 use bun_install::PackageManager;
 use bun_install::dependency;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_js_parser as ast;
 use bun_js_printer as JSPrinter;
 use bun_parsers::json as JSON;
@@ -71,12 +71,9 @@ pub(crate) fn view(
             // Try our best to get the package.json name they meant
             'from_package_json: {
                 // `root_dir` is in the resolver's directory cache, so lookups must hold
-                // `entries_mutex`.
+                // the `entries` lock.
                 let has_package_json = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
+                    let _entries_lock = bun_resolver::fs::FileSystem::get().fs.entries.lock();
                     manager.root_dir.has_comptime_query(b"package.json")
                 };
                 if !has_package_json {
@@ -97,8 +94,8 @@ pub(crate) fn view(
                 };
                 let str: &[u8] = bump.alloc_slice_copy(&str);
                 let source = &bun_ast::Source::init_path_string(b"package.json", str);
-                let mut pkg_log = bun_ast::Log::init();
-                let Ok(pkg_json) = JSON::parse_utf8(source, &mut pkg_log, &bump) else {
+                let pkg_log = bun_ast::Log::init();
+                let Ok(pkg_json) = JSON::parse_utf8(source, &pkg_log, &bump) else {
                     break 'from_package_json;
                 };
                 if let Some(name) = string_of(&pkg_json, &bump, b"name").filter(|n| !n.is_empty()) {
@@ -137,7 +134,7 @@ pub(crate) fn view(
     let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(r) => r,
         Err(err) => {
-            Output::err(err, "view request failed to send", ());
+            Output::err(err, "could not send the request to the registry", ());
             Global::crash();
         }
     };
@@ -146,29 +143,29 @@ pub(crate) fn view(
         npm::response_error::<false>(href, &res, Some((name, version)), &mut response_buf)?;
     }
 
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let source = &bun_ast::Source::init_path_string(b"view.json", response_buf.list.as_slice());
-    let json: ast::Expr = match JSON::parse_utf8(source, &mut log, &bump) {
+    let json: ast::Expr = match JSON::parse_utf8(source, &log, &bump) {
         Ok(j) => j,
         Err(err) => {
             Output::err(err, "failed to parse response body as JSON", ());
             Global::crash();
         }
     };
-    if log.errors > 0 {
+    if log.has_errors() {
         log.print(Output::error_writer())?;
         Global::crash();
     }
 
     let parsed_manifest = match PackageManifest::parse(
         scope.manifest_cache_key(),
-        &mut log,
+        &log,
         response_buf.list.as_slice(),
         name,
-        b"",  // last_modified (not needed for view)
-        b"",  // etag (not needed for view)
-        0,    // public_max_age (not needed for view)
-        true, // is_extended_manifest (view uses application/json Accept header)
+        b"", // last_modified (not needed for view)
+        b"", // etag (not needed for view)
+        0,   // public_max_age (not needed for view)
+        ManifestFormat::Extended,
     ) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -187,11 +184,7 @@ pub(crate) fn view(
     'brk: {
         let mut not_found = bun_install::Error::NoMatchingVersion;
         'from_versions: {
-            if let Some(versions_obj) = json.get_object(b"versions") {
-                let versions_e_obj = versions_obj
-                    .data
-                    .e_object()
-                    .expect("infallible: variant checked");
+            if let Some(versions_e_obj) = json.get(b"versions").and_then(|it| it.data.e_object()) {
                 let versions = versions_e_obj.properties.slice();
                 versions_len = versions.len();
 
@@ -213,12 +206,16 @@ pub(crate) fn view(
                     };
                     let sliced_version = Semver::SlicedString::init(version_str, version_str);
                     let parsed_version = Semver::Version::parse(sliced_version);
-                    if parsed_version.valid && parsed_version.version.max().eql(wanted_version) {
+                    if parsed_version.is_valid() && parsed_version.version.max().eql(wanted_version)
+                    {
                         let value = prop.value.expect("infallible: prop has value");
                         // The registry controls this value. `Expr::set` below requires an object.
                         if !value.is_object() {
                             Output::err_generic(
-                                "failed to parse package manifest: version <b>{}<r> is not an object",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "failed to parse package manifest: version <b>{}<r> is not an object"
+                                ),
                                 (bun_fmt::quote(version_str),),
                             );
                             Global::exit(1);
@@ -241,7 +238,10 @@ pub(crate) fn view(
             print_json_error(error, spec_, None);
         } else if is_dist_tag {
             Output::err_generic(
-                "Package <b>{}<r> with tag <b>{}<r> not found, but package exists",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Package <b>{}<r> with tag <b>{}<r> not found, but package exists"
+                ),
                 (bun_fmt::quote(name), bun_fmt::quote(version)),
             );
 
@@ -265,7 +265,7 @@ pub(crate) fn view(
             }
         } else {
             Output::err_generic(
-                "No version of <b>{}<r> satisfying <b>{}<r> found",
+                bun_core::pretty_str!(stderr, "No version of <b>{}<r> satisfying <b>{}<r> found"),
                 (bun_fmt::quote(name), bun_fmt::quote(version)),
             );
 
@@ -295,11 +295,7 @@ pub(crate) fn view(
 
     // Versions are handled specially, because npm normalizes them: only the valid ones, in semver
     // order.
-    if let Some(versions_object) = json.get_object(b"versions") {
-        let versions_e_obj = versions_object
-            .data
-            .e_object()
-            .expect("infallible: variant checked");
+    if let Some(versions_e_obj) = json.get(b"versions").and_then(|it| it.data.e_object()) {
         let mut keys: Vec<(Semver::Version, &[u8], ast::Expr)> = Vec::with_capacity(versions_len);
         for prop in versions_e_obj.properties.slice() {
             let Some(key) = prop.key else { continue };
@@ -307,7 +303,7 @@ pub(crate) fn view(
                 continue;
             };
             let parsed = Semver::Version::parse(Semver::SlicedString::init(text, text));
-            if parsed.valid {
+            if parsed.is_valid() {
                 keys.push((parsed.version.min(), text, key));
             }
         }
@@ -360,7 +356,7 @@ pub(crate) fn view(
                 } else {
                     for &field in fields {
                         Output::err_generic(
-                            "Property <b>{}<r> not found",
+                            bun_core::pretty_str!(stderr, "Property <b>{}<r> not found"),
                             format_args!("{}", BStr::new(field)),
                         );
                     }
@@ -441,8 +437,8 @@ pub(crate) fn view(
         .filter(|license| !license.is_empty())
         .unwrap_or(b"Proprietary");
     let dependencies_object = manifest
-        .get_object(b"dependencies")
-        .map(|deps| deps.data.e_object().expect("infallible: variant checked"));
+        .get(b"dependencies")
+        .and_then(|deps| deps.data.e_object());
     let dependencies = (dependencies_object.as_ref())
         .map(|deps| deps.properties.slice())
         .unwrap_or_default();
@@ -543,15 +539,9 @@ pub(crate) fn view(
         }
     }
 
-    if let Some(tags_obj) = json.get_object(b"dist-tags") {
+    if let Some(tags_obj) = json.get(b"dist-tags").and_then(|it| it.data.e_object()) {
         prettyln!("\n<b>dist-tags<r><d>:<r>");
-        for prop in tags_obj
-            .data
-            .e_object()
-            .expect("infallible: variant checked")
-            .properties
-            .slice()
-        {
+        for prop in tags_obj.properties.slice() {
             let (Some(tag), Some(val)) = (
                 prop.key.and_then(|key| key.as_string(&bump)),
                 prop.value.and_then(|value| value.as_string(&bump)),

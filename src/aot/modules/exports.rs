@@ -8,7 +8,7 @@ pub(super) use entries::collect_export_entries;
 
 use self::asked::{AskedNames, Stars};
 use self::commonjs::{CommonJsNames, resolve_commonjs_names};
-use super::bindings::{ExportBinding, ModuleExport, RequiredName};
+use super::bindings::{ExportBinding, ExportOrigin, ModuleExport, RequiredName};
 use super::commonjs_exports::{CommonJsImport, CommonJsTexts};
 use super::compare_code_units;
 use super::failures::{FailureOrder, ModuleFailureKind, PendingFailure};
@@ -24,6 +24,7 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use entries::{CollectedEntries, ExportEntries, ExportEntry, WrittenImport};
 use std::collections::hash_map::Entry;
@@ -72,32 +73,46 @@ impl Resolution {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Requirement {
+    None,
+    Name(RequiredName),
+    /// The name is required only because a mock whose names are known may bring it.
+    NameOfMocks(RequiredName),
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct ResolvedName {
     pub resolution: Resolution,
-    pub required_name: Option<RequiredName>,
-    /// The name is required only because a mock whose names are known may bring it.
-    pub is_compared_only_with_mocks: bool,
+    pub requirement: Requirement,
 }
 
 impl ResolvedName {
     fn new(resolution: Resolution) -> ResolvedName {
-        let required_name = match resolution {
+        let requirement = match resolution {
             Resolution::DynamicStar { module, name } => {
-                Some(RequiredName::new(ModuleRef::File(module), name))
+                Requirement::Name(RequiredName::new(ModuleRef::File(module), name))
             }
-            Resolution::LiveName { module, name } => Some(RequiredName::new(module, name)),
-            _ => None,
+            Resolution::LiveName { module, name } => {
+                Requirement::Name(RequiredName::new(module, name))
+            }
+            _ => Requirement::None,
         };
         ResolvedName {
             resolution,
-            required_name,
-            is_compared_only_with_mocks: false,
+            requirement,
+        }
+    }
+
+    pub(super) fn required_name(self) -> Option<RequiredName> {
+        match self.requirement {
+            Requirement::None => None,
+            Requirement::Name(name) | Requirement::NameOfMocks(name) => Some(name),
         }
     }
 
     pub(super) fn can_be_ambiguous(self) -> bool {
-        let existence_check = ResolvedName::new(self.resolution).required_name;
-        self.required_name != existence_check
+        let existence_check = ResolvedName::new(self.resolution).required_name();
+        self.required_name() != existence_check
     }
 }
 
@@ -299,13 +314,17 @@ impl Summary {
         if !self.binding.is_binding() {
             return resolved;
         }
-        let compared_name = ResolvedName::new(self.provider).required_name;
+        let Some(compared_name) = ResolvedName::new(self.provider).required_name() else {
+            return resolved;
+        };
+        let is_compared_only_with_mocks = !self.has_unmocked_provider
+            && !self.has_unresolved_identity
+            && !self.ends_in_file_that_may_be_mocked;
         ResolvedName {
-            required_name: compared_name.or(resolved.required_name),
-            is_compared_only_with_mocks: compared_name.is_some()
-                && !self.has_unmocked_provider
-                && !self.has_unresolved_identity
-                && !self.ends_in_file_that_may_be_mocked,
+            requirement: match is_compared_only_with_mocks {
+                true => Requirement::NameOfMocks(compared_name),
+                false => Requirement::Name(compared_name),
+            },
             ..resolved
         }
     }
@@ -640,9 +659,9 @@ impl ResolutionGraph<'_> {
             ) if has_stars
                 && export_name != known::default
                 && name != known::default
-                && self.commonjs.may_end_without(target, name) =>
+                && self.may_end_without(target, name) =>
             {
-                let named = captured_resolution(self.modules, target, name);
+                let named = self.resolution_named_ahead_of_stars(target, name);
                 let key = (importer, export_name);
                 self.statements_ahead_of_stars.push((key, named));
                 Resolution::LiveName {
@@ -676,6 +695,37 @@ impl ResolutionGraph<'_> {
             }
         };
         self.starts[node as usize].binding = binding;
+    }
+
+    /// The stars that `name` of `target` comes by, where only stars may bring it and no mock does.
+    fn dynamic_targets_behind(&self, target: ModuleRef, name: Atom) -> Option<DynamicStarTargets> {
+        let table = &self.nodes.tables[find_table(self.files, target)?];
+        let ModuleRef::File(file) = target else {
+            return None;
+        };
+        let has_name = self.nodes.index.contains_key(&(file, name));
+        (!has_name && !table.may_be_mocked && !table.stars_lead_to_mocked_file)
+            .then_some(table.dynamic_targets)
+    }
+
+    fn may_end_without(&self, target: ModuleRef, name: Atom) -> bool {
+        self.commonjs.may_end_without(target, name)
+            || match self.dynamic_targets_behind(target, name) {
+                Some(DynamicStarTargets::One(module)) => {
+                    self.commonjs.may_end_without(module, name)
+                }
+                Some(DynamicStarTargets::Many) => true,
+                Some(DynamicStarTargets::Empty) | None => false,
+            }
+    }
+
+    fn resolution_named_ahead_of_stars(&self, target: ModuleRef, name: Atom) -> Resolution {
+        match (target, self.dynamic_targets_behind(target, name)) {
+            (ModuleRef::File(file), Some(targets)) => {
+                targets.for_name_exported_again(self.modules, file, name)
+            }
+            _ => captured_resolution(self.modules, target, name),
+        }
     }
 
     fn is_resolved_by_mocks(&self, target: ModuleRef, name: Atom) -> bool {
@@ -1282,7 +1332,7 @@ impl ExportTables {
         });
         let imports = imported.collect();
         let mut namespace_loads = asked.namespace_loads;
-        namespace_loads.sort_unstable();
+        namespace_loads.sort_numbers();
         namespace_loads.dedup();
         steps.end("exports: imports from CommonJS modules");
         ImportsFoundInCommonJs {
@@ -1452,7 +1502,7 @@ impl ExportTables {
                     self.leaves_out_names(file)
                         && self.names_left_out.contains(&name)
                         && matches!(expected.resolution, Resolution::Variable(_))
-                        && expected.required_name.is_none(),
+                        && expected.requirement == Requirement::None,
                     "{file:?} has no place for {name:?}, which is {expected:?}"
                 ),
             }
@@ -1841,12 +1891,15 @@ pub(super) fn finish_exports(
             }
             _ => return None,
         };
-        let is_from_star_export = position >= own_count;
         Some(ModuleExport {
             name: exported_name,
             binding,
-            is_from_star_export,
-            can_be_ambiguous: is_from_star_export && resolved.can_be_ambiguous(),
+            origin: match position < own_count {
+                true => ExportOrigin::Own,
+                false => ExportOrigin::Star {
+                    can_be_ambiguous: resolved.can_be_ambiguous(),
+                },
+            },
             is_read_from_object: true,
         })
     };

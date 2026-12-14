@@ -14,7 +14,7 @@ use bun_sema::resolve::{
     CodeFailure, CodeFile, ComputedCandidate, ComputedResolution, ComputedUnknown, ExternalKind,
 };
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::*;
 use crate::builtins::BuiltinId;
@@ -70,7 +70,8 @@ fn with_finished_file<R>(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
@@ -103,8 +104,7 @@ fn with_finished_file<R>(
         platform: host_platform(),
         replaced: &[],
         runs_tests: false,
-        holds_language: false,
-        is_text_asked: true,
+        language_members: LanguageMembers::AskedOfText,
     };
     let request = FinishedFile {
         path,
@@ -273,6 +273,7 @@ fn only_runtime_modules_are_import_targets() {
     let module_source = CodeFile {
         path: b"/$bun/js/node/fs.ts",
         host_module: Some(host_module_id(module)),
+        required: None,
     };
     assert_eq!(target_module(host_module(module)), Some(module));
     let module_file = SiteResolution::Constant(CodeResolution::File(module_source));

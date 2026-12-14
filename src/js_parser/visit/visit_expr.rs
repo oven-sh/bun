@@ -876,25 +876,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let left = v.e.left;
             let left_used_as = v.left_used_as;
 
+            let left_binary: Option<js_ast::StoreRef<E::Binary>> = left.data.e_binary();
+
             // Stop iterating if iteration doesn't apply to the left node. This checks
             // the assignment target because "visit_expr_as" has additional behavior
             // in that case that we don't want to miss (before the top-level "switch"
             // statement).
-            let left_binary = match left.data {
-                Data::EBinary(binary) if !left_used_as.is_assigned() => binary,
-                _ => {
-                    p.visit_expr_as(&mut v.e.left, left_used_as);
-                    current = BinaryExpressionVisitor::visit_right_and_finish(&mut v, p);
-                    break;
-                }
-            };
+            if left_binary.is_none() || left_used_as.is_assigned() {
+                p.visit_expr_as(&mut v.e.left, left_used_as);
+                current = BinaryExpressionVisitor::visit_right_and_finish(&mut v, p);
+                break;
+            }
 
             // Note that we only append to the stack (and therefore allocate memory
             // on the heap) when there are nested binary expressions. A single binary
             // expression doesn't add anything to the stack.
             p.binary_expression_stack.push(v);
             v = BinaryExpressionVisitor {
-                e: left_binary,
+                e: left_binary.unwrap(),
                 loc: left.loc,
                 left_used_as: UsedAs::Value,
             };
@@ -1152,7 +1151,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // errors.
         if p.options.bundle
             && used_as.is_assigned_or_deleted()
-            && let Data::EIdentifier(id) = e_.target.data
+            && let Data::EIdentifier(id) = &e_.target.data
             && p.symbols[id.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Import
         {
             let r = js_lexer::range_of_identifier(p.source, e_.target.loc);

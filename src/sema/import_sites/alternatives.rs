@@ -392,7 +392,10 @@ pub(super) struct WrittenNames(
     OnceCell<MembersByName>,
     /// The second field's, where wrappers of modules are passed.
     MembersBehindNames,
+    OnceCell<YieldsByGenerator>,
 );
+
+type YieldsByGenerator = FxHashMap<FnId, Vec<(ExprId, bool)>>;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 enum MemberName {
@@ -670,6 +673,25 @@ fn grouped_by_name(mut written: Vec<(Atom, ExprId)>) -> Vec<(Atom, ExprId)> {
 }
 
 impl WrittenNames {
+    fn yields_of(&self, hir: &File<'_>, bound: &Bound<'_>, generator: FnId) -> &[(ExprId, bool)] {
+        let by_generator = self.9.get_or_init(|| {
+            let mut by_generator = YieldsByGenerator::default();
+            for (written, e) in hir.exprs.iter().zip((0..).map(ExprId)) {
+                if let ExprKind::Yield { value, star } = written.kind
+                    && value.is_some()
+                    && let Some(function) = find_function_of_expression(bound, e)
+                {
+                    by_generator
+                        .entry(function)
+                        .or_default()
+                        .push((value, star));
+                }
+            }
+            by_generator
+        });
+        by_generator.get(&generator).map_or(&[], Vec::as_slice)
+    }
+
     /// The same names, with nothing found out about them.
     pub(super) fn of_same_file(&self) -> WrittenNames {
         WrittenNames {
@@ -7791,17 +7813,10 @@ impl Follower<'_, '_, '_> {
     }
 
     fn values_yielded_by(&mut self, generator: FnId) -> Option<Values> {
-        let hir = self.inputs.hir;
-        let yields: Vec<(ExprId, bool)> = (hir.exprs.iter().zip((0..).map(ExprId)))
-            .filter_map(|(written, e)| match written.kind {
-                ExprKind::Yield { value, star } if value.is_some() => Some((e, value, star)),
-                _ => None,
-            })
-            .filter(|it| self.find_function_of_expression(it.0) == Some(generator))
-            .map(|it| (it.1, it.2))
-            .collect();
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let written_names = self.written_names;
         let mut elements = Distinct::new();
-        for (value, is_star) in yields {
+        for &(value, is_star) in written_names.yields_of(hir, bound, generator) {
             let held = match is_star {
                 true => self.values_of_elements(value),
                 false => self.values_of_alternative(value),
@@ -7814,19 +7829,7 @@ impl Follower<'_, '_, '_> {
     }
 
     fn find_function_of_expression(&self, e: ExprId) -> Option<FnId> {
-        let bound = self.inputs.bound;
-        let mut parent = bound.parent_of_expr(e);
-        loop {
-            parent = match parent {
-                Parent::Expr(above) => bound.parent_of_expr(above),
-                Parent::Stmt(statement) => bound.parent_of_stmt(statement),
-                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
-                Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
-                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
-                Parent::FnBody(function) => return Some(function),
-                _ => return None,
-            };
-        }
+        find_function_of_expression(self.inputs.bound, e)
     }
 
     /// Without `arguments` the function may be a closure that an earlier call made.
@@ -7893,6 +7896,21 @@ impl Follower<'_, '_, '_> {
         self.calls_in_progress.truncate(depth);
         self.calls_in_progress.extend(hidden);
         values
+    }
+}
+
+fn find_function_of_expression(bound: &Bound<'_>, e: ExprId) -> Option<FnId> {
+    let mut parent = bound.parent_of_expr(e);
+    loop {
+        parent = match parent {
+            Parent::Expr(above) => bound.parent_of_expr(above),
+            Parent::Stmt(statement) => bound.parent_of_stmt(statement),
+            Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+            Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
+            Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+            Parent::FnBody(function) => return Some(function),
+            _ => return None,
+        };
     }
 }
 

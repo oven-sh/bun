@@ -1207,7 +1207,6 @@ impl<const SSL: bool> NewServer<SSL> {
             self.base_url_string_for_joining
                 .set(self.config.get().base_url_string_for_joining(Some(port)));
         }
-        self.vm().event_loop_handle.set(Some(bun_uws::Loop::get()));
         if !SSL {
             self.vm().add_listening_socket_for_watch_mode(listener.fd());
         }
@@ -1626,7 +1625,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 .clone()
                 .unwrap_or_default();
             // `load_and_resolve_plugins` adds the plugins of `bake.config.ts`.
-            if !names.is_empty() || vm.bake_config_plugins.get().has() {
+            if !names.is_empty() || vm.bake_config_plugins.has() {
                 let _ = self.plugins.set(ServePlugins::init(names));
             }
         }
@@ -2034,11 +2033,6 @@ impl<const SSL: bool> NewServer<SSL> {
                                         "Failed to listen on UDP port {h3_port} for HTTP/3"
                                     ));
                                 }
-                            }
-                            if !tcp {
-                                jsc::VirtualMachine::get()
-                                    .event_loop_handle
-                                    .set(Some(bun_uws::Loop::get()));
                             }
                         }
                     }

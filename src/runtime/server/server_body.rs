@@ -628,7 +628,7 @@ impl ServePlugins {
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
-        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
+        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get() {
             let mut iter = config_plugins.array_iterator(global)?;
             while let Some(config_plugin) = iter.next()? {
                 plugin_js_array.push(global, config_plugin)?;
@@ -2144,7 +2144,9 @@ impl<const SSL: bool> NewServer<SSL> {
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
-            len > 0 || is_transfer_encoding || (MUX && !resp.request_body_ended())
+            len > 0
+                || is_transfer_encoding
+                || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
             ctx.pending_request_body(global)

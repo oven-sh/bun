@@ -1085,27 +1085,10 @@ pub enum PreinstallState {
     ApplyingPatch,
 }
 
-/// Whose package.json is parsed.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum PackageKind {
-    Main,
-    Workspace,
-    Folder,
-    Other,
-}
-
-impl PackageKind {
-    #[inline]
-    pub const fn is_project(self) -> bool {
-        matches!(self, PackageKind::Main | PackageKind::Workspace)
-    }
-}
-
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct Features {
     pub dependencies: bool,
     pub dev_dependencies: bool,
-    pub kind: PackageKind,
     pub optional_dependencies: bool,
     pub peer_dependencies: bool,
     pub trusted_dependencies: bool,
@@ -1120,7 +1103,6 @@ impl Default for Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            kind: PackageKind::Other,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1142,7 +1124,6 @@ impl Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            kind: PackageKind::Other,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1156,7 +1137,6 @@ impl Features {
     pub(crate) const MAIN: Self = Self {
         check_for_duplicate_dependencies: true,
         dev_dependencies: true,
-        kind: PackageKind::Main,
         optional_dependencies: true,
         trusted_dependencies: true,
         patched_dependencies: true,
@@ -1166,14 +1146,12 @@ impl Features {
 
     pub const FOLDER: Self = Self {
         dev_dependencies: true,
-        kind: PackageKind::Folder,
         optional_dependencies: true,
         ..Self::base()
     };
 
     pub const WORKSPACE: Self = Self {
         dev_dependencies: true,
-        kind: PackageKind::Workspace,
         optional_dependencies: true,
         trusted_dependencies: true,
         ..Self::base()

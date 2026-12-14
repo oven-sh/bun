@@ -16,7 +16,7 @@ use bun_sort::SortByNumber;
 
 use crate::bun_renamer as renamer;
 use crate::bun_renamer::ChunkRenamer;
-use crate::chunk::Content;
+use crate::chunk::{ChunkOutput, Content};
 use crate::{Chunk, LinkerContext};
 use std::io::Write as _;
 
@@ -116,7 +116,8 @@ pub(crate) fn assign_unminified(
 /// chunk's renamer so `finish` names the rest around them.
 pub(crate) fn assign_minified(
     c: &mut LinkerContext,
-    chunks: &mut [Chunk],
+    chunks: &[Chunk],
+    outputs: &mut [ChunkOutput],
 ) -> Result<(), crate::Error> {
     let refs = cross_chunk_refs(chunks);
     if refs.is_empty() {
@@ -126,8 +127,8 @@ pub(crate) fn assign_minified(
     // scopes' unbound / pinned names; a bundle-wide name avoids all of them.
     let mut reserved = StringHashMap::<u32>::default();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
-    for chunk in chunks.iter() {
-        if let ChunkRenamer::Minify(r) = &chunk.renamer {
+    for (chunk, output) in chunks.iter().zip(&*outputs) {
+        if let ChunkRenamer::Minify(r) = &output.renamer {
             for (name, _) in r.reserved_names().iter() {
                 reserved.put(name, 1)?;
             }
@@ -153,8 +154,8 @@ pub(crate) fn assign_minified(
         index_of.insert(ref_, i as u32);
         order.push((0, i as u32, ref_, capital));
     }
-    for chunk in chunks.iter() {
-        let (Content::Javascript(js), ChunkRenamer::Minify(r)) = (&chunk.content, &chunk.renamer)
+    for (chunk, output) in chunks.iter().zip(&*outputs) {
+        let (Content::Javascript(js), ChunkRenamer::Minify(r)) = (&chunk.content, &output.renamer)
         else {
             continue;
         };
@@ -206,11 +207,11 @@ pub(crate) fn assign_minified(
     }
 
     // Pin in every chunk that declares or imports the binding.
-    for chunk in chunks.iter_mut() {
+    for (chunk, output) in chunks.iter().zip(outputs) {
         let Content::Javascript(js) = &chunk.content else {
             continue;
         };
-        let ChunkRenamer::Minify(r) = &mut chunk.renamer else {
+        let ChunkRenamer::Minify(r) = &mut output.renamer else {
             continue;
         };
         for &ref_ in js.exports_to_other_chunks.keys() {

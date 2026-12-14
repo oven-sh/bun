@@ -99,14 +99,10 @@ pub fn update_package_json_and_install_with_manager(
 
     let mut update_requests = UpdateRequestArray::with_capacity(64);
     if subcommand != Subcommand::PatchCommit && subcommand != Subcommand::Patch {
-        // `&'static`, so the sub-slice does not borrow `*manager`.
-        let positionals: &'static [&'static [u8]] = &manager.options.positionals[1..];
         UpdateRequest::parse(
-            // `dependency::parse_with_tag` is the only consumer of `pm`; it inserts
-            // into `pm.known_npm_aliases` for `npm:`-aliased positionals.
-            Some(manager),
+            &mut manager.known_npm_aliases,
             ctx.log,
-            positionals,
+            &manager.options.positionals[1..],
             &mut update_requests,
             subcommand,
         );

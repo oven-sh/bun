@@ -52,6 +52,33 @@ describe("bun compile", () => {
   });
 });
 
+async function read(stream: ReadableStream<Uint8Array>, pattern: RegExp) {
+  let text = "";
+  for await (const chunk of stream.values({ preventCancel: true })) {
+    const match = pattern.exec((text += Buffer.from(chunk)));
+    if (match) return match[0];
+  }
+  throw new Error(`No ${pattern} in: ${text}`);
+}
+
+async function attachDebugger(url: string) {
+  const socket = new WebSocket(url);
+  const waiters = new Map<number | string, (message: any) => void>();
+  const closed = new Promise<never>((_, reject) => (socket.onclose = () => reject(new Error("The socket closed"))));
+  const receive = (key: number | string) => Promise.race([new Promise<any>(r => waiters.set(key, r)), closed]);
+  socket.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    waiters.get(message.id ?? message.method)?.(message.result ?? message.params);
+  };
+  let id = 0;
+  function send(method: string, params = {}) {
+    socket.send(JSON.stringify({ id: ++id, method, params }));
+    return receive(id);
+  }
+  await Promise.race([new Promise(resolve => (socket.onopen = resolve)), closed]);
+  return { send, receive };
+}
+
 test.concurrent("a debugger that attaches late pauses the main thread, and the others go on collecting", async () => {
   using dir = tempDir("threads-debugger", {
     "main.js": `
@@ -78,30 +105,9 @@ test.concurrent("a debugger that attaches late pauses the main thread, and the o
     env: bunEnv,
     stderr: "pipe",
   });
-  async function read(stream: ReadableStream<Uint8Array>, pattern: RegExp) {
-    let text = "";
-    for await (const chunk of stream.values({ preventCancel: true })) {
-      const match = pattern.exec((text += Buffer.from(chunk)));
-      if (match) return match[0];
-    }
-    throw new Error(`No ${pattern} in: ${text}`);
-  }
   const [url] = await Promise.all([read(proc.stderr, /ws:\S+(?=\s)/), read(proc.stdout, /ready/)]);
 
-  const socket = new WebSocket(url);
-  const waiters = new Map<number | string, (message: any) => void>();
-  const closed = new Promise<never>((_, reject) => (socket.onclose = () => reject(new Error("The socket closed"))));
-  const receive = (key: number | string) => Promise.race([new Promise<any>(r => waiters.set(key, r)), closed]);
-  socket.onmessage = ({ data }) => {
-    const message = JSON.parse(data);
-    waiters.get(message.id ?? message.method)?.(message.result ?? message.params);
-  };
-  let id = 0;
-  function send(method: string, params = {}) {
-    socket.send(JSON.stringify({ id: ++id, method, params }));
-    return receive(id);
-  }
-  await Promise.race([new Promise(resolve => (socket.onopen = resolve)), closed]);
+  const { send, receive } = await attachDebugger(url);
 
   const paused = receive("Debugger.paused");
   await send("Debugger.enable");
@@ -113,6 +119,44 @@ test.concurrent("a debugger that attaches late pauses the main thread, and the o
     expression: "state.collections = 1, who",
   });
   expect([functionName, result.value, await read(proc.stdout, /collected/)]).toEqual(["work", "main", "collected"]);
+});
+
+test.concurrent("inspector.open() before the first thread pauses in a function that has already run", async () => {
+  using dir = tempDir("threads-inspector-open", {
+    "main.js": `
+      function work(who) {
+        debugger;
+        return who;
+      }
+      const generator = (function* () {
+        for (;;) yield work("generator");
+      })();
+      for (let i = 0; i < 10; i++) generator.next();
+      require("node:inspector").open(0, "127.0.0.1");
+      process.stdin.once("data", () => {
+        Bun.gc(true);
+        const values = [generator.next().value, new Thread(work, "thread").join()];
+        console.log("<" + values + ">");
+      });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdin: "pipe",
+    stderr: "pipe",
+  });
+  const { send, receive } = await attachDebugger(await read(proc.stderr, /ws:\S+(?=\s)/));
+  const paused = receive("Debugger.paused").then(({ callFrames }) => callFrames[0].functionName);
+  await send("Debugger.enable");
+  await send("Debugger.setBreakpointsActive", { active: true });
+  const output = read(proc.stdout, /<.*>/);
+  proc.stdin.write("\n");
+  await proc.stdin.flush();
+  expect(await Promise.race([paused, output])).toBe("work");
+  await send("Debugger.resume");
+  expect(await output).toBe("<generator,thread>");
 });
 
 test("a thread that never waits sweeps a large heap in pieces", async () => {

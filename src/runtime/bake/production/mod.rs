@@ -104,7 +104,6 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     };
     let vm = VirtualMachine::init_bake(ctx.log, vm_options)?;
 
-    vm.event_loop().ensure_waker();
     vm.preload.set(ctx.preloads.clone());
     vm.transpiler.with_mut(|b| {
         b.resolver.install = ctx.install.take();
@@ -131,7 +130,6 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
     });
-    vm.event_loop().ensure_waker();
     match &ctx.debug.macros {
         MacroOptions::Disable => {
             vm.transpiler.with_mut(|t| t.options.no_macros = true);

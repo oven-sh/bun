@@ -690,7 +690,7 @@ fn array_method<'a>(
     if matches!(
         name,
         b"every" | b"some" | b"filter" | b"find" | b"findIndex"
-    ) && !matches!(first, StaticValue::Builtin(builtin) if builtin.is_callable())
+    ) && !first.is_callable()
     {
         return Err(Stop::Abort);
     }

@@ -936,8 +936,10 @@ impl<'a> Checks<'a, '_> {
             // Prettier enables these proposals in Babel, which accepts them only as the proposals spell them.
             let is_rejected = match self.is_babel() {
                 true => {
-                    it.import_call_phase().is_some()
-                        && !matches!(self.token_at(name), b"defer" | b"source")
+                    matches!(
+                        it.import_call_phase(),
+                        Some(hir::ImportPhase::Defer | hir::ImportPhase::Source)
+                    ) && !matches!(self.token_at(name), b"defer" | b"source")
                 }
                 false => it.is_deferred_import_call(),
             };

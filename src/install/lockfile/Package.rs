@@ -19,7 +19,9 @@ use crate::lockfile_real::{
     Cloner, DependencySlice, Lockfile, PackageIDSlice, PatchedDep, PendingResolution, Stream,
     StringBuilder, TrustedDependenciesSet,
 };
-use crate::resolution_real::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::resolution_real::{
+    Kind as ResolutionKind, ResolutionType, Tag as ResolutionTag, TaggedValue,
+};
 use crate::versioned_url::VersionedURLType;
 use crate::{
     self as install, Aligner, Bin, Dependency, ExternalStringList, ExternalStringMap, Features,
@@ -865,8 +867,8 @@ impl DiffSummary {
         if self.first_change.is_some() {
             return;
         }
-        let workspace: &[u8] = match owner.resolution.tag {
-            ResolutionTag::Workspace => owner.resolution.workspace().slice(buf),
+        let workspace: &[u8] = match owner.resolution.kind() {
+            ResolutionKind::Workspace(workspace) => workspace.slice(buf),
             _ => b"",
         };
         self.first_change = Some(ChangedDependency {
@@ -1674,16 +1676,15 @@ impl Diff {
         to_buf: &[u8],
     ) -> bool {
         let packages = &from_lockfile.packages;
-        let (Some(resolution), Some(npm)) = (
-            packages.items_resolution().get(locked as usize),
+        let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
+            (packages.items_resolution().get(locked as usize)).map(ResolutionType::kind),
             to_dep.version.try_npm(),
         ) else {
             return false;
         };
         let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        resolution.tag == ResolutionTag::Npm
-            && (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
-            && (npm.version).satisfies(resolution.npm().version, to_buf, from_buf)
+        (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
+            && (npm.version).satisfies(resolved.version, to_buf, from_buf)
     }
 
     /// The parsed root has no row for a dependency that is also in `optionalDependencies`, so this
@@ -1787,22 +1788,21 @@ impl Diff {
         let packages = &from_lockfile.packages;
         let to_buf = to_lockfile.buffers.string_bytes.as_slice();
         let declared = to_lockfile.catalogs.resolve_range(to_buf, to_dep);
-        let (Some(resolution), Some(npm)) = (
-            packages.items_resolution().get(locked as usize),
+        let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
+            (packages.items_resolution().get(locked as usize)).map(ResolutionType::kind),
             declared.try_npm(),
         ) else {
             return false;
         };
         let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        resolution.tag == ResolutionTag::Npm
-            // bun.lock binds rows by name, so an optional row that never resolved can point anywhere.
-            && !to_dep.behavior.is_peer()
+        // bun.lock binds rows by name, so an optional row that never resolved can point anywhere.
+        !to_dep.behavior.is_peer()
             && !to_dep.behavior.is_optional()
             // `*` can pin the prerelease that `latest` points at, which no range "satisfies".
-            && !resolution.npm().version.tag.has_pre()
+            && !resolved.version.tag.has_pre()
             && (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
             && !to_lockfile.overrides.has_rule_for_name(to_dep.name_hash)
-            && !(npm.version).satisfies(resolution.npm().version, to_buf, from_buf)
+            && !(npm.version).satisfies(resolved.version, to_buf, from_buf)
             // A name in two groups gets one version, which only has to fit one of the ranges.
             && (to_deps.iter())
                 .filter(|other| {
@@ -3405,21 +3405,19 @@ pub mod serializer {
                     dependencies: old.dependencies,
                     resolutions: old.resolutions,
                     scripts: old.scripts,
-                    resolution: Resolution::init(match old.resolution.tag {
-                        ResolutionTag::Root => TaggedValue::Root,
-                        ResolutionTag::Npm => TaggedValue::Npm(old.resolution.npm().migrate()),
-                        ResolutionTag::Folder => TaggedValue::Folder(*old.resolution.folder()),
-                        ResolutionTag::LocalTarball => {
-                            TaggedValue::LocalTarball(*old.resolution.local_tarball())
+                    resolution: Resolution::init(match old.resolution.kind() {
+                        ResolutionKind::Root => TaggedValue::Root,
+                        ResolutionKind::Npm(npm) => TaggedValue::Npm(npm.migrate()),
+                        ResolutionKind::Folder(folder) => TaggedValue::Folder(*folder),
+                        ResolutionKind::LocalTarball(tarball) => {
+                            TaggedValue::LocalTarball(*tarball)
                         }
-                        ResolutionTag::Github => TaggedValue::Github(*old.resolution.github()),
-                        ResolutionTag::Git => TaggedValue::Git(*old.resolution.git()),
-                        ResolutionTag::Symlink => TaggedValue::Symlink(*old.resolution.symlink()),
-                        ResolutionTag::Workspace => {
-                            TaggedValue::Workspace(*old.resolution.workspace())
-                        }
-                        ResolutionTag::RemoteTarball => {
-                            TaggedValue::RemoteTarball(*old.resolution.remote_tarball())
+                        ResolutionKind::Github(github) => TaggedValue::Github(*github),
+                        ResolutionKind::Git(git) => TaggedValue::Git(*git),
+                        ResolutionKind::Symlink(symlink) => TaggedValue::Symlink(*symlink),
+                        ResolutionKind::Workspace(workspace) => TaggedValue::Workspace(*workspace),
+                        ResolutionKind::RemoteTarball(tarball) => {
+                            TaggedValue::RemoteTarball(*tarball)
                         }
                         _ => {
                             return Err(crate::Error::LockfileValidationFailedInvalidResolutionTag);

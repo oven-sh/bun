@@ -21,7 +21,7 @@ use crate::lifecycle_script_runner::{
     InstallCtx, LifecycleScriptSubprocess as RealLifecycleScriptSubprocess,
 };
 use crate::lockfile_real::package::scripts::List as ScriptsList;
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::lockfile::{Lockfile, Package};
 use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_package_id};
 
@@ -121,20 +121,16 @@ impl PackageManager {
                 };
 
                 let mut buf = bun_paths::path_buffer_pool::get();
-                let folder_path: &ZStr = match pkg.resolution.tag {
-                    ResolutionTag::Git => directories::cached_git_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.git(),
-                        patch_hash,
+                let folder_path: &ZStr = match pkg.resolution.kind() {
+                    ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
+                        self, &mut buf, git, patch_hash,
                     ),
-                    ResolutionTag::Github => directories::cached_github_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.github(),
-                        patch_hash,
-                    ),
-                    ResolutionTag::Npm => {
+                    ResolutionKind::Github(github) => {
+                        directories::cached_github_folder_name_print_auto(
+                            self, &mut buf, github, patch_hash,
+                        )
+                    }
+                    ResolutionKind::Npm(npm) => {
                         let name = pkg
                             .name
                             .slice(self.lockfile.buffers.string_bytes.as_slice());
@@ -142,11 +138,11 @@ impl PackageManager {
                             self,
                             &mut buf,
                             name,
-                            pkg.resolution.npm().version,
+                            npm.version,
                             patch_hash,
                         )
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         directories::cached_tarball_folder_name(
                             self,
                             &mut buf,

@@ -70,10 +70,11 @@ impl SpawnSyncEventLoop {
 
         let this = Box::new(Self {
             uws_loop,
-            event_loop: Box::new(EventLoop::with_uws_loop(vm, loop_)),
+            event_loop: Box::new(EventLoop::new(NonNull::from(vm), loop_)),
         });
 
         let event_loop = this.event_loop();
+        event_loop.copy_global_from(vm);
         let _ = event_loop
             .isolated_poster
             .set(IsolatedPoster::new(event_loop));

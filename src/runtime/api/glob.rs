@@ -257,7 +257,6 @@ pub(crate) struct WalkTask {
     err: Option<WalkTaskErr>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct WalkJs {
     promise: JSPromiseStrong,
 }

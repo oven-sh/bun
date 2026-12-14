@@ -164,11 +164,8 @@ impl<T: ?Sized, P> Eq for ParentRef<T, P> {}
 
 // SAFETY: `ParentRef<T>` is morally `&'parent T` (Deref/get only); `assume_mut`
 // is `unsafe` and its cross-thread caller must separately establish `T: Send`.
-// Match `&T` auto-trait rules: `&T: Send ⇔ T: Sync`, `&T: Sync ⇔ T: Sync`.
+// Match `&T` auto-trait rules: `&T: Send ⇔ T: Sync`.
 unsafe impl<T: ?Sized + Sync, P> Send for ParentRef<T, P> {}
-// SAFETY: same as the `Send` impl above — `ParentRef<T>` projects only `&T`, so
-// sharing `&ParentRef<T>` across threads is sound exactly when `T: Sync`.
-unsafe impl<T: ?Sized + Sync, P> Sync for ParentRef<T, P> {}
 
 #[cfg(all(test, not(debug_assertions)))]
 const _: () = {

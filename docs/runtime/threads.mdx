@@ -265,23 +265,35 @@ In a compiled executable, a loop that makes no calls can take up to 2,048 iterat
 
 ### Operations that pause every thread
 
-A few operations pause all other threads while they run. That's harmless now and then, but doing one for every object or request can make many threads slower than one. Set `BUN_JSC_logGC=1` to print a `one stopped the others` line for each pause.
+A few operations pause all other threads while they run. That's harmless now and then, but doing one for every object or request can make many threads slower than one. In small benchmarks with four busy threads, each pause took 10 to 50 microseconds. Set `BUN_JSC_logGC=1` to print a `one stopped the others` line for each pause.
 
-- Transferring or resizing an `ArrayBuffer`
-- `RegExp.prototype.compile()`
-- Taking a heap snapshot
+| Operation                                                                  | How to avoid it                                                                             |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Transferring or resizing an `ArrayBuffer`                                  | Pass the buffer itself to the other thread. Use `subarray()` or `slice()` for a part of it. |
+| `RegExp.prototype.compile()`                                               | Create a new `RegExp`.                                                                      |
+| `Atomics` on the `lastIndex` of a `RegExp` or on an element of `arguments` | Keep the value in a plain object.                                                           |
+| Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
 
-In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
+In a compiled executable the following can pause too, even on an object that only one thread uses:
 
-- `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor, in code that takes any object and any key. With the key and the descriptor written in the call it usually doesn't pause, and that property is slower to access instead. The same goes for a helper function with the descriptor written in it, if you call it directly with a string literal as the key and it gets only a few kinds of objects.
-- `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
-- Replacing a function that a TypeScript `namespace` exports
-- Defining `length` on a typed array
-- Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
-- Replacing a getter or setter of a prototype that another thread has used
-- Changing the prototype of an array or of another prototype
-- `Thread.restrict()`
-- Storing a value of [the wrong type](#values-of-the-wrong-type) in a TypeScript field
+| Operation                                                                                                                                                 | How to avoid it                                                                                                                                                                    |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Object.defineProperty()` or `Object.defineProperties()` that changes the attributes of an existing property or makes it an accessor, with a computed key | Define the property without declaring or assigning it first. Or write the key and the descriptor in the call. That usually doesn't pause, but makes the property slower to access. |
+| `Object.freeze()`, `Object.seal()` or `Object.preventExtensions()` on a class instance, in code that takes any object                                     | Call it on `this` in the constructor, or use object literals. These usually don't pause.                                                                                           |
+| `delete object[key]` on a class instance, in code that takes any object                                                                                   | Write the name, as in `delete object.name`, or assign `undefined`.                                                                                                                 |
+| Deleting a property of a prototype or of `globalThis`, or turning one into an accessor                                                                    | Assign `undefined` instead of deleting. Define accessors before you start threads.                                                                                                 |
+| Replacing a getter or setter of a prototype that another thread has used                                                                                  | Keep one accessor, and change a variable that it reads.                                                                                                                            |
+| Changing the prototype of an array or of another prototype                                                                                                | Create the object with its final prototype, with `class List extends Array` or `Object.create()`.                                                                                  |
+| Defining an accessor for an index of an array or of a prototype                                                                                           | Use a `Proxy`.                                                                                                                                                                     |
+| Defining `length` on a typed array                                                                                                                        | Use `subarray()`.                                                                                                                                                                  |
+| Freezing a `RegExp` that has the `g` or `y` flag                                                                                                          | Skip regular expressions in a deep-freeze helper.                                                                                                                                  |
+| Replacing a function that a TypeScript `namespace` exports                                                                                                | Replace it before you start threads.                                                                                                                                               |
+| `Thread.restrict()`                                                                                                                                       | Restrict a few long-lived objects, not one for each request.                                                                                                                       |
+| Storing a value of [the wrong type](#values-of-the-wrong-type) in a TypeScript field                                                                      | Declare every type that the field holds.                                                                                                                                           |
+
+A helper function around `Object.defineProperty()` usually doesn't pause either, if the descriptor is written in it, you call it directly with a string literal as the key, and it gets only a few kinds of objects.
+
+Packages and decorators can do these for you. Immer can pause when it produces class instances, and MobX when it makes the fields of a class observable. Neither paused for plain objects in the same benchmarks.
 
 ### Values of the wrong type
 

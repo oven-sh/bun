@@ -73,6 +73,52 @@ describe.each([
   });
 });
 
+test("a loop keeps the stores that it has made before it throws", async () => {
+  const reads = ["weightOf(item)", "late", "lateItem.weight", "Late.weight"];
+  const loopWith = (read: string, first: number) => `(() => {
+    class Item { weight = 2; }
+    function weightOf(item) { return item.weight; }
+    function step(a, b, count, at, item) {
+      for (let i = 0; i < count; i++) {
+        let weight = 1;
+        a[i] += 1;
+        if (i === at) weight = ${read};
+        b[i] += weight;
+      }
+    }
+    function make(count) {
+      const list = [];
+      for (let i = 0; i < count; i++) list.push(i + ${first});
+      return list;
+    }
+    function run() {
+      const seen = new Set();
+      for (let round = 0; round < 40; round++) {
+        const a = make(4), b = make(4), at = round & 1 ? 2 : -1;
+        const thread = new Thread(() => { if (process.argv.length > 9) a[0] = b[0] = ${first}; });
+        try {
+          step(a, b, a.length, at, at < 0 ? new Item() : null);
+        } catch {
+          seen.add([a, b].map(list => list.map((x, i) => x - i - ${first}).join("")).join());
+        }
+        thread.join();
+      }
+      console.log(...seen);
+    }
+    run();
+    const late = process.argv.length > 9 ? 2 : 3, lateItem = new Item();
+    class Late { static weight = 3; }
+    if (process.argv.length > 9) run();
+  })();`;
+  const loops = reads.flatMap(read => [loopWith(read, 0), loopWith(read, 0.5)]);
+  using dir = tempDir("threads-loop-throws", { "main.mjs": loops.join("\n") });
+  const executable = join(String(dir), isWindows ? "program.exe" : "program");
+  expect(await run(bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable)).toMatchObject({
+    exitCode: 0,
+  });
+  expect(await run(executable)).toEqual({ stdout: "1110,1100\n".repeat(loops.length), stderr: "", exitCode: 0 });
+}, 120_000);
+
 test("the code for reads that may be of one element does not grow with the number of their pairs", async () => {
   async function sizeWith(numberOfTerms: number) {
     const terms = Array.from({ length: numberOfTerms }, (_, k) => `sum += x[${k}] * y[at + ${k}] * word[i];`);

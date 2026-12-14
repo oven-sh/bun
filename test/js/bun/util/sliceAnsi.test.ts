@@ -1222,6 +1222,16 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi(cluster + "Z", -1)).toBe("Z");
       expect(Bun.sliceAnsi("Z" + cluster + "Z", 1, 302)).toBe(cluster);
     });
+
+    test("more Prepends than the width cap of a cluster are sliced at the width Bun.stringWidth gives", () => {
+      // U+0D4E is a Prepend of width 1. A cluster counts at most 1023 columns of Prepends.
+      const cluster = Buffer.alloc(1100 * 3, "\u0D4E").toString() + "a";
+      const width = Bun.stringWidth(cluster);
+      expect(width).toBe(1024);
+      expect(Bun.sliceAnsi(cluster + "Z", width)).toBe("Z");
+      expect(Bun.sliceAnsi(cluster + "Z", -1)).toBe("Z");
+      expect(Bun.sliceAnsi("Z" + cluster + "Z", 1, 1 + width)).toBe(cluster);
+    });
   });
 
   // ======================================================================

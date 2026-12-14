@@ -2004,6 +2004,15 @@ describe("clusters that start with a Prepend", () => {
     expect(widthInBothModes(cluster)).toEqual([narrow, wide]);
   });
 
+  test("more Prepends than the width cap of a cluster count the same on every path", () => {
+    // A cluster counts at most 1023 columns of Prepends. U+0D4E is 1 wide.
+    const prepends = Buffer.alloc(1100 * 3, "\u0D4E").toString();
+    expect(widthInBothModes(prepends)).toEqual([1023, 1023]);
+    expect(widthInBothModes(prepends + "a")).toEqual([1024, 1024]);
+    expect(widthInBothModes(prepends + "\u6F22")).toEqual([1025, 1025]);
+    expect(widthInBothModes(prepends + "\u6F22\uFE0F")).toEqual([1025, 1025]);
+  });
+
   test("the width is the width of the Prepends plus the width of the rest", () => {
     const prepends = [0x600, 0x605, 0x6dd, 0x70f, 0x8e2, 0x890, 0xd4e, 0x110bd, 0x111c2].map(cp =>
       String.fromCodePoint(cp),

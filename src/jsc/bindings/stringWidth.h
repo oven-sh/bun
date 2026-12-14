@@ -68,8 +68,8 @@ bool graphemeBreak(char32_t cp1, char32_t cp2, uint8_t& state);
 // The terminal width of one grapheme cluster. Leading Prepends (GB9b) add their own width, and the codepoint after them is the base.
 struct GraphemeState {
     char32_t baseCp = 0;
-    uint16_t nonEmojiWidth = 0; // accumulated width from the base on, saturates at 1023
-    uint16_t prependWidth = 0; // accumulated width of the Prepends before the base, saturates at 1023
+    uint16_t nonEmojiWidth = 0; // accumulated width from the base on (of the Prepends while there is no base), saturates at 1023
+    uint16_t prependWidth = 0; // accumulated width of the Prepends before the base
     uint8_t basePacked = 0; // classification byte of the base
     uint8_t baseWidth = 0; // width of the base (0, 1 or 2)
     bool joined = false; // a codepoint joined the base
@@ -118,7 +118,7 @@ struct GraphemeState {
     void add(char32_t cp, uint8_t packed, bool ambiguousAsWide)
     {
         if (holdsOnlyPrepends()) [[unlikely]] {
-            rebase(cp, packed, ambiguousAsWide);
+            addToPrepends(cp, packed, ambiguousAsWide);
             return;
         }
         addAfterBase(cp, packed, ambiguousAsWide);
@@ -147,11 +147,17 @@ struct GraphemeState {
     size_t width() const { return prependWidth + widthFromBase(); }
 
 private:
-    NEVER_INLINE void rebase(char32_t cp, uint8_t packed, bool ambiguousAsWide)
+    // Another Prepend adds to the one saturating width of the Prepends. Any other codepoint becomes the base.
+    NEVER_INLINE void addToPrepends(char32_t cp, uint8_t packed, bool ambiguousAsWide)
     {
-        const uint32_t prepends = static_cast<uint32_t>(prependWidth) + nonEmojiWidth;
+        if (graphemeBreakClassFromFused(packed) == GraphemeBreakClass::Prepend) {
+            const uint32_t newWidth = static_cast<uint32_t>(nonEmojiWidth) + widthFromFused(packed, ambiguousAsWide);
+            nonEmojiWidth = static_cast<uint16_t>(std::min<uint32_t>(newWidth, 1023));
+            return;
+        }
+        const uint16_t prepends = nonEmojiWidth;
         reset(cp, packed, ambiguousAsWide);
-        prependWidth = static_cast<uint16_t>(std::min<uint32_t>(prepends, 1023));
+        prependWidth = prepends;
     }
 
     size_t widthFromBase() const

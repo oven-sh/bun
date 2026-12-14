@@ -495,7 +495,7 @@ fn read_what_file_writes_by(
         return Written::default();
     }
     hir.text = Cow::Borrowed(text);
-    let fold = FoldInputs::new(FoldOptions::default(), arena);
+    let fold = FoldInputs::new(FoldOptions::default(), arena).finding_only_import_sites();
     let given: Vec<Atom> = Jest::GLOBALS
         .iter()
         .map(|name| atoms.intern(name.as_bytes()))
@@ -1245,14 +1245,16 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeOnDisk, FindSites, LastWords, SearchForImporters, find_importers_outside_run,
-        find_importers_outside_run_in_rounds, find_last_words_written, find_sites_by_analysis,
-        find_sites_of_file, list_spellings, read_what_file_writes, read_what_file_writes_by,
-        without_extension,
+        CodeOnDisk, FindSites, LastWords, SearchForImporters, SitesOfFile,
+        find_importers_outside_run, find_importers_outside_run_in_rounds, find_last_words_written,
+        find_sites_by_analysis, find_sites_of_file, list_spellings, read_what_file_writes,
+        read_what_file_writes_by, without_extension,
     };
     use crate::ir::parallel::run_serially;
-    use bun_sema::atom::Interner;
-    use bun_sema::session::Session;
+    use bun_sema::atom::{Atom, Interner};
+    use bun_sema::fold::{FoldInputs, FoldOptions};
+    use bun_sema::hir::File;
+    use bun_sema::session::{Arena, Session};
     use bun_sema::util::{FxHashMap, FxHashSet};
 
     #[test]
@@ -1365,6 +1367,17 @@ mod tests {
                 assert_eq!(read(texts[*at], &atoms), alone[*at], "{}", texts[*at]);
             }
         }
+    }
+
+    fn find_sites_by_whole_analysis<'s>(
+        hir: &mut File<'s>,
+        _: &FoldInputs<'s>,
+        given: &[Atom],
+        atoms: &Interner<'s>,
+        arena: &'s Arena,
+    ) -> SitesOfFile {
+        let fold = FoldInputs::new(FoldOptions::default(), arena);
+        find_sites_by_analysis(hir, &fold, given, atoms, arena)
     }
 
     #[test]
@@ -1483,6 +1496,13 @@ mod tests {
             "import { a } from \"./a\"; export class B { constructor(private a: number) {} }",
             "import { a } from \"./a\"; let x: import(\"./b\").a; let y: typeof import(\"./c\");",
             "import { a } from \"./a\" with { type: \"json\" }; export const b = a;",
+            "import path from \"path\"; const load = n => require(path.join(__dirname, n)); load(\"./a\"); require(\"./b\" + \".js\");",
+            "import fs from \"fs\"; import { join } from \"path\"; fs.readFileSync(join(import.meta.dirname, \"./a\" + x)); require(\"./b\" + \"c\");",
+            "import fs from \"fs\"; const at = new URL(\"./a\", import.meta.url); fs.writeFileSync(at, \"\"); import(at.href); import(\"./b\" + \"c\");",
+            "new Worker(new URL(\"./w\" + \".ts\", import.meta.url)); import(\"./a\" + \"b\");",
+            "class Pool extends Worker { constructor() { super(\"./a\" + \"b\"); } } import(\"./c\" + \"d\");",
+            "function* names() { yield \"./a\"; yield \"./b\"; } for (const name of names()) require(name); require(\"./c\" + \"d\");",
+            "import { createRequire } from \"module\"; const load = createRequire(import.meta.url); delete load.cache[load.resolve(\"./a\" + \"b\")];",
         ];
         for text in texts {
             for path in [
@@ -1490,17 +1510,22 @@ mod tests {
                 b"/made-up/other/file.tsx",
                 b"/made-up/other/file.js",
             ] {
-                let [short, full] =
-                    [find_sites_of_file as FindSites, find_sites_by_analysis].map(|find_sites| {
-                        let session = Session::new();
-                        let atoms = Interner::new_in(&session);
-                        let mut written =
-                            read_what_file_writes_by(find_sites, path, text.as_bytes(), &atoms);
-                        written.paths.sort();
-                        written.paths.dedup();
-                        (written.takes_from_test_runner, written.paths)
-                    });
+                let [short, sites_alone, full] = [
+                    find_sites_of_file as FindSites,
+                    find_sites_by_analysis,
+                    find_sites_by_whole_analysis,
+                ]
+                .map(|find_sites| {
+                    let session = Session::new();
+                    let atoms = Interner::new_in(&session);
+                    let mut written =
+                        read_what_file_writes_by(find_sites, path, text.as_bytes(), &atoms);
+                    written.paths.sort();
+                    written.paths.dedup();
+                    (written.takes_from_test_runner, written.paths)
+                });
                 assert_eq!(short, full, "{text} {}", path.escape_ascii());
+                assert_eq!(sites_alone, full, "{text} {}", path.escape_ascii());
             }
         }
     }

@@ -1547,10 +1547,48 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi("\u{1F1FA}\u{1F1F8}xy", 0, 4)).toBe("\u{1F1FA}\u{1F1F8}xy");
     });
 
+    test("a cluster of 256 columns or more has the width that Bun.stringWidth gives it", () => {
+      for (const width of [255, 256, 257, 512]) {
+        // A consonant, then virama + consonant repeated: one cluster, one column for each consonant.
+        const chain = "\u0915" + Buffer.alloc(6 * (width - 1), "\u094D\u0915").toString();
+        const s = "ab" + chain + "xyz";
+        expect(Bun.stringWidth(chain)).toBe(width);
+        // A negative index counts this chain at the width that Bun.stringWidth gives it.
+        expect(Bun.sliceAnsi(s, -3)).toBe("xyz");
+        expect(Bun.sliceAnsi(s, 0, -3)).toBe("ab" + chain);
+        expect(Bun.sliceAnsi(s, 2, 2 + width)).toBe(chain);
+        expect(Bun.sliceAnsi(s, -4, undefined, { ellipsis: "\u2026" })).toBe("\u2026xyz");
+      }
+    });
+
     test("trailing joiner at end boundary is included with its base", () => {
       // 👍🏿 at cols 8-10, slice to 10 should include the skin-tone
       // modifier (belongs to the base at col 8).
       expect(Bun.sliceAnsi("aaaaaaaa\u{1F44D}\u{1F3FF}", 0, 10)).toBe("aaaaaaaa\u{1F44D}\u{1F3FF}");
+    });
+
+    test("each place that adds a cluster width counts 256 columns or more", () => {
+      for (const width of [255, 256, 257, 512]) {
+        const chain = "\u0915" + Buffer.alloc(6 * (width - 1), "\u094D\u0915").toString();
+        // The cluster is the last one: its width completes the total that a negative index counts from.
+        expect(Bun.sliceAnsi("xyz" + chain, -width)).toBe(chain);
+        // An escape sequence and then ASCII follow the cluster. The range ends where the cluster ends.
+        expect(Bun.sliceAnsi("ab" + chain + "\x1b[0mxyz", 2, 2 + width)).toBe(chain);
+        // The input ends after the cluster. A color that opens at the end of the range is not kept.
+        expect(Bun.sliceAnsi("ab" + chain + "\x1b[31m", 0, 2 + width)).toBe("ab" + chain);
+        // A cut at the end with an ellipsis. The cluster ends before the ellipsis, or starts in its column.
+        expect(Bun.sliceAnsi("ab" + chain + "xyz", 0, 2 + width + 2, "\u2026")).toBe("ab" + chain + "x\u2026");
+        expect(Bun.sliceAnsi("ab" + chain + "xyz", 0, 2 + width + 1, "\u2026")).toBe("ab" + chain + "\u2026");
+        expect(Bun.sliceAnsi("abcdefghi" + chain, 0, 10, "\u2026")).toBe("abcdefghi\u2026");
+      }
+      // 128 Hangul choseong are one cluster of 256 columns. So is a Thai letter with 255 SARA AM.
+      expect(Bun.sliceAnsi(Buffer.alloc(3 * 128, "\u1100").toString() + "Z", 1)).toBe("Z");
+      expect(Bun.sliceAnsi("\u0E01" + Buffer.alloc(3 * 255, "\u0E33").toString() + "Z", 1)).toBe("Z");
+      // Bun.stringWidth stops counting this chain at a maximum. sliceAnsi stops at the same column.
+      const long = "\u0915" + Buffer.alloc(6 * 1023, "\u094D\u0915").toString();
+      const longWidth = Bun.stringWidth(long);
+      expect(Bun.sliceAnsi("ab" + long + "xyz", 2, 2 + longWidth)).toBe(long);
+      expect(Bun.sliceAnsi("ab" + long + "xyz", 2 + longWidth, 3 + longWidth)).toBe("x");
     });
   });
 

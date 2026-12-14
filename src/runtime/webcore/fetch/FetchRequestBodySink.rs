@@ -42,11 +42,7 @@ impl FetchRequestBodySink {
         }
     }
 
-    pub(crate) fn start(
-        &self,
-        stream_start: &Start,
-        _: &bun_jsc::ScriptExecutionContext,
-    ) -> bun_sys::Result<()> {
+    pub(crate) fn start(&self, stream_start: &Start) -> bun_sys::Result<()> {
         if self.ended.get() {
             return bun_sys::Result::Ok(());
         }
@@ -200,19 +196,10 @@ impl FetchRequestBodySink {
 impl crate::webcore::sink::JsSinkType for FetchRequestBodySink {
     const NAME: &'static str = Self::NAME;
 
-    crate::impl_js_sink_forwarders!(start_takes_context);
+    crate::impl_js_sink_forwarders!();
 
-    type Entered<'a> = &'a Self;
-    unsafe fn enter<'a>(this: core::ptr::NonNull<Self>) -> &'a Self {
-        // SAFETY: trait contract.
-        unsafe { this.as_ref() }
-    }
-
-    fn end_from_js(
-        this: &mut Self::Entered<'_>,
-        cx: &bun_jsc::JsThread<'_>,
-    ) -> bun_sys::Result<JSValue> {
-        Self::end_from_js(this, cx)
+    fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+        Self::end_from_js(self, cx)
     }
 }
 
@@ -221,12 +208,7 @@ impl crate::webcore::sink::ControlledSink for FetchRequestBodySink {
         AnyControlledSink::FetchRequestBodySink(this)
     }
 
-    unsafe fn controller_finalize(this: *mut Self) {
-        // SAFETY: trait contract. The tasklet owns `*this`, and `task` can be its last ref.
-        drop(unsafe { (*this).task.take() });
-    }
-
-    fn source<'a>(this: &'a mut Self::Entered<'_>) -> &'a Cell<SourceHandle> {
-        &this.source
+    fn source(&self) -> &Cell<SourceHandle> {
+        &self.source
     }
 }

@@ -8,7 +8,7 @@ use crate::dependency::DependencyExt as _;
 use crate::lockfile::override_map::OverrideMap;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, Package};
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_id};
 
 use super::add_catalog;
@@ -297,9 +297,11 @@ fn edit_update_targets(
         let names = lockfile.packages.items_name();
         for pkg_id in 0..resolutions.len() {
             let res = resolutions[pkg_id];
-            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.tag {
-                ResolutionTag::Root => (None, b""),
-                ResolutionTag::Workspace => (Some(name_hashes[pkg_id]), res.workspace().slice(buf)),
+            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.kind() {
+                ResolutionKind::Root => (None, b""),
+                ResolutionKind::Workspace(workspace) => {
+                    (Some(name_hashes[pkg_id]), workspace.slice(buf))
+                }
                 _ => continue,
             };
             let name = names[pkg_id].slice(buf);

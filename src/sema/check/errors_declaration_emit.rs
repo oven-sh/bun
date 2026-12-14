@@ -426,7 +426,7 @@ fn nested_module_declaration(hir: &File, m: ModuleId) -> Option<StmtId> {
 
 /// `PositionsAreOnSameLine`
 fn positions_are_on_same_line(text: &[u8], pos1: usize, pos2: usize) -> bool {
-    (pos1.min(pos2)..pos1.max(pos2)).all(|at| super::spans::line_break_len(text, at) == 0)
+    (pos1.min(pos2)..pos1.max(pos2)).all(|at| !super::spans::is_line_break_at(text, at))
 }
 
 /// An element of a list. `range` is `Pos()` and `End()` of the node it's emitted for, which locate its comments.

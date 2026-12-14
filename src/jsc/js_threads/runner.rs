@@ -174,9 +174,7 @@ impl VirtualMachine {
     }
 
     fn send_last_messages_of_threads(&self) {
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.send_last_messages_of_threads)(self);
-        }
+        (runtime_hooks().send_last_messages_of_threads)(self);
     }
 
     /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
@@ -623,7 +621,7 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
         + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
         + vm.active_tasks.get();
     let owners = usize::from(!vm.child_workers.get().is_empty()) + vm.graph_contexts.get().len();
-    let timers = runtime_hooks().map_or(0, |hooks| (hooks.epoch_of_program_timers)());
+    let timers = (runtime_hooks().epoch_of_program_timers)();
     (polls as u64)
         ^ (u64::from(refs) << 12)
         ^ ((tasks as u64) << 24)
@@ -686,7 +684,7 @@ impl StateSetAside {
     }
 
     fn replace_matcher_pass(pass: *const ()) -> *const () {
-        runtime_hooks().map_or(pass, |it| (it.replace_matcher_pass)(pass))
+        (runtime_hooks().replace_matcher_pass)(pass)
     }
 
     fn take(vm: &VirtualMachine) -> Self {
@@ -734,9 +732,7 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
         {
             // Each counts in this seat, and the teardown of the VM only has the first.
-            if let Some(hooks) = runtime_hooks() {
-                (hooks.cancel_timers)(vm, None);
-            }
+            (runtime_hooks().cancel_timers)(vm, None);
             break;
         }
         close_what_is_left(vm);

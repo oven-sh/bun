@@ -755,7 +755,8 @@ test.concurrent.each([
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["true\n", "", 0]);
 });
 
-test.concurrent(
+// `bun test --aot` gives its tests five seconds, so these do not share the processors with other compilations.
+test.serial(
   "threads import through the loader at once in a test run",
   async () => {
     const names = Array.from({ length: isDebug || isASAN ? 40 : 200 }, (_, index) => `lib${index}`);
@@ -789,7 +790,7 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "threads wait for the factory of a mock, in each realm of a test run",
   async () => {
     const testFile = (factory: string) => `
@@ -1110,7 +1111,7 @@ test.concurrent.each(["while the list is made", "while the list is walked"])(
   120_000,
 );
 
-test.concurrent.each(["without", "after"])(
+test.serial.each(["without", "after"])(
   "threads import the same modules in a compiled test run, %s a mock",
   async when => {
     const rounds = Array.from({ length: 20 }, (_, round) => round);
@@ -1142,7 +1143,7 @@ test.concurrent.each(["without", "after"])(
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "threads have loads of their own in a compiled test run without mocks",
   async () => {
     using tests = tempDir("threads-compiled-own-loads", {
@@ -1165,7 +1166,7 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "a file that registers a plugin and throws on a thread keeps its error in a compiled test run",
   async () => {
     using tests = tempDir("threads-compiled-registers", {
@@ -1185,7 +1186,7 @@ test.concurrent(
 
 const mockOf = (name: string) =>
   `import { mock } from "bun:test"; mock.module("${name}", async () => (await new Promise(setImmediate), { EOL: "replaced" }));`;
-test.concurrent.each([
+test.serial.each([
   ["a mock of a file", "./original.mjs", mockOf("./original.mjs")],
   ["a mock of a built-in module", "node:os", mockOf("node:os")],
   ["a mock of a missing package", "missing", mockOf("missing")],
@@ -1214,7 +1215,7 @@ test.concurrent.each([
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "another thread in the file of a pending factory is not taken for the factory",
   async () => {
     const testFile = (starts: string, asks: string) => `

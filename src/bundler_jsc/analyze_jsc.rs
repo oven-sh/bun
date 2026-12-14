@@ -69,9 +69,7 @@ fn to_js_module_record<'a>(
     // only the call above grows the VM's, and nothing below loads another module.
     let identifiers = unsafe { bun_opaque::ffi::slice(identifiers, identifier_count) };
     // Every id goes through here: in range (or a sentinel, which
-    // `IdCursor` already vetted) and materialized. `STAR_SOURCE` is only the
-    // import name of a source phase import or export, which the arms below
-    // take before they ask for an identifier.
+    // `IdCursor` already vetted) and materialized.
     let ready = |id: StringID| -> Result<&Identifier, analyze::ModuleInfoError> {
         let Some(target) = identifiers.get(id.0 as usize) else {
             if id == StringID::STAR_SOURCE {

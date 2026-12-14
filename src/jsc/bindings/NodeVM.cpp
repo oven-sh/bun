@@ -367,9 +367,7 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner(), phase));
 }
 
-// What Node does with the `module` that importModuleDynamically() gives for `import.source()`. It always throws: a
-// namespace object is not a module, and no vm.Module has a module source object. A vm.Module is told by its `status`
-// and `identifier`, which are strings.
+// What Node does with the `module` that importModuleDynamically() gives for `import.source()`: it always throws, as no vm.Module has a module source object.
 static JSC::EncodedJSValue throwModuleSourceIsNotDefined(JSGlobalObject* globalObject, JSValue module)
 {
     VM& vm = globalObject->vm();

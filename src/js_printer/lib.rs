@@ -83,18 +83,13 @@ pub mod analyze_transpiled_module {
     #[repr(u8)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum RecordKind {
-        /// module_name, import_name, local_name, fetch_parameters
-        ///
-        /// `import_name = STAR_SOURCE` is `import source local_name from "mod"`.
+        /// module_name, import_name, local_name, fetch_parameters. `import_name = STAR_SOURCE` is `import source local_name from "mod"`.
         ImportInfoSingle,
         /// module_name, import_name, local_name, fetch_parameters
         ImportInfoSingleTypeScript,
         /// module_name, import_name = '*', local_name, fetch_parameters
         ImportInfoNamespace,
-        /// export_name, import_name, module_name, fetch_parameters
-        ///
-        /// `import_name = STAR_NAMESPACE` / `STAR_SOURCE` is `export { x }` of
-        /// a namespace import / of a source phase import.
+        /// export_name, import_name, module_name, fetch_parameters. `import_name = STAR_NAMESPACE` / `STAR_SOURCE` is `export { x }` of a namespace import / of a source phase import.
         ExportInfoIndirect,
         /// export_name, local_name, padding, fetch_parameters (for local => indirect conversion)
         ExportInfoLocal,
@@ -297,14 +292,13 @@ pub mod analyze_transpiled_module {
         /// uW…  per record: its string ids [, host-defined type]
         /// ```
         ///
-        /// phase is a `ModulePhase` in two bits. fetch-kind 0..=3 is None /
-        /// JavaScript / WebAssembly / JSON and 4 means a host-defined type id
-        /// follows. `STAR_NAMESPACE` / `STAR_DEFAULT` / `STAR_SOURCE` are
-        /// written as `table_count` / `table_count + 1` / `table_count + 2`.
-        /// Slots the kind implies (`*` for a namespace import,
-        /// `ExportInfoLocal`'s padding, the fetch parameter itself) are not
-        /// written; `same-name` elides an import's local name when it equals
-        /// the import name.
+        /// fetch-kind 0..=3 is None / JavaScript / WebAssembly / JSON and 4 means
+        /// a host-defined type id follows. `STAR_NAMESPACE` / `STAR_DEFAULT` are
+        /// written as `table_count` / `table_count + 1`. Slots the kind implies
+        /// (`*` for a namespace import, `ExportInfoLocal`'s padding, the fetch
+        /// parameter itself) are not written; `same-name` elides an import's
+        /// local name when it equals the import name.
+        /// phase is a `ModulePhase` in two bits, and `STAR_SOURCE` is written as `table_count + 2`.
         /// `bun_bundler::analyze_transpiled_module` (`Body` / `IdCursor`) reads
         /// this in place when building the `JSModuleRecord`.
         pub fn serialize_body<W: std::io::Write>(
@@ -746,11 +740,11 @@ pub mod analyze_transpiled_module {
                 ids.push(self.str(&other.strings_buf[offset..offset + len]));
                 offset += len;
             }
-            // Record slots also hold `STAR_DEFAULT` / `STAR_NAMESPACE` /
-            // `STAR_SOURCE`, the `ExportInfoLocal` padding word, and bitcast
-            // `FetchParameters` (a string ID for host-defined loaders,
-            // otherwise a sentinel); everything that is not an index into
-            // `other`'s string table is copied through unchanged.
+            // Record slots also hold `STAR_DEFAULT` / `STAR_NAMESPACE`, the
+            // `ExportInfoLocal` padding word, and bitcast `FetchParameters`
+            // (a string ID for host-defined loaders, otherwise a sentinel);
+            // everything that is not an index into `other`'s string table is
+            // copied through unchanged.
             let map = |raw: u32| -> u32 { ids.get(raw as usize).map_or(raw, |id| id.0) };
 
             let (keys, values, phases) = (
@@ -856,9 +850,7 @@ pub mod analyze_transpiled_module {
                             // `import * as z from M; export { z }` is a Namespace export per
                             // spec; encode it as indirect with import_name = STAR_NAMESPACE
                             // so the record stays the same length and toJSModuleRecord
-                            // dispatches to addNamespaceExport. `import source s from M;
-                            // export { s }` is a Source export: import_name = STAR_SOURCE,
-                            // dispatched to addSourceExport.
+                            // dispatches to addNamespaceExport.
                             *k = RecordKind::ExportInfoIndirect;
                             self.buffer[i + 1] = match ip.imported {
                                 Imported::Namespace => StringID::STAR_NAMESPACE,
@@ -869,8 +861,7 @@ pub mod analyze_transpiled_module {
                             self.buffer[i + 3] = ip.fetch_parameters;
                             // In TypeScript, the re-exported import may target a type-only
                             // export that was elided. Convert the import to SingleTypeScript
-                            // so JSC tolerates it being NotFound during linking. A source
-                            // phase import binds the module source and is never a type.
+                            // so JSC tolerates it being NotFound during linking.
                             if let Imported::Single {
                                 record_kinds_idx, ..
                             } = ip.imported

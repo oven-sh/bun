@@ -362,8 +362,7 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
     if (length != 0) {
         const auto& requested = record->requestedModules();
 
-        // A specifier and a type name one module of this module, whatever the phase of the import. As in Node, the
-        // requests that share them are given the same module.
+        // As in Node, the requests of one specifier and type are given the same module, whatever their phases.
         JSC::ModuleMap<unsigned> firstRequestOf;
         for (unsigned i = 0; i < length && i < requested.size(); i++) {
             auto added = firstRequestOf.add(JSC::ModuleMapKey { requested[i].m_specifier.impl(), requested[i].type() }, i);
@@ -412,8 +411,7 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
             // Status::New. Records produced by node:vm never go through the
             // loader's continueModuleLoading (which is what flips New ->
             // Unlinked for the whole graph), so do it for each dependency as
-            // we wire it in. The module of a source phase import is not
-            // visited: Link() takes its record and nothing else.
+            // we wire it in.
             bool isSourcePhase = i < requested.size() && requested[i].m_phase == JSC::ModulePhase::Source;
             if (auto* cyclic = isSourcePhase ? nullptr : dynamicDowncast<JSC::CyclicModuleRecord>(resolvedRecord); cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::New)
                 cyclic->setStatus(JSC::CyclicModuleRecord::Status::Unlinked);

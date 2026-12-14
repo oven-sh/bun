@@ -1331,9 +1331,7 @@ static JSObject* loadedOriginalNamespace(Zig::GlobalObject*, const String& speci
 static String redirectedModuleKey(Zig::GlobalObject*, BunPlugin::OnLoad::RunningModuleMock&, const String& key, const String& mocked);
 static void returnTurn(Zig::GlobalObject*, JSModuleMock*);
 
-// Whether `importer` asks for `loaded` with source phase imports alone. It then has the record of that module, which it
-// does not link or evaluate, and whose own imports are not loaded for it. [[LoadedModules]] has one entry for all the
-// phases of a specifier and keeps the phase of the request that filled it.
+// Whether `importer` asks for `loaded` with source phase imports alone. [[LoadedModules]] has one entry for all the phases of a specifier, with the phase of the request that filled it.
 static bool isSourcePhaseImportOnly(JSC::AbstractModuleRecord* importer, const JSC::AbstractModuleRecord::LoadedModuleRequest& loaded)
 {
     if (loaded.m_phase != JSC::ModulePhase::Source) [[likely]]
@@ -2821,8 +2819,7 @@ __attribute__((noinline, minsize)) static void rankWaitingModuleMocks(Zig::Globa
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
         if (!cyclic || cyclic->isSCCEvaluated())
             return nullptr;
-        // Source phase imports take the record of a module and load none of its imports. While they alone have asked for
-        // the module, no load is under way for it. A load that reaches the record through its importer leaves requests on it.
+        // While source phase imports alone have asked for a module, no load is under way for it. A load through its importer leaves requests on the record.
         if (entry->isRequestedAtSourcePhaseOnly() && cyclic->status() == JSC::CyclicModuleRecord::Status::New && cyclic->resolvedRequests().isEmpty() && cyclic->loadedModules().isEmpty())
             return nullptr;
         return cyclic;

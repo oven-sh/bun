@@ -90,8 +90,7 @@ bun_core::declare_scope!(cache, visible);
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
-/// Version 55: ModuleInfo records the phase of a requested module in two bits, and a source
-/// phase import (`import source x from`) and its re-export with a `*source*` sentinel id.
+/// Version 55: ModuleInfo has two bits for the phase of a requested module, and a sentinel name for `import source`.
 const EXPECTED_VERSION: u32 = 55;
 
 /// Source files smaller than this are not written to / read from the on-disk

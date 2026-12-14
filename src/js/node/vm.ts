@@ -524,8 +524,7 @@ class SourceTextModule extends Module {
 
     // Parse eagerly so a SyntaxError surfaces from the constructor and
     // moduleRequests is available immediately, matching Node where ModuleWrap
-    // compiles the module during construction. A specifier that is imported
-    // at two phases has a request for each.
+    // compiles the module during construction.
     const requests = this[kNative].createModuleRecord();
     this.#moduleRequests = ObjectFreeze(
       ArrayPrototypeMap.$call(requests, (request: { specifier: string; attributes: object; phase: string }) =>
@@ -757,8 +756,7 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     attributes: object,
     phase?: string,
   ) => {
-    // The 4th argument is the name of the phase: "source" for
-    // `import.source()`, "evaluation" for any other dynamic import.
+    // The 4th argument is the name of the phase: "source" for `import.source()`, "evaluation" for any other dynamic import.
     const isSourcePhase = phase === "source";
     const m: unknown = await importModuleDynamically.$call(
       this,

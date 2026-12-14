@@ -143,9 +143,7 @@ const cascadedLoader = {
   kEvaluationPhase: "evaluation",
   kSourcePhase: "source",
   import(specifier: string, parentURL?: string, _importAttributes?: object, phase?: string) {
-    // The REPL gives what this returns to node:vm, which rejects `import.source()`
-    // with ERR_VM_MODULE_NOT_MODULE for anything but a vm.Module, as in Node.
-    // Giving nothing has that result, and a source phase import evaluates nothing.
+    // node:vm rejects `import.source()` with ERR_VM_MODULE_NOT_MODULE for what is not a vm.Module, and the source phase evaluates nothing.
     if (phase === cascadedLoader.kSourcePhase) {
       return undefined;
     }

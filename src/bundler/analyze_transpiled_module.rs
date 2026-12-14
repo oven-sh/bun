@@ -201,9 +201,7 @@ impl<'a> Body<'a> {
     }
 }
 
-/// Reads ids off a [`Body`] in order, mapping the three sentinels back to
-/// `STAR_NAMESPACE` / `STAR_DEFAULT` / `STAR_SOURCE` and rejecting anything
-/// else out of range.
+/// Reads ids off a [`Body`] in order, mapping the sentinels back to `STAR_NAMESPACE` / `STAR_DEFAULT` / `STAR_SOURCE` and rejecting anything else out of range.
 pub struct IdCursor<'a> {
     rem: &'a [u8],
     width: usize,

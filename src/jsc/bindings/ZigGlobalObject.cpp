@@ -940,8 +940,7 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
     if (!record)
         return false;
     auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
-    // Only source phase imports have asked for it. They take the record and load none of the module's imports, so the
-    // record stays as it was made. A load that reaches the record through its importer leaves requests on it.
+    // Only source phase imports have asked for it, so the record stays as it was made. A load through its importer leaves requests on the record.
     if (entry->isRequestedAtSourcePhaseOnly() && (!cyclic || (cyclic->status() == JSC::CyclicModuleRecord::Status::New && cyclic->resolvedRequests().isEmpty() && cyclic->loadedModules().isEmpty())))
         return true;
     if (cyclic)
@@ -4122,8 +4121,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
-    // A compiled module is imported without the loader, and that import has no phase. A build with --aot refuses
-    // `import.defer()` and `import.source()`, so only code that the program loads uncompiled has them.
+    // A compiled module is imported without the loader, and that import has no phase. Only code that the program loads uncompiled has one.
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader) && phase == JSC::ModulePhase::Evaluation) [[unlikely]] {
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
@@ -4571,8 +4569,7 @@ extern "C" JSModuleRecord* Bun__createPrelinkedModuleRecordForPipeline(Zig::Glob
         return record;
     }
     loader->setPrelinkedRecord(vm, moduleIndex, record);
-    // Only source phase imports have asked for this module. They take its record and load none of its imports, so JSC's
-    // walk loads those when another import asks.
+    // Only source phase imports have asked for this module, and they load none of its imports. JSC's walk loads those when another import asks.
     if (auto* entry = loader->getRegisteredMayBeNull(key, ScriptFetchParameters::Type::JavaScript); entry && entry->isRequestedAtSourcePhaseOnly())
         return record;
     registerPrelinkedSubgraph(globalObject, loader, *graph, record, nullptr);
@@ -4613,8 +4610,7 @@ static void collectStandaloneClosure(Zig::GlobalObject* globalObject, JSModuleLo
                 closure.complete = false;
                 continue;
             }
-            // A source phase import takes the record of its module and loads none of that module's imports. JSC's pipeline
-            // makes that record: it knows which modules no other import has asked for yet.
+            // A source phase import loads none of the imports of its module. JSC's pipeline makes that record: it knows which modules no other import asked for.
             if (request.m_phase == JSC::ModulePhase::Source) {
                 closure.complete = false;
                 continue;

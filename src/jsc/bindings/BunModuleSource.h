@@ -9,8 +9,7 @@ class JSModuleLoader;
 
 namespace Bun {
 
-// GlobalObjectMethodTable::moduleLoaderModuleSource: the module source object of `record`, for
-// `import source x from` and `import.source()`. Only the module of a WebAssembly file has one.
+// GlobalObjectMethodTable::moduleLoaderModuleSource, for `import source` and `import.source()`: only the module of a WebAssembly file has a module source.
 JSC::JSObject* moduleLoaderModuleSource(JSC::JSGlobalObject*, JSC::JSModuleLoader*, JSC::AbstractModuleRecord*);
 
 } // namespace Bun

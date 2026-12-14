@@ -4065,8 +4065,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             None
         };
-        // A remapping replaces named and default bindings, and the binding of `import source` is kept as the default one.
-        // `import defer * as ns` has neither, so it stays an import of the module.
+        // A remapping replaces named and default bindings. `import source` keeps its binding as the default one, `import defer * as ns` has neither.
         if macro_remap.is_some() && phase == bun_ast::ImportPhase::Source {
             self.reject_import_phase(
                 phase,

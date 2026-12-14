@@ -715,14 +715,18 @@ impl AbortSignalRef {
 
     pub(crate) fn get_aborted(&self) -> bool {
         if js_threads::enabled() {
-            return self.across_threads.is_published();
+            return self.aborted_for_this_thread();
         }
         self.aborted()
     }
 
     pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {
         if js_threads::enabled() {
-            return across_threads::published_reason(heap, this).unwrap_or(JsLocal::UNDEFINED);
+            let Some(reason) = across_threads::published_reason(heap, this) else {
+                return JsLocal::UNDEFINED;
+            };
+            self.across_threads.did_answer(this.to_js(), true);
+            return reason;
         }
         self.reason(heap)
     }

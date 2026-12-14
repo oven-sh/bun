@@ -1,5 +1,6 @@
 // Run with --useJSThreads, or compiled: `natives-fixture.js <name of a case>`.
 import assert from "node:assert";
+import { EventEmitter, addAbortListener, once } from "node:events";
 import { SourceMap } from "node:module";
 import { BlockList, SocketAddress } from "node:net";
 import { createHistogram } from "node:perf_hooks";
@@ -20,7 +21,7 @@ function together(fn) {
       onThread(() => {
         Atomics.add(gate, "arrived", 1);
         Atomics.notify(gate, "arrived");
-        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS; ) Atomics.wait(gate, "arrived", seen);
+        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS;) Atomics.wait(gate, "arrived", seen);
         return fn(thread);
       }),
     ),
@@ -329,6 +330,52 @@ const cases = {
     );
     const expected = (await heard).map(event => event.target.reason);
     for (const ofThread of reasons) same(ofThread, expected);
+  },
+
+  async "a thread hears of an abort that came between its check and its first listener"() {
+    const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
+    const listen = signal => new Promise(resolve => signal.addEventListener("abort", resolve));
+    const waits = {
+      addEventListener: signal => signal.aborted || listen(signal),
+      throwIfAborted: signal => (signal.throwIfAborted(), signal.aborted, listen(signal)),
+      onabort: signal => signal.aborted || new Promise(resolve => (signal.onabort = resolve)),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(() => {}),
+      sleep: signal => sleep(1e9, null, { signal }).catch(() => {}),
+      addAbortListener: signal => new Promise(resolve => addAbortListener(signal, resolve)),
+    };
+    const isLost = Symbol();
+    for (const [name, wait] of Object.entries(waits)) {
+      const controller = new AbortController();
+      Object.defineProperty(controller.signal, "aborted", {
+        get() {
+          const aborted = get.call(this);
+          if (!aborted) new Thread(() => controller.abort()).join();
+          return aborted;
+        },
+      });
+      const outcome = await onThread(() =>
+        Promise.race([wait(controller.signal), sleep(2000, isLost, { ref: false })]),
+      );
+      same([name, outcome === isLost], [name, false]);
+    }
+
+    // One that could know of the abort gets no event, as without threads.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const heard = await onThread(async () => {
+      let heard = 0;
+      const other = new Thread(() => new AbortController()).join();
+      same([signal.aborted, other.signal.aborted], [false, false]);
+      new Thread(() => (controller.abort(), other.abort())).join();
+      same(other.signal.reason.name, "AbortError");
+      other.signal.addEventListener("abort", () => heard++);
+      same(signal.aborted, true);
+      signal.addEventListener("abort", () => heard++);
+      await onThread(() => signal.addEventListener("abort", () => heard++));
+      await sleep(5);
+      return heard;
+    });
+    same(heard, 0);
   },
 
   async "a signal stops what another thread does"() {

@@ -5,14 +5,17 @@
 //! *stand-in*: a signal of its own, which a task aborts. Of the signal itself it only uses [`State`].
 
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::BTreeMap;
 
 use bun_collections::ArrayHashMap;
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
+use bun_threading::Guarded;
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope, StrongWrapper};
-use crate::js_threads::{Locker, Owner, seats};
+use crate::js_ref::JsCellRefExt as _;
+use crate::js_threads::{Locker, Owner, runner::current_id, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, VmHandle, WeakDomContext,
@@ -24,8 +27,73 @@ pub(super) struct State {
     /// The JS object has its final `reason`.
     is_published: AtomicBool,
     has_stand_ins: AtomicBool,
+    /// In [`READERS`]. 0 if no other thread has read `aborted`.
+    id_among_read: AtomicU32,
     stand_ins: Cell<Option<Box<StandIns>>>,
 }
+
+/// The threads that were told `aborted === false` by a signal that is not theirs. One that adds its first listener after the
+/// abort could not know of it, so it gets the event. It is the last [`MOST_READERS`]: a check and the listener are in one task.
+static READERS: Guarded<Readers> = Guarded::new(Readers {
+    last_id: 0,
+    times: BTreeMap::new(),
+    latest: Vec::new(),
+});
+const MOST_READERS: u64 = 1 << 14;
+static NUMBER_OF_READS: AtomicU64 = AtomicU64::new(0);
+
+/// A signal and a thread.
+type Reader = (u32, u64);
+
+struct Readers {
+    last_id: u32,
+    times: BTreeMap<Reader, u64>,
+    /// That of time `n` is at `n % MOST_READERS`.
+    latest: Vec<Reader>,
+}
+
+impl Readers {
+    fn add(&mut self, reader: Reader) -> u64 {
+        if let Some(&time) = self.times.get(&reader)
+            && is_recent(time)
+        {
+            return time;
+        }
+        let now = NUMBER_OF_READS.fetch_add(1, Ordering::Relaxed);
+        if now < MOST_READERS {
+            self.latest.push(reader);
+        } else {
+            let oldest = &mut self.latest[(now % MOST_READERS) as usize];
+            let oldest = core::mem::replace(oldest, reader);
+            if self.times.get(&oldest) == Some(&(now - MOST_READERS)) {
+                self.times.remove(&oldest);
+            }
+        }
+        self.times.insert(reader, now);
+        now
+    }
+}
+
+fn is_recent(time: u64) -> bool {
+    NUMBER_OF_READS.load(Ordering::Relaxed) - time < MOST_READERS / 2
+}
+
+#[derive(Clone, Copy)]
+struct Answer {
+    reader: Reader,
+    aborted: bool,
+    time: u64,
+}
+
+/// What [`READERS`] has been told last, for a loop that polls a few signals. By the signal.
+#[thread_local]
+static LAST_ANSWERS: [Cell<Answer>; 4] = [const {
+    Cell::new(Answer {
+        reader: (0, 0),
+        aborted: false,
+        time: 0,
+    })
+}; 4];
 
 #[derive(Default)]
 struct StandIns(Vec<StandInsOfVm>);
@@ -84,6 +152,46 @@ impl State {
     #[inline]
     pub(super) fn has_stand_ins(&self) -> bool {
         self.has_stand_ins.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn did_answer(&self, object: JSValue, aborted: bool) {
+        let thread = current_id(VirtualMachine::get());
+        let mut id = self.id_among_read.load(Ordering::Relaxed);
+        let last = LAST_ANSWERS[(id % 4) as usize].get();
+        if id != 0 && last.reader == (id, thread) && last.aborted == aborted && is_recent(last.time)
+        {
+            return;
+        }
+        if (aborted && id == 0) || !object.belongs_to_another_thread() {
+            return;
+        }
+        let mut readers = READERS.lock();
+        id = self.id_among_read.load(Ordering::Relaxed);
+        if id == 0 {
+            id = readers.last_id.wrapping_add(1).max(1);
+            readers.last_id = id;
+            self.id_among_read.store(id, Ordering::Relaxed);
+        }
+        let reader = (id, thread);
+        let time = if aborted {
+            readers.times.remove(&reader);
+            NUMBER_OF_READS.load(Ordering::Relaxed)
+        } else {
+            readers.add(reader)
+        };
+        drop(readers);
+        LAST_ANSWERS[(id % 4) as usize].set(Answer {
+            reader,
+            aborted,
+            time,
+        });
+    }
+
+    /// Whether this thread has reason to expect the event of a signal that is aborted.
+    fn has_missed_abort(&self) -> bool {
+        let id = self.id_among_read.load(Ordering::Relaxed);
+        let reader = (id, current_id(VirtualMachine::get()));
+        id != 0 && READERS.lock().times.contains_key(&reader)
     }
 }
 
@@ -192,6 +300,16 @@ impl AbortSignal {
 }
 
 impl AbortSignalRef {
+    /// `signal.aborted`, on any thread.
+    pub(super) fn aborted_for_this_thread(&self) -> bool {
+        let state = &self.across_threads;
+        let aborted = state.is_published();
+        if let Some(object) = self.this_value.try_get() {
+            state.did_answer(object, aborted);
+        }
+        aborted
+    }
+
     /// One that need not be kept alive again, or else `undefined`.
     pub(crate) fn find_stand_in<'a>(&self, original: Object<'a>, heap: &JsHeap<'a>) -> JSValue {
         let (vm, owner) = (VirtualMachine::get(), seats::owner());
@@ -207,6 +325,7 @@ impl AbortSignalRef {
             Some(reused)
         });
         drop(locker);
+        let reason = reason.filter(|_| found.is_none() && !self.across_threads.has_missed_abort());
         (found.or_else(|| Some(Self::abort(heap, reason?).to_js()))).unwrap_or(JSValue::UNDEFINED)
     }
 
@@ -219,7 +338,10 @@ impl AbortSignalRef {
         EventTarget::stand_in_for(stand_in.base(), heap, original.base());
         let state = &self.across_threads;
         let locker = Locker::cell(original.to_js());
-        if let Some(reason) = published_reason(heap, original) {
+        let reason = published_reason(heap, original);
+        if let Some(reason) = reason
+            && !state.has_missed_abort()
+        {
             drop(locker);
             return Self::abort(heap, reason);
         }
@@ -228,6 +350,10 @@ impl AbortSignalRef {
         });
         let had_stand_ins = state.has_stand_ins.swap(true, Ordering::Relaxed);
         drop(locker);
+        if reason.is_some() {
+            AbortCatchUpTask::post(heap, &Owner::of(stand_in.to_js()), original);
+            return stand_in;
+        }
         // The owner keeps a signal alive that can abort by itself, once it knows that someone would notice.
         if !had_stand_ins {
             AbortCatchUpTask::post(heap, &Owner::of(original.to_js()), original);

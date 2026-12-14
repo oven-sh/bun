@@ -1130,7 +1130,9 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
     if (auto* requireMap = JSC::threadsEnabled() ? dynamicDowncast<JSC::JSMap>(callFrame->argument(2)) : nullptr) [[unlikely]] {
         auto path = keyValue.toPropertyKey(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        claim.acquire(vm, path);
+        auto* owner = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
+        auto* graph = owner ? owner->moduleGraph() : nullptr;
+        claim.acquire(vm, JSC::ModuleClaim::pathIn(vm, graph ? graph->loader()->moduleScope() : globalObject->globalScope(), path));
         RETURN_IF_EXCEPTION(scope, {});
         JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(keyValue));
         RETURN_IF_EXCEPTION(scope, {});

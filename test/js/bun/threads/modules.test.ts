@@ -696,6 +696,46 @@ prints(
   [[1, 2, 1, 2], { app: 2, lib: 2 }, ["ConcurrentAccessError", "ConcurrentAccessError"]],
 );
 
+describe("the same file in another graph or realm is another module", () => {
+  for (const [kind, requireThere] of Object.entries({
+    "Bun.ModuleGraph": `(await new Bun.ModuleGraph().import("./other.mjs")).load`,
+    "ShadowRealm": `await new ShadowRealm().importValue(require.resolve("./other.mjs"), "load")`,
+  }))
+    prints(
+      `so it makes no cycle with that of a ${kind}`,
+      {
+        "main.mjs": `
+          globalThis.requireThere = ${requireThere};
+          const threads = [new Thread(() => require("./a.cjs").sawAll), new Thread(() => require("./b.cjs").isDone)];
+          print(await Promise.all(threads.map(thread => thread.asyncJoin())));`,
+        "other.mjs": `export const load = () => void require("./a.cjs");`,
+        "a.cjs": `
+          if (globalThis.runs && !runs.a) {
+            ran("a");
+            signal("a");
+            until("b");
+            // Nothing would show that the other thread waits. The result does not depend on whether it has got that far.
+            Bun.sleepSync(50);
+            exports.sawAll = require("./b.cjs").isDone;
+          }`,
+        "b.cjs": `until("a"); signal("b"); requireThere(); exports.isDone = true;`,
+      },
+      [true, true],
+    );
+
+  prints(
+    "so a thread that the file has started gets one namespace there",
+    {
+      "main.cjs": `
+        if (typeof isInGraph === "undefined") {
+          const graph = new Bun.ModuleGraph({ globals: { isInGraph: true } });
+          onThread(async () => print((await graph.import(__filename)) === (await graph.import(__filename))));
+        }`,
+    },
+    true,
+  );
+});
+
 test.concurrent.each([[[]], [["--isolate"]]])("module mocks in bun test %j", async flags => {
   using dir = tempDir("threads-modules-mocks", {
     "helpers.mjs": helpers,

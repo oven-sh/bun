@@ -4,6 +4,7 @@
 #include "Bindgen/OwningThread.h"
 #include "BindingsOfThread.h"
 #include "EventLoopTask.h"
+#include "InternalThreads.h"
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
 #include "headers-handwritten.h"
@@ -349,6 +350,8 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void reportUncaughtException(JSGlobalObject* realm, JSC::Exception* exception) final
     {
+        if (Bun__JSThreads__isExcusedError(JSValue::encode(exception)))
+            return;
         Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(defaultGlobalObject(realm->vm()), exception);
     }
 

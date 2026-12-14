@@ -768,6 +768,80 @@ const cases = {
     server.close();
   },
 
+  async "an ending thread reports the unhandled rejection of a close listener"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server);
+    const reports = [];
+    process.on("unhandledRejection", error => reports.push([error.message, Thread.current.id]));
+    const thread = new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1", () => socket.resume().unref());
+      socket.on("close", () => Promise.reject(Object.assign(new Error("own"), { code: "ECONNRESET" })));
+    });
+    await thread.asyncJoin();
+    process.removeAllListeners("unhandledRejection");
+    server.close();
+    assert.deepStrictEqual(reports, [["own", thread.id]]);
+  },
+
+  async "the closing of an unref'd socket is heard, and is not an uncaught error"() {
+    const net = require("node:net");
+    const http = require("node:http");
+    const http2 = require("node:http2");
+    const { once } = require("node:events");
+    const { Readable, finished } = require("node:stream");
+    const stall = (request, response) => request.url === "/never" || response.write("a");
+    const servers = [http.createServer(stall), http2.createServer(stall)];
+    const [port, portOfHttp2] = await Promise.all(servers.map(listen));
+    const connect = () => net.connect(port, "127.0.0.1").resume().unref();
+    const get = path => http.get({ port, host: "127.0.0.1", path });
+    const unanswered = () => get("/never").on("socket", socket => socket.unref());
+    async function httpBody() {
+      const [response] = await once(get("/"), "response");
+      response.socket.unref();
+      await text(response);
+    }
+    async function http2Body() {
+      const request = http2.connect("http://127.0.0.1:" + portOfHttp2).request();
+      await once(request, "response");
+      request.session.unref();
+      await text(request);
+    }
+    function servedRequest() {
+      const { promise, resolve } = Promise.withResolvers();
+      const fetch = request => (server.unref(), resolve(request), new Promise(() => {}));
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
+      const client = net.connect(server.port, "127.0.0.1").resume().unref();
+      client.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n");
+      return promise;
+    }
+    const abortOf = ({ signal }) => once(signal, "abort").then(() => signal.throwIfAborted());
+    for (const [wait, code] of [
+      [() => text(connect()), "ECONNRESET"],
+      [() => Readable.toWeb(connect()).pipeTo(new WritableStream()), "ECONNRESET"],
+      [() => text(connect()).finally(() => require("node:fs").promises.stat(".")), "ECONNRESET"],
+      [() => once(unanswered(), "response"), "ECONNRESET"],
+      [httpBody, "ECONNRESET"],
+      [http2Body, "ERR_HTTP2_STREAM_ERROR"],
+      [() => servedRequest().then(request => request.text()), DOMException.ABORT_ERR],
+      [() => servedRequest().then(abortOf), DOMException.ABORT_ERR],
+    ]) {
+      await new Thread(() => void wait()).asyncJoin();
+      new Thread(wait);
+      await assert.rejects(new Thread(wait).asyncJoin(), { code }, String(wait));
+    }
+    const events = [];
+    await new Thread(() => {
+      unanswered().on("close", () => events.push("close"));
+      finished(connect(), error => {
+        events.push(error.code);
+        throw error;
+      });
+    }).asyncJoin();
+    assert.deepStrictEqual(events.sort(), ["ECONNRESET", "close"]);
+    for (const server of servers) server.unref();
+  },
+
   async "node:http servers and the global agent"() {
     await serveAndAskFromEveryThread(require("node:http"), {});
   },

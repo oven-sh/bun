@@ -596,7 +596,11 @@ function socketCloseListenerInner() {
   if (res) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
-      res.destroy(new ConnResetException("aborted"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("aborted");
+        require("internal/threads").excuseIfUnrefed(socket, error);
+        res.destroy(error);
+      } else res.destroy(new ConnResetException("aborted"));
     }
     closeRequest(req);
     if (!res.aborted && res.readable) {
@@ -608,7 +612,12 @@ function socketCloseListenerInner() {
       // receive a response. The error needs to
       // fire on the request.
       req.socket._hadError = true;
-      emitErrorEvent(req, new ConnResetException("socket hang up"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("socket hang up");
+        // A throw would skip the rest.
+        if (require("internal/threads").excuseIfUnrefed(socket, error)) req.once("error", () => {});
+        emitErrorEvent(req, error);
+      } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
     closeRequest(req);
   }

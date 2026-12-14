@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 06d3fd0b3c842bdd48b7459b39a1d0590254b78148819ca210a12ea6e2a2af48.
+// Written against that file with the SHA-256 e5b217d724dd89d154c87d15da492e2060551a152f1994e3b5b52cb856085f7d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -715,7 +715,11 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
   if (res) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
-      res.destroy(new ConnResetException("aborted"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("aborted");
+        require("internal/threads").excuseIfUnrefed(socket, error);
+        res.destroy(error);
+      } else res.destroy(new ConnResetException("aborted"));
     }
     closeRequest(req);
     if (!res.aborted && res.readable) {
@@ -727,7 +731,12 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
       // receive a response. The error needs to
       // fire on the request.
       req.socket!._hadError = true;
-      emitErrorEvent(req, new ConnResetException("socket hang up"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("socket hang up");
+        // A throw would skip the rest.
+        if (require("internal/threads").excuseIfUnrefed(socket, error)) req.once("error", () => {});
+        emitErrorEvent(req, error);
+      } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
     closeRequest(req);
   }

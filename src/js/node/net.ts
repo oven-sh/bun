@@ -401,6 +401,7 @@ function onWriteComplete(self, handle, status) {
     // https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
     const reason = self.encrypted && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
     err = new ErrnoException(status, "write", reason);
+    if (USES_THREADS && self[kUserUnrefed]) require("internal/threads").excuseIfThreadIsEnding(err);
   } else if (!self.destroyed) {
     self._unrefTimer();
     self[kLastBytesSent] = 0;
@@ -883,13 +884,18 @@ function deferEndForOnreadTail(self) {
 // EOF, or the read error the handle closed with: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L207-L234
 function onReadEnd(self, err?) {
   if (USES_THREADS) {
-    if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self)) {
+    const isUnrefed = !!(self[kUserUnrefed] || self[kupgraded]?.[kUserUnrefed]);
+    const isIdle = self.readableLength === 0 && !self[kPausedUnref];
+    if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self, isUnrefed || isIdle)) {
       if (self.destroyed) return;
-      // read() fails once it has handed out what has arrived. An idle socket closes quietly.
-      if (self.readableLength !== 0) self.emit("readable");
-      else if (self[kPausedUnref]) self.read();
-      else self.destroy();
-      return;
+      // read() fails once it has handed out what has arrived.
+      if (!isIdle) return void (self.readableLength !== 0 ? self.emit("readable") : self.read());
+      // There is no 'error' event. finished() passes this on in place of an error of its own.
+      const error = new ConnResetException("The thread of this socket has ended");
+      require("internal/threads").excuseIfUnrefed(self, error);
+      self._readableState.errored ??= error;
+      self._writableState.errored ??= error;
+      return void self.destroy();
     }
   }
   if (self.destroyed || (err && endsWithoutError(self))) return;
@@ -2401,9 +2407,11 @@ Socket.prototype.read = function read(size) {
     if (this[kclosed] && !this[kended] && size !== 0 && require("internal/threads").wasCutOff(this)) {
       const chunk = Duplex.prototype.read.$call(this, size);
       if (chunk !== null || this.destroyed) return chunk;
+      const error = new ConnResetException("The thread of this socket has ended");
+      require("internal/threads").excuseIfUnrefed(this, error);
       // node:http reports a 'close' itself, and would take an 'error' for the end of a body.
       if (this._httpMessage) this.destroy();
-      else this.once("error", noop).destroy(new ConnResetException("The thread of this socket has ended"));
+      else this.once("error", noop).destroy(error);
       return null;
     }
   }

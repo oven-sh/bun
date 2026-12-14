@@ -408,6 +408,59 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(result).toEqual(prints("connected connected connected\n"));
   });
 
+  test.skipIf(!isLinux).each([
+    ["a stream as stdin", `{ stdin: new ReadableStream({ start: controller => controller.enqueue("a") }) }`, 4],
+    ["a pipe as stdin", `{ stdin: "pipe" }`, 4],
+    ["a terminal", `{ terminal: { exit: terminal => use(terminal) } }`, 8],
+  ])("the waiter thread tells the heir of a Thread that a child with %s has exited", async (_, options, count) => {
+    const script = `
+      const outcomes = [], children = [];
+      function use(owned) {
+        try { owned.unref(); outcomes.push("used"); } catch (error) { outcomes.push(error.name); }
+      }
+      for (let i = 0; i < 4; i++) {
+        children.push(await new Thread(() => {
+          const child = Bun.spawn(["sleep", "100"], { stdout: "ignore", stderr: "ignore", onExit: use, ...${options} });
+          // Its exit goes to a loop of its own.
+          Bun.spawnSync(["echo"]);
+          child.unref();
+          child.terminal?.unref();
+          return { child, pid: child.pid };
+        }).asyncJoin());
+      }
+      for (const { pid } of children) process.kill(pid);
+      await poll(() => outcomes.length === ${count} || outcomes.some(outcome => outcome !== "used"));
+      console.log(...new Set(outcomes), outcomes.length, children.length);`;
+    const env = { BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" };
+    expect(await runScript(script, { env })).toEqual(prints(`used ${count} 4\n`));
+  });
+
+  test.skipIf(isWindows)("--isolate does not wait for an heir that is due while it terminates Threads", async () => {
+    using dir = tempDir("threads-isolated-heirs", {
+      "a.test.js": `${prelude}
+        import { test } from "bun:test";
+        test("leaves children behind", async () => {
+          const stdio = ["ignore", "ignore", "ignore"], count = 16;
+          // The children exit while the termination waits for this one. No result depends on that.
+          new Thread(() => (until(count), Bun.spawnSync(["sleep", "0.2"], { stdio })));
+          await Promise.all(Array.from({ length: count }, (_, index) => new Thread(() => {
+            until(index);
+            const onExit = () => void (state.hasEnded && setInterval(() => {}, 1000));
+            Bun.spawn(["sleep", String(0.1 + index / 1500)], { stdio, onExit }).unref();
+            go(index + 1);
+            until(count);
+          }).asyncJoin()));
+          state.hasEnded = true;
+        });`,
+      "b.test.js": `require("bun:test").test("runs", () => {});`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    const runs = Array.from({ length: 8 }, () => run(cmd, { BUN_JSC_jsThreadCarriers: "20" }));
+    for (const result of await Promise.all(runs)) {
+      expect(result).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
+    }
+  });
+
   test.skipIf(isWindows)("the IPC channel of a child is closed when --isolate terminates its Thread", async () => {
     const header = `${prelude}
       import { test } from "bun:test";

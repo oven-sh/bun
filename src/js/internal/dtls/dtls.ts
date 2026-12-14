@@ -48,6 +48,7 @@ const enum Event {
 const kMaxKeyingMaterialLength = 65536;
 const kMaxPSKIdentityLength = 256;
 const kMaxPSKLength = 512;
+const kRedacted = "(redacted)";
 const kSessionPrefix = BufferFrom("\0nodejs:dtls:session:1\0");
 const kServerOnlyOptions = ["pskIdentityHint", "requestCert", "sessionIdContext", "sni", "ticketKeys"];
 const kContextOptions = [
@@ -117,8 +118,37 @@ function copyOptions(into: Options, from: object, names: string[]) {
   return into;
 }
 
+/** For a value that can hold a key. A type error prints a primitive, but only the class name of an object. */
+function blank(value: unknown) {
+  switch (typeof value) {
+    case "string":
+      return "...";
+    case "number":
+      return 0;
+    case "bigint":
+      return 0n;
+    default:
+      return value;
+  }
+}
+
+function printableOption(options: Options, name: string) {
+  switch (name) {
+    case "ca": // One PEM file often holds both a certificate and its key.
+    case "cert":
+    case "key":
+    case "passphrase":
+    case "psk":
+    case "sni":
+    case "ticketKeys":
+      return kRedacted;
+    default:
+      return options[name];
+  }
+}
+
 function readOptions(given: object, name: string) {
-  validateObject(given, name);
+  validateObject(blank(given), name);
   const options = copyOptions({ __proto__: null }, given, kContextOptions);
   return copyOptions(copyOptions(options, given, kEndpointOptions), given, kOtherOptions);
 }
@@ -136,7 +166,7 @@ function bindListener(listener: unknown, name: string, session: DTLSSession): Ca
 }
 
 function validateView(value: unknown, name: string): asserts value is ArrayBufferView {
-  if (!isView(value)) throw $ERR_INVALID_ARG_TYPE(name, ["Buffer", "TypedArray", "DataView"], value);
+  if (!isView(value)) throw $ERR_INVALID_ARG_TYPE(name, ["Buffer", "TypedArray", "DataView"], blank(value));
 }
 
 /** In two bytes. */
@@ -538,19 +568,21 @@ class DTLSSecureContext {
 }
 
 function unwrapSession(session: Buffer, verifyHost: string) {
-  if (!isBuffer(session)) throw $ERR_INVALID_ARG_TYPE("options.session", "Buffer", session);
+  if (!isBuffer(session)) throw $ERR_INVALID_ARG_TYPE("options.session", "Buffer", blank(session));
   const hostStart = kSessionPrefix.length + 2;
   if (session.length < hostStart || !equals.$call(kSessionPrefix, subarray.$call(session, 0, hostStart - 2))) {
-    throw $ERR_INVALID_ARG_VALUE("options.session", session, "is not a session produced by session.session");
+    throw $ERR_INVALID_ARG_VALUE("options.session", kRedacted, "is not a session produced by session.session");
   }
   const hostEnd = hostStart + ((session[hostStart - 2] << 8) | session[hostStart - 1]);
-  if (session.length < hostEnd) throw $ERR_INVALID_ARG_VALUE("options.session", session, "is truncated");
+  if (session.length < hostEnd) throw $ERR_INVALID_ARG_VALUE("options.session", kRedacted, "is truncated");
   const host = BufferToString.$call(session, "utf8", hostStart, hostEnd);
   if (host !== verifyHost) {
+    // With a damaged length, `host` runs on into the DER session, which has an INTEGER tag ahead of its secret.
+    const named = indexOf.$call(subarray.$call(session, hostStart, hostEnd), 0x02) === -1 ? host : kRedacted;
     throw $ERR_INVALID_ARG_VALUE(
       "options.session",
-      session,
-      `was authenticated for '${host}' and cannot be reused for '${verifyHost}'`,
+      kRedacted,
+      `was authenticated for '${named}' and cannot be reused for '${verifyHost}'`,
     );
   }
   return subarray.$call(session, hostEnd);
@@ -558,7 +590,7 @@ function unwrapSession(session: Buffer, verifyHost: string) {
 
 function toPEM(value: string | Buffer, name: string) {
   if (isBuffer(value)) value = BufferToString.$call(value);
-  validateString(value, name);
+  validateString(blank(value), name);
   return value as string;
 }
 
@@ -595,7 +627,7 @@ function toALPN(alpn: string[] | Buffer) {
 
 function copyPSK(key: unknown, name: string) {
   validateView(key, name);
-  if (key.byteLength === 0) throw $ERR_INVALID_ARG_VALUE(name, key, "must not be empty");
+  if (key.byteLength === 0) throw $ERR_INVALID_ARG_VALUE(name, kRedacted, "must not be empty");
   return BufferFrom(bytesOf(key));
 }
 
@@ -626,7 +658,7 @@ function applyPSK(context: ContextHandle, psk: any, isServer: boolean, hint: str
       : (hint?: string) => encodeClientPSK(psk(hint));
     return context.setPSK(lookup, alloc(0), hint);
   }
-  validateObject(psk, "options.psk");
+  validateObject(blank(psk), "options.psk");
   if (!isServer) {
     const identity = read(psk, "identity");
     validateString(identity, "options.psk.identity");
@@ -643,7 +675,7 @@ function applyPSK(context: ContextHandle, psk: any, isServer: boolean, hint: str
     $arrayPush(parts, concat([lengthOf(name), name, lengthOf(key)]));
     $arrayPush(parts, key);
   }
-  if (identities.length === 0) throw $ERR_INVALID_ARG_VALUE("options.psk", psk, "must have at least one entry");
+  if (identities.length === 0) throw $ERR_INVALID_ARG_VALUE("options.psk", kRedacted, "must have at least one entry");
   const entries = concat(parts);
   context.setPSK(identity => keys.$get(identity), entries, hint);
   fill.$call(entries, 0);
@@ -667,14 +699,14 @@ function applySNI(context: ContextHandle, sni: any) {
         : toSNIContext(value, "the value returned by options.sni");
     });
   }
-  validateObject(sni, "options.sni");
+  validateObject(blank(sni), "options.sni");
   const entries: unknown[] = [];
   const names = ObjectKeys(sni);
   for (let i = 0; i < names.length; i++) {
     $arrayPush(entries, names[i]);
     $arrayPush(entries, toSNIContext(sni[names[i]], `options.sni['${names[i]}']`));
   }
-  if (entries.length === 0) throw $ERR_INVALID_ARG_VALUE("options.sni", sni, "must have at least one entry");
+  if (entries.length === 0) throw $ERR_INVALID_ARG_VALUE("options.sni", kRedacted, "must have at least one entry");
   context.setSNIContexts(entries, undefined);
 }
 
@@ -685,7 +717,11 @@ function createContext(options: Options, isServer: boolean): ContextHandle {
     for (let i = 0; i < kServerOnlyOptions.length; i++) {
       const name = kServerOnlyOptions[i];
       if (options[name] !== undefined) {
-        throw $ERR_INVALID_ARG_VALUE(`options.${name}`, options[name], "is only meaningful for a server context");
+        throw $ERR_INVALID_ARG_VALUE(
+          `options.${name}`,
+          printableOption(options, name),
+          "is only meaningful for a server context",
+        );
       }
     }
   }
@@ -705,7 +741,7 @@ function createContext(options: Options, isServer: boolean): ContextHandle {
     context.setTicketKeys(ticketKeys);
   }
   if (cert !== undefined) context.setCert(toPEM(cert, "options.cert"));
-  if (passphrase !== undefined && passphrase !== null) validateString(passphrase, "options.passphrase");
+  if (passphrase !== undefined && passphrase !== null) validateString(blank(passphrase), "options.passphrase");
   if (key !== undefined) context.setKey(toPEM(key, "options.key"), passphrase);
   if (ca === undefined) context.loadDefaultCAs();
   else if (!$isArray(ca)) context.addCACert(toPEM(ca, "options.ca"));
@@ -763,7 +799,7 @@ function resolveContext(options: Options, isServer: boolean) {
     if (options[name] !== undefined) {
       throw $ERR_INVALID_ARG_VALUE(
         `options.${name}`,
-        options[name],
+        printableOption(options, name),
         "cannot be combined with options.secureContext; set it on the context instead",
       );
     }

@@ -252,9 +252,11 @@ crypto_exports.parsePKCS12 = function parsePKCS12(
     validateObject(options, "options");
     const { passphrase } = options;
     if (passphrase !== undefined) {
-      passphraseBytes = toBytes(getArrayBufferOrView(passphrase, "options.passphrase", "utf8"));
+      // A number is refused with an error that would print it.
+      const input = typeof passphrase === "number" ? 0 : typeof passphrase === "bigint" ? 0n : passphrase;
+      passphraseBytes = toBytes(getArrayBufferOrView(input as string | BufferSource, "options.passphrase", "utf8"));
       if (passphraseBytes.includes(0)) {
-        throw $ERR_INVALID_ARG_VALUE("options.passphrase", passphrase, "must not contain null bytes");
+        throw $ERR_INVALID_ARG_VALUE("options.passphrase", "(redacted)", "must not contain null bytes");
       }
     }
   }

@@ -2504,3 +2504,32 @@ it("CCM refuses additional data that comes after the message, which the tag woul
     expect.objectContaining({ code: "ERR_CRYPTO_INVALID_STATE" }),
   );
 });
+
+describe("parsePKCS12 does not print a passphrase that it refuses", () => {
+  const parse = passphrase => () => crypto.parsePKCS12(Buffer.alloc(1), { passphrase });
+
+  it.each([
+    ["string", "hunter2\0"],
+    ["Buffer", Buffer.from("hunter2\0")],
+    ["ArrayBuffer", new TextEncoder().encode("hunter2\0").buffer],
+  ])("%s with a null byte", (_, passphrase) => {
+    expect(parse(passphrase)).toThrow(
+      expect.objectContaining({
+        code: "ERR_INVALID_ARG_VALUE",
+        message: "The property 'options.passphrase' must not contain null bytes. Received '(redacted)'",
+      }),
+    );
+  });
+
+  it.each([
+    ["number", 123456],
+    ["bigint", 123456n],
+  ])("%s", (type, passphrase) => {
+    expect(parse(passphrase)).toThrow(
+      expect.objectContaining({
+        code: "ERR_INVALID_ARG_TYPE",
+        message: expect.stringMatching(new RegExp(`Received type ${type} \\(0n?\\)$`)),
+      }),
+    );
+  });
+});

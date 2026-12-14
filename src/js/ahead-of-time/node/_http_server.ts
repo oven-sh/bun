@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 95c6601c8adda78059c17bf09a2c3680a7d8fd1a27bc86d08f71b7bdb5ddb8c6.
+// Written against that file with the SHA-256 9d747f903e5c6cd6d041e9d06f7ddc0fb81fbe83f6cb0c43448991ed35ab7161.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1349,6 +1349,15 @@ Server.prototype.address = function (this: $Node.HttpServer) {
   return this[serverSymbol].address;
 };
 
+// What an error prints of listen()'s options. The others can hold a private key.
+function addressOptionsOf(options) {
+  const shown: Record<string, unknown> = {};
+  for (const name of ["fd", "port", "host", "path", "exclusive"]) {
+    if (name in options) shown[name] = $isObject(options[name]) ? "(redacted)" : options[name];
+  }
+  return shown;
+}
+
 Server.prototype.listen = function (this: $Node.HttpServer) {
   // Before anything is registered, like net.Server: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2270-L2272
   const pendingBind = this[kClusterPendingBind];
@@ -1419,7 +1428,7 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
       fd = fdOption;
     } else {
       if (!("port" in options || "path" in options || $isObject(options.tls) || argc === 0 || $isCallable(arg0))) {
-        throw $ERR_INVALID_ARG_VALUE("options", options, 'must have the property "port" or "path"');
+        throw $ERR_INVALID_ARG_VALUE("options", addressOptionsOf(options), 'must have the property "port" or "path"');
       }
       port = options.port;
       host = options.host;
@@ -1457,7 +1466,7 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
       // Like net.Server.listen(), listening on a `path` ignores `host`.
       host = undefined;
     } else if (fd === undefined) {
-      throw $ERR_INVALID_ARG_VALUE("options", { ...options });
+      throw $ERR_INVALID_ARG_VALUE("options", addressOptionsOf(options));
     }
   } catch (error) {
     publishListenError(server, error);

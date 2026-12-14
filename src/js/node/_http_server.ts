@@ -896,6 +896,15 @@ Server.prototype.address = function () {
   return this[serverSymbol].address;
 };
 
+// What an error prints of listen()'s options. The others can hold a private key.
+function addressOptionsOf(options) {
+  const shown: Record<string, unknown> = {};
+  for (const name of ["fd", "port", "host", "path", "exclusive"]) {
+    if (name in options) shown[name] = $isObject(options[name]) ? "(redacted)" : options[name];
+  }
+  return shown;
+}
+
 Server.prototype.listen = function () {
   // Before anything is registered, like net.Server: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2270-L2272
   const pendingBind = this[kClusterPendingBind];
@@ -966,7 +975,7 @@ Server.prototype.listen = function () {
       fd = fdOption;
     } else {
       if (!("port" in options || "path" in options || $isObject(options.tls) || argc === 0 || $isCallable(arg0))) {
-        throw $ERR_INVALID_ARG_VALUE("options", options, 'must have the property "port" or "path"');
+        throw $ERR_INVALID_ARG_VALUE("options", addressOptionsOf(options), 'must have the property "port" or "path"');
       }
       port = options.port;
       host = options.host;
@@ -1004,7 +1013,7 @@ Server.prototype.listen = function () {
       // Like net.Server.listen(), listening on a `path` ignores `host`.
       host = undefined;
     } else if (fd === undefined) {
-      throw $ERR_INVALID_ARG_VALUE("options", { ...options });
+      throw $ERR_INVALID_ARG_VALUE("options", addressOptionsOf(options));
     }
   } catch (error) {
     publishListenError(server, error);

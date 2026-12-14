@@ -1727,6 +1727,21 @@ throw error;`,
     });
   });
 
+  test("a ProxyAgent with TLS options reports a URI that does not parse without its credentials", async () => {
+    const script = `
+      try {
+        new (require("undici").ProxyAgent)({ uri: "http://alice:hunter2@127.0.0.1:99999", requestTls: {} });
+      } catch (error) {
+        console.log(error.code, error.message, error.input);
+      }
+    `;
+    expect(await node({}, ["-e", script])).toEqual({
+      stdout: "ERR_INVALID_URL Invalid URL http://127.0.0.1:99999\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   describe("process.execPath", () => {
     const child = (args: string[]) =>
       `const { stdout, stderr } = require("child_process").spawnSync(process.execPath, ${JSON.stringify(args)}); process.stdout.write(stdout + stderr);`;

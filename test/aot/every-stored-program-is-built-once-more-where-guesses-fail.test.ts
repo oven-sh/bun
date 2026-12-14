@@ -278,17 +278,19 @@ async function readBesideOneAnother() {
 const turnOfTheLoop = () => new Promise<void>(resolve => setImmediate(resolve));
 /**
  * For a Bun with assertions, where an awaited read costs the one thread of the tests many times what the read takes: one file is read after another.
- * Behind every thousand the loop takes a turn, so that the tests beside this one hear of what they started.
+ * Every tenth of a second the loop takes a turn, so that the tests beside this one hear of what they started. It goes by the clock and not by a
+ * number of files: beside the first builds a thousand reads took from a tenth of a second to two seconds in a debug build.
  */
 async function readInTurns() {
-  // The names come in one step, half a second long in a debug build. The first tests begin in front of it.
+  // The names come in one step, the longest of the scan. The first tests begin in front of it.
   await turnOfTheLoop();
-  const files = Array.from(storedPrograms.scanSync(stored));
   const found: string[] = [];
-  for (let from = 0; from < files.length; from += 1000) {
-    for (const file of files.slice(from, from + 1000))
-      found.push(...linesIn(file, readFileSync(join(stored, file), "utf8")));
+  let turnedAt = performance.now();
+  for (const file of storedPrograms.scanSync(stored)) {
+    found.push(...linesIn(file, readFileSync(join(stored, file), "utf8")));
+    if (performance.now() - turnedAt < 100) continue;
     await turnOfTheLoop();
+    turnedAt = performance.now();
   }
   return found;
 }

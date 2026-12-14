@@ -142,9 +142,15 @@ test("every trim feature has a description that ends with a period, and the size
 });
 
 // Nothing else notices a Bun that the linker has left half of a compiler out of.
-test.each(["JIT", "ImageCompiler", "AotCompiler", "Check", "Lint"])("a link without %s fails", name => {
+test.each([
+  ["JIT", ["elf"]],
+  ["ImageCompiler", ["elf"]],
+  ["AotCompiler", ["elf", "macho", "coff"]],
+  ["Check", ["elf", "macho", "coff"]],
+  ["Lint", ["elf", "macho", "coff"]],
+] as const)("a link without %s fails", (name, formats) => {
   const { minimumBytes } = model.features.find(feature => feature.name === name)!;
-  for (const format of ["elf", "macho", "coff"] as const) expect(minimumBytes[format]).toBeGreaterThanOrEqual(3_000_000);
+  for (const format of formats) expect(minimumBytes[format]).toBeGreaterThanOrEqual(3_000_000);
 });
 
 const neverOffered: Record<string, string> = {

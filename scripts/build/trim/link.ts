@@ -666,6 +666,11 @@ export function printSummary(layout: Layout, { model, uses, format, stopwatch }:
     console.log(describeIcuPackage(icuPackage, layout.icuLanguages, featureName));
   }
   if (layout.moduleTexts.length > 0) console.log(describeModuleTexts(layout.moduleTexts, featureName));
+  const withMinimum = model.features.filter(feature => Object.keys(feature.minimumBytes).length > 0);
+  if (withMinimum.length > 0) {
+    const sizes = withMinimum.map(({ index, name }) => `${name} ${partition.removableBytes.get(index) ?? 0}`);
+    console.log(`bytes that can be removed with each feature that has a minimum: ${sizes.join(", ")}`);
+  }
   for (const index of partition.featuresNearMinimum) {
     const minimum = featureByIndex.get(index)?.minimumBytes[reading.graph.format] ?? 0;
     console.log(

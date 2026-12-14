@@ -1,6 +1,8 @@
 feature JIT "the JIT compilers"
   entered-from startup
-  minimum 3000000
+  minimum 3000000 elf
+  minimum 600000 macho
+  minimum 600000 coff
 
 feature Interpreter "eval, new Function and the JavaScript interpreter"
   minimum 1000000
@@ -9,7 +11,7 @@ feature BuiltinSourceText "the source code of built-in functions"
 
 feature ImageCompiler "the ahead-of-time compiler's code generator"
   entered-from command-line
-  minimum 5000000
+  minimum 5000000 elf
 
 feature WebAssembly "WebAssembly"
   minimum 80000

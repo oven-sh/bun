@@ -942,7 +942,7 @@
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a += "MARK";
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a ||= "MARK";
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; [a] = ["MARK"];
--	+	+	missed	-	ts	const o: any = { a: 1 }; o.MARK = 1;
+-	-	-	-	-	ts	const o: any = { a: 1 }; o.MARK = 1;
 -	-	-	-	-	ts	globalThis.MARK = 1;
 +	+	+	-	-	ts	try { const MARK = 1; } catch {}
 +	+	+	-	-	ts	try { let MARK; class C {} ; "x"; } catch (e) { sideEffect(); }

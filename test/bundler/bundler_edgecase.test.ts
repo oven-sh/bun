@@ -2434,11 +2434,11 @@ describe("bundler", () => {
     },
   });
   // A top-level `X.y = v` only changes an object that `X` owns. When `X` is a
-  // module-local class, function, or object literal that is never reassigned,
+  // module-local class or function that is never reassigned,
   // and `v` has no side effects, the statement belongs to `X`: it is removed
   // with `X` instead of pinning `X` (and everything `v` references) into the
   // bundle. Patterns from three.js (`Track.prototype.ValueTypeName = ''`,
-  // `Texture.DEFAULT_IMAGE = null`, `ShaderLib.physical = {...}`), tiptap
+  // `Texture.DEFAULT_IMAGE = null`), tiptap
   // (`ExtensionManager.resolve = resolveExtensions`), tanstack
   // (`includesString.autoRemove = ...`) and prosemirror
   // (`Selection.prototype.visible = true`).
@@ -2465,9 +2465,7 @@ describe("bundler", () => {
         NumberTrackREMOVE.DEFAULT_IMAGE_REMOVE = null;
         NumberTrackREMOVE.prototype.constructor = NumberTrackREMOVE;
 
-        const ShaderLibREMOVE = { basic: { uniforms: {} } };
-        ShaderLibREMOVE.physicalREMOVE = { uniforms: {}, vertexShader: 'vREMOVE' };
-        ShaderLibREMOVE.basic.fragmentShaderREMOVE = 'fREMOVE';
+        function makeTrackREMOVE() { return new TrackREMOVE() }
 
         const includesStringREMOVE = (row: unknown) => row;
         includesStringREMOVE.autoRemoveREMOVE = (val: unknown) => !val;
@@ -2475,7 +2473,10 @@ describe("bundler", () => {
         const ClassExprREMOVE = class {};
         ClassExprREMOVE.staticREMOVE = true;
 
-        export { FnREMOVE, NumberTrackREMOVE, ShaderLibREMOVE };
+        export default class DefaultREMOVE {}
+        DefaultREMOVE.tagREMOVE = 1;
+
+        export { FnREMOVE, NumberTrackREMOVE, makeTrackREMOVE };
         export function used() { return 'used' }
       `,
     },
@@ -2752,6 +2753,45 @@ describe("bundler", () => {
       stdout: "reassigned 1 global imported aliased proto redeclared",
     },
   });
+  // A write that throws when it runs is not dropped: the module must still
+  // fail to load. `name`, `length`, `caller` and `arguments` of a function, and
+  // the `prototype` of a class, are not writable. A write above a class or a
+  // `const` reads it in its temporal dead zone.
+  itBundled("edgecase/MemberAssignmentThrowingWriteKept", {
+    files: {
+      "/entry.js": `
+        import { used } from './lib';
+        console.log(used());
+      `,
+      "/lib.js": `
+        function Named() {}
+        Named.name = 'renamed';
+        const Arrow = () => {};
+        Arrow.length = 2;
+        class Klass {}
+        Klass.prototype = {};
+        Klass.caller = null;
+        Early.tag = 1;
+        class Early {}
+        EarlyFn.tag = 1;
+        const EarlyFn = function () {};
+        export function used() { return 'used' }
+      `,
+    },
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      for (const write of [
+        'Named.name = "renamed"',
+        "Arrow.length = 2",
+        "Klass.prototype = {}",
+        "Klass.caller = null",
+        "Early.tag = 1",
+        "EarlyFn.tag = 1",
+      ]) {
+        expect(out).toContain(write);
+      }
+    },
+  });
   itBundled("edgecase/MemberAssignmentSplitting", {
     files: {
       "/a.js": `
@@ -2821,8 +2861,6 @@ describe("bundler", () => {
         Fn.tag = 'tag';
         export class SelectionREMOVE {}
         SelectionREMOVE.prototype.visibleREMOVE = true;
-        export const ShaderLibREMOVE = { basic: {} };
-        ShaderLibREMOVE.physicalREMOVE = { v: 'vREMOVE' };
       `,
     },
     dce: true,

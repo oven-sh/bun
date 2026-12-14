@@ -1,5 +1,5 @@
-//! A top-level `X.y = v` on a local, never reassigned class, function, or object literal lives exactly when `X` does.
-//! The part that declares `X` depends on it, so no part keeps it but `X` itself.
+//! A top-level `X.y = v` on a local, never reassigned class or function lives exactly when `X` does.
+//! The part that declares `X` (or its root-most local ancestor) depends on it, so no other part keeps it.
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
@@ -37,11 +37,11 @@ impl ClassSource {
 #[derive(Clone, Copy)]
 enum OwnerShape {
     Class(ClassSource),
-    Function,
+    /// Hoisted: a write above the declaration runs.
+    FunctionDeclaration,
+    FunctionExpression,
     /// Has no `prototype`.
     Arrow,
-    /// The `EObject` initializer.
-    Object(Expr),
 }
 
 #[derive(Clone, Copy)]
@@ -50,10 +50,10 @@ struct Owner {
     shape: OwnerShape,
 }
 
-/// A part to remove with its owner, and the part that declares the owner.
+/// A part to remove with its owner, and the part whose liveness keeps it.
 struct Claimed {
     part_index: u32,
-    declaring_part: u32,
+    kept_by: u32,
 }
 
 const MAX_EXTENDS_DEPTH: usize = 32;
@@ -101,37 +101,6 @@ fn can_own(symbol: &js_ast::Symbol) -> bool {
         )
 }
 
-/// Calls `f` with the identifier that each class declared by `stmt` extends.
-fn each_extended_class(stmt: &Stmt, f: &mut impl FnMut(Ref)) {
-    let mut visit = |class: &G::Class| {
-        if let Some(extends) = class.extends
-            && let ExprData::EIdentifier(id) = extends.data
-        {
-            f(id.ref_);
-        }
-    };
-    match &stmt.data {
-        StmtData::SClass(class) => visit(&class.class),
-        StmtData::SLocal(local) => {
-            for decl in local.decls.slice() {
-                if let Some(value) = decl.value
-                    && let ExprData::EClass(class) = value.data
-                {
-                    visit(&class);
-                }
-            }
-        }
-        StmtData::SExportDefault(export_default) => {
-            if let StmtOrExpr::Stmt(inner) = &export_default.value
-                && let StmtData::SClass(class) = &inner.data
-            {
-                visit(&class.class);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// `X.a['b'].c` to `[a, b, c]`; a `__proto__` key is never owned.
 fn member_chain_keys<'a>(target: Expr, arena: &'a Bump) -> Option<&'a [&'a [u8]]> {
     let mut keys: BumpVec<'a, &'a [u8]> = BumpVec::new_in(arena);
@@ -170,65 +139,16 @@ fn member_chain_keys<'a>(target: Expr, arena: &'a Bump) -> Option<&'a [&'a [u8]]
 
 fn initializer_shape(value: Expr) -> Option<OwnerShape> {
     match value.data {
-        ExprData::EObject(_) => Some(OwnerShape::Object(value)),
         ExprData::EClass(class) => Some(OwnerShape::Class(ClassSource::Expr(class))),
-        ExprData::EFunction(_) => Some(OwnerShape::Function),
+        ExprData::EFunction(_) => Some(OwnerShape::FunctionExpression),
         ExprData::EArrow(_) => Some(OwnerShape::Arrow),
         _ => None,
     }
 }
 
-/// The static or prototype member a class write names.
-fn class_member_name<'k>(keys: &[&'k [u8]]) -> Option<&'k [u8]> {
-    match keys {
-        [name] | [b"prototype", name] => Some(name),
-        _ => None,
-    }
-}
-
-/// Each key but the last names a nested literal; the last is no accessor.
-fn object_literal_owns_path(object: Expr, keys: &[&[u8]], arena: &Bump) -> bool {
-    let mut current = object;
-    for (i, key) in keys.iter().enumerate() {
-        let ExprData::EObject(literal) = current.data else {
-            return false;
-        };
-        let is_last = i + 1 == keys.len();
-        let mut next: Option<Expr> = None;
-        for property in literal.properties.slice() {
-            let Some(property_key) = property.key else {
-                return false;
-            };
-            let ExprData::EString(s) = property_key.data else {
-                if is_last && property.kind == PropertyKind::Normal {
-                    continue;
-                }
-                return false;
-            };
-            let bytes = key_bytes(&s, arena);
-            if bytes == b"__proto__" {
-                return false;
-            }
-            if bytes != *key {
-                continue;
-            }
-            match property.kind {
-                PropertyKind::Normal => {
-                    if !is_last {
-                        next = property.value;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        if !is_last {
-            let Some(n) = next else {
-                return false;
-            };
-            current = n;
-        }
-    }
-    true
+/// A write to one of these on a function or class throws in strict code.
+fn is_read_only_on_functions(key: &[u8]) -> bool {
+    matches!(key, b"name" | b"length" | b"caller" | b"arguments")
 }
 
 /// The claim step's view of one file, and what it learns about it.
@@ -236,16 +156,10 @@ struct Claim<'p, 'a> {
     symbols: &'p [js_ast::Symbol<'p>],
     parts: &'p [js_ast::Part],
     top_level_symbols_to_parts: &'p TopLevelSymbolToParts,
-    /// In part order, at most one per part.
     candidates: &'p [Candidate<'a>],
     arena: &'a Bump,
-    stack_check: bun_core::StackCheck,
     /// `None` caches "does not qualify".
     owners: HashMap<Ref, Option<Owner>>,
-    /// Per parent class, whether no part can mutate it at run time.
-    parents: HashMap<Ref, bool>,
-    /// Per class that a local class extends, the parts that use it. Built on the first parent query.
-    parent_uses: Option<HashMap<Ref, Vec<u32>>>,
 }
 
 impl<'a> Claim<'_, 'a> {
@@ -256,7 +170,6 @@ impl<'a> Claim<'_, 'a> {
     /// The candidates whose write stays inside what their owner created.
     fn run(&mut self) -> BumpVec<'a, Claimed> {
         let candidates = self.candidates;
-        debug_assert!(candidates.is_sorted_by_key(|c| c.part_index));
         let mut written: HashMap<(Ref, &[&[u8]]), ()> = HashMap::new();
         for candidate in candidates {
             written.insert((candidate.owner, candidate.keys), ());
@@ -266,15 +179,21 @@ impl<'a> Claim<'_, 'a> {
             let Some(owner) = self.owner(candidate.owner) else {
                 continue;
             };
+            // Above a class or a `const`, the write throws. Only a function declaration is hoisted.
+            if candidate.part_index < owner.declaring_part
+                && !matches!(owner.shape, OwnerShape::FunctionDeclaration)
+            {
+                continue;
+            }
             let keys = candidate.keys;
-            // `X.a = other; X.a.b = v` writes through to `other`.
+            // `F.prototype = other; F.prototype.x = v` writes through to `other`.
             if (1..keys.len()).any(|n| written.contains(&(candidate.owner, &keys[..n]))) {
                 continue;
             }
-            if self.chain_is_owned(owner.shape, keys) {
+            if let Some(kept_by) = self.keeper(owner, keys) {
                 claimed.push(Claimed {
                     part_index: candidate.part_index,
-                    declaring_part: owner.declaring_part,
+                    kept_by,
                 });
             }
         }
@@ -295,10 +214,11 @@ impl<'a> Claim<'_, 'a> {
         if !can_own(&self.symbols[ref_.inner_index() as usize]) {
             return None;
         }
-        let declaring_parts = self.top_level_symbols_to_parts.get(&ref_)?;
-        let &[declaring_part] = declaring_parts.as_slice() else {
+        // `export default class X {}` lists its part twice, once per name.
+        let (&declaring_part, rest) = self.top_level_symbols_to_parts.get(&ref_)?.split_first()?;
+        if rest.iter().any(|&part| part != declaring_part) {
             return None;
-        };
+        }
         let part = &self.parts[declaring_part as usize];
         // A static block or initializer with side effects can install accessors.
         if !part.can_be_removed_if_unused {
@@ -325,7 +245,7 @@ impl<'a> Claim<'_, 'a> {
         match &stmt.data {
             StmtData::SFunction(func) => {
                 let name = func.func.name?;
-                (self.follow(name.ref_) == owner).then_some(OwnerShape::Function)
+                (self.follow(name.ref_) == owner).then_some(OwnerShape::FunctionDeclaration)
             }
             StmtData::SClass(class) => {
                 let name = class.class.class_name?;
@@ -352,20 +272,34 @@ impl<'a> Claim<'_, 'a> {
         }
     }
 
-    /// The write reaches only objects the owner created and runs no accessor.
-    fn chain_is_owned(&mut self, shape: OwnerShape, keys: &[&[u8]]) -> bool {
-        match shape {
-            OwnerShape::Function => matches!(keys, [_] | [b"prototype", _]),
-            OwnerShape::Arrow => matches!(keys, [_]),
-            OwnerShape::Class(source) => class_member_name(keys)
-                .is_some_and(|name| self.class_chain_declares_no_accessor(source, name)),
-            OwnerShape::Object(object) => object_literal_owns_path(object, keys, self.arena),
-        }
+    /// The part whose liveness keeps the write, if the write runs no accessor and cannot throw.
+    fn keeper(&mut self, owner: Owner, keys: &[&[u8]]) -> Option<u32> {
+        let owned = match (owner.shape, keys) {
+            (_, [key]) if is_read_only_on_functions(key) => false,
+            // A class's `prototype` is not writable.
+            (OwnerShape::Class(_), [b"prototype"]) => false,
+            (OwnerShape::Class(source), [name] | [b"prototype", name]) => {
+                return self.root_class_without_accessor(owner.declaring_part, source, name);
+            }
+            (OwnerShape::Arrow, keys) => matches!(keys, [_]),
+            (OwnerShape::FunctionDeclaration | OwnerShape::FunctionExpression, keys) => {
+                matches!(keys, [_] | [b"prototype", _])
+            }
+            (OwnerShape::Class(_), _) => false,
+        };
+        owned.then_some(owner.declaring_part)
     }
 
-    /// Static or not, on the class or any local class it extends.
-    fn class_chain_declares_no_accessor(&mut self, source: ClassSource, name: &[u8]) -> bool {
-        let mut current = source;
+    /// The declaring part of the root-most local class of the `extends` chain, if no class on
+    /// it declares an accessor `name`, static or not. Code that installs one later has to reach
+    /// a class of the chain first, and each of them keeps the root live.
+    fn root_class_without_accessor(
+        &mut self,
+        declaring_part: u32,
+        source: ClassSource,
+        name: &[u8],
+    ) -> Option<u32> {
+        let (mut current, mut root) = (source, declaring_part);
         for _ in 0..MAX_EXTENDS_DEPTH {
             let class = current.class();
             for property in class.properties.iter() {
@@ -375,132 +309,33 @@ impl<'a> Claim<'_, 'a> {
                 ) {
                     continue;
                 }
-                let Some(key) = property.key else {
-                    return false;
-                };
-                match key.data {
+                match property.key?.data {
                     ExprData::EString(s) => {
                         if key_bytes(&s, self.arena) == name {
-                            return false;
+                            return None;
                         }
                     }
                     // `#name` never collides with a public key.
                     ExprData::EPrivateIdentifier(_) => {}
-                    _ => return false,
+                    _ => return None,
                 }
             }
             let Some(extends) = class.extends else {
-                return true;
+                return Some(root);
             };
             let ExprData::EIdentifier(parent) = extends.data else {
-                return false;
+                return None;
             };
-            let parent = self.follow(parent.ref_);
-            let Some(Owner {
+            let Owner {
+                declaring_part,
                 shape: OwnerShape::Class(parent_source),
-                ..
-            }) = self.owner(parent)
+            } = self.owner(parent.ref_)?
             else {
-                return false;
+                return None;
             };
-            if !self.class_is_only_extended(parent, parent_source) {
-                return false;
-            }
-            current = parent_source;
+            (current, root) = (parent_source, declaring_part);
         }
-        false
-    }
-
-    /// Any other use (a call argument, its own methods) may install an accessor a subclass inherits.
-    fn class_is_only_extended(&mut self, class_ref: Ref, source: ClassSource) -> bool {
-        if let Some(&known) = self.parents.get(&class_ref) {
-            return known;
-        }
-        // A long `extends` chain with a write at each level recurses once per class.
-        if !self.stack_check.is_safe_to_recurse() {
-            return false;
-        }
-        // A cyclic `extends` chain re-enters here and reads this placeholder.
-        self.parents.insert(class_ref, false);
-        // The body of `const X = class Inner {}` names the class through `Inner`, a symbol of its own.
-        if let Some(inner) = source.class().class_name
-            && self.follow(inner.ref_) != class_ref
-            && self.symbols[inner.ref_.inner_index() as usize].use_count_estimate > 0
-        {
-            return false;
-        }
-        let Some(uses) = self.parent_uses().remove(&class_ref) else {
-            return false;
-        };
-        let only_extended = uses
-            .iter()
-            .all(|&part_index| self.use_is_inert(class_ref, source, part_index));
-        self.parents.insert(class_ref, only_extended);
-        only_extended
-    }
-
-    /// The part's use of the class neither mutates it nor hands it to code that could.
-    fn use_is_inert(&mut self, class_ref: Ref, source: ClassSource, part_index: u32) -> bool {
-        let part = &self.parts[part_index as usize];
-        if part
-            .stmts
-            .slice()
-            .iter()
-            .all(|stmt| matches!(stmt.data, StmtData::SExportClause(_)))
-        {
-            return true;
-        }
-        // A second use is a method body or a stored function that names the class.
-        if part
-            .symbol_uses
-            .get(&class_ref)
-            .is_none_or(|use_| use_.count_estimate() != 1)
-        {
-            return false;
-        }
-        let candidates = self.candidates;
-        if let Ok(index) = candidates.binary_search_by_key(&part_index, |c| c.part_index)
-            && candidates[index].owner == class_ref
-        {
-            // A write that runs a setter is live code that can mutate the class.
-            return class_member_name(candidates[index].keys)
-                .is_some_and(|name| self.class_chain_declares_no_accessor(source, name));
-        }
-        // A subclass with a static block or initializer can reach this class through `this`.
-        part.can_be_removed_if_unused && self.part_extends(part, class_ref)
-    }
-
-    fn part_extends(&self, part: &js_ast::Part, class_ref: Ref) -> bool {
-        let mut extends = false;
-        for stmt in part.stmts.slice() {
-            each_extended_class(stmt, &mut |parent| {
-                extends |= self.follow(parent) == class_ref
-            });
-        }
-        extends
-    }
-
-    fn parent_uses(&mut self) -> &mut HashMap<Ref, Vec<u32>> {
-        let (symbols, parts) = (self.symbols, self.parts);
-        self.parent_uses.get_or_insert_with(|| {
-            let mut uses: HashMap<Ref, Vec<u32>> = HashMap::new();
-            for part in parts {
-                for stmt in part.stmts.slice() {
-                    each_extended_class(stmt, &mut |parent| {
-                        uses.entry(js_ast::symbol::follow_symbols(symbols, parent))
-                            .or_default();
-                    });
-                }
-            }
-            for (part_index, part) in parts.iter().enumerate() {
-                for ref_ in part.symbol_uses.keys() {
-                    if let Some(list) = uses.get_mut(ref_) {
-                        list.push(part_index as u32);
-                    }
-                }
-            }
-            uses
-        })
+        None
     }
 }
 
@@ -523,14 +358,13 @@ fn owned_path<'a>(
     Some((owner, member_chain_keys(target, arena)?))
 }
 
-/// Each claimed part becomes removable, and live with the part that declares its owner.
+/// Each claimed part becomes removable, and live with the part that keeps it.
 fn claim<'a>(
     symbols: &[js_ast::Symbol],
     parts: &mut [js_ast::Part],
     top_level_symbols_to_parts: &TopLevelSymbolToParts,
     candidates: &[Candidate<'a>],
     arena: &'a Bump,
-    stack_check: bun_core::StackCheck,
     source_index: js_ast::Index,
 ) {
     if candidates.is_empty() {
@@ -542,15 +376,14 @@ fn claim<'a>(
         top_level_symbols_to_parts,
         candidates,
         arena,
-        stack_check,
         owners: HashMap::new(),
-        parents: HashMap::new(),
-        parent_uses: None,
     }
     .run();
     for claim in &claimed {
-        parts[claim.part_index as usize].can_be_removed_if_unused = true;
-        parts[claim.declaring_part as usize]
+        let part = &mut parts[claim.part_index as usize];
+        part.can_be_removed_if_unused = true;
+        part.tag = js_ast::PartTag::OwnedWrite;
+        parts[claim.kept_by as usize]
             .dependencies
             .push(js_ast::Dependency {
                 source_index,
@@ -561,6 +394,7 @@ fn claim<'a>(
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// The member assignment that alone keeps `part` from being removable.
+    /// The caller passes only parts that declare no top-level symbol.
     pub(crate) fn member_assignment_candidate(
         &mut self,
         part: &js_ast::Part,
@@ -618,7 +452,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             top_level_symbols_to_parts,
             candidates,
             self.arena,
-            self.stack_check,
             self.source.index,
         );
     }

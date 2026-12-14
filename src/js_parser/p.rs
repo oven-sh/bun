@@ -8874,6 +8874,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 top_level: &'s mut bun_ast::ast_result::TopLevelSymbolToParts,
                 symbols: &'s [Symbol<'s>],
                 part_index: u32,
+                declares: bool,
             }
             // `X.y = v` parts belong to `X`; claimed once the map is complete.
             let claim_member_assignments =
@@ -8884,6 +8885,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     top_level: &mut top_level_symbols_to_parts,
                     symbols: self.symbols.as_slice(),
                     part_index: part_index as u32,
+                    declares: false,
                 };
                 DeclaredSymbol::for_each_top_level_symbol(
                     &part.declared_symbols,
@@ -8898,9 +8900,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .entry(r#ref)
                             .or_insert_with(bun_alloc::AstAlloc::vec)
                             .push(ctx.part_index);
+                        ctx.declares = true;
                     },
                 );
                 if claim_member_assignments
+                    && !ctx.declares
                     && let Some(candidate) =
                         self.member_assignment_candidate(part, part_index as u32)
                 {

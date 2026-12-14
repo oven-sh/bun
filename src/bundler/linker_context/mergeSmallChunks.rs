@@ -10,14 +10,17 @@ use crate::{EntryPoint, Index, LinkerContext, WrapKind};
 
 bun_core::define_scoped_log!(debug_merge, MergeChunks, hidden);
 
-/// `Part::can_be_removed_if_unused` (`Parser::stmts_can_be_removed_if_unused`,
-/// or `claim_member_assignments` for a `X.y = v` part owned by `X`)
+/// `Part::can_be_removed_if_unused` (`Parser::stmts_can_be_removed_if_unused`)
 /// is the parser's tree-shaking verdict, which also says "keep" for statements
 /// that do nothing at the top level but must survive for other reasons:
 /// `export * from` / `export {} from` (the re-exports are tracked separately),
 /// the linker's empty entry-point part, and a text loader's `export default "…"`.
 pub(crate) fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
     use bun_ast::StmtData;
+    // A live `X.y = v` runs at load, though tree shaking may remove it with `X`.
+    if part.tag == bun_ast::PartTag::OwnedWrite {
+        return false;
+    }
     part.can_be_removed_if_unused
         || part.stmts.slice().iter().all(|stmt| match &stmt.data {
             StmtData::SImport(_)

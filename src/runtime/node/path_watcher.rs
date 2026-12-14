@@ -181,10 +181,6 @@ pub(crate) struct PathWatcher {
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     descriptors: Vec<i32>,
-
-    /// The wd of the directory whose `IN_MOVED_TO` was the last event, if every handler got it.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    arrived: Option<i32>,
 }
 
 // SAFETY: a handler is an `FSWatcher`, which detaches under the manager's lock before it is freed.
@@ -414,8 +410,6 @@ pub(crate) fn watch(
         handlers,
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         descriptors: Vec::new(),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        arrived: None,
     });
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -616,6 +610,8 @@ struct Linux {
     /// owner gets its own subpath so the event can be reported relative to the right
     /// root, and `inotify_rm_watch` is only issued when the last owner detaches.
     wd_map: HashMap<i32, Vec<WdOwner>>,
+    /// The wd of the directory whose `IN_MOVED_TO` was the watcher's last event, if every handler got it.
+    arrived: HashMap<WatcherId, i32>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -664,6 +660,7 @@ impl Linux {
         Ok(Self {
             file,
             wd_map: HashMap::default(),
+            arrived: HashMap::default(),
         })
     }
 
@@ -801,6 +798,7 @@ impl Linux {
 
     /// Only issues `inotify_rm_watch` once a wd has no remaining owners.
     fn remove_watch(&mut self, id: WatcherId, watcher: &PathWatcher) {
+        self.arrived.remove(&id);
         let wd_map = &mut self.wd_map;
         for &wd in &watcher.descriptors {
             let Some(owners) = wd_map.get_mut(&wd) else {
@@ -867,9 +865,9 @@ impl Linux {
                 // events (wd == -1 matches no watch). Every watcher on this fd
                 // is affected — notify all, like node on Windows does.
                 if ev.mask & IN::Q_OVERFLOW != 0 {
-                    for (i, slot) in watchers.slots.iter_mut().enumerate() {
+                    plat.arrived.clear();
+                    for (i, slot) in watchers.slots.iter().enumerate() {
                         let Some(w) = slot else { continue };
-                        w.arrived = None;
                         w.emit_overflow();
                         let _ = handle_oom(touched.get_or_put(WatcherId(i as u32)));
                     }
@@ -947,7 +945,7 @@ impl Linux {
                     let watcher = &mut watchers[id];
 
                     // The end of the rename that was just reported: another one starts with IN_MOVED_FROM.
-                    if watcher.arrived.take() == Some(wd) && ev.mask & IN::MOVE_SELF != 0 {
+                    if plat.arrived.remove(&id) == Some(wd) && ev.mask & IN::MOVE_SELF != 0 {
                         // A change of the last entry of the walk must not pass for its duplicate.
                         for last in watcher.handlers.values() {
                             last.timestamp.set(0);
@@ -1008,8 +1006,12 @@ impl Linux {
                         let added =
                             plat.add_one(id, &mut watcher.descriptors, child_abs, &rel_owned);
                         // If the parent was replaced, the path led to a directory that did not move.
-                        if reported && ev.mask & IN::MOVED_TO != 0 && plat.names(parent_abs, wd) {
-                            watcher.arrived = added.as_ref().ok().copied().flatten();
+                        if let Ok(Some(child)) = added
+                            && reported
+                            && ev.mask & IN::MOVED_TO != 0
+                            && plat.names(parent_abs, wd)
+                        {
+                            plat.arrived.insert(id, child);
                         }
                         let mut add_err = added.err();
                         // Entries created inside the new directory before our watch

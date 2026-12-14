@@ -911,7 +911,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         true => self.token().binary_precedence() > last_precedence,
                         false => should_consume_binary_operator(self.token(), last_precedence),
                     };
-                    if binds_before && checks_erasure {
+                    // For the formatter, `(a + b as T) * c` is what Prettier reads. An operator around this expression
+                    // would take what is left: `x || a + b as T * c` would be `(x || a + b as T) * c`.
+                    if binds_before && checks_erasure && !options.attach_comments {
                         return left;
                     }
                 }

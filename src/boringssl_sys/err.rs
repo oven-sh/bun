@@ -11,7 +11,6 @@ pub const ERR_LIB_EVP: c_int = 6;
 pub const ERR_LIB_PEM: c_int = 9;
 pub const ERR_LIB_SSL: c_int = 16;
 
-pub const BN_R_BIGNUM_TOO_LONG: c_int = 102;
 pub const BN_R_BITS_TOO_SMALL: c_int = 103;
 pub const DH_R_BAD_GENERATOR: c_int = 100;
 pub const EVP_R_UNSUPPORTED_ALGORITHM: c_int = 128;

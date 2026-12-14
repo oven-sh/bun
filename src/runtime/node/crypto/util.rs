@@ -421,7 +421,7 @@ pub(super) fn bignum_from_js<'a>(
     name: &str,
 ) -> Result<'a, Option<OwnedBignum>> {
     if let Some(buffer) = value.as_buffer_source() {
-        return Ok(buffer.with_racy_bytes(&cx.heap, OwnedBignum::from_be_bytes_trimmed));
+        return Ok(buffer.with_racy_bytes(&cx.heap, OwnedBignum::from_be_bytes));
     }
     let Some(big_int) = value.downcast::<JSBigInt>() else {
         let expected =

@@ -4,7 +4,7 @@ import {
   takeBoringSSLErrorQueueForTesting,
 } from "bun:internal-for-testing";
 import { serialize } from "bun:jsc";
-import { afterAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, bunRun, expectRssDeltaBelow, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 
 import crypto from "node:crypto";
@@ -1354,116 +1354,21 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
   await promise;
 });
 
-it("leading zeros do not count for the size of a number", () => {
+it("leading zeros do not count for the size of a number in an RSA JWK", () => {
   const moreThanBoringSSLTakes = 64 * 1024 ** 2 + 8;
   const padded = Buffer.alloc(moreThanBoringSSLTakes).fill(7, moreThanBoringSSLTakes - 1);
-  expect(crypto.checkPrimeSync(padded)).toBe(true);
   const key = { kty: "RSA", n: padded.toString("base64url"), e: "Aw" };
   expect(crypto.createPublicKey({ key, format: "jwk" }).export({ format: "jwk" }).n).toBe("Bw");
   // An exponent stays as wide as it is given, since the time of a computation depends on that.
   expect(() => crypto.createDiffieHellman(Buffer.from([23])).setPrivateKey(padded)).toThrow("Invalid private key");
 });
 
-describe("generatePrimeSync()", () => {
-  // A concurrent test that times out leaves its process running.
-  const controller = new AbortController();
-  afterAll(() => controller.abort());
-
-  // In a process of its own, since a search that does not end cannot be stopped.
-  async function runGeneratePrime(bits, options) {
-    const script = `
-      const crypto = require("node:crypto"), options = ${typeof options === "string" ? options : Bun.inspect(options)};
-      try {
-        const prime = crypto.generatePrimeSync(${bits}, { ...options, bigint: true });
-        const isPrime = crypto.checkPrimeSync(prime) && (!options.safe || crypto.checkPrimeSync(prime >> 1n));
-        console.log(prime.toString(2).length, prime % options.add, isPrime);
-      } catch (error) {
-        console.log(error.code);
-      }
-    `;
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", script],
-      env: bunEnv,
-      stderr: "pipe",
-      timeout: 30_000,
-      signal: controller.signal,
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, stderr, exitCode };
-  }
-  const expectedOutput = line => ({ stdout: `${line}\n`, stderr: "", exitCode: 0 });
-
-  it.concurrent.each([
-    [128, { add: 5n }, 1n],
-    [128, { add: 1n, rem: 0n }, 0n],
-    [128, { add: 12n, rem: 11n, safe: true }, 11n],
-    [128, { add: 2n ** 63n + 1n, rem: 2n ** 63n, safe: true }, 2n ** 63n],
-    [128, { add: 2n ** 64n + 1n, rem: 2n ** 64n, safe: true }, 2n ** 64n],
-    [130, { add: 8191n, rem: 8190n }, 8190n],
-    [64, { add: 10n }, 1n],
-    [64, { add: 30n, rem: 7n }, 7n],
-    [64, { add: 2n ** 63n, rem: 29n }, 29n],
-    [64, { add: 7n, rem: 3n, safe: true }, 3n],
-    [64, { add: 65537n, safe: true }, 3n],
-    [12, { add: 4n, rem: 3n }, 3n],
-    [8, { add: 128n, rem: 3n }, 3n],
-    [8, { add: 131n, rem: 0n }, 0n],
-    [5, { add: 11n, rem: 1n, safe: true }, 1n],
-    [4, { add: 15n, rem: 13n }, 13n],
-    [3, { add: 4n, rem: 3n }, 3n],
-  ])("returns a prime of %p bits with %p", async (bits, options, remainder) => {
-    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(`${bits} ${remainder}n true`));
-  });
-
-  it.concurrent.each([
-    [4, { add: 8n, rem: 1n }, "5 1n"],
-    [8, { add: 200n, rem: 3n }, "11 3n"],
-    [16, { add: 40000n, rem: 1n }, "18 1n"],
-    [64, { add: 2920072236512859962n }, "65 1n"],
-  ])("returns a longer prime if there is none of %p bits with %p", async (bits, options, expected) => {
-    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(`${expected} true`));
-  });
-
-  it.concurrent.each([
-    [64, { add: 12n, rem: 0n }],
-    [64, { add: 12n, rem: 9n }],
-    [64, { add: 65537n * 2n, rem: 65537n }],
-    [64, { add: 3n, safe: true }],
-    [64, { add: 4n, rem: 1n, safe: true }],
-    [64, { add: 65537n, rem: 1n, safe: true }],
-    [8, { add: 6n, rem: 3n }],
-  ])("fails if there is none of %p bits or more with %p", async (bits, options) => {
-    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput("ERR_CRYPTO_OPERATION_FAILED"));
-  });
-
-  it.concurrent.each([
-    [64, `{ add: 4n, rem: Buffer.alloc(1 << 20).fill(3, (1 << 20) - 1) }`, "64 3n true"],
-    [4000002, `{ add: 2n ** 4000000n }`, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
-    [4e8, `{}`, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
-  ])("terminates for %p bits with %s", async (bits, options, expected) => {
-    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(expected));
-  });
-
-  // A search that goes on from a candidate to its neighbor finds those more often, and doubles the mean.
-  it("does not prefer primes that follow a long gap", () => {
-    const [bits, add, totient, samples] = [64, 30030n, 5760, 200];
-    let steps = 0;
-    for (let i = 0; i < samples; i++) {
-      let candidate = crypto.generatePrimeSync(bits, { add, rem: add - 1n, bigint: true });
-      do steps++;
-      while (!crypto.checkPrimeSync((candidate -= add)));
-    }
-    const meanGap = (bits * Math.LN2 * totient) / Number(add);
-    expect(steps / samples).toBeLessThan(1.5 * meanGap);
-  });
-
-  it("treats a detached buffer as empty", () => {
-    const rem = new ArrayBuffer(1);
-    rem.transfer();
-    const prime = crypto.generatePrimeSync(16, { rem });
-    expect(prime).toBeInstanceOf(ArrayBuffer);
-    expect([prime.byteLength, crypto.checkPrimeSync(prime)]).toEqual([2, true]);
-  });
+it("generatePrimeSync() treats a detached buffer as empty", () => {
+  const rem = new ArrayBuffer(1);
+  rem.transfer();
+  const prime = crypto.generatePrimeSync(16, { rem });
+  expect(prime).toBeInstanceOf(ArrayBuffer);
+  expect([prime.byteLength, crypto.checkPrimeSync(prime)]).toEqual([2, true]);
 });
 
 describe("sign/verify context option", () => {

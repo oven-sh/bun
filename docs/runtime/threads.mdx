@@ -615,7 +615,13 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 
 Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
 
-Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks.
+Only the main thread can use `node:cluster`, `node:inspector`, `v8.GCProfiler`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks.
+
+These modules keep state that all threads share, and don't synchronize all of it:
+
+- **`node:test`.** Declare tests and hooks on the main thread. The `mock` export is one object, so `mock.reset()`, `mock.restoreAll()` and `mock.timers` affect every thread. Hold a `Lock` to call one mock function from several threads. The first use of the module in a test file drops the previous file's mocks, and can undo one that another thread makes meanwhile. Declare a test or make a mock before you start the threads.
+- **`node:trace_events`.** Enable each category for the first time before you start the threads, or its events can be missing or recorded twice. Events of all threads have the same `tid`, their ids and counts can repeat, and those that happen while the trace is written can be lost.
+- **`node:repl`.** Use it on one thread. REPLs share their output options and their handler for uncaught exceptions.
 
 ## Limits
 

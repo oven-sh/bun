@@ -4714,6 +4714,11 @@ test_napi_create_string_utf16_too_long(const Napi::CallbackInfo &info) {
   report_status(env, "napi_create_string_utf16(INT_MAX)",
                 napi_create_string_utf16(env, static_cast<char16_t *>(reserved),
                                          INT_MAX, &string));
+  bool copied;
+  report_status(env, "node_api_create_external_string_utf16(INT_MAX)",
+                node_api_create_external_string_utf16(
+                    env, static_cast<char16_t *>(reserved), INT_MAX, NULL, NULL,
+                    &string, &copied));
   release_address_space(reserved);
   return ok(env);
 }
@@ -4726,6 +4731,11 @@ test_napi_create_string_latin1_too_long(const Napi::CallbackInfo &info) {
   report_status(
       env, "napi_create_string_latin1(NAPI_AUTO_LENGTH)",
       napi_create_string_latin1(env, text.c_str(), NAPI_AUTO_LENGTH, &string));
+  bool copied;
+  report_status(env, "node_api_create_external_string_latin1(NAPI_AUTO_LENGTH)",
+                node_api_create_external_string_latin1(
+                    env, text.data(), NAPI_AUTO_LENGTH, NULL, NULL, &string,
+                    &copied));
   return ok(env);
 }
 

@@ -443,9 +443,12 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       expect(output.split(/\r?\n/)).toEqual(["odd", "odd address"]);
     });
 
-    it("fails for a length that no string can have", async () => {
+    it("returns napi_generic_failure when length exceeds the maximum string length", async () => {
       const output = await checkSameOutput("test_napi_create_string_utf16_too_long", []);
-      expect(output).toBe("napi_create_string_utf16(INT_MAX): status=9 pending=0");
+      expect(output.split(/\r?\n/)).toEqual([
+        "napi_create_string_utf16(INT_MAX): status=9 pending=0",
+        "node_api_create_external_string_utf16(INT_MAX): status=9 pending=0",
+      ]);
     });
   });
 
@@ -2282,15 +2285,14 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 // Kept outside describe.concurrent("napi") so RSS measurement isn't skewed by
 // the other tests' subprocesses and doesn't add load to the --compile tests.
 describe.skipIf(!canBuildNodeAddons())("napi_create_string_latin1", () => {
-  // The addon fills 2 GiB. Node aborts on this input.
-  it.skipIf(totalmem() < 10 * 1024 ** 3)(
-    "fails for a C string that is longer than a string can be",
-    async () => {
-      const output = await runOn(bunExe(), "test_napi_create_string_latin1_too_long", []);
-      expect(output).toMatch(/^napi_create_string_latin1\(NAPI_AUTO_LENGTH\): status=9 pending=0\r?$/m);
-    },
-    30_000,
-  );
+  // The addon allocates 2 GiB. Node aborts on this input.
+  it.skipIf(totalmem() < 10 * 1024 ** 3)("returns napi_generic_failure for a C string over 2 GiB", async () => {
+    const output = await runOn(bunExe(), "test_napi_create_string_latin1_too_long", []);
+    expect(output.match(/^\w+\(NAPI_AUTO_LENGTH\): .*\d/gm)).toEqual([
+      "napi_create_string_latin1(NAPI_AUTO_LENGTH): status=9 pending=0",
+      "node_api_create_external_string_latin1(NAPI_AUTO_LENGTH): status=9 pending=0",
+    ]);
+  });
 
   it("does not leak the WTFStringImpl", async () => {
     const fixture = /* js */ `

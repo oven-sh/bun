@@ -56,7 +56,7 @@ export async function analyze(program: Program, ...flags: string[]) {
     const { missed, run } = await compileAndRun(program, [...flags, checksAtRunTime, nothingAdded]);
     expect({ missed, run }, nothingAdded).toMatchObject({
       missed: result.missed,
-      run: { exitCode: result.run.exitCode },
+      run: { stdout: result.run.stdout, exitCode: result.run.exitCode },
     });
   }
   return result;

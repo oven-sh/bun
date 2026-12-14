@@ -2,9 +2,19 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
+import "./hardened"; // Declares "locked environment".
 import { without } from "./harness/capabilities";
 import { slot, spawned } from "./harness/commands";
-import { analyze, analyzeAsIs, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import {
+  analyze,
+  analyzeAsIs,
+  inBothModes,
+  isExact,
+  lose,
+  passed,
+  withLog,
+  type HeadsAndBodies,
+} from "./harness/sharing";
 import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -420,3 +430,88 @@ describe.concurrent("a name that the prototype of a function or a number lacks",
     expect(result).toMatchObject({ missed: [], run: passed });
   });
 });
+
+const inherits = `Object.defineProperty(Function.prototype, NAME, { get })`;
+const memory = `new WebAssembly.Memory({ initial: 0 })`;
+const relinks = `${lose} lose(${memory}).__proto__.__proto__ = Object.defineProperty({}, NAME, { get })`;
+describe.concurrent.each([
+  ["Iterator", "zip", false, inherits],
+  ["Iterator", "zip", true, inherits],
+  ["new Map([[0, Iterator]]).get(0)", "zip", true, inherits],
+  ["Promise", "allKeyed", true, inherits],
+  [memory, "toResizableBuffer", true, relinks],
+  [memory, "toFixedLengthBuffer", true, relinks],
+])("an inherited getter behind %s.%s (a thread is known to run its code: %p)", (holder, name, isKnown, define) => {
+  const program = `const list = [], holder = ${holder};
+    const writerOf = target => () => void (target[1] = 1); // shared
+    ${isKnown ? "new Thread(() => writerOf([])()).join();" : ""}
+    const get = writerOf(list);
+    ${define.replace("NAME", JSON.stringify(name))};
+    const thread = new Thread(() => typeof holder.${name});
+    list[0] = 0; // shared
+    console.log(thread.join(), list.length);`;
+
+  test("is followed", async () => {
+    expect(await analyze(program)).toMatchObject({ missed: [], run: { ...passed, stdout: "function 1\n" } });
+  });
+
+  // Such an executable takes no options.
+  test.skipIf(!without("locked environment"))("runs where an option leaves the member out", async () => {
+    using dir = tempDir("absent-member", { "main.mjs": program });
+    const cmd = [bunExe(), "compile", "main.mjs", "--aot-testing=CheckSharingAtRunTime", "--outfile=main.exe"];
+    expect(await slot(() => spawned(cmd, String(dir), bunEnv))).toMatchObject({ exitCode: 0 });
+    const env = {
+      ...bunEnv,
+      BUN_JSC_useJointIteration: "0",
+      BUN_JSC_useAwaitDictionary: "0",
+      BUN_JSC_useWasmMemoryToBufferAPIs: "0",
+    };
+    const run = await slot(() => spawned([join(String(dir), "main.exe")], String(dir), env));
+    expect(run).toMatchObject({ ...passed, stdout: "undefined 2\n" });
+  });
+});
+
+test.concurrent.skipIf(!without("locked environment"))(
+  "no option makes a thread look past the global object",
+  async () => {
+    using dir = tempDir("absent-global", {
+      "main.mjs": `const asked = [];
+      globalThis.__proto__ = new Proxy({}, { has: (_, name) => !asked.push(name), get: (_, name) => void asked.push(name) });
+      new Thread(() => [typeof Temporal, typeof SharedArrayBuffer, typeof DisposableStack, typeof AsyncDisposableStack, typeof SuppressedError]).join();
+      console.log(asked.join() || true);`,
+    });
+    const cmd = [bunExe(), "compile", "main.mjs", "--outfile=main.exe"];
+    expect(await slot(() => spawned(cmd, String(dir), bunEnv))).toMatchObject({ exitCode: 0 });
+    const options = ["useTemporal", "alwaysUseSharedArrayBuffer", "useExplicitResourceManagement"];
+    const env = { ...bunEnv, ...Object.fromEntries(options.map(name => [`BUN_JSC_${name}`, "0"])) };
+    expect(await slot(() => spawned([join(String(dir), "main.exe")], String(dir), env))).toMatchObject(passed);
+  },
+);
+
+test.concurrent("a thread may look past the global object for WebAssembly, which a build can lack", async () => {
+  const result = await analyze(`const list = [];
+    globalThis.__proto__ = new Proxy({}, { has: () => void (list[1] = 1) }); // shared
+    const thread = new Thread(() => typeof WebAssembly);
+    list[0] = 0; // shared
+    console.log(thread.join() === typeof WebAssembly);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});
+
+test.concurrent("a global that an option can leave out stays tracked", async () => {
+  const program = `const buffer = new SharedArrayBuffer(4);
+    console.log(new Thread(() => typeof Temporal === "object" && buffer instanceof SharedArrayBuffer && !new Int32Array(buffer)[0]).join());`;
+  expect(await analyze(program)).toEqual(isExact);
+});
+
+test.concurrent.each(["Math.max", "Math", "Date", "TextEncoder"])(
+  "a store on %s races with its becoming a prototype",
+  async it => {
+    const storesOn = (alias: string) => `${lose} const alias = ${alias};
+    const thread = new Thread(() => void Object.create(${it}));
+    alias.tag = 1; // shared
+    thread.join();
+    console.log(true);`;
+    expect(await analyze(storesOn(it))).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(storesOn(`lose(${it})`))).toMatchObject({ missed: [], run: passed });
+  },
+);

@@ -49,7 +49,7 @@ An executable has threads only if code that's compiled into it uses `Thread`, `L
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
-Replacing a built-in that your program uses, such as `Date.now`, may throw a `TypeError` if the build didn't see the assignment. To allow it, spell out the object and the name, as in `Date.now = ...`.
+Replacing a built-in that your program uses, such as `Date.now`, may throw a `TypeError` if the build didn't see the assignment. To allow it, spell out the object and the name, as in `Date.now = ...` or `Object.getPrototypeOf(timer).hasRef = ...`. Engine options such as `BUN_JSC_useTemporal=0` don't remove `Temporal`, `SharedArrayBuffer` or the disposable stacks from such an executable.
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, usually compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
@@ -64,7 +64,11 @@ Those APIs could add a property to any built-in prototype, so an operation that 
 - Using a static field or method of a class, or calling a method of a number, such as `toFixed()`. After a thread read a static field, a loop of `push()` and `pop()` on the array it returned took 10 to 24 times as long.
 - Calling a method of a value that shares a pair, or a timer's arguments, with a number or a function, as in `for (const [i, row] of rows.entries()) row.push(i)`.
 - Using a property of what `lock.asyncHold()` resolves to.
-- Calling a built-in that the program may replace. That includes the methods of `console` or `performance` once the program passes that object around.
+- Calling a built-in that the program may replace. That includes the methods of `console` or `performance` once the program passes that object around. It also includes `Thread.current` and the methods of timers once the program stores under a computed key of an untracked object, as in `process.env[key] = value`, or both reads and deletes one. The `push()` and `pop()` loop then took 20 times as long.
+- Declaring a subclass of a built-in class, calling `bind()` on one, or inheriting from an entry of a dictionary, as in `Object.create(kinds[name])`.
+- Using `WebAssembly`, `console.timeStamp()`, or a recent method that an engine option can turn off, such as `Iterator.zip()`.
+- Passing a built-in function to a timer, `queueMicrotask()`, `process.nextTick()` or `new Thread()`.
+- Converting the result of a call by a computed name, as in `sum += handlers[name](text)`.
 - Using an entry of a plain object that serves as a dictionary, such as `entries[name].index`.
 
 Everything counts as shared in a program that can load a Node-API addon or run code that wasn't compiled. That includes a program that has an external package, evaluates text, imports a computed path, reads a global by a computed name or calls `process.emit()`.

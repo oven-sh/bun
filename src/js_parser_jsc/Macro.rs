@@ -6,7 +6,8 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
-use bun_bundler::{Transpiler, entry_points::MacroEntryPoint};
+use bun_bundler::entry_points::MacroEntryPoint;
+use bun_bundler::transpiler::MacroContext;
 use bun_collections::{HashMap, VecExt};
 use bun_core::Output;
 use bun_core::strings;
@@ -15,7 +16,6 @@ use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
-use bun_js_parser::Macro::MacroContext;
 
 use crate::expr_jsc::ExprJsc;
 use crate::generated_bindgen::macros::Bun__Macro__onSettled;
@@ -40,7 +40,7 @@ fn is_macro_path(str: &[u8]) -> bool {
 
 #[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
-    ctx: MacroContext<'_>,
+    ctx: &MacroContext<'_, '_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
@@ -49,6 +49,7 @@ fn call_macro(
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
+    last_argument: Option<&[u8]>,
 ) -> crate::Result<Expr> {
     if bun_jsc::compiled_program::compiled_program()
         .is_some_and(|program| !bun_jsc::compiled_program::admits_unknown_javascript(program))
@@ -86,8 +87,6 @@ fn call_macro(
 
     debug_assert!(!is_macro_path(import_record_path_without_macro_prefix));
 
-    let transpiler = ctx.transpiler().cast::<Transpiler<'_>>();
-
     let input_specifier: &[u8] = 'brk: {
         if let Some(replacement) = ModuleLoader::HardcodedModule::Alias::get(
             import_record_path,
@@ -97,9 +96,7 @@ fn call_macro(
             break 'brk replacement.path.as_bytes();
         }
 
-        // SAFETY: the contract of `MacroContext::new`. Resolving runs no script.
-        let resolver = unsafe { &mut (*transpiler).resolver };
-        let resolve_result = match resolver.log.redirect_to(ctx.resolver_log, || {
+        let resolve_result = match ctx.resolver.with_mut(|resolver| {
             resolver.resolve(
                 source_dir,
                 import_record_path_without_macro_prefix,
@@ -156,20 +153,12 @@ fn call_macro(
 
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        // SAFETY: the contract of `MacroContext::new`.
-        let transpiler = unsafe { &*transpiler };
-        let cli_args = TransformOptions::clone(transpiler.options.cli_args());
-        start_thread(transpiler.env().clone_loaded()?, cli_args)
+        let cli_args = TransformOptions::clone(ctx.options.cli_args());
+        start_thread(ctx.env().clone_loaded()?, cli_args)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
-    match Invocation::post_and_wait(
-        thread,
-        input_specifier,
-        function_name,
-        args,
-        ctx.last_argument,
-    ) {
+    match Invocation::post_and_wait(thread, input_specifier, function_name, args, last_argument) {
         Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
         Err(Failure::Message(text)) => {
@@ -179,10 +168,10 @@ fn call_macro(
     }
 }
 
-// `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls this, which is resolved at link time.
-#[bun_core::define_linked(bun_js_parser)]
+// `bun_bundler` cannot name JSC types, so it calls this, which is resolved at link time.
+#[bun_core::define_linked(bun_bundler)]
 fn __bun_macro_context_call(
-    ctx: MacroContext<'_>,
+    ctx: &MacroContext<'_, '_>,
     bump: &bun_alloc::Arena,
     import_record_path: &[u8],
     source_dir: &[u8],
@@ -191,6 +180,7 @@ fn __bun_macro_context_call(
     import_range: Range,
     caller: Expr,
     function_name: &[u8],
+    last_argument: Option<&[u8]>,
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
     bun_removable_features::call_removable_or!(
@@ -214,6 +204,7 @@ fn __bun_macro_context_call(
         import_range,
         caller,
         function_name,
+        last_argument,
     )
     .map_err(|e| {
         // visit_expr only prints a fallback "This macro threw an exception" when

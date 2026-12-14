@@ -3,7 +3,7 @@ use bun_collections::VecExt;
 use bun_sort::SharedSort;
 
 use crate::Error;
-use crate::Macro::{MacroContext, MacroRemap};
+use crate::Macro::{MacroHost, MacroRemap};
 use bun_alloc::Arena; // bumpalo::Bump re-export
 use bun_core;
 use bun_core::strings;
@@ -111,7 +111,7 @@ pub fn parse_only_text<R>(
 }
 
 pub struct Parser<'a, 'log> {
-    pub(crate) options: Options<'a>,
+    pub(crate) options: Options<'a, 'log>,
     pub(crate) lexer: js_lexer::Lexer<'a, 'log>,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) define: &'a Define,
@@ -120,7 +120,8 @@ pub struct Parser<'a, 'log> {
     pub(crate) orig_error_count: u32,
 }
 
-pub struct Options<'a> {
+/// The AST borrows `'a` and may outlive `'host`, which is `'log` in [`Parser`].
+pub struct Options<'a, 'host> {
     pub jsx: options::JSX::Pragma,
     pub ts: bool,
     pub keep_names: bool,
@@ -140,12 +141,14 @@ pub struct Options<'a> {
     pub code_splitting: bool,
     pub package_version: &'a [u8],
 
-    pub macro_context: Option<MacroContext<'a>>,
+    pub macro_host: Option<&'host dyn MacroHost>,
+    /// A structured clone, for every macro call.
+    pub macro_last_argument: Option<&'host [u8]>,
     pub macro_remap: Option<&'a MacroRemap>,
 
     pub warn_about_unbundled_modules: bool,
 
-    pub allow_unresolved: &'a options::AllowUnresolved,
+    pub allow_unresolved: &'host options::AllowUnresolved,
 
     pub module_type: options::ModuleType,
     /// The source is one of JavaScriptCore's builtins: `@name` is a name.
@@ -155,7 +158,7 @@ pub struct Options<'a> {
     pub transform_only: bool,
 
     /// `None` leaves `import.meta.glob()` calls untouched.
-    pub import_meta_glob: Option<crate::ImportMetaGlobHost<'a>>,
+    pub import_meta_glob: Option<&'host dyn crate::ImportMetaGlobHost>,
 
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
@@ -180,7 +183,7 @@ pub struct Options<'a> {
     pub is_entry_point: bool,
 }
 
-impl<'a> Options<'a> {
+impl Options<'_, '_> {
     /// Field-by-field clone for the bundler's empty-file fallback
     /// (`getEmptyAST(..., opts, ...)` after `caches.js.parse(..., opts, ...)`
     /// returned null). `parse()` consumes `opts`.
@@ -191,13 +194,13 @@ impl<'a> Options<'a> {
     ///
     /// Intentionally NOT carried over (lazy-export / `lazy_export_ast` does
     /// not consult them):
-    /// - `macro_context`, `macro_remap` — macro evaluation runs only on the full
+    /// - `macro_host`, `macro_last_argument`, `macro_remap` — macro evaluation runs only on the full
     ///   parse path.
     /// - `features.replace_exports` — visit-pass-only; the lazy stub has no
     ///   user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
-    pub fn clone_for_lazy_export(&self) -> Options<'a> {
+    pub fn clone_for_lazy_export(&self) -> Self {
         let f = &self.features;
         Options {
             jsx: self.jsx.clone(),
@@ -255,7 +258,8 @@ impl<'a> Options<'a> {
             bundle: self.bundle,
             code_splitting: self.code_splitting,
             package_version: self.package_version,
-            macro_context: None,
+            macro_host: None,
+            macro_last_argument: None,
             macro_remap: None,
             warn_about_unbundled_modules: self.warn_about_unbundled_modules,
             allow_unresolved: self.allow_unresolved,
@@ -320,7 +324,7 @@ impl<'a> Options<'a> {
         self.bundle && !self.features.is_library
     }
 
-    pub fn init(jsx: options::JSX::Pragma, loader: options::Loader) -> Options<'static> {
+    pub fn init(jsx: options::JSX::Pragma, loader: options::Loader) -> Options<'static, 'static> {
         let mut opts = Options {
             ts: loader.is_typescript(),
             jsx,
@@ -335,7 +339,8 @@ impl<'a> Options<'a> {
             bundle: false,
             code_splitting: false,
             package_version: b"",
-            macro_context: None,
+            macro_host: None,
+            macro_last_argument: None,
             macro_remap: None,
             warn_about_unbundled_modules: true,
             allow_unresolved: &options::AllowUnresolved::DEFAULT,
@@ -361,7 +366,7 @@ pub trait TranspilerCache {
     fn get(
         &mut self,
         source: &bun_ast::Source<'_>,
-        options: &Options<'_>,
+        options: &Options<'_, '_>,
         used_jsx: bool,
     ) -> CacheLookup<'_>;
 }
@@ -383,7 +388,7 @@ pub struct ParsedForCache {
 // ── live `Parser::init` ───────────────────────────────────────────────────
 impl<'a, 'log> Parser<'a, 'log> {
     pub fn init(
-        options: Options<'a>,
+        options: Options<'a, 'log>,
         log: &'log bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,

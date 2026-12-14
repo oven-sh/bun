@@ -44,6 +44,7 @@ pub use dir_info::DirInfo;
 pub use dir_info::DirInfoRef;
 /// Re-export real filesystem `Path`.
 pub use fs::Path;
+pub use import_meta_glob::ResolverCell;
 /// Re-export real `PackageJSON`.
 pub use package_json::PackageJSON;
 /// Re-export real `TSConfigJSON`.

@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use bun_alloc::Arena;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
-use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Log, S, Stmt};
+use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_glob::BunGlobWalker;
@@ -18,43 +18,9 @@ use crate::lexer::T;
 use crate::p::P;
 use crate::parser::TransposeState;
 
-type ResolveAlias =
-    unsafe fn(*mut (), &Log, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
-
 /// Not a `link_interface!`: some test binaries link the parser without the resolver.
-#[derive(Clone, Copy)]
-pub struct ImportMetaGlobHost<'a> {
-    resolver: *mut (),
-    resolver_log: Option<&'a Log>,
-    resolve_alias: ResolveAlias,
-}
-
-impl<'a> ImportMetaGlobHost<'a> {
-    pub const WITHOUT_ALIASES: Self = Self {
-        resolver: std::ptr::null_mut(),
-        resolver_log: None,
-        resolve_alias: |_, _, _, _| None,
-    };
-
-    /// # Safety
-    /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
-    pub unsafe fn new(
-        resolver: *mut (),
-        resolver_log: &'a Log,
-        resolve_alias: ResolveAlias,
-    ) -> Self {
-        Self {
-            resolver,
-            resolver_log: Some(resolver_log),
-            resolve_alias,
-        }
-    }
-
-    fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        let log = self.resolver_log?;
-        // SAFETY: the contract of `new`.
-        unsafe { (self.resolve_alias)(self.resolver, log, importer_dir, glob) }
-    }
+pub trait ImportMetaGlobHost {
+    fn resolve_alias(&self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
 }
 
 /// A call as the parser has expanded it. `bun build --compile --aot` reads the file into a tree of its own and writes the same object there.
@@ -554,7 +520,7 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: ImportMetaGlobHost<'_>,
+        host: &dyn ImportMetaGlobHost,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.

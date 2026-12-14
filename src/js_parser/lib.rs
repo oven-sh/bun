@@ -12,8 +12,6 @@ pub mod function_identities;
 pub use error::Error;
 pub use error::Result as CrateResult;
 
-pub enum LinkedSignatures {}
-
 // ─── module layout (see docs/REFACTOR_BUN_AST.md) ───────────────────────────
 pub mod parser;
 // Re-export parser-helper types at crate root so p.rs can `use crate::{...}`.
@@ -49,55 +47,11 @@ pub mod Macro {
         str_.starts_with(NAMESPACE_WITH_COLON)
     }
 
-    #[derive(Clone, Copy)]
-    pub struct MacroContext<'a> {
-        /// A `bun_bundler::Transpiler`, which this crate cannot name.
-        transpiler: *mut (),
-        /// Where the resolver of `transpiler` reports to while it looks for the macro.
-        pub resolver_log: &'a bun_ast::Log,
-        /// A structured clone, for every call.
-        pub last_argument: Option<&'a [u8]>,
-    }
-
-    // Defined in `bun_js_parser_jsc::Macro`.
-    bun_core::declare_linked! {
-        fn __bun_macro_context_call(
-            ctx: MacroContext<'_>,
-            arena: &bun_alloc::Arena,
-            import_record_path: &[u8],
-            source_dir: &[u8],
-            log: &bun_ast::Log,
-            source: &bun_ast::Source,
-            import_range: bun_ast::Range,
-            caller: bun_ast::Expr,
-            function_name: &[u8],
-        ) -> Result<bun_ast::Expr, crate::Error>;
-    }
-
-    impl<'a> MacroContext<'a> {
-        /// # Safety
-        /// `transpiler` is a `bun_bundler::Transpiler` that is live for `'a`, and nothing else
-        /// uses its resolver, or writes to its options, at the time the parser calls a macro.
-        pub unsafe fn new(
-            transpiler: *mut (),
-            resolver_log: &'a bun_ast::Log,
-            last_argument: Option<&'a [u8]>,
-        ) -> Self {
-            Self {
-                transpiler,
-                resolver_log,
-                last_argument,
-            }
-        }
-
-        pub fn transpiler(self) -> *mut () {
-            self.transpiler
-        }
-
+    /// Implemented by `bun_bundler::transpiler::MacroContext`, which this crate cannot name.
+    pub trait MacroHost {
         /// The strings of the result are in `arena`.
-        #[inline]
-        pub(crate) fn call(
-            self,
+        fn call(
+            &self,
             arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
@@ -106,19 +60,8 @@ pub mod Macro {
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
             function_name: &[u8],
-        ) -> Result<bun_ast::Expr, crate::Error> {
-            __bun_macro_context_call(
-                self,
-                arena,
-                import_record_path,
-                source_dir,
-                log,
-                source,
-                import_range,
-                caller,
-                function_name,
-            )
-        }
+            last_argument: Option<&[u8]>,
+        ) -> Result<bun_ast::Expr, crate::Error>;
     }
 
     /// Matches `bun_resolver::package_json::MacroMap`.

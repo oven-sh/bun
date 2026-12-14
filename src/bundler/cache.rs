@@ -26,7 +26,7 @@ impl JavaScript {
     pub(crate) fn parse<'a>(
         &self,
         bump: &'a Bump,
-        opts: js_parser::ParserOptions<'a>,
+        opts: js_parser::ParserOptions<'a, '_>,
         defines: &'a Define,
         log: &bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
@@ -69,7 +69,7 @@ impl JavaScript {
         &mut self,
         bump: &'a Bump,
         scan_pass_result: &mut js_parser::ScanPassResult<'a>,
-        opts: js_parser::ParserOptions<'a>,
+        opts: js_parser::ParserOptions<'a, '_>,
         defines: &'a Define,
         log: &bun_ast::Log,
         source: &'a bun_ast::Source<'a>,

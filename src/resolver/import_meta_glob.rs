@@ -1,7 +1,10 @@
+use core::cell::Cell;
+
 use bun_ast::Log;
 use bun_core::strings;
 use bun_js_parser::ImportMetaGlobHost;
 use bun_paths::Path;
+use bun_ptr::CellExt as _;
 
 use crate::dir_info::DirInfo;
 use crate::package_json::{ESModule, Status};
@@ -11,24 +14,37 @@ use crate::tsconfig_json::TSConfigJSON;
 /// (absolute directory, glob relative to it)
 type GlobInDir = (Vec<u8>, Vec<u8>);
 
-impl Resolver<'_> {
-    /// # Safety
-    /// `this` must outlive the parse, which may only call it from this thread.
-    pub unsafe fn import_meta_glob_host(this: *mut Self, log: &Log) -> ImportMetaGlobHost<'_> {
-        unsafe fn resolve_alias(
-            resolver: *mut (),
-            log: &Log,
-            importer_dir: &[u8],
-            glob: &[u8],
-        ) -> Option<GlobInDir> {
-            // SAFETY: `resolver` is the `this` below.
-            let resolver = unsafe { &mut *resolver.cast::<Resolver<'_>>() };
-            (resolver.log).redirect_to(log, || resolver.import_meta_glob_alias(importer_dir, glob))
+/// A resolver borrowed mutably for one parse and used through `&self`.
+pub struct ResolverCell<'host, 'a> {
+    /// `None` during [`with_mut`](Self::with_mut).
+    resolver: Cell<Option<&'host mut Resolver<'a>>>,
+    log: &'host Log,
+}
+
+impl<'host, 'a> ResolverCell<'host, 'a> {
+    /// Messages that `resolver` logs in [`with_mut`](Self::with_mut) go to `log`.
+    pub fn new(resolver: &'host mut Resolver<'a>, log: &'host Log) -> Self {
+        Self {
+            resolver: Cell::new(Some(resolver)),
+            log,
         }
-        // SAFETY: the caller's contract.
-        unsafe { ImportMetaGlobHost::new(this.cast(), log, resolve_alias) }
     }
 
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut Resolver<'a>) -> R) -> R {
+        self.resolver.with_taken(|it| {
+            let resolver = it.as_deref_mut().expect("`with_mut` is not re-entered");
+            resolver.log.redirect_to(self.log, || f(resolver))
+        })
+    }
+}
+
+impl ImportMetaGlobHost for ResolverCell<'_, '_> {
+    fn resolve_alias(&self, importer_dir: &[u8], glob: &[u8]) -> Option<GlobInDir> {
+        self.with_mut(|resolver| resolver.import_meta_glob_alias(importer_dir, glob))
+    }
+}
+
+impl Resolver<'_> {
     /// Resolves a pattern like `@/pages/*.tsx` or `#pages/*.tsx`, in the same order as an import path.
     pub fn import_meta_glob_alias(
         &mut self,

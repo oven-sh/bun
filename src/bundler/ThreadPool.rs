@@ -375,6 +375,17 @@ impl Worker {
     }
 
     pub(crate) fn transpiler_for_target(&mut self, target: Target) -> &mut Transpiler<'static> {
+        self.transpiler_and_main_resolver(target).0
+    }
+
+    /// The resolver is `None` if `target` selects `self.transpiler`, which owns it.
+    pub(crate) fn transpiler_and_main_resolver(
+        &mut self,
+        target: Target,
+    ) -> (
+        &mut Transpiler<'static>,
+        Option<&mut bun_resolver::Resolver<'static>>,
+    ) {
         if target == Target::Browser && self.transpiler.options.target != target {
             let (arena, log) = (self.arena(), self.transpiler.log());
             let other = self.other_transpiler.get_or_insert_with(|| {
@@ -382,9 +393,9 @@ impl Worker {
                 Box::new(Transpiler::for_worker(client, arena, log))
             });
             debug_assert!(other.options.target == target);
-            return other;
+            return (other, Some(&mut self.transpiler.resolver));
         }
 
-        &mut self.transpiler
+        (&mut self.transpiler, None)
     }
 }

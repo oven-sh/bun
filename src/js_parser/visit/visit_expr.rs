@@ -740,7 +740,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &[u8],
     ) -> Result<Expr, crate::Error> {
         let record = &self.import_records.items()[import_record_id as usize];
-        self.options.macro_context.expect("macro_context").call(
+        self.options.macro_host.expect("macro_host").call(
             self.arena,
             record.path.text,
             self.source.path.source_dir(),
@@ -749,6 +749,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             record.range,
             caller,
             name,
+            self.options.macro_last_argument,
         )
     }
 

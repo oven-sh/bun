@@ -369,7 +369,7 @@ pub fn expand_globs_without_bundler(
 ) -> Vec<ExpandedImportMetaGlob> {
     let mut expanded = Vec::new();
     record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(ImportMetaGlobHost::WITHOUT_ALIASES))
+        parse_without_bundler(file, define, Some(&WithoutAliases))
     });
     expanded
 }
@@ -377,7 +377,7 @@ pub fn expand_globs_without_bundler(
 pub fn create_parser_options(
     loader: Loader,
     settings: &TranspileSettings,
-) -> ParserOptions<'static> {
+) -> ParserOptions<'static, 'static> {
     let mut pragma = jsx::Pragma::default();
     apply_jsx_settings(&mut pragma, &settings.jsx);
     let mut options = ParserOptions::init(pragma, loader);
@@ -399,7 +399,7 @@ pub fn create_parser_options(
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost<'_>>,
+    glob_host: Option<&dyn ImportMetaGlobHost>,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
@@ -426,6 +426,14 @@ fn parse_without_bundler(
     let parsed =
         Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
     parsed.is_ok() && !log.has_errors()
+}
+
+struct WithoutAliases;
+
+impl ImportMetaGlobHost for WithoutAliases {
+    fn resolve_alias(&self, _: &[u8], _: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        None
+    }
 }
 
 pub struct WithoutServices;

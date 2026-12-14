@@ -2637,6 +2637,16 @@ describe("bundler", () => {
         OuterMid.arm();
         class OuterChild extends Outer {}
         OuterChild.prototype.x = 1;
+
+        class Carrier {}
+        Carrier.prototype.install = function () { Object.defineProperty(Carrier.prototype, 'x', { set(v) { hit('parent-stored-function') } }) };
+        class CarrierLive extends Carrier {}
+        new CarrierLive().install();
+        class CarrierChild extends Carrier {}
+        CarrierChild.prototype.x = 1;
+
+        const LiteralProto = { __proto__: { set y(v) { hit('literal-proto') } } };
+        LiteralProto.y = 1;
       `,
     },
     run: {
@@ -2660,6 +2670,8 @@ describe("bundler", () => {
         "static-initializer-escape",
         "parent-own-name",
         "parent-inner-name",
+        "parent-stored-function",
+        "literal-proto",
       ].join(","),
     },
   });

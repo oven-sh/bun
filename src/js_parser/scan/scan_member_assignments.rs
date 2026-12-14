@@ -442,6 +442,22 @@ impl<'a> Claim<'_, 'a> {
     /// The part's use of the class neither mutates it nor hands it to code that could.
     fn use_is_inert(&mut self, class_ref: Ref, source: ClassSource, part_index: u32) -> bool {
         let part = &self.parts[part_index as usize];
+        if part
+            .stmts
+            .slice()
+            .iter()
+            .all(|stmt| matches!(stmt.data, StmtData::SExportClause(_)))
+        {
+            return true;
+        }
+        // A second use is a method body or a stored function that names the class.
+        if part
+            .symbol_uses
+            .get(&class_ref)
+            .is_none_or(|use_| use_.count_estimate() != 1)
+        {
+            return false;
+        }
         let candidates = self.candidates;
         if let Ok(index) = candidates.binary_search_by_key(&part_index, |c| c.part_index)
             && candidates[index].owner == class_ref
@@ -451,19 +467,7 @@ impl<'a> Claim<'_, 'a> {
                 .is_some_and(|name| self.class_chain_declares_no_accessor(source, name));
         }
         // A subclass with a static block or initializer can reach this class through `this`.
-        if part.can_be_removed_if_unused
-            && part
-                .symbol_uses
-                .get(&class_ref)
-                .is_some_and(|use_| use_.count_estimate() == 1)
-            && self.part_extends(part, class_ref)
-        {
-            return true;
-        }
-        part.stmts
-            .slice()
-            .iter()
-            .all(|stmt| matches!(stmt.data, StmtData::SExportClause(_)))
+        part.can_be_removed_if_unused && self.part_extends(part, class_ref)
     }
 
     fn part_extends(&self, part: &js_ast::Part, class_ref: Ref) -> bool {

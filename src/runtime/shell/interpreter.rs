@@ -260,8 +260,12 @@ pub enum StateKind {
     Subshell,
 }
 
-/// The shell promise's `reject` function and the error to call it with. Kept on the stack, where the GC sees it.
-pub(crate) type Rejection = (crate::jsc::JSValue, crate::jsc::JSValue);
+/// The global, the shell promise's `reject` function and the error to call it with. Kept on the stack, where the GC sees it.
+pub(crate) type Rejection<'a> = (
+    &'a crate::jsc::JSGlobalObject,
+    crate::jsc::JSValue,
+    crate::jsc::JSValue,
+);
 
 // ────────────────────────────────────────────────────────────────────────────
 // Interpreter
@@ -1062,16 +1066,19 @@ impl ShellInterpreter {
     }
 
     #[inline]
-    pub(crate) fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
+    fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
         self.global_this.as_deref()
     }
 
-    /// The `idx`th JS object interpolated into the script.
-    pub(crate) fn jsobj(
+    /// The global, and the `idx`th JS object interpolated into the script.
+    pub(crate) fn global_and_jsobj(
         &self,
-        global: &crate::jsc::JSGlobalObject,
         idx: u32,
-    ) -> crate::jsc::JsResult<crate::jsc::JSValue> {
+    ) -> crate::jsc::JsResult<(&crate::jsc::JSGlobalObject, crate::jsc::JSValue)> {
+        let Some(global) = self.global_this_ref() else {
+            let message = b"Invalid JS object reference in shell";
+            ShellErr::Custom(message[..].into()).throw_mini();
+        };
         let jsobj = match self.this_value.try_get().and_then(js::jsobjs_get_cached) {
             Some(jsobjs) => jsobjs.get_direct_index(global, idx)?,
             None => crate::jsc::JSValue::ZERO,
@@ -1079,7 +1086,7 @@ impl ShellInterpreter {
         if jsobj.is_empty() {
             return Err(global.throw(format_args!("Invalid JS object reference in shell")));
         }
-        Ok(jsobj)
+        Ok((global, jsobj))
     }
 
     /// `mini` prints and exits(1); `js` raises a JS exception. Dispatch on
@@ -1186,7 +1193,7 @@ impl ShellInterpreter {
         );
 
         self.exit_code.set(Some(exit_code));
-        if matches!(self.event_loop, EventLoopHandle::Js { .. }) {
+        if let Some(global_this) = self.global_this_ref() {
             // Roots the wrapper until the promise is settled.
             let this_value = self.this_value.replace(JsRef::empty());
             if let Some(this_jsvalue) = this_value.try_get() {
@@ -1198,11 +1205,6 @@ impl ShellInterpreter {
                     self.drop_interp();
                 } else if let Some(resolve) = js::resolve_get_cached(this_jsvalue) {
                     let loop_ = self.event_loop;
-                    // `global_this` is `Some` on the `EventLoopHandle::Js` path
-                    // (set by `create_shell_interpreter`).
-                    let global_this = self
-                        .global_this_ref()
-                        .expect("global_this set on Js event-loop path");
                     let buffers = JSValue::create_buffer(global_this, stdout)
                         .and_then(|out| Ok((out, JSValue::create_buffer(global_this, stderr)?)));
                     self.keep_alive.disable();
@@ -1251,7 +1253,7 @@ impl ShellInterpreter {
 
     /// Node `id` threw and holds nothing in flight: kill the subprocesses and wind the tree down.
     /// The first failure fills `rejection`, which the trampoline passes to `reject` once it holds no node.
-    pub(crate) fn fail(&self, id: NodeId, rejection: &mut Option<Rejection>) -> Yield {
+    pub(crate) fn fail<'a>(&'a self, id: NodeId, rejection: &mut Option<Rejection<'a>>) -> Yield {
         if let Some(first) = self.take_failure() {
             *rejection = Some(first);
         }
@@ -1271,10 +1273,7 @@ impl ShellInterpreter {
         })
     }
 
-    pub(crate) fn reject(&self, (reject, error): Rejection) {
-        let global_this = self
-            .global_this_ref()
-            .expect("take_failure returned a rejection on the Js path");
+    pub(crate) fn reject(&self, (global_this, reject, error): Rejection<'_>) {
         let _entered = self.event_loop.entered();
         global_this.bun_vm().event_loop().run_callback(
             self.task_context(),
@@ -1286,7 +1285,7 @@ impl ShellInterpreter {
     }
 
     /// Take the pending exception and set `failed`; `Some` when the promise still has to be rejected.
-    fn take_failure(&self) -> Option<Rejection> {
+    fn take_failure(&self) -> Option<Rejection<'_>> {
         use crate::jsc::JSValue;
 
         // Mini event loop: `throw` prints and exits instead.
@@ -1319,7 +1318,7 @@ impl ShellInterpreter {
         let reject = js::reject_get_cached(this_jsvalue);
         js::resolve_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
         js::reject_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
-        Some((reject?, error))
+        Some((global_this, reject?, error))
     }
 
     /// JS-host entrypoint — sets up root IO

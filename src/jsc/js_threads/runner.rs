@@ -32,7 +32,7 @@ unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
-    safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
+    safe fn Bun__JSThreads__terminateAndWait(vm: &VM);
     fn Bun__JSThreads__abandonLocks();
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
@@ -174,9 +174,7 @@ impl VirtualMachine {
     }
 
     fn send_last_messages_of_threads(&self) {
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.send_last_messages_of_threads)(self);
-        }
+        (runtime_hooks().send_last_messages_of_threads)(self);
     }
 
     /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
@@ -285,8 +283,7 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
-            Bun__JSThreads__terminate(self.jsc_vm());
-            Bun__JSThreads__waitUntilNoneRuns(self.jsc_vm());
+            Bun__JSThreads__terminateAndWait(self.jsc_vm());
             self.send_last_messages_of_threads();
             self.take_realm_settings();
         }
@@ -538,6 +535,7 @@ fn configure(vm: &VirtualMachine) {
         let _ = vm.worker.set(Arc::clone(worker));
     }
     vm.hot_reload.set(root.hot_reload.get());
+    (vm.may_have_retired_realms).set(root.may_have_retired_realms.get());
     vm.dns_result_order.set(root.dns_result_order.get());
     let (from, to) = (&root.module_loader, &vm.module_loader);
     (to.interactive_eval_script).set(from.interactive_eval_script.get());
@@ -571,6 +569,10 @@ pub fn context_identifier(vm: &VirtualMachine) -> u32 {
 // HOST_EXPORT(Bun__JSThreads__attachGlobal, c)
 pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
     vm.attach_global(core::ptr::from_ref(global).cast_mut());
+    // As the root does in `swap_global_for_test_isolation`.
+    if let Some(rare) = vm.rare_data.get() {
+        rare.node_quic_callbacks.clear();
+    }
 }
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)
@@ -608,7 +610,7 @@ pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
 // HOST_EXPORT(Bun__JSThreads__stateOfEventLoop, c)
 pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
     // Every switch asks this, and none sets the thread-locals of an `ASTMemoryAllocator` aside.
-    debug_assert!(bun_ast::stmt::data::Store::memory_allocator().is_null());
+    debug_assert!(!bun_ast::ast_memory_allocator::has_node_arena());
     let event_loop = vm.event_loop();
     let (polls, refs) = (vm.uws_loop().poll_count(), vm.uws_loop().active_count());
     let tasks = event_loop.queued_task_count()
@@ -623,7 +625,7 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
         + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
         + vm.active_tasks.get();
     let owners = usize::from(!vm.child_workers.get().is_empty()) + vm.graph_contexts.get().len();
-    let timers = runtime_hooks().map_or(0, |hooks| (hooks.epoch_of_program_timers)());
+    let timers = (runtime_hooks().epoch_of_program_timers)();
     (polls as u64)
         ^ (u64::from(refs) << 12)
         ^ ((tasks as u64) << 24)
@@ -686,7 +688,7 @@ impl StateSetAside {
     }
 
     fn replace_matcher_pass(pass: *const ()) -> *const () {
-        runtime_hooks().map_or(pass, |it| (it.replace_matcher_pass)(pass))
+        (runtime_hooks().replace_matcher_pass)(pass)
     }
 
     fn take(vm: &VirtualMachine) -> Self {
@@ -734,9 +736,7 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
         {
             // Each counts in this seat, and the teardown of the VM only has the first.
-            if let Some(hooks) = runtime_hooks() {
-                (hooks.cancel_timers)(vm, None);
-            }
+            (runtime_hooks().cancel_timers)(vm, None);
             break;
         }
         close_what_is_left(vm);

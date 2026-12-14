@@ -26,6 +26,8 @@ public:
             return throwThisTypeError(lexicalGlobalObject, throwScope, "EventEmitter", operationName);
         }
 
+        // `this._events` can be the only reference to the emitter, and user code in `operation` can drop it.
+        JSC::EnsureStillAliveScope keepEmitterAlive(thisObject);
         Bun::NativeLocker locker { thisObject->wrapped() };
         RELEASE_AND_RETURN(throwScope, (operation(&lexicalGlobalObject, &callFrame, thisObject)));
     }

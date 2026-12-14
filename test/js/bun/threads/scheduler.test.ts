@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -64,7 +64,8 @@ function testCases(command: () => string[], takesAnyOption = true) {
 
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
-  test.concurrent.each(cases)("kept apart: %s", passesWith(keptApart));
+  const slowBesideOthers = "many Threads with timers";
+  test.concurrent.each(cases.filter(name => name !== slowBesideOthers))("kept apart: %s", passesWith(keptApart));
   test.concurrent.each([
     "state of a Thread",
     "preemption",
@@ -142,6 +143,9 @@ function testCases(command: () => string[], takesAnyOption = true) {
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
     test.concurrent.each(cases)("kept apart: %s", passesWith({ ...keptApart, ...moving }));
   });
+
+  // With assertions, its 5000 Threads can take longer than the default timeout beside the other cases.
+  test.serial.each([slowBesideOthers])("kept apart: %s", passesWith(keptApart));
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
@@ -406,6 +410,200 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       ${end};`;
     const result = await runScript(script, { env: { BUN_DESTRUCT_VM_ON_EXIT: "1", ...env } });
     expect(result).toEqual(prints("connected connected connected\n"));
+  });
+
+  test.skipIf(!isLinux).each([
+    ["a stream as stdin", `{ stdin: new ReadableStream({ start: controller => controller.enqueue("a") }) }`, 4],
+    ["a pipe as stdin", `{ stdin: "pipe" }`, 4],
+    ["a terminal", `{ terminal: { exit: terminal => use(terminal) } }`, 8],
+  ])("the waiter thread tells the heir of a Thread that a child with %s has exited", async (_, options, count) => {
+    const script = `
+      const outcomes = [], children = [];
+      function use(owned) {
+        try { owned.unref(); outcomes.push("used"); } catch (error) { outcomes.push(error.name); }
+      }
+      for (let i = 0; i < 4; i++) {
+        children.push(await new Thread(() => {
+          const child = Bun.spawn(["sleep", "100"], { stdout: "ignore", stderr: "ignore", onExit: use, ...${options} });
+          // Its exit goes to a loop of its own.
+          Bun.spawnSync(["echo"]);
+          child.unref();
+          child.terminal?.unref();
+          return { child, pid: child.pid };
+        }).asyncJoin());
+      }
+      for (const { pid } of children) process.kill(pid);
+      await poll(() => outcomes.length === ${count} || outcomes.some(outcome => outcome !== "used"));
+      console.log(...new Set(outcomes), outcomes.length, children.length);`;
+    const env = { BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" };
+    expect(await runScript(script, { env })).toEqual(prints(`used ${count} 4\n`));
+  });
+
+  test.skipIf(isWindows)("--isolate does not wait for an heir that is due while it terminates Threads", async () => {
+    using dir = tempDir("threads-isolated-heirs", {
+      "a.test.js": `${prelude}
+        import { test } from "bun:test";
+        test("leaves children behind", async () => {
+          const stdio = ["ignore", "ignore", "ignore"], count = 16;
+          // The children exit while the termination waits for this one. No result depends on that.
+          new Thread(() => (until(count), Bun.spawnSync(["sleep", "0.2"], { stdio })));
+          await Promise.all(Array.from({ length: count }, (_, index) => new Thread(() => {
+            until(index);
+            const onExit = () => void (state.hasEnded && setInterval(() => {}, 1000));
+            Bun.spawn(["sleep", String(0.1 + index / 1500)], { stdio, onExit }).unref();
+            go(index + 1);
+            until(count);
+          }).asyncJoin()));
+          state.hasEnded = true;
+        });`,
+      "b.test.js": `require("bun:test").test("runs", () => {});`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    const runs = Array.from({ length: 8 }, () => run(cmd, { BUN_JSC_jsThreadCarriers: "20" }));
+    for (const result of await Promise.all(runs)) {
+      expect(result).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
+    }
+  });
+
+  const repeatedOnLinux = test.skipIf(!isLinux).each(isDebug || isASAN ? [1] : [1, 2, 3, 4, 5]);
+  repeatedOnLinux("--isolate loses no heir on a carrier that goes idle while it terminates others (%d)", async () => {
+    const carriers = 128;
+    const header = `${prelude}
+      import { test } from "bun:test";
+      const leaveChild = onExit => new Thread(() => {
+        const child = Bun.spawn(["sleep", "100"], { stdio: ["ignore", "ignore", "ignore"], onExit });
+        child.unref();
+        return child.pid;
+      }).asyncJoin();`;
+    using dir = tempDir("threads-isolated-spared", {
+      "a.test.js": `${header}
+        // The termination goes through these carriers first.
+        for (let step = 1; step < ${carriers}; step++) {
+          new Thread(() => (go(step), Atomics.wait({ never: 0 }, "never", 0)));
+          until(step);
+        }
+        test("ends with one heir behind another", async () => {
+          // Some heirs are still to start when the termination does. No result depends on that.
+          function onExit() {
+            go(${carriers});
+            for (const end = performance.now() + 0.2; performance.now() < end; );
+          }
+          const pids = [];
+          for (let i = 0; i < 8; i++) pids.push(await leaveChild(onExit));
+          // Keeps the last carrier until they have been reaped.
+          new Thread(() => {
+            for (const pid of pids) process.kill(pid);
+            for (const pid of pids) try { for (;;) process.kill(pid, 0); } catch {}
+          });
+          until(${carriers});
+        });`,
+      "b.test.js": `${header}
+        test("hears of its own child", async () => {
+          process.kill(await leaveChild(() => go(1)));
+          await poll(() => state.step);
+          expect(state.step).toBe(1);
+        });`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    const env = {
+      BUN_JSC_jsThreadCarriers: String(carriers),
+      BUN_JSC_jsThreadTimeSlice: "1000000000",
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+    };
+    expect(await run(cmd, env)).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
+  });
+
+  test("--isolate does not wait for a late task on a carrier that was idle when the file ended", async () => {
+    const file = `
+      require("bun:test").test("leaves a task for a Thread that has ended, and a Thread that has not started", async () => {
+        const { promise, resolve } = Promise.withResolvers();
+        new Thread(() => {
+          const rewriter = new HTMLRewriter()
+            .on("a", { async element() { await promise; } })
+            .on("b", { element() { setInterval(() => {}, 500); } });
+          rewriter.transform(new Response("<a></a><b></b>")).text().catch(() => {});
+        }).join();
+        // Its carrier goes idle. No result depends on that.
+        await Bun.sleep(5);
+        resolve();
+        // Until the rewriter has sent its task.
+        for (let i = 0; i < 3; i++) await 0;
+        new Thread(() => {});
+      });`;
+    const count = isDebug || isASAN ? 4 : 24;
+    const files = Array.from({ length: count }, (_, index) => [index + ".test.js", file]);
+    using dir = tempDir("threads-isolated-late", Object.fromEntries(files));
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate"];
+    for (const result of await Promise.all(Array.from({ length: 4 }, () => run(cmd)))) {
+      expect(result).toMatchObject({ stderr: expect.stringContaining(` ${count} pass\n 0 fail`), exitCode: 0 });
+    }
+  });
+
+  test.skipIf(isWindows)("--isolate keeps an heir from calling into a file that has finished", async () => {
+    const header = `${prelude}
+      import { test } from "bun:test";
+      import fs from "node:fs";
+      const path = import.meta.dir + "/pid", stdio = ["ignore", "ignore", "ignore"];`;
+    using dir = tempDir("threads-isolated-exit", {
+      "a.test.js": `${header}
+        test("leaves a child behind", () => new Thread(() => {
+          const child = Bun.spawn(["sleep", "100"], { stdio, onExit: () => fs.writeFileSync(path, "called") });
+          fs.writeFileSync(path, String(child.pid));
+          child.unref();
+        }).asyncJoin());`,
+      "b.test.js": `${header}
+        test("does not hear of it", async () => {
+          const pid = fs.readFileSync(path, "utf8");
+          const isReaped = () => { try { return !process.kill(+pid, 0); } catch { return true; } };
+          process.kill(+pid);
+          await poll(isReaped);
+          // Behind the heir, on the same carrier.
+          await new Thread(() => new Promise(onExit => Bun.spawn(["true"], { stdio, onExit: () => onExit() }))).asyncJoin();
+          expect([isReaped(), fs.readFileSync(path, "utf8")]).toEqual([true, pid]);
+        });`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    expect(await run(cmd, oneCarrier)).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass\n 0 fail"),
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)(
+    "--isolate can start Threads after a file that ended while carriers were being added",
+    async () => {
+      const file = (index: number) => `
+      require("bun:test").test("starts them", async () => {
+        Array.from({ length: 4 }, () => new Thread(() => {})).forEach(thread => thread.join());
+        for (let i = 0; i < 32; i++) new Thread(() => void Bun.spawn(["true"]));
+        // Each ends at another point.
+        await Bun.sleep(${index % 8});
+      });`;
+      const files = Array.from({ length: 24 }, (_, index) => [index + ".test.js", file(index)]);
+      using dir = tempDir("threads-isolated-growth", Object.fromEntries(files));
+      const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate"];
+      const runs = Array.from({ length: isDebug || isASAN ? 1 : 8 }, () =>
+        run(cmd, { BUN_JSC_jsThreadCarriers: "32" }),
+      );
+      for (const result of await Promise.all(runs)) {
+        expect(result).toMatchObject({ stderr: expect.stringContaining(" 24 pass\n 0 fail"), exitCode: 0 });
+      }
+    },
+    60_000,
+  );
+
+  test("--isolate gives a carrier the node:quic callbacks of each file", async () => {
+    const file = `
+      import { test } from "bun:test";
+      import { QuicEndpoint } from "node:quic";
+      test("closes an endpoint", () => new Thread(() => new QuicEndpoint().close()).asyncJoin());`;
+    using dir = tempDir("threads-isolated-quic", { "a.test.js": file, "b.test.js": file });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate"];
+    expect(await run(cmd, oneCarrier)).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass\n 0 fail"),
+      exitCode: 0,
+    });
   });
 
   test.skipIf(isWindows)("the IPC channel of a child is closed when --isolate terminates its Thread", async () => {

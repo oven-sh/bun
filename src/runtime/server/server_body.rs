@@ -393,8 +393,7 @@ impl AnyRoute {
                     )));
                 }
 
-                let style_js = argument.get(global, b"style")?;
-                if style_js.is_none() {
+                let Some(style_js) = argument.get(global, b"style")? else {
                     if strings::index_of_char(path, b':').is_some() {
                         return Err(global.throw_invalid_arguments(format_args!(
                             "Directory routes do not support :parameters; use a fixed prefix ending in `/*`"
@@ -418,7 +417,7 @@ impl AnyRoute {
                     let route =
                         super::DirectoryRoute::create(global, &dir, url_prefix, stat_cache)?;
                     return Ok(Some(AnyRoute::Directory(route)));
-                }
+                };
 
                 if init_ctx.may_start_development_server && is_removed(Feature::Bundler) {
                     return Err(global.throw_invalid_arguments(format_args!(
@@ -426,7 +425,7 @@ impl AnyRoute {
                     )));
                 }
                 let style: FrameworkRouter::Style =
-                    FrameworkRouter::Style::from_js(style_js.unwrap(), global)?;
+                    FrameworkRouter::Style::from_js(style_js, global)?;
                 // Style impls Drop; `?` drops it on the error path.
 
                 // trim the /*
@@ -629,7 +628,7 @@ impl ServePlugins {
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
-        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
+        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get() {
             let mut iter = config_plugins.array_iterator(global)?;
             while let Some(config_plugin) = iter.next()? {
                 plugin_js_array.push(global, config_plugin)?;
@@ -813,11 +812,11 @@ impl UpgradeOptions {
         if options.is_undefined_or_null() {
             return Ok(this);
         }
-        if !options.is_object() {
+        let Some(options) = options.get_object() else {
             return Err(
                 global.throw_invalid_arguments(format_args!("upgrade options must be an object"))
             );
-        }
+        };
         if let Some(data) = options.fast_get(global, jsc::BuiltinName::Data)? {
             this.data = data;
         }
@@ -1639,7 +1638,7 @@ impl<const SSL: bool> NewServer<SSL> {
             url = URL::parse(&owned_url_buf);
 
             let init = init.to_js();
-            if init.is_object() {
+            if let Some(init) = init.get_object() {
                 if let Some(method_) = init.fast_get(global, jsc::BuiltinName::Method)? {
                     method = method_jsc::request_method_from_js(global, method_)?;
                 }
@@ -2245,33 +2244,17 @@ impl<const SSL: bool> NewServer<SSL> {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));
         }
 
-        let authorized = 'brk: {
-            let Some(dev_server) = self.dev_server.get().as_deref() else {
-                break 'brk false;
-            };
-
+        let Some(dev_server) = self.dev_server.get().as_deref().filter(|dev_server| {
             // The loopback source-IP check below is not enough on its own: a
             // DNS-rebound origin connects from 127.0.0.1 but presents the
             // attacker's hostname in `Host`. Apply the same Host allowlist as
             // the `/_bun/*` routes before disclosing the project root path.
-            if !bake::is_allowed_dev_host(dev_server, req) {
-                break 'brk false;
-            }
-
-            if resp
-                .get_remote_socket_info()
-                .is_some_and(|address| address.is_loopback())
-            {
-                break 'brk true;
-            }
-
-            false
-        };
-
-        if !authorized {
+            bake::is_allowed_dev_host(dev_server, req)
+                && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
+        }) else {
             req.set_yield(true);
             return;
-        }
+        };
 
         // They need a 16 byte uuid. It needs to be somewhat consistent. We don't want to store this field anywhere.
 
@@ -2288,7 +2271,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // And then we use a hash of their project root directory:
         let second_hash_segment: [u8; 8] = 'brk: {
             let mut buffer = paths::path_buffer_pool::get();
-            let root = &self.dev_server.get().as_ref().unwrap().graphs.root;
+            let root = &dev_server.graphs.root;
             let len = root.len().min(buffer.len());
             break 'brk hash(strings::copy_lowercase(&root[..len], &mut buffer[..len]))
                 .to_ne_bytes();
@@ -2310,10 +2293,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let _ = write!(
             &mut json_string,
             "{{ \"workspace\": {{ \"root\": {}, \"uuid\": \"{}\" }} }}",
-            bun_fmt::format_json_string_utf8(
-                &self.dev_server.get().as_ref().unwrap().graphs.root,
-                Default::default()
-            ),
+            bun_fmt::format_json_string_utf8(&dev_server.graphs.root, Default::default()),
             uuid,
         );
 

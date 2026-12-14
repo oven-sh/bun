@@ -1,8 +1,20 @@
 // Ways from one thread to another through prototypes. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { compileFixture, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
-import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import "./hardened"; // Declares "locked environment".
+import { without } from "./harness/capabilities";
+import { slot, spawned } from "./harness/commands";
+import {
+  analyze,
+  analyzeAsIs,
+  inBothModes,
+  isExact,
+  lose,
+  passed,
+  withLog,
+  type HeadsAndBodies,
+} from "./harness/sharing";
 import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -121,30 +133,31 @@ describe.concurrent("a name that the program adds to a locked built-in", () => {
 });
 
 describe.concurrent("what is stored on a built-in", () => {
-  const races = (store: string, read: string) => `const map = new Map();
+  // By index, because a call on what the analysis takes for a primitive is untracked code, which would hide the mistake.
+  const races = (store: string, read: string) => `const list = [];
     ${store};
     const same = ${read};
-    const thread = new Thread(() => void same.set(1, 1)); // shared
-    map.set(0, 0); // shared
+    const thread = new Thread(() => void (same[1] = 1)); // shared
+    list[0] = 0; // shared
     thread.join();
-    console.log(map.size === 2);`;
+    console.log(list.length === 2);`;
 
   test.each([
-    [`${lose} Object.box = map`, `lose({ __proto__: Object }).box`],
-    [`Promise.box = map`, `Bun.$.ShellPromise.box`],
-    [`WebAssembly.compile.box = map`, `Object.values(WebAssembly).find(it => it.box).box`],
-    [`({ ...WebAssembly }).compile.box = map`, `WebAssembly.compile.box`],
-    [`Object.entries(WebAssembly.Module).forEach(it => it[1].box = map)`, `WebAssembly.Module.exports.box`],
+    [`${lose} Object.box = list`, `lose({ __proto__: Object }).box`],
+    [`Promise.box = list`, `Bun.$.ShellPromise.box`],
+    [`WebAssembly.compile.box = list`, `Object.values(WebAssembly).find(it => it.box).box`],
+    [`({ ...WebAssembly }).compile.box = list`, `WebAssembly.compile.box`],
+    [`Object.entries(WebAssembly.Module).forEach(it => it[1].box = list)`, `WebAssembly.Module.exports.box`],
   ])("by %s is found by %s", async (store, read) => {
     expect(await analyze(races(store, read))).toMatchObject({ missed: [], run: passed });
   });
 
   // On Windows an addon needs an import library.
-  test.skipIf(isWindows || !Bun.which("cc")).each([
-    [`Map.box = map`, `addon.exports.it.box`],
-    [`addon.exports.it.box = map`, `Map.box`],
-    [`addon.exports.box = map`, `Map.added.box`],
-    [`addon.exports.box = map`, `({ ...Map }).added.box`],
+  test.skipIf(isWindows || !!without("C compiler")).each([
+    [`Map.box = list`, `addon.exports.it.box`],
+    [`addon.exports.it.box = list`, `Map.box`],
+    [`addon.exports.box = list`, `Map.added.box`],
+    [`addon.exports.box = list`, `({ ...Map }).added.box`],
   ])("by %s is found by %s", async (store, read) => {
     using dir = tempDir("addon-with-a-built-in", {
       "addon.c": `int napi_get_global(void*, void**);
@@ -162,22 +175,58 @@ describe.concurrent("what is stored on a built-in", () => {
     const flags = isMacOS ? ["-undefined", "dynamic_lookup"] : [];
     const path = JSON.stringify(compileFixture(join(String(dir), "addon.c"), { flags }));
     const program = races(`const addon = { exports: {} }; process.dlopen(addon, ${path}); ${store}`, read);
-    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(program)).toMatchObject({ missed: [], run: passed });
   });
 
   test.each([
-    ["Array.prototype", `${lose} lose({}).__lookupGetter__("__proto__").call([]).box = map`],
+    ["Array.prototype", `${lose} lose({}).__lookupGetter__("__proto__").call([]).box = list`],
     [
       "({}).valueOf",
-      `import Emitter from "node:events"; const it = new Emitter(); it._events = {}; it.rawListeners("valueOf")[0].box = map`,
+      `import Emitter from "node:events"; const it = new Emitter(); it._events = {}; it.rawListeners("valueOf")[0].box = list`,
     ],
   ])("is found on %s, which native code or the library has handed out", async (holder, store) => {
     expect(await analyze(races(store, `${holder}.box`))).toMatchObject({ missed: [], run: passed });
   });
 
+  const head = `import { _extend, inherits } from "node:util"; ${lose} class Own { method() {} }
+    const above = object => lose({}).__lookupGetter__("__proto__").call(object); let found;`;
+  const hooks = `_extend(above(TypeError), { ["prepare Stack Trace".replaceAll(" ", "")]: error => found = error.cause })`;
+  test.each([
+    [`above(new Own()).box = list`, `Own.prototype.box`],
+    [`_extend(above(new Own()), { box: list })`, `new Own().box`],
+    [`_extend(lose(Reflect.get)(new Own(), "method"), { box: list })`, `Own.prototype.method.box`],
+    [`_extend(above(new Set()), { box: list })`, `Set.prototype.box`],
+    [`_extend(above(TypeError), { stackTraceLimit: list })`, `Error.stackTraceLimit`],
+    [`_extend(above(new Error()), { message: list })`, `new Error().message`],
+    [`_extend(above(new Error()), { cause: list })`, `new Error().cause`],
+    [
+      `process.on("unhandledRejection", (_, it) => { it.box = list; found = true; }); const promise = Promise.reject(1); while (!found) await Bun.sleep(1)`,
+      `({ ...promise }).box`,
+    ],
+    [hooks, `(Error.captureStackTrace({ cause: list }), found)`],
+    [hooks, `("stack" in Object.create(new Error("", { cause: list })), found)`],
+    [`_extend(Bun.peek.call, { box: list })`, `Function.prototype.call.box`],
+    [
+      `const view = new Uint8Array(1); inherits({ prototype: view }, { prototype: { undefined: list } })`,
+      `view[[][0]]`,
+    ],
+    [hooks, `(Object.getOwnPropertyNames(new Error("", { cause: list })), found)`],
+  ])("or on a prototype by %s is found by %s", async (store, read) => {
+    expect(await analyzeAsIs(races(head + store, read))).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("does not race with the length of an array", async () => {
+    const result = await analyze(`import Emitter from "node:events"; process.env.TZ = "UTC";
+      const list = new Thread(() => (new Emitter().emit("a"), [])).join(); // either
+      for (let i = 0; i < 10; i++) list.push(i);
+      while (list.length > 1) list.pop();
+      console.log(list[0] === 0); // either`);
+    expect(result).toMatchObject({ needless: [], run: passed });
+  });
+
   // Neither can race. This is the price of the cases above, which an exception for these has to keep passing.
   test.each([
-    ["an untracked value", `process.env.TZ = "UTC";`, `if (process.argv[9]) console.log(index);`],
+    ["a prototype that the console reads", `if (process.argv[9]) console.log(index);`, `process.env.TZ = "UTC";`],
     ["an entry of a dictionary", `for (const word of Date().split(" ")) (all[word] ??= {}).index = index;`, ``],
   ])("may be what is stored on %s", async (_, store, rest) => {
     const reads = (head: string) =>
@@ -200,3 +249,269 @@ describe.concurrent("what is stored on a built-in", () => {
     expect(await analyze(program)).toMatchObject({ run: passed });
   });
 });
+
+describe.concurrent("what can reach any object", () => {
+  test.each([
+    [`if (process.argv[9]) process.dlopen({}, "a.node");`, false],
+    [`import { cc } from "bun:ffi"; if (process.argv[9]) cc({ source: "a.c", symbols: {} });`, false],
+    [`import jsc from "bun:jsc"; ${lose} if (process.argv[9]) lose(jsc)[process.argv[9]]();`, false],
+    [`if (process.argv[9]) (0, eval)(process.argv[9]);`, false],
+    [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, true],
+    [`import { heapSize } from "bun:jsc"; heapSize();`, true],
+    [`import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`, true],
+  ])("%s is analyzed: %p", async (head, isAnalyzed) => {
+    using dir = tempDir("reaches-any-object", { "main.mjs": `${head} new Thread(() => {}).join();` });
+    const cmd = [bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe"];
+    const { stdout, stderr, exitCode } = await slot(() => spawned(cmd, String(dir), bunEnv));
+    expect(stdout + stderr).toContain(isAnalyzed ? "sharing: none" : "sharing: not analyzed");
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("a member that is replaced out of sight", () => {
+  const head = `const event = new Event("any"); dispatchEvent(event);
+    const root = event.target, get = (object, key) => root.Atomics.load(object, key), list = [];`;
+
+  test.each([
+    ["Thread.current", `get(root, "Thread"), "current"`, `Thread.current`],
+    ["Date.prototype.toLocaleString", `get(root.Date, "prototype"), "toLocaleString"`, `Date.prototype.toLocaleString`],
+  ])("cannot be %s, which the analysis has followed", async (name, place, use) => {
+    const result = await analyze(`${head}
+      const found = new Thread(() => ${use}).join();
+      try { get(root.Object, "defineProperty")(${place}, { value: list }); }
+      catch (error) { console.log(found !== list && error.message.startsWith("Cannot assign to ${name} ")); }`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("cannot be deleted from a constructor, to uncover what that inherits", async () => {
+    const result = await analyze(`${head}
+      const found = new Thread(() => Thread.current).join();
+      console.log(!get(get(root, "Reflect"), "deleteProperty")(get(root, "Thread"), "current") && found !== list);`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("cannot be a method of a timer that the analysis has followed", async () => {
+    const result = await analyze(`${head}
+      const hasRef = new Thread(() => setTimeout(() => {}).hasRef()).join();
+      const prototype = get(root.Object, "getPrototypeOf")(get(root, "setTimeout")(() => {}));
+      try { get(root.Object, "defineProperty")(prototype, "hasRef", { value: list }); }
+      catch (error) { console.log(hasRef && /^Cannot assign to .*hasRef /.test(error.message)); }`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test.each([
+    [`delete Object.getPrototypeOf(new Set()).union`, `new Set().union`],
+    [`delete [[Math]].flat()[0].random`, `Math.random`],
+    [`delete [[Math]].flat()[0][["ran", "dom"].join("")]`, `Math.random`],
+    [`delete Object.getPrototypeOf(new CustomEvent("any", { detail: new Set() }).detail).union`, `new Set().union`],
+    [`Reflect.deleteProperty(new WeakRef(Math).deref(), "random")`, `Math.random`],
+  ])("can be deleted by %s", async (deletion, member) => {
+    const result = await analyze(`console.log(${deletion} && new Thread(() => ${member} === undefined).join());`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("can be the console's, through its module", async () => {
+    const result = await analyze(`import same from "node:console"; import { mock } from "node:test";
+      const logger = process.argv[3] ? { warn() {} } : console;
+      mock.method(same, "warn", value => console.log(value));
+      logger.warn(new Thread(() => true).join());`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("is untracked code if the program lets go of its holder", async () => {
+    const result = await analyze(`${head}
+      root.Atomics.store(new Map([[0, Date]]).get(0), "parse", value => value);
+      const same = Date.parse(list);
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([
+    [`new Lock().hold(() => 1)`, `class Latch extends Lock {} new Latch();`],
+    [`Math.random()`, `Math.max.apply(Math, [1, Date.now()]);`],
+    [`Date.now()`, `new Set([Date]);`],
+    [`Thread.current.id`, `for (const key of "A,B".split(",")) delete process.env[key];`],
+    [`Thread.current.id`, `const table = { a() {}, b() {} }; for (const name of "a,b".split(",")) table[name](name);`],
+    [
+      `new Bag()`,
+      `class Bag {} for (const [key, value] of Object.entries({ MODE: "fast" })) process.env[key] = value;`,
+    ],
+  ])("is not expected in %s after %s", async (value, before) => {
+    const result = await analyze(`${before}
+      const list = new Thread(() => [${value}]).join();
+      list.push(1);
+      console.log(list.length === 2);`);
+    expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+});
+
+describe.concurrent.each([
+  `({}).__lookupGetter__("__proto__")`,
+  `({}).__lookupSetter__("__proto__")`,
+  `Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").get`,
+])("%s", accessor => {
+  test.each([`[0]`, `.box`])("has the same %s on a thread", async key => {
+    const result = await analyze(`const list = []; ${accessor}${key} = list;
+      const thread = new Thread(() => void (${accessor}${key}[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([`[0]`, `.box`])("has the same %s wherever it is found", async key => {
+    const result = await analyze(`const list = []; ${accessor}${key} = list;
+      const same = ${accessor}${key};
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent.each([`Date`, `({}).__lookupGetter__("__proto__")`])("what is stored on %s", builtin => {
+  test.each([
+    ["toISOString", `Date.prototype.toJSON.call(holder)`],
+    ["dotAll", `Reflect.get(RegExp.prototype, "flags", holder)`],
+    ["message", `Error.prototype.toString.call(holder)`],
+  ])("as %s runs in %s", async (name, use) => {
+    const result = await analyze(`const list = [], holder = ${builtin};
+      function get() { list[1] = 1; return Boolean; } // shared
+      Object.defineProperty(holder, "${name}", { get });
+      const thread = new Thread(() => void ${use});
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent("a name that the prototype of a function or a number lacks", () => {
+  describe.each([`function () {}`, `async () => {}`, `function* () {}`, `async function* () {}`, `1`, `true`, `1n`])(
+    "of %s",
+    value => {
+      const head = `const list = [], heir = Object(${value});`;
+
+      test("is followed if the program stores it", async () => {
+        const result = await analyze(`${head} Object.getPrototypeOf(heir).data = list;
+        const same = Reflect.get(heir, "data");
+        const thread = new Thread(() => void (same[1] = 1)); // shared
+        list[0] = 0; // shared
+        thread.join();
+        console.log(list.length === 2);`);
+        expect(result).toMatchObject({ missed: [], run: passed });
+      });
+
+      test("is untracked code if the library stores it out of sight", async () => {
+        const result = await analyzeAsIs(`import { _extend } from "node:util"; ${lose} ${head}
+        _extend(lose({}).__lookupGetter__("__proto__").call(${value}), { data: list });
+        const same = Reflect.get(heir, "data");
+        const thread = new Thread(() => void (same[1] = 1)); // shared
+        list[0] = 0; // shared
+        thread.join();
+        console.log(list.length === 2);`);
+        expect(result).toMatchObject({ missed: [], run: passed });
+      });
+    },
+  );
+
+  test.each(["d\\u00e9", "d\\ud800"])("is untracked code however it is spelled: %s", async name => {
+    const result = await analyzeAsIs(`import { _extend } from "node:util"; ${lose} const list = [];
+      _extend(lose({}).__lookupGetter__("__proto__").call(1), { "${name}": list });
+      const same = Object(1)["${name}"];
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+const inherits = `Object.defineProperty(Function.prototype, NAME, { get })`;
+const memory = `new WebAssembly.Memory({ initial: 0 })`;
+const relinks = `${lose} lose(${memory}).__proto__.__proto__ = Object.defineProperty({}, NAME, { get })`;
+describe.concurrent.each([
+  ["Iterator", "zip", false, inherits],
+  ["Iterator", "zip", true, inherits],
+  ["new Map([[0, Iterator]]).get(0)", "zip", true, inherits],
+  ["Promise", "allKeyed", true, inherits],
+  [memory, "toResizableBuffer", true, relinks],
+  [memory, "toFixedLengthBuffer", true, relinks],
+])("an inherited getter behind %s.%s (a thread is known to run its code: %p)", (holder, name, isKnown, define) => {
+  const program = `const list = [], holder = ${holder};
+    const writerOf = target => () => void (target[1] = 1); // shared
+    ${isKnown ? "new Thread(() => writerOf([])()).join();" : ""}
+    const get = writerOf(list);
+    ${define.replace("NAME", JSON.stringify(name))};
+    const thread = new Thread(() => typeof holder.${name});
+    list[0] = 0; // shared
+    console.log(thread.join(), list.length);`;
+
+  test("is followed", async () => {
+    expect(await analyze(program)).toMatchObject({ missed: [], run: { ...passed, stdout: "function 1\n" } });
+  });
+
+  // Such an executable takes no options.
+  test.skipIf(!without("locked environment"))("runs where an option leaves the member out", async () => {
+    using dir = tempDir("absent-member", { "main.mjs": program });
+    const cmd = [bunExe(), "compile", "main.mjs", "--aot-testing=CheckSharingAtRunTime", "--outfile=main.exe"];
+    expect(await slot(() => spawned(cmd, String(dir), bunEnv))).toMatchObject({ exitCode: 0 });
+    const env = {
+      ...bunEnv,
+      BUN_JSC_useJointIteration: "0",
+      BUN_JSC_useAwaitDictionary: "0",
+      BUN_JSC_useWasmMemoryToBufferAPIs: "0",
+    };
+    const run = await slot(() => spawned([join(String(dir), "main.exe")], String(dir), env));
+    expect(run).toMatchObject({ ...passed, stdout: "undefined 2\n" });
+  });
+});
+
+test.concurrent.skipIf(!without("locked environment"))(
+  "no option makes a thread look past the global object",
+  async () => {
+    using dir = tempDir("absent-global", {
+      "main.mjs": `const asked = [];
+      globalThis.__proto__ = new Proxy({}, { has: (_, name) => !asked.push(name), get: (_, name) => void asked.push(name) });
+      new Thread(() => [typeof Temporal, typeof SharedArrayBuffer, typeof DisposableStack, typeof AsyncDisposableStack, typeof SuppressedError]).join();
+      console.log(asked.join() || true);`,
+    });
+    const cmd = [bunExe(), "compile", "main.mjs", "--outfile=main.exe"];
+    expect(await slot(() => spawned(cmd, String(dir), bunEnv))).toMatchObject({ exitCode: 0 });
+    const options = ["useTemporal", "alwaysUseSharedArrayBuffer", "useExplicitResourceManagement"];
+    const env = { ...bunEnv, ...Object.fromEntries(options.map(name => [`BUN_JSC_${name}`, "0"])) };
+    expect(await slot(() => spawned([join(String(dir), "main.exe")], String(dir), env))).toMatchObject(passed);
+  },
+);
+
+test.concurrent("a thread may look past the global object for WebAssembly, which a build can lack", async () => {
+  const result = await analyze(`const list = [];
+    globalThis.__proto__ = new Proxy({}, { has: () => void (list[1] = 1) }); // shared
+    const thread = new Thread(() => typeof WebAssembly);
+    list[0] = 0; // shared
+    console.log(thread.join() === typeof WebAssembly);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});
+
+test.concurrent("a global that an option can leave out stays tracked", async () => {
+  const program = `const buffer = new SharedArrayBuffer(4);
+    console.log(new Thread(() => typeof Temporal === "object" && buffer instanceof SharedArrayBuffer && !new Int32Array(buffer)[0]).join());`;
+  expect(await analyze(program)).toEqual(isExact);
+});
+
+test.concurrent.each(["Math.max", "Math", "Date", "TextEncoder"])(
+  "a store on %s races with its becoming a prototype",
+  async it => {
+    const storesOn = (alias: string) => `${lose} const alias = ${alias};
+    const thread = new Thread(() => void Object.create(${it}));
+    alias.tag = 1; // shared
+    thread.join();
+    console.log(true);`;
+    expect(await analyze(storesOn(it))).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(storesOn(`lose(${it})`))).toMatchObject({ missed: [], run: passed });
+  },
+);

@@ -108,7 +108,7 @@ describe.concurrent("code for the main thread does not run on another", () => {
     const [, main, others] = cases[name];
     using dir = tempDir("main-thread-check", { "main.mjs": main, ...others });
     const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
-    const flags = switches.length ? [`--aot-testing=${switches}`] : [];
+    const flags = [`--aot-testing=${["AssumeNoAddon", ...switches]}`];
     expect(await spawn(bunExe(), "compile", "main.mjs", ...flags, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
     return await spawn(...commandThatMayStop(String(dir)));
   }

@@ -492,9 +492,7 @@ fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -
     let is_red = level == MessageLevel::Error && Output::enable_ansi_colors_stderr();
     let default_indent = ConsoleState::get().indent();
     let writer = message.writer();
-    if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-        (hooks.console_on_before_print)();
-    }
+    (crate::virtual_machine::runtime_hooks().console_on_before_print)();
     if formatter::write_indent_n(u32::from(default_indent), writer).is_err() {
         return Ok(());
     }
@@ -588,10 +586,8 @@ fn print_message(
     // LAYERING: `Jest::runner()` lives in `bun_runtime::test_runner` (forward
     // dep on the high tier). Dispatch through `RuntimeHooks` instead — the
     // high-tier hook checks `Jest.runner` and calls `onBeforePrint()`; no-op
-    // when `bun test` isn't running or hooks aren't installed.
-    if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-        (hooks.console_on_before_print)();
-    }
+    // when `bun test` isn't running.
+    (crate::virtual_machine::runtime_hooks().console_on_before_print)();
 
     let mut print_length = vals.len();
 
@@ -665,8 +661,8 @@ fn print_message(
                 }
             }
             if let Some(colors_prop) = opts.get(global, b"colors")? {
-                if colors_prop.is_boolean() {
-                    print_options.enable_colors = colors_prop.to_boolean();
+                if let Some(colors) = colors_prop.get_boolean() {
+                    print_options.enable_colors = colors;
                 }
             }
         }
@@ -2452,9 +2448,9 @@ pub mod formatter {
                                     // will coerce the argument to a string first.
                                     // As an optimization, we can check if the
                                     // argument is a number and skip such coercion.
-                                    if next_value.is_int32() {
+                                    if let Some(int) = next_value.get_int32() {
                                         // Already an int, parseInt will parse to itself.
-                                        break 'brk i64::from(next_value.as_int32());
+                                        break 'brk i64::from(int);
                                     }
 
                                     'double_convert: {
@@ -2521,8 +2517,7 @@ pub mod formatter {
                                 // 2. Otherwise, let converted be the result of
                                 //    Call(%parseFloat%, undefined, [current]).
                                 let converted: f64 = 'brk: {
-                                    if next_value.is_int32() {
-                                        let int = next_value.as_int32();
+                                    if let Some(int) = next_value.get_int32() {
                                         writer.add_for_new_line(if i != 0 {
                                             bun_core::fmt::digit_count(int)
                                         } else {
@@ -2532,8 +2527,8 @@ pub mod formatter {
                                         i += 1;
                                         continue 'outer;
                                     }
-                                    if next_value.is_number() {
-                                        break 'brk next_value.as_number();
+                                    if let Some(number) = next_value.get_number() {
+                                        break 'brk number;
                                     }
                                     if next_value.is_symbol() {
                                         break 'brk f64::NAN;
@@ -4542,11 +4537,9 @@ pub mod formatter {
             // the high tier owns the downcasts. Hook returns `true` when it
             // formatted `value`; otherwise we fall through to the generic
             // object printer below.
-            if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
-                let handled = (hooks.console_print_runtime_object)(self, writer_, value, C)?;
-                if handled {
-                    return Ok(());
-                }
+            let hooks = crate::virtual_machine::runtime_hooks();
+            if (hooks.console_print_runtime_object)(self, writer_, value, C)? {
+                return Ok(());
             }
 
             if js_type != jsc::JSType::DOMWrapper {

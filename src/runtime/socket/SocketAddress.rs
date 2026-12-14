@@ -8,13 +8,13 @@
 use core::ffi::c_int;
 use core::mem::{self, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr};
+use std::sync::OnceLock;
 
 use bun_core::ip_address::{self, IpText};
 use bun_core::{CStrRef, String as BunString, strings};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{CommonString, JSGlobalObject, JSString, JSValue, JsError, JsResult, StringJsc};
-use bun_ptr::JsCell;
 use bun_uws::AddressFamily;
 
 pub(crate) struct SocketAddress {
@@ -25,13 +25,12 @@ pub(crate) struct SocketAddress {
     /// Cached address in presentation format. Prevents repeated conversion between
     /// strings and bytes.
     ///
-    /// - `.Dead` is used as an alternative to `null`
     /// - `.Empty` is used for default ipv4 and ipv6 addresses (`127.0.0.1` and `::`, respectively).
     ///
     /// @internal
     ///
     /// Once there is a wrapper, only `"locked"` members use it.
-    _presentation: JsCell<BunString>,
+    _presentation: OnceLock<BunString>,
 }
 
 pub(crate) struct Options {
@@ -215,7 +214,7 @@ impl SocketAddress {
         if options.is_undefined() {
             return Ok(SocketAddress {
                 _addr: sockaddr::LOOPBACK_V4,
-                _presentation: JsCell::new(BunString::EMPTY),
+                _presentation: OnceLock::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::loopback_v4(),
             });
         }
@@ -230,7 +229,7 @@ impl SocketAddress {
         {
             return Ok(SocketAddress {
                 _addr: sockaddr::ANY_V6,
-                _presentation: JsCell::new(BunString::EMPTY),
+                _presentation: OnceLock::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::any_v6(),
             });
         }
@@ -271,10 +270,14 @@ impl SocketAddress {
                 let ip = ip_address::parse_uv_inet_pton(&text);
                 let goes_on = strings::index_of_any(&text, b"%\0").is_some();
                 drop(text);
-                (ip, if goes_on { BunString::DEAD } else { address })
+                (ip, (!goes_on).then_some(address))
             }
-            (None, AddressFamily::Ipv4) => (Some(Ipv4Addr::LOCALHOST.into()), BunString::EMPTY),
-            (None, AddressFamily::Ipv6) => (Some(inet::IN6ADDR_ANY_INIT.into()), BunString::EMPTY),
+            (None, AddressFamily::Ipv4) => {
+                (Some(Ipv4Addr::LOCALHOST.into()), Some(BunString::EMPTY))
+            }
+            (None, AddressFamily::Ipv6) => {
+                (Some(inet::IN6ADDR_ANY_INIT.into()), Some(BunString::EMPTY))
+            }
         };
 
         let port = options.port.to_be();
@@ -290,7 +293,7 @@ impl SocketAddress {
 
         Ok(SocketAddress {
             _addr: addr,
-            _presentation: JsCell::new(presentation),
+            _presentation: presentation.map_or_default(OnceLock::from),
         })
     }
 }
@@ -323,7 +326,7 @@ impl SocketAddress {
         // TODO: make sure casting doesn't swap byte order on us.
         SocketAddress {
             _addr: sockaddr::v4(port_.to_be(), u32::from_ne_bytes(addr)),
-            _presentation: JsCell::new(BunString::DEAD),
+            _presentation: OnceLock::new(),
         }
     }
 
@@ -340,7 +343,7 @@ impl SocketAddress {
     ) -> SocketAddress {
         SocketAddress {
             _addr: sockaddr::v6(port_.to_be(), addr, flowinfo, scope_id),
-            _presentation: JsCell::new(BunString::DEAD),
+            _presentation: OnceLock::new(),
         }
     }
 }
@@ -362,11 +365,11 @@ impl SocketAddress {
     /// This method is slightly faster if you are creating a lot of socket addresses
     /// that will not be around for very long. `createDTO` is even faster, but
     /// requires callers to already have a presentation-formatted address.
-    pub(crate) fn into_dto(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let address = match self._presentation.take() {
-            cached if cached.tag() != bun_core::Tag::Dead => cached,
-            _ => self.fmt_presentation(),
-        };
+    pub(crate) fn into_dto(mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        let address = self
+            ._presentation
+            .take()
+            .unwrap_or_else(|| self.fmt_presentation());
         Ok(JSSocketAddressDTO__create(
             global,
             address.into_js(global)?,
@@ -415,7 +418,6 @@ impl SocketAddress {
         // toJS increments ref count
         let addr_ = self.address();
         Ok(match addr_.tag() {
-            bun_core::Tag::Dead => unreachable!(),
             bun_core::Tag::Empty => match self.family() {
                 AddressFamily::Ipv4 => global.common_strings().in4_loopback(),
                 AddressFamily::Ipv6 => global.common_strings().in6_any(),
@@ -433,10 +435,7 @@ impl SocketAddress {
     /// - replace `addressToString` in the dns module with this
     /// - use this impl in the server module
     fn address(&self) -> &BunString {
-        if self._presentation.get().tag() == bun_core::Tag::Dead {
-            self._presentation.set(self.fmt_presentation());
-        }
-        self._presentation.get()
+        self._presentation.get_or_init(|| self.fmt_presentation())
     }
 
     fn fmt_presentation(&self) -> BunString {

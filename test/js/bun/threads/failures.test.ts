@@ -69,6 +69,8 @@ describe.concurrent.each([
     "callbacks join a thread",
     "callbacks await a thread",
     "callbacks wait for the lock of a thread",
+    // Under ASAN, this looks for leaks too.
+    "a waitAsync() has yet to time out",
   ])("process.exit() keeps its code while %s", async name => {
     for (const option of ["BUN_JSC_jsThreadCarriers", "BUN_JSC_jsThreadsKeptApart"]) {
       const env = { BUN_DESTRUCT_VM_ON_EXIT: "1", [option]: "32" };

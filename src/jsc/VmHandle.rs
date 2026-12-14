@@ -440,13 +440,14 @@ impl VmHandle {
     }
 
     /// As [`post`](Self::post), with `queue` to put it somewhere. The VM stays alive meanwhile.
-    pub(crate) fn post_by<T: Taskable>(
+    pub(crate) fn post_by<T>(
         &self,
-        task: T::Payload,
-        queue: impl FnOnce(*const VirtualMachine, T::Payload),
-    ) -> Posted<T::Payload> {
+        tag: TaskTag,
+        task: T,
+        queue: impl FnOnce(*const VirtualMachine, T),
+    ) -> Posted<T> {
         self.0
-            .post_with(T::TAG, task, |task| queue(self.0.hot.vm, task))
+            .post_with(tag, task, |task| queue(self.0.hot.vm, task))
     }
 
     /// As [`post`](Self::post), but a loop that is asleep stays asleep until something else wakes it.
@@ -963,14 +964,6 @@ impl ConcurrentPoster {
                 ConcurrentPoster::Js(vm.ticket())
             }
             bun_event_loop::EventLoopHandle::Mini(mini) => ConcurrentPoster::Mini(&mini.inbox),
-        }
-    }
-
-    /// Post a JS-loop `ConcurrentTask`. Panics (debug) if this poster is `Mini`.
-    pub fn post_js(&self, task: OwnedConcurrentTask) {
-        match self {
-            ConcurrentPoster::Js(t) => t.post(task),
-            ConcurrentPoster::Mini(_) => debug_assert!(false, "post_js on a Mini poster"),
         }
     }
 

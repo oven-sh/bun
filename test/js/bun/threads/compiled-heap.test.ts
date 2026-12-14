@@ -173,3 +173,30 @@ describe.skipIf(!hasHardenedMalloc || isASAN || isDebug).concurrent("with harden
     expect(await run([kinds(), "countTablesOfStripedMap"], env)).toEqual(printing(true, 0, 0, 20_000));
   });
 });
+
+describe.skipIf(!hasHardenedMalloc || isASAN || isDebug).concurrent("the pages of retired cells", () => {
+  const retired = () => join(String(dir), "retired");
+
+  beforeAll(async () => {
+    const fixture = join(import.meta.dir, "compiled-heap-retired-fixture.ts");
+    expect(await run([bunExe(), "compile", fixture, "--outfile", retired()])).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  test("are not released under a thread that takes them", async () => {
+    expect(await run([retired(), "race"])).toEqual(printing(...Array(8).fill(0)));
+  }, 60_000);
+
+  test.each(["blocked", "in their event loops", "ended"])(
+    "are released while the main thread is in join() and the others are %s",
+    async where => {
+      const limitInMB = 24;
+      const { stdout, ...rest } = await run([retired(), "idle", where, String(limitInMB)]);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+      const { busy, idle, damaged } = JSON.parse(stdout);
+      expect(damaged).toEqual(Array(8).fill(0));
+      expect(busy, dependsOnLoad).toBeGreaterThan(limitInMB);
+      expect(idle, dependsOnLoad).toBeLessThan(limitInMB);
+    },
+    60_000,
+  );
+});

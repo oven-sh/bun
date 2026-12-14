@@ -228,9 +228,10 @@ pub(crate) fn take_lint_vm() -> Option<Box<crate::cli::lint_js::LintVm>> {
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
 pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
+    use bun_ptr::{CellExt as _, OptionCellExt as _};
     vm.take_realm_settings();
     let slot = &vm.rare_data().default_client_ssl_ctx;
-    if slot.get().is_none() {
+    if slot.is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
         // Mode-neutral CTX (VERIFY_NONE). `us_internal_ssl_attach` overrides
         // each client SSL to VERIFY_PEER + the shared bundled-root store, so
@@ -249,7 +250,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::O
             )),
         }
     }
-    slot.get().clone().unwrap()
+    slot.read(Option::clone).unwrap()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot
@@ -503,11 +504,11 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
     debug_assert!(state.cron_jobs.get().is_empty());
     drop(state);
-    // Free the thread-local AST stores allocated by `Transpiler::init`
+    // Free the thread-local AST stores created by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
-    // thread strands a `Box<Store>` plus its lazily-allocated block chain when
+    // thread would leak its lazily-allocated block chain when
     // the thread exits. `deinit()` is a no-op if a bundler arena currently owns
-    // the allocator (`memory_allocator()` non-null) or the store was never
+    // the allocator (`has_node_arena()`) or the store was never
     // created. After the `RuntimeState` drop above nothing on this thread
     // touches the stores again.
     bun_ast::expr::data::Store::deinit();
@@ -729,14 +730,14 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // is the literal `VirtualMachine::ensure_debugger` body — it owns the "is a debugger
     // configured?" guard and the `block_until_connected` branch, then
     // delegates to those two fns.
-    if vm.debugger.get().is_none() {
+    let Some(debugger) = vm.debugger.get() else {
         return;
-    }
+    };
     // `Debugger::create` can fail (OOM / thread-spawn). The hook signature is
     // `()`, so log via `Output::err` (same shape as the `Transpiler::init`
     // error path above) and return without blocking.
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    if let Err(e) = Debugger::create(vm, unsafe { &*vm.global.get() }) {
+    if let Err(e) = debugger.create(vm, unsafe { &*vm.global.get() }) {
         bun_core::Output::err("Debugger", "{}", format_args!("create failed: {e:?}"));
         return;
     }
@@ -1896,9 +1897,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Xml
         | L::Text
         | L::Md => {
-            // `bun_ast::ASTMemoryAllocator::Scope`.
-            let mut _ast_scope = bun_ast::ast_memory_allocator::Scope::default();
-            _ast_scope.enter();
+            let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
 
             // `Transpiler::reset_store`. Inline only the
             // block-store half; `AstAlloc` gets its own per-transpile state
@@ -4485,8 +4484,7 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
         #[cfg(target_os = "macos")]
         dns_sd: Cell<Option<bun_ptr::AliasableBox<crate::dns_jsc::dns_sd::SharedConnection>>>,
         stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
-        mysql: bun_sql_jsc::mysql::MySQLContext,
-        postgres: bun_sql_jsc::postgres::PostgresSQLContext,
+        sql: bun_sql_jsc::jsc::RareData,
         h2_cork: crate::api::h2_frame_parser_body::CorkOfThread,
     }
 
@@ -4502,7 +4500,6 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     swap(&state.dns_resolver, &mut other.dns_resolver);
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::swap(&other.dns_sd);
-    swap(&state.sql_rare.mysql_context, &mut other.mysql);
-    swap(&state.sql_rare.postgresql_context, &mut other.postgres);
+    state.sql_rare.swap(&other.sql);
     other.h2_cork.swap();
 }

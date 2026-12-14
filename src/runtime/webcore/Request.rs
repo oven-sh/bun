@@ -1,6 +1,6 @@
 //! https://developer.mozilla.org/en-US/docs/Web/API/Request
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use std::borrow::Cow;
 
 use bun_jsc::JsCell;
@@ -56,8 +56,7 @@ impl bun_jsc::JsClass for Request {
 /// Every JS-facing member takes `&Request` (not
 /// `&mut Request`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are wrapped in `Cell` (Copy scalars)
-/// or `JsCell` (Drop types). Both are `#[repr(transparent)]`, so `#[repr(C)]`
-/// field layout is unchanged. `method`/`flags`/`body` are only written during construction or via raw-ptr
+/// or `OnceCell`/`JsCell` (Drop types). `method`/`flags`/`body` are only written during construction or via raw-ptr
 /// `destroy`, so stay plain.
 #[repr(C)]
 #[derive(bun_ptr::CellRefCounted)]
@@ -70,7 +69,7 @@ pub(crate) struct Request {
     // `Arc` of an opaque ZST is meaningless (its payload address is not the
     // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
     // Clone/Drop to the C++ ref/unref.
-    signal: JsCell<Option<AbortSignalRef>>,
+    signal: OnceCell<AbortSignalRef>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
     /// hold their own `+1` on the same slot.
@@ -359,7 +358,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: JsCell::new(headers),
-            signal: JsCell::new(None),
+            signal: OnceCell::new(),
             body,
             js_ref: JsCell::new(JsRef::empty()),
             method,
@@ -423,7 +422,7 @@ impl Request {
     fn signal_for_this_thread(&self) -> Option<AbortSignalRef> {
         match self.wrapper_of_another_thread() {
             Some(wrapper) => AbortSignal::ref_from_js(js::signal_get_cached(wrapper)?),
-            None => self.signal.get().clone(),
+            None => self.signal.get().cloned(),
         }
     }
 
@@ -620,7 +619,7 @@ impl Request {
     /// The `AbortSignal` this request was constructed with or lazily created
     /// for its `signal` getter, if any.
     pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
-        self.signal.get().as_ref()
+        self.signal.get()
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -638,7 +637,8 @@ impl Request {
         js_signal.ensure_still_alive();
         if let Some(signal) = AbortSignal::ref_from_js(js_signal) {
             // `ref_from_js` already bumped the C++ refcount.
-            self.signal.set(Some(signal));
+            let set = self.signal.set(signal);
+            debug_assert!(set.is_ok());
         }
         js_signal
     }
@@ -906,7 +906,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: JsCell::new(headers),
-            signal: JsCell::new(signal),
+            signal: signal.map_or_default(OnceCell::from),
             body: body::hive_alloc(body),
             js_ref: JsCell::new(JsRef::empty()),
             method,
@@ -1147,7 +1147,7 @@ impl Request {
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
-            self.signal.get().clone(),
+            self.signal.get().cloned(),
             body,
             self.flags,
         ))
@@ -1169,7 +1169,7 @@ impl Request {
         Request {
             url: JsCell::new(BunString::EMPTY),
             headers: JsCell::new(None),
-            signal: JsCell::new(signal),
+            signal: signal.map_or_default(OnceCell::from),
             body,
             js_ref: JsCell::new(JsRef::empty()),
             method: method.into(),

@@ -1,20 +1,29 @@
 // The sharing analysis (aot/facts/AOTSharing*.cpp in JavaScriptCore), through `--explain=sharing`. A line that ends in `// shared`
 // has an access that can race, and the report must name it: the code for one thread would corrupt the heap there.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "path";
 import { describe } from "../supported";
 import { slot, spawned } from "./commands";
+import pins from "./shared-needlessly.json";
 
 export type Program = string | Record<string, string>;
 
-export async function analyze(program: Program, ...flags: string[]) {
+// Otherwise a program that calls process.emit() or evaluates text is not analyzed, because it could load one.
+const noAddon = "--aot-testing=AssumeNoAddon";
+
+// By default untracked code may have added to any built-in or prototype. What that shares can hide a mistake in another rule,
+// and keeps a program from running the code for one thread.
+export const nothingAdded = "--aot-testing=AssumeNothingAdded";
+
+const checksAtRunTime = "--aot-testing=CheckSharingAtRunTime";
+
+async function compileAndRun(program: Program, flags: string[]) {
   const files = typeof program === "string" ? { "main.mjs": program } : program;
   using dir = tempDir("what-threads-share", files);
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
   const entry = "main.mjs" in files ? "main.mjs" : "main.cjs";
-  const compile = (...more: string[]) => spawn(bunExe(), "compile", entry, ...flags, ...more);
-  const build = await compile("--explain=sharing", "--outfile=main.exe");
+  const build = await spawn(bunExe(), "compile", entry, noAddon, ...flags, "--explain=sharing", "--outfile=main.exe");
   expect(build).toMatchObject({ exitCode: 0 });
   const report = build.stdout + build.stderr;
   const places = new Set([...report.matchAll(/^aot: sharing: [^,\n]* at ([\w.]+:\d+):/gm)].map(match => match[1]));
@@ -22,11 +31,7 @@ export async function analyze(program: Program, ...flags: string[]) {
     text.split("\n").map((line, index) => ({ text: line.trim(), isNamed: places.has(`${name}:${index + 1}`) })),
   );
   const run = await spawn(join(String(dir), "main.exe"));
-  const check = await compile("--aot-testing=CheckSharingAtRunTime", "--outfile=check.exe");
-  expect(check).toMatchObject({ exitCode: 0 });
-  const checked = await spawn(join(String(dir), "check.exe"));
-  expect(checked.stderr.match(/sharing check failed.*/g)).toBeNull();
-  expect(checked.exitCode).toBe(run.exitCode);
+  expect(run.stderr.match(/sharing check failed.*/g)).toBeNull();
   return {
     missed: lines.filter(line => !line.isNamed && line.text.endsWith("// shared")).map(line => line.text),
     needless: lines.filter(line => line.isNamed && !/\/\/ (shared|either)$/.test(line.text)).map(line => line.text),
@@ -35,7 +40,39 @@ export async function analyze(program: Program, ...flags: string[]) {
   };
 }
 
+// With these flags alone. A program in which untracked code does add something needs this.
+export async function analyzeAsIs(program: Program, ...flags: string[]) {
+  const result = await compileAndRun(program, flags);
+  expect((await compileAndRun(program, [...flags, checksAtRunTime])).run).toMatchObject({
+    exitCode: result.run.exitCode,
+  });
+  return result;
+}
+
+export async function analyze(program: Program, ...flags: string[]) {
+  const result = await analyzeAsIs(program, ...flags);
+  // The analysis is the same in every build, so the slow ones leave this to the others.
+  if (!flags.includes(nothingAdded) && !isASAN && !isDebug) {
+    const { missed, run } = await compileAndRun(program, [...flags, checksAtRunTime, nothingAdded]);
+    expect({ missed, run }, nothingAdded).toMatchObject({
+      missed: result.missed,
+      run: { stdout: result.run.stdout, exitCode: result.run.exitCode },
+    });
+  }
+  return result;
+}
+
 export const passed = { stdout: "true\n", stderr: "", exitCode: 0 };
+export const isExact = { missed: [], needless: [], untracked: [], run: passed };
+
+// What a program shares only because untracked code may have added to a built-in or a prototype. Nothing, unless it is listed.
+export const needlessly = (name: string) => (pins as Record<string, object>)[name] ?? { needless: [], untracked: [] };
+
+export async function expectAsListed(name: string, program: Program, exact: object = isExact) {
+  if (!(name in pins)) return expect(await analyze(program)).toMatchObject(exact);
+  expect(await analyzeAsIs(program)).toMatchObject({ ...exact, ...needlessly(name) });
+  expect(await analyzeAsIs(program, nothingAdded)).toMatchObject(exact);
+}
 
 export const apart = "--aot-testing=TellLibraryApart";
 export function inBothModes(title: string, body: (flags: string[]) => void) {

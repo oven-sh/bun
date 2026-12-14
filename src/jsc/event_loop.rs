@@ -526,9 +526,6 @@ impl EventLoop {
                 return Ok(());
             }
             vm.has_pending_test_step.set(false);
-            let Some(hooks) = crate::virtual_machine::runtime_hooks() else {
-                return Ok(());
-            };
             // The last test may have ended in a callback of a `Bun.ModuleGraph`. What follows is not that graph's.
             let _left = vm.leave_entered_contexts();
             let file = vm.test_isolation_state.file_context.get();
@@ -536,7 +533,7 @@ impl EventLoop {
             // `exit()` drains before it decrements the count. Reset it so each test callback still drains its microtasks.
             {
                 let _entered = self.entered_event_loop_count.set_for_scope(0);
-                (hooks.run_pending_test_step)(vm.global());
+                (crate::virtual_machine::runtime_hooks().run_pending_test_step)(vm.global());
             }
             if !self.drain_microtasks_once(vm, global_object, jsc_vm)? {
                 return Ok(());
@@ -1162,6 +1159,17 @@ impl EventLoop {
         }
     }
 
+    /// As [`js_poster`](Self::js_poster), for a task that can come after the current Thread has ended. Its heir runs it.
+    fn poster_to_owner(&self) -> bun_event_loop::JsPoster {
+        if crate::js_threads::enabled()
+            && self.isolated_poster.get().is_none()
+            && let Some(owner) = crate::js_threads::Owner::of_current_thread(self.vm_ref())
+        {
+            return std::sync::Arc::new(owner);
+        }
+        self.js_poster()
+    }
+
     /// JS thread (or with it stopped): count one more thing keeping this loop alive (the same
     /// counter a `VmHandle::ref_keep_alive` from another thread adjusts).
     pub fn ref_keep_alive(&self) {
@@ -1383,6 +1391,7 @@ bun_event_loop::link_impl_JsEventLoop! {
         enqueue_task(task) => this.enqueue_task(task),
         enqueue_task_after_yield(task) => this.enqueue_task_after_yield(task),
         js_poster() => this.js_poster(),
+        poster_to_owner() => this.poster_to_owner(),
     }
 }
 

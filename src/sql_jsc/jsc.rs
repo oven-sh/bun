@@ -17,7 +17,6 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 pub use bun_jsc::{
@@ -190,18 +189,46 @@ fn hooks() -> &'static SqlRuntimeHooks {
 #[repr(C)]
 #[derive(Default)]
 pub struct RareData {
-    pub mysql_context: JsCell<crate::mysql::MySQLContext>,
-    pub postgresql_context: JsCell<crate::postgres::PostgresSQLContext>,
-    _not_send: PhantomData<*mut ()>,
+    pub mysql_context: crate::mysql::MySQLContext,
+    pub postgresql_context: crate::postgres::PostgresSQLContext,
 }
 
 impl RareData {
     /// The functions that the `bun:sql` of a realm handed over are functions of that realm, and
     /// keep it alive. The next realm that loads `bun:sql` hands over its own.
     pub fn forget_callbacks(&self) {
-        self.mysql_context.with_mut(|c| *c = Default::default());
-        self.postgresql_context
-            .with_mut(|c| *c = Default::default());
+        let crate::mysql::MySQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+        } = &self.mysql_context;
+        on_query_resolve_fn.clear();
+        on_query_reject_fn.clear();
+        let crate::postgres::PostgresSQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+            array_literal_fn,
+        } = &self.postgresql_context;
+        on_query_resolve_fn.clear();
+        on_query_reject_fn.clear();
+        array_literal_fn.clear();
+    }
+
+    /// Each `Thread` of a VM has callbacks of its own.
+    pub fn swap(&self, other: &Self) {
+        let crate::mysql::MySQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+        } = &self.mysql_context;
+        on_query_resolve_fn.exchange(&other.mysql_context.on_query_resolve_fn);
+        on_query_reject_fn.exchange(&other.mysql_context.on_query_reject_fn);
+        let crate::postgres::PostgresSQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+            array_literal_fn,
+        } = &self.postgresql_context;
+        on_query_resolve_fn.exchange(&other.postgresql_context.on_query_resolve_fn);
+        on_query_reject_fn.exchange(&other.postgresql_context.on_query_reject_fn);
+        array_literal_fn.exchange(&other.postgresql_context.array_literal_fn);
     }
 }
 

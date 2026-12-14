@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 async function spawn(...cmd: string[]) {
@@ -82,4 +82,79 @@ describe.concurrent("shared promises", () => {
       "threads that share an async generator with timers": [200, 200],
     }),
   )("%s", expectResult);
+});
+
+test.concurrent("a debugger looks for the handler of a rejection while other threads add reactions", async () => {
+  using dir = tempDir("threads-debugger-promises", {
+    "main.js": `
+      const shared = { promises: [], isDone: false, busy: 0 };
+      const noop = () => {};
+      async function wait(promise) { try { await promise; } catch {} }
+      const threads = [0, 1].map(id => new Thread(() => {
+        for (let last; !shared.isDone; ) {
+          const { promises } = shared;
+          if (promises === last) continue;
+          last = promises;
+          for (let i = id; i < promises.length; i += 2) promises[i].catch(noop);
+          Atomics.sub(shared, "busy", 1);
+        }
+      }));
+      for (let round = 0; round < ${isASAN || isDebug ? 50 : 2000}; round++) {
+        const promises = [];
+        const root = Promise.resolve().then(() => {
+          shared.busy = 2;
+          shared.promises = promises;
+          // At each throw the debugger walks the promises that depend on this reaction.
+          for (let i = 0; i < 200 && Atomics.load(shared, "busy") > 0; i++) try { throw 1; } finally { continue; }
+        });
+        for (let i = 0; i < 32; i++) wait((promises[i] = root.then(noop)));
+        await root.catch(noop);
+      }
+      shared.isDone = true;
+      for (const thread of threads) thread.join();
+      // The debugger pauses here, which shows that it was looking.
+      process.on("unhandledRejection", reason => { console.log(reason); process.exit(0); });
+      Promise.resolve().then(() => { throw "unhandled"; });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "--inspect-wait=127.0.0.1:0", "main.js"],
+    cwd: String(dir),
+    // Debugger::pauseIfNeeded() fails this validation at any throw, with or without threads.
+    env: { ...bunEnv, BUN_JSC_validateExceptionChecks: undefined },
+    stderr: "pipe",
+  });
+  const events: unknown[] = [];
+  function attach(url: string) {
+    const socket = new WebSocket(url);
+    let id = 0;
+    const send = (method: string, params = {}) => socket.send(JSON.stringify({ id: ++id, method, params }));
+    socket.onerror = () => (events.push("cannot connect"), proc.kill());
+    socket.onopen = () => {
+      socket.onerror = null;
+      send("Inspector.enable");
+      send("Debugger.enable");
+      send("Debugger.setBreakpointsActive", { active: true });
+      send("Debugger.setPauseOnExceptions", { state: "uncaught" });
+      send("Inspector.initialized");
+    };
+    socket.onmessage = ({ data }) => {
+      const { error, method, params } = JSON.parse(data);
+      if (error) events.push(error);
+      if (method !== "Debugger.paused") return;
+      events.push(params.data.value);
+      send("Debugger.resume");
+    };
+    return socket;
+  }
+  const stdout = proc.stdout.text();
+  let stderr = "";
+  let socket: WebSocket | undefined;
+  for await (const chunk of proc.stderr) {
+    const url = /ws:\S+(?=\s)/.exec((stderr += Buffer.from(chunk)));
+    if (url) socket ??= attach(url[0]);
+  }
+  socket?.close();
+  expect({ stdout: await stdout, events }, stderr).toEqual({ stdout: "unhandled\n", events: ["unhandled"] });
+  expect(await proc.exited).toBe(0);
 });

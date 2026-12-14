@@ -1002,7 +1002,7 @@ pub(crate) fn folder_in<'a>(
     strings::copy_z(buf, &path).ok_or(bun_paths::NameTooLong)
 }
 
-/// this is copy pasted from `installPackageWithNameAndResolution()`
+/// this is copy pasted from `install_package_with_name()`
 /// it's not great to do this
 pub fn compute_cache_dir_and_subpath<'a>(
     manager: &mut PackageManager,

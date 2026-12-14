@@ -99,6 +99,22 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     }),
   )("%s", expectResult);
 
+  test.each([
+    [{}, true],
+    [{ NODE_ENV: "production" }, false],
+    [{ BUN_ENV: "production" }, false],
+  ])("a thread's server has the mode of the main thread with %j", async (variables, development) => {
+    const options = { env: { ...env, NODE_ENV: undefined, BUN_ENV: undefined, ...variables } };
+    expect(await run("development mode", options)).toEqual(success([development, development]));
+  });
+
+  if (mode === "interpreted") {
+    test("a thread's server has the mode that --define sets", async () => {
+      const cmd = [bunExe(), '--define=process.env.NODE_ENV="production"', ...command.slice(1), "development mode"];
+      expect(await run("development mode", { cmd })).toEqual(success([false, false]));
+    });
+  }
+
   test("an error in the handler of a thread's server does not end the process", async () => {
     expect(await run("error in the handler of a thread's server")).toEqual({
       ...success([500, "still serving"]),

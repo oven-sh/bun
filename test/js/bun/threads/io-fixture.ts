@@ -391,6 +391,14 @@ const scenarios: Record<string, () => unknown> = {
     return await get(origin.url.href);
   },
 
+  "development mode"() {
+    const isInDevelopment = () => {
+      using server = serve(() => new Response());
+      return server.development;
+    };
+    return [isInDevelopment(), new Thread(isInDevelopment).join()];
+  },
+
   "error in the handler of a thread's server": () =>
     onThread(async () => {
       const handle = ({ url }: Request) => {

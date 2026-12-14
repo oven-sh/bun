@@ -696,6 +696,42 @@ prints(
   [[1, 2, 1, 2], { app: 2, lib: 2 }, ["ConcurrentAccessError", "ConcurrentAccessError"]],
 );
 
+prints(
+  "a disposed Bun.ModuleGraph gives up its places in the queue of a Lock",
+  {
+    "main.mjs": `
+      const lock = new Lock(), graph = new Bun.ModuleGraph();
+      const ask = () => void [lock.asyncHold(() => ran("graph")), lock.asyncHold().then(() => ran("graph"))];
+      const holds = [1, 2].map(() => (graph.run(ask), lock.asyncHold(() => ran("host"))));
+      graph.dispose();
+      await Promise.all(holds);
+      print(onThread(() => lock.hold(() => runs)));`,
+  },
+  { host: 2 },
+);
+
+prints(
+  "a disposed Bun.ModuleGraph passes on the notification of a Condition",
+  {
+    "main.mjs": `
+      const lock = new Lock(), condition = new Condition(), graph = new Bun.ModuleGraph();
+      const wait = who => lock.hold(() => condition.asyncWait(lock)).then(release => (ran(who), release()));
+      graph.run(() => void [wait("graph"), wait("graph")]);
+      const host = wait("host");
+      // The first one waits for the lock by the time that it is disposed.
+      await lock.asyncHold(async () => {
+        condition.notify();
+        await new Promise(setImmediate);
+        graph.dispose();
+      });
+      Bun.gc(true);
+      onThread(() => condition.notify());
+      await host;
+      print(runs);`,
+  },
+  { host: 1 },
+);
+
 test.concurrent.each([[[]], [["--isolate"]]])("module mocks in bun test %j", async flags => {
   using dir = tempDir("threads-modules-mocks", {
     "helpers.mjs": helpers,

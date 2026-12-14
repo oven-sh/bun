@@ -23,6 +23,7 @@
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
 
+#include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
@@ -2723,6 +2724,11 @@ extern "C" void Bun__AOT__releasePagesForNewThread(void* pages) { JSC::AOT::rele
 extern "C" void Bun__AOT__adoptPagesForNewThread(void* pages) { JSC::AOT::adoptPagesForNewThread(pages); }
 extern "C" void Bun__AOT__releaseUnusedPagesOfThread() { JSC::AOT::releaseUnusedPagesOfThread(); }
 extern "C" void Bun__AOT__didStartThread() { JSC::AOT::didStartThread(nullptr); }
+
+extern "C" bool Bun__AOT__tryThrowWithoutError(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::AOT::tryThrowWithoutError(globalObject);
+}
 
 extern "C" bool Bun__AOT__entryPointIsCommonJS(JSC::JSGlobalObject* globalObject)
 {

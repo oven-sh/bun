@@ -1,7 +1,7 @@
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsError, JsResult, SysErrorJsc as _};
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
 
@@ -17,6 +17,11 @@ use crate::node::fs::{
 // `async_::*` aliases) and reused here via the `node_fs_bindings!` macro at
 // the bottom of this file.
 
+unsafe extern "C" {
+    /// Only ever true in a compiled program.
+    safe fn Bun__AOT__tryThrowWithoutError(global: &JSGlobalObject) -> bool;
+}
+
 /// Returns bindings to call jsc.Node.fs.NodeFS.<function>.
 /// Async calls use a thread pool.
 
@@ -31,6 +36,7 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     let args = <A as FsArgument>::from_js(global, &mut slice)?;
     move_waiting_descriptors();
     match dispatch(&args) {
+        Err(_) if Bun__AOT__tryThrowWithoutError(global) => Err(JsError::Thrown),
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
     }

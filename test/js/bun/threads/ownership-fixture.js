@@ -463,20 +463,28 @@ const cases = {
       };
     await besideAnyThreads(() =>
       onThread(async () => {
-        const server = createImpatientServer().listen(0, "127.0.0.1");
-        new Thread(refuses(server)).join();
-        await once(server, "listening");
-        assert.strictEqual(await statusOf(server, "GET / HT"), "408");
-        await onThread(refuses(server));
-        await once(server.close(), "close");
+        const server = createImpatientServer();
+        for (let round = 0; round < 2; round++) {
+          await using _ = server.listen(0, "127.0.0.1");
+          new Thread(refuses(server)).join();
+          await once(server, "listening");
+          assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+          await onThread(refuses(server));
+          await onThread(() => (server.emit("listening"), refuses(server)()));
+          assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+        }
       }),
     );
     const withoutSocket = http.createServer();
     withoutSocket.emit("listening");
     await onThread(refuses(withoutSocket));
+    await onThread(() => (withoutSocket.emit("listening"), refuses(withoutSocket)()));
     await onThread(refuses(await listening(https.createServer())));
-    for (const server of [https.createServer(), http2.createSecureServer({ allowHTTP1: true })])
-      await onThread(refuses(await listening(server), "secureConnection"));
+    for (const server of [https.createServer(), http2.createSecureServer({ allowHTTP1: true })]) {
+      const listened = listening(server);
+      new Thread(refuses(server, "secureConnection")).join();
+      await onThread(refuses(await listened, "secureConnection"));
+    }
     assert.deepStrictEqual(warnings, ["ConcurrentAccessError"]);
   },
 

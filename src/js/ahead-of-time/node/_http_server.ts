@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0a99266af8e1fe80c885bf80c349359045fe2b00a7f110fd5df684c3e630c787.
+// Written against that file with the SHA-256 31056bdb4252a5d2b7ee9151779246db63c447f619b1c5252d3fcf13b0a1fd21.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -565,12 +565,27 @@ function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServ
 }
 
 let didWarnOfRefusal = false;
+// A timer of checkConnections() that is destroyed without this has ended with its thread.
+const kWasCleared = Symbol("kWasCleared");
+
+function clearCheckingInterval(timer: any) {
+  if (USES_THREADS && timer) timer[kWasCleared] = true;
+  clearInterval(timer);
+}
+
+function listensOnThisThread(server: $Node.HttpServer) {
+  const listener = server[serverSymbol] ?? server._handle;
+  return !!listener && !require("internal/threads").isOfAnotherThread(listener);
+}
 
 // checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
 function refusesConnection(server: $Node.HttpServer, socket: $Node.Duplex) {
   const threads = require("internal/threads");
   const timer = server[kConnectionsCheckingInterval];
-  if (!threads.isOfAnotherThread(timer ?? server[serverSymbol]) || timer?._destroyed) return false;
+  const isStopped = timer?._destroyed;
+  if (isStopped && !(timer as any)[kWasCleared]) return false;
+  const listener = server[serverSymbol] ?? server._handle;
+  if (!threads.isOfAnotherThread(listener) && (isStopped || !threads.isOfAnotherThread(timer))) return false;
   try {
     threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
   } catch (error) {
@@ -591,8 +606,8 @@ function connectionsOf(server: $Node.HttpServer) {
   const connections = server[kConnections];
   if (!threads.isOfAnotherThread(connections)) return connections;
   const timer = server[kConnectionsCheckingInterval];
-  const listener = server[serverSymbol] ?? (timer?._destroyed ? undefined : timer);
-  return listener && !threads.isOfAnotherThread(listener) ? (server[kConnections] = undefined) : connections;
+  const checksHere = timer && !timer._destroyed && !threads.isOfAnotherThread(timer);
+  return checksHere || listensOnThisThread(server) ? (server[kConnections] = undefined) : connections;
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -1076,7 +1091,16 @@ function rethrowUncaught(err: unknown) {
 // timeout machinery) and destroys the previous one.
 function setupConnectionsTracking(this: $Node.HttpServer) {
   if (this[kConnectionsCheckingInterval]) {
-    clearInterval(this[kConnectionsCheckingInterval]);
+    const timer = this[kConnectionsCheckingInterval];
+    // The timer must stay on the thread of the connections.
+    if (
+      USES_THREADS &&
+      !timer._destroyed &&
+      require("internal/threads").isOfAnotherThread(timer) &&
+      !listensOnThisThread(this)
+    )
+      return;
+    clearCheckingInterval(timer);
   }
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
@@ -1218,7 +1242,7 @@ function closeIdleParsedConnections(server: $Node.HttpServer) {
 
 function httpServerPreClose(server: $Node.HttpServer) {
   server.closeIdleConnections();
-  clearInterval(server[kConnectionsCheckingInterval]);
+  clearCheckingInterval(server[kConnectionsCheckingInterval]);
 }
 
 Server.prototype.closeIdleConnections = function (this: $Node.HttpServer) {
@@ -1242,7 +1266,7 @@ Server.prototype.close = function (this: $Node.HttpServer, optionalCallback?: (e
   if (USES_THREADS) checkOwner(server, "A listening socket");
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
-  clearInterval(this[kConnectionsCheckingInterval]);
+  clearCheckingInterval(this[kConnectionsCheckingInterval]);
   closeIdleParsedConnections(this);
   if (!isPrimary) {
     this[kClusterListeningId]++;

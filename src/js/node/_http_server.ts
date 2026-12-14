@@ -382,12 +382,27 @@ function secureConnectionListener(this: Server, socket) {
 }
 
 let didWarnOfRefusal = false;
+// A timer of checkConnections() that is destroyed without this has ended with its thread.
+const kWasCleared = Symbol("kWasCleared");
+
+function clearCheckingInterval(timer: any) {
+  if (USES_THREADS && timer) timer[kWasCleared] = true;
+  clearInterval(timer);
+}
+
+function listensOnThisThread(server: any) {
+  const listener = server[serverSymbol] ?? server._handle;
+  return !!listener && !require("internal/threads").isOfAnotherThread(listener);
+}
 
 // checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
 function refusesConnection(server: Server, socket) {
   const threads = require("internal/threads");
   const timer = server[kConnectionsCheckingInterval];
-  if (!threads.isOfAnotherThread(timer ?? server[serverSymbol]) || timer?._destroyed) return false;
+  const isStopped = timer?._destroyed;
+  if (isStopped && !timer[kWasCleared]) return false;
+  const listener = server[serverSymbol] ?? (server as any)._handle;
+  if (!threads.isOfAnotherThread(listener) && (isStopped || !threads.isOfAnotherThread(timer))) return false;
   try {
     threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
   } catch (error) {
@@ -408,8 +423,8 @@ function connectionsOf(server: Server) {
   const connections = server[kConnections];
   if (!threads.isOfAnotherThread(connections)) return connections;
   const timer = server[kConnectionsCheckingInterval];
-  const listener = server[serverSymbol] ?? (timer?._destroyed ? undefined : timer);
-  return listener && !threads.isOfAnotherThread(listener) ? (server[kConnections] = undefined) : connections;
+  const checksHere = timer && !timer._destroyed && !threads.isOfAnotherThread(timer);
+  return checksHere || listensOnThisThread(server) ? (server[kConnections] = undefined) : connections;
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -632,7 +647,16 @@ function rethrowUncaught(err) {
 // timeout machinery) and destroys the previous one.
 function setupConnectionsTracking(this: any) {
   if (this[kConnectionsCheckingInterval]) {
-    clearInterval(this[kConnectionsCheckingInterval]);
+    const timer = this[kConnectionsCheckingInterval];
+    // The timer must stay on the thread of the connections.
+    if (
+      USES_THREADS &&
+      !timer._destroyed &&
+      require("internal/threads").isOfAnotherThread(timer) &&
+      !listensOnThisThread(this)
+    )
+      return;
+    clearCheckingInterval(timer);
   }
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
@@ -770,7 +794,7 @@ function closeIdleParsedConnections(server) {
 
 function httpServerPreClose(server) {
   server.closeIdleConnections();
-  clearInterval(server[kConnectionsCheckingInterval]);
+  clearCheckingInterval(server[kConnectionsCheckingInterval]);
 }
 
 Server.prototype.closeIdleConnections = function () {
@@ -794,7 +818,7 @@ Server.prototype.close = function (optionalCallback?) {
   if (USES_THREADS) require("internal/threads").checkOwner(server, "A listening socket");
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
-  clearInterval(this[kConnectionsCheckingInterval]);
+  clearCheckingInterval(this[kConnectionsCheckingInterval]);
   closeIdleParsedConnections(this);
   if (!isPrimary) {
     this[kClusterListeningId]++;

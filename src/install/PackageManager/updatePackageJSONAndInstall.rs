@@ -400,7 +400,10 @@ fn update_package_json_and_install_with_manager_with_updates(
         && manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
         && !any_changes
     {
-        exit_remove_noop(manager, ctx, u32::from(manager.any_failed_to_install));
+        if manager.any_failed_to_install {
+            Global::exit(1);
+        }
+        exit_remove_noop(manager, ctx, 0);
     }
     remove_leftover_node_modules(manager);
 

@@ -28,6 +28,26 @@ function whileOthersAllocate<T>(fn: () => T): T {
   }
 }
 
+// If `fn` and Bun.gc() wait for each other, each round takes three seconds.
+async function whileAnotherCollects(rounds: number, fn: () => unknown) {
+  const state = { stop: false, collections: 0 };
+  const thread = new Thread(() => {
+    while (!Atomics.load(state, "stop")) {
+      Atomics.add(state, "collections", 1);
+      Bun.gc(true);
+    }
+  });
+  try {
+    for (let i = 0; i < rounds; i++) {
+      for (const seen = Atomics.load(state, "collections"); Atomics.load(state, "collections") === seen;);
+      await fn();
+    }
+  } finally {
+    Atomics.store(state, "stop", true);
+    thread.join();
+  }
+}
+
 class Kept {}
 
 const cases: Record<string, () => unknown> = {
@@ -175,6 +195,26 @@ const cases: Record<string, () => unknown> = {
     whileOthersAllocate(() => {
       sample();
       new Thread(sample).join();
+    });
+  },
+
+  async "a heap snapshot for debugging does not wait for another thread's Bun.gc() to give up"() {
+    await whileAnotherCollects(10, () => assert.equal(generateHeapSnapshotForDebugging().type, "GCDebugging"));
+  },
+
+  async "profilers do not wait for another thread's Bun.gc() to give up"() {
+    function spin() {
+      for (const end = performance.now() + 5; performance.now() < end;);
+    }
+    await whileAnotherCollects(20, () => profile(spin, 100));
+    const session = new Session();
+    session.connect();
+    await session.post("Profiler.enable");
+    await session.post("Profiler.setSamplingInterval", { interval: 100 });
+    await whileAnotherCollects(20, async () => {
+      await session.post("Profiler.start");
+      spin();
+      assert((await session.post("Profiler.stop")).profile.nodes.length);
     });
   },
 

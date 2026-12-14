@@ -14,6 +14,8 @@ const cases = [
   "an error keeps its stack when its function has been collected",
   "the callbacks for one thread's heap run in collections that another conducts",
   "the sampling profiler sees a function that another thread has made",
+  "a heap snapshot for debugging does not wait for another thread's Bun.gc() to give up",
+  "profilers do not wait for another thread's Bun.gc() to give up",
   "precise coverage has a script that only another thread has run",
   "Workers end while their threads collect",
 ];

@@ -190,6 +190,8 @@ Most npm packages assume one thread. Hold a `Lock` while you use one that keeps 
 
 `Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange`, `compareExchange`, `wait`, `waitAsync` and `notify` accept an object and the name of one of its own data properties. `compareExchange` and `wait` compare like `Array.prototype.includes`, so `NaN` equals `NaN`.
 
+In a compiled executable, `Atomics.load(module, "exports")` and the like throw a `TypeError`. They work on the properties of `module.exports`.
+
 ### Lock
 
 ```ts
@@ -326,6 +328,8 @@ const buffer = (scratch.value ??= new Uint8Array(1024));
 After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`. That covers what a `Proxy` would see: properties, the prototype, and so calls of its methods. It doesn't cover the objects that it refers to, or code that reaches its private fields or internal state directly, such as `Map.prototype.get.call(map)`. The restriction is permanent, and makes the object slower to use. Restrict a prototype before anything inherits from it, or every array in the program can get slower.
 
 Restrict an object before you share it. A read that another thread has already started can still finish without an error, and can return a value that you stored after `Thread.restrict()` returned.
+
+In a compiled executable, spell out `Thread.restrict`. If your code only reaches it through a computed key or `eval`, some reads by other threads don't throw, such as that of a restricted array's `length`.
 
 You can restrict plain objects, class instances, arrays, errors, promises, proxies, `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `RegExp`, `ArrayBuffer` and `DataView`. Anything else throws a `TypeError`, including functions, typed arrays and native objects such as a `URL`. Keep those in a restricted object, or wrap a function in a proxy.
 

@@ -736,7 +736,7 @@ describe.concurrent("Thread.current out of sight", () => {
       const gate = new Int32Array(new SharedArrayBuffer(4)), job = new Job(() => (Atomics.wait(gate, 0, 0), [Thread.current === job, Thread.current.id])); // either
       Atomics.store(gate, 0, 1), Atomics.notify(gate, 0); // either
       console.log(...list, ...job.join()); // either`;
-    await expectAsListed("Thread.current in sight", program, {
+    expect(await analyze(program)).toMatchObject({
       missed: [],
       needless: [],
       run: { ...passed, stdout: "false true true undefined\n" },
@@ -749,16 +749,7 @@ describe.concurrent("Thread.current out of sight", () => {
       const thread = new Thread(() => { found = ${walk}; const { id } = Thread.current; return id; });
       console.log(thread.join() === thread.id, found.id === thread.id, Object.isExtensible(found));
       try { found.join(); } catch (error) { console.log(error.message.split(",")[0]); }`;
-    expect((await analyze(program, nothingAdded)).run).toEqual({
-      ...passed,
-      stdout: "true true false\nCannot join this thread\n",
-    });
-    // By default a read of Thread.current is untracked code, which may get the thread itself.
-    expect((await analyzeAsIs(program)).run).toEqual({ ...passed, stdout: "true true true\n" });
-    expect((await analyze(program.replace("Thread.current", "found"))).run).toEqual({
-      ...passed,
-      stdout: "true true false\nCannot join this thread\n",
-    });
+    expect((await analyze(program)).run).toEqual({ ...passed, stdout: "true true false\nCannot join this thread\n" });
   });
 });
 

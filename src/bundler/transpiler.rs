@@ -738,7 +738,7 @@ pub struct ParseOptions<'a, 'b> {
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
     /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
     pub data_url_body: Option<&'a mut Vec<u8>>,
-    pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
+    pub replace_exports: Option<&'b bun_ast::runtime::ReplaceableExportMap>,
     pub test_role: bun_ast::runtime::TestRunRole,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
@@ -1179,6 +1179,7 @@ impl<'a> Transpiler<'a> {
                     use_define_for_class_fields: this_parse.use_define_for_class_fields,
                     suppress_warnings_about_weird_code: true,
                     features: js_ast::RuntimeFeatures::default(),
+                    replace_exports: this_parse.replace_exports.filter(|it| !it.is_empty()),
                     tree_shaking: self.options.tree_shaking,
                     bundle: false,
                     code_splitting: false,
@@ -1191,7 +1192,11 @@ impl<'a> Transpiler<'a> {
                     output_format: p_opts::Format::Esm,
                     transform_only: self.options.transform_only,
                     // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                    expand_import_meta_glob: this_parse.allow_commonjs,
+                    import_meta_glob: if this_parse.allow_commonjs {
+                        js_ast::ImportMetaGlobMode::Expand
+                    } else {
+                        js_ast::ImportMetaGlobMode::LeaveAsWritten
+                    },
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1268,12 +1273,6 @@ impl<'a> Transpiler<'a> {
                 opts.features.top_level_await = true;
 
                 opts.features.is_macro_runtime = target == crate::options_impl::Target::BunMacro;
-                // `bun_ast::runtime::ReplaceableExport` IS
-                // `js_ast::Runtime::ReplaceableExport`, so the inner
-                // `StringArrayHashMap` moves directly into the newtype.
-                opts.features.replace_exports = bun_ast::runtime::ReplaceableExportMap {
-                    entries: this_parse.replace_exports,
-                };
 
                 let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
@@ -2394,7 +2393,7 @@ impl<'a> Transpiler<'a> {
                     use_define_for_class_fields,
                     virtual_source: None,
                     data_url_body: Some(&mut data_url_body),
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                     test_role: bun_ast::runtime::TestRunRole::None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,

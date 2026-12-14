@@ -4,7 +4,6 @@ use bun_sort::SortByNumber;
 // const params) and its core methods.
 
 use core::iter::{Chain, Once, Rev, once};
-use core::ptr::NonNull;
 use core::slice::Iter;
 use std::io::Write as _;
 
@@ -25,12 +24,12 @@ use crate::renamer;
 use crate::{
     ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
     DeferredImportNamespace, EXPORTS_STRING_NAME as exports_string_name, ExprBindingTuple,
-    FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit, FoundLabel, ImportItemForNamespaceMap,
-    InvalidLoc, JSXImport, JSXTransformType, Jest, LOC_MODULE_SCOPE as loc_module_scope, LocList,
-    MacroState, ParseStatementOptions, ParsedPath, PrependTempRefsOpts, ReactRefresh, Ref, RefMap,
-    RefRefMap, RuntimeImports, StrictModeFeature, StringBoolMap, Substitution, TempRef,
-    ThenCatchChain, TransposeState, UsedAs, WrapMode, fs, is_eval_or_arguments, options,
-    statement_cares_about_scope,
+    FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit, FoundLabel, HookCalls,
+    ImportItemForNamespaceMap, InvalidLoc, JSXImport, JSXTransformType, Jest,
+    LOC_MODULE_SCOPE as loc_module_scope, LocList, MacroState, ParseStatementOptions, ParsedPath,
+    PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap, RuntimeImports, StrictModeFeature,
+    StringBoolMap, Substitution, TempRef, ThenCatchChain, TransposeState, UsedAs, WrapMode, fs,
+    is_eval_or_arguments, options, statement_cares_about_scope,
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
@@ -446,7 +445,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     /// only applicable when `.options.features.react_fast_refresh` is set.
     /// populated before visit pass starts.
-    pub(crate) react_refresh: ReactRefresh<'a>,
+    pub(crate) react_refresh: ReactRefresh,
 
     /// only applicable when `.options.features.react_compiler` is set.
     /// populated before visit pass starts; `take()`n at each post-visit
@@ -689,9 +688,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     // If this is true, then all top-level statements are wrapped in a try/catch
     pub(crate) will_wrap_module_in_try_catch_for_using: bool,
 
-    /// Used for react refresh, it must be able to insert `const _s = $RefreshSig$();`
-    pub(crate) nearest_stmt_list: Option<NonNull<ListManaged<'a, Stmt>>>,
-    // Lifetime caution: points at a stack local saved/restored across calls.
+    /// Statements that the innermost `visit_stmts` puts before the list it visits.
+    pub(crate) nearest_stmt_list: Option<ListManaged<'a, Stmt>>,
     /// Name from assignment context for anonymous decorated class expressions.
     /// Set before visitExpr, consumed by lowerStandardDecoratorsImpl.
     pub(crate) decorator_class_name: Option<&'a [u8]>,
@@ -713,6 +711,13 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         self.lexer.log
     }
 
+    pub(crate) fn export_replacement(
+        &self,
+        name: &[u8],
+    ) -> Option<&'log crate::parser::Runtime::ReplaceableExport> {
+        self.options.replace_exports?.get(name)
+    }
+
     pub(crate) fn report_stack_overflow(&self, loc: bun_ast::Loc) {
         if self.reported_stack_overflow.get() {
             return;
@@ -720,23 +725,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         self.reported_stack_overflow.set(true);
         self.log()
             .add_error(Some(self.source), loc, b"Maximum call stack size exceeded");
-    }
-
-    /// Safe mutable projection of `nearest_stmt_list`.
-    ///
-    /// The pointer targets a `ListManaged` living on a parent
-    /// `visit_stmts_and_prepend_temp_refs` stack frame (saved/restored around
-    /// each visit), disjoint from `*self`, so a transient `&mut` tied to
-    /// `&mut self` cannot alias any other live borrow. Centralises the
-    /// `unsafe` so call sites stay safe.
-    #[inline]
-    pub(crate) fn nearest_stmt_list_mut(&mut self) -> Option<&mut ListManaged<'a, Stmt>> {
-        // SAFETY: `nearest_stmt_list` is a back-pointer to stack storage on
-        // the enclosing visit frame, set before recursion and restored before
-        // that frame returns. It is disjoint from `*self` and from any other
-        // `&mut` reachable through `self`. The `&mut self` receiver ensures no
-        // concurrent caller is projecting it.
-        self.nearest_stmt_list.map(|mut p| unsafe { p.as_mut() })
     }
 
     #[inline]
@@ -6418,8 +6406,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn is_export_to_eliminate(&self, r#ref: Ref) -> bool {
-        let symbol_name = self.load_name_from_ref(r#ref);
-        self.options.features.replace_exports.contains(symbol_name)
+        self.export_replacement(self.load_name_from_ref(r#ref))
+            .is_some()
     }
 
     pub(crate) fn inject_replacement_export(
@@ -6496,13 +6484,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             loc,
         );
         // Hide `replace_exports` from the visitor so it doesn't replace the export generated here.
-        let replace_exports = core::mem::take(&mut self.options.features.replace_exports);
+        let replace_exports = self.options.replace_exports.take();
         // The export that this one replaces is visited as dead code.
         let was_dead = core::mem::replace(&mut self.is_control_flow_dead, false);
         self.visit_and_append_stmt(stmts, &mut export_default)
             .expect("unreachable");
         self.is_control_flow_dead = was_dead;
-        self.options.features.replace_exports = replace_exports;
+        self.options.replace_exports = replace_exports;
         count != stmts.len()
     }
 
@@ -8300,54 +8288,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn handle_react_refresh_hook_call(
         &mut self,
-        hook_call: &mut E::Call,
+        hook_call: js_ast::StoreRef<E::Call>,
         original_name: &[u8],
     ) {
         debug_assert!(self.options.features.react_fast_refresh);
         debug_assert!(ReactRefresh::is_hook_name(original_name));
-        // `ReactRefresh::hook_ctx_mut` centralises the
-        // raw-pointer deref and returns a borrow detached from `self` (the
-        // storage is on a caller stack frame), so we can call other `&mut self`
-        // methods (new_temp_symbol, declared_symbols.append) while
-        // holding it.
-        let Some(ctx_storage) = self.react_refresh.hook_ctx_mut() else {
-            return; // not in a function, ignore this hook call.
+        let mut ctx = match self.react_refresh.replace_hook_calls(HookCalls::Ignored) {
+            HookCalls::Ignored => return,
+            HookCalls::NoneSeen => Box::new(self.new_hook_context()),
+            HookCalls::Seen(ctx) => ctx,
         };
-
-        // if this function has no hooks recorded, initialize a hook context
-        // every function visit provides stack storage, which it will inspect at visit finish.
-        if ctx_storage.is_none() {
-            self.react_refresh.signature_used = true;
-
-            // `var _s = $RefreshSig$()` goes in the statement list around this
-            // function, so the name lives where a `var` there hoists to.
-            let signature_cb = self.new_temp_symbol(Some(b"_s"));
-            let scope = self
-                .open_scopes_mut()
-                .skip_while(|scope| scope.kind != js_ast::scope::Kind::FunctionBody)
-                // Out of this function: its body, then its arguments.
-                .skip(2)
-                .find(|scope| scope.is_var_scope());
-            let scope = match scope {
-                Some(scope) => scope,
-                None => self.module_scope_mut(),
-            };
-            VecExt::append(&mut scope.generated, signature_cb);
-            *ctx_storage = Some(crate::HookContext {
-                hasher: Wyhash::init(0),
-                signature_cb,
-                user_hooks: Default::default(),
-            });
-
-            // The file's top level is renamed from `Part::declared_symbols`.
-            self.declared_symbols
-                .append(DeclaredSymbol {
-                    is_top_level: true,
-                    ref_: signature_cb,
-                })
-                .expect("oom");
-        }
-        let ctx: &mut crate::HookContext = ctx_storage.as_mut().unwrap();
 
         ctx.hasher.update(original_name);
 
@@ -8401,13 +8351,46 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         ctx.hasher.update(b"\x00");
 
-        self.react_refresh.last_hook_seen = Some(&raw const *hook_call);
+        self.react_refresh.hook_calls = HookCalls::Seen(ctx);
+        self.react_refresh.last_hook_seen = Some(hook_call);
+    }
+
+    fn new_hook_context(&mut self) -> crate::HookContext {
+        self.react_refresh.signature_used = true;
+
+        // `var _s = $RefreshSig$()` goes in the statement list around this function, so the name lives where a `var` there hoists to.
+        let signature_cb = self.new_temp_symbol(Some(b"_s"));
+        let scope = self
+            .open_scopes_mut()
+            .skip_while(|scope| scope.kind != js_ast::scope::Kind::FunctionBody)
+            // Out of this function: its body, then its arguments.
+            .skip(2)
+            .find(|scope| scope.is_var_scope());
+        let scope = match scope {
+            Some(scope) => scope,
+            None => self.module_scope_mut(),
+        };
+        VecExt::append(&mut scope.generated, signature_cb);
+
+        // The file's top level is renamed from `Part::declared_symbols`.
+        self.declared_symbols
+            .append(DeclaredSymbol {
+                is_top_level: true,
+                ref_: signature_cb,
+            })
+            .expect("oom");
+
+        crate::HookContext {
+            hasher: Wyhash::init(0),
+            signature_cb,
+            user_hooks: Default::default(),
+        }
     }
 
     pub(crate) fn handle_react_refresh_post_visit_function_body(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
-        hook: &crate::HookContext,
+        signature_cb: Ref,
     ) {
         debug_assert!(self.options.features.react_fast_refresh);
 
@@ -8435,7 +8418,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let loc = bun_ast::Loc::EMPTY;
         let value = self.new_expr(
             E::Call {
-                target: Expr::init_identifier(hook.signature_cb, loc),
+                target: Expr::init_identifier(signature_cb, loc),
                 ..Default::default()
             },
             loc,
@@ -8478,7 +8461,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn get_react_refresh_hook_signal_init(
         &mut self,
-        ctx: &mut crate::HookContext,
+        ctx: &crate::HookContext,
         function_with_hook_calls: Expr,
     ) -> Expr {
         let loc = bun_ast::Loc::EMPTY;

@@ -1349,8 +1349,6 @@ pub mod bv2_impl {
         }
     }
 
-    use bun_sourcemap as SourceMap;
-
     use crate::AstBuilder::AstBuilder;
     use crate::DeferredBatchTask::DeferredBatchTask;
     use crate::Graph::Graph;
@@ -1360,7 +1358,10 @@ pub mod bv2_impl {
     use crate::ServerComponentParseTask::ServerComponentParseTask;
     use crate::barrel_imports;
 
-    use crate::chunk::{self, Chunk};
+    use crate::chunk::{self, Chunk, ChunkOutput};
+    use crate::linker_context::generate_chunks_in_parallel::{
+        generate_compile_results, post_process_css_chunks,
+    };
     use crate::options::{self, Loader, Target};
     use crate::parse_task::{self, ParseTask};
     use crate::thread_pool::ThreadPool;
@@ -2880,7 +2881,7 @@ pub mod bv2_impl {
                 let dev = self
                     .dev_server
                     .unwrap_or_else(|| panic!("No dev server attached in asynchronous bundle job"));
-                self.finish_from_bake_dev_server(&dev).expect("oom");
+                dev.finish_async_bundle(self).expect("oom");
             }
         }
 
@@ -3029,7 +3030,7 @@ pub mod bv2_impl {
         /// An onResolve callback named the module of an entry point: `answer` holds its path.
         fn enqueue_answered_entry_point(
             &mut self,
-            record: &jsc_api::JSBundler::MiniImportRecord,
+            record: &jsc_api::JSBundler::MiniImportRecord<'a>,
             answer: &_resolver::Result<'a>,
         ) {
             let path = answer.path_pair.primary;
@@ -3553,27 +3554,23 @@ pub mod bv2_impl {
             let source_index = Index::init(u32::try_from(self.graph.ast.len()).expect("int cast"));
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
-            self.graph.input_files.append(crate::Graph::InputFile {
-                source: core::mem::take(source),
-                loader,
-                side_effects: loader.side_effects(),
-                ..Default::default()
-            })?;
-            // `core::mem::take` moved the real `Source` into `graph.input_files`,
-            // leaving `*source` as `Default`. Read path/contents back from the
-            // graph's stored copy (where the data now lives for the rest of the
-            // bundle pass) so the `ParseTask` below sees the actual source bytes.
-            let stored = &self.graph.input_files.items_source()[source_index.get() as usize];
             // `pretty`/`namespace` MUST
             // be preserved here (the SCB `separate_ssr_graph=false` caller passes a
             // source whose path went through `path_with_pretty_initialized`, and
             // `ParseTask::run` builds the `Source` from `task.path` then swaps it
             // back into `input_files`, so dropping `pretty` would surface the
             // absolute path as the dev-server module key).
-            let task_path = stored.path;
-            // SAFETY: `graph.input_files` owns `stored.contents` for the bundle
-            // pass, and the row is not replaced before the task has read it.
-            let contents: &'a [u8] = unsafe { bun_ptr::detach_lifetime(stored.contents()) };
+            let task_path = source.path;
+            let contents: &'a [u8] = match &source.contents {
+                std::borrow::Cow::Borrowed(contents) => contents,
+                std::borrow::Cow::Owned(contents) => self.arena().alloc_slice_copy(contents),
+            };
+            self.graph.input_files.append(crate::Graph::InputFile {
+                source: core::mem::take(source),
+                loader,
+                side_effects: loader.side_effects(),
+                ..Default::default()
+            })?;
             let mut jsx = tsconfig_options.jsx;
             jsx.development = self
                 .transpiler_for_target(known_target)
@@ -3803,7 +3800,7 @@ pub mod bv2_impl {
                 });
             }
 
-            let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
+            let output_files = crate::linker_context_mod::generate_chunks_in_parallel(
                 &mut linker,
                 this.transpiler.log(),
                 &mut chunks,
@@ -3923,7 +3920,7 @@ pub mod bv2_impl {
                 return Ok(Vec::new());
             }
 
-            crate::linker_context_mod::generate_chunks_in_parallel::<false>(
+            crate::linker_context_mod::generate_chunks_in_parallel(
                 &mut linker,
                 this.transpiler.log(),
                 &mut chunks,
@@ -4225,7 +4222,7 @@ pub mod bv2_impl {
                 bun_event_loop::AnyEventLoop::Mini(mini) => {
                     // SAFETY: `task` is the field at that offset; `on_resolve_mini` takes the box back.
                     unsafe {
-                        mini.enqueue_task_concurrent_with_extra_ctx::<jsc_api::JSBundler::Resolve, BundleV2<'static>>(
+                        mini.enqueue_task_concurrent_with_extra_ctx::<jsc_api::JSBundler::Resolve, BundleV2<'_>>(
                             resolve,
                             on_resolve_mini,
                             core::mem::offset_of!(jsc_api::JSBundler::Resolve, task),
@@ -4244,7 +4241,7 @@ pub mod bv2_impl {
         BundleV2::on_load(*load, this);
     }
 
-    fn on_resolve_mini(resolve: *mut jsc_api::JSBundler::Resolve, this: *mut BundleV2<'static>) {
+    fn on_resolve_mini<'a>(resolve: *mut jsc_api::JSBundler::Resolve<'a>, this: *mut BundleV2<'a>) {
         // SAFETY: see `on_load_mini`.
         let (resolve, this) = unsafe { (bun_core::heap::take(resolve), &mut *this) };
         BundleV2::on_resolve(*resolve, this);
@@ -4485,7 +4482,7 @@ pub mod bv2_impl {
         }
 
         #[inline(never)]
-        pub(crate) fn on_resolve(resolve: jsc_api::JSBundler::Resolve, this: &mut BundleV2) {
+        pub(crate) fn on_resolve(resolve: jsc_api::JSBundler::Resolve<'a>, this: &mut Self) {
             bun_removable_features::removable_definition!(Bundler, Self::on_resolve);
             this.graph.plugin_requests -= 1;
             this.answer_taken();
@@ -4788,7 +4785,7 @@ pub mod bv2_impl {
                 return Err(crate::Error::BuildFailed);
             }
 
-            let mut output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
+            let mut output_files = crate::linker_context_mod::generate_chunks_in_parallel(
                 &mut linker,
                 self.transpiler.log(),
                 &mut chunks,
@@ -4945,20 +4942,13 @@ pub mod bv2_impl {
             Ok(ctx)
         }
 
-        // The body has deep DevServer field access (current_bundle.start_data,
-        // css_entry_points, etc.). After tier-6 collapse this fn should be hoisted into
-        // bun_runtime::bake (which can name DevServer concretely) and call back into BundleV2
-        // helpers. Until then the entry-point fields are reached through the vtable.
-        pub(crate) fn finish_from_bake_dev_server(
+        /// The inner result is that of `finalize_bundle`.
+        pub fn finish_from_bake_dev_server(
             &mut self,
             dev_server: &dispatch::DevServerHandle,
-        ) -> Result<(), AllocError> {
-            // SAFETY: DevServer guarantees `current_bundle` is Some during finish.
-            // The pointer is derived from the current bundle's `start_data`;
-            // DevServer holds it exclusively for the duration of finalize, so the `&mut DevServerInput`
-            // here is mut-valid and unaliased until this fn returns.
-            let start = unsafe { &mut *dev_server.current_bundle_start_data() };
-
+            mut start: DevServerInput,
+            had_sent_hmr_event: &mut bool,
+        ) -> Result<Result<(), AllocError>, AllocError> {
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
             self.dynamic_import_entry_points = ArrayHashMap::new();
@@ -5167,7 +5157,6 @@ pub mod bv2_impl {
                     parts_in_chunk_in_order: js_part_ranges.to_vec().into_boxed_slice(),
                     ..Default::default()
                 }),
-                output_source_map: SourceMap::SourceMapPieces::init(),
                 ..Chunk::default()
             });
 
@@ -5183,7 +5172,6 @@ pub mod bv2_impl {
                         content: chunk::Content::Css(chunk::CssChunk {
                             imports_in_chunk_in_order: order,
                         }),
-                        output_source_map: SourceMap::SourceMapPieces::init(),
                         ..Chunk::default()
                     }),
                     Err(too_deep) => css_too_deep.push((*entry_point, too_deep)),
@@ -5198,24 +5186,31 @@ pub mod bv2_impl {
                         source_index.get(),
                     ),
                     content: chunk::Content::Html,
-                    output_source_map: SourceMap::SourceMapPieces::init(),
                     ..Chunk::default()
                 });
             }
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
-            crate::linker_context_mod::generate_chunks_in_parallel::<true>(
-                &mut linker,
-                self.transpiler.log(),
-                &mut chunks,
-            )
-            .map_err(|_| AllocError)?;
+            let trace = bun_core::perf::trace("Bundler.generateChunksInParallel");
+            let first_html_chunk = chunks.len() - html_files.count();
+            let mut outputs: Vec<_> = (0..first_html_chunk)
+                .map(|_| ChunkOutput::default())
+                .collect();
+            let log = self.transpiler.log();
+            let mut compile_results =
+                generate_compile_results(&mut linker, log, &mut chunks, &mut outputs)
+                    .map_err(|_| AllocError)?;
+            let first_html_result = compile_results.len() - html_files.count();
+            let (results, html_compile_results) = compile_results.split_at_mut(first_html_result);
+            ChunkOutput::assign_compile_results(&mut outputs, &chunks, results);
+            post_process_css_chunks(&linker, &chunks, &mut outputs);
+            drop(trace);
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
             // Nothing reads it after printing.
-            chunks[0].renamer = Default::default();
+            outputs[0].renamer = Default::default();
             let linker_graph = linker.into_graph();
 
             // An `@import` chain that is too deep has no chunk. It is reported like an invalid import.
@@ -5235,16 +5230,18 @@ pub mod bv2_impl {
                 let _ = start.css_entry_points.ordered_remove(&entry_point);
             }
 
-            dev_server
-                .finalize_bundle(
-                    self,
-                    DevServerOutput {
-                        chunks,
-                        linker_graph,
-                        css_file_list: core::mem::take(&mut start.css_entry_points),
-                    },
-                )
-                .map_err(|_| AllocError)
+            let finalized = dev_server.finalize_bundle(
+                self,
+                DevServerOutput {
+                    chunks,
+                    chunk_outputs: outputs,
+                    html_compile_results,
+                    linker_graph: &linker_graph,
+                    css_file_list: start.css_entry_points,
+                },
+                had_sent_hmr_event,
+            );
+            Ok(finalized.map_err(|_| AllocError))
         }
 
         pub(crate) fn enqueue_on_resolve_plugin_if_needed(
@@ -6691,10 +6688,7 @@ pub mod bv2_impl {
                 let row = &self.graph.input_files.items_source()[idx];
                 bun_ast::Source {
                     path: row.path,
-                    // SAFETY: the row owns these bytes for the bundle pass and this pass does not replace them.
-                    contents: std::borrow::Cow::Borrowed(unsafe {
-                        bun_ptr::detach_lifetime(row.contents())
-                    }),
+                    contents: row.contents.clone(),
                     index: row.index,
                     ..Default::default()
                 }
@@ -7748,14 +7742,20 @@ pub mod bv2_impl {
     }
 
     /// The lifetime of this structure is tied to the bundler's arena
+    #[derive(Default)]
     pub struct DevServerInput {
         pub(crate) css_entry_points: ArrayHashMap<Index, CssEntryPointMeta>,
     }
 
-    /// The lifetime of this structure is tied to the bundler's arena
-    pub struct DevServerOutput<'a> {
+    /// `'a` is the bundler's arena, and `'r` borrows the compile results and the graph.
+    pub struct DevServerOutput<'r, 'a> {
+        /// `[js] | [css; ..] | [html; ..]`
         pub chunks: Vec<Chunk<'a>>,
-        pub linker_graph: LinkerGraph<'a>,
+        /// One for each JavaScript and CSS chunk.
+        pub chunk_outputs: Vec<ChunkOutput<'r, 'a>>,
+        /// One for each HTML chunk.
+        pub html_compile_results: &'r mut [CompileResult],
+        pub linker_graph: &'r LinkerGraph<'a>,
         pub css_file_list: ArrayHashMap<Index, CssEntryPointMeta>,
     }
 

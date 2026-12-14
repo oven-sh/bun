@@ -285,7 +285,7 @@ pub(crate) fn to_js_from_multipart_data(
             let value = if let Some(filename) = &field.filename {
                 let filename_str = filename.slice(buf);
 
-                let blob = Blob::try_create(value_str, wrap.global, false)
+                let blob = Blob::try_create(value_str, false)
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
 
                 let mut declared = field.content_type.slice(buf).to_ascii_lowercase();

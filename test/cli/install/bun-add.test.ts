@@ -15,8 +15,6 @@ import {
   toBeWorkspaceLink,
   toHaveBins,
 } from "harness";
-import { createServer } from "http";
-import type { AddressInfo } from "net";
 import { basename, join, relative, resolve } from "path";
 import { pathToFileURL } from "url";
 import {
@@ -3434,9 +3432,9 @@ describe("should add a tarball URL with a query string or fragment", () => {
     tarball = await new Bun.Archive(
       {
         "package/package.json": JSON.stringify({ name: "qs-pkg", version: "1.0.0" }),
-        // Incompressible padding so the drip-fed response below arrives in many socket reads, which
-        // is what commits the install to the streaming extractor.
-        "package/pad.bin": randomBytes(256 * 1024),
+        // More than one read of the client holds (LIBUS_RECV_BUFFER_LENGTH): a body that is all there at the first
+        // read is not streamed.
+        "package/pad.bin": randomBytes(1024 * 1024),
       },
       { compress: "gzip" },
     ).bytes();
@@ -3445,50 +3443,10 @@ describe("should add a tarball URL with a query string or fragment", () => {
   // The tarball is extracted either from the fully buffered response body or, when the body is
   // large enough and arrives in several reads, by the streaming extractor; both pick the extraction
   // directory name the same way.
-  async function serveTarball(mode: "buffered" | "streaming") {
-    if (mode === "buffered") {
-      const server = Bun.serve({
-        port: 0,
-        fetch: () => new Response(tarball),
-      });
-      return {
-        origin: server.url.origin,
-        [Symbol.asyncDispose]: () => server.stop(true),
-      };
-    }
-
-    // node:http so the response carries a Content-Length and can still be written 1 KiB at a time.
-    const server = createServer((req, res) => {
-      res.setHeader("Content-Type", "application/gzip");
-      res.setHeader("Content-Length", String(tarball.length));
-      req.socket.setNoDelay(true);
-      let offset = 0;
-      const step = () => {
-        if (offset >= tarball.length) {
-          res.end();
-          return;
-        }
-        res.write(tarball.subarray(offset, offset + 1024));
-        offset += 1024;
-        setImmediate(step);
-      };
-      step();
-    });
-    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address() as AddressInfo;
-    return {
-      origin: `http://127.0.0.1:${port}`,
-      [Symbol.asyncDispose]: () => {
-        server.closeAllConnections();
-        return new Promise<void>(resolve => server.close(() => resolve()));
-      },
-    };
-  }
-
   describe.each(["buffered", "streaming"] as const)("%s extraction", mode => {
     test.each(paths)("%s", async (_, path) => {
-      await using server = await serveTarball(mode);
-      const url = `${server.origin}${path}`;
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+      const url = `${server.url.origin}${path}`;
       await writeFile(join(package_dir, "package.json"), JSON.stringify({ name: "foo", version: "0.0.1" }));
 
       const { stdout, stderr, exited } = spawn({

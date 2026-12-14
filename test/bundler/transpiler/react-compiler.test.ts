@@ -1,3 +1,4 @@
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
 import { readdirSync } from "node:fs";
@@ -4942,6 +4943,95 @@ test("react-compiler memory does not grow with the square of the size of a compo
   expect(pattern - empty).toBeLessThan(small ? 70 : 300);
 });
 
+// Each statement doubles a string that the compiler knows, and each use of the string was printed whole: 30 of them made
+// an output of 4 GB.
+test.concurrent("react-compiler leaves a string that grows long to the engine", async () => {
+  const doubling = (form: string) => Array(16).fill(form).join(" ");
+  using dir = tempDir("react-compiler-long-string", {
+    "app.jsx": `
+      export function Added({ n }) {
+        let s = "ab";
+        ${doubling("s += s;")}
+        return <div title={s} n={n} />;
+      }
+      export function Template({ n }) {
+        let s = "ab";
+        ${doubling("s = `${s}${s}`;")}
+        return <div title={s} n={n} />;
+      }
+      export function Read({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        return <div title={[${Array(6).fill("s").join(", ")}].join("")} n={n} />;
+      }
+      export function Keyed({ n, o }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        return <div title={[${Array(6).fill("o[s]").join(", ")}].join("")} n={n} />;
+      }
+      export function Stored({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        const o = {};
+        ${Array(6).fill("o[s] = n;").join(" ")}
+        return <div title={o} n={n} />;
+      }
+      export function Known({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        if (!s || s.length < 5000) {
+          useNever(n);
+        }
+        return <div title={s} n={n} />;
+      }
+      export function Short({ n }) {
+        let s = "ab";
+        s += s;
+        s = \`\${s}-\${s}\`;
+        return <div title={s} n={n} />;
+      }
+    `,
+    "main.js": `
+      import { Added, Template, Short, Read, Keyed, Stored, Known } from "./out.js";
+      const o = { [Buffer.alloc(5000, "x")]: "key" };
+      console.log(Added({ n: 1 }).title.length, Template({ n: 1 }).title.length, Short({ n: 1 }).title, Read({ n: 1 }).title.length);
+      console.log(Keyed({ n: 1, o }).title, Object.values(Stored({ n: 1 }).title), Known({ n: 1 }).title.length);
+    `,
+    "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const build = await run(
+    "build",
+    "--react-compiler",
+    "--target=browser",
+    "--external=*",
+    "--outfile=out.js",
+    "app.jsx",
+  );
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  const out = await Bun.file(join(String(dir), "out.js")).text();
+  expect(out.length).toBeLessThan(48 * 1024);
+  expect(out).toContain(`"abab-abab"`);
+  expect(out.match(/ _c\(/g)).toHaveLength(7);
+  // The compiler still knows what the string is, so it drops the branch with the conditional hook, which it would refuse.
+  expect(out).not.toContain("useNever");
+  expect(await run("main.js")).toEqual({
+    stdout: "131072 131072 abab-abab 30000\nkeykeykeykeykeykey [ 1 ] 5000\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Each default in a pattern is a join. EnterSSA made a phi at each join for each variable that is read after it, and
 // EliminateRedundantPhi took them out again: 1,000 defaults, half a million phis, 484 MB. Now 150 MB.
 // Not where the empty build takes 330 MB, which is more than either pattern does.
@@ -5075,9 +5165,30 @@ test("react-compiler does not end the process on a try in which nothing but a re
   expect(exitCode).toBe(0);
 });
 
+// The CPU time of a process on Windows is the number of 1/64 s ticks at which it happened to be running.
+function cyclesOnWindows(pid: number) {
+  const { symbols, close } = dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+    QueryProcessCycleTime: { args: ["ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+  });
+  const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+  const handle = symbols.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  return {
+    read() {
+      const cycles = new BigUint64Array(1);
+      expect(symbols.QueryProcessCycleTime(handle, cycles)).not.toBe(0);
+      return Number(cycles[0]);
+    },
+    [Symbol.dispose]() {
+      symbols.CloseHandle(handle);
+      close();
+    },
+  };
+}
+
 test("react-compiler time does not grow with the cube of a chain of functions", async () => {
-  // The CPU time of a process on Windows (GetProcessTimes) is a count of 1/64 s ticks, whatever the resolution of
-  // timers is. In a release build one component of n functions takes a tick or two.
+  // In a release build one component of n functions takes no longer than starting a process on Windows.
   const components = isWindows && !isDebug ? 8 : 1;
   const component = (name: string, n: number) => `
     export function ${name}() {
@@ -5102,11 +5213,12 @@ test("react-compiler time does not grow with the cube of a chain of functions", 
       stdout: "pipe",
       stderr: "pipe",
     });
+    using cycles = isWindows ? cyclesOnWindows(proc.pid) : undefined;
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(stdout).toContain("react/compiler-runtime");
     expect(exitCode).toBe(0);
-    return Number(proc.resourceUsage()!.cpuTime.total);
+    return cycles?.read() ?? Number(proc.resourceUsage()!.cpuTime.total);
   };
 
   // A debug build: 2 to 2.6, and 5.5 without the fix. A release build: 2.9 to 4.2, which is a square's, and 14.5 to 16.6.

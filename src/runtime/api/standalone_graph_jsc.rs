@@ -1,12 +1,11 @@
 //! JSC bridges for `StandaloneModuleGraph.File`. The graph itself stays in
 //! `standalone_graph/` (used by the bundler with no JS in the loop); only the
-//! `Blob` accessor that needs a `&JSGlobalObject` lives here.
+//! accessor that needs `webcore::Blob` lives here.
 
 use core::ptr::NonNull;
 
 use bun_core::{self as bstring, strings};
 use bun_http::MimeType;
-use bun_jsc::JSGlobalObject;
 use bun_ptr::RefPtr;
 
 use crate::webcore::Blob;
@@ -14,7 +13,7 @@ use crate::webcore::blob::store::{Bytes, Data, Store};
 use bun_standalone_graph::File;
 
 /// The process-wide template of an embedded file's `Blob`: store, content
-/// type and a shared `name`. `global_this` is `None`; `file_blob` stamps it per VM.
+/// type and a shared `name`.
 fn template_blob(
     file: &'static File,
 ) -> NonNull<bun_standalone_graph::StandaloneModuleGraph::Blob> {
@@ -50,10 +49,8 @@ fn template_blob(
     })
 }
 
-/// A fresh dupe of the template, owned by `global`'s VM.
-pub(crate) fn file_blob(file: &'static File, global: &JSGlobalObject) -> Blob {
-    // SAFETY: `template_blob` returns a `Blob` that is never freed, and it is only read here.
-    let blob = unsafe { template_blob(file).cast::<Blob>().as_ref() }.dupe();
-    blob.set_global_this(global);
-    blob
+pub(crate) fn file_blob(file: &'static File) -> Blob {
+    // SAFETY: `template_blob` returns a `Blob` that is never freed or written.
+    // `dupe` only increments atomic refcounts.
+    unsafe { template_blob(file).cast::<Blob>().as_ref() }.dupe()
 }

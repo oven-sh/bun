@@ -105,7 +105,7 @@
 [bun_jsc]
 "defaulted_failure:src/jsc/ConsoleObject.rs" = 4
 "reimplemented_helper:src/jsc/ResolveMessage.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 3
+"unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 2
 
 [bun_lint]
 "generic_body_not_generic:src/lint/linter/syntax/typescript_estree.rs" = 1

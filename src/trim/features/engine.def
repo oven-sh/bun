@@ -265,6 +265,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ThreadLocksInternal (^|\s)JSC::ThreadLocksInternal::acquireFrom\(
   cxx-function ChainReliance (^|\s)JSC::AOT::ChainReliance::(add|didRead|takePostedChanges|~ChainReliance)\(
   cxx-function PropertyCacheOfThread (^|\s)JSC::LLInt::PropertyCacheOfThread::(get|has|reconcileWeakReferencesAtGCEnd)\(
+  cxx-function umaskWithThreads (^|\s)Bun::umaskWithThreads\(
   cxx-function RetainedStrings (^|\s)JSC::RetainedStrings::removeDeadOwners\(
   cxx-function SharedAtoms (^|\s)WTF::SharedAtoms::(add|find)[<(]
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$

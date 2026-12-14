@@ -4392,11 +4392,12 @@ describe("-g and a package.json above the global directory", () => {
 
   // Every global location is below `home`, so the ambient BUN_INSTALL* cannot redirect these tests. The registry
   // knows no package: an `add` of one fails after `init` has chosen the project.
-  async function runGlobal(home: string, ...args: string[]) {
+  const runGlobal = (home: string, ...args: string[]) => runIn(home, home, ...args, "-g");
+  async function runIn(home: string, cwd: string, ...args: string[]) {
     await using registry = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
     await using proc = spawn({
-      cmd: [bunExe(), ...args, "-g", `--registry=${registry.url}`],
-      cwd: home,
+      cmd: [bunExe(), ...args, `--registry=${registry.url}`],
+      cwd,
       stdout: "pipe",
       stderr: "pipe",
       env: {
@@ -4571,25 +4572,18 @@ describe("-g and a package.json above the global directory", () => {
 
     const manifest = ".bun/install/global/package.json";
     it.each([
-      ["has no package.json", {}, ["leftover"], "so nothing to remove", 1],
-      ["has an empty package.json", { [manifest]: "" }, ["leftover"], "file is empty", 1],
-      ["has a package.json that is not an object", { [manifest]: "[]" }, ["leftover"], "is not an Object", 1],
-      ["has a package.json of {}", { [manifest]: "{}" }, ["leftover"], "package.json is empty {}", 1],
-      ["has no dependencies", { [manifest]: '{"name":"g"}' }, ["leftover"], "doesn't have dependencies", 0],
-      [
-        "has other dependencies",
-        { [manifest]: JSON.stringify({ dependencies: { other: "file:../../../other" } }) },
-        ["leftover"],
-        "",
-        0,
-      ],
-      ["gets no package name", { [manifest]: '{"name":"g"}' }, [], "no package specified to remove", 0],
+      ["has no package.json", {}, "so nothing to remove", 1],
+      ["has an empty package.json", { [manifest]: "" }, "file is empty", 1],
+      ["has a package.json that is not an object", { [manifest]: "[]" }, "is not an Object", 1],
+      ["has a package.json of {}", { [manifest]: "{}" }, "package.json is empty {}", 1],
+      ["has no dependencies", { [manifest]: '{"name":"g"}' }, "doesn't have dependencies", 0],
+      ["has other dependencies", { [manifest]: '{"dependencies":{"other":"file:../../../other"}}' }, "", 0],
     ] as const)(
       "`bun remove -g` removes them on Windows when the global directory %s",
-      async (_, files, names, message, code) => {
+      async (_, files, message, code) => {
         using home = homeWithBins(files);
 
-        const first = await runGlobal(String(home), "remove", ...names);
+        const first = await runGlobal(String(home), "remove", "leftover");
         expect(first.stderr).toContain(message);
         expect({
           printed: first.stderr.includes(leftoverLine("leftover")),
@@ -4602,28 +4596,70 @@ describe("-g and a package.json above the global directory", () => {
         expect(first.stderr).not.toContain(leftoverLine("unreachable"));
         expect(first.exitCode).toBe(code);
 
-        const second = await runGlobal(String(home), "remove", ...names);
+        const second = await runGlobal(String(home), "remove", "leftover");
         expect(second.stderr).not.toContain("bin with a missing target");
         expect(await readdirSorted(binDirOf(String(home)))).toEqual(kept);
         expect(second.exitCode).toBe(code);
       },
     );
 
+    // U+009B is the one-character spelling of CSI, and a file name can have it.
+    it("`bun remove -g` escapes their names", async () => {
+      using home = homeWithBins();
+      writeBin(String(home), "left\u009b31mover", "..", "node_modules", "leftover", "cli.js");
+
+      const { stderr, exitCode } = await runGlobal(String(home), "remove", "leftover");
+      expect(stderr.includes(leftoverLine("left\\u009b31mover"))).toBe(isWindows);
+      expect(stderr).not.toContain("\u009b");
+      expect(await readdirSorted(binDirOf(String(home)))).toEqual(
+        [...kept, ...(isWindows ? [] : ["left\u009b31mover"])].sort(),
+      );
+      expect(exitCode).toBe(1);
+    });
+
+    const noDependencies = { [manifest]: '{"name":"g"}' };
+    const globalFile = (name: string) => `.bun/install/global/${name}`;
     it.each([
-      ["--dry-run", {}],
-      ["--dry-run", { [manifest]: '{"name":"g"}' }],
-      ["--no-save", {}],
-      ["--no-save", { [manifest]: '{"name":"g"}' }],
-      ["--config=dry-run.toml", {}],
-      ["--config=dry-run.toml", { [manifest]: '{"name":"g"}' }],
-    ])("`bun remove -g %s` keeps them", async (flag, files) => {
+      // A dry run.
+      [["remove", "leftover", "-g", "--dry-run"], {}, "nothing to remove", 1],
+      [["remove", "leftover", "-g", "--dry-run"], noDependencies, "nothing to remove", 0],
+      [["remove", "leftover", "-g", "--no-save"], {}, "nothing to remove", 1],
+      [["remove", "leftover", "-g", "--no-save"], noDependencies, "nothing to remove", 0],
+      [["remove", "leftover", "-g", "--config=dry-run.toml"], {}, "nothing to remove", 1],
+      [["remove", "leftover", "-g", "--config=dry-run.toml"], noDependencies, "nothing to remove", 0],
+      [
+        ["remove", "leftover", "-g"],
+        { [globalFile("bunfig.toml")]: "[install]\ndryRun = true\n" },
+        "nothing to remove",
+        1,
+      ],
+      [["remove", "leftover", "-g"], { [globalFile(".npmrc")]: "dry-run=true\n" }, "nothing to remove", 1],
+      // Only usage is printed.
+      [["remove", "-g"], noDependencies, "no package specified to remove", 0],
+      [["add", "-g"], noDependencies, "no package specified to add", 0],
+      // Not a `remove`.
+      [["update", "-g"], { [manifest]: "" }, "file is empty", 1],
+      // Not global. The project is `home`, which has a package.json.
+      [["remove", "leftover"], {}, "doesn't have dependencies", 0],
+    ] as const)("`bun %p` keeps them", async (args, files, message, code) => {
       using home = homeWithBins({ "dry-run.toml": "[install]\ndryRun = true\n", ...files });
 
-      const { stderr, exitCode } = await runGlobal(String(home), "remove", "leftover", flag);
-      expect(stderr).toContain("nothing to remove");
+      const { stderr, exitCode } = await runIn(String(home), String(home), ...args);
+      expect(stderr).toContain(message);
       expect(stderr).not.toContain("bin with a missing target");
       expect(await readdirSorted(binDirOf(String(home)))).toEqual(all);
-      expect(exitCode).toBe(manifest in files ? 0 : 1);
+      expect(exitCode).toBe(code);
+    });
+
+    it("`bun remove` outside a project keeps them", async () => {
+      using home = homeWithBins();
+      using cwd = tempDir("bun-remove-no-project", {});
+
+      const { stderr, exitCode } = await runIn(String(home), String(cwd), "remove", "leftover");
+      expect(stderr).toContain("No package.json, so nothing to remove");
+      expect(stderr).not.toContain("bin with a missing target");
+      expect(await readdirSorted(binDirOf(String(home)))).toEqual(all);
+      expect(exitCode).toBe(1);
     });
   });
 });

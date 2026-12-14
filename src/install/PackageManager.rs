@@ -2198,6 +2198,7 @@ pub fn init(
     //
     // We will walk up from the cwd, trying to find the nearest package.json file.
     let mut no_project = false;
+    let mut missing_package_json = false;
     let root_package_json_file = 'root_package_json_file: {
         let this_cwd: &[u8];
         let mut created_package_json = false;
@@ -2282,6 +2283,14 @@ pub fn init(
                 // Registry-only commands (`bun pm diff a b`) run fine from any folder: no root file, no workspaces.
                 this_cwd = original_cwd;
                 no_project = true;
+                break 'child None;
+            }
+            // On Windows this command then removes leftover global bins, unless the config that
+            // is loaded below makes it a dry run.
+            if cfg!(windows) && cli.global && subcommand == Subcommand::Remove {
+                this_cwd = original_cwd;
+                no_project = true;
+                missing_package_json = true;
                 break 'child None;
             }
             return Err(crate::Error::MissingPackageJSON);
@@ -2398,6 +2407,9 @@ pub fn init(
             install.ignore_scripts = Some(true);
         }
         ctx.install = Some(Box::new(install));
+    }
+    if missing_package_json {
+        return Err(crate::Error::MissingPackageJSON);
     }
 
     let options = Options {

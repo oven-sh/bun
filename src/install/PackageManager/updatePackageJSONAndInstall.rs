@@ -94,7 +94,7 @@ pub fn update_package_json_and_install_with_manager(
         Output::flush();
         CommandLineArguments::print_help(subcommand);
 
-        exit_remove_noop(manager, ctx, 0);
+        Global::exit(0);
     }
 
     let mut update_requests = UpdateRequestArray::with_capacity(64);
@@ -407,7 +407,8 @@ fn update_package_json_and_install_with_manager_with_updates(
     Ok(())
 }
 
-/// The exits of a `bun remove` that finds nothing to remove.
+/// The exits of a `bun remove` that finds nothing to remove. An exit for a usage error, for a
+/// package.json that can't be read or parsed, or for a failed install removes nothing.
 #[cold]
 fn exit_remove_noop(manager: &PackageManager, ctx: &Command::ContextData, code: u32) -> ! {
     remove_leftover_global_bins(manager, ctx);
@@ -461,7 +462,7 @@ fn remove_leftover_global_bins_in(
     for name in &removed {
         bun_core::pretty_errorln!(
             "<r><red>-<r> {} <d>(bin with a missing target)<r>",
-            BStr::new(name),
+            bun_core::fmt::escape_control_chars(name),
         );
     }
 }
@@ -581,7 +582,8 @@ pub fn update_package_json_and_install_and_cli(
                         }
                         Subcommand::Remove => {
                             print_no_package_json(cli, "remove");
-                            // What clears `Do::WRITE_PACKAGE_JSON` when the options load.
+                            // What clears `Do::WRITE_PACKAGE_JSON` when the options load. On
+                            // Windows, `init` has loaded the whole config before this error.
                             let writes = !cli.dry_run
                                 && !cli.no_save
                                 && ctx.install.as_deref().and_then(|config| config.dry_run)

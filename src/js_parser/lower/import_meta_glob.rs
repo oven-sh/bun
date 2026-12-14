@@ -48,11 +48,14 @@ pub enum ImportMetaGlobMode<'a> {
 
 #[cold]
 fn record(
-    recorded: &mut Vec<ExpandedImportMetaGlob>,
+    mode: &mut ImportMetaGlobMode<'_>,
     loc: Loc,
     only_keys: bool,
     expansion: &Result<Expansion<'_>, Invalid<'_>>,
 ) {
+    let ImportMetaGlobMode::ExpandAndRecord(recorded) = mode else {
+        return;
+    };
     let result = match expansion {
         Ok(expansion) => Ok(ImportMetaGlobFiles {
             only_keys,
@@ -1037,9 +1040,12 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
             Err(invalid) => Err(*invalid),
         };
-        if let ImportMetaGlobMode::ExpandAndRecord(recorded) = &mut self.options.import_meta_glob {
-            record(recorded, loc, only_keys, &expansion);
-        }
+        record(
+            &mut self.options.import_meta_glob,
+            loc,
+            only_keys,
+            &expansion,
+        );
         let expansion = match expansion {
             Ok(expansion) => expansion,
             Err(invalid) => {

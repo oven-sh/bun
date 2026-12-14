@@ -58,6 +58,8 @@ pub struct AddedImport<'a> {
 }
 
 pub trait Observer {
+    /// The parser dropped its tree and parses the file again. Nothing that was reported before this call holds.
+    fn parse_restarted(&mut self);
     fn function_compiled(&mut self, function: &CompiledFunction<'_>);
     /// Called once, after the last function.
     fn imports_added(&mut self, imports: &[AddedImport<'_>]);
@@ -72,6 +74,7 @@ pub(crate) struct Observation<'o> {
 }
 
 thread_local! {
+    // The parser can drop its tree and parse the file again: see `restart_observation`.
     static CURRENT: Cell<Option<NonNull<Observation<'static>>>> = const { Cell::new(None) };
 }
 
@@ -90,6 +93,17 @@ pub fn observe<R>(observer: &mut dyn Observer, parse: impl FnOnce() -> R) -> R {
     };
     let _restore = Restore(CURRENT.replace(Some(NonNull::from(&mut observation).cast())));
     parse()
+}
+
+/// The parser on this thread calls this before it parses its file again, see [`Observer::parse_restarted`].
+pub fn restart_observation() {
+    with_observation(|observation| {
+        if let Some(observation) = observation {
+            observation.origins.clear();
+            observation.import_paths.clear();
+            observation.observer.parse_restarted();
+        }
+    });
 }
 
 /// Clears `CURRENT` while `then` runs, so only one reference to the observation exists at a time.

@@ -154,8 +154,25 @@ impl<'a> ImportRecordList<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct LogPosition {
     msgs_len: usize,
-    errors: u32,
+    pub(crate) errors: u32,
     warnings: u32,
+}
+
+impl LogPosition {
+    pub(crate) fn of(log: &bun_ast::Log) -> LogPosition {
+        LogPosition {
+            msgs_len: log.msgs.len(),
+            errors: log.errors.get(),
+            warnings: log.warnings.get(),
+        }
+    }
+
+    /// Drop what was logged since [`Self::of`].
+    pub(crate) fn restore(self, log: &bun_ast::Log) {
+        log.msgs.truncate(self.msgs_len);
+        log.errors.set(self.errors);
+        log.warnings.set(self.warnings);
+    }
 }
 
 /// See [`P::parser_snapshot`].
@@ -318,6 +335,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     /// Used with unwrap_commonjs_packages
     pub(crate) imports_to_convert_from_require: List<'a, DeferredImportNamespace>,
+    /// `var ns = require("react")` stays a variable that holds the namespace of the import, and `ns` does not become
+    /// that namespace. Set for the second parse of a file, see `Parser::_parse`.
+    pub(crate) keeps_require_locals: bool,
     pub(crate) imports_to_convert_from_dynamic_import: List<'a, DeferredImportNamespace>,
     pub(crate) dynamic_import_aliases: bun_ast::ast_result::DynamicImportAliases,
     /// User-declared locals holding an `import()` / `require()` namespace
@@ -1638,7 +1658,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         .insert(namespace_ref, ImportItemForNamespaceMap::default());
                     self.record_usage(namespace_ref);
 
-                    if state.consumer != Consumer::Declaration {
+                    if state.consumer != Consumer::Declaration || self.keeps_require_locals {
                         return self.new_expr(
                             E::Identifier {
                                 ref_: namespace_ref,
@@ -2048,6 +2068,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if TYPESCRIPT {
             self.ts_use_counts[ref_.inner_index() as usize] += 1;
         }
+    }
+
+    /// Whether a local that `visit_decls` made the namespace of a `require()` has to be a variable of the file:
+    /// the file assigns to it or declares it again after this declaration, or a `with` or a direct `eval` finds it
+    /// by its name, to read it or to write it. The test of the local of an `import()` in `_parse` has the same
+    /// terms. `scope_contains_direct_eval` is filled only in a bundle, and only a bundle has such a local.
+    pub(crate) fn must_keep_require_locals(&self) -> bool {
+        self.imports_to_convert_from_require.iter().any(|import| {
+            let Some(scope) = import.scope else {
+                return false;
+            };
+            // `record_assignment` marks the root of a link chain, and a symbol with a link is not the root: the
+            // variable has a later declaration.
+            let symbol = &self.symbols[import.namespace.ref_.inner_index() as usize];
+            symbol.has_been_assigned_to()
+                || symbol.has_link()
+                || symbol.must_not_be_renamed()
+                || self.scope_contains_direct_eval.get(scope as usize) == Some(&true)
+        })
     }
 
     /// Marks the root of the link chain, the symbol `symbol::Map::follow`
@@ -7951,20 +7990,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn log_position(&self) -> LogPosition {
-        let log = self.log();
-        LogPosition {
-            msgs_len: log.msgs.len(),
-            errors: log.errors.get(),
-            warnings: log.warnings.get(),
-        }
+        LogPosition::of(self.log())
     }
 
     /// Drop what was logged since [`Self::log_position`].
     pub(crate) fn restore_log(&self, position: LogPosition) {
-        let log = self.log();
-        log.msgs.truncate(position.msgs_len);
-        log.errors.set(position.errors);
-        log.warnings.set(position.warnings);
+        position.restore(self.log());
     }
 
     /// Undo every parse-pass mutation made since [`Self::parser_snapshot`].
@@ -9348,6 +9379,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             declared_symbols: Default::default(),
             runtime_imports: RuntimeImports::default(),
             imports_to_convert_from_require: BumpVec::new_in(arena),
+            keeps_require_locals: false,
             imports_to_convert_from_dynamic_import: BumpVec::new_in(arena),
             dynamic_import_aliases: Default::default(),
             dynamic_import_namespace_locals: Default::default(),

@@ -59,7 +59,8 @@ pub fn leave_import_meta_globs_as_written<R>(parse: impl FnOnce() -> R) -> R {
     parse()
 }
 
-/// Appends every call that a parser on this thread expands to `expanded` until `parse` returns.
+/// Appends every call that a parser on this thread expands to `expanded` until `parse` returns. A parser that parses
+/// its file a second time (`Parser::_parse`) appends each call of the file twice, with the same result.
 pub fn record_import_meta_globs<R>(
     expanded: &mut Vec<ExpandedImportMetaGlob>,
     parse: impl FnOnce() -> R,

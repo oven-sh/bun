@@ -1,10 +1,28 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
 import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import { itBundled, type BundlerTestBundleAPI } from "./expectBundled";
 
 const fakeReactNodeModules = {
   "/node_modules/react/index.js": /* js */ `
     module.exports = { react: "react" }
+  `,
+  "/node_modules/react/package.json": /* json */ `
+    {
+      "name": "react",
+      "version": "2.0.0",
+      "main": "index.js"
+    }
+  `,
+};
+
+// An unwrapped package whose file becomes an ES module: it assigns `exports.x`, not
+// `module.exports`. `unused` shows whether the package is tree-shaken.
+const convertedReactNodeModules = {
+  "/node_modules/react/index.js": /* js */ `
+    exports.react = "react";
+    exports.unused = "REMOVE";
   `,
   "/node_modules/react/package.json": /* json */ `
     {
@@ -364,6 +382,497 @@ describe("bundler", () => {
     },
     run: {
       stdout: "react\nreact\nreact\nreact\nundefined\nreact\nreact\nreact\nreact\nreact\nreact\n1 react\nreact\nreact",
+    },
+  });
+  // `var r = require("react")` becomes `import * as r from "react"`, so `r` is the
+  // namespace of the import. A file that gives `r` another value keeps `r` a variable
+  // that holds the namespace. Each file here does that in one way, and `stdout` is what
+  // the file prints when it is not bundled.
+  // Not fixed, as before: a `var` of the same name that is declared in a block or in the head of a loop, and a
+  // second `var` before the one that holds the require().
+  const reboundRequireLocals: Record<string, { source: string; stdout: string }> = {
+    assignLet: {
+      source: `let r = require("react"); console.log(r.react); r = { react: "let" }; console.log(r.react);`,
+      stdout: "react\nlet",
+    },
+    assignVar: {
+      source: `var r = require("react"); r = { react: "var" }; console.log(r.react);`,
+      stdout: "var",
+    },
+    assignBeforeDeclaration: {
+      source: `r = { react: "before" }; console.log(r.react); var r = require("react"); console.log(r.react);`,
+      stdout: "before\nreact",
+    },
+    assignInEarlierFunction: {
+      source: `function set() { r = { react: "function" }; } let r = require("react"); set(); console.log(r.react);`,
+      stdout: "function",
+    },
+    assignInLaterClosure: {
+      source: `let r = require("react"); const read = () => r.react; console.log(read()); const set = () => { r = { react: "closure" }; }; set(); console.log(read());`,
+      stdout: "react\nclosure",
+    },
+    declaredInFunction: {
+      source: `function f() { let r = require("react"); const before = r.react; r = { react: "inner" }; return before + " " + r.react; } console.log(f());`,
+      stdout: "react inner",
+    },
+    declaredInBlock: {
+      source: `if (true) { var r = require("react"); } r = { react: "block" }; console.log(r.react);`,
+      stdout: "block",
+    },
+    compoundAssign: {
+      source: `let r = require("react"); r += ""; console.log(typeof r, r.react);`,
+      stdout: "string undefined",
+    },
+    logicalAssign: {
+      source: `let r = require("react"); r &&= { react: "logical" }; console.log(r.react);`,
+      stdout: "logical",
+    },
+    update: {
+      source: `let r = require("react"); r++; console.log(typeof r, r.react);`,
+      stdout: "number undefined",
+    },
+    arrayPattern: {
+      source: `let r = require("react"); [r] = [{ react: "array" }]; console.log(r.react);`,
+      stdout: "array",
+    },
+    objectPattern: {
+      source: `let r = require("react"); ({ r } = { r: { react: "object" } }); console.log(r.react);`,
+      stdout: "object",
+    },
+    forOf: {
+      source: `let r = require("react"); for (r of [{ react: "for-of" }]) {} console.log(r.react);`,
+      stdout: "for-of",
+    },
+    forIn: {
+      source: `let r = require("react"); for (r in { key: 1 }) {} console.log(r, r.react);`,
+      stdout: "key undefined",
+    },
+    redeclared: {
+      source: `var r = require("react"); console.log(r.react); var r = { react: "redeclared" }; console.log(r.react);`,
+      stdout: "react\nredeclared",
+    },
+    evalInModuleScope: {
+      source: `var r = require("react"); eval('r = { react: "eval" }'); console.log(r.react);`,
+      stdout: "eval",
+    },
+    evalInFunction: {
+      source: `function f() { var r = require("react"); eval('r = { react: "inner eval" }'); return r.react; } console.log(f());`,
+      stdout: "inner eval",
+    },
+    // Without the assignment, the write to a property of the namespace is a build error.
+    propertyWriteAfterAssign: {
+      source: `let r = require("react"); r = Object.assign({}, r); r.extra = "extra"; console.log(r.react, r.extra);`,
+      stdout: "react extra",
+    },
+    valueEscapes: {
+      source: `let r = require("react"); exports.r = r; r = null; console.log(exports.r.react, r);`,
+      stdout: "react null",
+    },
+    // The eval is not in the block of the `var`, it is in the scope that the `var` is hoisted to.
+    evalAfterVarInBlock: {
+      source: `if (true) { var r = require("react"); } eval('r = { react: "block eval" }'); console.log(r.react);`,
+      stdout: "block eval",
+    },
+    // A pattern in a file that is parsed twice reads the namespace too.
+    patternBesideRebound: {
+      source: `let r = require("react"); r = { react: "rebound" }; const { react } = require("react"); console.log(r.react, react);`,
+      stdout: "rebound react",
+    },
+    "typescript.ts": {
+      source: `let r: { react: string } = require("react"); const before: string = r.react; r = { react: "typescript" } as typeof r; console.log(before, r.react);`,
+      stdout: "react typescript",
+    },
+  };
+  const fileOfRebound = (name: string) => (name.includes(".") ? name : name + ".js");
+  itBundled("cjs2esm/UnwrappedModuleRequireRebound", {
+    files: {
+      "/entry.js": Object.keys(reboundRequireLocals)
+        .map(name => `require("./${fileOfRebound(name)}");`)
+        .join("\n"),
+      ...Object.fromEntries(
+        Object.entries(reboundRequireLocals).map(([name, { source }]) => [`/${fileOfRebound(name)}`, source]),
+      ),
+      ...convertedReactNodeModules,
+    },
+    onAfterBundle(api) {
+      // Some of the files print the right lines when `r` is the namespace too.
+      const kept = api.readFile("/out.js").match(/\br\d* = exports_react;/g);
+      expect(kept).toHaveLength(Object.keys(reboundRequireLocals).length);
+    },
+    run: {
+      stdout: Object.values(reboundRequireLocals)
+        .map(({ stdout }) => stdout)
+        .join("\n"),
+    },
+  });
+  // No write: the `with` has to find a variable with the name `r` when `o` has none.
+  itBundled("cjs2esm/UnwrappedModuleRequireReadThroughWith", {
+    files: {
+      "/entry.js": /* js */ `
+        var r = require("react");
+        var o = { r: { react: "shadow" } };
+        with (o) {
+          console.log(r.react);
+        }
+        with ({}) {
+          console.log(r.react);
+        }
+      `,
+      ...convertedReactNodeModules,
+    },
+    run: {
+      stdout: "shadow\nreact",
+    },
+  });
+  // https://github.com/oven-sh/bun/issues/50698: the namespace is an import binding of the
+  // chunk, and an assignment to it throws when the chunk loads.
+  for (const minify of [false, true]) {
+    itBundled("cjs2esm/UnwrappedModuleRequireReboundSplitting" + (minify ? "Minified" : ""), {
+      files: {
+        "/entry.js": /* js */ `
+        import { version as v } from "react";
+        const { run } = await import("./page.js");
+        console.log(v, run());
+      `,
+        "/page.js": /* js */ `
+        import { version } from "user";
+        export const run = () => version();
+      `,
+        "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+        "/node_modules/react/index.js": /* js */ `
+        "use strict";
+        if (process.env.NODE_ENV === "production") {
+          module.exports = require("./prod.js");
+        } else {
+          module.exports = require("./dev.js");
+        }
+      `,
+        "/node_modules/react/prod.js": /* js */ `
+        "use strict";
+        var version = "19.0.0";
+        exports.version = version;
+      `,
+        "/node_modules/react/dev.js": /* js */ `
+        "use strict";
+        var version = "FAILED";
+        exports.version = version;
+      `,
+        "/node_modules/user/package.json": /* json */ `
+        { "name": "user", "version": "1.0.0", "main": "index.cjs" }
+      `,
+        // What the CommonJS build of react-redux 9 does.
+        "/node_modules/user/index.cjs": /* js */ `
+        let l = require("react");
+        l = Object.assign({}, l);
+        exports.version = () => l.version;
+      `,
+      },
+      outdir: "/out",
+      splitting: true,
+      minifySyntax: true,
+      minifyIdentifiers: minify,
+      minifyWhitespace: minify,
+      target: "node",
+      env: {
+        NODE_ENV: "production",
+      },
+      run: {
+        file: "/out/entry.js",
+        stdout: "19.0.0 19.0.0",
+      },
+    });
+  }
+  // Every require() in a file of an unwrapped package becomes an import, not only a
+  // require() of an unwrapped package.
+  itBundled("cjs2esm/UnwrappedModuleRequireReboundInsideUnwrappedPackage", {
+    files: {
+      "/entry.js": /* js */ `
+        import { render } from "react-dom";
+        console.log(render());
+      `,
+      "/node_modules/react-dom/index.js": /* js */ `
+        var impl = require("./impl");
+        impl = Object.assign({ extra: "extra" }, impl);
+        exports.render = function render() { return impl.render() + " " + impl.extra; };
+      `,
+      "/node_modules/react-dom/impl.js": /* js */ `
+        exports.render = function render() { return "rendered"; };
+      `,
+    },
+    run: {
+      stdout: "rendered extra",
+    },
+  });
+  // What the CommonJS output of rolldown does. The namespace is the binding of an
+  // `import * as` statement, and an assignment to it throws.
+  itBundled("cjs2esm/UnwrappedModuleRequireReboundExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        let react = require("react");
+        react = Object.assign({ extra: "extra" }, react);
+        const { unused } = require("react");
+        console.log(react.react, react.extra, unused);
+      `,
+    },
+    external: ["react"],
+    target: "bun",
+    runtimeFiles: convertedReactNodeModules,
+    run: {
+      stdout: "react extra REMOVE",
+    },
+  });
+  // The package keeps its CommonJS wrapper, because it assigns `module.exports`.
+  itBundled("cjs2esm/UnwrappedModuleRequireReboundOfWrappedPackage", {
+    files: {
+      "/entry.js": /* js */ `
+        let react = require("react");
+        react = Object.assign({ extra: "extra" }, react);
+        const { react: named } = require("react");
+        console.log(react.react, react.extra, named);
+      `,
+      ...fakeReactNodeModules,
+    },
+    run: {
+      stdout: "react extra react",
+    },
+  });
+  itBundled("cjs2esm/UnwrappedModuleRequireReboundExported", {
+    files: {
+      "/entry.js": /* js */ `
+        import { r, set } from "./lib.js";
+        console.log(r.react);
+        set();
+        console.log(r.react);
+      `,
+      "/lib.js": /* js */ `
+        export let r = require("react");
+        export function set() { r = { react: "exported" }; }
+      `,
+      ...convertedReactNodeModules,
+    },
+    run: {
+      stdout: "react\nexported",
+    },
+  });
+  // The file is parsed twice, and what the first parse logged is dropped.
+  itBundled("cjs2esm/UnwrappedModuleRequireReboundWarnsOnce", {
+    files: {
+      "/entry.js": /* js */ `
+        let r = require("react");
+        r = { react: "rebound" };
+        class A {
+          get #x() { return r.react; }
+          static write(a) {
+            try {
+              a.#x = 1;
+            } catch {
+              return "threw";
+            }
+          }
+        }
+        console.log(r.react, A.write(new A()));
+      `,
+      ...convertedReactNodeModules,
+    },
+    bundleWarnings: {
+      "/entry.js": [`Writing to getter-only property "#x" will throw`],
+    },
+    run: {
+      stdout: "rebound threw",
+    },
+  });
+  // `@jsxRuntime` changes the options of the parser after the parse pass read them, and the
+  // second parse starts from the options of the first: the file has the warning that it
+  // has when it is parsed once.
+  itBundled("cjs2esm/UnwrappedModuleRequireReboundKeepsOptions", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        /** @jsxRuntime classic */
+        let React = require("react");
+        React = Object.assign({}, React);
+        const props = { id: "a" };
+        console.log(JSON.stringify(<div {...props} key="k" />));
+      `,
+      "/node_modules/react/index.js": /* js */ `
+        exports.createElement = (type, props) => ({ type, props });
+      `,
+      "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+    },
+    bundleWarnings: {
+      "/entry.jsx": [`"key" prop after a {...spread} is deprecated in JSX. Falling back to classic runtime.`],
+    },
+    run: {
+      stdout: '{"type":"div","props":{"id":"a","key":"k"}}',
+    },
+  });
+  // A debug build with BUN_DEBUG_TEST_PARSE_TWICE drops the first tree of every file and
+  // parses the file again. Nothing of the first parse is left: the output and the messages
+  // are what one parse gives. (A macro is the exception: it runs for each parse.)
+  test.skipIf(!isDebug)("cjs2esm/ParsedTwiceIsParsedOnce", async () => {
+    using dir = tempDir("cjs2esm-parsed-twice", {
+      "entry.tsx": /* tsx */ `
+        /** @jsxRuntime classic */
+        import * as React from "react";
+        import { kept } from "./kept.cjs";
+        enum Kind { A, B }
+        class A {
+          get #x() { return 1; }
+          write() { this.#x = 2; }
+        }
+        const pages = import.meta.glob("./pages/*.ts", { eager: true });
+        const props = { id: "a" };
+        console.log(<div {...props} key="k" />, kept, Kind.B, Object.keys(pages), typeof A);
+      `,
+      "kept.cjs": `var r = require("react"); exports.kept = r.version; const { createElement } = require("react");`,
+      "pages/a.ts": `export default "a";`,
+      "node_modules/react/index.js": `exports.createElement = (type, props) => ({ type, props }); exports.version = "19.0.0";`,
+      "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0", "main": "index.js" }`,
+    });
+    const build = async (outdir: string, env: Record<string, string>) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "./entry.tsx", "--target=bun", "--outdir", outdir],
+        env: { ...bunEnv, ...env },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const code = exitCode === 0 ? await Bun.file(join(String(dir), outdir, "entry.js")).text() : "";
+      return { stdout: stdout.replace(/\d+(\.\d+)?m?s\b/g, "<time>"), stderr, exitCode, code };
+    };
+    const once = await build("once", {});
+    expect(once.stderr).toContain("Writing to getter-only property");
+    expect(once.code).toContain("19.0.0");
+    expect(await build("twice", { BUN_DEBUG_TEST_PARSE_TWICE: "1" })).toEqual({
+      ...once,
+      stdout: once.stdout.replaceAll("once", "twice"),
+    });
+  });
+  // A direct eval in another function does not reach the local of this function.
+  itBundled("cjs2esm/UnwrappedModuleRequireNotReboundBesideEval", {
+    files: {
+      "/entry.js": /* js */ `
+        function read() {
+          var r = require("react");
+          return r.react;
+        }
+        function evaluate(code) {
+          return eval(code);
+        }
+        console.log(read(), evaluate("1 + 1"));
+      `,
+      ...convertedReactNodeModules,
+    },
+    dce: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("exports_react");
+    },
+    run: {
+      stdout: "react 2",
+    },
+  });
+  // What only TypeScript has does not rebind the local: a type of the same name, an enum and
+  // a namespace beside it, and an arrow function that the parser finds by a second try.
+  itBundled("cjs2esm/UnwrappedModuleRequireNotReboundTypeScript", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { React } from "./types";
+        import type { Other } from "./types";
+        const React = require("react");
+        const Other = require("react");
+        enum Kind { A, B }
+        namespace Space {
+          export const value = "space";
+        }
+        const typed: React = { react: "typed" };
+        const other: Other = { react: "other" };
+        const pick = (a: boolean, b: string) => a ? (b) : (c: string): string => c;
+        console.log(React.react, Other.react, typed.react, other.react, Kind.B, Space.value, pick(true, "picked"));
+      `,
+      "/types.ts": /* ts */ `
+        export interface React { react: string }
+        export interface Other { react: string }
+      `,
+      ...convertedReactNodeModules,
+    },
+    dce: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("exports_react");
+    },
+    run: {
+      stdout: "react react typed other 1 space picked",
+    },
+  });
+  // A local that no code rebinds is still the namespace itself, so the package is still
+  // tree-shaken: `unused` is not in the output. An assignment to another variable of the
+  // same name does not count.
+  itBundled("cjs2esm/UnwrappedModuleRequireNotReboundIsTreeShaken", {
+    files: {
+      "/entry.js": /* js */ `
+        var top = require("react");
+        console.log(top.react);
+
+        function inFunction() {
+          let local = require("react");
+          return local.react;
+        }
+        console.log(inFunction());
+
+        const fixed = require("react");
+        console.log(fixed.react);
+
+        function parameter(top) {
+          top = { react: "parameter" };
+          return top.react;
+        }
+        console.log(parameter(0));
+
+        function hoisted() {
+          for (var top = 0; top < 2;) {
+            top++;
+          }
+          for (var top = 2; top < 4;) {
+            top++;
+          }
+          top = top * 10;
+          return top;
+        }
+        console.log(hoisted());
+
+        function redeclared(top) {
+          var top = "again";
+          return top;
+        }
+        console.log(redeclared(0));
+
+        {
+          let top = "block";
+          top += "!";
+          console.log(top);
+        }
+
+        console.log(((top = "arrow") => top)());
+
+        function unrelated() {
+          let fixed = 1;
+          fixed = 2;
+          return fixed;
+        }
+        console.log(unrelated());
+      `,
+      ...convertedReactNodeModules,
+    },
+    dce: true,
+    treeShaking: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("exports_react");
+    },
+    run: {
+      stdout: ["react", "react", "react", "parameter", "40", "again", "block!", "arrow", "2"].join("\n"),
     },
   });
   // A require() of an unwrapped package that initializes a destructuring

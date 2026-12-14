@@ -34,6 +34,7 @@ pub use compile_result::{CompileDiagnostic, CompileOutput};
 pub use lint::{Categories, Linted, lint_function};
 pub use observer::{
     AddedImport, CompiledFunction, ObservedSymbol, Observer, SymbolOrigin, observe,
+    restart_observation,
 };
 pub use options::ReactCompilerOptions;
 pub use program::{

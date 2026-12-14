@@ -474,10 +474,10 @@ pub(crate) const LOC_MODULE_SCOPE: bun_ast::Loc = bun_ast::Loc { start: -100 };
 pub struct DeferredImportNamespace {
     pub(crate) namespace: LocRef,
     pub(crate) import_record_id: u32,
-    /// `visit_span[0]` of the scope the namespace binding lives in. Used by
-    /// `imports_to_convert_from_dynamic_import` to bail when a direct
-    /// `eval()` can observe the binding by name. Unused by
-    /// `imports_to_convert_from_require`.
+    /// `visit_span[0]` of the scope the namespace binding lives in, so that
+    /// a direct `eval()` that can reach the binding by name is seen. In
+    /// `imports_to_convert_from_require` only a namespace that is a local
+    /// of the file (`var ns = require("react")`) has one.
     pub(crate) scope: Option<u32>,
 }
 

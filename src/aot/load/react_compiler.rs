@@ -246,6 +246,11 @@ impl CompilerOutput<'_, '_> {
 }
 
 impl Observer for CompilerOutput<'_, '_> {
+    fn parse_restarted(&mut self) {
+        self.writer = None;
+        self.failure = None;
+    }
+
     fn function_compiled(&mut self, compiled: &CompiledFunction<'_>) {
         if self.failure.is_some() {
             return;

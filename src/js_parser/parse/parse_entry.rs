@@ -15,7 +15,7 @@ use bun_ast::import_record::{Flags as ImportRecordFlags, ImportRecord};
 use crate::defines::Define;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::MockHoistOrder;
-use crate::p::P;
+use crate::p::{LogPosition, P};
 use crate::parser::{
     Jest, ParseStatementOptions, RuntimeFeatures, RuntimeImports, ScanPassResult, StatementScope,
     WrapMode,
@@ -116,8 +116,8 @@ pub struct Parser<'a, 'log> {
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) define: &'a Define,
     pub(crate) bump: &'a Arena,
-    /// `log.errors` before the priming `lexer.next()` in `init`.
-    pub(crate) orig_error_count: u32,
+    /// `log` before the priming `lexer.next()` in `init`.
+    pub(crate) log_at_init: LogPosition,
 }
 
 /// The AST borrows `'a` and may outlive `'log`.
@@ -353,6 +353,8 @@ impl Options<'_, '_> {
 }
 
 /// Implemented by `bun_bundler::transpiler::ParserHost`, which this crate cannot name.
+///
+/// The parser can parse a file twice (`Parser::_parse`), and then it makes each call of the file twice.
 pub trait Host {
     /// The strings of the result are in `arena`.
     fn call_macro(
@@ -409,7 +411,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         bump: &'a Arena,
     ) -> Result<Parser<'a, 'log>, Error> {
         source.check_parseable_len(log, "File")?;
-        let orig_error_count = log.errors.get();
+        let log_at_init = LogPosition::of(log);
         let mut lexer = js_lexer::Lexer::init_without_reading(log, source, bump);
         // Must be set before the priming `next()` so leading comments are seen.
         lexer.track_comments = options.features.minify_identifiers;
@@ -423,7 +425,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             lexer,
             define,
             source,
-            orig_error_count,
+            log_at_init,
         })
     }
 }
@@ -482,7 +484,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         if p.lexer.token == js_lexer::T::THashbang {
             p.lexer.next()?;
         }
-        if p.log().errors.get() > self.orig_error_count {
+        if p.log().errors.get() > self.log_at_init.errors {
             return Err(crate::Error::SyntaxError);
         }
         let mut opts = ParseStatementOptions {
@@ -492,7 +494,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         };
         let stmts = p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
         // What the parser only logs is still an error: the statements are its best guess.
-        if p.log().errors.get() > self.orig_error_count {
+        if p.log().errors.get() > self.log_at_init.errors {
             return Err(crate::Error::SyntaxError);
         }
         Ok(f(&ParsedOnly {
@@ -870,12 +872,75 @@ fn lower_one_date_time_literal<'a>(
     Ok(())
 }
 
+/// What [`Parser::parse_once`] made of the file.
+enum ParsedOnce<'a, 'log> {
+    Done(crate::Result<'a>),
+    Dropped(Box<DroppedParse<'a, 'log>>),
+}
+
+/// The tree of a parse is dropped. These are what the parser was given, to parse the file again.
+struct DroppedParse<'a, 'log> {
+    options: Options<'a, 'log>,
+    host: Option<&'log mut dyn Host>,
+    /// The tree had a local as the namespace of a `require()`, and that local has to be a variable.
+    keeps_require_locals: bool,
+}
+
 impl<'a, 'log> Parser<'a, 'log> {
+    /// For ESM output, `var ns = require("react")` becomes `import * as ns from "react"`. The visit pass decides
+    /// that at the declaration, where it does not know yet whether the file writes to `ns` later. A file that does
+    /// is parsed a second time, and then each such local stays a variable.
+    ///
+    /// So nothing that a parse tells the world may outlive its tree. What does is taken back here: the log, and
+    /// what the observer of the React Compiler was told. A macro runs again, and `record_import_meta_globs` gets
+    /// each call again.
     fn _parse<const TS: bool>(
         self,
         host: Option<&'log mut dyn Host>,
-        cache: Option<&mut dyn TranspilerCache>,
+        mut cache: Option<&mut dyn TranspilerCache>,
     ) -> Result<crate::Result<'a>, Error> {
+        let (log, source, define, bump) = (self.lexer.log, self.source, self.define, self.bump);
+        let log_at_init = self.log_at_init;
+        let first = self.parse_once::<TS>(
+            host,
+            cache
+                .as_mut()
+                .map(|cache| &mut **cache as &mut dyn TranspilerCache),
+            None,
+        )?;
+        let DroppedParse {
+            options,
+            host,
+            keeps_require_locals,
+        } = match first {
+            ParsedOnce::Done(result) => return Ok(result),
+            ParsedOnce::Dropped(dropped) => *dropped,
+        };
+        log_at_init.restore(log);
+        if options.features.react_compiler.is_enabled() {
+            bun_react_compiler::restart_observation();
+        }
+        let second = Parser::init(options, log, source, define, bump)?;
+        match second.parse_once::<TS>(host, cache, Some(keeps_require_locals))? {
+            ParsedOnce::Done(result) => Ok(result),
+            ParsedOnce::Dropped(_) => unreachable!("only a first parse is dropped"),
+        }
+    }
+
+    /// A debug build with `BUN_DEBUG_TEST_PARSE_TWICE` drops the first tree of every file, so that a test sees
+    /// what a dropped parse leaves behind.
+    #[inline]
+    fn drops_every_first_parse() -> bool {
+        cfg!(debug_assertions) && bun_core::env_var::BUN_DEBUG_TEST_PARSE_TWICE.get() == Some(true)
+    }
+
+    /// `second_parse_keeps_require_locals` is `None` in the first parse of the file.
+    fn parse_once<const TS: bool>(
+        self,
+        host: Option<&'log mut dyn Host>,
+        cache: Option<&mut dyn TranspilerCache>,
+        second_parse_keeps_require_locals: Option<bool>,
+    ) -> Result<ParsedOnce<'a, 'log>, Error> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Parse(self.source.path.text));
 
         let Parser {
@@ -884,11 +949,14 @@ impl<'a, 'log> Parser<'a, 'log> {
             source,
             define,
             bump,
-            orig_error_count,
+            log_at_init,
         } = self;
+        let orig_error_count = log_at_init.errors;
 
-        let p = &mut P::<TS>::init(bump, source, define, lexer, options);
+        let mut parser = P::<TS>::init(bump, source, define, lexer, options);
+        let p = &mut parser;
         p.host = host;
+        p.keeps_require_locals = second_parse_keeps_require_locals == Some(true);
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);
@@ -919,7 +987,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         // Detect a leading "// @bun" pragma
         if p.options.features.dont_bundle_twice {
             if let Some(pragma) = Self::has_bun_pragma(&source.contents, !hashbang.is_empty()) {
-                return Ok(crate::Result::AlreadyBundled(pragma));
+                return Ok(ParsedOnce::Done(crate::Result::AlreadyBundled(pragma)));
             }
         }
 
@@ -945,7 +1013,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     &p.options,
                     p.options.jsx.parse && (!is_node_module || is_jsx_file),
                 ) {
-                    CacheLookup::Hit => return Ok(crate::Result::Cached),
+                    CacheLookup::Hit => return Ok(ParsedOnce::Done(crate::Result::Cached)),
                     CacheLookup::Miss(parsed) => parsed_for_cache = Some(parsed),
                     CacheLookup::Skipped => {}
                 }
@@ -1006,6 +1074,11 @@ impl<'a, 'log> Parser<'a, 'log> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
+        // A pragma comment of the file changes `options.jsx`, and a second parse starts from what the caller gave.
+        let jsx_as_given = (second_parse_keeps_require_locals.is_none()
+            && (p.should_unwrap_commonjs_to_esm() || Self::drops_every_first_parse())
+            && p.lexer.jsx_pragma.is_set())
+        .then(|| p.options.jsx.clone());
         p.prepare_for_visit_pass()?;
 
         if p.options.features.react_compiler.is_enabled() {
@@ -1249,6 +1322,22 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         debug_assert!(p.has_visited_child_scopes());
         visit_tracer.end();
+
+        // Before the halt: one of the errors can be `Cannot assign to import`, for a property of such a local.
+        if second_parse_keeps_require_locals.is_none() {
+            let keeps_require_locals = p.must_keep_require_locals();
+            if keeps_require_locals || Self::drops_every_first_parse() {
+                let mut options = parser.options;
+                if let Some(jsx) = jsx_as_given {
+                    options.jsx = jsx;
+                }
+                return Ok(ParsedOnce::Dropped(Box::new(DroppedParse {
+                    options,
+                    host: parser.host,
+                    keeps_require_locals,
+                })));
+            }
+        }
 
         // If there were errors while visiting, also halt here
         if p.log().errors.get() > orig_error_count {
@@ -1740,13 +1829,14 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     && !p.options.is_entry_point
                                 {
                                     part.symbol_uses = Default::default();
-                                    return Ok(crate::Result::Ast(Box::new(js_ast::Ast {
+                                    let ast = js_ast::Ast {
                                         import_records: p.import_records.move_to_baby_list(p.arena),
                                         redirect_import_record_index: Some(id),
                                         named_imports: core::mem::take(&mut p.named_imports),
                                         named_exports: core::mem::take(&mut p.named_exports),
                                         ..js_ast::Ast::empty_in(p.arena)
-                                    })));
+                                    };
+                                    return Ok(ParsedOnce::Done(crate::Result::Ast(Box::new(ast))));
                                 }
                             }
                         }
@@ -2652,7 +2742,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             return Err(crate::Error::SyntaxError);
         }
 
-        Ok(crate::Result::Ast(ast))
+        Ok(ParsedOnce::Done(crate::Result::Ast(ast)))
     }
 
     // associated fn (was `&self` reading `self.lexer.source.contents`)

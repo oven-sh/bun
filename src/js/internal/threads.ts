@@ -221,7 +221,8 @@ function iterateHere<T>(iterable: AsyncIterable<T> | Iterable<T>): AsyncIterable
     (async function* () {
       yield* iterable;
     })();
-  const steps = { next: () => here(iterator.next()), return: iterator.return && (() => here(iterator.return!())) };
+  const { next } = iterator;
+  const steps = { next: () => here(next.$call(iterator)), return: iterator.return && (() => here(iterator.return!())) };
   return { [Symbol.asyncIterator]: () => steps };
 }
 

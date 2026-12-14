@@ -331,6 +331,21 @@ const rows = {
     for (const call of [() => shared.pull(), () => shared.cancel(), consumer.next, consumer.return, consumer.throw])
       await assert.rejects(new Thread(call).asyncJoin(), refused);
   },
+  async "iter.Broadcast: refuses a consumer that has moved"(elsewhere) {
+    const { broadcast } = iter.Broadcast.from(iterable(elsewhere, ..."abcdefgh"), { highWaterMark: 2 });
+    const [staying, moved] = [iter.text(broadcast.push()), iter.text(broadcast.push(chunks => elsewhere(chunks)))];
+    const refused = { name: "ConcurrentAccessError" };
+    await Promise.all([assert.rejects(moved, refused), assert.rejects(staying, refused)]);
+  },
+  async "iter.broadcast: refuses a producer that has moved"(elsewhere) {
+    const { broadcast, writer } = iter.broadcast();
+    const refused = { name: "ConcurrentAccessError" };
+    const ends = [iter.text(broadcast.push()), iter.pipeTo(iterable(elsewhere, "a"), writer)];
+    await Promise.all(ends.map(end => assert.rejects(end, refused)));
+    for (const method of ["write", "writev", "writeSync", "writevSync", "end", "endSync", "fail"])
+      assert.throws(() => new Thread(() => writer[method]([])).join(), refused);
+    for (const method of ["push", "cancel"]) assert.throws(() => new Thread(() => broadcast[method]()).join(), refused);
+  },
   async "zlib/iter: next()"(elsewhere) {
     const z = process.getBuiltinModule("node:zlib/iter");
     for (const name of ["Gzip", "Brotli", "Zstd"]) {

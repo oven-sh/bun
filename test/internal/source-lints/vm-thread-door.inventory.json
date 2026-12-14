@@ -188,6 +188,7 @@
     ],
     "owned_task!": [
       "CpSingleTask",
+      "CpSingleTask",
       "ReaddirSubtask"
     ]
   },

@@ -819,8 +819,10 @@ unsafe extern "C" fn napi_create_string_latin1(
         return env.ok();
     }
 
-    let (string, bytes) = bun_core::String::create_uninitialized_latin1(slice.len());
-    bytes.copy_from_slice(slice);
+    let string = bun_core::String::clone_latin1(slice);
+    if string.is_dead() {
+        return env.generic_failure();
+    }
 
     let js = match string.into_js(env.to_js()) {
         Ok(v) => v,
@@ -915,6 +917,9 @@ unsafe extern "C" fn napi_create_string_utf16(
     }
 
     let (string, chars) = bun_core::String::create_uninitialized_utf16(slice.len());
+    if string.is_dead() {
+        return env.generic_failure();
+    }
     bun_core::slice_as_bytes_mut(chars).copy_from_slice(bun_core::slice_as_bytes(slice));
 
     if cfg!(debug_assertions) {
@@ -2496,11 +2501,7 @@ unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
-        rare_data.push_cleanup_hook(
-            env.to_js(),
-            env.as_mut_ptr().cast::<c_void>(),
-            Bun__napi_cleanup_env_cpp,
-        )
+        rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
 }
 
@@ -2515,7 +2516,6 @@ unsafe extern "C" fn Bun__napi_run_finalizers_after_teardown_wait(env: &NapiEnv)
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook_after_teardown_wait(
-            env.to_js(),
             env.as_mut_ptr().cast::<c_void>(),
             NapiEnv__runFinalizers,
         )
@@ -4766,11 +4766,8 @@ impl NapiFinalizerTask {
             let this = bun_core::heap::into_raw(self);
             // SAFETY: the hook owns the box from here.
             unsafe {
-                vm.rare_data().push_cleanup_hook(
-                    vm.global(),
-                    this.cast::<c_void>(),
-                    Self::run_as_cleanup_hook,
-                )
+                vm.rare_data()
+                    .push_cleanup_hook(this.cast::<c_void>(), Self::run_as_cleanup_hook)
             };
         } else {
             vm.event_loop().enqueue_task(Task::from_boxed(self));

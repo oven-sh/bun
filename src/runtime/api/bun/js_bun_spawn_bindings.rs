@@ -1118,8 +1118,8 @@ fn spawn_maybe_sync(
             Flavor::Async => Subprocess::Flags::empty(),
         }),
         kill_signal,
-        stderr_maxbuf: JsCell::new(None),
-        stdout_maxbuf: JsCell::new(None),
+        stderr_maxbuf: Cell::new(None),
+        stdout_maxbuf: Cell::new(None),
         terminal_kind: if terminal_info.0.is_some() {
             Subprocess::TerminalKind::Inline
         } else if existing_terminal.is_some() {
@@ -1142,17 +1142,6 @@ fn spawn_maybe_sync(
     let subprocess = &*subprocess_ref;
 
     // Address-dependent fields, filled now that `subprocess` has a stable address.
-    if let Some(max_buffer) = max_buffer {
-        let owner = max_buf::Owner {
-            ptr: subprocess_ref.as_non_null().cast::<()>(),
-            on_overflow: SubprocessT::on_max_buffer,
-        };
-        // SAFETY: both refs are fields of the owner.
-        let new = |kind| Some(unsafe { max_buf::OwnerRef::new(max_buffer, kind, owner) });
-        subprocess.stderr_maxbuf.set(new(max_buf::Kind::Stderr));
-        subprocess.stdout_maxbuf.set(new(max_buf::Kind::Stdout));
-    }
-
     #[cfg(windows)]
     if flavor == Flavor::Async {
         if let Some(ipc_mode) = maybe_ipc_mode {
@@ -1198,20 +1187,29 @@ fn spawn_maybe_sync(
         }
     }
 
+    let owner = max_buf::Owner {
+        ptr: subprocess_ref.as_non_null().cast::<()>(),
+        on_overflow: SubprocessT::on_max_buffer,
+    };
+    // SAFETY: both refs become fields of the owner.
+    let new = |kind| max_buffer.map(|max| unsafe { max_buf::OwnerRef::new(max, kind, owner) });
+    let (stderr_maxbuf, stdout_maxbuf) = (new(max_buf::Kind::Stderr), new(max_buf::Kind::Stdout));
     subprocess.stdout.set(Readable::init(
         &stdout,
         event_loop,
         bun_ptr::ParentRef::new(subprocess),
         spawned_stdout,
-        subprocess.stdout_maxbuf.get().as_ref(),
+        stdout_maxbuf.as_ref(),
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
         event_loop,
         bun_ptr::ParentRef::new(subprocess),
         spawned_stderr,
-        subprocess.stderr_maxbuf.get().as_ref(),
+        stderr_maxbuf.as_ref(),
     ));
+    subprocess.stdout_maxbuf.set(stdout_maxbuf);
+    subprocess.stderr_maxbuf.set(stderr_maxbuf);
 
     // Inline terminals keep slave_fd until on_process_exit (BSD kernels flush
     // pty output on last slave close; see Terminal::drain_and_close_slave_fd).

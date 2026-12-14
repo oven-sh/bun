@@ -111,8 +111,7 @@ impl<'a> ImportScanner<'a> {
                     //
                     let mut did_remove_star_loc = false;
                     // Without its binding, `import defer` or `import source` would evaluate the module.
-                    let has_phase = p.import_records.items()[st.import_record_index as usize].phase
-                        != js_ast::ImportPhase::Evaluation;
+                    let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
                     let keep_unused_imports = !p.options.features.trim_unused_imports;
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding

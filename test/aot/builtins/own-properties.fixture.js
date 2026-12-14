@@ -83,7 +83,6 @@ function prototypeOfCallbacksOfFFI() {
 }
 
 const hiddenObjects = new Map([
-  ["%AbstractModuleSource%", getPrototypeOf(WebAssembly.Module)],
   ["%ArrayIterator%.prototype", getPrototypeOf([][Symbol.iterator]())],
   ["%AsyncFunction%.prototype", getPrototypeOf(async function () {})],
   ["%AsyncGenerator%.prototype", asyncGeneratorPrototype],

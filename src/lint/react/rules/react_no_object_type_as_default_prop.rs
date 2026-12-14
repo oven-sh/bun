@@ -1,6 +1,7 @@
 use crate::react::{component_wrapper_functions, is_hoc_call, is_jsx};
 use crate::util_ast::name_of_key;
 use crate::util_components::Components;
+use crate::util_components_list::Confidence;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint_oxlint::ast_util::{as_function, callee_name, get_inner_expression, is_react_component_name};
@@ -132,7 +133,7 @@ fn is_function_component<'a>(func: Func<'a>, cx: &mut Cx<'a, NoObjectTypeAsDefau
         let components = &mut cx.state.components;
         components.finish();
         let component = components.get(Node::Func(func)).map(|id| components.component(id));
-        return component.is_some_and(|it| it.confidence >= 2 && it.node == Node::Func(func));
+        return component.is_some_and(|it| it.confidence == Confidence::Certain && it.node == Node::Func(func));
     }
     if as_function(Node::Func(func)).is_none() {
         return false;

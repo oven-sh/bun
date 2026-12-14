@@ -131,9 +131,12 @@ export function programsThatOnceDiffered(part: number, parts: number) {
         await inBatches(cases, async ([name, it]) => {
           const cwd = join(root, name);
           const build = it.build ? ["-b"] : [];
+          const first = linesOf([bunExe(), "check", ...build], cwd, root);
+          // Both would create the folder for their results. Up to Windows Server 2022, one cannot rename into it meanwhile.
+          if (it.build || /incremental|composite/i.test(JSON.stringify(it.files))) await first;
           // One thread splits the files up differently.
           const [ours, onOneThread] = await Promise.all([
-            linesOf([bunExe(), "check", ...build], cwd, root),
+            first,
             linesOf([bunExe(), "check", ...build, "--threads=1"], cwd, root),
           ]);
           // tsc runs last, because `tsc -b` writes files.

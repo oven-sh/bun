@@ -755,7 +755,8 @@ test.concurrent.each([
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["true\n", "", 0]);
 });
 
-test.concurrent(
+// `bun test --aot` gives its tests five seconds, so these do not share the processors with other compilations.
+test.serial(
   "threads import through the loader at once in a test run",
   async () => {
     const names = Array.from({ length: isDebug || isASAN ? 40 : 200 }, (_, index) => `lib${index}`);
@@ -789,7 +790,7 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "threads wait for the factory of a mock, in each realm of a test run",
   async () => {
     const testFile = (factory: string) => `
@@ -1110,7 +1111,7 @@ test.concurrent.each(["while the list is made", "while the list is walked"])(
   120_000,
 );
 
-test.concurrent.each(["without", "after"])(
+test.serial.each(["without", "after"])(
   "threads import the same modules in a compiled test run, %s a mock",
   async when => {
     const rounds = Array.from({ length: 20 }, (_, round) => round);
@@ -1142,7 +1143,7 @@ test.concurrent.each(["without", "after"])(
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "threads have loads of their own in a compiled test run without mocks",
   async () => {
     using tests = tempDir("threads-compiled-own-loads", {
@@ -1165,7 +1166,7 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "a file that registers a plugin and throws on a thread keeps its error in a compiled test run",
   async () => {
     using tests = tempDir("threads-compiled-registers", {
@@ -1185,7 +1186,7 @@ test.concurrent(
 
 const mockOf = (name: string) =>
   `import { mock } from "bun:test"; mock.module("${name}", async () => (await new Promise(setImmediate), { EOL: "replaced" }));`;
-test.concurrent.each([
+test.serial.each([
   ["a mock of a file", "./original.mjs", mockOf("./original.mjs")],
   ["a mock of a built-in module", "node:os", mockOf("node:os")],
   ["a mock of a missing package", "missing", mockOf("missing")],
@@ -1214,7 +1215,7 @@ test.concurrent.each([
   120_000,
 );
 
-test.concurrent(
+test.serial(
   "another thread in the file of a pending factory is not taken for the factory",
   async () => {
     const testFile = (starts: string, asks: string) => `
@@ -1448,6 +1449,88 @@ test.concurrent(
       const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect(result).toEqual([Array(8).fill(100) + "\n", "", 0]);
     }
+  },
+  120_000,
+);
+
+test.serial(
+  "imports settle when the plugins of a compiled test run are cleared in the middle of them",
+  async () => {
+    const rounds = Array.from({ length: isDebug || isASAN ? 10 : 80 }, (_, round) => round);
+    const requires = (...names: string[]) =>
+      `step(); ${names.map(name => `try { require("./${name}"); } catch { step(); }`).join(" ")} step();`;
+    const cycle = {
+      "a.mjs": `import "./b.mjs"; import "./c.cjs"; step();`,
+      "b.mjs": `import "./e.mjs"; import "./d.cjs"; step();`,
+      "c.cjs": requires("a.mjs", "d.cjs", "e.mjs"),
+      "d.cjs": requires("e.mjs", "c.cjs"),
+      "e.mjs": `import "./a.mjs"; step();`,
+    };
+    using tests = tempDir("threads-compiled-cleared-plugins", {
+      ...Object.fromEntries(rounds.map(round => [round, cycle])),
+      "main.test.js": `
+        import { test } from "bun:test";
+        const spin = () => { for (const end = performance.now() + Math.random() * 0.4; performance.now() < end; ); };
+        let counts;
+        globalThis.step = () => { if (!Atomics.add(counts, 0, 1)) Bun.plugin.clearAll(); spin(); };
+        async function settle(load) {
+          Atomics.add(counts, 1, 1);
+          while (Atomics.load(counts, 1) < 3);
+          spin();
+          try { await load(); } catch {}
+        }
+        test("rounds", async () => {
+          for (const [own, ...others] of [${rounds.map(it => `[() => import("./${it}/d.cjs"), () => require("./${it}/d.cjs"), () => import("./${it}/a.mjs")]`)}]) {
+            counts = new Int32Array(2);
+            Bun.plugin({ setup: build => void build.onResolve({ filter: /nothing$/ }, () => {}) });
+            await Promise.all([...others.map(load => new Thread(settle, load).asyncJoin()), settle(own)]);
+          }
+        }, 30_000);`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+const behindAwait = {
+  "helpers.cjs": helpers,
+  "gate.mjs": `export const gate = Promise.withResolvers();
+    export const open = () => new Thread(() => (gate.resolve(), new Promise(setImmediate))).join();`,
+  "first.mjs": `import { gate } from "./gate.mjs"; await gate.promise;`,
+  "early.mjs": `import "./first.mjs"; globalThis.early = true;`,
+  "slow.mjs": `import "./first.mjs"; import { letOthersBlock, signal } from "./helpers.cjs"; signal("slow"); letOthersBlock();`,
+  "start.mjs": `import { gate } from "./gate.mjs"; import { until } from "./helpers.cjs";
+    new Thread(() => (setImmediate(gate.resolve), import("./slow.mjs")));
+    until("slow");`,
+  "index.mjs": `export * from "./base.mjs"; export * from "./derived.mjs";`,
+  "base.mjs": `import "./first.mjs"; export class Base { x = 1; }`,
+  "derived.mjs": `import "./first.mjs"; import { Base } from "./index.mjs"; export class Derived extends Base {}`,
+  "requires.mjs": `import { open } from "./gate.mjs"; setImmediate(() => { open(); try { require("./derived.mjs"); } catch {} });`,
+  "opens.mjs": `import { open } from "./gate.mjs"; open();`,
+  "lazy.mjs": `export { Derived } from "./derived.mjs";`,
+  "defers-member.mjs": `import defer * as lazy from "./lazy.mjs"; new lazy.Derived();`,
+  "defers-base.mjs": `import defer * as base from "./base.mjs"; new base.Base();`,
+};
+
+test.concurrent.each([
+  ["a barrel file is imported meanwhile", "early slow base start", true],
+  ["a member of a barrel file's cycle is required", "requires", true],
+  ["a deferred module imports such a member", "index opens defers-member", true],
+  // A compiled program throws here.
+  ["a deferred module is ready", "early slow base start defers-base", false],
+])(
+  "modules run after their dependencies if a thread ends their await and %s",
+  async (_, imports, isAlsoCompiled) => {
+    using own = tempDir("threads-behind-await", {
+      ...behindAwait,
+      "main.mjs": `${imports.replace(/\S+/g, `import "./$&.mjs";`)} import { Derived } from "./index.mjs"; console.log(new Derived().x);`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    const expected = { stdout: "1", stderr: "", exitCode: 0 };
+    expect(await run(bunExe(), "--useJSThreads", main)).toEqual(expected);
+    if (!isAlsoCompiled) return;
+    expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
+    expect(await run(outfile)).toEqual(expected);
   },
   120_000,
 );

@@ -559,8 +559,6 @@ pub(crate) fn get_ipc_instance(vm: &VirtualMachine) -> Option<&'static IPCInstan
     let (fd, mode) = (pending.fd, pending.mode);
     bun_core::scoped_log!(IPC, "getIPCInstance {:?}", fd);
 
-    vm.event_loop().ensure_waker();
-
     #[cfg(not(windows))]
     let data = {
         let Ok(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {

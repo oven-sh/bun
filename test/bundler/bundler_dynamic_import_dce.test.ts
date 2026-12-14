@@ -1296,6 +1296,50 @@ describe("bundler", () => {
         expect(readAllOutputs(api.outdir)).not.toContain("DROPPED");
       },
     });
+
+    // The empty string is an export name too. The linker binds the reads
+    // to it, or leaves them on the namespace of a split chunk.
+    itBundled(`dynamic_import_dce/EmptyStringKey${splitting ? "Splitting" : "NoSplit"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const ns = await import("./x.js");
+          const { "": e } = await import("./x.js");
+          console.log(e, ns[""], typeof ns[""]);
+          await import("./x.js").then(ns => console.log("then", ns[""]));
+          const [all] = await Promise.all([import("./x.js")]);
+          console.log("all", all[""]);
+        `,
+        "/x.js": /* js */ `
+          const p = "P";
+          export { p as "" };
+          export const d = "DROPPED";
+        `,
+      },
+      splitting,
+      format: "esm",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "P P string\nthen P\nall P" },
+      onAfterBundle(api) {
+        expect(readAllOutputs(api.outdir)).not.toContain("DROPPED");
+      },
+    });
+    itBundled(`dynamic_import_dce/RequireEsmEmptyStringKey${splitting ? "Splitting" : "NoSplit"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const ns = require("./x.js");
+          console.log(ns[""], typeof ns[""]);
+        `,
+        "/x.js": /* js */ `
+          const p = "P";
+          export { p as "" };
+        `,
+      },
+      splitting,
+      target: "bun",
+      format: "esm",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "P string" },
+    });
   }
 
   // rolldown: chunk_merging/already_loaded_unexported_read_namespace_extraction
@@ -4117,6 +4161,29 @@ describe("bundler", () => {
       `,
     },
     stdout: "a P P\nundefined undefined P P object",
+  });
+
+  // A read that the linker does not bind to the export prints with its key.
+  itElides("EmptyStringKeyOfEscapedNamespace", {
+    keepsNamespace: true,
+    files: {
+      "/entry.js": /* js */ `
+        const key = "";
+        async function main() {
+          const ns = await import("./x.js");
+          console.log(Object.keys(ns).length, ns[""], ns[\`\`], ns[key], typeof ns[""]);
+          await import("./x.js").then(ns => console.log("then", Object.keys(ns).length, ns[""]));
+          const [all] = await Promise.all([import("./x.js")]);
+          console.log("all", Object.keys(all).length, all[""]);
+        }
+        main();
+      `,
+      "/x.js": /* js */ `
+        const p = "P";
+        export { p as "" };
+      `,
+    },
+    stdout: "1 P P P string\nthen 1 P\nall 1 P",
   });
 
   // A pattern reads a name the importee does not export off the real object.

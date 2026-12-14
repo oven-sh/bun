@@ -28,8 +28,6 @@ pub struct NamespaceAlias {
     pub namespace_ref: Ref,
     pub alias: StoreStr,
 
-    pub was_originally_property_access: bool,
-
     pub import_record_index: u32,
 }
 
@@ -38,7 +36,6 @@ impl Default for NamespaceAlias {
         Self {
             namespace_ref: Ref::default(),
             alias: StoreStr::EMPTY,
-            was_originally_property_access: false,
             import_record_index: u32::MAX,
         }
     }

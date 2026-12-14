@@ -1387,6 +1387,28 @@ describe("bundler", () => {
       stdout: "helped:x helped:y helped:z true",
     },
   });
+  // The same call when the export name is the empty string.
+  itBundled("cjs2esm/StarImportMethodCallEmptyStringKeyKeepsThis", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        const call = ns[""];
+        console.log(ns[""]("x"), ns[""]\`z\`, call === ns[""]);
+      `,
+      "/lib.cjs": /* js */ `
+        exports[""] = function (s) {
+          return this._helper(String(s));
+        };
+        exports._helper = function (s) {
+          return "helped:" + s;
+        };
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "helped:x helped:z true",
+    },
+  });
   // `--minify-syntax` rewrites `X["name"]` to `X.name`. The new node is still the
   // call target or the template tag, so the call still passes `X` as `this`.
   itBundled("cjs2esm/DefaultImportComputedMemberKeepsThisMinifySyntax", {
@@ -2618,6 +2640,104 @@ describe("bundler", () => {
     cjs2esm: { unhandled: ["/node_modules/react/index.js"] },
     run: {
       stdout: "var\nmain",
+    },
+  });
+  // `ns[""]` reads the property with the empty string as its key. The linker
+  // binds none of these reads to an export, so each prints with its key.
+  for (const [variant, options] of [
+    ["", {}],
+    ["Cjs", { format: "cjs" }],
+    ["Minified", { minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true }],
+    ["Cli", { backend: "cli" }],
+  ] as const) {
+    itBundled(`cjs2esm/RequireLocalEmptyStringKey${variant}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const ns = require("./lib.cjs");
+          const method = require("./method.cjs");
+          console.log(JSON.stringify([ns[""], typeof ns[""], ns.a, method[""]()]));
+        `,
+        "/lib.cjs": /* js */ `
+          module.exports = { "": "empty", a: 1 };
+        `,
+        "/method.cjs": /* js */ `
+          module.exports = { ""() { return this === module.exports; } };
+        `,
+      },
+      ...options,
+      run: {
+        stdout: '["empty","string",1,true]',
+      },
+    });
+  }
+  // A key that the build inlines to the empty string is the same read.
+  itBundled("cjs2esm/RequireLocalInlinedEmptyStringKey", {
+    files: {
+      "/entry.js": /* js */ `
+        const config = require("./config.cjs");
+        console.log(config[process.env.STAGE] || config.default);
+      `,
+      "/config.cjs": /* js */ `
+        module.exports = { production: "PRODUCTION", default: "DEFAULT" };
+      `,
+    },
+    define: { "process.env.STAGE": '""' },
+    run: {
+      stdout: "DEFAULT",
+    },
+  });
+  itBundled("cjs2esm/AwaitImportLocalEmptyStringKey", {
+    files: {
+      "/entry.js": /* js */ `
+        const ns = await import("./lib.cjs");
+        console.log(JSON.stringify([ns[""], typeof ns[""], ns.a]));
+      `,
+      "/lib.cjs": /* js */ `
+        module.exports = { "": "empty", a: 1 };
+      `,
+    },
+    run: {
+      stdout: '["empty","string",1]',
+    },
+  });
+  itBundled("cjs2esm/ExternalImportStarEmptyStringKey", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "ext";
+        console.log(JSON.stringify([ns[""], typeof ns[""], ns.a]));
+      `,
+    },
+    external: ["ext"],
+    runtimeFiles: {
+      "/node_modules/ext/index.js": /* js */ `
+        const empty = "empty";
+        export { empty as "" };
+        export const a = 1;
+      `,
+    },
+    run: {
+      stdout: '["empty","string",1]',
+    },
+  });
+  // The parser turns this require() into `import * as React`.
+  itBundled("cjs2esm/ReactSpecificUnwrappingExternalEmptyStringKey", {
+    files: {
+      "/entry.js": /* js */ `
+        const React = require("react");
+        console.log(JSON.stringify([React[""], typeof React[""], React.a]));
+      `,
+    },
+    external: ["react"],
+    target: "bun",
+    runtimeFiles: {
+      "/node_modules/react/index.js": /* js */ `
+        const empty = "empty";
+        export { empty as "" };
+        export const a = 1;
+      `,
+    },
+    run: {
+      stdout: '["empty","string",1]',
     },
   });
 });

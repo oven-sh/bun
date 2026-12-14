@@ -568,7 +568,7 @@ function positionsInOrder(source: any, count: number, comparator: unknown): numb
   const positions: number[] = $newContiguousArray<number>(count);
   for (let index = 0; index < count; index = (index + 1) | 0) $putOwnContiguousIndex(positions, index, index);
   const compare = (left: number, right: number): unknown =>
-    $call<unknown>(comparator, undefined, source[left], source[right]);
+    $call<unknown>(comparator, undefined, source[left | 0], source[right | 0]);
   const inOrder = count < 8 ? 1 : countValuesInOrder<number>(positions, compare) | 0;
   const limit = inOrder > 8 ? inOrder : count < 64 ? count : 64;
   insertValues<number>(positions, inOrder, limit, compare);
@@ -587,12 +587,12 @@ function manyPositionsInOrder(source: any, length: number, comparator: unknown):
     for (let low = 0; low < length; low += width * 2) {
       const middle = Math.min(low + width, length);
       const end = Math.min(middle + width, length);
-      let left = low;
-      let right = middle;
-      for (let target = low; target < end; target++) {
+      let left = +low;
+      let right = +middle;
+      for (let target = +low; target < end; target++) {
         const takesRight =
           left >= middle ||
-          (right < end && isLess($call<unknown>(comparator, undefined, source[from[right]!], source[from[left]!])));
+          (right < end && isLess($call<unknown>(comparator, undefined, source[+from[right]!], source[+from[left]!])));
         to[target] = takesRight ? from[right++]! : from[left++]!;
       }
     }

@@ -478,6 +478,18 @@ const cases: Record<string, () => unknown> = {
     }
   },
 
+  "restricted objects are not read as options elsewhere"() {
+    const literal = { type: "a/b", fatal: true };
+    for (const options of [JSON.parse(JSON.stringify(literal)), Object.assign(Object.create(null), literal), literal]) {
+      const reads = [() => Bun.file("a", options).type, () => new TextDecoder("utf-8", options).fatal];
+      const readAll = () => reads.map(read => read());
+      assert.deepEqual(new Thread(readAll).join(), ["a/b", true]);
+      Thread.restrict(options);
+      refusedElsewhere(...reads);
+      assert.deepEqual(readAll(), ["a/b", true]);
+    }
+  },
+
   async "streams belong to their thread"() {
     let controller!: ReadableStreamDefaultController;
     const readable = new ReadableStream({ start: it => void (controller = it) });

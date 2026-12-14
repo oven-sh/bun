@@ -98,22 +98,15 @@ macro_rules! intrusive_work_task {
 /// rather than at every `WorkPool::schedule(addr_of_mut!((*p).task))` site.
 #[macro_export]
 macro_rules! owned_task {
-    ([$($gen:tt)*] $ty:ty, $field:ident) => {
-        $crate::intrusive_work_task!([$($gen)*] $ty, $field);
-        // SAFETY: see macro doc — the type is moved to a worker thread by design.
-        unsafe impl<$($gen)*> ::core::marker::Send for $ty {}
-        impl<$($gen)*> $crate::work_pool::OwnedTask for $ty {
-            #[inline]
-            fn run(self: ::std::boxed::Box<Self>) { <$ty>::run_owned(self) }
-        }
-    };
     ($ty:ty, $field:ident) => {
         $crate::intrusive_work_task!($ty, $field);
         // SAFETY: see macro doc — the type is moved to a worker thread by design.
         unsafe impl ::core::marker::Send for $ty {}
         impl $crate::work_pool::OwnedTask for $ty {
             #[inline]
-            fn run(self: ::std::boxed::Box<Self>) { <$ty>::run_owned(self) }
+            fn run(self: ::std::boxed::Box<Self>) {
+                <$ty>::run_owned(self)
+            }
         }
     };
 }

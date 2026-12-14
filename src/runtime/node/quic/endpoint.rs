@@ -553,7 +553,7 @@ pub(super) fn read_u64_option(
         .get(global, name)?
         .filter(|v| v.is_number() || v.is_big_int())
     {
-        Some(v) if v.is_number() => Ok(Some(v.as_number().max(0.0) as u64)),
+        Some(v) if let Some(number) = v.get_number() => Ok(Some(number.max(0.0) as u64)),
         Some(v) => Ok(Some(v.to_uint64_no_truncate())),
         None => Ok(None),
     }
@@ -786,9 +786,9 @@ impl QuicEndpoint {
             }
             if let Some(v) = options
                 .get(global, "disableStatelessReset")?
-                .filter(|v| v.is_boolean())
+                .and_then(JSValue::get_boolean)
             {
-                disable_stateless_reset = v.to_boolean();
+                disable_stateless_reset = v;
             }
             if let Some(v) = options.get(global, "statelessResetBurst")? {
                 stateless_reset_burst = v.as_number() as u32;
@@ -990,20 +990,21 @@ impl QuicEndpoint {
                 on_recv_error,
             )
         };
-        let bound = if let Some(udp) = udp {
+        let bound = udp.ok_or(err).and_then(|udp| {
             self.udp.set(udp.as_mut_ptr());
-            cfg.apply_socket_options(udp.socket().unwrap())
-        } else {
-            Err(err)
+            cfg.apply_socket_options(udp.socket().unwrap())?;
+            Ok(udp)
+        });
+        let udp = match bound {
+            Ok(udp) => udp,
+            Err(errno) => {
+                this_value.set_js_ref_strong(global);
+                self.finish_close();
+                self.pending_endpoint_close.set(false);
+                self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
+                return Ok(false);
+            }
         };
-        if let Err(errno) = bound {
-            this_value.set_js_ref_strong(global);
-            self.finish_close();
-            self.pending_endpoint_close.set(false);
-            self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
-            return Ok(false);
-        }
-        let udp = udp.unwrap();
         // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
         unsafe {
             udp.count_sent(

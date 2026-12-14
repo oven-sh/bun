@@ -85,9 +85,8 @@ fn read_tls<'a>(
     tls: JsLocal<'a, JSObject>,
     name_of_callback: &'static str,
 ) -> JsResult<(TlsOptions, Option<JsLocal<'a, Callable>>)> {
-    let rejects_unauthorized = (get(cx, tls, "rejectUnauthorized")?.map(JsLocal::to_js))
-        .filter(|it| it.is_boolean())
-        .map(JSValue::as_boolean);
+    let rejects_unauthorized =
+        (get(cx, tls, "rejectUnauthorized")?.map(JsLocal::to_js)).and_then(JSValue::get_boolean);
     let config = ParsedTls::from_js(
         VirtualMachine::get(),
         cx.global(),

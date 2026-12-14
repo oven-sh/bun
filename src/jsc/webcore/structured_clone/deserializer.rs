@@ -1935,9 +1935,9 @@ fn decode_element<'a>(bits: u64) -> Option<JsLocal<'a>> {
     let value = JSValue::from_encoded(bits as usize);
     Some(match value {
         _ if value.is_empty() => return None,
-        _ if value.is_int32() => JsLocal::int32(value.as_int32()),
-        _ if value.is_number() => JsLocal::number(value.as_double()),
-        _ if value.is_boolean() => JsLocal::boolean(value.as_boolean()),
+        _ if let Some(int) = value.get_int32() => JsLocal::int32(int),
+        _ if let Some(double) = value.get_double() => JsLocal::number(double),
+        _ if let Some(boolean) = value.get_boolean() => JsLocal::boolean(boolean),
         _ if value.is_null() => JsLocal::NULL,
         _ => JsLocal::UNDEFINED,
     })

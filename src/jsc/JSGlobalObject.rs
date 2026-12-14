@@ -1120,8 +1120,7 @@ impl JSGlobalObject {
         let max = i64::try_from(range.max)
             .expect("validate_integer_range: range.max exceeds i64 (Zig comptime invariant)");
 
-        if value.is_int32() {
-            let int = value.to_int32();
+        if let Some(int) = value.get_int32() {
             if i128::from(int) < min_t || i128::from(int) > max_t {
                 return Err(self.throw_range_error(
                     i64::from(int),
@@ -1136,10 +1135,9 @@ impl JSGlobalObject {
             return Ok(T::from_i32(int));
         }
 
-        if !value.is_number() {
+        let Some(f64_val) = value.get_number() else {
             return Err(self.throw_invalid_property_type_value(field_name, b"number", value));
-        }
-        let f64_val = value.as_number();
+        };
 
         if f64_val.is_nan() {
             // node treats NaN as default

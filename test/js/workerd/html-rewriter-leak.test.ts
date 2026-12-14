@@ -1851,9 +1851,9 @@ test.concurrent("onEndTag() on a parked element whose rewrite was collected", as
 });
 
 // Reading the output resumes a rewrite that was held back, so a handler runs inside clone() or
-// text(). A shell redirect marks the body used whatever is reading it. (The first case leaked a
-// root. All four used the replaced body, which crashed debug builds.)
-describe.concurrent("a handler uses up the output body while it is being read", () => {
+// text(). A shell redirect marked the body used whatever was reading it. (The first case leaked a
+// root. All four used the replaced body, which crashed debug builds.) Now the command is refused.
+describe.concurrent("a handler redirects the output body to a command while it is being read", () => {
   async function check(method: string, makeStream: string) {
     const code = /* js */ `
       const { heapStats } = require("bun:jsc");
@@ -1872,7 +1872,7 @@ describe.concurrent("a handler uses up the output body while it is being read", 
         const out = new HTMLRewriter()
           .on("b", {
             element() {
-              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => {});
+              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => false, () => true);
             },
           })
           .transform(input);
@@ -1882,11 +1882,11 @@ describe.concurrent("a handler uses up the output body while it is being read", 
         return { ranInside: !ranBefore && !!shell, bodyUsed: out.bodyUsed, result };
       }
       const { ranInside, bodyUsed, result } = run();
-      await shell;
+      const refused = await shell;
       const { length } = await (result instanceof Response ? result.text() : result);
       Bun.gc(true);
       const rootedStreams = heapStats().protectedObjectTypeCounts.ReadableStream ?? 0;
-      process.stdout.write(JSON.stringify({ ranInside, bodyUsed, length, rootedStreams }));
+      process.stdout.write(JSON.stringify({ ranInside, refused, bodyUsed, length, rootedStreams }));
     `;
 
     await using proc = Bun.spawn({
@@ -1897,7 +1897,9 @@ describe.concurrent("a handler uses up the output body while it is being read", 
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(withoutAsanWarning(stderr)).toBe("");
-    expect(stdout).toBe(JSON.stringify({ ranInside: true, bodyUsed: true, length: 32771, rootedStreams: 0 }));
+    expect(stdout).toBe(
+      JSON.stringify({ ranInside: true, refused: true, bodyUsed: method === "text", length: 32771, rootedStreams: 0 }),
+    );
     expect(exitCode).toBe(0);
   }
 

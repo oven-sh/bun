@@ -124,12 +124,22 @@ impl OwnedBignum {
         BN_new()
     }
 
-    /// `BN_bin2bn` keeps leading zero words, and other functions compute on them.
+    /// As wide as `bytes`, so that the time of a modular exponentiation does not depend on the value.
     pub fn from_be_bytes(bytes: RacyBytes<'_>) -> Option<Self> {
-        let zero_words = bytes.chunks::<u64>().take_while(|&it| it == 0).count();
-        let (_, bytes) = bytes.split_at(zero_words * size_of::<u64>())?;
         // SAFETY: BoringSSL reads `bytes.len()` bytes, whatever they are.
         unsafe { BN_bin2bn(bytes.as_ptr(), bytes.len(), null_mut()) }
+    }
+
+    /// Without leading zero words, which BoringSSL computes on and [`BIGNUM::num_bits`] does not count.
+    pub fn from_be_bytes_trimmed(bytes: RacyBytes<'_>) -> Option<Self> {
+        let zero_words = bytes.chunks::<u64>().take_while(|&it| it == 0).count();
+        let (_, bytes) = bytes.split_at(zero_words * size_of::<u64>())?;
+        let number = Self::from_be_bytes(bytes)?;
+        if number.num_bytes() + size_of::<u64>() > bytes.len() {
+            return Some(number);
+        }
+        // Another thread has written zeros meanwhile.
+        Self::from_be_bytes(number.to_be_bytes()?[..].into())
     }
 
     pub fn from_word(value: u64) -> Option<Self> {

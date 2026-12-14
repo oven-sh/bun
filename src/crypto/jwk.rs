@@ -167,7 +167,7 @@ pub fn export(key: &Key) -> Result<Members<'_>, ExportJwkError> {
 
 pub fn import_rsa(n: &[u8], e: &[u8], private: Option<RsaPrivateComponents<&[u8]>>) -> Option<Key> {
     let _pop = MarkPopErrorOnReturn::new();
-    let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
+    let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes_trimmed(bytes.into());
     let (n, e) = (bignum(n)?, bignum(e)?);
     let Some(components) = private else {
         return OwnedEvpPkey::from_rsa(OwnedRsa::from_public_components(n, e)?).map(Key::Public);

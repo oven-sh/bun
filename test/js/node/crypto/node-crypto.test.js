@@ -1347,7 +1347,12 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
 
 it("leading zeros do not count for the size of a number", () => {
   const moreThanBoringSSLTakes = 64 * 1024 ** 2 + 8;
-  expect(crypto.checkPrimeSync(Buffer.alloc(moreThanBoringSSLTakes).fill(7, moreThanBoringSSLTakes - 1))).toBe(true);
+  const padded = Buffer.alloc(moreThanBoringSSLTakes).fill(7, moreThanBoringSSLTakes - 1);
+  expect(crypto.checkPrimeSync(padded)).toBe(true);
+  const key = { kty: "RSA", n: padded.toString("base64url"), e: "Aw" };
+  expect(crypto.createPublicKey({ key, format: "jwk" }).export({ format: "jwk" }).n).toBe("Bw");
+  // An exponent stays as wide as it is given, since the time of a computation depends on that.
+  expect(() => crypto.createDiffieHellman(Buffer.from([23])).setPrivateKey(padded)).toThrow("Invalid private key");
 });
 
 describe("generatePrimeSync()", () => {

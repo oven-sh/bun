@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -459,6 +459,72 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     for (const result of await Promise.all(runs)) {
       expect(result).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
     }
+  });
+
+  test.skipIf(isWindows)("--isolate keeps an heir from calling into a file that has finished", async () => {
+    const header = `${prelude}
+      import { test } from "bun:test";
+      import fs from "node:fs";
+      const path = import.meta.dir + "/pid", stdio = ["ignore", "ignore", "ignore"];`;
+    using dir = tempDir("threads-isolated-exit", {
+      "a.test.js": `${header}
+        test("leaves a child behind", () => new Thread(() => {
+          const child = Bun.spawn(["sleep", "100"], { stdio, onExit: () => fs.writeFileSync(path, "called") });
+          fs.writeFileSync(path, String(child.pid));
+          child.unref();
+        }).asyncJoin());`,
+      "b.test.js": `${header}
+        test("does not hear of it", async () => {
+          const pid = fs.readFileSync(path, "utf8");
+          const isReaped = () => { try { return !process.kill(+pid, 0); } catch { return true; } };
+          process.kill(+pid);
+          await poll(isReaped);
+          // Behind the heir, on the same carrier.
+          await new Thread(() => new Promise(onExit => Bun.spawn(["true"], { stdio, onExit: () => onExit() }))).asyncJoin();
+          expect([isReaped(), fs.readFileSync(path, "utf8")]).toEqual([true, pid]);
+        });`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    expect(await run(cmd, oneCarrier)).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass\n 0 fail"),
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)(
+    "--isolate can start Threads after a file that ended while carriers were being added",
+    async () => {
+      const file = (index: number) => `
+      require("bun:test").test("starts them", async () => {
+        Array.from({ length: 4 }, () => new Thread(() => {})).forEach(thread => thread.join());
+        for (let i = 0; i < 32; i++) new Thread(() => void Bun.spawn(["true"]));
+        // Each ends at another point.
+        await Bun.sleep(${index % 8});
+      });`;
+      const files = Array.from({ length: 24 }, (_, index) => [index + ".test.js", file(index)]);
+      using dir = tempDir("threads-isolated-growth", Object.fromEntries(files));
+      const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate"];
+      const runs = Array.from({ length: isDebug || isASAN ? 1 : 8 }, () =>
+        run(cmd, { BUN_JSC_jsThreadCarriers: "32" }),
+      );
+      for (const result of await Promise.all(runs)) {
+        expect(result).toMatchObject({ stderr: expect.stringContaining(" 24 pass\n 0 fail"), exitCode: 0 });
+      }
+    },
+    60_000,
+  );
+
+  test("--isolate gives a carrier the node:quic callbacks of each file", async () => {
+    const file = `
+      import { test } from "bun:test";
+      import { QuicEndpoint } from "node:quic";
+      test("closes an endpoint", () => new Thread(() => new QuicEndpoint().close()).asyncJoin());`;
+    using dir = tempDir("threads-isolated-quic", { "a.test.js": file, "b.test.js": file });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate"];
+    expect(await run(cmd, oneCarrier)).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass\n 0 fail"),
+      exitCode: 0,
+    });
   });
 
   test.skipIf(isWindows)("the IPC channel of a child is closed when --isolate terminates its Thread", async () => {

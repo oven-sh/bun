@@ -1,5 +1,5 @@
 // The steps of node:events that have to be atomic where threads share an emitter. emit() needs no lock: a list of listeners is replaced, never changed.
-const { lock, unlock } = require("internal/threads");
+const { lock, unlock, exclusively } = require("internal/threads");
 const { FixedQueue } = require("internal/fixed_queue");
 
 type ListenerList = $Node.Listener[] & { warned?: boolean };
@@ -124,8 +124,34 @@ function clear(emitter: any): void {
   }
 }
 
+/** A wait for events, which any thread can end, also before everything is there that it listens with. */
+class Wait {
+  isOver = false;
+  #removeFromSignal: (() => void) | undefined;
+
+  didListenToSignal(remove: () => void): void {
+    const isOver = exclusively(() => {
+      this.#removeFromSignal = remove;
+      return this.isOver;
+    });
+    if (isOver) remove();
+  }
+
+  hasEnded(): boolean {
+    return exclusively(() => this.isOver);
+  }
+
+  end(): void {
+    const remove = exclusively(() => {
+      this.isOver = true;
+      return this.#removeFromSignal;
+    });
+    remove?.();
+  }
+}
+
 /** What the iterator of events.on() holds: events that nobody has asked for yet, or calls of next() that wait. */
-class EventQueue {
+class EventQueue extends Wait {
   size = 0;
   paused = false;
   #events = new FixedQueue<unknown>();
@@ -211,4 +237,4 @@ class EventQueue {
   }
 }
 
-export default { add, remove, removeAllUnheard, clear, EventQueue };
+export default { add, remove, removeAllUnheard, clear, Wait, EventQueue };

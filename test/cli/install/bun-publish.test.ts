@@ -4278,3 +4278,610 @@ describe.concurrent.each(unprintable)("%s is printed escaped", (_, raw, spelled)
     expect(exitCode).toBe(0);
   });
 });
+
+// https://github.com/oven-sh/bun/issues/50120
+describe.concurrent("bun stage publish", () => {
+  const stageId = "3f1c9a52-7f0e-4b6e-9d0a-2f4b8f0c1e77";
+  const self = `"${bunExe().replaceAll("\\", "/")}"`;
+
+  type Upload = { pathname: string; command: string | null; manifest: any };
+
+  /**
+   * A registry that stages. `uploads` are the POSTs to its stage endpoint, which `answer` responds to: by default
+   * with a 201 and `stageId`. It has no package, so the lookups of `--recursive` get a 404.
+   */
+  function stageRegistry(answer?: (req: Request) => Response) {
+    const uploads: Upload[] = [];
+    const mock = mockRegistry(async (req, recorded) => {
+      if (req.method !== "POST" || !recorded.pathname.startsWith("/-/stage/package/")) {
+        return new Response("not found", { status: 404 });
+      }
+      uploads.push({
+        pathname: recorded.pathname,
+        command: req.headers.get("npm-command"),
+        manifest: await req.json(),
+      });
+      return answer ? answer(req) : Response.json({ stageId }, { status: 201 });
+    });
+    return { mock, uploads, [Symbol.dispose]: () => mock[Symbol.dispose]() };
+  }
+
+  function stagePackage(
+    mock: MockRegistry,
+    pkg: { name: string; version: string } & Record<string, unknown>,
+    files: Record<string, string> = {},
+  ) {
+    return tempDir(`stage-${pkg.name.replace(/[@/]/g, "")}`, {
+      "package.json": JSON.stringify(pkg),
+      "bunfig.toml": mockBunfig(mock),
+      ...files,
+    });
+  }
+
+  async function bun(cwd: string, ...args: string[]) {
+    await using proc = spawn({ cmd: [bunExe(), ...args], cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env });
+    const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { out, err, exitCode };
+  }
+
+  const methods = (mock: MockRegistry) => mock.requests.map(it => `${it.method} ${it.pathname}`);
+  const noteAbout = (has: string) =>
+    `note: ${has}, so bun stage publish runs that and stages no package\n  To stage the package, pass --no-script\n`;
+  const scriptNote = noteAbout('package.json has a "stage" script');
+  const fileNote = noteAbout('This project has a "stage" file or executable');
+  const printsNpmCommand = Object.fromEntries(
+    ["prepublishOnly", "prepack", "publish", "postpublish"].map(name => [name, `echo ${name} $npm_command`]),
+  );
+
+  test("stages the package in the directory with one POST and no PUT", async () => {
+    using registry = stageRegistry();
+    const pkg = { name: "stage-dir", version: "1.0.0", scripts: printsNpmCommand };
+    using dir = stagePackage(registry.mock, pkg);
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(err).toBe(
+      Object.values(printsNpmCommand)
+        .map(script => `$ ${script}\n`)
+        .join(""),
+    );
+    expect(normalizePublishOutput(out, registry.mock.port)).toMatchInlineSnapshot(`
+      "bun stage publish <version> (<revision>)
+      prepublishOnly stage
+      prepack stage
+
+      packed 264B package.json
+
+      Total files: 1
+      Shasum: <sha1>
+      Integrity: <sha512>
+      Unpacked size: 264B
+      Packed size: <size>
+      Tag: latest
+      Access: default
+      Registry: http://localhost:<port>/
+
+       + stage-dir@1.0.0 (staged with id 3f1c9a52-7f0e-4b6e-9d0a-2f4b8f0c1e77)
+      publish stage
+      postpublish stage"
+    `);
+    expect(registry.mock.requests).toEqual([request("POST", "/-/stage/package/stage-dir")]);
+    expect(registry.uploads.map(it => it.command)).toEqual(["stage"]);
+    // The body is that of `bun publish`.
+    await expectPublishedManifest(registry.uploads[0].manifest, pkg, registry.mock.port);
+    expect(exitCode).toBe(0);
+  });
+
+  test("stages a tarball with a scoped name", async () => {
+    using registry = stageRegistry();
+    using dir = stagePackage(registry.mock, { name: "not-this-one", version: "9.9.9" });
+    const pkg = { name: "@stage/tarball", version: "1.2.3" };
+    await Bun.Archive.write(
+      join(dir, "it.tgz"),
+      { "package/package.json": JSON.stringify(pkg), "package/index.js": "export {};\n" },
+      { compress: "gzip" },
+    );
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish", "./it.tgz", "--tag", "next");
+    expect(out).toEndWith(`\n + @stage/tarball@1.2.3 (staged with id ${stageId})\n`);
+    expect(methods(registry.mock)).toEqual(["POST /-/stage/package/@stage%2ftarball"]);
+    expect(registry.uploads[0].manifest["dist-tags"]).toEqual({ next: "1.2.3" });
+    expect(exitCode).toBe(0);
+  });
+
+  test("--recursive stages every workspace package, dependencies first", async () => {
+    using registry = stageRegistry();
+    using dir = tempDir("stage-recursive", {
+      "bunfig.toml": mockBunfig(registry.mock),
+      "package.json": JSON.stringify({ name: "stage-root", private: true, workspaces: ["packages/*"] }),
+      "packages/a/package.json": JSON.stringify({ name: "stage-rec-a", version: "1.0.0" }),
+      "packages/b/package.json": JSON.stringify({
+        name: "stage-rec-b",
+        version: "1.0.0",
+        dependencies: { "stage-rec-a": "workspace:*" },
+        scripts: { postpublish: "echo postpublish $npm_command" },
+      }),
+    });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish", "--recursive");
+    expect(out.match(/^ \+ .*$/gm)).toEqual([
+      ` + stage-rec-a@1.0.0 (staged with id ${stageId})`,
+      ` + stage-rec-b@1.0.0 (staged with id ${stageId})`,
+    ]);
+    expect(out).toContain("\npostpublish stage\n");
+    expect(methods(registry.mock)).toEqual([
+      "GET /stage-rec-a",
+      "GET /stage-rec-b",
+      "POST /-/stage/package/stage-rec-a",
+      "POST /-/stage/package/stage-rec-b",
+    ]);
+    expect(registry.uploads.map(it => it.command)).toEqual(["stage", "stage"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("an answer that asks for a one-time password is an error, not a prompt", async () => {
+    using registry = stageRegistry(() =>
+      Response.json({ error: "one-time pass needed" }, { status: 401, headers: { "www-authenticate": "OTP" } }),
+    );
+    using dir = stagePackage(registry.mock, {
+      name: "stage-otp",
+      version: "1.0.0",
+      scripts: { postpublish: "echo postpublish ran" },
+    });
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(err).toContain(`401 Unauthorized: http://localhost:${registry.mock.port}/-/stage/package/stage-otp`);
+    expect(err).toContain("one-time pass needed");
+    expect(out).not.toContain("Enter OTP");
+    expect(out + err).not.toContain("postpublish ran");
+    expect(out).not.toContain(" + stage-otp");
+    expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-otp"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("--otp is sent with the upload", async () => {
+    using registry = stageRegistry();
+    using dir = stagePackage(registry.mock, { name: "stage-with-otp", version: "1.0.0" });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish", "--otp", "123456");
+    expect(out).toEndWith(`\n + stage-with-otp@1.0.0 (staged with id ${stageId})\n`);
+    expect(registry.mock.requests).toEqual([
+      request("POST", "/-/stage/package/stage-with-otp", { otp: "123456", authType: "legacy" }),
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a 200 without JSON is an error", async () => {
+    using registry = stageRegistry(() => new Response("OK"));
+    using dir = stagePackage(registry.mock, {
+      name: "stage-not-json",
+      version: "1.0.0",
+      scripts: { postpublish: "echo postpublish ran" },
+    });
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(err).toContain(
+      "error: the registry answered 200 without JSON, so it is not known whether stage-not-json@1.0.0 was staged",
+    );
+    expect(out + err).not.toContain("postpublish ran");
+    expect(out).not.toContain(" + stage-not-json");
+    expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-not-json"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("an answer without a stageId is still a staged package", async () => {
+    using registry = stageRegistry(() => Response.json({ ok: true }));
+    using dir = stagePackage(registry.mock, { name: "stage-no-id", version: "1.0.0" });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(out).toEndWith("\n + stage-no-id@1.0.0 (staged)\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(unprintable)("%s in the stageId is printed escaped", async (_, raw, spelled) => {
+    using registry = stageRegistry(() => Response.json({ stageId: `a${raw}b` }));
+    using dir = stagePackage(registry.mock, { name: "stage-odd-id", version: "1.0.0" });
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(out).toEndWith(`\n + stage-odd-id@1.0.0 (staged with id a${spelled}b)\n`);
+    expect(out + err).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["an empty 200", () => new Response("")],
+    ["a 204", () => new Response(null, { status: 204 })],
+    ["null", () => Response.json(null)],
+    ["JSON with more after it", () => new Response("{}<html>")],
+  ])("%s is not a staged package", async (_, answer) => {
+    using registry = stageRegistry(answer);
+    using dir = stagePackage(registry.mock, {
+      name: "stage-no-body",
+      version: "1.0.0",
+      scripts: { postpublish: "echo postpublish ran" },
+    });
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(err).toMatch(
+      /^error: the registry answered 20[04] without JSON, so it is not known whether stage-no-body@1\.0\.0 was staged$/m,
+    );
+    expect(out + err).not.toContain("postpublish ran");
+    expect(out).not.toContain(" + stage-no-body");
+    expect(exitCode).toBe(1);
+  });
+
+  test("an empty stageId is no id", async () => {
+    using registry = stageRegistry(() => Response.json({ stageId: "" }));
+    using dir = stagePackage(registry.mock, { name: "stage-empty-id", version: "1.0.0" });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(out).toEndWith("\n + stage-empty-id@1.0.0 (staged)\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("a 404 is about the endpoint, not the package", async () => {
+    using registry = stageRegistry(() => Response.json({ error: "no such route" }, { status: 404 }));
+    using dir = stagePackage(registry.mock, {
+      name: "stage-no-endpoint",
+      version: "1.0.0",
+      scripts: { postpublish: "echo postpublish ran" },
+    });
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(err).toContain(`404 Not Found: http://localhost:${registry.mock.port}/-/stage/package/stage-no-endpoint`);
+    expect(err).toContain(" - no such route");
+    expect(err).not.toContain("does not exist in this registry");
+    expect(out + err).not.toContain("postpublish ran");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([307, 308])("a %d sends the upload again, to where it says", async status => {
+    const bodies: any[] = [];
+    using mock = mockRegistry(async (req, recorded) => {
+      if (req.method !== "POST") return new Response("not found", { status: 404 });
+      bodies.push(await req.json());
+      return recorded.pathname === "/moved"
+        ? Response.json({ stageId }, { status: 201 })
+        : new Response(null, { status, headers: { location: "/moved" } });
+    });
+    using dir = stagePackage(mock, { name: "stage-moved", version: "1.0.0" });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(out).toEndWith(`\n + stage-moved@1.0.0 (staged with id ${stageId})\n`);
+    expect(methods(mock)).toEqual(["POST /-/stage/package/stage-moved", "POST /moved"]);
+    expect(bodies[1]).toEqual(bodies[0]);
+    expect(bodies[1].name).toBe("stage-moved");
+    expect(exitCode).toBe(0);
+  });
+
+  test("the errors that bun publish has name bun stage publish", async () => {
+    using registry = stageRegistry();
+    using prerelease = stagePackage(registry.mock, { name: "stage-prerelease", version: "1.0.0-beta.1" });
+    using provenance = stagePackage(registry.mock, { name: "stage-provenance", version: "1.0.0" });
+
+    const results = await Promise.all([
+      bun(String(prerelease), "stage", "publish"),
+      bun(String(provenance), "stage", "publish", "--provenance"),
+    ]);
+    expect(results[0].err).toBe(
+      'error: prerelease needs a tag: 1.0.0-beta.1 would become "latest"\n' +
+        'note: pass a tag, for example bun stage publish --tag next, or --tag latest to publish it as "latest" anyway\n',
+    );
+    expect(results[1].err).toBe(
+      "error: --provenance is not supported yet: bun stage publish cannot generate provenance statements\n",
+    );
+    expect(results.map(it => it.exitCode)).toEqual([1, 1]);
+    expect(registry.mock.requests).toEqual([]);
+  });
+
+  test("--dry-run sends nothing", async () => {
+    using registry = stageRegistry();
+    using dir = stagePackage(registry.mock, { name: "stage-dry", version: "1.0.0" });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish", "--dry-run");
+    expect(out).toEndWith("\n + stage-dry@1.0.0 (dry-run)\n");
+    expect(registry.mock.requests).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([301, 302, 303])("a %d that turns the upload into a GET is an error", async status => {
+    // The GET gets an answer that would pass for a staged package.
+    using mock = mockRegistry(req =>
+      req.method === "POST"
+        ? new Response(null, { status, headers: { location: "/moved" } })
+        : Response.json({ stageId }),
+    );
+    using dir = stagePackage(mock, { name: "stage-redirect", version: "1.0.0" });
+
+    const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+    expect(err).toContain(
+      `error: the registry redirected the upload to http://localhost:${mock.port}/moved, so nothing was staged`,
+    );
+    expect(out).not.toContain(" + stage-redirect");
+    expect(methods(mock)).toEqual(["POST /-/stage/package/stage-redirect", "GET /moved"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("bun publish still sends a PUT, whatever publishConfig says", async () => {
+    const commands: (string | null)[] = [];
+    using mock = mockRegistry(req => {
+      commands.push(req.headers.get("npm-command"));
+      return new Response("OK");
+    });
+    using dir = stagePackage(mock, {
+      name: "stage-direct",
+      version: "1.0.0",
+      publishConfig: { stage: true, kind: "staged" },
+      scripts: { prepublishOnly: "echo prepublishOnly $npm_command", publish: "echo publish $npm_command" },
+    });
+
+    const { out, exitCode } = await publish(env, String(dir));
+    expect(out).toStartWith("bun publish v");
+    expect(out).toContain("prepublishOnly pack\n");
+    expect(out).toEndWith("\n + stage-direct@1.0.0\npublish publish\n");
+    expect(mock.requests).toEqual([request("PUT", "/stage-direct")]);
+    expect(commands).toEqual(["publish"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("bun publish has no --stage flag", async () => {
+    using registry = stageRegistry();
+    using dir = stagePackage(registry.mock, { name: "stage-flag", version: "1.0.0" });
+
+    for (const flag of ["--stage", "--staged"]) {
+      const { err, exitCode } = await publish(env, String(dir), flag);
+      expect(err).toBe(`error: bun publish has no ${flag} flag.\nnote: To stage a package, run bun stage publish\n`);
+      expect(exitCode).toBe(1);
+    }
+    const { err, exitCode } = await publish(env, String(dir), "--no-script");
+    expect(err).toStartWith("error: bun publish has no --no-script flag.\n");
+    expect(exitCode).toBe(1);
+    expect(registry.mock.requests).toEqual([]);
+  });
+
+  test("the flags go after the command", async () => {
+    using registry = stageRegistry();
+    using dir = stagePackage(registry.mock, { name: "stage-flags-first", version: "1.0.0" });
+
+    const results = await Promise.all([
+      // `stage` reads as the tag.
+      bun(String(dir), "--tag", "stage", "publish"),
+      bun(String(dir), "--recursive", "stage", "publish"),
+    ]);
+    expect(results[0].err).toBe('error: refusing to publish: the flags of bun stage publish go after "publish"\n');
+    expect(results[1].err).toBe(
+      'error: refusing to publish: --recursive must come after "publish"\n' +
+        "note: use bun stage publish --recursive, or bun run --filter='*' publish to run \"publish\" scripts\n",
+    );
+    expect(results.map(it => it.exitCode)).toEqual([1, 1]);
+    expect(registry.mock.requests).toEqual([]);
+  });
+
+  test("--help is that of bun stage publish", async () => {
+    using dir = tempDir("stage-help", {
+      "package.json": JSON.stringify({ scripts: { stage: "echo the stage script" } }),
+    });
+
+    const { out, exitCode } = await bun(String(dir), "stage", "publish", "--help");
+    expect(out).toContain("Usage: bun stage publish [flags] [dist]");
+    expect(out).toMatch(/^\s+--no-script\s+Stage the package even if the project has a "stage" script$/m);
+    expect(out).toMatch(/^\s+--tolerate-republish\s/m);
+    expect(out).toEndWith(`\n${scriptNote}`);
+    expect(out).not.toContain("the stage script");
+    expect(exitCode).toBe(0);
+  });
+
+  test("bun stage has no other command", async () => {
+    using registry = stageRegistry();
+    using dir = stagePackage(registry.mock, { name: "stage-other", version: "1.0.0" });
+
+    const results = await Promise.all([
+      bun(String(dir), "stage"),
+      bun(String(dir), "stage", "list"),
+      bun(String(dir), "stage", "approve", stageId),
+      bun(String(dir), "stage", "--tag", "next", "publish"),
+      bun(String(dir), "run", "stage", "publish"),
+    ]);
+    for (const { err, exitCode } of results) {
+      expect(err).toBe(
+        'error: Script not found "stage"\n' +
+          'note: The only bun stage command is bun stage publish, and its flags go after "publish"\n',
+      );
+      expect(exitCode).toBe(1);
+    }
+    expect(registry.mock.requests).toEqual([]);
+  });
+
+  describe("in a project that has a stage script", () => {
+    test("bun stage publish runs the script, and --no-script stages the package", async () => {
+      using registry = stageRegistry();
+      const scripts = { stage: "echo the stage script got" };
+      using dir = stagePackage(registry.mock, { name: "stage-owned", version: "1.0.0", scripts });
+
+      const [script, silent] = await Promise.all([
+        bun(String(dir), "stage", "publish", "--tag", "next"),
+        bun(String(dir), "--silent", "stage", "publish"),
+      ]);
+      expect(script.err).toBe(`${scriptNote}$ echo the stage script got publish --tag next\n`);
+      expect(script.out).toBe("the stage script got publish --tag next\n");
+      expect(silent).toEqual({ out: "the stage script got publish\n", err: "", exitCode: 0 });
+      expect(script.exitCode).toBe(0);
+      expect(registry.mock.requests).toEqual([]);
+
+      const results = await Promise.all([
+        bun(String(dir), "stage", "publish", "--no-script"),
+        bun(String(dir), "--no-script", "stage", "publish"),
+      ]);
+      for (const { out, exitCode } of results) {
+        expect(out).toStartWith("bun stage publish v");
+        expect(out).toEndWith(`\n + stage-owned@1.0.0 (staged with id ${stageId})\n`);
+        expect(exitCode).toBe(0);
+      }
+      expect(methods(registry.mock)).toEqual(Array(2).fill("POST /-/stage/package/stage-owned"));
+    });
+
+    test.each([["bun stage"], ["bun run stage"]])("%s runs a script that stages the package", async line => {
+      using registry = stageRegistry();
+      // A bun without the command would run the script again and again: `once.js` ends that.
+      const scripts = { stage: `${self} once.js && STAGE_SCRIPT_RAN=1 ${self} stage publish --tag next` };
+      using dir = stagePackage(
+        registry.mock,
+        { name: "stage-script", version: "1.0.0", scripts },
+        { "once.js": "if (process.env.STAGE_SCRIPT_RAN) process.exit(1);\n" },
+      );
+
+      const { out, exitCode } = await bun(String(dir), ...line.split(" ").slice(1));
+      expect(out).toEndWith(`\n + stage-script@1.0.0 (staged with id ${stageId})\n`);
+      expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-script"]);
+      expect(registry.uploads[0].manifest["dist-tags"]).toEqual({ next: "1.0.0" });
+      expect(exitCode).toBe(0);
+    });
+
+    test("bun stage publish gives the script that stages the package one word too many", async () => {
+      using registry = stageRegistry();
+      const scripts = { stage: `${self} once.js && STAGE_SCRIPT_RAN=1 ${self} stage publish --tag next` };
+      using dir = stagePackage(
+        registry.mock,
+        { name: "stage-script-publish", version: "1.0.0", scripts },
+        { "once.js": "if (process.env.STAGE_SCRIPT_RAN) process.exit(1);\n" },
+      );
+
+      const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+      expect(err).toStartWith(scriptNote);
+      expect(err).toContain("failed to read tarball: 'publish'");
+      expect(out).not.toContain(" + stage-script-publish");
+      expect(registry.mock.requests).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a prestage script can stage the package", async () => {
+      using registry = stageRegistry();
+      const scripts = {
+        prestage: `${self} once.js && STAGE_SCRIPT_RAN=1 ${self} stage publish`,
+        stage: "echo the stage script ran",
+      };
+      using dir = stagePackage(
+        registry.mock,
+        { name: "stage-prestage", version: "1.0.0", scripts },
+        { "once.js": "if (process.env.STAGE_SCRIPT_RAN) process.exit(1);\n" },
+      );
+
+      const { out, exitCode } = await bun(String(dir), "run", "stage");
+      expect(out).toEndWith(`\n + stage-prestage@1.0.0 (staged with id ${stageId})\nthe stage script ran\n`);
+      expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-prestage"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("it is the command in a stage script that another package manager runs", async () => {
+      using registry = stageRegistry();
+      const scripts = { stage: "echo the stage script ran" };
+      using dir = stagePackage(registry.mock, { name: "stage-by-npm", version: "1.0.0", scripts });
+      using other = tempDir("stage-by-npm-other", { "package.json": "{}" });
+
+      const as = async (npm_package_json: string) => {
+        await using proc = spawn({
+          cmd: [bunExe(), "stage", "publish"],
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+          stdin: "ignore",
+          env: { ...env, npm_lifecycle_event: "stage", npm_package_json },
+        });
+        const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { out, err, exitCode };
+      };
+      const [own, others] = await Promise.all([
+        as(join(String(dir), "package.json")),
+        as(join(String(other), "package.json")),
+      ]);
+      expect(own.err).toBe("");
+      expect(own.out).toEndWith(`\n + stage-by-npm@1.0.0 (staged with id ${stageId})\n`);
+      expect(others.err).toBe(`${scriptNote}$ echo the stage script ran publish\n`);
+      expect(others.out).toBe("the stage script ran publish\n");
+      expect([own.exitCode, others.exitCode]).toEqual([0, 0]);
+      expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-by-npm"]);
+    });
+
+    test("bun stage publish runs node_modules/.bin/stage", async () => {
+      using registry = stageRegistry();
+      using dir = stagePackage(registry.mock, { name: "stage-bin", version: "1.0.0" });
+      writeBinCommand(String(dir), "stage", "the executable ran");
+
+      const executable = await bun(String(dir), "stage", "publish");
+      // On Windows the executable is a batch file, and `echo` ends its line with CRLF.
+      expect(executable.out.match(/^the executable .*$/gm)).toEqual(["the executable ran"]);
+      expect(executable).toMatchObject({ err: fileNote, exitCode: 0 });
+      expect(registry.mock.requests).toEqual([]);
+
+      const { out, err, exitCode } = await bun(String(dir), "stage", "publish", "--no-script");
+      expect(err).toBe("");
+      expect(out).toEndWith(`\n + stage-bin@1.0.0 (staged with id ${stageId})\n`);
+      expect(exitCode).toBe(0);
+    });
+
+    test("a package.json that does not parse and may have the script stops it", async () => {
+      using registry = stageRegistry();
+      using dir = tempDir("stage-unparsable", {
+        "package.json": '{\n  "name": "stage-unparsable",\n  "version": "1.0.0",\n  "scripts": { "stage": "echo the',
+        "bunfig.toml": mockBunfig(registry.mock),
+      });
+
+      const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+      expect(err).toEndWith(
+        'note: package.json may have a "stage" script, so nothing was run\n' +
+          "  Fix the file, or pass --no-script to skip the script\n",
+      );
+      expect(out).toBe("");
+      expect(registry.mock.requests).toEqual([]);
+      expect(exitCode).toBe(2);
+    });
+
+    test("flags of bun with a value can come first", async () => {
+      using registry = stageRegistry();
+      const pkg = { name: "stage-cwd", version: "1.0.0", scripts: { stage: "echo the stage script ran" } };
+      using dir = tempDir("stage-cwd", {
+        "pkg/package.json": JSON.stringify(pkg),
+        "pkg/bunfig.toml": mockBunfig(registry.mock),
+        "pkg/.env.stage": "A=1\n",
+      });
+
+      const results = await Promise.all([
+        bun(String(dir), "--cwd", "pkg", "stage", "publish", "--no-script"),
+        bun(join(String(dir), "pkg"), "--env-file", ".env.stage", "stage", "publish", "--no-script"),
+      ]);
+      for (const { out, exitCode } of results) {
+        expect(out).toEndWith(`\n + stage-cwd@1.0.0 (staged with id ${stageId})\n`);
+        expect(exitCode).toBe(0);
+      }
+      const script = await bun(String(dir), "--cwd", "pkg", "stage", "publish");
+      expect(script.out).toBe("the stage script ran publish\n");
+      expect(methods(registry.mock)).toEqual(Array(2).fill("POST /-/stage/package/stage-cwd"));
+    });
+
+    test("bun stage publish runs stage.ts, which can stage the package", async () => {
+      using registry = stageRegistry();
+      using dir = stagePackage(
+        registry.mock,
+        { name: "stage-file", version: "1.0.0" },
+        {
+          // A bun without the command would run this file again and again.
+          "stage.ts": `
+            if (process.env.STAGE_FILE_RAN) process.exit(1);
+            console.log("stage.ts got", process.argv.slice(2).join(" "));
+            const staged = Bun.spawnSync([process.execPath, "stage", "publish"], {
+              env: { ...process.env, STAGE_FILE_RAN: "1" },
+              stdio: ["ignore", "inherit", "inherit"],
+            });
+            process.exit(staged.exitCode);
+          `,
+        },
+      );
+
+      const { out, err, exitCode } = await bun(String(dir), "stage", "publish");
+      expect(err).toBe(fileNote);
+      expect(out).toStartWith("stage.ts got publish\nbun stage publish v");
+      expect(out).toEndWith(`\n + stage-file@1.0.0 (staged with id ${stageId})\n`);
+      expect(methods(registry.mock)).toEqual(["POST /-/stage/package/stage-file"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+});

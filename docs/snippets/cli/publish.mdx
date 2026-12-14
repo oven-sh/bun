@@ -111,6 +111,18 @@ bun publish --otp 123456
 
 </ParamField>
 
+### Staged Publishing
+
+```bash terminal icon="terminal"
+bun stage publish dist
+```
+
+`bun stage publish` uploads the package as a staged version, which is not public until a maintainer approves it with 2FA. It takes the options of `bun publish`, and one more:
+
+<ParamField path="--no-script" type="boolean">
+  Stage the package even if the project has a `stage` script. Without this flag, `bun stage publish` runs that script.
+</ParamField>
+
 ### Registry Configuration
 
 #### Custom Registry

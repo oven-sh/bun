@@ -2,6 +2,7 @@
 
 #include "AsyncContextFrame.h"
 #include "GeneratedDomContext.h"
+#include "SharedNative.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCellButterfly.h>
 #include <JavaScriptCore/JSPromise.h>
@@ -92,6 +93,7 @@ enum Field : unsigned {
     OnFulfilled,
     OnRejected,
     Context,
+    // Of the context on the root VM, and of the owner on any other.
     ThreadIdentifier,
     Result,
     NumberOfFields,
@@ -110,17 +112,22 @@ static JSValue didSettle(JSGlobalObject* globalObject, CallFrame* callFrame, Fie
     auto& vm = getVM(globalObject);
     auto* reaction = uncheckedDowncast<JSCellButterfly>(callFrame->uncheckedArgument(1));
     reaction->setIndex(vm, Result, callFrame->uncheckedArgument(0));
-    auto thread = reaction->get(ThreadIdentifier).asUInt32AsAnyInt();
-    if (thread == defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier())
+    VM& home = reaction->owningVM();
+    uint64_t thread = reaction->get(ThreadIdentifier).asAnyInt();
+    if (home.isThreadVM() ? Bindgen::isCurrentThread(vm, { home, thread }) : thread == defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier())
         return run(globalObject, reaction, handler);
 
     reaction->setIndex(vm, handler, AsyncContextFrame::withAsyncContextIfNeeded(globalObject, reaction->get(handler)));
     // Unlike a Strong, this can be undone by either thread.
     gcProtect(reaction);
     auto unprotect = makeScopeExit([reaction] { gcUnprotect(reaction); });
-    WebCore::ScriptExecutionContext::postTaskTo(thread, [globalObject, reaction, handler, unprotect = WTF::move(unprotect)](WebCore::ScriptExecutionContext&) {
+    auto task = [globalObject, reaction, handler, unprotect = WTF::move(unprotect)](auto&...) {
         run(globalObject, reaction, handler);
-    });
+    };
+    if (home.isThreadVM())
+        postToOwner({ home, thread }, WTF::move(task));
+    else
+        WebCore::ScriptExecutionContext::postTaskTo(static_cast<WebCore::ScriptExecutionContextIdentifier>(thread), WTF::move(task));
     return jsUndefined();
 }
 
@@ -143,7 +150,7 @@ void add(Zig::GlobalObject* globalObject, JSPromise* promise, Handler onFulfille
     reaction->setIndex(vm, OnFulfilled, globalObject->thenable(onFulfilled));
     reaction->setIndex(vm, OnRejected, globalObject->thenable(onRejected));
     reaction->setIndex(vm, Context, context);
-    reaction->setIndex(vm, ThreadIdentifier, jsNumber(defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier()));
+    reaction->setIndex(vm, ThreadIdentifier, jsNumber(vm.isThreadVM() ? Bindgen::becomeOwnerThatTakesTasks(vm) : defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier()));
     promise->performPromiseThenWithContext(vm, globalObject, globalObject->thenable(didFulfill), globalObject->thenable(didReject), jsUndefined(), reaction);
 }
 

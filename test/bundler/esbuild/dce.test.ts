@@ -3977,6 +3977,20 @@ describe("bundler", () => {
       run: { stdout: "1\n2" },
     });
   }
+  // Such a file is parsed twice.
+  itBundled("dce/NoSideEffectsCommentOnReassignedFunctionWithGlobAlias", {
+    files: {
+      "/entry.js": /* js */ `
+        /* @__NO_SIDE_EFFECTS__ */ function f() {}
+        f = console.log;
+        f(Object.values(import.meta.glob("@/*.js", { eager: true }))[0].default);
+      `,
+      "/pages/a.js": `export default "a"`,
+      "/tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./pages/*"] } } }),
+    },
+    minifySyntax: true,
+    run: { stdout: "a" },
+  });
   itBundled("dce/NoSideEffectsComment", {
     files: {
       "/entry.ts": /* ts */ `

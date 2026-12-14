@@ -1,6 +1,4 @@
-use bun_ast::Log;
 use bun_core::strings;
-use bun_js_parser::ImportMetaGlobHost;
 use bun_paths::Path;
 
 use crate::dir_info::{DirInfo, DirInfoRef};
@@ -12,23 +10,6 @@ use crate::tsconfig_json::TSConfigJSON;
 type GlobInDir = (Vec<u8>, Vec<u8>);
 
 impl Resolver<'_> {
-    /// # Safety
-    /// `this` must outlive the parse, which may only call it from this thread.
-    pub unsafe fn import_meta_glob_host(this: *mut Self, log: &Log) -> ImportMetaGlobHost<'_> {
-        unsafe fn resolve_alias(
-            resolver: *mut (),
-            log: &Log,
-            importer_dir: &[u8],
-            glob: &[u8],
-        ) -> Option<GlobInDir> {
-            // SAFETY: `resolver` is the `this` below.
-            let resolver = unsafe { &mut *resolver.cast::<Resolver<'_>>() };
-            (resolver.log).redirect_to(log, || resolver.import_meta_glob_alias(importer_dir, glob))
-        }
-        // SAFETY: the caller's contract.
-        unsafe { ImportMetaGlobHost::new(this.cast(), log, resolve_alias) }
-    }
-
     /// Resolves a pattern like `@/pages/*.tsx` or `#pages/*.tsx`, in the same order as an import path.
     pub fn import_meta_glob_alias(
         &mut self,

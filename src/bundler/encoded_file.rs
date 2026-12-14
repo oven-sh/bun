@@ -59,8 +59,9 @@ pub(crate) fn fragment<'a>(source: &Source<'a>) -> &'a [u8] {
 
 pub(crate) fn get_ast(
     log: &Log,
-    options: &'static mut BundleOptions,
-    parser_options: bun_js_parser::ParserOptions<'static>,
+    options: &BundleOptions,
+    define: &'static bun_js_parser::Define,
+    parser_options: bun_js_parser::ParserOptions<'static, '_>,
     bump: &'static bun_alloc::Arena,
     source: &'static Source<'static>,
     loader: Loader,
@@ -102,7 +103,7 @@ pub(crate) fn get_ast(
     };
     let ast = bun_js_parser::new_lazy_export_ast(
         bump,
-        &mut options.define,
+        define,
         parser_options,
         log,
         value,

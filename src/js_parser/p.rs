@@ -202,7 +202,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) jsx_transform: JSXTransformType,
     pub(crate) macro_: MacroState<'a>,
     pub(crate) arena: &'a Bump,
-    pub(crate) options: ParserOptions<'a>,
+    pub(crate) options: ParserOptions<'a, 'log>,
+    pub(crate) host: Option<&'log mut dyn crate::Host>,
     pub(crate) define: &'a Define,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub lexer: js_lexer::Lexer<'a, 'log>,
@@ -8313,7 +8314,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
         mut lexer: js_lexer::Lexer<'a, 'log>,
-        mut opts: ParserOptions<'a>,
+        mut opts: ParserOptions<'a, 'log>,
     ) -> Self {
         // One symbol per 16 source bytes covers the vast majority of real files in a single allocation.
         let estimated_symbol_count = source.contents.len() / 16;
@@ -8414,6 +8415,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
                 has_catch: false,
             },
             source,
+            host: None,
             macro_: MacroState::init(),
             current_scope: scope,
             outer_scopes: BumpVec::new_in(arena),

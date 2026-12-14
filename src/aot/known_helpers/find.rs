@@ -251,6 +251,25 @@ pub(super) fn find_global(path: &[&str]) -> Option<BuiltinId> {
     Some(builtin)
 }
 
+pub(super) fn names_global(file: &FindInput<'_, '_>, expression: ExprId, path: &[&str]) -> bool {
+    let (hir, bound) = (file.hir, file.bound);
+    let Some((last, holders)) = path.split_last() else {
+        return false;
+    };
+    let expression = hir.skip_type_assertions(expression);
+    if file.decisions.decision(expression) != Decision::Unknown {
+        return false;
+    }
+    let is_last = |name: Atom| file.atoms.bytes(name) == last.as_bytes();
+    match hir[expression].kind {
+        ExprKind::Ident(name) => {
+            holders.is_empty() && is_last(name) && is_global_name(bound, expression)
+        }
+        _ => plain_member(hir, expression)
+            .is_some_and(|(object, name)| is_last(name) && names_global(file, object, holders)),
+    }
+}
+
 /// The functions with the signature of a published function.
 pub(super) fn find_candidates(hir: &hir::File<'_>, signatures: &Signatures) -> Vec<FnId> {
     let mut candidates = Vec::new();
@@ -567,27 +586,8 @@ impl<'a, 's> Finder<'a, 's> {
         definition.is_some_and(|definition| {
             !definition.is_stored_again
                 && recorded == BindingStability::Stable
-                && self.names_global(definition.value, path)
+                && names_global(self.file, definition.value, path)
         })
-    }
-
-    fn names_global(&self, expression: ExprId, path: &[&str]) -> bool {
-        let (hir, bound) = (self.file.hir, self.file.bound);
-        let Some((last, holders)) = path.split_last() else {
-            return false;
-        };
-        let expression = hir.skip_type_assertions(expression);
-        if self.file.decisions.decision(expression) != Decision::Unknown {
-            return false;
-        }
-        let is_last = |name: Atom| self.file.atoms.bytes(name) == last.as_bytes();
-        match hir[expression].kind {
-            ExprKind::Ident(name) => {
-                holders.is_empty() && is_last(name) && is_global_name(bound, expression)
-            }
-            _ => plain_member(hir, expression)
-                .is_some_and(|(object, name)| is_last(name) && self.names_global(object, holders)),
-        }
     }
 
     fn find_owner(&self, function: FnId) -> Option<SymbolId> {

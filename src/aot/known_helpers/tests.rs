@@ -10,6 +10,7 @@ use super::wrappers::{AfterThrow, Wrapper, WrapperArgument, WrapperKind};
 use super::{KnownHelpers, Reference, is_made_behind};
 use crate::ir::run_serially;
 use crate::modules::testing::{file_named, with_graph};
+use bun_sema::atom::known;
 use bun_sema::hir::{ExprId, ExprKind, StmtId, StmtKind};
 
 pub(super) const CREATE_BINDING: &str = r#"var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
@@ -1063,6 +1064,7 @@ fn functions_that_wrap_modules_are_known_by_what_they_do() {
         kind: WrapperKind::CommonJs,
         takes_literal: false,
         after_throw: AfterThrow::AnswersWhatIsThere,
+        exports: Some(known::exports),
         arguments: [Exports, Module, Undefined],
     };
     for wrapper in [
@@ -1108,6 +1110,7 @@ fn functions_that_wrap_modules_are_known_by_what_they_do() {
     }
     let esm = Wrapper {
         kind: WrapperKind::Esm,
+        exports: None,
         arguments: [Undefined; 3],
         ..plain
     };

@@ -1,8 +1,8 @@
 use super::Reference;
 use super::canonical::{CanonicalBody, CanonicalFunction, OuterName, canonical_body};
-use super::find::FindInput;
+use super::find::{FindInput, names_global};
 use super::published::Shape;
-use super::quiet::{has_fixed_binding, is_global_name};
+use super::quiet::{has_fixed_binding, is_global_undefined};
 use super::table::TableEntry;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Decl, SymbolId};
@@ -42,9 +42,12 @@ pub struct Wrapper {
     /// The body is the only property of a literal.
     pub takes_literal: bool,
     pub after_throw: AfterThrow,
+    /// The name under which the object of a module holds its exports.
+    pub exports: Option<Atom>,
     pub arguments: [WrapperArgument; 3],
 }
 
+const LISTS_OF_NAMES: [&[&str]; 2] = [&["Object", "keys"], &["Object", "getOwnPropertyNames"]];
 const GET_OWN_PROPERTY_NAMES: Reference = Reference::Global(&["Object", "getOwnPropertyNames"]);
 
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -103,6 +106,7 @@ struct Evaluator<'a, 's> {
     body: Body,
     call: Option<CallOfBody>,
     has_made_module: bool,
+    exports: Option<Atom>,
     outer_names: Vec<OuterName>,
     globals: Vec<ExprId>,
 }
@@ -148,6 +152,7 @@ pub(super) fn find_wrapper(
         body: Body::IsNotCalled,
         call: None,
         has_made_module: false,
+        exports: None,
         outer_names: Vec::new(),
         globals: Vec::new(),
     };
@@ -294,6 +299,7 @@ impl Evaluator<'_, '_> {
             kind,
             takes_literal: call.is_in_literal,
             after_throw,
+            exports: self.exports,
             arguments,
         })
     }
@@ -478,9 +484,7 @@ impl Evaluator<'_, '_> {
             ExprKind::False => Ok(Value::Boolean(false)),
             ExprKind::Number(number) => Ok(Value::Number(hir.numbers[number as usize])),
             ExprKind::Fn(function) => Ok(Value::Function(function)),
-            ExprKind::Ident(known::undefined) if is_global_name(self.file.bound, expression) => {
-                Ok(Value::Undefined)
-            }
+            _ if is_global_undefined(hir, self.file.bound, expression) => Ok(Value::Undefined),
             ExprKind::Ident(_) => match self.find_variable(expression) {
                 Some(value) => Ok(*value),
                 None => Err(Stop::Unknown),
@@ -490,14 +494,20 @@ impl Evaluator<'_, '_> {
                     return Err(Stop::Unknown);
                 };
                 let property = hir[property];
-                let is_exports = property.kind == PropKind::Init
-                    && matches!(property.key, PropKey::Name(known::exports))
+                let PropKey::Name(name) = property.key else {
+                    return Err(Stop::Unknown);
+                };
+                let is_plain = property.kind == PropKind::Init
+                    && !hir::is_proto_setter(&property)
                     && matches!(hir[property.value].kind, ExprKind::Object(held) if held.is_empty());
                 let is_first = self.body != Body::IsNotCalled
                     && self.call.is_none()
                     && !core::mem::replace(&mut self.has_made_module, true);
                 let holds_module = |entry: &(SymbolId, Value)| entry.1 == Value::Module;
-                match is_exports && is_first && !self.variables.iter().any(holds_module) {
+                if !is_plain || !is_first || self.variables.iter().any(holds_module) {
+                    return Err(Stop::Unknown);
+                }
+                match *self.exports.get_or_insert(name) == name {
                     true => Ok(Value::Module),
                     false => Err(Stop::Unknown),
                 }
@@ -582,7 +592,7 @@ impl Evaluator<'_, '_> {
         let (object, key) = hir.member_key(member).ok_or(Stop::Unknown)?;
         let object = self.evaluate(object)?;
         let found = match (object, key) {
-            (Value::Module, MemberKey::Name(known::exports)) => {
+            (Value::Module, MemberKey::Name(name)) if self.exports == Some(name) => {
                 match self.body != Body::IsNotCalled && self.call.is_none() {
                     true => Value::FirstExports,
                     false => Value::Exports,
@@ -619,22 +629,13 @@ impl Evaluator<'_, '_> {
                     _ => false,
                 }
             }
-            ExprKind::Dot {
-                obj,
-                name,
-                chain: Chain::No,
-                ..
-            } if is_global_name(bound, obj) => {
-                let is_object = |name: Atom| self.file.atoms.bytes(name) == b"Object";
-                let lists = matches!(hir[obj].kind, ExprKind::Ident(name) if is_object(name))
-                    && matches!(
-                        self.file.atoms.bytes(name),
-                        b"keys" | b"getOwnPropertyNames"
-                    );
-                if lists && !self.globals.contains(&obj) {
+            ExprKind::Dot { obj, .. } => {
+                let mut lists = LISTS_OF_NAMES.iter();
+                let is_list = lists.any(|path| names_global(self.file, callee, path));
+                if is_list && !self.globals.contains(&obj) {
                     self.globals.push(obj);
                 }
-                lists
+                is_list
             }
             _ => false,
         }

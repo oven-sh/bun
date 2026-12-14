@@ -151,6 +151,9 @@ fn classify(shape: Shape) -> Option<WrapperShape> {
     let Shape::Wrapper(wrapper) = shape else {
         return None;
     };
+    if !matches!(wrapper.exports, None | Some(known::exports)) {
+        return None;
+    }
     Some(WrapperShape {
         kind: match wrapper.kind {
             WrapperKind::CommonJs => InnerModuleKind::CommonJs,

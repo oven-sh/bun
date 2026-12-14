@@ -48,6 +48,10 @@ pub(super) fn is_global_name(bound: &Bound<'_>, name: ExprId) -> bool {
     bound.binding(name) == Binding::Free && has_fixed_binding(bound, name)
 }
 
+pub(super) fn is_global_undefined(hir: &hir::File<'_>, bound: &Bound<'_>, name: ExprId) -> bool {
+    matches!(hir[name].kind, ExprKind::Ident(known::undefined)) && is_global_name(bound, name)
+}
+
 pub(super) fn plain_member(hir: &hir::File<'_>, expression: ExprId) -> Option<(ExprId, Atom)> {
     let (ExprKind::Dot {
         chain: Chain::No, ..

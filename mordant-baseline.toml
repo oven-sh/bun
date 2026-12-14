@@ -179,7 +179,6 @@
 [bun_sourcemap]
 "bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3
 "bound_checked_only_in_debug:src/sourcemap/InternalSourceMap.rs" = 1
-"field_valid_only_when:src/sourcemap/Chunk.rs" = 1
 "field_valid_only_when:src/sourcemap/lib.rs" = 1
 
 [bun_spawn]

@@ -78,6 +78,8 @@ describe.each([
     "contextOfBodyStaysThere",
     "contextOfThenStaysThere",
     "consumerIsResumedByOtherThread",
+    "builtinsAreTailCalledByValue",
+    "stubsCallCodeWithSharedValues",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

@@ -56,6 +56,11 @@ describe.each([
     "elementsOfLiteralGrow",
     "elementsAreOverwrittenWhileJoined",
     "sparseElementsAreRehashed",
+    "arrayWithPrivateFieldsIsShifted",
+    "arrayThatIsPrototypeIsShifted",
+    "hasInstanceGivesItsPlaceAway",
+    "prototypePropertyGivesItsPlaceAway",
+    "superReadsGettersOfView",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

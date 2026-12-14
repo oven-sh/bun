@@ -1011,6 +1011,37 @@ describe("the main thread after the first Thread", () => {
   );
 
   prints(
+    "runs a file again that was in the cache when it was fetched and has been deleted since",
+    {
+      "main.mjs": `require("./lib.cjs"); print([require("./both.mjs").value, runs]);`,
+      "both.mjs": `import "./deletes.cjs"; export { value } from "./lib.cjs";`,
+      "deletes.cjs": `onThread(() => delete require.cache[require.resolve("./lib.cjs")]);`,
+      "lib.cjs": `ran("lib"); exports.value = 1;`,
+    },
+    [1, { lib: 2 }],
+  );
+
+  prints(
+    "gets the exports of a file that a thread keeps reloading",
+    {
+      "main.mjs": `
+        const path = require.resolve("./lib.cjs"), state = { isDone: false }, values = new Set();
+        const thread = new Thread(() => {
+          for (; !Atomics.load(state, "isDone"); signal("reloaded")) delete require.cache[path], require(path);
+        });
+        for (let round = 0; round < 40; round++) {
+          until("reloaded", (runs.lib ?? 0) + 2);
+          values.add((await import(path)).value);
+        }
+        Atomics.store(state, "isDone", true);
+        thread.join();
+        print([...values]);`,
+      "lib.cjs": `ran("lib"); exports.value = 1;`,
+    },
+    [1],
+  );
+
+  prints(
     "asks an asynchronous plugin once for a module that it cannot require",
     {
       "main.mjs": /* js */ `

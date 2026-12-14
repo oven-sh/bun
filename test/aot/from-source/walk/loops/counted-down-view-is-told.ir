@@ -14,7 +14,7 @@
 # print(table[name](new Float64Array([0.5, 1])));
 # -- end of source
 # RUN: compile ArrayOrUint8ArrayLoopsVersioned mechanisms=all
-# CHECK: statistic ArrayOrUint8ArrayLoopsVersioned 1
+# CHECK: statistic ArrayOrUint8ArrayLoopsVersioned 2
 # RUN(SHELL): run-in-shell mechanisms=all
 # SHELL: 9
 # SHELL-NEXT: 303

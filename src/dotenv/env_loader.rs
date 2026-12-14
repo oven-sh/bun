@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -154,7 +154,7 @@ pub struct Loader {
     pub(crate) reject_unauthorized: Cell<Option<bool>>,
 
     // Local POD mirror of `bun_s3_signing::S3Credentials` — see type doc above.
-    aws_credentials: Option<S3Credentials>,
+    aws_credentials: OnceCell<S3Credentials>,
 }
 
 static DID_LOAD_CCACHE_PATH: AtomicBool = AtomicBool::new(false);
@@ -247,61 +247,57 @@ impl Loader {
             .is_some()
     }
 
-    pub fn get_s3_credentials(&mut self) -> &S3Credentials {
-        if self.aws_credentials.is_none() {
-            // Copy to `Box<[u8]>` so the cached struct owns its bytes and we
-            // can release the `&self` borrow before writing `&mut self.aws_credentials`.
-            // One-shot and cached — copies are negligible.
-            let access_key_id: Box<[u8]> = self
-                .get(b"S3_ACCESS_KEY_ID")
-                .or_else(|| self.get(b"AWS_ACCESS_KEY_ID"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let secret_access_key: Box<[u8]> = self
-                .get(b"S3_SECRET_ACCESS_KEY")
-                .or_else(|| self.get(b"AWS_SECRET_ACCESS_KEY"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let region: Box<[u8]> = self
-                .get(b"S3_REGION")
-                .or_else(|| self.get(b"AWS_REGION"))
-                .map(Box::from)
-                .unwrap_or_default();
+    pub fn get_s3_credentials(&self) -> &S3Credentials {
+        if let Some(known) = self.aws_credentials.get() {
+            return known;
+        }
+        let access_key_id: Box<[u8]> = self
+            .get(b"S3_ACCESS_KEY_ID")
+            .or_else(|| self.get(b"AWS_ACCESS_KEY_ID"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let secret_access_key: Box<[u8]> = self
+            .get(b"S3_SECRET_ACCESS_KEY")
+            .or_else(|| self.get(b"AWS_SECRET_ACCESS_KEY"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let region: Box<[u8]> = self
+            .get(b"S3_REGION")
+            .or_else(|| self.get(b"AWS_REGION"))
+            .map(Box::from)
+            .unwrap_or_default();
 
-            let mut endpoint: Box<[u8]> = Box::default();
-            let mut scheme = HttpScheme::Https;
-            if let Some(parsed) = self
-                .get(b"S3_ENDPOINT")
-                .or_else(|| self.get(b"AWS_ENDPOINT"))
-                .and_then(URL::parse_s3_endpoint)
-            {
-                endpoint = parsed.host_with_path;
-                scheme = parsed.scheme;
-            }
-
-            let bucket: Box<[u8]> = self
-                .get(b"S3_BUCKET")
-                .or_else(|| self.get(b"AWS_BUCKET"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let session_token: Box<[u8]> = self
-                .get(b"S3_SESSION_TOKEN")
-                .or_else(|| self.get(b"AWS_SESSION_TOKEN"))
-                .map(Box::from)
-                .unwrap_or_default();
-
-            self.aws_credentials = Some(S3Credentials {
-                access_key_id,
-                secret_access_key,
-                region,
-                endpoint,
-                bucket,
-                session_token,
-                scheme,
-            });
+        let mut endpoint: Box<[u8]> = Box::default();
+        let mut scheme = HttpScheme::Https;
+        if let Some(parsed) = self
+            .get(b"S3_ENDPOINT")
+            .or_else(|| self.get(b"AWS_ENDPOINT"))
+            .and_then(URL::parse_s3_endpoint)
+        {
+            endpoint = parsed.host_with_path;
+            scheme = parsed.scheme;
         }
 
-        self.aws_credentials.as_ref().unwrap()
+        let bucket: Box<[u8]> = self
+            .get(b"S3_BUCKET")
+            .or_else(|| self.get(b"AWS_BUCKET"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let session_token: Box<[u8]> = self
+            .get(b"S3_SESSION_TOKEN")
+            .or_else(|| self.get(b"AWS_SESSION_TOKEN"))
+            .map(Box::from)
+            .unwrap_or_default();
+
+        self.aws_credentials.get_or_init(|| S3Credentials {
+            access_key_id,
+            secret_access_key,
+            region,
+            endpoint,
+            bucket,
+            session_token,
+            scheme,
+        })
     }
 
     /// Checks whether `NODE_TLS_REJECT_UNAUTHORIZED` is set to `0` (matching
@@ -537,7 +533,7 @@ impl Loader {
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
+            aws_credentials: OnceCell::new(),
         }
     }
 
@@ -551,7 +547,7 @@ impl Loader {
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
+            aws_credentials: OnceCell::new(),
         })
     }
 
@@ -566,7 +562,7 @@ impl Loader {
             quiet_loaded_files: self.quiet_loaded_files,
             did_load_process: self.did_load_process,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
+            aws_credentials: OnceCell::new(),
         })
     }
 

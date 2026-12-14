@@ -5350,7 +5350,9 @@ impl VirtualMachine {
         self.restore_test_time_zone();
         if let Some(snapshot) = self.test_isolation_state.proxy_env.get() {
             let mut slots = self.proxy_env_storage.lock();
-            slots.restore(&mut self.transpiler.env_mut().map, snapshot);
+            // SAFETY: `restore` reaches the loader's map through this reference alone.
+            let env = unsafe { self.transpiler.env_mut() };
+            slots.restore(&mut env.map, snapshot);
         }
     }
 

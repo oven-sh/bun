@@ -142,9 +142,8 @@ pub struct WrappedModules {
 
 struct WrapperShape {
     kind: InnerModuleKind,
-    caches_evaluation_error: bool,
     takes_literal: bool,
-    runs_again_after_throw: bool,
+    after_throw: AfterThrow,
     arguments: [WrapperArgument; 3],
 }
 
@@ -160,9 +159,8 @@ fn classify(shape: Shape) -> Option<WrapperShape> {
             WrapperKind::CommonJs => InnerModuleKind::CommonJs,
             WrapperKind::Esm => InnerModuleKind::Esm,
         },
-        caches_evaluation_error: wrapper.after_throw == AfterThrow::ThrowsAgain,
         takes_literal: wrapper.takes_literal,
-        runs_again_after_throw: wrapper.after_throw == AfterThrow::RunsBodyAgain,
+        after_throw: wrapper.after_throw,
         arguments: wrapper.arguments,
     })
 }
@@ -531,7 +529,7 @@ impl Finder<'_, '_> {
                 kind: shape.kind,
                 holder,
                 statement,
-                caches_evaluation_error: shape.caches_evaluation_error,
+                caches_evaluation_error: shape.after_throw == AfterThrow::ThrowsAgain,
                 exports_parameter,
                 module_parameter,
                 require_parameter: None,
@@ -546,7 +544,7 @@ impl Finder<'_, '_> {
             requests: Vec::new(),
             is_refused: false,
             exposes_module_object: false,
-            runs_again_after_throw: shape.runs_again_after_throw,
+            runs_again_after_throw: shape.after_throw == AfterThrow::RunsBodyAgain,
             other_exports,
         })
     }
@@ -630,7 +628,7 @@ impl Finder<'_, '_> {
                 .and_then(|known| classify(known.shape))
                 .filter(|shape| {
                     let [first, second, _] = shape.arguments;
-                    !shape.runs_again_after_throw
+                    shape.after_throw != AfterThrow::RunsBodyAgain
                         && first != WrapperArgument::Module
                         && second != WrapperArgument::Exports
                 });

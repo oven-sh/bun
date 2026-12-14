@@ -633,7 +633,7 @@ pub(crate) fn open_in_editor<'a>(
 
     EDITOR_CONTEXT.with(|cell| {
         let edit = &mut *cell.borrow_mut();
-        let env = vm.transpiler.env_mut();
+        let env = vm.env_loader();
         let mut editor_choice: Option<Editor> = None;
 
         if let Some(name) = editor_name {
@@ -1304,9 +1304,8 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
     // T2 POD mirror; lift it into the refcounted `bun_s3_signing::S3Credentials`
     // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
-    let env_creds = crate::webcore::fetch::s3_credentials_from_env(
-        vm.transpiler.env_mut().get_s3_credentials(),
-    );
+    let env_creds =
+        crate::webcore::fetch::s3_credentials_from_env(vm.env_loader().get_s3_credentials());
     let aws_options = match crate::webcore::s3::credentials_jsc::get_credentials_with_options(
         &env_creds,
         Default::default(),
@@ -1509,7 +1508,8 @@ pub(crate) mod environment_variables {
         // bytes stay alive; if not, they're freed now.
         *slot.ptr = None;
 
-        let env_map = &mut vm.transpiler.env_mut().map;
+        // SAFETY: until this returns, nothing reaches the loader but through `env_map`.
+        let env_map = unsafe { &mut vm.transpiler.env_mut().map };
 
         // `delete process.env.X`
         if value.tag() == bun_core::Tag::Dead {

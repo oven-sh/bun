@@ -604,16 +604,13 @@ fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written:
 
 const BYTES_PARSED_IN_THE_FIRST_ROUND: usize = 16 << 20;
 
-fn find_importers_below_roots(
-    imports: &[Vec<(usize, bool)>],
-    is_imported: &[bool],
-    is_root: &dyn Fn(usize) -> bool,
-) -> Vec<Option<usize>> {
-    let mut taken_by: Vec<Option<usize>> = vec![None; imports.len()];
-    let mut pending: Vec<usize> = (0..imports.len()).filter(|&it| is_root(it)).collect();
+fn find_importers_below_roots(places: &[PlaceOfImporter]) -> Vec<Option<usize>> {
+    let mut taken_by: Vec<Option<usize>> = vec![None; places.len()];
+    let mut pending: Vec<usize> = (0..places.len()).filter(|&it| places[it].is_root).collect();
     while let Some(importer) = pending.pop() {
-        for &(imported, takes_for_itself) in &imports[importer] {
-            if (takes_for_itself || is_imported[importer]) && taken_by[imported].is_none() {
+        let place = &places[importer];
+        for &(imported, takes_for_itself) in &place.imports {
+            if (takes_for_itself || place.is_imported) && taken_by[imported].is_none() {
                 let through = taken_by[importer].filter(|_| !takes_for_itself);
                 taken_by[imported] = Some(through.unwrap_or(importer));
                 pending.push(imported);
@@ -623,16 +620,21 @@ fn find_importers_below_roots(
     taken_by
 }
 
+#[derive(Default)]
+struct PlaceOfImporter {
+    imports: Vec<(usize, bool)>,
+    importers: Vec<usize>,
+    is_imported: bool,
+    is_root: bool,
+    is_taken: bool,
+    is_explored: bool,
+    leads_to_what_is_not_taken: bool,
+}
+
 struct Importers {
     asked: usize,
     asked_and_not_taken: usize,
-    imports: Vec<Vec<(usize, bool)>>,
-    importers: Vec<Vec<usize>>,
-    is_imported: Vec<bool>,
-    is_root: Vec<bool>,
-    is_taken: Vec<bool>,
-    is_explored: Vec<bool>,
-    leads_to_what_is_not_taken: Vec<bool>,
+    places: Vec<PlaceOfImporter>,
     unexplored: Vec<usize>,
 }
 
@@ -641,13 +643,7 @@ impl Importers {
         let mut made = Importers {
             asked,
             asked_and_not_taken: asked,
-            imports: Vec::new(),
-            importers: Vec::new(),
-            is_imported: Vec::new(),
-            is_root: Vec::new(),
-            is_taken: Vec::new(),
-            is_explored: Vec::new(),
-            leads_to_what_is_not_taken: Vec::new(),
+            places: Vec::new(),
             unexplored: Vec::new(),
         };
         (0..asked).for_each(|_| made.add_place());
@@ -655,22 +651,19 @@ impl Importers {
     }
 
     fn add_place(&mut self) {
-        self.unexplored.push(self.imports.len());
-        self.is_explored.push(false);
-        self.leads_to_what_is_not_taken.push(true);
-        self.imports.push(Vec::new());
-        self.importers.push(Vec::new());
-        self.is_imported.push(false);
-        self.is_root.push(false);
-        self.is_taken.push(false);
+        self.unexplored.push(self.places.len());
+        self.places.push(PlaceOfImporter {
+            leads_to_what_is_not_taken: true,
+            ..PlaceOfImporter::default()
+        });
     }
 
     fn is_active(&self, place: usize) -> bool {
-        self.is_root[place] || self.is_taken[place]
+        self.places[place].is_root || self.places[place].is_taken
     }
 
     fn take(&mut self, place: usize) {
-        if !replace(&mut self.is_taken[place], true) {
+        if !replace(&mut self.places[place].is_taken, true) {
             self.asked_and_not_taken -= usize::from(place < self.asked);
             self.take_imports_of(place);
         }
@@ -679,9 +672,10 @@ impl Importers {
     fn take_imports_of(&mut self, importer: usize) {
         let mut pending = vec![importer];
         while let Some(importer) = pending.pop() {
-            for &(imported, takes_for_itself) in &self.imports[importer] {
-                if (takes_for_itself || self.is_imported[importer])
-                    && !replace(&mut self.is_taken[imported], true)
+            for index in 0..self.places[importer].imports.len() {
+                let (imported, takes_for_itself) = self.places[importer].imports[index];
+                if (takes_for_itself || self.places[importer].is_imported)
+                    && !replace(&mut self.places[imported].is_taken, true)
                 {
                     self.asked_and_not_taken -= usize::from(imported < self.asked);
                     pending.push(imported);
@@ -691,24 +685,26 @@ impl Importers {
     }
 
     fn make_root(&mut self, place: usize) {
-        if !replace(&mut self.is_root[place], true) {
+        if !replace(&mut self.places[place].is_root, true) {
             self.take_imports_of(place);
         }
     }
 
     fn note_imported(&mut self, place: usize) {
-        if !replace(&mut self.is_imported[place], true) && self.is_active(place) {
+        if !replace(&mut self.places[place].is_imported, true) && self.is_active(place) {
             self.take_imports_of(place);
         }
     }
 
     fn add_import(&mut self, importer: usize, imported: usize, takes_for_itself: bool) {
-        self.imports[importer].push((imported, takes_for_itself));
-        self.importers[imported].push(importer);
-        if self.is_active(importer) && (takes_for_itself || self.is_imported[importer]) {
+        let place = &mut self.places[importer];
+        place.imports.push((imported, takes_for_itself));
+        let takes = takes_for_itself || place.is_imported;
+        self.places[imported].importers.push(importer);
+        if self.is_active(importer) && takes {
             self.take(imported);
         }
-        if self.leads_to_what_is_not_taken[imported] {
+        if self.places[imported].leads_to_what_is_not_taken {
             self.note_leads_to_what_is_not_taken(importer);
         }
     }
@@ -716,29 +712,32 @@ impl Importers {
     fn note_leads_to_what_is_not_taken(&mut self, place: usize) {
         let mut pending = vec![place];
         while let Some(place) = pending.pop() {
-            if !replace(&mut self.leads_to_what_is_not_taken[place], true) {
-                if !self.is_explored[place] {
+            let record = &mut self.places[place];
+            if !replace(&mut record.leads_to_what_is_not_taken, true) {
+                if !record.is_explored {
                     self.unexplored.push(place);
                 }
-                pending.extend(&self.importers[place]);
+                pending.extend(&record.importers);
             }
         }
     }
 
     fn remove_dead_ends(&mut self) {
-        let mut is_found: Vec<bool> = (0..self.imports.len())
-            .map(|place| place < self.asked && !self.is_taken[place])
+        let mut is_found: Vec<bool> = (self.places.iter().enumerate())
+            .map(|(place, record)| place < self.asked && !record.is_taken)
             .collect();
         let mut pending: Vec<usize> = (0..self.asked).filter(|&it| is_found[it]).collect();
         while let Some(place) = pending.pop() {
-            for &importer in &self.importers[place] {
+            for &importer in &self.places[place].importers {
                 if !replace(&mut is_found[importer], true) {
                     pending.push(importer);
                 }
             }
         }
         self.unexplored.retain(|&place| is_found[place]);
-        self.leads_to_what_is_not_taken = is_found;
+        for (record, is_found) in self.places.iter_mut().zip(is_found) {
+            record.leads_to_what_is_not_taken = is_found;
+        }
     }
 }
 
@@ -847,7 +846,7 @@ fn find_importers_outside_run_in_rounds(
             round.retain(|place| chosen.contains(place));
             let mut to_parse: Vec<u32> = Vec::new();
             for &place in &round {
-                graph.is_explored[place] = true;
+                graph.places[place].is_explored = true;
                 let file = &sought[place];
                 if let Some(&number) = numbers.get(find_last_word(file)) {
                     to_parse.append(&mut writers[number as usize]);
@@ -905,7 +904,7 @@ fn find_importers_outside_run_in_rounds(
                 graph.add_import(place, imported, takes_for_itself);
             }
             for &place in &round {
-                if place >= asked.len() && !graph.is_imported[place] {
+                if place >= asked.len() && !graph.places[place].is_imported {
                     graph.make_root(place);
                 }
             }
@@ -913,8 +912,7 @@ fn find_importers_outside_run_in_rounds(
         for &importer in place_in_sought.keys() {
             is_importer[importer] = true;
         }
-        let is_root = |place: usize| graph.is_root[place];
-        let taken_by = find_importers_below_roots(&graph.imports, &graph.is_imported, &is_root);
+        let taken_by = find_importers_below_roots(&graph.places);
         let importers = taken_by[..asked.len()].iter();
         let importers = importers.map(|importer| importer.map(|place| sought[place].clone()));
         let next = choose_next(&asked, importers.collect());

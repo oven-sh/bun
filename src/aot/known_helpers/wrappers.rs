@@ -81,10 +81,15 @@ type Evaluated<T> = Result<T, Stop>;
 type Variables = SmallVec<[(SymbolId, Value); 4]>;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Body {
+enum EndOfBody {
     Returns,
     Throws,
-    IsNotCalled,
+}
+
+/// A body that the run calls once.
+struct CalledBody {
+    end: EndOfBody,
+    has_made_module: bool,
 }
 
 struct CallOfBody {
@@ -103,9 +108,8 @@ struct Evaluator<'a, 's> {
     file: &'a FindInput<'a, 's>,
     variables: Variables,
     variables_of_wrapper: usize,
-    body: Body,
+    body: Option<CalledBody>,
     call: Option<CallOfBody>,
-    has_made_module: bool,
     exports: Option<Atom>,
     outer_names: Vec<OuterName>,
     globals: Vec<ExprId>,
@@ -149,9 +153,8 @@ pub(super) fn find_wrapper(
         file,
         variables: Variables::new(),
         variables_of_wrapper: usize::MAX,
-        body: Body::IsNotCalled,
+        body: None,
         call: None,
-        has_made_module: false,
         exports: None,
         outer_names: Vec::new(),
         globals: Vec::new(),
@@ -250,7 +253,7 @@ impl Evaluator<'_, '_> {
 
     fn describe(&mut self, returned: FnId) -> Option<Wrapper> {
         let before = self.variables.clone();
-        let mut first = self.run(returned, &before, Body::Returns)?;
+        let mut first = self.run(returned, &before, Some(EndOfBody::Returns))?;
         let call = first.call.take()?;
         let is_commonjs = (call.arguments.iter())
             .any(|argument| matches!(argument, Value::Module | Value::FirstExports));
@@ -268,7 +271,7 @@ impl Evaluator<'_, '_> {
         {
             return None;
         }
-        let thrown = self.run(returned, &before, Body::Throws)?;
+        let thrown = self.run(returned, &before, Some(EndOfBody::Throws))?;
         if thrown.answer != Err(Value::Thrown) {
             return None;
         }
@@ -304,11 +307,13 @@ impl Evaluator<'_, '_> {
         })
     }
 
-    fn run(&mut self, returned: FnId, before: &Variables, body: Body) -> Option<Run> {
+    fn run(&mut self, returned: FnId, before: &Variables, end: Option<EndOfBody>) -> Option<Run> {
         self.variables.clone_from(before);
-        self.body = body;
+        self.body = end.map(|end| CalledBody {
+            end,
+            has_made_module: false,
+        });
         self.call = None;
-        self.has_made_module = false;
         let evaluated = match self.file.hir[returned].body {
             FnBody::None => return None,
             FnBody::Expr(value) => self.evaluate(value),
@@ -335,7 +340,7 @@ impl Evaluator<'_, '_> {
         variables: &Variables,
         answer: Result<Value, Value>,
     ) -> bool {
-        let run = self.run(returned, variables, Body::IsNotCalled);
+        let run = self.run(returned, variables, None);
         run.is_some_and(|run| run.answer == answer && run.variables == *variables)
     }
 
@@ -352,7 +357,7 @@ impl Evaluator<'_, '_> {
                 Value::Module | Value::FirstExports | Value::Exports | Value::AnswerOfBody
             )
         });
-        let Some(again) = self.run(returned, variables, Body::Returns) else {
+        let Some(again) = self.run(returned, variables, Some(EndOfBody::Returns)) else {
             return false;
         };
         let is_as_first = again.answer == first.answer
@@ -365,7 +370,7 @@ impl Evaluator<'_, '_> {
         !keeps_something
             && is_as_first
             && self
-                .run(returned, variables, Body::Throws)
+                .run(returned, variables, Some(EndOfBody::Throws))
                 .is_some_and(|run| run.answer == Err(Value::Thrown) && run.variables == *variables)
     }
 
@@ -500,9 +505,9 @@ impl Evaluator<'_, '_> {
                 let is_plain = property.kind == PropKind::Init
                     && !hir::is_proto_setter(&property)
                     && matches!(hir[property.value].kind, ExprKind::Object(held) if held.is_empty());
-                let is_first = self.body != Body::IsNotCalled
-                    && self.call.is_none()
-                    && !core::mem::replace(&mut self.has_made_module, true);
+                let is_first = self.call.is_none()
+                    && (self.body.as_mut())
+                        .is_some_and(|body| !core::mem::replace(&mut body.has_made_module, true));
                 let holds_module = |entry: &(SymbolId, Value)| entry.1 == Value::Module;
                 if !is_plain || !is_first || self.variables.iter().any(holds_module) {
                     return Err(Stop::Unknown);
@@ -593,7 +598,7 @@ impl Evaluator<'_, '_> {
         let object = self.evaluate(object)?;
         let found = match (object, key) {
             (Value::Module, MemberKey::Name(name)) if self.exports == Some(name) => {
-                match self.body != Body::IsNotCalled && self.call.is_none() {
+                match self.body.is_some() && self.call.is_none() {
                     true => Value::FirstExports,
                     false => Value::Exports,
                 }
@@ -680,7 +685,10 @@ impl Evaluator<'_, '_> {
             Value::BodyInLiteral => true,
             _ => return Err(Stop::Unknown),
         };
-        if self.body == Body::IsNotCalled || self.call.is_some() {
+        let Some(CalledBody { end, .. }) = self.body else {
+            return Err(Stop::Unknown);
+        };
+        if self.call.is_some() {
             return Err(Stop::Unknown);
         }
         let mut variables = self.variables.clone();
@@ -690,10 +698,9 @@ impl Evaluator<'_, '_> {
             arguments,
             variables,
         });
-        match self.body {
-            Body::Returns => Ok(Value::AnswerOfBody),
-            Body::Throws => Err(Stop::Throw(Value::Thrown)),
-            Body::IsNotCalled => Err(Stop::Unknown),
+        match end {
+            EndOfBody::Returns => Ok(Value::AnswerOfBody),
+            EndOfBody::Throws => Err(Stop::Throw(Value::Thrown)),
         }
     }
 }

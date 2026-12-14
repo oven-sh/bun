@@ -137,7 +137,8 @@ impl LazyTranspiler {
 
     /// Returns false if only the transpiler can load the environment.
     fn load_env(&self, deferred: &Deferred, skips_files: bool) -> bool {
-        let env = self.env_mut();
+        // SAFETY: nothing below reaches the loader but through `env`.
+        let env = unsafe { self.env_mut() };
         if env.load_process().is_err() {
             return false;
         }
@@ -204,11 +205,13 @@ impl LazyTranspiler {
         unsafe { self.env.as_ref() }
     }
 
-    /// See `Transpiler::env_mut`.
+    /// # Safety
+    ///
+    /// No other reference to the loader, from here or from [`env`](Self::env), may be in use while the result is.
     #[inline]
     #[allow(clippy::mut_from_ref)]
-    pub fn env_mut(&self) -> &'static mut bun_dotenv::Loader {
-        // SAFETY: as for `Transpiler::env_mut`: nothing else on this thread holds a reference to the loader.
+    pub unsafe fn env_mut(&self) -> &'static mut bun_dotenv::Loader {
+        // SAFETY: the loader lasts at least as long as the VM, and the caller holds no other reference to it.
         unsafe { &mut *self.env.as_ptr() }
     }
 

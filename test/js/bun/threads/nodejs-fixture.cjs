@@ -828,6 +828,27 @@ const cases = {
     });
   },
 
+  async "threads that read process.umask() leave it as it is"() {
+    const fs = require("node:fs");
+    function modeOfNewFile() {
+      fs.writeFileSync("file", "");
+      const { mode } = fs.statSync("file");
+      fs.unlinkSync("file");
+      return mode;
+    }
+    const inherited = process.umask();
+    assert.strictEqual(process.umask(0o027), inherited);
+    const [mask, mode, state] = [process.umask(), modeOfNewFile(), { isDone: false }];
+    await race(id => {
+      try {
+        if (id === 0) for (let i = 0; i < 200; i++) assert.strictEqual(modeOfNewFile(), mode);
+        else for (let i = 0; i < 5000 || !state.isDone; i++) assert.strictEqual(process.umask(), mask);
+      } finally {
+        state.isDone = true;
+      }
+    });
+  },
+
   async "threads share a FileHandle"() {
     const handle = await require("node:fs/promises").open("shared.txt", "w+");
     let closes = 0;

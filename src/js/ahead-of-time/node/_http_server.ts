@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3274165d0a45f00be9a04e1ff711621ff3c82c3a2cdc3a99de8811b7b8c7865f.
+// Written against that file with the SHA-256 e866d356cbd7c18de9ae1071f69d21d7f1d09e2d86378d3abdfa233f1964741f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1583,7 +1583,7 @@ Server.prototype[kRealListen] = function (
   fd?: number,
   wildcard?: string,
 ) {
-  if (USES_THREADS) require("internal/threads").checkContextsOfServerNames(this[tlsSymbol]?.[kSNIContexts]);
+  if (USES_THREADS && tls) require("internal/threads").checkContextsOfServerNames(this[tlsSymbol]?.[kSNIContexts]);
   {
     // What the first connection and the first request need, so that neither waits for it.
     loadNet(tls);

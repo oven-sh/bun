@@ -6,6 +6,7 @@
 #include "EventLoopTask.h"
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
+#include "ModuleGraph.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
@@ -338,6 +339,11 @@ class ThreadHost final : public ThreadScheduler::Client {
     uint64_t inheritedOwner(VM&) final
     {
         return Bun__JSThreads__ownerOfSeat();
+    }
+
+    bool dropsWorkOf(JSGlobalObject* realm, JSValue asyncContext) final
+    {
+        return !realm->vm().isThreadVM() && shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(realm), asyncContext);
     }
 
     void postTask(VM& vm, void (*function)(VM&)) final

@@ -22,15 +22,10 @@ impl PostgresSQLContext {
     ) {
         // SAFETY: setting a `Strong` runs no JavaScript.
         let global = unsafe { heap.global() };
-        global
-            .bun_vm()
-            .sql_state()
-            .postgresql_context
-            .with_mut(|ctx| {
-                ctx.on_query_resolve_fn
-                    .set(global, on_resolve_query.to_js());
-                ctx.on_query_reject_fn.set(global, on_reject_query.to_js());
-                ctx.array_literal_fn.set(global, array_literal.to_js());
-            });
+        let ctx = &global.bun_vm().sql_state().postgresql_context;
+        ctx.on_query_resolve_fn
+            .set(global, on_resolve_query.to_js());
+        ctx.on_query_reject_fn.set(global, on_reject_query.to_js());
+        ctx.array_literal_fn.set(global, array_literal.to_js());
     }
 }

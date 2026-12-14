@@ -176,7 +176,7 @@ impl Transport for Programs {
         if !self.send(write) {
             program.connection.end(closed());
         }
-        let timeout = call.timeout_seconds.map(|seconds| {
+        let timeout = call.method.timeout_seconds().map(|seconds| {
             let for_tests = bun_core::env_var::BUN_DEBUG_TEST_CONTENT_MAPPER_TIMEOUT_MS.get();
             match for_tests.filter(|_| seconds > 0) {
                 Some(milliseconds) => Duration::from_millis(milliseconds),

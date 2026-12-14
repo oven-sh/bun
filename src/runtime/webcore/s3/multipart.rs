@@ -253,7 +253,7 @@ impl NetworkSink {
     /// After an `Err` nothing else is settled, and everything is still released.
     fn report(&self, result: S3UploadResult<'_>) -> JsResult<()> {
         let (flush, end) = (self.flush_promise.take(), self.end_promise.take());
-        let mut owed = self.owed.take();
+        let owed = self.owed.take();
         let mut _drain = None;
         if let Owed::Nothing = owed {
             if !flush.has_value() && !end.has_value() {
@@ -265,7 +265,7 @@ impl NetworkSink {
             _drain = Some(VirtualMachine::get().enter_event_loop_scope());
         }
         let global = &*self.global;
-        let error = match (&result, &mut owed) {
+        let error = match (&result, &owed) {
             (S3UploadResult::Success, _) => None,
             (_, Owed::Result { stream_error, .. }) if stream_error.has() => {
                 Some(stream_error.swap())
@@ -402,88 +402,66 @@ impl NetworkSink {
     }
 }
 
-/// The JS wrapper's ref.
-pub(crate) struct NetworkSinkWrapperRef(pub(crate) RefPtr<NetworkSink>);
-
-impl Drop for NetworkSinkWrapperRef {
-    fn drop(&mut self) {
+impl WrappedSink for NetworkSink {
+    type Wrapped = RefPtr<Self>;
+    fn wrapper_detached(this: &RefPtr<Self>) {
         // Not `Upload::end`: a part answered before the task runs would commit what there is.
-        if !self.0.is_ended() {
-            let task = bun_event_loop::Task::new::<WriterCollected>(self.0.clone());
+        if !this.is_ended() {
+            let task = bun_event_loop::Task::new::<WriterCollected>(this.clone());
             VirtualMachine::get().event_loop().enqueue_task(task);
         }
-    }
-}
-
-impl WrappedSink for NetworkSink {
-    type Wrapped = NetworkSinkWrapperRef;
-    fn as_non_null(wrapped: &NetworkSinkWrapperRef) -> NonNull<Self> {
-        wrapped.0.as_non_null()
-    }
-    fn enter_wrapped(wrapped: &mut NetworkSinkWrapperRef) -> &Self {
-        &wrapped.0
     }
 }
 
 impl JsSinkType for NetworkSink {
     const NAME: &'static str = "NetworkSink";
 
-    type Entered<'a> = &'a Self;
-    unsafe fn enter<'a>(this: NonNull<Self>) -> &'a Self {
-        // SAFETY: trait contract.
-        unsafe { this.as_ref() }
-    }
-
     fn memory_cost(&self) -> usize {
         self.upload.get().memory_cost()
     }
 
-    fn write_bytes<'a>(this: &'a mut &Self, data: &StreamResult<'_>) -> Writable<'a> {
-        this.write(data)
+    fn write_bytes(&self, data: &StreamResult<'_>) -> Writable<'_> {
+        self.write(data)
     }
 
-    fn write_latin1<'a>(this: &'a mut &Self, data: &StreamResult<'_>) -> Writable<'a> {
-        this.write_chunk(EncodedChunk::Latin1(data.slice()), data.slice().len())
+    fn write_latin1(&self, data: &StreamResult<'_>) -> Writable<'_> {
+        self.write_chunk(EncodedChunk::Latin1(data.slice()), data.slice().len())
     }
 
-    fn write_utf16<'a>(this: &'a mut &Self, text: &[u16]) -> Writable<'a> {
-        this.write_chunk(EncodedChunk::Utf16(text), size_of_val(text))
+    fn write_utf16(&self, text: &[u16]) -> Writable<'_> {
+        self.write_chunk(EncodedChunk::Utf16(text), size_of_val(text))
     }
 
-    fn start(_: &mut &Self, _: Start, _: &bun_jsc::ScriptExecutionContext) -> sys::Result<()> {
+    fn start(&self, _: Start, _: &bun_jsc::ScriptExecutionContext) -> sys::Result<()> {
         Ok(())
     }
 
-    fn end(this: &mut &Self, _: Option<sys::Error>) -> sys::Result<()> {
-        this.finish_input();
+    fn end(&self, _: Option<sys::Error>) -> sys::Result<()> {
+        self.finish_input();
         Ok(())
     }
 
-    fn end_from_js(this: &mut &Self, _: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
-        this.finish_input();
-        if this.upload.get().is_finished() {
-            this.owed.set(Owed::Nothing);
+    fn end_from_js(&self, _: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
+        self.finish_input();
+        if self.upload.get().is_finished() {
+            self.owed.set(Owed::Nothing);
             return Ok(JSValue::js_number(0.0));
         }
-        if !this.end_promise.get().has_value() {
-            this.end_promise.set(JSPromiseStrong::init(&this.global));
+        if !self.end_promise.get().has_value() {
+            self.end_promise.set(JSPromiseStrong::init(&self.global));
         }
-        Ok(this.end_promise.get().value())
+        Ok(self.end_promise.get().value())
     }
 
-    fn flush_from_js(
-        this: &mut &Self,
-        cx: &bun_jsc::JsThread<'_>,
-        _wait: bool,
-    ) -> sys::Result<JSValue> {
-        if !this.flush_promise.get().has_value() {
-            if this.upload.get().is_idle() {
+    fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, _wait: bool) -> sys::Result<JSValue> {
+        if !self.flush_promise.get().has_value() {
+            if self.upload.get().is_idle() {
                 let zero = JSValue::js_number(0.0);
                 return Ok(JSPromise::resolved_promise_value(cx.global(), zero));
             }
-            this.flush_promise.set(JSPromiseStrong::init(cx.global()));
+            self.flush_promise.set(JSPromiseStrong::init(cx.global()));
         }
-        Ok(this.flush_promise.get().value())
+        Ok(self.flush_promise.get().value())
     }
 }
 
@@ -492,20 +470,14 @@ impl ControlledSink for NetworkSink {
         AnyControlledSink::NetworkSink(this)
     }
 
-    /// The controller holds no ref.
-    unsafe fn controller_finalize(_: *mut Self) {}
-
-    unsafe fn close_with_error(
-        this: *mut Self,
-        _: &JSGlobalObject,
-        reason: JSValue,
-    ) -> sys::Result<()> {
-        // SAFETY: trait contract.
-        unsafe { RefPtr::init_ref(this) }.fail_from_source(reason);
+    fn close_with_error(&self, _: &JSGlobalObject, reason: JSValue) -> sys::Result<()> {
+        if let Some(this) = self.self_ref() {
+            this.fail_from_source(reason);
+        }
         Ok(())
     }
 
-    fn source<'a>(this: &'a mut &Self) -> &'a Cell<SourceHandle> {
-        &this.source
+    fn source(&self) -> &Cell<SourceHandle> {
+        &self.source
     }
 }

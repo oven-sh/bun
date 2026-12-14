@@ -1364,7 +1364,7 @@ _powf_special
 # JSC LLInt. Data-in-.text false positive, NOT a gate.
 #
 # ENABLE(LLINT_EMBEDDED_OPCODE_ID) is on for x86_64 (WTF/wtf/PlatformEnable.h),
-# so every LLInt opcode handler inside llint_entry starts with a raw 4-byte
+# so every opcode handler after llint_bytecode_entry starts with a raw 4-byte
 # ".int <opcode_id>" (LowLevelInterpreter.cpp: EMBED_OPCODE_ID_IF_NEEDED). The
 # linear-sweep decoder desyncs on those ~900 embedded ints and, depending on
 # how preceding .text code aligns, can decode a stray VEX-encoded instruction
@@ -1374,7 +1374,7 @@ _powf_special
 # multi-feature leak still fails.
 # (1 symbol)
 # ----------------------------------------------------------------------------
-llint_entry  [AVX]
+llint_bytecode_entry  [AVX]
 
 
 # ----------------------------------------------------------------------------

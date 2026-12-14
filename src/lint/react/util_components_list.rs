@@ -321,12 +321,19 @@ pub(crate) enum DefaultProps<'a> {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ComponentId(u32);
 
+/// How sure the detection is that a node is a component.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Confidence {
+    Banned,
+    Maybe,
+    Certain,
+}
+
 /// A value of upstream's list.
 pub(crate) struct Component<'a> {
     /// [`normalize`]d.
     pub(crate) node: Node<'a>,
-    /// 0: banned, 1: maybe, 2: yes.
-    pub(crate) confidence: u8,
+    pub(crate) confidence: Confidence,
     pub(crate) declared_prop_types: Option<DeclaredPropTypes<'a>>,
     pub(crate) ignore_props_validation: bool,
     /// Append-only. See [`Component::merge_used_prop_types`].
@@ -383,19 +390,20 @@ pub(crate) struct ComponentList<'a> {
 }
 
 impl<'a> ComponentList<'a> {
-    /// Adds a node to the list, or updates it if it's already there. A confidence of 0 is permanent.
-    pub(crate) fn add(&mut self, node: Node<'a>, confidence: u8) -> ComponentId {
+    /// Adds a node to the list, or updates it if it's already there. A ban is permanent.
+    pub(crate) fn add(&mut self, node: Node<'a>, confidence: Confidence) -> ComponentId {
         let known = self.by_id.get(&get_id(node)).copied();
         let (id, before, after) = match known {
             Some(id) => {
                 let component = self.component_mut(id);
                 let before = component.confidence;
-                component.confidence = if confidence == 0 || before == 0 {
-                    0
-                } else {
-                    before.max(confidence)
-                };
-                (id, before, component.confidence)
+                component.confidence =
+                    if confidence == Confidence::Banned || before == Confidence::Banned {
+                        Confidence::Banned
+                    } else {
+                        before.max(confidence)
+                    };
+                (id, Some(before), component.confidence)
             }
             None => {
                 let id = ComponentId(self.list.len() as u32);
@@ -410,11 +418,11 @@ impl<'a> ComponentList<'a> {
                     default_props: None,
                     equivalents: Equivalents::default(),
                 });
-                (id, 0, confidence)
+                (id, None, confidence)
             }
         };
         // A node that starts before `node` can't be inside it, so the cache stays valid for it.
-        if (before >= 1) != (after >= 1)
+        if (before >= Some(Confidence::Maybe)) != (after >= Confidence::Maybe)
             && At::span_and_depth(node).0.start <= self.max_queried_start
         {
             self.enclosing_cache = AncestorMemo::default();
@@ -431,7 +439,7 @@ impl<'a> ComponentList<'a> {
     ) -> Option<ComponentId> {
         let &id = by_id.get(&get_id(node))?;
         let item = list.get(id.0 as usize)?;
-        (item.confidence >= 1).then_some(id)
+        (item.confidence != Confidence::Banned).then_some(id)
     }
 
     /// The component for `node`. `None` if it isn't in the list or is banned.
@@ -465,7 +473,11 @@ impl<'a> ComponentList<'a> {
         let mut enclosing_memo: AncestorMemo<'a, Option<ComponentId>> = AncestorMemo::default();
 
         // Find props used in components for which we are not confident
-        for uncertain in self.list.iter().filter(|it| it.confidence < 2) {
+        for uncertain in self
+            .list
+            .iter()
+            .filter(|it| it.confidence != Confidence::Certain)
+        {
             let component =
                 enclosing_memo.find_with(uncertain.node, estree_parent, |child, parent| {
                     // Stop moving up if we reach a decorator
@@ -486,7 +498,7 @@ impl<'a> ComponentList<'a> {
         // Assign used props in not confident components to the parent component
         let mut list = Vec::new();
         for (component, id) in self.list.iter_mut().zip(0u32..) {
-            if component.confidence < 2 {
+            if component.confidence != Confidence::Certain {
                 continue;
             }
             list.push(ComponentId(id));
@@ -499,7 +511,10 @@ impl<'a> ComponentList<'a> {
 
     /// Number of components with full confidence.
     pub(crate) fn length(&self) -> usize {
-        self.list.iter().filter(|it| it.confidence >= 2).count()
+        self.list
+            .iter()
+            .filter(|it| it.confidence == Confidence::Certain)
+            .count()
     }
 
     pub(crate) fn component(&self, id: ComponentId) -> &Component<'a> {

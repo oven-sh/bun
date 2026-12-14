@@ -43,6 +43,7 @@ interface Binding {
 }
 
 var tmpdir = function (): string {
+  if (USES_THREADS && tmpdir !== firstTmpdir) return tmpdir();
   var env: Record<string, string | undefined> = Bun.env;
 
   tmpdir = function () {
@@ -66,7 +67,7 @@ var tmpdir = function (): string {
 
   return tmpdir();
 };
-// Each call of it stores another `tmpdir`, which a thread could read before it has its Symbol.toPrimitive.
+// Its first call stores another `tmpdir`, which a thread could read before it has its Symbol.toPrimitive.
 const firstTmpdir = tmpdir;
 
 // os.cpus() is super expensive

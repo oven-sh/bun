@@ -66,3 +66,25 @@ inParallel(4, function caller(thread) {
         shouldBe(x, thread);
     }
 });
+
+// Another thread replaces the iterator's next() while Array.from() copies the arguments. A realm notices that only once.
+for (let round = 0; round < 40; ++round) {
+    const realm = createGlobalObject();
+    const values = realm.Function("'use strict'; return arguments")(round);
+    const prototype = Object.getPrototypeOf(realm.Array().values());
+    const { Array: List } = realm;
+    const { next } = prototype;
+    const isCopying = new Latch;
+    inParallel(4, t => {
+        if (!t) {
+            isCopying.wait();
+            prototype.next = function () { return next.call(this); };
+            return;
+        }
+        for (let i = 0; i < 300; ++i) {
+            if (i === 50)
+                isCopying.open();
+            shouldBe(List.from(values)[0], round);
+        }
+    });
+}

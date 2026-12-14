@@ -842,7 +842,7 @@ impl Linux {
                     for (i, slot) in watchers.slots.iter().enumerate() {
                         let Some(w) = slot else { continue };
                         w.emit_overflow();
-                        let _ = handle_oom(touched.get_or_put(WatcherId(i as u32)));
+                        touched.insert(WatcherId(i as u32), ());
                     }
                     continue;
                 }
@@ -866,7 +866,7 @@ impl Linux {
                                     path::basename(w.path.as_bytes()),
                                     w.kind,
                                 );
-                                let _ = handle_oom(touched.get_or_put(o.watcher));
+                                touched.insert(o.watcher, ());
                             }
                             if let Some(idx) = w.descriptors.iter().position(|&x| x == wd) {
                                 w.descriptors.swap_remove(idx);
@@ -948,7 +948,7 @@ impl Linux {
                         WatchItemKind::File
                     };
                     watcher.emit(event_type, rel, kind);
-                    let _ = handle_oom(touched.get_or_put(id));
+                    touched.insert(id, ());
 
                     // Recursive: a new directory appeared under this owner's tree —
                     // start watching it so future events inside it are delivered.
@@ -1236,7 +1236,7 @@ impl Kqueue {
                 };
 
                 watcher.emit(event_type, rel, entry.kind);
-                let _ = handle_oom(touched.get_or_put(entry.watcher));
+                touched.insert(entry.watcher, ());
             }
 
             for &w in touched.keys() {

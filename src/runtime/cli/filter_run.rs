@@ -955,7 +955,7 @@ pub(crate) fn run_scripts_with_filter(
         env: this_transpiler.env,
     };
     for (i, script) in scripts.iter().enumerate() {
-        map.get_or_put(&script.package_name)?.value_ptr.push(i);
+        map.entry_ref(&script.package_name).or_default().push(i);
     }
     // compute dependencies (TODO: maybe we should do this only in a workspace?)
     for (i, script) in scripts.iter().enumerate() {

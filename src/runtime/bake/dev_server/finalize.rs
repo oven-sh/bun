@@ -460,9 +460,7 @@ pub(super) fn finalize_bundle(
 
         if let Some(map) = &mut dev.has_tailwind_plugin_hack {
             if looks_like_tailwind {
-                // Note: `get_or_put` consumes the key by value; on miss the key
-                // already lives in the map so the explicit `*key_ptr =` is redundant.
-                let _ = map.get_or_put(Box::from(key))?;
+                map.insert(Box::from(key), ());
             } else {
                 let _ = map.swap_remove(&Box::<[u8]>::from(key));
             }
@@ -967,14 +965,11 @@ pub(super) fn finalize_bundle(
                     // connection map; shared, statement-scoped.
                     if unsafe { &**socket_ptr }.is_subscribed(HmrTopic::HotUpdate) {
                         // SAFETY: as above; the exclusive borrow of the socket's
-                        // map ends when `entry` dies at the end of this block.
-                        let entry = unsafe { &mut (**socket_ptr).referenced_source_maps }
-                            .get_or_put(script_id)
-                            .expect("oom");
-                        if !entry.found_existing {
+                        // map ends at the end of this block.
+                        let referenced = unsafe { &mut (**socket_ptr).referenced_source_maps };
+                        if referenced.insert(script_id, ()).is_none() {
                             sockets += 1;
                         }
-                        *entry.value_ptr = ();
                     }
                 }
                 map_log!("inc {:x}, for {} sockets", script_id.get(), sockets);

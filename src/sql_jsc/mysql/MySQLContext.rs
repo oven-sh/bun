@@ -15,9 +15,8 @@ pub(crate) fn init<'a>(
 ) {
     // SAFETY: setting a `Strong` runs no JavaScript.
     let global = unsafe { heap.global() };
-    global.bun_vm().sql_state().mysql_context.with_mut(|ctx| {
-        ctx.on_query_resolve_fn
-            .set(global, on_resolve_query.to_js());
-        ctx.on_query_reject_fn.set(global, on_reject_query.to_js());
-    });
+    let ctx = &global.bun_vm().sql_state().mysql_context;
+    ctx.on_query_resolve_fn
+        .set(global, on_resolve_query.to_js());
+    ctx.on_query_reject_fn.set(global, on_reject_query.to_js());
 }

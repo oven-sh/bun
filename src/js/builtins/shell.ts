@@ -151,6 +151,7 @@ export function createBunShellTemplateFunction(
       this.#hasRun = false;
       this.#resolve = resolve;
       this.#reject = reject;
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(reject);
 
       // this.#immediate = setImmediate(autoStartShell, this).unref();
     }
@@ -176,6 +177,8 @@ export function createBunShellTemplateFunction(
 
     #run() {
       if (!this.#hasRun) {
+        // Whoever joins a Thread that has returned this is the first to call `then()`.
+        if (USES_THREADS && require("internal/threads").leavesCallToHeir(this.#reject, this.#run, this)) return;
         this.#hasRun = true;
 
         // `then()` calls this, so a setup failure must reject, not throw.

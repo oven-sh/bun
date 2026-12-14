@@ -149,6 +149,13 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
   return true;
 }
 
+/** Whether the Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
+function leavesCallToHeir(marked: object, method: () => void, receiver: object): boolean {
+  if (!isOfAnotherThread(marked) || !isOfEndedThread(marked)) return false;
+  callOnThreadOf(marked, () => method.$call(receiver));
+  return true;
+}
+
 /** A function that any thread may call, and that calls `fn` on this one. */
 function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void {
   const kept = (argument?: unknown) => void (leavesCallToItsThread(kept, argument) || fn(argument));
@@ -246,6 +253,7 @@ export default {
   isOfAnotherThread,
   callOnThreadOf,
   leavesCallToItsThread,
+  leavesCallToHeir,
   onThisThread,
   withHandlersOnThisThread,
   settleOnThisThread,

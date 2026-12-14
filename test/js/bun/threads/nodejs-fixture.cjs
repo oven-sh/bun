@@ -1065,6 +1065,22 @@ const cases = {
     assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 1 }]);
   },
 
+  async "a Thread returns a shell command that has not started"() {
+    const fs = require("node:fs");
+    await race(async id => {
+      let command;
+      const thread = new Thread(() => (command = Bun.$`echo once >> ${"out" + id}`));
+      const [first, second] = await Promise.all([thread.asyncJoin(), thread.asyncJoin()]);
+      assert.deepStrictEqual([first.exitCode, second === first, thread.join() === command], [0, true, true]);
+      assert.strictEqual(fs.readFileSync("out" + id, "utf8"), "once\n");
+      await assert.rejects(new Thread(() => Bun.$`exit 3`).asyncJoin(), { exitCode: 3 });
+    });
+    const ofMain = Bun.$`exit 0`;
+    await assert.rejects(new Thread(async () => ofMain).join(), /ParsedShellScript/);
+    // A query is not sent to its thread, which has closed its connections.
+    assert.deepStrictEqual([...(await new Thread(async () => Bun.sql`SELECT 1 AS one`).asyncJoin())], [{ one: 1 }]);
+  },
+
   async "an SQL client refuses other threads, and each has its own Bun.sql"() {
     const sql = new Bun.SQL(":memory:");
     refusesOtherThreads(

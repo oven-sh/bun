@@ -682,6 +682,43 @@ prints(
   [20001],
 );
 
+for (const [where, load] of Object.entries({
+  "the main thread": `storage.run(true, load)`,
+  "a thread": `new Thread(() => storage.run(true, load)).asyncJoin()`,
+  "a thread that has inherited it": `storage.run(true, () => new Thread(load).asyncJoin())`,
+}))
+  prints(
+    `the modules of an import() do not see the AsyncLocalStorage store of ${where}`,
+    {
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const storage = new AsyncLocalStorage(), withStore = [];
+        globalThis.look = name => void (storage.getStore() && withStore.push(name));
+        Bun.plugin({ name: "plugin", setup(build) {
+          for (const name of ["root", "inner"])
+            build.onLoad({ filter: new RegExp(name + ".mjs$") }, async ({ path }) => {
+              look("onLoad of " + name);
+              return { contents: await Bun.file(path).text(), loader: "js" };
+            });
+        } });
+        async function load() {
+          await import("./imported.cjs");
+          await import("./root.mjs");
+          require("./required.mjs");
+          look("importer");
+        }
+        await ${load};
+        print(withStore);`,
+      "imported.cjs": `look("imported");`,
+      "root.mjs": `import "./inner.mjs"; import "./below-root.cjs"; look("root");`,
+      "inner.mjs": `look("inner");`,
+      "below-root.cjs": `look("below root");`,
+      "required.mjs": `import "./below-required.cjs";`,
+      "below-required.cjs": `look("below required");`,
+    },
+    ["onLoad of root", "below required", "importer"],
+  );
+
 prints(
   "Bun.ModuleGraph",
   {

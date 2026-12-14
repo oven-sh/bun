@@ -98,6 +98,10 @@ new!(pub BUN_DEBUG_FORCE_NIX_HOST: boolean, "BUN_DEBUG_FORCE_NIX_HOST", { defaul
 new!(pub BUN_INTERNAL_NAPI_FORCE_MUSL_CHECK: boolean, "BUN_INTERNAL_NAPI_FORCE_MUSL_CHECK", { default: false });
 new!(pub BUN_DEBUG_HASH_RANDOM_SEED: unsigned, "BUN_DEBUG_HASH_RANDOM_SEED", { deser: { error_handling: NotSet } });
 new!(pub BUN_DEBUG_QUIET_LOGS: boolean, "BUN_DEBUG_QUIET_LOGS", {});
+// Testing hook for the JavaScript parser, debug builds only: it drops the tree of each file after the visit pass and
+// parses the file a second time, as it does for a file that assigns to a variable that holds `require("react")`. A
+// test sees what a dropped parse leaves behind: the output and the messages have to be the same with and without it.
+new!(pub BUN_DEBUG_TEST_PARSE_TWICE: boolean, "BUN_DEBUG_TEST_PARSE_TWICE", {});
 // Testing hook for `bun build --compile`, debug builds only: lowers the 4 GiB
 // size limit of the embedded module graph (`StandaloneModuleGraph::to_bytes`)
 // so a test can reach it without a 4 GiB input.

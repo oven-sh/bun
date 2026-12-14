@@ -43,6 +43,13 @@ pub struct JSXPragma {
 }
 
 impl JSXPragma {
+    pub(crate) fn is_set(&self) -> bool {
+        self.jsx().is_some()
+            || self.jsx_frag().is_some()
+            || self.jsx_runtime().is_some()
+            || self.jsx_import_source().is_some()
+    }
+
     // `Span.text` is a `StoreStr`; `.len()` via Deref<[u8]>.
     pub(crate) fn jsx(&self) -> Option<js_ast::Span> {
         if self._jsx.text.len() > 0 {

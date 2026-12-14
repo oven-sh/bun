@@ -387,9 +387,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             if let Some(value) = decl.value {
                                 if let ExprData::ERequireString(req) = value.data {
                                     if let Some(unwrapped_id) = req.unwrapped_id.get() {
+                                        let scope = self.scope_of_declaration(kind);
                                         let deferred = &mut self.imports_to_convert_from_require
                                             [unwrapped_id.get_usize()];
                                         deferred.namespace.ref_ = ref_;
+                                        deferred.scope = Some(scope);
                                         self.import_items_for_namespace
                                             .insert(ref_, ImportItemForNamespaceMap::default());
                                         continue 'outer;
@@ -702,6 +704,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             BData::BMissing(_) => {}
         }
+    }
+
+    /// `visit_span[0]` of the scope that has a declaration of `kind` in the current scope. A direct `eval` reaches
+    /// a `var` from the scope that the `var` is hoisted to.
+    #[cold]
+    fn scope_of_declaration(&self, kind: LocalKind) -> u32 {
+        self.open_scopes()
+            .find(|scope| kind != LocalKind::KVar || scope.kind_stops_hoisting())
+            .unwrap()
+            .visit_span[0]
     }
 
     pub(crate) fn visit_decl(&mut self, decl: &mut G::Decl, opts: VisitDeclOpts) {

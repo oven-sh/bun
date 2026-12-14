@@ -283,6 +283,11 @@ impl Config {
                     TSConfigLoader::new(&self.log, &mut t.resolver.caches.json)
                         .load(b"tsconfig.json", &self.tsconfig_buf)
                 });
+                if let Some(tsconfig) = &mut self.tsconfig {
+                    // Only `trimUnusedImports` decides what happens to unused imports here.
+                    tsconfig.settings.preserve_imports_not_used_as_values = None;
+                    tsconfig.settings.preserve_value_imports = None;
+                }
             }
         }
 

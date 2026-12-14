@@ -1650,6 +1650,23 @@ describe("bundler", () => {
       onAfterBundle: api => expect(api.readFile("/out.js").trim()).toBe(expected),
     });
   }
+  for (const target of ["browser", "bun", "node"] as const) {
+    test.each([{ preserveValueImports: true }, { importsNotUsedAsValues: "preserve" }])(
+      `Bun.Transpiler for ${target} trims unused imports with %j`,
+      async compilerOptions => {
+        const tsconfig = JSON.stringify({ compilerOptions });
+        const transpiler = new Bun.Transpiler({ loader: "ts", target, trimUnusedImports: true, tsconfig });
+        const code = `import { A } from "a"; import { type B } from "b"; export { type C } from "c"; f();`;
+        expect({
+          sync: transpiler.transformSync(code),
+          async: await transpiler.transform(code),
+          imports: transpiler.scan(code).imports,
+        }).toEqual({ sync: "f();\n", async: "f();\n", imports: [] });
+        const untrimmed = new Bun.Transpiler({ loader: "ts", target, tsconfig });
+        expect(untrimmed.transformSync(code)).toBe(`import { A } from "a";\nf();\n`);
+      },
+    );
+  }
   itBundled("tsconfig/PreserveUnusedImports", {
     todo: true, // A bundle never keeps an unused import.
     files: {

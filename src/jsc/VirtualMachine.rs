@@ -294,6 +294,8 @@ pub struct VirtualMachine {
 
     pub(crate) had_errors: Cell<bool>,
 
+    /// Mirrors `transpiler.options.target`, which a macro call cannot read while a parse borrows `transpiler` mutably.
+    runs_macros: Cell<bool>,
     pub macros: JsCell<MacroMap>,
     pub macro_entry_points:
         JsCell<bun_collections::ArrayHashMap<i32, Box<bun_bundler::entry_points::MacroEntryPoint>>>,
@@ -1710,6 +1712,7 @@ impl VirtualMachine {
             t.options.target = bun_ast::Target::BunMacro;
             t.resolver.env_loader = NonNull::new(t.env);
         });
+        self.runs_macros.set(true);
         self.has_loaded.set(true);
         bun_analytics::features::macros.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // The threads of the pool can all be waiting for a macro.
@@ -1717,7 +1720,7 @@ impl VirtualMachine {
     }
 
     pub fn runs_macros(&self) -> bool {
-        self.transpiler.get().options.target == bun_ast::Target::BunMacro
+        self.runs_macros.get()
     }
 
     pub fn enqueue_task(&self, task: bun_event_loop::Task) {
@@ -3014,6 +3017,7 @@ impl VirtualMachine {
             has_loaded: Cell::new(false),
             entry_evaluation_started: Cell::new(false),
             had_errors: Cell::new(false),
+            runs_macros: Cell::new(false),
             macros: JsCell::default(),
             macro_entry_points: JsCell::default(),
             auto_killer: Default::default(),

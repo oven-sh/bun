@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
+use bstr::BString;
 use bun_ast::Log;
 use bun_builtin_sources::Archive;
 use bun_options_types::aot_options::AotOptions;
@@ -31,7 +32,7 @@ use crate::load::project::PerProject;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, SourceFile,
-    SourceProvider, WithoutServices,
+    SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::options::{LoadOptions, Options, PathOptions};
 use crate::statistics::Stage;
@@ -67,7 +68,7 @@ impl SourceProvider for TestPlugins {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(TEXT_OF_PLUGIN_MODULE),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 
@@ -151,6 +152,7 @@ fn create_options<'a>(
         removable: Default::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     }
 }
 
@@ -198,6 +200,7 @@ fn with_freeze_input<R>(
         progress: None,
         left_out_bodies: None,
         discards_first_visits: false,
+        order: 1,
     };
     let loaded = load_program(&session, host, &request).expect("every entry point is found");
     then(&FreezeInput {
@@ -386,10 +389,45 @@ fn entry_point_uses_configured_name() {
         let paths = sources.module_paths(main);
         assert_eq!(paths.public_path, b"/$bunfs/root/app.js");
         assert_eq!(paths.display_path, b"main.ts");
+        assert_eq!(&*sources.path_in_stack_traces(main), b"main.ts");
         assert_eq!(sources.diagnostic_path(main), b"/project/main.ts");
         assert_eq!(sources.kind(main), SourceKind::Program);
         let expected = vec![(Loader::Jsx, b"/$bunfs/root/app.js?jsx".to_vec())];
         assert_eq!(public_paths_at(input.files, &sources, "app.js"), expected);
+        assert!(!sources.is_second_form(file_at(input.files, "app.js")));
+    });
+}
+
+#[test]
+fn in_place_stack_traces_have_disk_paths() {
+    let files = [
+        ("main.ts", "import './src/deep.ts';"),
+        ("src/deep.ts", "export {};"),
+    ];
+    with_freeze_input(&files, &LoadSetup::default(), |input| {
+        let paths_with = |runs_in_place| {
+            let aot = AotOptions {
+                runs_in_place,
+                ..AotOptions::default()
+            };
+            let options = create_options(&aot, &[], &["main.ts"]);
+            let input = FreezeInput {
+                options: &options,
+                ..*input
+            };
+            let sources = freeze_sources(&input, &run_serially).unwrap().sources;
+            ["main.ts", "src/deep.ts"].map(|name| {
+                let file = file_at(input.files, name);
+                BString::from(&*sources.path_in_stack_traces(file))
+            })
+        };
+        assert_eq!(paths_with(false), ["main.ts", "src/deep.ts"]);
+        if !cfg!(windows) {
+            assert_eq!(
+                paths_with(true),
+                ["/project/main.ts", "/project/src/deep.ts"]
+            );
+        }
     });
 }
 
@@ -452,6 +490,7 @@ fn found_entry_point_follows_the_written_ones_under_its_own_name() {
             because: FoundBecause::NamedByData,
             started_at: None,
             starts: Vec::new(),
+            is_guess: false,
         }];
         let input = FreezeInput {
             options: &options,
@@ -584,6 +623,13 @@ fn second_loader_of_path_has_suffix() {
             public_paths_at(input.files, input.sources, "dep.ts"),
             expected
         );
+        let linkable_files = files_at(input.files, "dep.ts")
+            .into_iter()
+            .filter(|&file| is_linkable(input.files, file));
+        for file in linkable_files {
+            let is_text = input.sources.loader(file) == Loader::Text;
+            assert_eq!(input.sources.is_second_form(file), is_text);
+        }
     });
 }
 

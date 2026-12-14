@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
     Binding, BindingKind, CodeUnit, CommonJsVariable, Decl, FunctionFlags, Parent, PatParent,
@@ -6,7 +8,8 @@ use bun_sema::bind::{
 use bun_sema::check::aot::ObjectMemberKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnKind, PatKind, StmtKind, UnOp, VarDeclId,
+    BinOp, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PatKind, StmtKind,
+    UnOp, VarDeclId,
 };
 use bun_sema::program::Sym;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,12 +27,12 @@ struct Member {
 }
 
 pub(in crate::lower) struct EmittedEnum {
+    function: FnId,
     literal: ExprId,
     stores: Option<ExprId>,
     members: Vec<Member>,
-    variable: Option<SymbolId>,
-    own_names: SmallVec<[ExprId; 2]>,
-    is_laid_on_exports: bool,
+    /// The variable that alone holds the enum, with its mentions in the call.
+    own_variable: Option<(SymbolId, SmallVec<[ExprId; 2]>)>,
 }
 
 pub(in crate::lower) type EnumsThatStayAsBorn = FxHashMap<SymbolId, FxHashMap<Atom, Constant>>;
@@ -62,7 +65,11 @@ impl FileLowering<'_, '_, '_, '_> {
             ..
         } = self.hir[target].kind
         {
-            return (self.symbol_named_by(obj) == Some(object)).then_some(name);
+            let is_private = self
+                .hir
+                .expr_flags(target)
+                .contains(ExprFlags::PRIVATE_NAME);
+            return (!is_private && self.symbol_named_by(obj) == Some(object)).then_some(name);
         }
         match self.hir[self.key_stored_under(target, object)?].kind {
             ExprKind::String(name) => Some(name),
@@ -267,7 +274,9 @@ impl FileLowering<'_, '_, '_, '_> {
                 StmtKind::Expr(expression) => {
                     members.push(self.find_member_of_emitted_enum(expression, object)?);
                 }
-                StmtKind::Return(returned) if self.symbol_named_by(returned) == Some(object) => {
+                StmtKind::Return(returned)
+                    if returned.is_some() && self.symbol_named_by(returned) == Some(object) =>
+                {
                     returns_object = true;
                 }
                 _ => return None,
@@ -280,12 +289,13 @@ impl FileLowering<'_, '_, '_, '_> {
         let are_fields = (names.iter())
             .all(|&name| self.is_field_name(name) && !self.is_name_on_object_prototype(name));
         (names.len() == members.len() && !members.is_empty() && are_fields).then_some(EmittedEnum {
+            function,
             literal,
             stores,
             members,
-            variable: named,
-            own_names,
-            is_laid_on_exports,
+            own_variable: named
+                .filter(|_| !is_laid_on_exports)
+                .map(|variable| (variable, own_names)),
         })
     }
 
@@ -330,13 +340,10 @@ impl FileLowering<'_, '_, '_, '_> {
             let Some(found) = self.find_emitted_enum(call) else {
                 continue;
             };
-            let Some(variable) = found.variable else {
+            let Some((variable, names_in_call)) = found.own_variable else {
                 continue;
             };
-            if found.is_laid_on_exports {
-                continue;
-            }
-            own_names.extend(found.own_names.iter().copied());
+            own_names.extend(names_in_call);
             let members = found
                 .members
                 .iter()
@@ -393,11 +400,12 @@ impl FileLowering<'_, '_, '_, '_> {
         {
             return None;
         }
-        if self.enums_that_stay_as_born.is_none() {
-            let listed = self.list_enums_that_stay_as_born();
-            self.enums_that_stay_as_born = Some(listed);
+        if self.lists.enums_that_stay_as_born.get().is_none() {
+            let lists = Arc::clone(&self.lists);
+            let listed = &lists.enums_that_stay_as_born;
+            listed.get_or_init(|| self.list_enums_that_stay_as_born());
         }
-        let listed = self.enums_that_stay_as_born.as_ref()?;
+        let listed = self.lists.enums_that_stay_as_born.get()?;
         let value = *listed.get(&variable)?.get(&name)?;
         Some((variable, value))
     }
@@ -429,6 +437,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn lower_call_of_emitted_enum(&mut self, found: &EmittedEnum) -> ValueId {
+        self.count_function(found.function);
         match found.stores {
             Some(stores) => {
                 self.lower_expression_for_effect(stores);

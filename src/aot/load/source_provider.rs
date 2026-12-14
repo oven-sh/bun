@@ -2,16 +2,16 @@
 #[path = "source_provider/tests.rs"]
 mod tests;
 
+use crate::compile::{EntryPointPaths, FolderPaths};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::log_diagnostic;
 use crate::load::data_modules::parse_json;
 use crate::load::loaders::loader_name;
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
-use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Source};
+use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
 use bun_js_parser::{
-    Define, ExpandedImportMetaGlob, ImportMetaGlobHost, Parser, ParserOptions,
-    record_import_meta_globs,
+    Define, ExpandedImportMetaGlob, Parser, ParserOptions, record_import_meta_globs,
 };
 use bun_options_types::jsx;
 use bun_react_compiler::{Observer, observe};
@@ -63,11 +63,17 @@ pub struct LoadRequest<'a> {
     pub read_file: &'a dyn Fn() -> Option<Cow<'static, [u8]>>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SourceOrigin {
+    File,
+    Plugin,
+}
+
 pub enum Loaded {
     Source {
         contents: Cow<'static, [u8]>,
         loader: Loader,
-        is_from_plugin: bool,
+        origin: SourceOrigin,
     },
     Deferred,
     NotFound,
@@ -79,7 +85,7 @@ impl Loaded {
             Some(contents) => Loaded::Source {
                 contents,
                 loader: default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
             },
             None => Loaded::NotFound,
         }
@@ -107,7 +113,25 @@ pub struct ComponentFile<'a> {
     pub is_entry_point: bool,
 }
 
+pub struct PathsOfProgram<'a> {
+    pub entry_points: &'a [EntryPointPaths],
+    pub folders: &'a [FolderPaths],
+    pub program_files: &'a [EntryPointPaths],
+}
+
+pub struct RefusedText<'a> {
+    pub path: &'a [u8],
+    pub is_syntax_error: bool,
+    pub message: &'a [u8],
+    pub line: i32,
+    pub column: i32,
+    pub offset: usize,
+    pub length: usize,
+}
+
 pub trait SourceProvider: Sync {
+    fn work_beside_engine(&self, _paths: &PathsOfProgram<'_>) {}
+
     fn fold_options<'s>(
         &self,
         arena: &'s Arena,
@@ -129,6 +153,11 @@ pub trait SourceProvider: Sync {
         find_file_plainly(host, search)
     }
 
+    /// The "paths" of the nearest `tsconfig.json` lead from the name to a file.
+    fn is_named_by_tsconfig(&self, _search: &FileSearch<'_>) -> bool {
+        false
+    }
+
     fn has_resolve_plugins(&self) -> bool {
         true
     }
@@ -140,6 +169,11 @@ pub trait SourceProvider: Sync {
     }
 
     fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad>;
+
+    /// The loader of a `data:` URL that is written where it is loaded, or `None` if a bundle leaves it to the run time.
+    fn data_url_loader(&self, _url: &[u8]) -> Option<Loader> {
+        None
+    }
 
     fn decode_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
         None
@@ -160,6 +194,111 @@ pub trait SourceProvider: Sync {
     fn set_embedded_contents(&self, _file: &SourceFile<'_>, _log: &mut Log) -> Result<(), Failed> {
         Ok(())
     }
+
+    fn keep_where_text_is_refused(&self, _refused: &RefusedText<'_>) {}
+
+    /// `source_path`: where the file lies on the disk of the build.
+    fn keep_bytes_of_data_file(&self, _source_path: &[u8]) {}
+
+    /// A compiled file that `node:fs` finds in the executable. Told only of a program of which `keep_bytes_of_data_file` was told.
+    fn keep_path_of_code_that_file_system_sees(&self, _source_path: &[u8]) {}
+
+    /// Whether `--asset` puts files into the executable.
+    fn embeds_assets(&self) -> bool {
+        false
+    }
+
+    /// How many folders above the root directory the highest `--asset` lies. The executable mounts them as it mounts folders with code.
+    fn highest_asset_level(&self) -> usize {
+        0
+    }
+
+    /// Whether `source_path`, which `module_path` reads, is a file that `node:fs` won't find in the executable but `--asset` would embed: no `--asset` names it or a parent folder, and `keep_bytes_of_data_file` was not called for it.
+    fn is_embeddable_only_by_asset(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether an `--asset` names `source_path` or a parent folder.
+    fn is_in_asset(&self, _source_path: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether `module_path` is no file of an installed package, in an executable that its sources needn't lie beside.
+    fn is_own_module_of_project(&self, _module_path: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether `source_path`, which `module_path` names, is a file or a folder of the program that lies on the disk of the build.
+    fn is_on_disk(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether `keep_bytes_of_data_file` was called for `source_path` and `--asset` would embed it where `node:fs` finds it. Whether `node:fs` finds it without `--asset` is known only once the executable's file list is final.
+    fn is_embedding_undecided(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether `--asset` embeds the file or folder `source_path` and that path, as written, climbs two or more folders above the root directory while `module_path` lies at or below it. The folder of such a module is `/$bunfs/root` or lies below it, and that has one folder above it.
+    fn is_asset_unreachable(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
+        false
+    }
+
+    /// The first link between the innermost `--asset` around `source_path` and that file. The link itself can be an asset: that one is followed.
+    fn find_symlink_in_asset(&self, _source_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Returns true if `embed_file_implicitly()` has embedded `source_path`.
+    fn is_embedded_implicitly(&self, _source_path: &[u8]) -> bool {
+        false
+    }
+
+    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The folder of the installed package that `module_path` is a file of.
+    fn find_package_folder(&self, _module_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Whether a file of an installed package hands `folder` to a search that finds a `package.json` on the disk, and another one or none in the executable.
+    fn search_misses_manifest(&self, _module_path: &[u8], _folder: &[u8]) -> bool {
+        false
+    }
+
+    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules` and the `package.json` nearest above `entry_path` qualify. Everything else of the application needs `--asset`.
+    fn embed_file_implicitly(
+        &self,
+        _entry_path: &[u8],
+        _module_path: &[u8],
+        _source_path: &[u8],
+    ) -> bool {
+        false
+    }
+
+    /// The bytes of the file at `source_path`, if it is there and holds WebAssembly.
+    fn read_web_assembly(&self, _source_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package and may be read as a file. A `package.json` is embedded only if the build sees the read.
+    fn embed_named_file(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
+        false
+    }
+
+    /// The files in `folder` that `embed_file_implicitly` may embed, because it lies in an installed package. With `reaches_below` those below it too, but none for the folder of a whole package.
+    fn list_files_to_embed(&self, _folder: &[u8], _reaches_below: bool) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The files in `folder` itself, if no `--asset` names it or a parent folder and one could.
+    fn list_excluded_folder(&self, _folder: &[u8]) -> Option<Vec<Vec<u8>>> {
+        None
+    }
+
+    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable.
+    fn warn_if_not_embedded(&self, _source_path: &[u8], _warning: Msg) {}
 
     fn parse_data<'s>(
         &self,
@@ -190,6 +329,11 @@ pub trait SourceProvider: Sync {
     fn check_embedded_files(&self, log: &mut Log) -> Result<(), Failed>;
 }
 
+/// `bun run` makes an empty module of such a text and asks no parser (`Transpiler::parse` in bundler/transpiler.rs).
+pub fn is_short_blank_text(text: &[u8]) -> bool {
+    text.len() < 33 && text.iter().all(|byte| matches!(byte, b'\n' | b'\r' | b' '))
+}
+
 pub fn apply_jsx_settings(pragma: &mut jsx::Pragma, settings: &JsxSettings) {
     let members = |path: &[Vec<u8>]| -> Box<[Box<[u8]>]> {
         path.iter().map(|member| Box::from(&member[..])).collect()
@@ -215,52 +359,61 @@ pub fn compile_components_without_bundler(
     define: Option<&Define>,
     observer: &mut dyn Observer,
 ) -> bool {
-    observe(observer, || parse_without_bundler(file, define, None))
+    observe(observer, || {
+        parse_without_bundler(file, define, /* expand_import_meta_glob */ false)
+    })
 }
 
 pub fn expand_globs_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
 ) -> Vec<ExpandedImportMetaGlob> {
-    // SAFETY: the function reads neither the pointer nor the slices.
-    let host = unsafe { ImportMetaGlobHost::new(std::ptr::null_mut(), |_, _, _| None) };
     let mut expanded = Vec::new();
     record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(host))
+        parse_without_bundler(file, define, /* expand_import_meta_glob */ true)
     });
     expanded
+}
+
+pub fn create_parser_options(
+    loader: Loader,
+    settings: &TranspileSettings,
+) -> ParserOptions<'static, 'static> {
+    let mut pragma = jsx::Pragma::default();
+    apply_jsx_settings(&mut pragma, &settings.jsx);
+    let mut options = ParserOptions::init(pragma, loader);
+    options.warn_about_unbundled_modules = false;
+    options.tree_shaking = true;
+    options.use_define_for_class_fields = settings.use_define_for_class_fields != Some(false);
+    let has_legacy_decorators =
+        settings.experimental_decorators || settings.emits_decorator_metadata;
+    let features = &mut options.features;
+    features.emit_decorator_metadata = settings.emits_decorator_metadata;
+    features.standard_decorators = !loader.is_typescript() || !has_legacy_decorators;
+    features.allow_runtime = true;
+    features.trim_unused_imports = loader.is_typescript();
+    features.no_macros = true;
+    features.top_level_await = true;
+    options
 }
 
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost>,
+    expand_import_meta_glob: bool,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
     let _scope = store.enter();
     let source = Source::init_path_string(file.module.path, file.contents);
-    let mut pragma = jsx::Pragma::default();
-    apply_jsx_settings(&mut pragma, &file.settings.jsx);
-    let mut options = ParserOptions::init(pragma, file.loader);
+    let mut options = create_parser_options(file.loader, file.settings);
     options.bundle = true;
-    options.warn_about_unbundled_modules = false;
-    options.tree_shaking = true;
     options.is_entry_point = file.is_entry_point;
-    options.import_meta_main_value = Some(file.is_entry_point);
-    options.use_define_for_class_fields = file.settings.use_define_for_class_fields != Some(false);
-    options.import_meta_glob = glob_host;
-    let has_legacy_decorators =
-        file.settings.experimental_decorators || file.settings.emits_decorator_metadata;
+    options.import_meta_main_value = (!file.is_entry_point).then_some(false);
+    options.expand_import_meta_glob = expand_import_meta_glob;
     let features = &mut options.features;
     features.react_compiler = file.mode;
-    features.emit_decorator_metadata = file.settings.emits_decorator_metadata;
-    features.standard_decorators = !file.loader.is_typescript() || !has_legacy_decorators;
-    features.allow_runtime = true;
     features.auto_import_jsx = true;
-    features.trim_unused_imports = file.loader.is_typescript();
-    features.no_macros = true;
-    features.top_level_await = true;
     features.dead_code_elimination = true;
     let default_define;
     let define = match define {
@@ -270,9 +423,9 @@ fn parse_without_bundler(
             &*default_define
         }
     };
-    let mut log = Log::init();
+    let log = Log::init();
     let parsed =
-        Parser::init(options, &mut log, &source, define, &arena).and_then(|parser| parser.parse());
+        Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
     parsed.is_ok() && !log.has_errors()
 }
 

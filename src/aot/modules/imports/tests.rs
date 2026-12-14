@@ -93,9 +93,12 @@ impl BoundProgram<'_, '_, '_> {
 
     fn exported(&self, name: RequiredName, export_name: &str, specifier: &str) -> RequiredName {
         RequiredName {
-            asked_by: Some(ExportStatement {
-                export_name: self.atom(export_name),
-                specifier: self.atom(specifier),
+            asked_by: Some(AskingExport::Named {
+                statement: ExportStatement {
+                    export_name: self.atom(export_name),
+                    specifier: self.atom(specifier),
+                },
+                drops_if_absent: false,
             }),
             ..name
         }
@@ -1323,6 +1326,45 @@ fn holder_used_as_a_value_holds_the_exports_object() {
     });
 }
 
+const FILLED_BY_AN_EXPORT_HELPER: &str = r#"var __defProp = Object.defineProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var unread = () => lib_exports.early;
+var lib_exports = {};
+__export(lib_exports, { add: () => add, early: () => add, odd: () => add + 1, twice: () => add, twice: () => other });
+function add(a) { return a; }
+var other = 2;
+console.log(unread, lib_exports.add(1), lib_exports.odd, lib_exports.twice, lib_exports.none);
+"#;
+
+#[test]
+fn member_of_what_an_export_helper_fills_is_the_binding_behind_its_getter() {
+    with_program(&[("main.cjs", FILLED_BY_AN_EXPORT_HELPER)], |program| {
+        let file = program.file("main.cjs");
+        let id = symbol_named(program.input, file, "add");
+        let add = Member::Binding(Sym { file, id });
+        assert_eq!(program.member("main.cjs", "add"), Some(add));
+        for name in ["early", "odd", "twice", "none"] {
+            assert_eq!(program.member("main.cjs", name), None, "{name}");
+        }
+    });
+}
+
+#[test]
+fn member_of_what_an_export_helper_fills_stays_a_getter_beside_an_enum() {
+    let with_enum = format!("enum Color {{ Red }}\n{FILLED_BY_AN_EXPORT_HELPER}");
+    for (text, is_bound) in [
+        (FILLED_BY_AN_EXPORT_HELPER, true),
+        (with_enum.as_str(), false),
+    ] {
+        with_program(&[("main.ts", text)], |program| {
+            assert_eq!(program.member("main.ts", "add").is_some(), is_bound);
+        });
+    }
+}
+
 const TYPESCRIPT_IMPORT_HELPERS: &str = r#"var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
     if (k2 === undefined) k2 = k;
     var desc = Object.getOwnPropertyDescriptor(m, k);
@@ -1379,6 +1421,80 @@ fn import_helper_of_typescript_leaves_a_holder_only_where_the_module_has_the_mar
             assert_eq!(program.graph.shape(program.module("c.cjs")), Shape::Value);
         },
     );
+}
+
+#[test]
+fn import_helper_that_answers_a_marked_module_leaves_a_holder() {
+    const STAR: &str = "function __importStar(mod) { if (mod && mod.__esModule) return mod; return { ...mod, default: mod }; }";
+    const DEFAULT: &str =
+        "function __importDefault(mod) { return mod && mod.__esModule ? mod : { default: mod }; }";
+    let holds = |files: &[(&str, &str)]| {
+        with_marked_module(files, |program| {
+            let exports = View::Exports(program.module("c.cjs"));
+            program.holder("main.cjs", "held") == Some(exports)
+        })
+    };
+    for (name, helper) in [("__importStar", STAR), ("__importDefault", DEFAULT)] {
+        let read = "(require('./c.cjs')); console.log(held.x);";
+        let own = format!("{helper} const held = {name}{read}");
+        assert!(holds(&[("main.cjs", &own)]), "{own}");
+        let of_library = format!(
+            "const library_1 = require('./library.cjs'); const held = library_1.{name}{read}"
+        );
+        let of_comma = of_library.replace(
+            &format!("library_1.{name}"),
+            &format!("(0, library_1.{name})"),
+        );
+        let library = format!("exports.{name} = {name}; {helper}");
+        for main in [&of_library, &of_comma] {
+            assert!(
+                holds(&[("main.cjs", main), ("library.cjs", &library)]),
+                "{main}"
+            );
+        }
+        let hoisted = format!("exports.{name} = void 0; {library}");
+        assert!(holds(&[
+            ("main.cjs", &of_library),
+            ("library.cjs", &hoisted)
+        ]));
+        for changed in [
+            library.replace("mod && mod.__esModule", "globalThis.x && mod.__esModule"),
+            library.replace("(mod)", "(...mod)"),
+            library.replace("(mod)", "(mod = {})"),
+            library.replace("function ", "async function "),
+            format!("{library} {name} = null;"),
+            format!("{library} if (globalThis.x) exports.{name} = null;"),
+            format!("{library} globalThis.x = exports;"),
+        ] {
+            assert!(
+                !holds(&[("main.cjs", &of_library), ("library.cjs", &changed)]),
+                "{changed}"
+            );
+        }
+        for replaced in [
+            format!("require('./library.cjs').{name} = null; {of_library}"),
+            format!(
+                "Object.defineProperty(require('./library.cjs'), '{name}', {{}}); {of_library}"
+            ),
+        ] {
+            assert!(
+                !holds(&[("main.cjs", &replaced), ("library.cjs", &library)]),
+                "{replaced}"
+            );
+        }
+    }
+}
+
+fn with_marked_module<R>(
+    files: &[(&str, &str)],
+    check: impl FnOnce(&BoundProgram<'_, '_, '_>) -> R,
+) -> R {
+    let marked = "Object.defineProperty(exports, '__esModule', { value: true }); exports.x = 1;";
+    let mut files = files.to_vec();
+    files.push(("c.cjs", marked));
+    let mut answer = None;
+    with_program(&files, |program| answer = Some(check(program)));
+    answer.expect("the program was not bound")
 }
 
 const TWO_FUNCTIONS: &str = "export function x() {} export function y() {}";

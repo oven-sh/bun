@@ -6,8 +6,8 @@ use bun_core;
 use crate::lexer as js_lexer;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, PropertyOpts,
-    SkipTypeParameterResult, TypeParameterFlag,
+    AwaitOrYield, ClassSide, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, Placement,
+    PropertyOpts, SkipTypeParameterResult, TypeParameterFlag,
 };
 use bun_ast as js_ast;
 use bun_ast::flags;
@@ -16,13 +16,13 @@ use bun_ast::op::Level;
 use bun_ast::scope::Kind as ScopeKind;
 use bun_ast::ts::Metadata as TsMetadata;
 use js_ast::{
-    E, Expr, ExprNodeList,
+    E, Expr,
     G::{self, PropertyKind},
     Stmt, symbol,
 };
 use js_lexer::T;
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn parse_method_expression(
         &mut self,
         kind: PropertyKind,
@@ -38,16 +38,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         let loc = p.lexer.loc();
-        let scope_index = p
-            .push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc)
+        p.push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc)
             .expect("unreachable");
         let mut is_constructor = false;
 
         // Forbid the names "constructor" and "prototype" in some cases
-        if opts.is_class && !is_computed {
+        if opts.is_class() && !is_computed {
             match &key.data {
                 js_ast::ExprData::EString(str_) => {
-                    if !opts.is_static && str_.eql_comptime(b"constructor") {
+                    if !opts.is_static() && str_.eql_comptime(b"constructor") {
                         if kind == PropertyKind::Get {
                             p.log().add_range_error(
                                 Some(p.source),
@@ -75,7 +74,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         } else {
                             is_constructor = true;
                         }
-                    } else if opts.is_static && str_.eql_comptime(b"prototype") {
+                    } else if opts.is_static() && str_.eql_comptime(b"prototype") {
                         p.log().add_range_error(
                             Some(p.source),
                             key_range,
@@ -109,7 +108,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     || (opts.has_class_decorators && is_constructor),
 
                 // Only allow omitting the body if we're parsing TypeScript class
-                allow_missing_body_for_type_script: Self::IS_TYPESCRIPT_ENABLED && opts.is_class,
+                allow_missing_body_for_type_script: Self::IS_TYPESCRIPT_ENABLED && opts.is_class(),
                 ..Default::default()
             },
         )?;
@@ -121,12 +120,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // "class Foo { foo(): void; foo(): void {} }"
         if func.flags.contains(flags::Function::IsForwardDeclaration) {
             // Skip this property entirely
-            p.pop_and_discard_scope(scope_index);
+            p.pop_and_discard_scope();
             return Ok(None);
         }
 
         p.pop_scope();
-        // G::Fn is not Copy (FnBody/TS-metadata aren't), so mutate `func` in place.
         let mut func = func;
         func.flags.insert(flags::Function::IsUniqueFormalParameters);
         let args = func.args.slice();
@@ -181,21 +179,21 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             js_ast::ExprData::EPrivateIdentifier(private) => {
                 let declare: symbol::Kind = match kind {
                     PropertyKind::Get => {
-                        if opts.is_static {
+                        if opts.is_static() {
                             symbol::Kind::PrivateStaticGet
                         } else {
                             symbol::Kind::PrivateGet
                         }
                     }
                     PropertyKind::Set => {
-                        if opts.is_static {
+                        if opts.is_static() {
                             symbol::Kind::PrivateStaticSet
                         } else {
                             symbol::Kind::PrivateSet
                         }
                     }
                     _ => {
-                        if opts.is_static {
+                        if opts.is_static() {
                             symbol::Kind::PrivateStaticMethod
                         } else {
                             symbol::Kind::PrivateMethod
@@ -223,12 +221,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             prop_flags.insert(flags::Property::IsComputed);
         }
         prop_flags.insert(flags::Property::IsMethod);
-        if opts.is_static {
+        if opts.is_static() {
             prop_flags.insert(flags::Property::IsStatic);
         }
 
         Ok(Some(G::Property {
-            ts_decorators: ExprNodeList::from_slice(&opts.ts_decorators),
+            ts_decorators: opts.ts_decorators,
             kind,
             flags: prop_flags,
             key: Some(*key),
@@ -278,7 +276,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     p.lexer.next()?;
                 }
                 T::TPrivateIdentifier => {
-                    if !opts.is_class
+                    if !opts.is_class()
                         || (opts.ts_decorators.len() > 0 && !p.options.features.standard_decorators)
                     {
                         p.lexer.expected(T::TIdentifier)?;
@@ -298,7 +296,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                     if Self::IS_TYPESCRIPT_ENABLED {
                         // Handle index signatures
-                        if p.lexer.token == T::TColon && was_identifier && opts.is_class {
+                        if p.lexer.token == T::TColon && was_identifier && opts.is_class() {
                             match expr.data {
                                 js_ast::ExprData::EIdentifier(_) => {
                                     p.lexer.next()?;
@@ -398,13 +396,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         }
                                     }
                                     PropertyModifierKeyword::PStatic => {
-                                        if !opts.is_static
+                                        if let Placement::Class { side, .. } = &mut opts.placement
+                                            && *side == ClassSide::Instance
                                             && !opts.is_async
-                                            && opts.is_class
                                             && PropertyModifierKeyword::find(raw)
                                                 == Some(PropertyModifierKeyword::PStatic)
                                         {
-                                            opts.is_static = true;
+                                            *side = ClassSide::Static;
                                             kind = PropertyKind::Normal;
                                             errors = None;
                                             continue 'restart;
@@ -413,12 +411,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     PropertyModifierKeyword::PDeclare => {
                                         // skip declare keyword entirely
                                         // https://github.com/oven-sh/bun/issues/1907
-                                        if opts.is_class
+                                        if opts.is_class()
                                             && Self::IS_TYPESCRIPT_ENABLED
                                             && !p.lexer.has_newline_before
                                             && raw == b"declare"
                                         {
-                                            let scope_index = p.scopes_in_order.len();
+                                            let scope_index = p.current_scope.children.len();
                                             if let Some(_prop) =
                                                 p.parse_property(kind, opts, None)?
                                             {
@@ -437,14 +435,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         }
                                     }
                                     PropertyModifierKeyword::PAbstract => {
-                                        if opts.is_class
+                                        if let Placement::Class { is_ts_abstract, .. } =
+                                            &mut opts.placement
                                             && Self::IS_TYPESCRIPT_ENABLED
                                             && !p.lexer.has_newline_before
-                                            && !opts.is_ts_abstract
+                                            && !*is_ts_abstract
                                             && raw == b"abstract"
                                         {
-                                            opts.is_ts_abstract = true;
-                                            let scope_index = p.scopes_in_order.len();
+                                            *is_ts_abstract = true;
+                                            let scope_index = p.current_scope.children.len();
                                             if let Some(prop) =
                                                 p.parse_property(kind, opts, None)?
                                             {
@@ -463,7 +462,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     }
                                     PropertyModifierKeyword::PAccessor => {
                                         // "accessor" keyword for auto-accessor fields (TC39 standard decorators)
-                                        if opts.is_class
+                                        if opts.is_class()
                                             && !p.lexer.has_newline_before
                                             && p.options.features.standard_decorators
                                             && PropertyModifierKeyword::find(raw)
@@ -480,7 +479,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     | PropertyModifierKeyword::PReadonly
                                     | PropertyModifierKeyword::POverride => {
                                         // Skip over TypeScript keywords
-                                        if opts.is_class
+                                        if opts.is_class()
                                             && Self::IS_TYPESCRIPT_ENABLED
                                             && PropertyModifierKeyword::find(raw) == Some(keyword)
                                         {
@@ -490,7 +489,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     }
                                 }
                             }
-                        } else if opts.is_class
+                        } else if opts.is_class()
                             && p.lexer.token == T::TOpenBrace
                             && name == b"static"
                         {
@@ -513,7 +512,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 ..Default::default()
                             };
 
-                            let _ = p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
+                            p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
                             let mut _parse_opts = ParseStatementOptions::default();
                             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut _parse_opts)?;
 
@@ -552,7 +551,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     key = p.new_expr(E::EString::init(name), name_range.loc);
 
                     // Parse a shorthand property
-                    let is_shorthand_property = !opts.is_class
+                    let is_shorthand_property = !opts.is_class()
                         && kind == PropertyKind::Normal
                         && p.lexer.token != T::TColon
                         && p.lexer.token != T::TOpenParen
@@ -611,7 +610,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let mut has_definite_assignment_assertion_operator = false;
 
             if Self::IS_TYPESCRIPT_ENABLED {
-                if opts.is_class {
+                if opts.is_class() {
                     if p.lexer.token == T::TQuestion {
                         // "class X { foo?: number }"
                         // "class X { foo!: number }"
@@ -638,7 +637,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             // Parse a class field with an optional initial value
-            if opts.is_class
+            if opts.is_class()
                 && (kind == PropertyKind::Normal || kind == PropertyKind::AutoAccessor)
                 && !opts.is_async
                 && !opts.is_generator
@@ -654,7 +653,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     match &key.data {
                         js_ast::ExprData::EString(str_) => {
                             if str_.eql_comptime(b"constructor")
-                                || (opts.is_static && str_.eql_comptime(b"prototype"))
+                                || (opts.is_static() && str_.eql_comptime(b"prototype"))
                             {
                                 // TODO: fmt error message to include string value.
                                 p.log().add_range_error(
@@ -673,7 +672,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if p.lexer.token == T::TColon {
                         p.lexer.next()?;
                         if p.options.features.emit_decorator_metadata
-                            && opts.is_class
+                            && opts.is_class()
                             && opts.ts_decorators.len() > 0
                         {
                             ts_metadata = p.skip_type_script_type_with_metadata(Level::Lowest)?;
@@ -720,7 +719,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             );
                         }
 
-                        let declare: symbol::Kind = if opts.is_static {
+                        let declare: symbol::Kind = if opts.is_static() {
                             symbol::Kind::PrivateStaticField
                         } else {
                             symbol::Kind::PrivateField
@@ -739,12 +738,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 if is_computed {
                     prop_flags.insert(flags::Property::IsComputed);
                 }
-                if opts.is_static {
+                if opts.is_static() {
                     prop_flags.insert(flags::Property::IsStatic);
                 }
 
                 return Ok(Some(G::Property {
-                    ts_decorators: ExprNodeList::from_slice(&opts.ts_decorators),
+                    ts_decorators: opts.ts_decorators,
                     kind,
                     flags: prop_flags,
                     key: Some(key),
@@ -767,7 +766,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // Parse a method expression
             if p.lexer.token == T::TOpenParen
                 || kind != PropertyKind::Normal
-                || opts.is_class
+                || opts.is_class()
                 || opts.is_async
                 || opts.is_generator
             {

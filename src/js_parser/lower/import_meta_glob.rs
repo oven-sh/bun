@@ -1,5 +1,6 @@
 //! Expands Vite's `import.meta.glob()` into `{ [file]: () => import(file) }`, or static imports with `eager`.
 
+use bun_sort::SharedSort;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -11,38 +12,11 @@ use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_glob::BunGlobWalker;
-use bun_paths::resolve_path::{self, platform};
-use bun_paths::{fs, path_buffer_pool};
+use bun_paths::{Path, from_portable, fs};
 
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::TransposeState;
-
-type ResolveAlias =
-    unsafe fn(*mut (), importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
-
-/// Not a `link_interface!`: some test binaries link the parser without the resolver.
-#[derive(Clone, Copy)]
-pub struct ImportMetaGlobHost {
-    resolver: *mut (),
-    resolve_alias: ResolveAlias,
-}
-
-impl ImportMetaGlobHost {
-    /// # Safety
-    /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
-    pub unsafe fn new(resolver: *mut (), resolve_alias: ResolveAlias) -> Self {
-        Self {
-            resolver,
-            resolve_alias,
-        }
-    }
-
-    fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        // SAFETY: the contract of `new`.
-        unsafe { (self.resolve_alias)(self.resolver, importer_dir, glob) }
-    }
-}
 
 /// A call as the parser has expanded it. `bun build --compile --aot` reads the file into a tree of its own and writes the same object there.
 pub struct ExpandedImportMetaGlob {
@@ -154,11 +128,15 @@ struct Options<'a> {
 /// A pattern split at its first segment that has glob syntax.
 struct Pattern {
     negated: bool,
-    /// Absolute. Empty when `glob` matches against the whole path.
+    /// Absolute. Empty when `below` matches against the whole path.
     dir: Vec<u8>,
-    glob: Vec<u8>,
-    /// No segment has glob syntax, and `glob` is the file name.
-    is_name: bool,
+    below: Below,
+}
+
+enum Below {
+    Glob(Vec<u8>),
+    /// The file name, if no segment has glob syntax.
+    Name(Vec<u8>),
 }
 
 struct Expansion<'a> {
@@ -194,25 +172,27 @@ fn is_node_modules(name: &[u8]) -> bool {
 
 fn path_below<'p>(ancestor: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
     let below = path.strip_prefix(ancestor)?;
-    if below.is_empty()
-        || ancestor
-            .last()
-            .is_none_or(|&last| bun_paths::is_sep_native(last))
-    {
+    if below.is_empty() || ancestor.last().is_none_or(|&last| bun_paths::is_sep(last)) {
         return Some(below);
     }
     let (&separator, below) = below.split_first()?;
-    bun_paths::is_sep_native(separator).then_some(below)
+    bun_paths::is_sep(separator).then_some(below)
 }
 
 /// Vite leaves these unescaped in `query` keys and values, plus `=` in values.
 const QUERY_PUNCTUATION: &[u8] = b";,?:@$-_.!~*'()|`^";
 
-fn append_query_component(out: &mut Vec<u8>, text: &[u8], is_key: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryPart {
+    Value,
+    Key,
+}
+
+fn append_query_component(out: &mut Vec<u8>, text: &[u8], part: QueryPart) {
     for &byte in text {
         if byte.is_ascii_alphanumeric()
             || strings::contains_char(QUERY_PUNCTUATION, byte)
-            || (byte == b'=' && !is_key)
+            || (byte == b'=' && part == QueryPart::Value)
         {
             out.push(byte);
         } else if byte == b' ' {
@@ -225,48 +205,25 @@ fn append_query_component(out: &mut Vec<u8>, text: &[u8], is_key: bool) {
 }
 
 fn absolute_from(dir: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-    let mut buf = path_buffer_pool::get();
-    resolve_path::join_abs_string_buf_checked::<platform::Auto>(dir, &mut buf[..], &[path])
-        .filter(|joined| joined.len() < bun_paths::MAX_PATH_BYTES)
-        .map(<[u8]>::to_vec)
+    let absolute = Path::resolve(&[dir, path]).check_len().ok()?;
+    Some(absolute.to_vec())
 }
 
 fn with_posix_separators(path: &[u8]) -> Vec<u8> {
-    let mut path = path.to_vec();
-    resolve_path::platform_to_posix_in_place::<u8>(&mut path);
-    path
+    bun_paths::to_portable(path).into_owned()
 }
 
-/// `from` and `to` must be absolute and normalized.
 fn specifier_from(from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
-    let mut path = Vec::new();
-    if cfg!(windows) {
-        // Each directory in `from` takes at least two bytes and can become `../`.
-        let mut buf = vec![0u8; from.len() * 2 + to.len() + 8];
-        let below =
-            resolve_path::relative_platform_buf::<platform::Loose, true>(&mut buf, from, to);
-        if !below.starts_with(b"../") {
-            path.extend_from_slice(b"./");
-        }
-        path.extend_from_slice(below);
-    } else {
-        // `resolve_path` treats `\` as a separator on every platform, but here it's part of a file name.
-        let len = bun_node_path::relative_buf_len::<u8>(from, to);
-        let mut buffers = vec![0u8; 3 * len];
-        let (buf, rest) = buffers.split_at_mut(len);
-        let (from_buf, tmp_buf) = rest.split_at_mut(len);
-        let below = bun_node_path::relative_posix_t(from, to, buf, from_buf, tmp_buf).ok()?;
-        if !below.starts_with(b"../") {
-            path.extend_from_slice(b"./");
-        }
-        path.extend_from_slice(below);
+    let mut path = Path::relative(from, to).into_portable();
+    if !path.starts_with(b"../") {
+        path.prepend(b"./");
     }
-    (path.len() < bun_paths::MAX_PATH_BYTES).then_some(path)
+    Some(path.check_len().ok()?.to_vec())
 }
 
-fn is_not_an_import_path(path: &[u8], is_bundling: bool) -> bool {
+fn is_not_an_import_path(path: &[u8], relative: &[u8], is_bundling: bool) -> bool {
     !strings::is_valid_utf8(path)
-        || (!cfg!(windows) && strings::contains_char(path, b'\\'))
+        || (!cfg!(windows) && strings::contains_char(relative, b'\\'))
         // The runtime parses everything after `?` as a query.
         || (!is_bundling && strings::contains_char(path, b'?'))
 }
@@ -341,13 +298,15 @@ impl Pattern {
     #[optimize(size)]
     fn new(negated: bool, dir: &[u8], text: &[u8]) -> Option<Pattern> {
         let text = &*without_extglobs(text);
-        let mut buf = vec![0u8; text.len() + 1];
-        let normalized: &[u8] = resolve_path::normalize_string_generic_t::<u8, true, false>(
-            text,
-            &mut buf,
-            b'/',
-            |char| char == b'/',
-        );
+        let mut segments: Vec<&[u8]> = Vec::new();
+        for segment in strings::tokenize(text, b"/") {
+            match segment {
+                b"." => {}
+                b".." if segments.last().is_some_and(|last| *last != b"..") => _ = segments.pop(),
+                _ => segments.push(segment),
+            }
+        }
+        let normalized: &[u8] = &segments.join(&b'/');
 
         // Unescape plain names here, because on Windows the walker treats `\` as a separator.
         let mut names = Vec::with_capacity(normalized.len());
@@ -361,8 +320,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names)?,
-                    glob: rest.to_vec(),
-                    is_name: false,
+                    below: Below::Glob(rest.to_vec()),
                 });
             }
             let name_start = names.len();
@@ -378,8 +336,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names[..name_start])?,
-                    glob: names[name_start..].to_vec(),
-                    is_name: true,
+                    below: Below::Name(names[name_start..].to_vec()),
                 });
             };
             names.push(b'/');
@@ -391,11 +348,13 @@ impl Pattern {
         let Some(path) = path_below(&self.dir, file) else {
             return false;
         };
-        if self.is_name {
-            return path == self.glob;
+        match &self.below {
+            Below::Name(name) => path == name,
+            Below::Glob(glob) => {
+                let path = with_posix_separators(path);
+                bun_glob::r#match(glob, strings::trim_leading_char(&path, b'/')).matches()
+            }
         }
-        let path = with_posix_separators(path);
-        bun_glob::r#match(&self.glob, strings::trim_leading_char(&path, b'/')).matches()
     }
 }
 
@@ -414,27 +373,29 @@ fn find_files(
         }
         shared_dir = Some(shared);
 
-        if pattern.is_name {
-            let mut buf = path_buffer_pool::get();
-            if let Some(file) = absolute_from(&pattern.dir, &pattern.glob)
-                && matches!(
-                    bun_sys::exists_at_type(bun_sys::Fd::cwd(), resolve_path::z(&file, &mut buf)),
-                    Ok(bun_sys::ExistsAtType::File)
-                )
-            {
-                files.push(file);
+        let glob = match &pattern.below {
+            Below::Glob(glob) => glob,
+            Below::Name(name) => {
+                let file = Path::resolve(&[&pattern.dir, name]);
+                if let Ok(bun_sys::ExistsAtType::File) =
+                    bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
+                {
+                    files.push(file.to_vec());
+                }
+                continue;
             }
-            continue;
-        }
+        };
 
         let walked = BunGlobWalker::init_with_cwd(
-            &pattern.glob,
+            glob,
             &pattern.dir,
-            exhaustive,
-            true,
-            true,
-            false,
-            true,
+            bun_glob::walk::Options {
+                dot: exhaustive,
+                absolute: true,
+                follow_symlinks: true,
+                error_on_broken_symlinks: false,
+                only_files: true,
+            },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
         )
         .and_then(|walker| match walker {
@@ -465,14 +426,14 @@ fn find_files(
                 .iter()
                 .any(|pattern| pattern.negated && pattern.matches(file))
     });
-    files.sort_by_cached_key(|file| with_posix_separators(file));
+    files.shared_sort_by_cached_key(|file| with_posix_separators(file));
     files.dedup();
     Ok(files)
 }
 
 /// Kept out of `P` so this code isn't monomorphized for every parser configuration.
 struct Arguments<'a, 'log> {
-    log: &'log mut bun_ast::Log,
+    log: &'log bun_ast::Log,
     source: &'a bun_ast::Source<'a>,
     arena: &'a Arena,
 }
@@ -554,7 +515,7 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: ImportMetaGlobHost,
+        mut host: Option<&mut (dyn crate::Host + '_)>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
@@ -584,8 +545,8 @@ impl<'a> Arguments<'a, '_> {
         let root = fs::FileSystem::instance().top_level_dir().to_vec();
         let root = &root[..strings::index_of_char_usize(&root, 0).unwrap_or(root.len())];
         let source = self.source;
-        let importer_dir = (source.path.is_file() && bun_paths::is_absolute(source.path.text))
-            .then(|| source.path.name().dir);
+        let importer_dir = bun_paths::dirname(source.path.text)
+            .filter(|_| source.path.is_file() && bun_paths::is_absolute(source.path.text));
         let is_relative = globs
             .iter()
             .all(|(glob, _)| matches!(glob.first(), Some(b'.' | b'!')));
@@ -600,8 +561,8 @@ impl<'a> Arguments<'a, '_> {
         }
         let base_dir = match options.base {
             [] => Some(importer_dir.unwrap_or(root).to_vec()),
-            [b'/', base @ ..] => absolute_from(root, base),
-            base => absolute_from(importer_dir.unwrap_or(root), base),
+            [b'/', base @ ..] => absolute_from(root, &from_portable(base)),
+            base => absolute_from(importer_dir.unwrap_or(root), &from_portable(base)),
         };
         let Some(base_dir) = base_dir else {
             return self.invalid(
@@ -625,14 +586,14 @@ impl<'a> Arguments<'a, '_> {
                     Some(Pattern {
                         negated,
                         dir: Vec::new(),
-                        glob: glob.to_vec(),
-                        is_name: false,
+                        below: Below::Glob(glob.to_vec()),
                     })
                 } else {
                     Pattern::new(negated, root, glob)
                 }
-            } else if let Some((dir, aliased)) =
-                host.resolve_alias(importer_dir.unwrap_or(root), glob)
+            } else if let Some(host) = &mut host
+                && let Some((dir, aliased)) =
+                    host.resolve_glob_alias(importer_dir.unwrap_or(root), glob)
             {
                 if strings::contains_char(&dir, 0) || strings::contains_char(&aliased, 0) {
                     return self.invalid(
@@ -688,7 +649,8 @@ impl<'a> Arguments<'a, '_> {
                     format_args!("The path to \"{}\" is too long", bstr::BStr::new(file)),
                 );
             };
-            if is_not_an_import_path(&import_path, is_bundling) {
+            let relative = importer_dir.map_or(&key, |_| &import_path);
+            if is_not_an_import_path(&import_path, relative, is_bundling) {
                 self.warn(
                     path_loc,
                     format_args!(
@@ -892,11 +854,11 @@ impl<'a> Arguments<'a, '_> {
             if !out.is_empty() {
                 out.push(b'&');
             }
-            append_query_component(&mut out, name, true);
+            append_query_component(&mut out, name, QueryPart::Key);
             let text = text.slice(self.arena);
             if !text.is_empty() {
                 out.push(b'=');
-                append_query_component(&mut out, text, false);
+                append_query_component(&mut out, text, QueryPart::Value);
             }
         }
         Ok(self.arena.alloc_slice_copy(&out))
@@ -979,7 +941,7 @@ pub(crate) fn is_object_keys_call(symbols: &[js_ast::Symbol], call: &E::Call) ->
     let object = &symbols[object.ref_.inner_index() as usize];
     dot.name == b"keys"
         && object.kind == js_ast::symbol::Kind::Unbound
-        && object.original_name.slice() == b"Object"
+        && object.original_name == b"Object"
 }
 
 fn dot(target: Expr, name: &[u8]) -> Expr {
@@ -1007,7 +969,7 @@ fn then_export(arena: &Arena, import: Expr, parameter: js_ast::Ref, name: &[u8])
     )
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool> P<'a, '_, TS> {
     pub(crate) fn depends_on_more_than_source(&self) -> bool {
         self.macro_call_count != 0
             || matches!(
@@ -1035,7 +997,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
 
     /// Must run before `call` is visited, because afterwards `import.meta["glob"]()` looks the same.
     pub(crate) fn is_import_meta_glob_call(&self, call: &E::Call) -> bool {
-        self.options.import_meta_glob.is_some()
+        self.options.expand_import_meta_glob
             && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
             && !self.is_revisit_for_substitution
             && !self.is_control_flow_dead
@@ -1080,13 +1042,15 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         arguments: &Result<Literals<'a>, Invalid<'a>>,
         only_keys: bool,
     ) {
-        let (ExprData::ECall(mut call), Some(host)) = (e.data, self.options.import_meta_glob)
-        else {
+        let ExprData::ECall(mut call) = e.data else {
             return;
         };
         // A define may have replaced the target.
         if !is_import_meta_glob(call.target) {
             return;
+        }
+        if let ExprData::EDot(glob) = call.target.data {
+            self.forget_import_meta(glob.target.loc);
         }
         let loc = e.loc;
         let is_bundling = self.options.bundle;
@@ -1096,7 +1060,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
             arena: self.arena,
         };
         let expansion = match arguments {
-            Ok(literals) => finder.expand(literals, loc, host, is_bundling),
+            Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
             Err(invalid) => Err(*invalid),
         };
         record(loc, only_keys, &expansion);

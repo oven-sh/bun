@@ -4,7 +4,6 @@
 use core::sync::atomic::Ordering;
 
 use bun_http::Headers;
-use bun_http::headers::{EntryList, api};
 use bun_jsc::{FetchHeaders, HTTPHeaderName, JSGlobalObject, JsError, JsResult};
 
 use crate::generated_bindgen::headers_jsc::{H2LiveCounts, H3LiveCounts};
@@ -28,105 +27,26 @@ pub fn from_fetch_headers(
     fetch_headers: Option<&FetchHeaders>,
     body_content_type: Option<&[u8]>,
 ) -> JsResult<Headers> {
-    let (fetch_header_count, buf_len_before_content_type) =
-        match fetch_headers.map(FetchHeaders::count) {
-            None => (0, 0),
-            Some(Some(counts)) => counts,
-            Some(None) => return Err(throw_headers_too_large(global)),
-        };
-    let (mut header_count, mut buf_len) = (fetch_header_count, buf_len_before_content_type);
-    let mut headers = Headers {
-        entries: EntryList::default(),
-        buf: Vec::new(),
-    };
-    let needs_content_type = 'brk: {
-        if let Some(body_ct) = body_content_type {
-            let has_ct_header =
-                fetch_headers.is_some_and(|h| h.fast_has_(HTTPHeaderName::ContentType as u8));
-            if !has_ct_header {
-                let Some((new_count, new_len)) = header_count.checked_add(1).zip(
-                    u32::try_from(b"Content-Type".len() + body_ct.len())
-                        .ok()
-                        .and_then(|ct_len| buf_len.checked_add(ct_len)),
-                ) else {
-                    return Err(throw_headers_too_large(global));
-                };
-                header_count = new_count;
-                buf_len = new_len;
-                break 'brk true;
-            }
-        }
-        false
-    };
-    if headers
-        .entries
-        .ensure_total_capacity(header_count as usize)
-        .is_err()
-    {
-        bun_alloc::out_of_memory();
+    let content_type = body_content_type
+        .filter(|_| !fetch_headers.is_some_and(|it| it.fast_has(HTTPHeaderName::ContentType)));
+    let (mut count, mut length) = fetch_headers.map_or((0, 0), FetchHeaders::count);
+    if let Some(content_type) = content_type {
+        count += 1;
+        length += b"Content-Type".len() + content_type.len();
     }
-    // SAFETY: capacity reserved above; columns are `StringPointer` (POD) and fully
-    // overwritten by `copy_to` / the explicit writes below before any read.
-    unsafe { headers.entries.set_len(header_count as usize) };
-    headers.buf.reserve_exact(buf_len as usize);
-    // SAFETY: capacity reserved above; bytes are fully initialized by copyTo / the copy below.
-    unsafe { headers.buf.set_len(buf_len as usize) };
-    // `Slice::items` returns `&mut [F]` from `&self`; the two columns are
-    // disjoint allocations so simultaneous access is sound, but borrowck can't see
-    // that. Take raw column pointers up front and slice in scoped blocks.
-    let sliced = headers.entries.slice();
-    // SAFETY: `Name`/`Value` columns are both `StringPointer`; `Slice::items_raw`
-    // contract is satisfied. Disjoint backing memory ⇒ no aliasing.
-    let names_ptr: *mut api::StringPointer = sliced.items_raw::<"name", api::StringPointer>();
-    // SAFETY: same `items_raw` contract as above; `value` column is a disjoint allocation.
-    let values_ptr: *mut api::StringPointer = sliced.items_raw::<"value", api::StringPointer>();
-    // Zero-init so any slot `copy_to` fails to write (iterator skip, count
-    // desync) reads as `{0, 0}` — a valid empty slice — rather than garbage.
-    // SAFETY: both columns hold exactly `header_count` `StringPointer` slots.
-    unsafe {
-        core::ptr::write_bytes(names_ptr, 0, header_count as usize);
-        core::ptr::write_bytes(values_ptr, 0, header_count as usize);
+    if u32::try_from(length).is_err() {
+        return Err(throw_headers_too_large(global));
     }
-    if let Some(h) = fetch_headers {
-        // SAFETY: each column has `header_count >= fetch_header_count` zeroed, unborrowed slots.
-        let (names, values) = unsafe {
-            (
-                core::slice::from_raw_parts_mut(names_ptr, fetch_header_count as usize),
-                core::slice::from_raw_parts_mut(values_ptr, fetch_header_count as usize),
-            )
-        };
-        h.copy_to(
-            names,
-            values,
-            &mut headers.buf[..buf_len_before_content_type as usize],
-        );
+    let mut headers = Headers::default();
+    headers.buf.reserve_exact(length);
+    bun_core::handle_oom(headers.entries.ensure_total_capacity(count));
+    if let Some(fetch_headers) = fetch_headers {
+        fetch_headers.append_to(&mut headers);
     }
-
     // TODO: maybe we should send Content-Type header first instead of last?
-    if needs_content_type {
-        let body_ct = body_content_type.unwrap();
-        let ct = b"Content-Type";
-        headers.buf[buf_len_before_content_type as usize..][..ct.len()].copy_from_slice(ct);
-        // SAFETY: header_count >= 1 (incremented above); names_ptr points to a
-        // live column of `header_count` slots.
-        unsafe {
-            *names_ptr.add(header_count as usize - 1) = api::StringPointer {
-                offset: buf_len_before_content_type,
-                length: u32::try_from(ct.len()).unwrap(),
-            };
-        }
-
-        headers.buf[buf_len_before_content_type as usize + ct.len()..][..body_ct.len()]
-            .copy_from_slice(body_ct);
-        // SAFETY: see above.
-        unsafe {
-            *values_ptr.add(header_count as usize - 1) = api::StringPointer {
-                offset: buf_len_before_content_type + u32::try_from(ct.len()).unwrap(),
-                length: u32::try_from(body_ct.len()).unwrap(),
-            };
-        }
+    if let Some(content_type) = content_type {
+        headers.append(b"Content-Type", content_type);
     }
-
     Ok(headers)
 }
 

@@ -46,7 +46,7 @@ pub(crate) fn without_bom(contents: Vec<u8>) -> Vec<u8> {
 }
 
 /// `None` when the file can't be read. `log` says why.
-pub fn read(path_text: &[u8], log: &mut Log) -> Option<Vec<u8>> {
+pub fn read(path_text: &[u8], log: &Log) -> Option<Vec<u8>> {
     match bun_sys::File::read_from(bun_sys::Fd::cwd(), path_text) {
         Ok(contents) => Some(without_bom(contents)),
         Err(err) => {
@@ -54,9 +54,9 @@ pub fn read(path_text: &[u8], log: &mut Log) -> Option<Vec<u8>> {
                 None,
                 Loc::EMPTY,
                 format_args!(
-                    "{} reading \"{}\"",
-                    BStr::new(err.name()),
+                    "Could not read \"{}\": {}",
                     BStr::new(path_text),
+                    bun_core::coreutils_error_map::Described(err.name()),
                 ),
             );
             None
@@ -64,24 +64,24 @@ pub fn read(path_text: &[u8], log: &mut Log) -> Option<Vec<u8>> {
     }
 }
 
-struct CssModuleFile {
-    source: Source<'static>,
+struct CssModuleFile<'a> {
+    source: Source<'a>,
     /// `None` when the file's loader is not CSS.
-    sheet: Option<BundlerStyleSheet>,
-    symbols: Vec<Symbol>,
-    import_records: Vec<ImportRecord<'static>>,
+    sheet: Option<BundlerStyleSheet<'a>>,
+    symbols: Vec<Symbol<'a>>,
+    import_records: Vec<ImportRecord<'a>>,
 }
 
-impl CssModuleFile {
+impl<'a> CssModuleFile<'a> {
     /// Parses like the bundler, but skips invalid CSS the way a browser does instead of failing the import.
     fn parse(
         host: &mut dyn Host,
-        bump: &'static Arena,
+        bump: &'a Arena,
         source_index: usize,
         path_text: &[u8],
-        contents: Option<&'static [u8]>,
-        log: &mut Log,
-    ) -> Result<CssModuleFile, Failure> {
+        contents: Option<&'a [u8]>,
+        log: &Log,
+    ) -> Result<Self, Failure> {
         let top_level_dir = FileSystem::get().top_level_dir();
         let interned = host
             .intern(path_text)
@@ -135,10 +135,10 @@ impl CssModuleFile {
     }
 }
 
-struct CssModuleGraph(Vec<CssModuleFile>);
+struct CssModuleGraph<'a>(Vec<CssModuleFile<'a>>);
 
-impl ComposesGraph for CssModuleGraph {
-    fn stylesheet(&self, source_index: u32) -> Option<&BundlerStyleSheet> {
+impl<'a> ComposesGraph<'a> for CssModuleGraph<'a> {
+    fn stylesheet(&self, source_index: u32) -> Option<&BundlerStyleSheet<'a>> {
         self.0[source_index as usize].sheet.as_ref()
     }
 
@@ -151,14 +151,14 @@ impl ComposesGraph for CssModuleGraph {
     }
 }
 
-impl CssModuleGraph {
+impl<'a> CssModuleGraph<'a> {
     fn load(
         &mut self,
         host: &mut dyn Host,
-        bump: &'static Arena,
+        bump: &'a Arena,
         path_text: &[u8],
-        contents: &'static [u8],
-        log: &mut Log,
+        contents: &'a [u8],
+        log: &Log,
     ) -> Result<(), Failure> {
         self.0.push(CssModuleFile::parse(
             host,
@@ -178,11 +178,9 @@ impl CssModuleGraph {
                     continue;
                 }
                 let resolver = &mut host.transpiler().resolver;
-                let resolver_log =
-                    core::mem::replace(&mut resolver.log, core::ptr::NonNull::from(&mut *log));
-                let resolved =
-                    resolver.resolve(file.source.path.source_dir(), record.path.text, record.kind);
-                resolver.log = resolver_log;
+                let resolved = resolver.log.redirect_to(log, || {
+                    resolver.resolve(file.source.path.source_dir(), record.path.text, record.kind)
+                });
                 let mut resolved = match resolved {
                     Ok(resolved) => resolved,
                     Err(_) => continue,
@@ -226,7 +224,7 @@ impl CssModuleGraph {
     }
 
     /// Pairs each local name in the first file with the space-separated class names it exports.
-    fn exports(&self, scratch: &Arena, log: &mut Log) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
+    fn exports(&self, scratch: &Arena, log: &Log) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
         let Some(sheet) = self.0.first().and_then(|file| file.sheet.as_ref()) else {
             return Ok(Vec::new());
         };
@@ -244,9 +242,7 @@ impl CssModuleGraph {
                         value.extend_from_slice(&scoped_name(
                             scratch,
                             file.source.path.pretty,
-                            file.symbols[ref_.inner_index() as usize]
-                                .original_name
-                                .slice(),
+                            file.symbols[ref_.inner_index() as usize].original_name,
                         ));
                     }
                     ExportedName::Global(name) => value.extend_from_slice(name),
@@ -267,16 +263,13 @@ pub fn load_exports(
     path_text: &[u8],
     contents: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
-    let arena = Arena::new();
-    // SAFETY: only `graph` and `skipped` borrow from `arena`; they're declared after it, so they drop first.
-    let bump: &'static Arena = unsafe { bun_ptr::detach_lifetime_ref(&arena) };
+    let bump = &Arena::new();
     let mut graph = CssModuleGraph(Vec::new());
     let mut skipped = Log::init();
 
-    let contents = bump.alloc_slice_copy(contents);
-    graph.load(host, bump, path_text, contents, &mut skipped)?;
-    let exports = graph.exports(bump, &mut skipped)?;
-    for msg in &skipped.msgs {
+    graph.load(host, bump, path_text, contents, &skipped)?;
+    let exports = graph.exports(bump, &skipped)?;
+    for msg in skipped.msgs.get_mut() {
         bun_core::scoped_log!(
             CssModule,
             "{}: skipped: {}",

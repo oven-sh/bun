@@ -1,8 +1,8 @@
-use bun_sema::check::aot::{Blocks, ClassRef, RowsCarriedOver, ShapeKind};
+use bun_sema::check::aot::{Blocks, ClassRef, FunctionRef, ShapeKind};
 
 use super::shape_edges::collect_edges;
 use super::{ExploredType, MappedType};
-use crate::ir::{FunctionId, Id, LayoutId, Mapped, TypeId, TypeTable};
+use crate::ir::{FunctionId, Id, LayoutId, Mapped, Primitives, TypeId, TypeTable};
 use crate::lower::{CheckerTypeId, FileLowering};
 
 const NO_WEIGHT: u32 = u32::MAX;
@@ -12,6 +12,7 @@ enum LeftInFile {
     Unknown,
     Nothing,
     Class(ClassRef),
+    ConstructorFunction(FunctionRef),
     ObjectType(Option<LayoutId>),
 }
 
@@ -31,6 +32,9 @@ pub(super) struct MemoEntry {
     object_type_found_in: u32,
     said_by: [u32; 2],
     said_in: u32,
+    listed_nullish: Option<Primitives>,
+    object_layout: Option<LayoutId>,
+    object_layout_found_in: u32,
 }
 
 impl MemoEntry {
@@ -49,6 +53,9 @@ impl MemoEntry {
         object_type_found_in: 0,
         said_by: [0; 2],
         said_in: 0,
+        listed_nullish: None,
+        object_layout: None,
+        object_layout_found_in: 0,
     };
 
     fn names_type_from(&self, first: u32) -> bool {
@@ -60,6 +67,7 @@ impl MemoEntry {
             || self.shallow_seen_in == visit
             || self.object_type_found_in == visit
             || self.said_in == visit
+            || self.object_layout_found_in == visit
     }
 
     fn last_stamp(&self) -> u32 {
@@ -67,6 +75,7 @@ impl MemoEntry {
             .max(self.shallow_seen_in)
             .max(self.object_type_found_in)
             .max(self.said_in)
+            .max(self.object_layout_found_in)
     }
 }
 
@@ -92,6 +101,35 @@ impl TypeMemo {
         &mut self.rows[row]
     }
 
+    /// The layout of an object type in the file of `visit`, or that it has none.
+    pub(in crate::lower) fn find_object_layout(
+        &self,
+        row: usize,
+        visit: u32,
+    ) -> Option<Option<LayoutId>> {
+        let entry = self.rows.get(row)?;
+        (entry.object_layout_found_in == visit).then_some(entry.object_layout)
+    }
+
+    pub(in crate::lower) fn keep_object_layout(
+        &mut self,
+        row: usize,
+        visit: u32,
+        layout: Option<LayoutId>,
+    ) {
+        let kept = self.entry_at(row);
+        kept.object_layout = layout;
+        kept.object_layout_found_in = visit;
+    }
+
+    pub(in crate::lower) fn find_listed_nullish(&self, row: usize) -> Option<Primitives> {
+        self.rows.get(row)?.listed_nullish
+    }
+
+    pub(in crate::lower) fn keep_listed_nullish(&mut self, row: usize, listed: Primitives) {
+        self.entry_at(row).listed_nullish = Some(listed);
+    }
+
     fn is_alike_in_every_file(&self, row: usize) -> bool {
         self.rows
             .get(row)
@@ -115,43 +153,11 @@ impl TypeMemo {
         self.is_plain[ty.index()]
     }
 
-    pub(in crate::lower) fn hand_on(self, carried: Option<&RowsCarriedOver<'_>>) -> TypeMemo {
-        let TypeMemo {
-            rows,
-            is_plain,
-            function_types,
-        } = self;
-        let mut next = TypeMemo {
-            rows,
-            is_plain,
-            function_types: Vec::new(),
-        };
-        let Some(carried) = carried else {
-            next.rows.truncate(0);
-            return next;
-        };
-        let mut carried_count = 0;
-        for old_row in 0..next.rows.len() {
-            let Some(new_row) = carried.new_row(old_row as u32) else {
-                continue;
-            };
-            debug_assert_eq!(new_row as usize, carried_count);
-            let entry = *next.entry_at(old_row);
-            let first = entry.first_function_type as usize;
-            let first_function_type = next.function_types.len() as u32;
-            if entry.function_type_count != 0 {
-                let count = entry.function_type_count as usize;
-                next.function_types
-                    .extend_from_slice(&function_types[first..][..count]);
-            }
-            *next.entry_at(new_row as usize) = MemoEntry {
-                first_function_type,
-                ..entry
-            };
-            carried_count = new_row as usize + 1;
+    pub(in crate::lower) fn hand_on(self) -> TypeMemo {
+        TypeMemo {
+            is_plain: self.is_plain,
+            ..TypeMemo::default()
         }
-        next.rows.truncate(carried_count);
-        next
     }
 
     pub(in crate::lower) fn forget_types_from(&mut self, first: u32) {
@@ -172,6 +178,7 @@ fn depends_on_file(kind: ShapeKind<'_>) -> bool {
         | ShapeKind::Function(_)
         | ShapeKind::ClassConstructor(_)
         | ShapeKind::Class(_)
+        | ShapeKind::ConstructorFunctionInstance(_)
         | ShapeKind::Object => true,
         ShapeKind::Anything(_)
         | ShapeKind::TypeVariable { .. }
@@ -236,6 +243,9 @@ fn find_what_is_left_in_file(
     match shape.kind {
         ShapeKind::AnyObject if file.is_type_of_module(ty) => LeftInFile::Unknown,
         ShapeKind::Class(class) => LeftInFile::Class(class),
+        ShapeKind::ConstructorFunctionInstance(function) => {
+            LeftInFile::ConstructorFunction(function)
+        }
         ShapeKind::Object => LeftInFile::ObjectType(file.object_type_layout(ty)),
         _ => LeftInFile::Nothing,
     }
@@ -263,6 +273,9 @@ impl FileLowering<'_, '_, '_, '_> {
         match entry.left_in_file {
             LeftInFile::Unknown | LeftInFile::Nothing => {}
             LeftInFile::Class(class) => _ = self.class_type_layout(class, ty),
+            LeftInFile::ConstructorFunction(function) => {
+                _ = self.declare_constructor_function_layout(function);
+            }
             LeftInFile::ObjectType(layout) => {
                 if self.object_type_layout(ty) != layout {
                     return false;
@@ -466,28 +479,5 @@ mod tests {
         assert!((1..6).all(|row| !memo.is_alike_in_every_file(row)));
         assert!(memo.rows.iter().all(|entry| entry.shallow_seen_in == 0));
         assert_eq!(memo.is_plain.len(), first as usize);
-    }
-
-    #[test]
-    fn rows_cut_at_the_edge_of_a_block_grow_again_empty() {
-        let mut memo = TypeMemo::default();
-        memo.entry_at(2499);
-        for (entry, stamp) in memo.rows.iter_mut().zip(1..) {
-            entry.seen_in = stamp;
-        }
-        assert_eq!(memo.rows.iter().count(), 2500);
-
-        memo.rows.truncate(1024);
-
-        assert_eq!(memo.rows.len(), 1024);
-        let stamp_of = |memo: &TypeMemo, row: usize| memo.rows.get(row).map(|entry| entry.seen_in);
-        assert_eq!(stamp_of(&memo, 0), Some(1));
-        assert_eq!(stamp_of(&memo, 1023), Some(1024));
-        assert_eq!(stamp_of(&memo, 1024), None);
-        assert_eq!(memo.entry_at(2047).seen_in, 0);
-        assert_eq!(memo.rows.len(), 2048);
-        assert_eq!(stamp_of(&memo, 1023), Some(1024));
-        assert!(memo.rows.iter().skip(1024).all(|entry| entry.seen_in == 0));
-        assert_eq!(stamp_of(&memo, 2048), None);
     }
 }

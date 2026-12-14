@@ -7,7 +7,7 @@ use bun_ast::{E, Expr};
 use bun_collections::{StringHashMap, index_sort};
 use bun_core::fmt::TerminalHyperlink;
 use bun_core::strings;
-use bun_core::{Global, Output};
+use bun_core::{Global, Output, ZStr};
 use bun_install::dependency::{self, Behavior};
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::package_manager::options::Do;
@@ -28,7 +28,7 @@ use bun_install::{
     PackageManager, WorkspacePackageJsonCacheEntry, resolution,
 };
 use bun_install_types::DependencyGroup;
-use bun_paths::{self as path, PathBuffer};
+use bun_paths::Path;
 use bun_resolver::fs::FileSystem;
 use bun_semver::{self as semver, SlicedString};
 
@@ -56,8 +56,12 @@ struct OutdatedPackage {
     latest_is_newer: bool,
     /// Both the default scope and the scope of `name` are the npm registry, so the name links to npmjs.org.
     uses_default_registry: bool,
-    is_catalog: bool,
-    catalog_name: Option<Box<[u8]>>,
+    catalog: Option<Catalog>,
+}
+
+enum Catalog {
+    Default,
+    Named(Box<[u8]>),
 }
 
 impl OutdatedPackage {
@@ -103,10 +107,17 @@ impl OutdatedPackage {
         }
     }
 
+    fn catalog_name(&self) -> Option<&[u8]> {
+        match &self.catalog {
+            Some(Catalog::Named(name)) => Some(name),
+            Some(Catalog::Default) | None => None,
+        }
+    }
+
     /// `name` or `name:catalog`.
     fn catalog_key(&self) -> Vec<u8> {
-        match &self.catalog_name {
-            Some(catalog_name) => [&self.name[..], b":", &catalog_name[..]].concat(),
+        match self.catalog_name() {
+            Some(catalog_name) => [&self.name[..], b":", catalog_name].concat(),
             None => self.name.to_vec(),
         }
     }
@@ -187,30 +198,15 @@ impl Drop for MouseTracking {
 }
 
 impl UpdateInteractiveCommand {
-    fn build_package_json_path<'b>(
-        root_dir: &'b [u8],
-        workspace_path: &[u8],
-        path_buf: &'b mut PathBuffer,
-    ) -> &'b [u8] {
-        if !workspace_path.is_empty() {
-            path::resolve_path::join_abs_string_buf::<path::platform::Auto>(
-                root_dir,
-                path_buf,
-                &[workspace_path, b"package.json"],
-            )
-        } else {
-            path::resolve_path::join_abs_string_buf::<path::platform::Auto>(
-                root_dir,
-                path_buf,
-                &[b"package.json"],
-            )
-        }
+    fn build_package_json_path(workspace_path: &[u8]) -> Path {
+        let root_dir = FileSystem::get().top_level_dir();
+        Path::resolve(&[root_dir, workspace_path, b"package.json"])
     }
 
     fn save_package_json(
         package_json: &mut WorkspacePackageJsonCacheEntry,
-        package_json_path: &[u8],
-        log: &mut bun_ast::Log,
+        package_json_path: &ZStr,
+        log: &bun_ast::Log,
     ) -> crate::Result<()> {
         // The install reads this cache entry, not the file.
         if let Err(err) = package_json.save(package_json.root, log) {
@@ -218,14 +214,17 @@ impl UpdateInteractiveCommand {
             return Err(err.into());
         }
 
-        let mut path_zbuf = bun_paths::path_buffer_pool::get();
-        let path_z = path::resolve_path::z(package_json_path, &mut path_zbuf);
-        if let Err(err) =
-            bun_sys::File::write_file(bun_sys::Fd::cwd(), path_z, &package_json.source.contents)
-        {
+        if let Err(err) = bun_sys::File::write_file(
+            bun_sys::Fd::cwd(),
+            package_json_path,
+            &package_json.source.contents,
+        ) {
             Output::err_generic(
                 "Failed to write package.json at {s}: {s}",
-                (BStr::new(package_json_path), BStr::new(err.name())),
+                (
+                    BStr::new(package_json_path.as_bytes()),
+                    BStr::new(err.name()),
+                ),
             );
             return Err(err.into());
         }
@@ -277,7 +276,7 @@ impl UpdateInteractiveCommand {
     fn load_package_json<'a>(
         manager: &'a mut PackageManager,
         package_json_path: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Option<&'a mut WorkspacePackageJsonCacheEntry> {
         match manager.workspace_package_json_cache.get_with_path(
             log,
@@ -321,12 +320,9 @@ impl UpdateInteractiveCommand {
         let bump = crate::cli::cli_arena();
 
         for (workspace_path, workspace_update_idxs) in workspace_groups.iter() {
-            let root_dir = FileSystem::get().top_level_dir();
-            let mut path_buf = bun_paths::path_buffer_pool::get();
-            let package_json_path =
-                Self::build_package_json_path(root_dir, workspace_path, &mut path_buf);
+            let package_json_path = &Self::build_package_json_path(workspace_path);
 
-            let log = manager.log_mut();
+            let log = manager.log;
             let Some(package_json) = Self::load_package_json(manager, package_json_path, log)
             else {
                 continue;
@@ -382,11 +378,9 @@ impl UpdateInteractiveCommand {
         manager: &mut PackageManager,
         catalog_updates: &StringHashMap<(Box<[u8]>, bool)>,
     ) -> crate::Result<()> {
-        let root_dir = FileSystem::get().top_level_dir();
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let package_json_path = Self::build_package_json_path(root_dir, b"", &mut path_buf);
+        let package_json_path = &Self::build_package_json_path(b"");
 
-        let log = manager.log_mut();
+        let log = manager.log;
         let Some(package_json) = Self::load_package_json(manager, package_json_path, log) else {
             return Ok(());
         };
@@ -504,7 +498,7 @@ impl UpdateInteractiveCommand {
                 ));
             }
 
-            if pkg.is_catalog {
+            if pkg.catalog.is_some() {
                 catalog_updates.put_assume_capacity(
                     &pkg.catalog_key(),
                     (Box::from(target_version), pkg.target_in_range()),
@@ -515,10 +509,9 @@ impl UpdateInteractiveCommand {
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let workspace_resolution =
                 manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id as usize];
-            let workspace_path: &[u8] = if workspace_resolution.tag == resolution::Tag::Workspace {
-                workspace_resolution.workspace().slice(string_buf)
-            } else {
-                b"" // Root workspace
+            let workspace_path: &[u8] = match workspace_resolution.kind() {
+                resolution::Kind::Workspace(workspace) => workspace.slice(string_buf),
+                _ => b"", // Root workspace
             };
 
             package_updates.push(PackageUpdate {
@@ -571,7 +564,7 @@ impl UpdateInteractiveCommand {
         let mut result: Vec<OutdatedPackage> = Vec::new();
 
         for pkg in packages {
-            if pkg.is_catalog {
+            if pkg.catalog.is_some() {
                 catalog_map
                     .get_or_put(&pkg.catalog_key())?
                     .value_ptr
@@ -588,7 +581,7 @@ impl UpdateInteractiveCommand {
             };
 
             let mut workspace_names: Vec<u8> = b"catalog".to_vec();
-            if let Some(catalog_name) = &first.catalog_name {
+            if let Some(catalog_name) = first.catalog_name() {
                 workspace_names.push(b':');
                 workspace_names.extend_from_slice(catalog_name);
             }
@@ -644,12 +637,10 @@ impl UpdateInteractiveCommand {
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
                 && manager.options.scope_for_package_name(name_slice).url_hash == default_url_hash;
-            let mut expired = false;
-            let Some(manifest) = manager.manifests.by_name_allow_expired(
+            let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                 cache_ctx,
                 &scope,
                 package_name,
-                Some(&mut expired),
                 needs_extended,
             ) else {
                 continue;
@@ -684,11 +675,10 @@ impl UpdateInteractiveCommand {
                 b""
             };
 
-            let is_catalog = dep.version.tag == dependency::Tag::Catalog;
-            let catalog_name: Option<Box<[u8]>> = is_catalog
-                .then(|| dep.version.catalog().slice(json_buf))
-                .filter(|name| !name.is_empty())
-                .map(Box::from);
+            let catalog = match &dep.version.value {
+                dependency::Value::Catalog(name) => Some(name.slice(json_buf)),
+                _ => None,
+            };
 
             outdated_packages.push(OutdatedPackage {
                 name: Box::from(name_slice),
@@ -701,8 +691,10 @@ impl UpdateInteractiveCommand {
                 workspace_name: Box::from(workspace_name),
                 behavior: dep.behavior,
                 uses_default_registry,
-                is_catalog,
-                catalog_name,
+                catalog: catalog.map(|name| match name {
+                    [] => Catalog::Default,
+                    name => Catalog::Named(Box::from(name)),
+                }),
                 use_latest: update_to_latest, // default to --latest flag value
                 latest_is_newer: latest.is_newer_than(manifest, current_ver, string_buf),
             });
@@ -716,8 +708,8 @@ impl UpdateInteractiveCommand {
                 .then_with(|| strings::order(&a.name, &b.name))
                 .then_with(|| {
                     strings::order(
-                        a.catalog_name.as_deref().unwrap_or(b""),
-                        b.catalog_name.as_deref().unwrap_or(b""),
+                        a.catalog_name().unwrap_or(b""),
+                        b.catalog_name().unwrap_or(b""),
                     )
                 })
         });
@@ -768,38 +760,14 @@ impl UpdateInteractiveCommand {
     /// Returns the size of the whole terminal. `viewport_height` says how many package rows fit in
     /// it.
     fn get_terminal_size() -> TerminalSize {
-        #[cfg(unix)]
+        if let Some(size) = bun_core::output::File::from(bun_core::Fd::stdout()).winsize()
+            && size.row > 0
+            && size.col > 0
         {
-            if let Some(size) = bun_core::output::File::from(bun_core::Fd::stdout()).winsize()
-                && size.row > 0
-                && size.col > 0
-            {
-                return TerminalSize {
-                    height: size.row as usize,
-                    width: size.col as usize,
-                };
-            }
-        }
-        #[cfg(windows)]
-        {
-            use bun_sys::windows;
-            if let Some(handle) = windows::GetStdHandle(windows::STD_OUTPUT_HANDLE) {
-                // SAFETY: all-zero is a valid CONSOLE_SCREEN_BUFFER_INFO (#[repr(C)] POD).
-                let mut csbi: windows::CONSOLE_SCREEN_BUFFER_INFO = bun_core::ffi::zeroed();
-                // SAFETY: handle is valid; csbi is a valid out-ptr.
-                if unsafe { windows::kernel32::GetConsoleScreenBufferInfo(handle, &mut csbi) }
-                    != windows::FALSE
-                {
-                    let width = csbi.srWindow.Right - csbi.srWindow.Left + 1;
-                    let height = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
-                    if width > 0 && height > 0 {
-                        return TerminalSize {
-                            height: usize::try_from(height).expect("int cast"),
-                            width: usize::try_from(width).expect("int cast"),
-                        };
-                    }
-                }
-            }
+            return TerminalSize {
+                height: size.row as usize,
+                width: size.col as usize,
+            };
         }
         TerminalSize {
             height: 24,
@@ -980,7 +948,7 @@ impl UpdateInteractiveCommand {
             }
 
             if needs_redraw {
-                let synchronized = Output::synchronized();
+                let _synchronized = Output::synchronized();
 
                 if !initial_draw {
                     Output::up(total_lines);
@@ -1201,7 +1169,6 @@ impl UpdateInteractiveCommand {
 
                 total_lines = lines_displayed + 1;
                 Output::clear_to_end();
-                synchronized.end();
             }
             Output::flush();
 
@@ -1376,7 +1343,7 @@ impl UpdateInteractiveCommand {
 type DryRunRow = (Box<[u8]>, Box<[u8]>, Box<[u8]>);
 
 fn print_dry_run_rows(rows: &mut Vec<DryRunRow>, start_time: i128) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup();
     let (glyph, arrow) = if Output::enable_ansi_colors_stdout() {
         ("↑", "→")
@@ -1434,7 +1401,7 @@ fn print_spaces(count: usize) {
 
 fn min_of_valid(version: &[u8]) -> Option<semver::Version> {
     let parsed = semver::Version::parse(SlicedString::init(version, version));
-    parsed.valid.then(|| parsed.version.min())
+    parsed.is_valid().then(|| parsed.version.min())
 }
 
 fn dep_type_priority(dep_type: &[u8]) -> u8 {

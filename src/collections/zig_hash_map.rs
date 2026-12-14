@@ -159,15 +159,6 @@ impl<K, V, C> HashMap<K, V, C> {
         self.available = ((self.metadata.len() as u64 * MAX_LOAD_PERCENTAGE) / 100) as u32;
     }
 
-    /// Debug-mode pointer-stability assertion. No-op stub kept so callers can
-    /// keep their lock/unlock bracketing without `#[cfg]` noise at every call
-    /// site (see `SavedSourceMap`).
-    #[inline]
-    pub fn lock_pointers(&self) {}
-    /// See [`lock_pointers`](Self::lock_pointers).
-    #[inline]
-    pub fn unlock_pointers(&self) {}
-
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter {
             metadata: &self.metadata,
@@ -508,8 +499,8 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
     /// std `entry` API. `VacantEntry::insert` does a second probe (re-runs
     /// `get_or_put_slot`); acceptable for the few callers that use it.
     pub fn entry(&mut self, key: K) -> MapEntry<'_, K, V, C> {
-        match self.get_index(&key) {
-            Some(idx) => MapEntry::Occupied(OccupiedEntry { map: self, idx }),
+        match self.get_mut(&key) {
+            Some(value) => MapEntry::Occupied(OccupiedEntry { value }),
             None => MapEntry::Vacant(VacantEntry { map: self, key }),
         }
     }
@@ -638,12 +629,11 @@ impl<'a, K, V, C> IntoIterator for &'a mut HashMap<K, V, C> {
 // ─── Entry API ─────────────────────────────────────────────────────────────
 
 pub enum MapEntry<'a, K, V, C> {
-    Occupied(OccupiedEntry<'a, K, V, C>),
+    Occupied(OccupiedEntry<'a, V>),
     Vacant(VacantEntry<'a, K, V, C>),
 }
-pub struct OccupiedEntry<'a, K, V, C> {
-    map: &'a mut HashMap<K, V, C>,
-    idx: usize,
+pub struct OccupiedEntry<'a, V> {
+    value: &'a mut V,
 }
 pub struct VacantEntry<'a, K, V, C> {
     map: &'a mut HashMap<K, V, C>,
@@ -668,18 +658,14 @@ where
     }
 }
 
-impl<'a, K, V, C> OccupiedEntry<'a, K, V, C> {
+impl<'a, V> OccupiedEntry<'a, V> {
     #[inline]
     pub fn get(&self) -> &V {
-        &self.map.slots[self.idx].as_ref().unwrap().1
-    }
-    #[inline]
-    pub fn get_mut(&mut self) -> &mut V {
-        &mut self.map.slots[self.idx].as_mut().unwrap().1
+        self.value
     }
     #[inline]
     pub fn into_mut(self) -> &'a mut V {
-        &mut self.map.slots[self.idx].as_mut().unwrap().1
+        self.value
     }
 }
 
@@ -687,8 +673,7 @@ impl<'a, K, V, C: HashContext<K>> VacantEntry<'a, K, V, C> {
     pub fn insert(self, value: V) -> &'a mut V {
         let (idx, found) = self.map.get_or_put_slot(&self.key);
         debug_assert!(!found);
-        self.map.slots[idx] = Some((self.key, value));
-        &mut self.map.slots[idx].as_mut().unwrap().1
+        &mut self.map.slots[idx].insert((self.key, value)).1
     }
 }
 

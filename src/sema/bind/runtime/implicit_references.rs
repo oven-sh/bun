@@ -25,9 +25,10 @@ impl ReferencePass<'_, '_> {
         let (hir, bound) = (self.lookup.hir, self.lookup.bound);
         let pragmas = hir.jsx_pragmas;
         let options = self.options;
-        let is_classic = pragmas
-            .classic
-            .unwrap_or_else(|| options.jsx_factory_root.is_some());
+        let is_classic = match pragmas.runtime {
+            Some(runtime) => runtime == JsxRuntimePragma::Classic,
+            None => options.jsx_factory_root.is_some(),
+        };
         if !is_classic || hir.jsx.is_empty() {
             return;
         }
@@ -81,6 +82,9 @@ impl ReferencePass<'_, '_> {
             let Some((_, MemberKey::Name(last))) = hir.member_key(e) else {
                 continue;
             };
+            if hir.is_in_known_evaluation(hir[e].pos) {
+                continue;
+            }
             let ends_alike = |it: &&PathInPlace<'_>| it.path.members.last() == Some(&last);
             for in_place in names_in_place.iter().filter(ends_alike) {
                 let Some(root) = find_root_of_written_path(hir, e, in_place.path.members) else {

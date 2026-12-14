@@ -13,10 +13,6 @@ use crate::{
 };
 
 /// A value for the [transform](https://www.w3.org/TR/2019/CR-css-transforms-1-20190214/#propdef-transform) property.
-// Was `BumpVec<'bump, Transform>` in an earlier port iteration; uses `Vec` so
-// the `Property` enum (properties_generated.rs) stays lifetime-free.
-// Re-threading `'bump` through `Property<'a>` crate-wide is deferred work
-// (see /tmp/todo-fix/complex/mk04-repair.md; also TransformHandler below).
 #[derive(Clone, PartialEq, Default)]
 pub struct TransformList {
     pub(crate) v: Vec<Transform>,
@@ -34,7 +30,7 @@ impl TransformList {
 }
 
 impl TransformList {
-    pub(crate) fn parse(input: &mut Parser<'_>) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -143,7 +139,7 @@ pub enum Transform {
 }
 
 impl Transform {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Transform> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Transform> {
         let function = input.expect_function()?;
 
         input.parse_nested_block(|i| -> Result<Transform> {
@@ -679,7 +675,7 @@ pub enum Translate {
 }
 
 impl Translate {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -750,7 +746,7 @@ pub enum Rotate {
 }
 
 impl Rotate {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -852,7 +848,7 @@ pub enum Scale {
 }
 
 impl Scale {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -917,26 +913,21 @@ crate::css_eql_partialeq!(
     Scale
 );
 
-// Was `TransformHandler<'bump>` holding `TransformList<'bump>` in an earlier
-// port iteration; the `Property` enum is lifetime-free (see TransformList
-// above), so the handler is too. Re-threading `'bump` crate-wide is deferred
-// work (see /tmp/todo-fix/complex/mk04-repair.md).
 #[derive(Default)]
 pub struct TransformHandler {
     pub(crate) transform: Option<(TransformList, VendorPrefix)>,
     pub(crate) translate: Option<Translate>,
     pub(crate) rotate: Option<Rotate>,
     pub(crate) scale: Option<Scale>,
-    pub(crate) has_any: bool,
 }
 
 // `context.arena` does not exist on PropertyHandlerContext; the arena is
 // recovered via `dest.bump()` (DeclarationList = bumpalo::Vec).
 impl TransformHandler {
-    pub(crate) fn handle_property(
+    pub(crate) fn handle_property<'bump>(
         &mut self,
-        property: &Property,
-        dest: &mut DeclarationList,
+        property: &Property<'bump>,
+        dest: &mut DeclarationList<'bump>,
         context: &mut PropertyHandlerContext,
     ) -> bool {
         let bump = dest.bump();
@@ -946,7 +937,6 @@ impl TransformHandler {
                 // Individual transforms cascade independently of `transform`. Keep them
                 // separate so declaration order cannot change their composition or resets.
                 self.$field = Some($val.deep_clone(bump));
-                self.has_any = true;
             }};
         }
 
@@ -973,7 +963,6 @@ impl TransformHandler {
                     *transform = (transform_val.deep_clone(bump), transform.1 | vp);
                 } else {
                     self.transform = Some((transform_val.deep_clone(bump), vp));
-                    self.has_any = true;
                 }
             }
             Property::Translate(val) => individual_property!(translate, val),
@@ -1018,31 +1007,20 @@ impl TransformHandler {
     }
 
     fn flush(&mut self, dest: &mut DeclarationList, context: &mut PropertyHandlerContext) {
-        if !self.has_any {
-            return;
-        }
-
-        self.has_any = false;
-
-        let transform = self.transform.take();
-        let translate = self.translate.take();
-        let rotate = self.rotate.take();
-        let scale = self.scale.take();
-
-        if let Some(t) = transform {
+        if let Some(t) = self.transform.take() {
             let prefix = context.targets.prefixes(t.1, prefixes::Feature::Transform);
             dest.push(Property::Transform((t.0, prefix)));
         }
 
-        if let Some(t) = translate {
+        if let Some(t) = self.translate.take() {
             dest.push(Property::Translate(t));
         }
 
-        if let Some(r) = rotate {
+        if let Some(r) = self.rotate.take() {
             dest.push(Property::Rotate(r));
         }
 
-        if let Some(s) = scale {
+        if let Some(s) = self.scale.take() {
             dest.push(Property::Scale(s));
         }
     }

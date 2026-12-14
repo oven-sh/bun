@@ -25,9 +25,9 @@ use crate::load::host_platform;
 use crate::load::runtime_modules::HOST_VALUE_MODULE;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    WithoutServices,
+    SourceOrigin, WithoutServices,
 };
-use crate::options::{LoadOptions, PathOptions, RemovableOptions};
+use crate::options::{LoadOptions, PathOptions, RemovableOptions, TestRunOptions};
 
 const MAIN: &[u8] = b"/project/main.ts";
 const TEMPLATE: &[u8] = b"/project/hello.tmpl";
@@ -35,6 +35,8 @@ const DATA: &[u8] = b"/project/a.data";
 const NEVER_LOADED: &[u8] = b"/project/never.ts";
 const DEFERRED_TEMPLATE: &[u8] = b"/project/deferred.tmpl";
 const WITHOUT_PLUGIN: &[u8] = b"/project/without-plugin.vue";
+const PROSE_WITHOUT_PLUGIN: &[u8] = b"/project/prose-without-plugin";
+const PROGRAM_WITHOUT_PLUGIN: &[u8] = b"/project/program-without-plugin";
 const CLAIMED: &[u8] = b"/project/claimed.ts";
 const VIRTUAL_CONFIG: &[u8] = b"config";
 const VIRTUAL_DATA: &[u8] = b"data";
@@ -117,19 +119,19 @@ impl SourceProvider for ScriptedProvider {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(text),
             loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 
     fn has_load_plugin(&self, module: ModuleName<'_>) -> bool {
-        module.path != WITHOUT_PLUGIN
+        ![WITHOUT_PLUGIN, PROSE_WITHOUT_PLUGIN, PROGRAM_WITHOUT_PLUGIN].contains(&module.path)
     }
 
     fn finish_deferred_loads(&self, _log: &mut Log) -> Vec<DeferredLoad> {
         let from_plugin = |text: &'static [u8], loader: Loader| Loaded::Source {
             contents: Cow::Borrowed(text),
             loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         };
         let answers = [
             (NEVER_LOADED, Loaded::NotFound),
@@ -214,11 +216,10 @@ impl<'s> Fixture<'_, 's> {
     fn parse_text(&self, path: &[u8], loader: HostLoader, text: &[u8]) -> ParsedCode<'s> {
         let settings = default_settings();
         let request = CodeParseRequest {
-            package_module_type: DeclaredModuleType::Unknown,
             path,
             loader,
             options: ParseOptions::default(),
-            reads_jsdoc: true,
+            jsdoc: JsDocComments::Read,
             settings: &settings,
             declared_module_type: DeclaredModuleType::Unknown,
         };
@@ -278,7 +279,8 @@ pub(crate) fn take_messages(messages: &LoadMessages) -> Vec<Vec<u8>> {
     diagnostics.add_load_messages(messages);
     let mut log = Log::init();
     diagnostics.write_to(&mut log);
-    let messages = log.msgs.iter();
+    let msgs = log.msgs.take();
+    let messages = msgs.iter();
     messages.map(|message| message.data.text.to_vec()).collect()
 }
 
@@ -314,7 +316,7 @@ fn with_host_under<R>(
 ) -> R {
     let mut load = LoadOptions::new(root.to_vec());
     load.in_memory_files = in_memory_files;
-    load.runs_tests = aot.runs_tests;
+    load.test_run = aot.runs_tests.then(TestRunOptions::default);
     load.externals.packages = vec![b"claimed-package".to_vec(), b"react".to_vec()];
     load.loaders.push((b".vue".to_vec(), Loader::Tsx));
     load.loaders.sort_by(|a, b| a.0.cmp(&b.0));
@@ -336,6 +338,7 @@ fn with_host_under<R>(
         removable: RemovableOptions::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     };
     let provider = ScriptedProvider::default();
     let disk = create_disk(&options, NonZeroUsize::MIN);
@@ -694,6 +697,34 @@ fn parse_as_required<'s>(fixture: &Fixture<'_, 's>, path: &[u8]) -> ParsedCode<'
 }
 
 #[test]
+fn text_that_is_no_program_fails_where_a_load_that_the_bundler_does_not_link_loads_it() {
+    let settings = default_settings();
+    let files = [
+        ("prose", "first();\nthis is no program"),
+        ("prose-without-plugin", "first();\nthis is no program"),
+        ("program-without-plugin", "module.exports = 1;"),
+    ];
+    with_host(&files, |fixture| {
+        let loader_for = |path, is_linked_by_bundler: bool| {
+            fixture.host.loader_of(&LoaderRequest {
+                kind: CodeImportKind::Require,
+                is_linked_by_bundler,
+                ..loader_request(path, &settings)
+            })
+        };
+        assert_eq!(loader_for(PROSE_WITHOUT_PLUGIN, true), BY_NAME);
+        assert_eq!(loader_for(PROGRAM_WITHOUT_PLUGIN, false), BY_NAME);
+        assert_eq!(loader_for(b"/project/prose", false), BY_NAME);
+        let loader = loader_for(PROSE_WITHOUT_PLUGIN, false);
+        let loaded = fixture.parse(PROSE_WITHOUT_PLUGIN, loader);
+        let source = payload_of(&loaded);
+        let said = source.parse_failure.as_deref();
+        assert_eq!(said, Some(&b"';' expected. (2:6)"[..]));
+        assert_eq!(source.kind, SourceKind::Program);
+    });
+}
+
+#[test]
 fn empty_module_stands_in_place_of_text_that_is_no_program_where_code_runs_in_place() {
     with_texts_that_only_their_load_calls_programs(true, |fixture| {
         let failure_of = |path: &[u8]| {
@@ -772,8 +803,8 @@ fn plugin_loader_decides_language() {
         let host = fixture.host;
         assert_eq!(host.script_kind(TEMPLATE), None);
         let template = fixture.parse(TEMPLATE, BY_NAME);
-        assert_eq!(template.hir.kind, FileKind::Ts);
-        assert!(!template.hir.is_js && !template.hir.has_errors);
+        assert_eq!(template.hir.kind, FileKind::Code(ScriptKind::Ts));
+        assert!(!template.hir.is_js() && !template.hir.has_errors);
         let source = payload_of(&template);
         let expected = (SourceKind::Program, Loader::Ts);
         assert_eq!((source.kind, source.loader), expected);
@@ -810,7 +841,7 @@ fn typed_file_keeps_its_text_beside_javascript_from_a_plugin() {
         let host = fixture.host;
         assert_eq!(host.loader_of_code_in_place_of_typed_file(ERASED), None);
         let code = fixture.parse(ERASED, BY_NAME);
-        assert!(code.hir.is_js && !code.hir.has_errors);
+        assert!(code.hir.is_js() && !code.hir.has_errors);
         let source = payload_of(&code);
         assert_eq!(source.loader, Loader::Js);
         let javascript = to_host_loader(Loader::Js, ERASED);
@@ -884,7 +915,7 @@ fn plugin_module_name_is_in_the_payload() {
     with_host(&[], |fixture| {
         let module = fixture.resolve_to_path(b"virtual:config");
         let parsed = fixture.parse(&module, BY_NAME);
-        assert_eq!(parsed.hir.kind, FileKind::Ts);
+        assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts));
         let source = payload_of(&parsed);
         let expected = PluginModuleName {
             namespace: Box::from(&b"v"[..]),
@@ -911,7 +942,7 @@ fn plugin_module_data_is_parsed_under_its_plugin_path() {
 fn unknown_host_loader_is_an_internal_error() {
     with_host(&[("a.ts", "export const n: number = 1;")], |fixture| {
         let parsed = fixture.parse(b"/project/a.ts", HostLoader(200));
-        assert_eq!(parsed.hir.kind, FileKind::Ts);
+        assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts));
         assert!(!parsed.hir.has_errors);
         assert_eq!(payload_of(&parsed).loader, Loader::Ts);
         let messages = fixture.take_messages();
@@ -1070,7 +1101,7 @@ fn deferred_read_gets_text_and_loader_of_plugin() {
         assert!(host.is_plugin_source(DEFERRED_TEMPLATE));
         assert_eq!(host.script_kind(DEFERRED_TEMPLATE), Some(ScriptKind::Ts));
         let parsed = fixture.parse(DEFERRED_TEMPLATE, BY_NAME);
-        assert_eq!(parsed.hir.kind, FileKind::Ts);
+        assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts));
         assert!(!parsed.hir.has_errors);
         assert!(host.take_unreadable().is_empty());
         assert_eq!(fixture.take_calls(), ["load /project/deferred.tmpl"]);
@@ -1203,6 +1234,27 @@ fn body_of_bundled_commonjs_is_parsed() {
 }
 
 #[test]
+fn bundled_function_may_end_behind_a_template_or_before_a_comment() {
+    let head = "// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
+    let whole = format!("{head}f(`a\n// ${{b}}`, \"`\");}});\n");
+    let footer = format!("{head}f(`a }})\n// ${{b}}`);}})\n// wraps f({{}})\n");
+    let broken = format!("{head}f()\n// see `f);}});\n");
+    let files = [
+        ("whole.js", &*whole),
+        ("footer.js", &*footer),
+        ("broken.js", &*broken),
+    ];
+    with_host(&files, |fixture| {
+        for path in [&b"/project/whole.js"[..], b"/project/footer.js"] {
+            assert_eq!(fixture.parse(path, BY_NAME).hir.fns.len(), 0);
+            assert!(fixture.take_messages().is_empty());
+        }
+        fixture.parse(b"/project/broken.js", BY_NAME);
+        fixture.take_refusal(Code::UnsupportedOption);
+    });
+}
+
+#[test]
 fn file_marked_as_bundled_commonjs_without_the_function_is_refused() {
     let files = [("bare.js", "// @bun @bun-cjs\nmodule.exports = 1;")];
     with_host(&files, |fixture| {
@@ -1308,7 +1360,7 @@ fn page_not_named_as_one_fails_where_a_test_run_loads_it() {
 }
 
 #[test]
-#[should_panic(expected = "a query string works on an import of code")]
+#[should_panic(expected = "a query string is only supported on an import of code")]
 fn query_string_require_in_executable_stops_build() {
     let files = [
         ("main.cjs", "require(\"./lib.cjs?again\");"),
@@ -1334,6 +1386,20 @@ fn query_string_import_in_test_run_is_left_to_run_time() {
 }
 
 #[test]
+fn test_file_only_typescript_rejects_is_still_parsed() {
+    let refused = "export const h = 3;\nexport const k = h << (h > (1) ? h : 4);";
+    let files = [("main.ts", refused), ("both.ts", "export const h = ;")];
+    with_test_run_host(&files, |fixture| {
+        assert_eq!(fixture.parse_failure_of(MAIN), None);
+        let parsed = fixture.parse(MAIN, BY_NAME);
+        let first = syntax_errors_of(&parsed.hir).next();
+        assert_eq!(first.map(|it| it.code), Some(1005));
+        let said = fixture.parse_failure_of(b"/project/both.ts");
+        assert_eq!(said.as_deref(), Some(&b"Expression expected. (1:18)"[..]));
+    });
+}
+
+#[test]
 fn test_file_that_is_no_program_fails_where_it_is_loaded() {
     let files = [("main.ts", "this is no program")];
     with_test_run_host(&files, |fixture| {
@@ -1352,7 +1418,7 @@ fn test_file_that_is_no_program_fails_where_it_is_loaded() {
 }
 
 #[test]
-fn blank_json_fails_where_a_test_run_loads_it() {
+fn blank_json_fails_where_it_is_loaded() {
     let files = [("blank.json", " \n"), ("empty.json", "{}")];
     let (blank, empty): (&[u8], &[u8]) = (b"/project/blank.json", b"/project/empty.json");
     with_test_run_host(&files, |fixture| {
@@ -1362,7 +1428,10 @@ fn blank_json_fails_where_a_test_run_loads_it() {
         assert_eq!(fixture.parse_failure_of(empty), None);
     });
     with_host(&files, |fixture| {
-        assert_eq!(fixture.parse_failure_of(blank), None);
+        let said = fixture.parse_failure_of(blank);
+        let expected = &b"JSON Parse error: Unexpected EOF"[..];
+        assert_eq!(said.as_deref(), Some(expected));
+        assert_eq!(fixture.parse_failure_of(empty), None);
     });
 }
 

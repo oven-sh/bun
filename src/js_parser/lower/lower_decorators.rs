@@ -105,7 +105,8 @@ fn initializer_group(prop: &Property) -> Option<usize> {
 }
 
 /// Puts `inserted` in `constructor` right after a top-level `super()`
-/// statement returns, which is after the last instance field.
+/// statement returns, which is after the last instance field. Without
+/// one, `inserted` goes after the directive prologue.
 fn insert_after_super<'a>(
     constructor: &mut Property,
     inserted: &[Stmt],
@@ -119,7 +120,7 @@ fn insert_after_super<'a>(
     let after_super = body
         .iter()
         .position(|stmt| stmt.is_super_call())
-        .map_or(0, |i| i + 1);
+        .map_or_else(|| crate::visit::leading_directive_count(body), |i| i + 1);
     let mut stmts = BumpVec::<'a, Stmt>::with_capacity_in(body.len() + inserted.len(), arena);
     stmts.extend_from_slice(&body[..after_super]);
     stmts.extend_from_slice(inserted);
@@ -129,7 +130,7 @@ fn insert_after_super<'a>(
 
 // ── impl P ───────────────────────────────────────────────────────────────────
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // ── Expression builder helpers ───────────────────────
 
     /// recordUsage + E.Identifier in one call.
@@ -156,7 +157,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// newSymbol + scope.generated.append in one call.
     fn new_sym(&mut self, kind: js_ast::symbol::Kind, name: &'a [u8]) -> Ref {
         let ref_ = self.new_symbol(kind, name);
-        VecExt::append(&mut self.current_scope_mut().generated, ref_);
+        VecExt::append(&mut self.current_scope.generated, ref_);
         ref_
     }
 
@@ -439,8 +440,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
             js_ast::ExprData::ETemplate(e) => {
-                if let Some(t) = &mut e.tag {
-                    self.rewrite_private_accesses_in_expr(t, map);
+                if let Some(tag) = &mut e.tag {
+                    self.rewrite_private_accesses_in_expr(&mut tag.expr, map);
                 }
                 for part in e.parts_mut().iter_mut() {
                     self.rewrite_private_accesses_in_expr(&mut part.value, map);
@@ -567,8 +568,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     /// Declare receiver-capture temporaries created past `temps_before` at the
-    /// top of the function body they were created in, so each invocation gets
-    /// a fresh binding. A binding hoisted outside the function would be shared
+    /// top of the function body they were created in (after its directive
+    /// prologue), so each invocation gets a fresh binding. A binding hoisted outside the function would be shared
     /// across invocations, and `__privateGet(_obj = recv, _s, getter)` runs the
     /// user getter between the write and the `.call(_obj)` read; re-entering
     /// the same call site through that getter would clobber the shared temp.
@@ -582,9 +583,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return stmts;
         };
         let old_stmts = stmts.slice();
+        let prologue_len = crate::visit::leading_directive_count(old_stmts);
         let mut new_stmts = BumpVec::<Stmt>::with_capacity_in(old_stmts.len() + 1, self.arena);
+        new_stmts.extend_from_slice(&old_stmts[..prologue_len]);
         new_stmts.push(decl_stmt);
-        new_stmts.extend_from_slice(old_stmts);
+        new_stmts.extend_from_slice(&old_stmts[prologue_len..]);
         js_ast::StmtNodeList::from_bump(new_stmts)
     }
 
@@ -837,15 +840,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     /// Both run once per call or instance, and the nearest statement list is
     /// outside the function or class they belong to.
     fn is_param_default_or_field_initializer(&self) -> bool {
-        let mut scope = self.current_scope_ref();
-        loop {
-            match scope.kind {
-                js_ast::scope::Kind::FunctionArgs => return true,
-                // Set for a field's initializer, not for its key or decorators.
-                js_ast::scope::Kind::ClassBody => return scope.forbid_arguments,
-                _ if scope.kind_stops_hoisting() => return false,
-                _ => scope = scope.parent.unwrap(),
-            }
+        let scope = self
+            .open_scopes()
+            .find(|s| s.kind == js_ast::scope::Kind::ClassBody || s.kind_stops_hoisting())
+            .unwrap();
+        match scope.kind {
+            js_ast::scope::Kind::FunctionArgs => true,
+            // Set for a field's initializer, not for its key or decorators.
+            js_ast::scope::Kind::ClassBody => scope.forbid_arguments,
+            _ => false,
         }
     }
 
@@ -870,8 +873,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let bump = p.arena;
         let temps_before = p.temp_refs_to_declare.len();
 
-        let class_decorators: ExprNodeList = bun_alloc::AstAlloc::take(&mut class.ts_decorators);
-        let has_class_decorators = class_decorators.len_u32() > 0;
+        let class_decorators = core::mem::take(&mut class.ts_decorators);
+        let has_class_decorators = !class_decorators.is_empty();
 
         // `__decorateElement` numbers the initializer lists of accessors and
         // fields in the order it is called: static accessors, instance
@@ -880,7 +883,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let mut has_member_decorators = false;
         let mut lowered_names: HashMap<u32, ()> = HashMap::default();
         for prop in class.properties.slice() {
-            if prop.ts_decorators.len_u32() == 0 {
+            if prop.ts_decorators.is_empty() {
                 continue;
             }
             has_member_decorators = true;
@@ -937,11 +940,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 js_ast::ExprData::EPrivateIdentifier(private) => Some(private.ref_.inner_index()),
                 _ => None,
             };
-            let decorators: ExprNodeList = bun_alloc::AstAlloc::take(&mut prop.ts_decorators);
+            let decorators = core::mem::take(&mut prop.ts_decorators);
             // An undecorated `accessor #x` behaves like the field `#x`.
             if private_index.is_some()
                 && prop.kind == PropertyKind::AutoAccessor
-                && decorators.len_u32() == 0
+                && decorators.is_empty()
             {
                 prop.kind = PropertyKind::Normal;
             }
@@ -959,11 +962,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             );
             let group = usize::from(!is_static) + if kind == 5 { 2 } else { 0 };
 
-            let dec_ref = if decorators.len_u32() > 0 {
+            let dec_ref = if !decorators.is_empty() {
                 let dec = p.declared_temp(b"_dec");
                 let list = p.new_expr(
                     E::Array {
-                        items: decorators,
+                        items: ExprNodeList::from_arena_slice(&decorators),
                         ..Default::default()
                     },
                     loc,
@@ -978,8 +981,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if let Some(private_index) = private_index
                 && lowered_names.contains_key(&private_index)
             {
-                let private_name: &'a [u8] =
-                    p.symbols[private_index as usize].original_name.slice();
+                let private_name = p.symbols[private_index as usize].original_name;
                 let name_expr = p.new_expr(E::EString::init(private_name), loc);
                 let existing = private_lowered_map.get(&private_index).copied();
                 let storage = if let Some(existing) = existing {
@@ -1135,7 +1137,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if is_constructor(&prop) {
                 constructor = Some(members.len());
             } else if let Some(private_index) = private_index {
-                let name: &'a [u8] = p.symbols[private_index as usize].original_name.slice();
+                let name = p.symbols[private_index as usize].original_name;
                 field_name = FieldName::Key(p.new_expr(E::EString::init(name), loc));
             } else {
                 // Only a field that may carry effects has to name its function itself.
@@ -1260,16 +1262,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let dec = p.declared_temp(b"_dec");
                 let list = p.new_expr(
                     E::Array {
-                        items: class_decorators,
+                        items: ExprNodeList::from_arena_slice(&class_decorators),
                         ..Default::default()
                     },
                     loc,
                 );
                 let evaluate = p.assign_to(dec, list, loc);
                 let name: &'a [u8] = match &class.class_name {
-                    Some(name) => p.symbols[name.ref_.inner_index() as usize]
-                        .original_name
-                        .slice(),
+                    Some(name) => p.symbols[name.ref_.inner_index() as usize].original_name,
                     None => name_from_context.unwrap_or(b""),
                 };
                 // A named class has the binding its body reads (`visit_class`).
@@ -1458,9 +1458,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if !prop.flags.contains(Flags::Property::IsComputed)
             && let js_ast::ExprData::EIdentifier(id) = &key.data
         {
-            let name: &'a [u8] = self.symbols[id.ref_.inner_index() as usize]
-                .original_name
-                .slice();
+            let name = self.symbols[id.ref_.inner_index() as usize].original_name;
             return self.new_expr(E::EString::init(name), key.loc);
         }
         key

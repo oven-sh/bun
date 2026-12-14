@@ -1,6 +1,6 @@
 use super::*;
-use crate::config;
-use crate::resolve::node_module_path_parts;
+use crate::config::{self, ConfigErrorKind};
+use crate::resolve::{CaseSensitivity, node_module_path_parts, parent_directory};
 use std::sync::OnceLock;
 
 pub(super) struct Projects<'s> {
@@ -38,8 +38,8 @@ struct ReferencedProject {
 }
 
 impl Solution {
-    fn governing(&self, path: &[u8], is_case_sensitive: bool) -> Option<&Options> {
-        let path = to_path(path, is_case_sensitive);
+    fn governing(&self, path: &[u8], case_sensitivity: CaseSensitivity) -> Option<&Options> {
+        let path = to_path(path, case_sensitivity);
         let mut projects = self.projects.iter();
         projects
             .find(|project| project.files.contains(&*path))?
@@ -89,7 +89,7 @@ impl<'s> Projects<'s> {
     ) -> Option<&'s Options> {
         let project = self.governing_code(context, path)?;
         if !project.config_path.is_empty()
-            && installed_package_directory(dirname::<Posix>(path)).is_none()
+            && installed_package_directory(parent_directory(path)).is_none()
             && make_the_same_program(context.options, project)
         {
             note(&self.listing_files, project);
@@ -110,7 +110,7 @@ impl<'s> Projects<'s> {
         context: &CodeLoadContext<'_, 's, '_>,
         path: &[u8],
     ) -> Option<&'s Options> {
-        let directory = dirname::<Posix>(path);
+        let directory = parent_directory(path);
         let stated = match self.aot_sources_by_directory.get_ref(directory) {
             Some(&known) => known,
             None => {
@@ -138,7 +138,7 @@ impl<'s> Projects<'s> {
             return Some(known);
         }
         let program = &context.options.config_path;
-        let answer = match is_same_path(&manifest_path, program, context.is_case_sensitive) {
+        let answer = match is_same_path(&manifest_path, program, context.case_sensitivity) {
             true => ConfigAnswer::Program,
             false => {
                 let scratch = Session::new();
@@ -159,7 +159,7 @@ impl<'s> Projects<'s> {
         context: &CodeLoadContext<'_, 's, '_>,
         path: &[u8],
     ) -> Option<&'s Options> {
-        let directory = dirname::<Posix>(path);
+        let directory = parent_directory(path);
         let nearest = match self.by_directory.get_ref(directory) {
             Some(&known) => known,
             None => {
@@ -169,7 +169,7 @@ impl<'s> Projects<'s> {
         };
         match nearest {
             Governing::EveryFile(options) => options,
-            Governing::FileByFile(solution) => solution.governing(path, context.is_case_sensitive),
+            Governing::FileByFile(solution) => solution.governing(path, context.case_sensitivity),
         }
     }
 
@@ -207,7 +207,7 @@ impl<'s> Projects<'s> {
         config_path: &[u8],
     ) -> ConfigAnswer<'s> {
         let program = context.options;
-        if is_same_path(config_path, &program.config_path, context.is_case_sensitive) {
+        if is_same_path(config_path, &program.config_path, context.case_sensitivity) {
             return ConfigAnswer::Program;
         }
         let scratch = Session::new();
@@ -215,7 +215,11 @@ impl<'s> Projects<'s> {
         else {
             return ConfigAnswer::Unreadable;
         };
-        if project.errors.iter().any(|error| error.is_unreadable) {
+        if project
+            .errors
+            .iter()
+            .any(|error| error.kind == ConfigErrorKind::Unreadable)
+        {
             return ConfigAnswer::Unreadable;
         }
         if !project.references.is_empty()
@@ -276,7 +280,7 @@ fn governing_options(context: &CodeLoadContext<'_, '_, '_>, project: Options) ->
 
 fn read_solution(context: &CodeLoadContext<'_, '_, '_>, config_path: &[u8]) -> Option<Solution> {
     let (host, program) = (context.host, context.options);
-    let is_case_sensitive = context.is_case_sensitive;
+    let case_sensitivity = context.case_sensitivity;
     let nearest = config::load_for_build(host, &Session::new(), config_path).ok()?;
     if !nearest.only_has_references() {
         return None;
@@ -286,12 +290,8 @@ fn read_solution(context: &CodeLoadContext<'_, '_, '_>, config_path: &[u8]) -> O
         let files = project
             .files
             .iter()
-            .map(|it| to_path(it, is_case_sensitive).into_owned());
-        let is_program = is_same_path(
-            &project.config_path,
-            &program.config_path,
-            is_case_sensitive,
-        );
+            .map(|it| to_path(it, case_sensitivity).into_owned());
+        let is_program = is_same_path(&project.config_path, &program.config_path, case_sensitivity);
         let options = match is_program {
             true => None,
             false => {
@@ -393,6 +393,18 @@ impl<'s> Files<'s> {
             true => self.compiler_options_for_file(file),
             false => self.options,
         }
+    }
+
+    /// Whether the type errors that this program finds in the file are the ones that the file's own project finds.
+    pub fn matches_own_project_checks(&self, file: FileId) -> bool {
+        let (program, project) = (self.options, self.module_options(file));
+        !self.needs_another_program(file)
+            || (program.strict_null_checks == project.strict_null_checks
+                && program.strict_function_types == project.strict_function_types
+                && program.strict_bind_call_apply == project.strict_bind_call_apply
+                && program.strict_builtin_iterator_return == project.strict_builtin_iterator_return
+                && program.exact_optional_property_types == project.exact_optional_property_types
+                && (project.libs.iter()).all(|library| program.libs.contains(library)))
     }
 
     pub fn needs_another_program(&self, file: FileId) -> bool {

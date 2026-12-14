@@ -41,6 +41,7 @@ const fn code_file(path: &'static str) -> CodeFile<'static> {
     CodeFile {
         path: path.as_bytes(),
         host_module: None,
+        required: None,
     }
 }
 
@@ -250,6 +251,18 @@ fn macro_import_statement_is_erased() {
     assert_eq!(
         requests,
         [loader_request("/p/m.ts", CodeImportKind::Import)]
+    );
+}
+
+#[test]
+fn export_without_type_requests_loader_once() {
+    let host = host_of(&[("/p/a.ts", "export * from \"./b\""), ("/p/b.ts", "")]);
+    with_context(&host, |context| {
+        load(context, "/p/a.ts");
+    });
+    assert_eq!(
+        host.loader_requests(),
+        [loader_request("/p/b.ts", CodeImportKind::Import)]
     );
 }
 

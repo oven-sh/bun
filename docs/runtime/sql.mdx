@@ -695,6 +695,15 @@ Queries are lazy: they only start executing when awaited or run with `.execute()
 
 A query starts in the call to `.then()`, `.catch()`, `.finally()` or `.execute()`. `await query` calls `.then()`. A query that you never await or execute never runs. `query.active` is `true` while a connection runs the query.
 
+Bun reads parameters late too. It keeps a reference to each interpolated value and serializes it when it sends the query, not when the template literal is evaluated. Don't change a `TypedArray`, `Buffer`, `ArrayBuffer`, `Date` or `sql(object)` value until the query settles. To reuse a buffer right away, pass a copy: `typedArray.slice()`, `Buffer.from(buffer)` or `arrayBuffer.slice(0)`. `subarray()` and `Buffer#slice()` return views of the same memory, not copies.
+
+```ts
+const bytes = new Uint8Array([1, 2, 3, 4]);
+const query = sql`INSERT INTO files (data) VALUES (${bytes})`;
+bytes.fill(0); // the query hasn't read `bytes` yet
+await query; // stores 00000000, not 01020304
+```
+
 To cancel a query, call `cancel()` on the query object.
 
 ```ts
@@ -712,7 +721,8 @@ What `cancel()` does depends on how far the query got:
 | Bun sent it behind a query that still runs, or sent another query behind it | It rejects with `ERR_POSTGRES_QUERY_CANCELLED`. The error has a `hint`, because the server may still run it        | It runs to the end and settles with its result              |
 
 - `query.cancelled` is `true` after `cancel()`, in every case.
-- A PostgreSQL server only takes a cancel request on a second connection, so Bun opens one for the request, with the same TLS settings. A query that ends before the request arrives resolves as usual. The request stops whatever the connection runs when it arrives, so Bun does not send one while another query that it sent on that connection waits for its result. If Bun cannot deliver the request, the query rejects like one in the last row.
+- PostgreSQL only takes a cancel request on a second connection, so Bun opens one, with the same TLS settings. A query that ends before the request arrives resolves as usual.
+- A cancel request stops whatever the connection runs when it arrives, so Bun doesn't send one while another query it sent on that connection waits for its result. If Bun can't deliver the request, the query rejects like one in the last row.
 - An `ERR_POSTGRES_QUERY_CANCELLED` error without a `hint` means that the query never reached the server, so it is safe to run again.
 - SQLite runs a query inside the call that starts it. `cancel()` only stops a query that has not started, with `ERR_SQLITE_QUERY_CANCELLED`.
 
@@ -802,7 +812,7 @@ DATABASE_URL="sqlite://./data/app.db" bun run app.js
 
 ### Connection URL variables
 
-Bun uses the first of these variables that is set:
+Bun uses the first of these variables that is set and not empty:
 
 | Order | Variables                                                      | Adapter                 |
 | ----- | -------------------------------------------------------------- | ----------------------- |
@@ -1391,8 +1401,10 @@ await Promise.all([
 - `sql.begin` and `sql.reserve` need a connection of their own, so they wait for an idle one.
 - Bun serves the callers that wait for a connection oldest first.
 - A pool that lost some of its connections opens new ones when queries have to wait.
-- When Bun cannot open a new connection, callers wait for the connections that are open. They reject with the error of that attempt only when the pool has no connection left. A caller that finds every open connection reserved makes Bun try again at once. While an open connection can still take queries, Bun adds at most one connection at a time for the queries that wait, and after each failed attempt it pauses before the next: a few tens of milliseconds at first, then twice as long each time, up to 1 second.
-- Bun closes a connection that goes back to the pool inside a transaction, and the server rolls that transaction back. That covers a reserved connection that you release after a manual `BEGIN`, and a query that leaves a transaction open or failed, such as `SELECT 1; BEGIN`. Queries of other callers that Bun already sent behind such a query are rolled back with it. With `max: 1`, where a manual `BEGIN` is allowed, a query can leave its transaction open.
+- When Bun can't open a new connection, callers wait for the connections that are open. They reject with the connection error only when the pool has no connection left.
+- While an open connection can still take queries, Bun opens at most one more connection at a time for the waiting queries. After a failed attempt, it waits a few tens of milliseconds before the next one, twice as long each time, up to 1 second. A caller that finds every open connection reserved makes Bun try again at once.
+- Bun closes a connection that comes back to the pool inside a transaction, so the server rolls the transaction back. This happens when you release a reserved connection after a manual `BEGIN`, or when a query leaves a transaction open or failed, as `SELECT 1; BEGIN` does. Queries of other callers that Bun already sent behind such a query are rolled back with it.
+- With `max: 1`, where a manual `BEGIN` is allowed, a query can leave its transaction open.
 
 ### Hot reloading
 
@@ -1598,7 +1610,7 @@ By default, Bun's SQL client creates named prepared statements for queries it ca
 
 Each connection keeps the statements it used last: 1,024 on PostgreSQL, 256 on MySQL and MariaDB, where all connections share the server's `max_prepared_stmt_count`. When it prepares another one, it closes the least recently used statement on the server.
 
-On PostgreSQL, a prepared statement can stop working: `ALTER TABLE` changes its result (`cached plan must not change result type`), and `DEALLOCATE ALL` or `DISCARD ALL` removes it. Bun then prepares the statement again and runs the query once more. The query rejects with the server's error instead if Bun has already sent another query behind it on that connection, which the server runs first, or inside a transaction, which is already aborted. The next run prepares the statement again.
+On PostgreSQL, a prepared statement can stop working: `ALTER TABLE` changes its result (`cached plan must not change result type`), and `DEALLOCATE ALL` or `DISCARD ALL` removes it. Bun then prepares the statement again and runs the query once more. It can't inside a transaction, which the error has already aborted, or when Bun already sent another query behind it on that connection. Then the query rejects with the server's error, and the next run prepares the statement again.
 
 To disable named prepared statements on PostgreSQL, set `prepare: false` in the connection options. MySQL and MariaDB have no such mode: the `mysql` adapter throws, and the `mariadb` adapter ignores the option.
 
@@ -1728,14 +1740,13 @@ The client raises these errors while it decodes a result, after the server ran t
 
 ### PostgreSQL Protocol Errors
 
-| Protocol Errors                         | Description                 |
-| --------------------------------------- | --------------------------- |
-| `ERR_POSTGRES_EXPECTED_REQUEST`         | Expected client request     |
-| `ERR_POSTGRES_EXPECTED_STATEMENT`       | Expected prepared statement |
-| `ERR_POSTGRES_INVALID_BACKEND_KEY_DATA` | Invalid backend key data    |
-| `ERR_POSTGRES_INVALID_MESSAGE`          | Invalid protocol message    |
-| `ERR_POSTGRES_INVALID_MESSAGE_LENGTH`   | Invalid message length      |
-| `ERR_POSTGRES_UNEXPECTED_MESSAGE`       | Unexpected message type     |
+| Protocol Errors                         | Description              |
+| --------------------------------------- | ------------------------ |
+| `ERR_POSTGRES_EXPECTED_REQUEST`         | Expected client request  |
+| `ERR_POSTGRES_INVALID_BACKEND_KEY_DATA` | Invalid backend key data |
+| `ERR_POSTGRES_INVALID_MESSAGE`          | Invalid protocol message |
+| `ERR_POSTGRES_INVALID_MESSAGE_LENGTH`   | Invalid message length   |
+| `ERR_POSTGRES_UNEXPECTED_MESSAGE`       | Unexpected message type  |
 
 ### PostgreSQL Transaction Errors
 

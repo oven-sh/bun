@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::generated::ModuleRequestKind;
 use crate::modules::order::OrderParts;
 use crate::modules::testing::{file_named, member_named, symbol_named, with_graph};
 use crate::modules::{
@@ -35,8 +36,7 @@ fn export(name: Atom, binding: ExportBinding) -> ModuleExport {
     ModuleExport {
         name,
         binding,
-        is_from_star_export: false,
-        can_be_ambiguous: false,
+        origin: ExportOrigin::Own,
         is_read_from_object: true,
     }
 }
@@ -66,18 +66,28 @@ fn source_text_file(file: FileId) -> FileRow {
         namespace_values: Vec::new(),
         evaluating_sites: Vec::new(),
         unread_sites: Vec::new(),
+        destructured_holders: Vec::new(),
+        patterns_of_import_calls: Vec::new(),
+        members_of_import_calls: Vec::new(),
+        owners_behind_import_calls: Vec::new(),
         holders: Vec::new(),
+        holders_by_call: OnceLock::new(),
+        names_of_dynamic_stars: OnceLock::new(),
+        requests_by_target: OnceLock::new(),
         answer_members: Vec::new(),
         names_read_on_answers: Vec::new(),
         exports: Vec::new(),
         ambiguous_names: Vec::new(),
         unread_exports: Vec::new(),
+        names_left_out: Vec::new(),
         is_left_to_loader: false,
         required_names: Vec::new(),
         names_searched_behind_stars: Vec::new(),
         handed_on: Vec::new(),
         named_by_stars: Vec::new(),
         names_from_stars: Vec::new(),
+        names_of_unlisted_stars: Vec::new(),
+        name_stars: Vec::new(),
         reaches_mock: false,
     }
 }
@@ -122,10 +132,15 @@ fn unfinished_graph(file_count: usize, rows: Vec<FileRow>) -> ModuleGraph {
         commonjs_exports: CommonJsExports::default(),
         plan: Plan::new(OrderParts::without_sites(file_count), Vec::new()),
         member_stores: (0..file_count).map(|_| OnceLock::new()).collect(),
+        instance_layouts: (0..file_count).map(|_| OnceLock::new()).collect(),
+        reexport_paths: Default::default(),
         data_linked_by_names_alone: Box::default(),
         forms_require_checks_first: Vec::new(),
+        module_forms: Box::default(),
+        folders_of_databases: Vec::new(),
         star_names_left_out: StarNamesLeftOut::default(),
         names_laid_on_object_prototype: Vec::new(),
+        enums_stored_into: OnceLock::new(),
     }
 }
 
@@ -234,8 +249,7 @@ fn possibly_ambiguous_export_is_unknown() {
     let atoms = Interner::new_in(&session);
     let [ambiguous, single] = [b"a", b"b"].map(|name| atoms.intern(name));
     let star_export = |name, id, can_be_ambiguous| ModuleExport {
-        is_from_star_export: true,
-        can_be_ambiguous,
+        origin: ExportOrigin::Star { can_be_ambiguous },
         ..export(name, variable(1, id))
     };
     let file = FileRow {
@@ -406,7 +420,8 @@ fn computed_site_without_candidates_is_all() {
 fn member_binding_is_found_by_expression() {
     let imported_from = |file| AccessedModule {
         module: file_module(file),
-        is_imported: true,
+        name: known::default,
+        request_kind: ModuleRequestKind::Import,
     };
     let first = FileRow {
         members: vec![
@@ -434,14 +449,18 @@ fn member_binding_is_found_by_expression() {
 
 #[test]
 fn required_member_of_commonjs_file_has_no_member_binding() {
-    let accessed = |is_imported| AccessedModule {
+    let accessed = |request_kind| AccessedModule {
         module: file_module(1),
-        is_imported,
+        name: known::default,
+        request_kind,
     };
     let binding = ImportBinding::Synthetic(SyntheticExportId(0));
     let importer = FileRow {
         members: vec![(ExprId(3), binding), (ExprId(7), binding)],
-        accessed: vec![(ExprId(3), accessed(true)), (ExprId(7), accessed(false))],
+        accessed: vec![
+            (ExprId(3), accessed(ModuleRequestKind::Import)),
+            (ExprId(7), accessed(ModuleRequestKind::Require)),
+        ],
         ..source_text_file(FileId(0))
     };
     let exporter = FileRow {
@@ -715,10 +734,12 @@ fn external_module_keeps_no_name_of_a_data_file_that_the_build_links() {
     remove_unread_data_exports(&mut linked_by_build);
     assert_eq!(linked_by_build[1].exports.len(), 2);
     assert_eq!(linked_by_build[1].unread_exports, [SymbolId(2)]);
+    assert_eq!(linked_by_build[1].names_left_out, [known::r#type]);
     let mut left_to_loader = rows(true);
     remove_unread_data_exports(&mut left_to_loader);
     assert_eq!(left_to_loader[1].exports.len(), 3);
     assert!(left_to_loader[1].unread_exports.is_empty());
+    assert!(left_to_loader[1].names_left_out.is_empty());
 }
 
 #[test]

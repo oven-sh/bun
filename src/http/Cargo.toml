@@ -10,6 +10,7 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 bun_errno.workspace = true
 thiserror.workspace = true
 strum.workspace = true
@@ -23,14 +24,13 @@ bun_brotli.workspace = true
 bun_alloc.workspace = true
 bun_core.workspace = true
 bun_collections.workspace = true
-bun_dns.workspace = true
 bun_dotenv.workspace = true
 bun_event_loop.workspace = true
+bun_hpack.workspace = true
+bun_http1.workspace = true
 bun_http_types.workspace = true
 bun_io.workspace = true
-bun_libdeflate_sys.workspace = true
 bun_ast.workspace = true
-bun_picohttp.workspace = true
 bun_ptr.workspace = true
 bun_removable_features.workspace = true
 bun_sys.workspace = true

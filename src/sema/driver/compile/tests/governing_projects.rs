@@ -4,11 +4,11 @@ use crate::{Diagnostic, host};
 use bstr::ByteSlice;
 use bun_core::strings;
 use bun_sema::atom::Interner;
-use bun_sema::config::{self, ConfigError, Project};
+use bun_sema::config::{self, ConfigError, ConfigErrorKind, Project};
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    CodeOptions, Host, JsxEmit, ModuleKind, Options, ParseOptions, ScriptKind,
+    CaseSensitivity, CodeOptions, Host, JsxEmit, ModuleKind, Options, ParseOptions, ScriptKind,
 };
 use bun_sema::session::{Arena, Session};
 use std::borrow::Cow;
@@ -503,8 +503,8 @@ impl Host for ListingCounter {
         self.listings.fetch_add(1, Ordering::Relaxed);
         self.disk.entries(path)
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.disk.is_case_sensitive()
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.disk.case_sensitivity()
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         self.disk.script_kind(path)
@@ -616,7 +616,12 @@ fn load_options_fails_on_unreadable_files() {
             Ok(project) => project.errors,
             Err(errors) => errors,
         };
-        assert!(errors.iter().any(|error| error.is_unreadable), "{files:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.kind == ConfigErrorKind::Unreadable),
+            "{files:?}"
+        );
     }
     assert!(load_options(&disk_of(&[]), CONFIG).is_err());
 
@@ -643,10 +648,13 @@ fn load_options_accepts_option_errors() {
     assert_eq!(project.options.errors, [5053]);
     assert_eq!(project.options.paths.len(), 1);
     assert_eq!(
-        error_codes(&project, |error| error.is_about_options),
+        error_codes(&project, |error| error.kind == ConfigErrorKind::Options),
         [5053]
     );
-    assert_eq!(error_codes(&project, |error| error.is_unreadable), [0; 0]);
+    assert_eq!(
+        error_codes(&project, |error| error.kind == ConfigErrorKind::Unreadable),
+        [0; 0]
+    );
 }
 
 #[test]
@@ -691,21 +699,31 @@ fn class_fields_stay_where_they_are_written_whatever_the_target() {
     let old_target = options_of(r#"{ "compilerOptions": { "target": "es2017" } }"#);
     assert!(old_target.use_define_for_class_fields);
     assert!(old_target.emit_standard_class_fields);
-    assert!(old_target.defines_class_fields_for_build_alone);
+    assert!(!old_target.reports_define_for_class_fields);
+    assert!(!old_target.reports_standard_class_fields);
     let assigned =
         r#"{ "compilerOptions": { "target": "esnext", "useDefineForClassFields": false } }"#;
     let assigned = options_of(assigned);
     assert!(!assigned.use_define_for_class_fields);
     assert!(!assigned.emit_standard_class_fields);
-    assert!(!assigned.defines_class_fields_for_build_alone);
-    for as_in_tsc in [
-        r#"{ "compilerOptions": { "target": "es2022" } }"#,
-        r#"{ "compilerOptions": { "target": "es2017", "useDefineForClassFields": true } }"#,
-        "{}",
+    assert!(!assigned.reports_define_for_class_fields);
+    assert!(!assigned.reports_standard_class_fields);
+    for (written, reports_standard_class_fields) in [
+        (r#"{ "compilerOptions": { "target": "es2022" } }"#, true),
+        (
+            r#"{ "compilerOptions": { "target": "es2017", "useDefineForClassFields": true } }"#,
+            false,
+        ),
+        ("{}", true),
     ] {
-        let options = options_of(as_in_tsc);
-        assert!(options.use_define_for_class_fields, "{as_in_tsc}");
-        assert!(!options.defines_class_fields_for_build_alone, "{as_in_tsc}");
+        let options = options_of(written);
+        assert!(options.use_define_for_class_fields, "{written}");
+        assert!(options.emit_standard_class_fields, "{written}");
+        assert!(options.reports_define_for_class_fields, "{written}");
+        assert_eq!(
+            options.reports_standard_class_fields, reports_standard_class_fields,
+            "{written}"
+        );
     }
 }
 
@@ -746,8 +764,11 @@ fn load_options_accepts_invalid_values() {
             project.options.strict_null_checks,
             defaults.strict_null_checks
         );
-        let invalid_values = error_codes(&project, |error| !error.is_about_options);
+        let invalid_values = error_codes(&project, |error| error.kind != ConfigErrorKind::Options);
         assert_eq!(invalid_values, [6046, 5023, 5024]);
-        assert_eq!(error_codes(&project, |error| error.is_unreadable), [0; 0]);
+        assert_eq!(
+            error_codes(&project, |error| error.kind == ConfigErrorKind::Unreadable),
+            [0; 0]
+        );
     }
 }

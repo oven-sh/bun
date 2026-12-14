@@ -74,9 +74,8 @@ pub(crate) fn find_source_map<'a>(
 
     let source_url = source_url_slice.slice();
 
-    // SAFETY: `bun_vm()` returns the live per-thread VM for a Bun-owned global.
-    let vm = global.bun_vm().as_mut();
-    let Some(source_map) = vm.source_mappings().get(source_url) else {
+    let vm = global.bun_vm();
+    let Some(source_map) = vm.source_mappings.get(source_url) else {
         return Ok(None);
     };
     drop(source_url_slice);
@@ -194,24 +193,21 @@ impl JSSourceMap {
 
     fn mapping_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
         let name_index = mapping.name_index;
-        if name_index >= 0 {
+        if let Ok(index) = usize::try_from(name_index) {
             if let Some(name) = self.sourcemap.mappings.get_name(name_index) {
                 return bun_string_jsc::create_utf8_for_js(global, name);
-            } else {
-                let index = usize::try_from(name_index).expect("int cast");
-                if index < self.names.len() {
-                    return self.names[index].to_js(global);
-                }
+            } else if let Some(name) = self.names.get(index) {
+                return name.to_js(global);
             }
         }
         Ok(JSValue::UNDEFINED)
     }
 
     fn source_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
-        let source_index = mapping.source_index;
-        if source_index >= 0 && source_index < i32::try_from(self.sources.len()).expect("int cast")
+        if let Ok(index) = usize::try_from(mapping.source_index)
+            && let Some(source) = self.sources.get(index)
         {
-            return self.sources[usize::try_from(source_index).expect("int cast")].to_js(global);
+            return source.to_js(global);
         }
         Ok(JSValue::UNDEFINED)
     }

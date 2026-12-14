@@ -11,26 +11,34 @@ use super::FunctionLowering;
 use super::member::PropertyName;
 use crate::ir::ValueId;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lower) enum EqualityKind {
+    /// `===`, `!==`
+    Strict,
+    /// `==`, `!=`
+    Loose,
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) enum OperatorClass {
     Plain,
     Ordering,
-    Equality { is_loose: bool, is_negated: bool },
+    Equality {
+        kind: EqualityKind,
+        is_negated: bool,
+    },
     In,
     ControlFlow,
 }
 
 pub(in crate::lower) fn classify_operator(op: BinOp) -> OperatorClass {
-    let equality = |is_loose, is_negated| OperatorClass::Equality {
-        is_loose,
-        is_negated,
-    };
+    let equality = |kind, is_negated| OperatorClass::Equality { kind, is_negated };
     match op {
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => OperatorClass::Ordering,
-        BinOp::EqEq => equality(true, false),
-        BinOp::NotEq => equality(true, true),
-        BinOp::EqEqEq => equality(false, false),
-        BinOp::NotEqEq => equality(false, true),
+        BinOp::EqEq => equality(EqualityKind::Loose, false),
+        BinOp::NotEq => equality(EqualityKind::Loose, true),
+        BinOp::EqEqEq => equality(EqualityKind::Strict, false),
+        BinOp::NotEqEq => equality(EqualityKind::Strict, true),
         BinOp::In => OperatorClass::In,
         BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma => OperatorClass::ControlFlow,
         _ => OperatorClass::Plain,
@@ -49,14 +57,17 @@ pub(in crate::lower) fn lower_unary(
     match op {
         UnOp::Plus => {
             let value = lowering.lower_expression(operand);
+            lowering.set_position(hir[expression].pos);
             lowering.builder.to_number(value)
         }
         UnOp::Minus => {
             let value = lowering.lower_expression(operand);
+            lowering.set_position(hir[expression].pos);
             lowering.builder.negate(value)
         }
         UnOp::BitNot => {
             let value = lowering.lower_expression(operand);
+            lowering.set_position(hir[expression].pos);
             lowering.builder.bit_not(value)
         }
         UnOp::Not => {
@@ -97,6 +108,9 @@ pub(in crate::lower) fn lower_binary(
             let (hir, bound) = (lowering.file.hir, lowering.file.bound);
             if settled_main_module_operand(hir, bound, expression).is_some() {
                 return lowering.lower_main_module_comparison(expression, op);
+            }
+            if let Some(comparison) = lowering.file.find_path_comparison(expression) {
+                return lowering.lower_path_comparison(comparison, op, [left, right]);
             }
             if let Some(test) = lowering.try_lower_test_value(expression) {
                 return test;
@@ -194,8 +208,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut value = self.lower_expression(innermost);
         for &(node, node_op, node_right) in spine.iter().rev() {
             let right_value = self.lower_expression(node_right);
-            if node_op == BinOp::Instanceof {
-                self.report_at_operator(node);
+            match node_op {
+                BinOp::Instanceof => self.report_at_operator(node),
+                _ => self.set_position(hir[node].pos),
             }
             value = self.emit_binary(node_op, value, right_value);
         }

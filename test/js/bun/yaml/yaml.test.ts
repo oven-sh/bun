@@ -2746,36 +2746,36 @@ my_config:
       expect(YAML.parse(input2)).toMatchSnapshot();
     });
 
-    test(
-      "handles YAML bombs",
-      () => {
-        function buildTest(depth) {
-          const lines: string[] = [];
-          lines.push(`a0: &a0\n  k0: 0`);
-          for (let i = 1; i <= depth; i++) {
-            const refs = Array.from({ length: i }, (_, j) => `*a${j}`).join(", ");
-            lines.push(`a${i}: &a${i}\n  <<: [${refs}]\n  k${i}: ${i}`);
-          }
-          lines.push(`root:\n  <<: *a${depth}`);
-          const input = lines.join("\n");
-
-          const expected: any = {};
-          for (let i = 0; i <= depth; i++) {
-            const record = {};
-            for (let j = 0; j <= i; j++) record[`k${j}`] = j;
-            expected[`a${i}`] = record;
-          }
-          expected.root = { ...expected[`a${depth}`] };
-
-          return { input, expected };
+    test("handles YAML bombs", () => {
+      function buildTest(depth) {
+        const lines: string[] = [];
+        lines.push(`a0: &a0\n  k0: 0`);
+        for (let i = 1; i <= depth; i++) {
+          const refs = Array.from({ length: i }, (_, j) => `*a${j}`).join(", ");
+          lines.push(`a${i}: &a${i}\n  <<: [${refs}]\n  k${i}: ${i}`);
         }
+        lines.push(`root:\n  <<: *a${depth}`);
+        const input = lines.join("\n");
 
-        const { input, expected } = buildTest(24);
+        const expected: any = {};
+        for (let i = 0; i <= depth; i++) {
+          const record = {};
+          for (let j = 0; j <= i; j++) record[`k${j}`] = j;
+          expected[`a${i}`] = record;
+        }
+        expected.root = { ...expected[`a${depth}`] };
 
-        expect(YAML.parse(input)).toEqual(expected);
-      },
-      isDebug || isASAN ? 2000 : 100,
-    );
+        return { input, expected };
+      }
+
+      const { input, expected } = buildTest(24);
+
+      const before = process.threadCpuUsage();
+      const parsed = YAML.parse(input);
+      const { user, system } = process.threadCpuUsage(before);
+      expect(parsed).toEqual(expected);
+      expect((user + system) / 1000).toBeLessThan(isDebug || isASAN ? 2000 : 100);
+    });
 
     describe("merge keys", () => {
       test("merge overrides", () => {
@@ -5569,6 +5569,49 @@ test("bounds alias expansion for parsed and imported YAML documents", async () =
   expect(stdout).not.toContain("payload:");
   expect(exitCode).toBe(0);
 }, 60_000);
+
+describe.each(["word", "wörd", "w語d", Buffer.alloc(70, "w").toString()])("where the text of a scalar ends (%s)", w => {
+  test.each([
+    [`k: ${w} ${w}  - ${w}. --- ... ${w}`, { k: `${w} ${w}  - ${w}. --- ... ${w}` }],
+    [`k: ${w} ${w} # ${w}`, { k: `${w} ${w}` }],
+    [`k: ${w}\t# ${w}`, { k: w }],
+    [`k: ${w}#${w} ${w}#`, { k: `${w}#${w} ${w}#` }],
+    [`k: ${w}:${w} :${w}`, { k: `${w}:${w} :${w}` }],
+    [`${w} ${w} : ${w}`, { [`${w} ${w}`]: w }],
+    [`k: ${w}, [${w}] {${w}}`, { k: `${w}, [${w}] {${w}}` }],
+    [`[${w} ${w} , ${w} ${w}\t]`, [`${w} ${w}`, `${w} ${w}`]],
+    [`{${w} ${w}: ${w} ${w} }`, { [`${w} ${w}`]: `${w} ${w}` }],
+    [`k: ${w} ${w} \r\n  ${w} ${w} \t\n\n  ${w} ${w} `, { k: `${w} ${w} ${w} ${w}\n${w} ${w}` }],
+    [`k: true ${w}\nj: 12 ${w}\ni: null${w}`, { k: `true ${w}`, j: `12 ${w}`, i: `null${w}` }],
+    [`${w} ${w}\n--- ${w}`, [`${w} ${w}`, w]],
+    [`k: '${w} ''${w}'' "${w}" \\n '`, { k: `${w} '${w}' "${w}" \\n ` }],
+    [`k: '${w} ${w} \t\n  ${w} # : ${w}'`, { k: `${w} ${w} ${w} # : ${w}` }],
+    [`k: "${w} '${w}' \\"${w} \\n${w} "`, { k: `${w} '${w}' "${w} \n${w} ` }],
+    [`k: "${w} ${w} \t\n  ${w} \\\n  ${w}"`, { k: `${w} ${w} ${w} ${w}` }],
+    [
+      `k: |\n  ${w} # ${w}: \t\r\n   ${w} --- \n\n  - ${w}\nj: 1`,
+      { k: `${w} # ${w}: \t\n ${w} --- \n\n- ${w}\n`, j: 1 },
+    ],
+    [`k: >-\n  ${w} ${w} \n  ${w}\n   ${w}\n  ${w}`, { k: `${w} ${w}  ${w}\n ${w}\n${w}` }],
+    [`|\n${w} ...\n...\n`, `${w} ...\n`],
+  ])("%j", (input, expected) => {
+    expect(YAML.parse(input)).toEqual(expected);
+  });
+
+  test.each([
+    `k: ${w} ${w}\0${w}`,
+    `k: ${w} \0`,
+    `k: '${w} ${w}\0'`,
+    `k: '${w} ${w}`,
+    `k: "${w} ${w}\0"`,
+    `k: "${w} ${w} `,
+    `k: |\n  ${w} ${w}\0${w}`,
+    `'${w} ${w}\n--- ${w}'`,
+    `"${w} ${w}\n... ${w}"`,
+  ])("%j is an error", input => {
+    expect(() => YAML.parse(input)).toThrow(SyntaxError);
+  });
+});
 
 describe("plain scalar whitespace handling", () => {
   test("internal whitespace runs are preserved exactly", () => {

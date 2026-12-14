@@ -6,7 +6,7 @@ This tool automatically generates Rust bindings for C++ functions marked with [[
 It runs automatically when C++ files change during the build process.
 
 To run manually:
-    bun src/codegen/cppbind src build/debug/codegen
+    bun bd --target=codegen/cpp.rs
 
 ## USAGE
 
@@ -43,24 +43,22 @@ To run manually:
 
 ### Parameters
 
-- **[[ZIG_NONNULL]]** - Mark pointer parameters as non-nullable:
+- **[[ZIG_NONNULL]]** - Mark a pointer that is never null and is not kept after the call: to one value, or to as many as the `size_t` after it:
   ```cpp
-  [[ZIG_EXPORT(nothrow)]] void process([[ZIG_NONNULL]] JSGlobalObject* globalThis,
-                                        [[ZIG_NONNULL]] JSValue* values,
+  [[ZIG_EXPORT(nothrow)]] void process(JSC::JSGlobalObject* globalThis,
+                                        [[ZIG_NONNULL]] JSC::EncodedJSValue* values,
                                         size_t count) { ... }
   ```
-  Generates: `pub extern fn process(globalThis: *jsc.JSGlobalObject, values: [*]const jsc.JSValue) void;`
+  Generates: `pub fn process(globalThis: &JSGlobalObject, values: &mut [JSValue])`
 
 */
 
 // The build installs @lezer/cpp before it runs this script.
 import type { SyntaxNode } from "@lezer/common";
 import { parser as cppParser } from "@lezer/cpp";
-import { mkdir, readFile, writeFile } from "fs/promises";
-import { join } from "path";
+import { readFile } from "node:fs/promises";
+import { readOptions, writeOutputs } from "./generator.ts";
 import { bannedTypes } from "./shared-types.ts";
-
-const start = Date.now();
 
 type Point = {
   line: number;
@@ -94,12 +92,6 @@ type CppType =
   | {
       type: "named";
       name: string;
-      position: Srcloc;
-    }
-  | {
-      type: "fn";
-      parameters: CppParameter[];
-      returnType: CppType;
       position: Srcloc;
     };
 
@@ -291,7 +283,7 @@ function processDeclarator(
   // Recursively peel off pointers
   if (declarator?.name === "PointerDeclarator") {
     if (!rootmostType) throwError(nodePosition(declarator, ctx), "no rootmost type provided to PointerDeclarator");
-    const isConst = !!declarator.parent?.getChild("const") || rootmostType.type === "fn";
+    const isConst = !!declarator.parent?.getChild("const");
     const parentAttributes = declarator.parent?.getChildren("Attribute") ?? [];
     const isNonNull = parentAttributes.some(attr => text(attr.getChild("AttributeName")!, ctx) === "ZIG_NONNULL");
 
@@ -305,27 +297,6 @@ function processDeclarator(
     });
   } else if (declarator?.name === "ReferenceDeclarator") {
     throwError(nodePosition(declarator, ctx), "references are not allowed");
-  } else if (declarator?.name === "FunctionDeclarator" && !declarator.getChild("Identifier")) {
-    const lhs = declarator.getChild("ParenthesizedDeclarator");
-    const rhs = declarator.getChild("ParameterList");
-    if (!lhs || !rhs) {
-      throwError(
-        nodePosition(declarator, ctx),
-        "FunctionDeclarator has neither Identifier nor ParenthesizedDeclarator:\n" +
-          prettyPrintLezerNode(declarator, ctx.sourceCode),
-      );
-    }
-    const fnType: CppType = {
-      type: "fn",
-      parameters: [],
-      returnType: rootmostType,
-      position: nodePosition(declarator, ctx),
-    };
-    for (const arg of rhs.getChildren("ParameterDeclaration")) {
-      const paramDeclarator = processDeclarator(ctx, arg);
-      fnType.parameters.push({ type: paramDeclarator.type, name: text(paramDeclarator.final, ctx) });
-    }
-    return processDeclarator(ctx, lhs, fnType);
   }
 
   return { type: rootmostType, final: declarator };
@@ -388,7 +359,7 @@ type ExportTag = "check_slow" | "zero_is_throw" | "false_is_throw" | "null_is_th
 // `JSGlobalObject__hasException` ctor asserts.
 //
 // Parameter and return types are emitted as raw C-ABI Rust types (pointers stay
-// `*mut`/`*const`, no `&T` upgrade) so the wrappers compose with whatever
+// `*mut`/`*const` unless a handle or `[[ZIG_NONNULL]]`) so the wrappers compose with whatever
 // newtypes the per-type ergonomic shims (`JSValue::get`, `JSPromise::resolve`,
 // …) hold; those shims forward into `crate::cpp::*`.
 
@@ -447,8 +418,6 @@ const rustSharedTypes: Record<string, string> = {
   "JSC::Exception": "crate::Exception",
   "JSC::JSInternalPromise": "crate::JSInternalPromise",
   "WTF::StringImpl": "core::ffi::c_void",
-  "WebCore::DOMURL": "crate::DOMURL",
-  "WebCore::EventLoopTask": "crate::cpp_task::CppTask",
   // HTTPServerAgent / inspector types only show up in `nothrow` exports;
   // emit as opaque so the raw extern still type-checks.
   "Inspector::InspectorHTTPServerAgent": "core::ffi::c_void",
@@ -523,11 +492,6 @@ function generateRustType(type: CppType, parent: CppType | null): string {
     const constKw = type.isConst ? "*const " : "*mut ";
     return constKw + generateRustType(type.child, type);
   }
-  if (type.type === "fn") {
-    // Function pointers are nullable in C; model as Option<extern "C" fn(...)>.
-    const params = type.parameters.map(p => generateRustType(p.type, null)).join(", ");
-    return `Option<unsafe extern "C" fn(${params}) -> ${generateRustType(type.returnType, null)}>`;
-  }
   if (type.type === "named" && type.name === "void") {
     if (parent?.type === "pointer") return "core::ffi::c_void";
     if (!parent) return "()";
@@ -561,7 +525,7 @@ function isGlobalObjectPtr(t: CppType): boolean {
 }
 
 // C++ named types that map to opaque ZST handles in `bun_jsc`
-// (`#[repr(C)] struct X { _p: UnsafeCell<[u8; 0]> }`). A `&X` covers zero
+// (`#[repr(C)] struct X { _p: UnsafeCell<[usize; 0]> }`). A `&X` covers zero
 // Rust-visible bytes, so passing it to C++ that mutates the underlying GC
 // cell never violates Stacked Borrows — these can always be lifted from
 // `*mut X` to `&X` in wrapper signatures, mirroring the existing
@@ -578,8 +542,6 @@ const rustOpaqueHandles = new Set([
   "JSC::Exception",
   "JSC::CallFrame",
   "JSC::CustomGetterSetter",
-  "JSC::SourceProvider",
-  "WebCore::DOMURL",
 ]);
 
 function opaqueHandleRustType(t: CppType): string | null {
@@ -595,14 +557,15 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
   const rawParams = fn.parameters.map(p => `${rustIdent(p.name)}: ${generateRustType(p.type, null)}`).join(", ");
   rustRaw.push(`    pub fn ${fn.name}(${rawParams})${ret === "()" ? "" : ` -> ${ret}`};`);
 
-  // Compute wrapper parameter list: opaque-ZST handle pointers become `&T`;
+  // Compute wrapper parameter list: opaque-ZST handle and `[[ZIG_NONNULL]]` pointers become references;
   // everything else passes through verbatim. The wrapper is `pub fn` (safe)
   // iff no raw pointer survives — otherwise the caller is still responsible
   // for the pointer's validity invariants and the wrapper stays `unsafe fn`.
   let needsUnsafe = false;
   const wrapParams: string[] = [];
   const callArgs: string[] = [];
-  for (const p of fn.parameters) {
+  for (let i = 0; i < fn.parameters.length; i++) {
+    const p = fn.parameters[i];
     const ident = rustIdent(p.name);
     const handle = opaqueHandleRustType(p.type);
     if (handle) {
@@ -612,7 +575,17 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
           ? `core::ptr::from_ref(${ident})`
           : `core::ptr::from_ref(${ident}).cast_mut()`,
       );
-    } else if (p.type.type === "pointer" || p.type.type === "fn") {
+    } else if (p.type.type === "pointer" && p.type.isNonNull) {
+      const { child, isConst, isMany, position } = p.type;
+      const isBytes = isMany && child.type === "named" && (child.name === "void" || child.name === "char");
+      const pointee = isBytes ? "u8" : generateRustType(child, p.type);
+      if (pointee === "core::ffi::c_void") appendError(position, "ZIG_NONNULL needs a type from rustSharedTypes");
+      if (!isMany && ["u8", "i8", "u16", "core::ffi::c_char"].includes(pointee))
+        appendError(position, "ZIG_NONNULL on characters needs a size_t after it");
+      wrapParams.push(`${ident}: ${isConst ? "&" : "&mut "}${isMany ? `[${pointee}]` : pointee}`);
+      callArgs.push(isMany ? `${ident}.${isConst ? "as_ptr" : "as_mut_ptr"}().cast(), ${ident}.len()` : ident);
+      if (isMany) i++;
+    } else if (p.type.type === "pointer") {
       needsUnsafe = true;
       wrapParams.push(`${ident}: ${generateRustType(p.type, null)}`);
       callArgs.push(ident);
@@ -626,7 +599,7 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
   const callArgsStr = callArgs.join(", ");
 
   if (fn.tag === "nothrow") {
-    // No scope needed. If every param is by-value or `&OpaqueHandle`, emit a
+    // No scope needed. If every param is by-value or a reference, emit a
     // safe `pub fn`; otherwise the raw extern is already an `unsafe fn` with
     // the right signature, so re-export it directly.
     if (needsUnsafe) {
@@ -636,7 +609,7 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
         RUST_ALLOW,
         `#[inline]`,
         `pub fn ${fn.name}(${wrapParamsStr})${ret === "()" ? "" : ` -> ${ret}`} {`,
-        `    // SAFETY: \`[[ZIG_EXPORT(nothrow)]]\` extern; ref args are opaque-ZST handles valid for the call.`,
+        `    // SAFETY: \`[[ZIG_EXPORT(nothrow)]]\` extern; ref args are valid for the call.`,
         `    unsafe { raw::${fn.name}(${callArgsStr}) }`,
         `}`,
       );
@@ -677,7 +650,7 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
       `#[inline]`,
       `pub ${safeKw}fn ${fn.name}(${wrapParamsStr}) -> crate::JsResult<${ret}> {`,
       `    crate::top_scope!(__scope, ${gname});`,
-      `    // SAFETY: \`[[ZIG_EXPORT(check_slow)]]\` extern; ref args are opaque-ZST handles valid for the call;`,
+      `    // SAFETY: \`[[ZIG_EXPORT(check_slow)]]\` extern; ref args are valid for the call;`,
       `    // any raw-pointer args are forwarded under the wrapper's own \`unsafe fn\` contract.`,
       `    let __r = unsafe { raw::${fn.name}(${callArgsStr}) };`,
       `    __scope.return_if_exception()?;`,
@@ -714,7 +687,7 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
     `#[inline]`,
     `pub ${safeKw}fn ${fn.name}(${wrapParamsStr}) -> crate::JsResult<${okType}> {`,
     `    crate::validation_scope!(__scope, ${gname});`,
-    `    // SAFETY: \`[[ZIG_EXPORT(${fn.tag})]]\` extern; ref args are opaque-ZST handles valid for the call;`,
+    `    // SAFETY: \`[[ZIG_EXPORT(${fn.tag})]]\` extern; ref args are valid for the call;`,
     `    // any raw-pointer args are forwarded under the wrapper's own \`unsafe fn\` contract.`,
     `    let __v = unsafe { raw::${fn.name}(${callArgsStr}) };`,
     `    __scope.assert_exception_presence_matches(${errCond});`,
@@ -883,48 +856,10 @@ async function renderError(position: Srcloc, message: string, label: string, col
   console.error(`\x1b[m${" ".repeat(before.length)}${color}^${"~".repeat(Math.max(length - 1, 0))}\x1b[m`);
 }
 
-async function readFileOrEmpty(file: string): Promise<string> {
-  try {
-    const fileContents = await readFile(file, "utf8");
-    return fileContents;
-  } catch (e) {
-    return "";
-  }
-}
-
 async function main() {
-  const args = process.argv.slice(2);
-  const dstDir = args[1];
-  if (!dstDir) {
-    console.error(
-      String.raw`
-                   _     _           _
-                  | |   (_)         | |
-   ___ _ __  _ __ | |__  _ _ __   __| |
-  / __| '_ \| '_ \| '_ \| | '_ \ / _' |
- | (__| |_) | |_) | |_) | | | | | (_| |
-  \___| .__/| .__/|_.__/|_|_| |_|\__,_|
-      | |   | |
-      |_|   |_|
-`.slice(1),
-    );
-    console.error("Usage: bun src/codegen/cppbind src build/debug/codegen [cxx-sources.txt]");
-    process.exit(1);
-  }
-  await mkdir(dstDir, { recursive: true });
-
-  const parser = cppParser;
-
-  // Source list: build system globs and passes the path (see
-  // scripts/build/codegen.ts emitCppBind). For ad-hoc runs:
-  //   bun scripts/glob-sources.ts cxx > /tmp/cxx.txt
-  //   bun src/codegen/cppbind.ts <codegen> <out> /tmp/cxx.txt
-  const cxxSourcesPath = args[2];
-  if (!cxxSourcesPath) {
-    console.error("usage: cppbind.ts <codegen-dir> <output> <cxx-sources-file>");
-    process.exit(1);
-  }
-  const allCppFiles = (await readFile(cxxSourcesPath, "utf8"))
+  // `sources` lists the files to scan, as `bun scripts/glob-sources.ts cxx` prints them.
+  const { sources, output } = readOptions({ sources: "path", output: "path" });
+  const allCppFiles = (await readFile(sources, "utf8"))
     .trim()
     .split("\n")
     .map(q => q.trim())
@@ -932,7 +867,7 @@ async function main() {
     .filter(q => !q.startsWith("#"));
 
   const allFunctions: CppFn[] = [];
-  await Promise.all(allCppFiles.map(file => processFile(parser, file, allFunctions)));
+  await Promise.all(allCppFiles.map(file => processFile(cppParser, file, allFunctions)));
   allFunctions.sort((a, b) => (a.position.file < b.position.file ? -1 : a.position.file > b.position.file ? 1 : 0));
 
   const rustRaw: string[] = [];
@@ -953,7 +888,8 @@ async function main() {
     console.error();
   }
 
-  const rustFilePath = join(dstDir, "cpp.rs");
+  if (errors.length > 0) process.exit(1);
+
   const rustContents =
     "// generated by cppbind.ts from functions marked with [[ZIG_EXPORT(mode)]]\n" +
     "// `include!`d by `bun_jsc::cpp` — see src/jsc/cpp.rs for the wrapper module docs.\n\n" +
@@ -967,27 +903,7 @@ async function main() {
     "\n    }\n}\n\n" +
     rustWrap.join("\n") +
     "\n";
-  if ((await readFileOrEmpty(rustFilePath)) !== rustContents) {
-    await writeFile(rustFilePath, rustContents);
-  }
-
-  if (process.env.CI) {
-    const now = Date.now();
-    console.log(
-      (errors.length > 0 ? "✗" : "✓") +
-        " cppbind.ts generated bindings to " +
-        rustFilePath +
-        (errors.length > 0 ? " with errors" : "") +
-        " in " +
-        (now - start) +
-        "ms",
-    );
-  }
-
-  if (errors.length > 0) {
-    process.exit(1);
-  }
+  writeOutputs(new Map([[output, rustContents]]));
 }
 
-// Run the main function
 await main();

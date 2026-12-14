@@ -649,6 +649,28 @@ describe("document type declaration", () => {
     expect(XML.parse(`<!DOCTYPE d [<!ENTITY nl "&#38;#10;">]><d x="a&nl;b"/>`)).toEqual({ d: { "@x": "a\nb" } });
   });
 
+  test("tokenized attribute types trim and collapse #x20 only, not referenced whitespace characters", () => {
+    // §3.3.3: for a type other than CDATA, discard leading and trailing
+    // space (#x20) characters. A \n, \t or \r from a character reference
+    // is not a space and stays at either edge.
+    const decls = (type: string) => `<!DOCTYPE r [<!ATTLIST r v ${type} #IMPLIED>]>`;
+    const types = ["ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS", "NOTATION (x)", "(a|b)"];
+    for (const type of types) {
+      expect(XML.parse(`${decls(type)}<r v="a&#xA;"/>`)).toEqual({ r: { "@v": "a\n" } });
+      expect(XML.parse(`${decls(type)}<r v="&#x9;a&#xD;"/>`)).toEqual({ r: { "@v": "\ta\r" } });
+    }
+    // Spaces around the referenced character are still trimmed, and a
+    // referenced #x20 is a space like any other.
+    expect(XML.parse(`${decls("NMTOKEN")}<r v=" &#xA;a "/>`)).toEqual({ r: { "@v": "\na" } });
+    expect(XML.parse(`${decls("NMTOKEN")}<r v=" a&#32; "/>`)).toEqual({ r: { "@v": "a" } });
+    expect(XML.parse(`${decls("NMTOKEN")}<r v="&#x20;&#xA;  a  &#xA;&#x20;"/>`)).toEqual({ r: { "@v": "\n a \n" } });
+    // A default value declared with a tokenized type gets the same treatment.
+    expect(XML.parse(`<!DOCTYPE r [<!ATTLIST r v NMTOKEN " a&#xA; ">]><r/>`)).toEqual({ r: { "@v": "a\n" } });
+    expect(XML.parse(`<!DOCTYPE r [<!ATTLIST r v NMTOKEN #FIXED " a&#xA; ">]><r/>`)).toEqual({ r: { "@v": "a\n" } });
+    // CDATA keeps everything.
+    expect(XML.parse(`${decls("CDATA")}<r v=" a&#xA; "/>`)).toEqual({ r: { "@v": " a\n " } });
+  });
+
   test("internal parameter entities are expanded between declarations", () => {
     const doc = `<!DOCTYPE d [
       <!ENTITY % decls "<!ENTITY e 'from pe'><!ATTLIST d a CDATA 'default'>">
@@ -996,8 +1018,8 @@ describe("XML.stringify", () => {
     );
     expect(XML.stringify(value, null, "\t")).toBe(XML.stringify(value, null, 2).replaceAll("  ", "\t"));
     expect(XML.stringify(value, null, 100)).toBe(XML.stringify(value, null, 10));
-    expect(XML.stringify(value, null, "abcdefghijklmnop")).toBe(
-      XML.stringify(value, null, 10).replaceAll("          ", "abcdefghij"),
+    expect(XML.stringify(value, null, "\t\t\t\t\t\t\t\t\t\t      ")).toBe(
+      XML.stringify(value, null, 10).replaceAll("          ", "\t\t\t\t\t\t\t\t\t\t"),
     );
     for (const minified of [0, -1, NaN, "", null, undefined, true, {}]) {
       expect(XML.stringify(value, null, minified as any)).toBe(XML.stringify(value));
@@ -1009,6 +1031,46 @@ describe("XML.stringify", () => {
     expect(XML.stringify(spaced, null, 4)).toBe(`<a>\n  <b/>\n</a>`);
     // Compact values keep their text exactly too, so leaf padding survives a round trip.
     expect(XML.parse(XML.stringify({ a: { v: "  x  ", w: "   " } }, null, 2))).toEqual({ a: { v: "  x  ", w: "   " } });
+  });
+
+  test("a string space must be XML whitespace", () => {
+    const value = { order: { item: ["Tea", "Mug"], paid: null } };
+    // It is written between elements as is: markup in it makes the output
+    // ill-formed, and any other character becomes character data.
+    const rejected = [
+      "x",
+      "--",
+      " x",
+      "<b>",
+      "&",
+      "</order>",
+      "]]>",
+      "<!-- -->",
+      "\0",
+      "\x01",
+      "\x0B",
+      "\x0C",
+      "\x85",
+      "\xA0",
+      "\u2003",
+      "\u2028",
+      "\uFEFF",
+      "\uD800",
+      "         <",
+    ];
+    for (const space of rejected) {
+      expect(() => XML.stringify(value, null, space)).toThrow("a 'space' string can only contain XML whitespace");
+      expect(() => XML.stringify(value, null, new String(space) as any)).toThrow("XML whitespace");
+      // In both shapes, and up front: not only when something gets indented.
+      expect(() => XML.stringify({ name: "a", children: ["1"] }, null, space)).toThrow("XML whitespace");
+    }
+    for (const space of [" ", "\t", "\n", "\r", "\r\n", " \t\r\n"]) {
+      const text = XML.stringify(value, null, space)!;
+      expect(text).toBe(`<order>\n${space}<item>Tea</item>\n${space}<item>Mug</item>\n${space}<paid/>\n</order>`);
+      expect(XML.parse(text)).toEqual({ order: { item: ["Tea", "Mug"], paid: "" } });
+    }
+    // Only the first 10 characters are written, so only they are checked.
+    expect(XML.stringify(value, null, "          <")).toBe(XML.stringify(value, null, 10));
   });
 
   test("parse(stringify(x)) round-trips both shapes", () => {
@@ -1035,9 +1097,9 @@ describe("XML.stringify", () => {
   });
 
   test("deep values are a catchable error", () => {
-    // Must overflow on every build: release frames are far smaller than
-    // debug/ASAN ones, so use a depth no native stack survives.
-    const depth = 1_000_000;
+    // Must overflow on every build. A release build on an 18 MB stack (the
+    // darwin and Windows main thread) overflows below 65_000 levels.
+    const depth = 200_000;
     let deep: any = "x";
     for (let i = 0; i < depth; i++) deep = { a: deep };
     expect(() => XML.stringify(deep)).toThrow(RangeError);

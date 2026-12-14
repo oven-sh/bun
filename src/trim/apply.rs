@@ -1,24 +1,21 @@
+use bun_sort::SortByNumber;
 use core::mem::offset_of;
 use core::ops::Range;
 
 use bun_exe_format::builtins::{Builtins, HEADER_SIZE as BUILTIN_MODULES_HEADER_SIZE};
-use bun_exe_format::cut_model::{Fill, RemovableBytes};
+use bun_exe_format::cut_model::{Contents, Fill, RemovableBytes};
 use bun_exe_format::image::{
     AddressRange, Architecture, ExecutableFormat, ImageBytes, ImageEditor, KnownSection,
     SectionLocation,
 };
+use bun_removable_features::trap::{AARCH64_TRAP, X86_64_BREAKPOINT, X86_64_TRAP};
 use bun_removable_features::{Feature, FeatureSet, RemovableFeatureState, RemovedRange};
 
 use crate::error::{TrimError, TrimInternalError, UnsupportedReason};
-use crate::icu_data::remove_items;
-use crate::model::{PlannedRange, TrimPlan, TrimSummary};
+use crate::icu_data::{find_dead_ranges, remove_items};
+use crate::model::{PlannedIcuPackage, PlannedRange, TrimPlan, TrimSummary, UnrequestedCut};
 use crate::table::{REMOVED_RANGES_HEADER_BYTES, encode_removed_ranges, read_u32};
 
-// `hlt` and `udf #0`. Not breakpoints: where a program listens for SIGTRAP, a breakpoint stops nothing.
-const X86_64_TRAP: u8 = 0xf4;
-const AARCH64_TRAP: [u8; 4] = 0u32.to_le_bytes();
-// macOS says too little about a `hlt` for the crash handler to tell it from a fault on data.
-const X86_64_BREAKPOINT: u8 = 0xcc;
 const STATE_BYTES: u64 = size_of::<RemovableFeatureState>() as u64;
 
 // The index that `bun_exe_format::builtins` reads.
@@ -37,17 +34,30 @@ struct TrimSections {
 }
 
 pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSummary, TrimError> {
+    apply_to_template(executable, plan, false)
+}
+
+/// As `apply`, to an executable that gets a payload afterwards. `has_code`: the payload has compiled code.
+pub fn apply_to_template(
+    executable: &mut dyn ImageBytes,
+    plan: &TrimPlan,
+    has_code: bool,
+) -> Result<TrimSummary, TrimError> {
     if plan.is_empty() {
         return Ok(TrimSummary {
             removed: FeatureSet::EMPTY,
             cut_bytes: 0,
             filled_bytes: 0,
             file_bytes_saved: 0,
+            requested_cut_bytes: Some(0),
             uncut: None,
             format: None,
         });
     }
     let mut editor = ImageEditor::open(executable)?;
+    if has_code {
+        editor.keep_room_for_code();
+    }
     let format = editor.format();
     let sections = find_trim_sections(&editor)?;
     let is_cut_template = check_state_untrimmed(&mut editor, sections.state)?;
@@ -55,6 +65,13 @@ pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSum
         editor.give_back_cuts(&find_ranges_without_fill(plan))?
     } else {
         0
+    };
+    let unrequested_cut_bytes = match &plan.unrequested {
+        UnrequestedCut::Nothing => Some(0),
+        UnrequestedCut::Planned(unrequested) => {
+            count_cut_bytes(&mut editor, unrequested, sections, is_cut_template).ok()
+        }
+        UnrequestedCut::Unknown => None,
     };
     let icu_ranges = remove_icu_items(&mut editor, plan)?;
     let mut removable = merge_removable_bytes(&plan.ranges, icu_ranges);
@@ -77,12 +94,15 @@ pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSum
     let removed_ranges: Vec<AddressRange> = removable.iter().map(|item| item.range).collect();
     editor.remove_relocations_in(&removed_ranges)?;
     write_removal_state(&mut editor, sections.state, plan)?;
-    let file_bytes_saved = (editor.remove_ranges(&cut_plan.cuts)?).saturating_sub(given_back);
+    let file_bytes_saved =
+        (editor.remove_ranges(&cut_plan.cuts, &cut_plan.fills)?).saturating_sub(given_back);
     Ok(TrimSummary {
         removed: plan.removed(),
         cut_bytes: cut_plan.cut_bytes() - cut_bytes_of_table,
         filled_bytes: cut_plan.filled_bytes(),
         file_bytes_saved,
+        requested_cut_bytes: unrequested_cut_bytes
+            .map(|unrequested| cut_plan.cut_bytes().saturating_sub(unrequested)),
         uncut: cut_plan.uncut,
         format: Some(format),
     })
@@ -178,17 +198,60 @@ fn remove_icu_items(
             .bytes_at_mut(package.range)
             .ok_or(TrimInternalError::RangeOutsideImage)?;
         let dead_ranges = remove_items(bytes, &package.removed_items, &package.tombstoned_items)?;
-        icu_ranges.extend(dead_ranges.into_iter().map(|dead| RemovableBytes {
-            range: AddressRange {
-                start: package.range.start + u64::from(dead.start),
-                end: package.range.start + u64::from(dead.end),
-            },
-            is_code: false,
-            can_be_cut: true,
-            can_be_filled: true,
-        }));
+        icu_ranges.extend(to_removable_bytes(package, dead_ranges));
     }
     Ok(icu_ranges)
+}
+
+fn to_removable_bytes(
+    package: &PlannedIcuPackage,
+    dead_ranges: Vec<Range<u32>>,
+) -> impl Iterator<Item = RemovableBytes> {
+    let start_of_package = package.range.start;
+    dead_ranges.into_iter().map(move |dead| RemovableBytes {
+        range: AddressRange {
+            start: start_of_package + u64::from(dead.start),
+            end: start_of_package + u64::from(dead.end),
+        },
+        contents: Contents::Data,
+        can_be_cut: true,
+        can_be_filled: true,
+    })
+}
+
+/// The bytes that `apply` would cut out of the file for `plan`. Changes nothing.
+fn count_cut_bytes(
+    editor: &mut ImageEditor<'_>,
+    plan: &TrimPlan,
+    sections: TrimSections,
+    is_cut_template: bool,
+) -> Result<u64, TrimInternalError> {
+    if plan.is_empty() {
+        return Ok(0);
+    }
+    let mut icu_ranges = Vec::new();
+    for package in &plan.icu_packages {
+        let bytes = editor
+            .bytes_at_mut(package.range)
+            .ok_or(TrimInternalError::RangeOutsideImage)?;
+        let dead_ranges =
+            find_dead_ranges(bytes, &package.removed_items, &package.tombstoned_items)?;
+        icu_ranges.extend(to_removable_bytes(package, dead_ranges));
+    }
+    let mut removable = merge_removable_bytes(&plan.ranges, icu_ranges);
+    if is_cut_template {
+        removable = keep_file_backed_parts(editor, &removable);
+    }
+    if !plan.keeps_table {
+        let records = collect_removed_ranges(plan, sections.state.start);
+        let encoded = encode_removed_ranges(&records, sections.table.len() as usize);
+        let rest_of_table = AddressRange {
+            start: sections.table.start + encoded.bytes.len() as u64,
+            end: sections.table.end,
+        };
+        insert_rest_of_table(&mut removable, rest_of_table);
+    }
+    Ok(editor.cut_model().choose(&removable).cut_bytes())
 }
 
 fn merge_removable_bytes(
@@ -198,11 +261,11 @@ fn merge_removable_bytes(
     let mut removable = icu_ranges;
     removable.extend(planned_ranges.iter().map(|planned| RemovableBytes {
         range: planned.range,
-        is_code: planned.is_code,
+        contents: planned.contents,
         can_be_cut: planned.can_be_cut,
         can_be_filled: planned.can_be_filled,
     }));
-    removable.sort_by_key(|item| item.range.start);
+    removable.sort_by_number(|item| item.range.start);
     removable
 }
 
@@ -329,10 +392,13 @@ fn write_fills(editor: &mut ImageEditor<'_>, fills: &[Fill]) -> Result<(), TrimI
         let bytes = editor
             .bytes_at_mut(fill.range)
             .ok_or(TrimInternalError::RangeOutsideImage)?;
-        if fill.is_code {
-            write_traps(bytes, fill.range.start, architecture, format);
-        } else {
-            bytes.fill(0);
+        match fill.contents {
+            Contents::Code => {
+                write_traps(bytes, fill.range.start, architecture, format);
+            }
+            Contents::Data => {
+                bytes.fill(0);
+            }
         }
     }
     Ok(())
@@ -365,11 +431,14 @@ fn write_removal_state(
     for feature in plan.removed().iter() {
         removal[usize::from(feature.index())] = plan.removal_of(feature) as u8;
     }
+    let is_test_runner_taken =
+        plan.removed().contains(Feature::Test) && !plan.decision.unretained.contains(Feature::Test);
     // A trimmed process looks up the native code of each built-in in the removed ranges.
     let is_trimmed = u32::from(
-        !plan
-            .removed()
-            .is_subset_of(&Feature::all_that_leave_unasked()),
+        is_test_runner_taken
+            || !plan
+                .removed()
+                .is_subset_of(&Feature::all_that_leave_unasked()),
     );
     write_state_field(
         state,
@@ -427,7 +496,7 @@ fn collect_removed_ranges(plan: &TrimPlan, state_address: u64) -> Vec<RemovedRan
         .iter()
         .map(|entry| (entry.range, entry.named_feature));
     let mut ascending: Vec<(AddressRange, Feature)> = removed.chain(refused).collect();
-    ascending.sort_by_key(|(range, _)| range.start);
+    ascending.sort_by_number(|(range, _)| range.start);
     let mut records = Vec::with_capacity(ascending.len());
     for (range, feature) in ascending {
         push_removed_range(&mut records, range, feature, state_address);
@@ -491,7 +560,7 @@ fn insert_rest_of_table(removable: &mut Vec<RemovableBytes>, rest_of_table: Addr
         position,
         RemovableBytes {
             range: rest_of_table,
-            is_code: false,
+            contents: Contents::Data,
             can_be_cut: true,
             can_be_filled: false,
         },
@@ -501,6 +570,7 @@ fn insert_rest_of_table(removable: &mut Vec<RemovableBytes>, rest_of_table: Addr
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
+    use bun_exe_format::cut_model::Contents;
     use bun_exe_format::cut_model::{NoCutReason, Uncut, UncutReason};
     use bun_exe_format::image::ExecutableFormat;
     use bun_removable_features::find_removed_range;
@@ -751,13 +821,13 @@ mod tests {
     fn planned(
         start: u64,
         end: u64,
-        is_code: bool,
+        contents: Contents,
         can_be_cut: bool,
         feature: Feature,
     ) -> PlannedRange {
         PlannedRange {
             range: range(start, end),
-            is_code,
+            contents,
             can_be_cut,
             can_be_filled: true,
             named_feature: feature,
@@ -767,7 +837,7 @@ mod tests {
     fn unfillable(start: u64, end: u64, feature: Feature) -> PlannedRange {
         PlannedRange {
             can_be_filled: false,
-            ..planned(start, end, false, true, feature)
+            ..planned(start, end, Contents::Data, true, feature)
         }
     }
 
@@ -781,20 +851,21 @@ mod tests {
             refused_entry_points: Vec::new(),
             icu_packages: Vec::new(),
             keeps_table: false,
+            unrequested: UnrequestedCut::Nothing,
         }
     }
 
     fn cut_and_fill_plan() -> TrimPlan {
         create_plan(vec![
-            planned(0x4000, 0x5000, false, false, named_feature()),
-            planned(CUT_START, CUT_END, true, true, unused_feature()),
+            planned(0x4000, 0x5000, Contents::Data, false, named_feature()),
+            planned(CUT_START, CUT_END, Contents::Code, true, unused_feature()),
         ])
     }
 
     fn two_record_plan() -> TrimPlan {
         create_plan(vec![
-            planned(0x4000, 0x4100, false, false, named_feature()),
-            planned(0x6000, 0x6200, false, false, unused_feature()),
+            planned(0x4000, 0x4100, Contents::Data, false, named_feature()),
+            planned(0x6000, 0x6200, Contents::Data, false, unused_feature()),
         ])
     }
 
@@ -847,6 +918,77 @@ mod tests {
 
     fn assert_words_trap(bytes: &[u8]) {
         assert!(bytes.chunks_exact(4).all(|word| word == AARCH64_TRAP));
+    }
+
+    #[test]
+    fn summary_counts_what_the_request_itself_cut() {
+        let apply_with = |unrequested: UnrequestedCut| {
+            let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
+            let old_len = executable.len() as u64;
+            let mut plan = cut_and_fill_plan();
+            plan.set_unrequested_cut(unrequested);
+            let summary = apply(&mut executable, &plan).unwrap();
+            (
+                summary.requested_cut_bytes,
+                old_len - executable.len() as u64,
+            )
+        };
+        let apply_beside =
+            |unrequested: TrimPlan| apply_with(UnrequestedCut::Planned(Box::new(unrequested)));
+
+        let (alone, saved) = apply_with(UnrequestedCut::Nothing);
+        assert!(alone.unwrap().abs_diff(saved) <= 256);
+        assert_eq!(apply_beside(TrimPlan::empty()), (alone, saved));
+
+        let part = planned(
+            CUT_START,
+            CUT_START + 0x10000,
+            Contents::Code,
+            true,
+            unused_feature(),
+        );
+        let saved_by_part = {
+            let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
+            let old_len = executable.len() as u64;
+            apply(&mut executable, &create_plan(vec![part])).unwrap();
+            old_len - executable.len() as u64
+        };
+        let (beside_part, saved_beside_part) = apply_beside(create_plan(vec![part]));
+        assert_eq!(saved_beside_part, saved);
+        assert!(saved_by_part > 0 && saved_by_part < saved);
+        assert!(beside_part.unwrap().abs_diff(saved - saved_by_part) <= 512);
+
+        assert_eq!(apply_beside(cut_and_fill_plan()), (Some(0), saved));
+    }
+
+    #[test]
+    fn uncountable_plan_still_cuts() {
+        let apply_with = |unrequested: UnrequestedCut| {
+            let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
+            let mut plan = cut_and_fill_plan();
+            plan.set_unrequested_cut(unrequested);
+            let summary = apply(&mut executable, &plan).unwrap();
+            (summary.requested_cut_bytes, executable)
+        };
+        let (_, expected) = apply_with(UnrequestedCut::Nothing);
+        assert_eq!(
+            apply_with(UnrequestedCut::Unknown),
+            (None, expected.clone())
+        );
+
+        let mut outside = cut_and_fill_plan();
+        outside.icu_packages.push(PlannedIcuPackage {
+            range: AddressRange {
+                start: u64::MAX - 0x100,
+                end: u64::MAX,
+            },
+            removed_items: Vec::new(),
+            tombstoned_items: Vec::new(),
+        });
+        assert_eq!(
+            apply_with(UnrequestedCut::Planned(Box::new(outside))),
+            (None, expected)
+        );
     }
 
     #[test]
@@ -935,8 +1077,14 @@ mod tests {
     fn every_cut_is_listed() {
         let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
         let plan = create_plan(vec![
-            planned(TEXT_ADDRESS, 0x48000, true, true, unused_feature()),
-            planned(0x49000, TEXT_END, true, true, named_feature()),
+            planned(
+                TEXT_ADDRESS,
+                0x48000,
+                Contents::Code,
+                true,
+                unused_feature(),
+            ),
+            planned(0x49000, TEXT_END, Contents::Code, true, named_feature()),
         ]);
         apply(&mut executable, &plan).unwrap();
         let records = read_records(&mut executable, TABLE_BYTES);
@@ -952,7 +1100,7 @@ mod tests {
     fn one_page_range_is_cut() {
         let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
         let old_len = executable.len() as u64;
-        let page = planned(0x30000, 0x31000, true, true, unused_feature());
+        let page = planned(0x30000, 0x31000, Contents::Code, true, unused_feature());
         let summary = apply(&mut executable, &create_plan(vec![page])).unwrap();
         assert_eq!(summary.cut_bytes, 0x1000);
         assert_eq!(summary.filled_bytes, 0);
@@ -973,7 +1121,7 @@ mod tests {
     fn range_without_whole_page_is_filled() {
         let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
         let old_len = executable.len();
-        let ragged = planned(0x30100, 0x31f00, true, true, unused_feature());
+        let ragged = planned(0x30100, 0x31f00, Contents::Code, true, unused_feature());
         let summary = apply(&mut executable, &create_plan(vec![ragged])).unwrap();
         assert_eq!(summary.cut_bytes, 0);
         assert_eq!(summary.filled_bytes, 0x1e00);
@@ -1010,8 +1158,8 @@ mod tests {
     fn aarch64_fills_whole_trap_words() {
         let mut executable = toy_elf(EM_AARCH64, TABLE_BYTES);
         let plan = create_plan(vec![
-            planned(0x21002, 0x21010, true, false, named_feature()),
-            planned(CUT_START, CUT_END, true, true, unused_feature()),
+            planned(0x21002, 0x21010, Contents::Code, false, named_feature()),
+            planned(CUT_START, CUT_END, Contents::Code, true, unused_feature()),
         ]);
         let summary = apply(&mut executable, &plan).unwrap();
         assert!(summary.file_bytes_saved.abs_diff(0x20000) <= 256);
@@ -1077,10 +1225,16 @@ mod tests {
 
     #[test]
     fn template_is_cut_again_to_what_one_cut_gives() {
-        let first_range = planned(CUT_START, CUT_END, true, true, unused_feature());
+        let first_range = planned(CUT_START, CUT_END, Contents::Code, true, unused_feature());
         let second_ranges = [
-            planned(0x4000, 0x5000, false, false, named_feature()),
-            planned(CUT_END, CUT_END + 0x3080, true, true, named_feature()),
+            planned(0x4000, 0x5000, Contents::Data, false, named_feature()),
+            planned(
+                CUT_END,
+                CUT_END + 0x3080,
+                Contents::Code,
+                true,
+                named_feature(),
+            ),
         ];
         let template_plan = TrimPlan {
             decision: Decision {
@@ -1163,9 +1317,9 @@ mod tests {
     #[test]
     fn adjacent_ranges_of_one_feature_merge() {
         let plan = create_plan(vec![
-            planned(0x4000, 0x4100, false, false, named_feature()),
-            planned(0x4100, 0x4200, false, false, named_feature()),
-            planned(0x4200, 0x4300, false, false, unused_feature()),
+            planned(0x4000, 0x4100, Contents::Data, false, named_feature()),
+            planned(0x4100, 0x4200, Contents::Data, false, named_feature()),
+            planned(0x4200, 0x4300, Contents::Data, false, unused_feature()),
         ]);
         let records = collect_removed_ranges(&plan, STATE_ADDRESS);
         assert_eq!(records.len(), 2);
@@ -1177,8 +1331,8 @@ mod tests {
     #[test]
     fn separate_ranges_of_one_feature_stay_separate() {
         let plan = create_plan(vec![
-            planned(0x4000, 0x4100, false, false, named_feature()),
-            planned(0x4101, 0x4200, false, false, named_feature()),
+            planned(0x4000, 0x4100, Contents::Data, false, named_feature()),
+            planned(0x4101, 0x4200, Contents::Data, false, named_feature()),
         ]);
         let records = collect_removed_ranges(&plan, STATE_ADDRESS);
         assert_eq!(records.len(), 2);
@@ -1191,7 +1345,7 @@ mod tests {
         let plan = create_plan(vec![planned(
             0x4000,
             0x4000 + limit + 1,
-            false,
+            Contents::Data,
             false,
             named_feature(),
         )]);
@@ -1207,7 +1361,7 @@ mod tests {
         let past_text = planned(
             TEXT_END - 0x1000,
             TEXT_END + 0x1000,
-            true,
+            Contents::Code,
             false,
             named_feature(),
         );
@@ -1230,7 +1384,7 @@ mod tests {
 
     #[test]
     fn malformed_ranges_are_malformed_table() {
-        let data = |start, end| planned(start, end, false, false, named_feature());
+        let data = |start, end| planned(start, end, Contents::Data, false, named_feature());
         let plans = [
             vec![data(0x4000, 0x5000), data(0x4800, 0x6000)],
             vec![data(0x4000, 0x4000)],
@@ -1254,7 +1408,7 @@ mod tests {
         let body = planned(
             BUILTINS_HEADER_END,
             builtins_end,
-            false,
+            Contents::Data,
             false,
             named_feature(),
         );
@@ -1269,7 +1423,7 @@ mod tests {
     }
 
     fn module_text(text: AddressRange) -> PlannedRange {
-        planned(text.start, text.end, false, false, named_feature())
+        planned(text.start, text.end, Contents::Data, false, named_feature())
     }
 
     fn read_module_texts(executable: &mut Vec<u8>) -> Vec<Vec<u8>> {
@@ -1388,7 +1542,7 @@ mod tests {
         let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
         let texts = toy_builtins().texts;
         let plan = create_plan(vec![
-            planned(0x6000, 0x6200, false, false, unused_feature()),
+            planned(0x6000, 0x6200, Contents::Data, false, unused_feature()),
             module_text(texts[2]),
             module_text(texts[0]),
         ]);
@@ -1413,7 +1567,13 @@ mod tests {
         let package = package_of(&[("a", 64), ("b", 64)], 32);
         let package_end = 0x8000 + package.len() as u64;
         put(&mut executable, 0x8000, &package);
-        let last_bytes = planned(package_end - 16, package_end, false, false, named_feature());
+        let last_bytes = planned(
+            package_end - 16,
+            package_end,
+            Contents::Data,
+            false,
+            named_feature(),
+        );
         let mut plan = create_plan(vec![last_bytes]);
         plan.icu_packages = vec![PlannedIcuPackage {
             range: range(0x8000, package_end),

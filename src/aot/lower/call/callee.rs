@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use bun_sema::atom::{Atom, known, written_name};
+use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{CommonJsVariable, Parent};
 use bun_sema::fold::Decision;
 use bun_sema::hir::{BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, MemberKey, NodeData};
@@ -15,7 +15,9 @@ use crate::load::test_runner_names::skip_to_written_use;
 use crate::lower::commonjs::BodyForm;
 use crate::lower::expression::is_link_in_brackets;
 use crate::lower::member::{self, KeyConversion, PropertyName};
-use crate::lower::quoted_text::{append_printed_name, append_printed_number, append_printed_text};
+use crate::lower::quoted_source::{
+    append_printed_name, append_printed_number, append_printed_string,
+};
 use crate::lower::{FileLowering, FunctionLowering};
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -170,8 +172,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let base = self.lower_member_base(access, object, exit);
             return Callee::without_key(self.emit_private_get(base, access), Some(base), name);
         }
+        let is_given_namespace = self.file.passes_namespace_to(access);
+        if is_given_namespace && self.file.is_awaited_import(object) {
+            return self.lower_ordinary_member_callee(access, exit, name);
+        }
         if let Some(function) = self.lower_namespace_member(access) {
-            let this = self.lower_namespace_receiver(object);
+            let this = match is_given_namespace {
+                true => self.lower_namespace_receiver(object),
+                false => self.builder.undefined(),
+            };
+            return Callee::without_key(function, Some(this), name);
+        }
+        if let Some((function, this)) = self.lower_member_behind_getters(access) {
             return Callee::without_key(function, Some(this), name);
         }
         if let Some(function) = self.lower_export_member(access) {
@@ -195,7 +207,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn lower_callee_of_answer(&mut self, access: ExprId, base: Option<ValueId>) -> ValueId {
         let (function, on_answer) = self.lower_member_of_answer_below(access, base);
-        self.callees_read_on_answers.insert(function, on_answer);
+        let (modules, file) = (self.file.inputs.modules, self.file.file);
+        let member = modules.answer_member(file, access);
+        let holder = member.and_then(|member| modules.holder_of_answer(file, member.holder));
+        if !holder.is_some_and(|(_, copy)| copy.wraps_unmarked_answer) {
+            self.callees_read_on_answers.insert(function, on_answer);
+        }
         function
     }
 
@@ -280,6 +297,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !matches!(hir[inner].kind, ExprKind::Ident(_)) {
             let name = match hir[inner].kind {
                 ExprKind::Await(_) => self.file.find_callee_name(inner),
+                ExprKind::Binary {
+                    op: BinOp::Comma,
+                    right,
+                    ..
+                } => match self.file.written_name_of_hoisted_import(right) {
+                    Some(written) => Some(self.file.intern_bytes(written)),
+                    None => None,
+                },
                 _ => None,
             };
             return Callee::without_key(self.lower_chain_base(callee, exit), None, name);
@@ -288,7 +313,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let Some(builtin) = find_locked_builtin(self.file, inner) {
             return Callee::without_key(self.emit_locked_builtin(builtin), None, name);
         }
-        self.set_position(hir[inner].pos);
+        // Where the engine parses the string itself, it reports a name that is called behind it.
+        self.set_position(match self.file.is_in_known_evaluation(inner) {
+            true => hir[inner].end,
+            false => hir[inner].pos,
+        });
         let (function, this) = self.lower_identifier_callee(inner);
         Callee::without_key(function, this, name)
     }
@@ -298,6 +327,9 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(super) fn find_callee_name(&mut self, callee: ExprId) -> Option<StringId> {
         let hir = self.hir;
         let inner = self.skip_type_syntax(callee);
+        if let Some(written) = self.written_name_of_hoisted_import(inner) {
+            return Some(self.intern_bytes(written));
+        }
         if let ExprKind::Ident(name) = hir[inner].kind
             && self.queries.atom_bytes(name).is_ascii()
         {
@@ -317,8 +349,8 @@ impl FileLowering<'_, '_, '_, '_> {
         match hir.member_key(inner) {
             Some((_, MemberKey::Name(name))) => Some(self.intern_atom(name)),
             Some((_, MemberKey::PrivateName(name))) => {
-                let text = written_name(self.queries.atom_bytes(name));
-                Some(self.intern_bytes(text))
+                let text = self.name_shown_at(inner, name);
+                Some(self.intern_bytes(&text))
             }
             Some((_, MemberKey::Computed(_))) | None => None,
         }
@@ -348,6 +380,13 @@ impl FileLowering<'_, '_, '_, '_> {
         const LONGEST_PATH: usize = 80;
         let hir = self.hir;
         let inner = self.skip_type_syntax(expression);
+        if let Some(written) = self.written_name_of_hoisted_import(inner) {
+            path.extend_from_slice(written);
+            return path.len() <= LONGEST_PATH;
+        }
+        if self.append_short_name_of_export(inner, path) {
+            return path.len() <= LONGEST_PATH;
+        }
         let wraps = match hir[inner].kind {
             ExprKind::Dot { chain, .. } | ExprKind::Index { chain, .. } => {
                 is_link_in_brackets(chain, has_parent_outside_chain)
@@ -379,13 +418,14 @@ impl FileLowering<'_, '_, '_, '_> {
                 if !self.append_written_path(obj, chain == Chain::No, path) {
                     return false;
                 }
+                let shown = self.name_shown_at(inner, name);
                 let name = self.queries.atom_bytes(name);
                 if hir.is_name_resolved_by_transpiler(inner, name) {
                     path.extend_from_slice(if chain == Chain::Start { b"?." } else { b"." });
-                    append_printed_name(written_name(name), path);
+                    append_printed_name(&shown, path);
                 } else {
                     path.extend_from_slice(if chain == Chain::Start { b"?.[" } else { b"[" });
-                    append_printed_text(name, path);
+                    append_printed_string(name, path);
                     path.push(b']');
                 }
             }
@@ -400,7 +440,7 @@ impl FileLowering<'_, '_, '_, '_> {
                         append_printed_number(hir.numbers[key as usize], path);
                     }
                     (_, MemberKey::Name(key)) => {
-                        append_printed_text(self.queries.atom_bytes(key), path);
+                        append_printed_string(self.queries.atom_bytes(key), path);
                     }
                     _ => return false,
                 }

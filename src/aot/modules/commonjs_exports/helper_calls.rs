@@ -4,7 +4,9 @@ use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
 use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Shape};
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{BindInput, DescribedPart, InnerModule, WrappedModules, WrittenDescriptor};
+use crate::modules::{
+    BindInput, DescribedPart, InnerModule, KnownMarker, WrappedModules, WrittenDescriptor,
+};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     Binding, BindingInitializer, Bound, CommonJsVariable, FnOwner, Parent, SymbolId,
@@ -12,7 +14,8 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    self, Chain, ExprId, ExprKind, FnKind, PropId, PropKey, PropKind, Span, StmtId, StmtKind,
+    self, Chain, ExprId, ExprKind, FnKind, MemberKey, PropId, PropKey, PropKind, Span, StmtId,
+    StmtKind,
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files};
@@ -34,7 +37,7 @@ struct CallReader<'a, 's> {
     inner: Option<&'a InnerModule>,
     statement: StmtId,
     names: &'a mut Vec<StoredName>,
-    marker: &'a mut Option<bool>,
+    marker: &'a mut Option<KnownMarker>,
 }
 
 impl SummaryWalk<'_, '_, '_> {
@@ -86,16 +89,33 @@ impl<'a> CallReader<'a, '_> {
                 _ => None,
             };
         }
-        let known = self.find_helper(callee)?;
+        let Some(known) = self.find_helper(callee) else {
+            return match self.may_be_star_of_library(callee) {
+                true => self.read_export_star(&arguments),
+                false => None,
+            };
+        };
         match known.shape.helper() {
             Helper::Export => self.read_export(known.shape, &arguments),
             Helper::ExportStar => self.read_export_star(&arguments),
             Helper::ReExport => self.read_re_export(&arguments),
             Helper::CreateBinding => self.read_create_binding(known, &arguments),
             Helper::MarkAsModule => self.read_mark_as_module(&arguments),
-            Helper::ClassPrivateFieldGet
+            Helper::ExportStarInLine
+            | Helper::ClassPrivateFieldGet
             | Helper::ClassPrivateFieldSet
             | Helper::ClassPrivateFieldIn
+            | Helper::AssertClassBrand
+            | Helper::CheckPrivateRedeclaration
+            | Helper::PrivateElementAdd
+            | Helper::PrivateGetterCall
+            | Helper::PrivateSetterCall
+            | Helper::PrivateAccessCheck
+            | Helper::ClassExtractFieldDescriptor
+            | Helper::ClassApplyDescriptorGet
+            | Helper::ClassApplyDescriptorSet
+            | Helper::PrivateWrapper
+            | Helper::ThrowTypeError
             | Helper::ExportSetter
             | Helper::ReturnValue
             | Helper::CommonJs
@@ -106,11 +126,23 @@ impl<'a> CallReader<'a, '_> {
             | Helper::ToPropertyKey
             | Helper::ToPrimitive
             | Helper::Typeof
+            | Helper::DefineNormalProperty
+            | Helper::PublicField
+            | Helper::PossibleConstructorReturn
+            | Helper::AssertThisInitialized
+            | Helper::CallSuper
+            | Helper::ClassCallCheck
+            | Helper::CreateSuper
+            | Helper::GetPrototypeOf
+            | Helper::IsNativeReflectConstruct
+            | Helper::HasOwn
+            | Helper::Assign
             | Helper::CopyProperties
             | Helper::ToCommonJs
             | Helper::ToEsModule
             | Helper::SetModuleDefault
             | Helper::ImportStar
+            | Helper::WildcardCache
             | Helper::ImportDefault => None,
         }
     }
@@ -164,7 +196,23 @@ impl<'a> CallReader<'a, '_> {
     }
 
     fn find_helper(&self, callee: ExprId) -> Option<&'a KnownFunction> {
-        self.helpers.certain_callee(self.files, self.file, callee)
+        let own = self.helpers.certain_callee(self.files, self.file, callee);
+        own.or_else(|| self.wrapped.helper_of_member(self.files, self.file, callee))
+    }
+
+    /// `tslib_1.__exportStar(require("./a"), exports)`: the scan of the file finds out whether it is.
+    fn may_be_star_of_library(&self, callee: ExprId) -> bool {
+        let hir = self.hir;
+        let Some((object, MemberKey::Name(_))) = hir.member_key(hir.skip_type_assertions(callee))
+        else {
+            return false;
+        };
+        let object = hir.skip_type_assertions(object);
+        matches!(hir[object].kind, ExprKind::Ident(_))
+            && matches!(self.bound.binding(object), Binding::Symbol(holder)
+                if self.bound.is_stable_binding(holder)
+                    && matches!(self.bound.binding_initializer(hir, holder), BindingInitializer::Expression(loaded)
+                        if self.find_site_of_require(loaded).is_some()))
     }
 
     fn is_exports_object(&self, expression: ExprId) -> bool {
@@ -232,7 +280,7 @@ impl<'a> CallReader<'a, '_> {
         Some(())
     }
 
-    fn add_getters_of_literal(&mut self, literal: ExprId) -> Option<()> {
+    fn add_getters_of_literal(&mut self, shape: Shape, literal: ExprId) -> Option<()> {
         let hir = self.hir;
         let ExprKind::Object(properties) = hir[hir.skip_type_assertions(literal)].kind else {
             return None;
@@ -240,7 +288,11 @@ impl<'a> CallReader<'a, '_> {
         self.names.reserve(properties.len());
         for id in properties.iter() {
             let property = hir[id];
-            if !matches!(property.kind, PropKind::Init | PropKind::Method) {
+            let is_getter = match shape {
+                Shape::ExportGettersOfLiteral => property.kind == PropKind::Getter,
+                _ => matches!(property.kind, PropKind::Init | PropKind::Method),
+            };
+            if !is_getter {
                 return None;
             }
             let name = self.find_name_of_property(id)?;
@@ -323,7 +375,7 @@ impl<'a> CallReader<'a, '_> {
             DescribedPart::Data {
                 value: Some(value), ..
             } if name == known::__esModule => {
-                *self.marker = self.is_true_constant(value).then_some(true);
+                *self.marker = self.is_true_constant(value).then_some(KnownMarker::Present);
                 Some(())
             }
             DescribedPart::Data {
@@ -364,9 +416,20 @@ impl<'a> CallReader<'a, '_> {
         if !self.is_exports_object(object) {
             return None;
         }
-        self.add_getters_of_literal(getters)?;
+        let first = self.names.len();
+        self.add_getters_of_literal(shape, getters)?;
+        if shape == Shape::ExportGettersIfMissing {
+            let (before, added) = self.names.split_at(first);
+            let may_exist = |added: &StoredName| {
+                let mut before = before.iter();
+                before.any(|stored| stored.name().is_none() || stored.name() == added.name())
+            };
+            if added.iter().any(may_exist) {
+                return None;
+            }
+        }
         if shape == Shape::ExportMarksModuleAndDefinesGetters {
-            *self.marker = Some(true);
+            *self.marker = Some(KnownMarker::Present);
         }
         Some(())
     }
@@ -421,7 +484,7 @@ impl<'a> CallReader<'a, '_> {
         if !self.is_exports_object(object) {
             return None;
         }
-        *self.marker = Some(true);
+        *self.marker = Some(KnownMarker::Present);
         Some(())
     }
 
@@ -486,7 +549,7 @@ impl<'a> CallReader<'a, '_> {
             return None;
         }
         let copy = hir[self.statement];
-        let mut literals: SmallVec<[(u32, ExprId); 2]> = SmallVec::new();
+        let mut literals: SmallVec<[(u32, Shape, ExprId); 2]> = SmallVec::new();
         for mention in (0..hir.exprs.len() as u32).map(ExprId) {
             if !bound.is_evaluated_ident(mention)
                 || bound.binding(mention) != copied
@@ -507,9 +570,10 @@ impl<'a> CallReader<'a, '_> {
             {
                 return None;
             }
-            match (self.find_helper(callee)?.shape.helper(), &arguments[..]) {
+            let shape = self.find_helper(callee)?.shape;
+            match (shape.helper(), &arguments[..]) {
                 (Helper::Export, &[_, literal]) if hir[user].end <= copy.start => {
-                    literals.push((hir[user].pos, literal));
+                    literals.push((hir[user].pos, shape, literal));
                 }
                 (Helper::ReExport, _) if hir[user].pos >= copy.loc.end => {}
                 _ => return None,
@@ -517,14 +581,14 @@ impl<'a> CallReader<'a, '_> {
         }
         literals.shared_sort_unstable_by_key(|entry| entry.0);
         let first = self.names.len();
-        for &(_, literal) in &literals {
-            self.add_getters_of_literal(literal)?;
+        for &(_, shape, literal) in &literals {
+            self.add_getters_of_literal(shape, literal)?;
         }
         let mut copies = self.names[first..].iter();
         if copies.any(|stored| stored.name() == Some(known::__esModule)) {
             return None;
         }
-        *self.marker = Some(true);
+        *self.marker = Some(KnownMarker::Present);
         Some(())
     }
 }

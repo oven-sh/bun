@@ -38,21 +38,6 @@ impl MutableString {
 
     // `Vec<u8>` drops automatically — no `Drop` impl needed.
 
-    /// Set `len = capacity` so callers
-    /// can index into the spare region (e.g. `read()` into `&mut list[n..]`).
-    ///
-    /// Callers must treat `list[old_len..]` as write-only until overwritten
-    /// (typically by `read()`).
-    #[inline]
-    pub fn expand_to_capacity(&mut self) {
-        // Zero only the spare region so the exposed tail is defined (avoids
-        // CWE-908 uninit-memory exposure if a caller reads before write).
-        let old = self.list.len();
-        self.list.resize(self.list.capacity(), 0);
-        debug_assert_eq!(self.list.len(), self.list.capacity());
-        let _ = old;
-    }
-
     pub fn owns(&self, items: &[u8]) -> bool {
         // Pointer-range check against the full allocation; done with addresses
         // rather than forming a `&[u8]` over `[len..cap)` (uninit) bytes.
@@ -64,20 +49,6 @@ impl MutableString {
     #[inline]
     pub fn grow_if_needed(&mut self, amount: usize) -> Result<(), AllocError> {
         self.list.try_reserve(amount).map_err(|_| AllocError)
-    }
-
-    pub(crate) fn writable_n_bytes_assume_capacity(&mut self, amount: usize) -> &mut [u8] {
-        // SAFETY: caller has reserved at least `amount` bytes of spare capacity
-        // (debug-asserted in the callee) and fully writes the returned slice
-        // before reading it.
-        unsafe { crate::vec::writable_slice_assume_capacity(&mut self.list, amount) }
-    }
-
-    /// Increases the length of the buffer by `amount` bytes, expanding the capacity if necessary.
-    /// Returns a pointer to the end of the list - `amount` bytes.
-    pub fn writable_n_bytes(&mut self, amount: usize) -> Result<&mut [u8], AllocError> {
-        self.grow_if_needed(amount)?;
-        Ok(self.writable_n_bytes_assume_capacity(amount))
     }
 
     pub fn write(&mut self, bytes: impl AsRef<[u8]>) -> Result<usize, AllocError> {
@@ -101,11 +72,6 @@ impl MutableString {
         MutableString { list: Vec::new() }
     }
 
-    #[inline]
-    pub fn ensure_unused_capacity(&mut self, amount: usize) -> Result<(), AllocError> {
-        self.grow_if_needed(amount)
-    }
-
     pub(crate) fn init_copy(str: impl AsRef<[u8]>) -> Result<MutableString, AllocError> {
         let str = str.as_ref();
         let mut mutable = MutableString::init(str.len())?;
@@ -127,7 +93,6 @@ impl MutableString {
         let mut iterator = strings::CodepointIterator::init(str);
         let mut cursor = strings::Cursor::default();
 
-        let mut has_needed_gap = false;
         let mut needs_gap;
         let mut start_i: usize = 0;
 
@@ -156,50 +121,42 @@ impl MutableString {
             return Ok(Box::<[u8]>::from(remapped));
         }
 
-        if needs_gap {
-            let mut mutable = MutableString::init_copy(if start_i == 0 {
-                // the first letter can be a non-identifier start
-                // https://github.com/oven-sh/bun/issues/2946
-                b"_".as_slice()
-            } else {
-                &str[0..start_i]
-            })?;
-            needs_gap = false;
+        let mut mutable = MutableString::init_copy(if start_i == 0 {
+            // the first letter can be a non-identifier start
+            // https://github.com/oven-sh/bun/issues/2946
+            b"_".as_slice()
+        } else {
+            &str[0..start_i]
+        })?;
+        needs_gap = false;
 
-            let items = &str[start_i..];
-            iterator = strings::CodepointIterator::init(items);
-            cursor = strings::Cursor::default();
+        let items = &str[start_i..];
+        iterator = strings::CodepointIterator::init(items);
+        cursor = strings::Cursor::default();
 
-            while iterator.next(&mut cursor) {
-                if js_lexer::is_identifier_continue(cursor.c as u32) {
-                    if needs_gap {
-                        mutable.append_char(b'_')?;
-                        needs_gap = false;
-                        has_needed_gap = true;
-                    }
-                    let i = cursor.i as usize;
-                    let w = cursor.width as usize;
-                    mutable.append(&items[i..i + w])?;
-                } else if !needs_gap {
-                    needs_gap = true;
-                    // skip the code point, replace it with a single _
+        while iterator.next(&mut cursor) {
+            if js_lexer::is_identifier_continue(cursor.c as u32) {
+                if needs_gap {
+                    mutable.append_char(b'_')?;
+                    needs_gap = false;
                 }
+                let i = cursor.i as usize;
+                let w = cursor.width as usize;
+                mutable.append(&items[i..i + w])?;
+            } else if !needs_gap {
+                needs_gap = true;
+                // skip the code point, replace it with a single _
             }
-
-            // If it ends with an emoji
-            if needs_gap {
-                mutable.append_char(b'_')?;
-                has_needed_gap = true;
-            }
-
-            let _ = has_needed_gap;
-
-            debug_assert!(js_lexer::is_identifier(&mutable.list));
-
-            return Ok(mutable.to_owned_slice());
         }
 
-        Ok(Box::<[u8]>::from(str))
+        // If it ends with an emoji
+        if needs_gap {
+            mutable.append_char(b'_')?;
+        }
+
+        debug_assert!(js_lexer::is_identifier(&mutable.list));
+
+        Ok(mutable.to_owned_slice())
     }
 
     pub fn len(&self) -> usize {
@@ -249,15 +206,6 @@ impl MutableString {
     #[inline]
     pub fn reset(&mut self) {
         self.list.clear();
-    }
-
-    #[inline]
-    pub fn reset_to(&mut self, index: usize) {
-        debug_assert!(index <= self.list.capacity());
-        // SAFETY: index <= capacity asserted; bytes in [len..index] may be
-        // uninitialized. Callers must have previously
-        // written those bytes (e.g. via writable_n_bytes).
-        unsafe { self.list.set_len(index) };
     }
 
     #[inline]

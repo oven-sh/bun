@@ -385,6 +385,40 @@ describe("bundler metafile", () => {
     expect(jsonImport!.with!.type).toBe("json");
   });
 
+  // Like esbuild: only a file that is in the build under two loaders gets the
+  // attribute in its name. A lone `with { type }` import keeps the plain name.
+  test("metafile names one file under two import attributes apart", async () => {
+    using dir = tempDir("metafile-two-import-attributes", {
+      "entry.js": `
+        import obj from "./data.json";
+        import text from "./data.json" with { type: "text" };
+        import readme from "./README.md" with { type: "text" };
+        console.log(obj, text, readme);
+      `,
+      "data.json": `{"key": "value"}`,
+      "README.md": `# hi`,
+    });
+
+    const result = await Bun.build({
+      entrypoints: [`${dir}/entry.js`],
+      metafile: true,
+    });
+    expect(result.success).toBe(true);
+
+    const { inputs, outputs } = result.metafile as Metafile;
+    const name = (key: string) => key.split(/[\\/]/).pop()!;
+    const names = ["README.md", "data.json", "data.json with { type: 'text' }", "entry.js"];
+    expect(Object.keys(inputs).map(name).sort()).toEqual(names);
+    expect(Object.keys(Object.values(outputs)[0].inputs).map(name).sort()).toEqual(names);
+
+    const entry = Object.entries(inputs).find(([key]) => name(key) === "entry.js")![1];
+    expect(entry.imports.map(imp => [name(imp.path), imp.with?.type, imp.path in inputs])).toEqual([
+      ["data.json", "json", true],
+      ["data.json with { type: 'text' }", "text", true],
+      ["README.md", "text", true],
+    ]);
+  });
+
   test("metafile tracks require-call imports", async () => {
     using dir = tempDir("metafile-require-test", {
       "entry.js": `const foo = require("./foo.js"); console.log(foo);`,
@@ -518,6 +552,36 @@ describe("bundler metafile", () => {
     const split = (name: string) =>
       inputs[input(name)].imports.filter(imp => imp.kind === "dynamic-import").map(imp => imp.entryPoint);
     expect({ a: split("a.js"), b: split("b.js") }).toEqual({ a: [input("lazy.js")], b: [input("lazy.js")] });
+  });
+
+  test("metafile lists a file that the server and an HTML page share once, with the imports of both", async () => {
+    using dir = tempDir("metafile-shared-with-page", {
+      "main.ts": `import page from "./page.html"; import { side } from "./shared"; console.log(page, side);`,
+      "page.html": `<script type="module" src="./app.ts"></script>`,
+      "app.ts": `import { side } from "./shared"; console.log(side);`,
+      "shared.ts": `export { side } from "lib";`,
+      "node_modules/lib/package.json": JSON.stringify({
+        name: "lib",
+        exports: { browser: "./browser.js", default: "./server.js" },
+      }),
+      "node_modules/lib/browser.js": `export const side = "browser";`,
+      "node_modules/lib/server.js": `export const side = "server";`,
+    });
+    const result = await Bun.build({
+      entrypoints: [`${dir}/main.ts`],
+      outdir: `${dir}/out`,
+      target: "bun",
+      metafile: "meta.json",
+    });
+    expect(result.success).toBe(true);
+    const json = await Bun.file(`${dir}/out/meta.json`).text();
+    const { inputs } = JSON.parse(json) as Metafile;
+    const keys = Object.keys(inputs);
+    const inputKeyCount = json.slice(0, json.indexOf('"outputs"')).match(/^    "[^"]+": \{$/gm)!.length;
+    expect(inputKeyCount).toBe(keys.length);
+    const shared = inputs[keys.find(path => path.endsWith("shared.ts"))!];
+    const libFiles = shared.imports.map(({ path }) => path.slice(path.lastIndexOf("/") + 1));
+    expect(libFiles.sort()).toEqual(["browser.js", "server.js"]);
   });
 
   test("metafile includes cssBundle for CSS outputs", async () => {
@@ -1416,6 +1480,20 @@ describe("bun build --metafile-md", () => {
 });
 
 describe("bun build --metafile", () => {
+  test.skipIf(isWindows)("is valid JSON when the name of a chunk has a backslash", async () => {
+    using dir = tempDir("metafile-backslash", { "a.js": `import("./lazy.js");`, "lazy.js": `console.log(1);` });
+    const { metafile } = await Bun.build({
+      entrypoints: [`${dir}/a.js`],
+      outdir: `${dir}/out`,
+      splitting: true,
+      metafile: true,
+      naming: { entry: "[name].js", chunk: "c\\[name].[ext]" },
+    });
+    const imported = Object.values(metafile!.outputs).flatMap(output => output.imports.map(it => it.path));
+    expect(imported).toEqual(["./c\\lazy.js"]);
+    expect(Object.values(metafile!.inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(imported);
+  });
+
   // Bun.spawn replaces a lone surrogate in a JS string with U+FFFD before it reaches argv,
   // so the raw bytes have to come from the shell. Windows argv is UTF-16 and cannot carry them.
   test.skipIf(isWindows)("escapes a lone surrogate and an invalid byte in an output path", async () => {

@@ -274,6 +274,7 @@ fn with_bound_build_without_bun_modules<R>(
         removable: Default::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     };
     let caches = ThreadCaches::default();
     let limits = LimitValues::for_host();
@@ -396,7 +397,7 @@ pub(super) fn unit_in(
     project: ProjectId,
     fragment: Fragment,
 ) -> LinkUnit {
-    LinkUnit::new(&key_context(projects, project), fragment)
+    LinkUnit::new(&key_context(projects, project), fragment, &forward)
 }
 
 pub(super) fn finish_unit(projects: &Projects<'_, '_>, fragment: FragmentBuilder) -> LinkUnit {

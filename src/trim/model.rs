@@ -1,6 +1,6 @@
 use core::ops::Range;
 
-use bun_exe_format::cut_model::Uncut;
+use bun_exe_format::cut_model::{Contents, Uncut};
 use bun_exe_format::image::{AddressRange, ExecutableFormat};
 use bun_options_types::trim::TrimRequest;
 use bun_removable_features::{Feature, FeatureSet, Removal, RuntimeRequirement, TrimFeature};
@@ -82,6 +82,9 @@ pub struct UsedFeatures {
     pub locales: UsedLocales,
     /// False: the build has compiled the code that every Worker of the program starts from, or the program starts none.
     pub starts_workers_from_unseen_code: bool,
+    /// The program's code names `Bun.build` and may ask it for more than a bundle: by `check`, `dts`, `compile`, `plugins` or a `target` that starts with "bun-". `Bun.serve` brings the bundler too, for its `app`, and only bundles with it.
+    pub names_bun_build: bool,
+    pub can_reach_test_runner: bool,
 }
 
 impl UsedFeatures {
@@ -94,6 +97,8 @@ impl UsedFeatures {
             }],
             locales: UsedLocales::Unknown(None),
             starts_workers_from_unseen_code: true,
+            names_bun_build: false,
+            can_reach_test_runner: true,
         }
     }
 
@@ -109,6 +114,8 @@ impl UsedFeatures {
             causes: Vec::new(),
             locales: UsedLocales::Unknown(None),
             starts_workers_from_unseen_code: true,
+            names_bun_build: features.contains(&Feature::Bundler),
+            can_reach_test_runner: features.contains(&Feature::Test),
         }
     }
 
@@ -288,7 +295,7 @@ pub(crate) enum WantedLocaleGroups {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PlannedRange {
     pub(crate) range: AddressRange,
-    pub(crate) is_code: bool,
+    pub(crate) contents: Contents,
     pub(crate) can_be_cut: bool,
     pub(crate) can_be_filled: bool,
     pub(crate) named_feature: Feature,
@@ -316,6 +323,16 @@ pub struct TrimPlan {
     pub(crate) refused_entry_points: Vec<RefusedEntryPoint>,
     pub(crate) icu_packages: Vec<PlannedIcuPackage>,
     pub(crate) keeps_table: bool,
+    pub(crate) unrequested: UnrequestedCut,
+}
+
+/// What the same executable loses if nobody asks to trim it. `apply` only counts its bytes.
+#[derive(Clone, Debug)]
+pub enum UnrequestedCut {
+    Nothing,
+    Planned(Box<TrimPlan>),
+    /// Without the request this executable can't be built, so there is nothing to compare with.
+    Unknown,
 }
 
 impl TrimPlan {
@@ -326,7 +343,12 @@ impl TrimPlan {
             refused_entry_points: Vec::new(),
             icu_packages: Vec::new(),
             keeps_table: false,
+            unrequested: UnrequestedCut::Nothing,
         }
+    }
+
+    pub fn set_unrequested_cut(&mut self, unrequested: UnrequestedCut) {
+        self.unrequested = unrequested;
     }
 
     pub fn decision(&self) -> &Decision {
@@ -352,6 +374,8 @@ pub struct TrimSummary {
     pub cut_bytes: u64,
     pub filled_bytes: u64,
     pub file_bytes_saved: u64,
+    /// How much smaller the request to trim made the file. `None` if its size without the request is unknown.
+    pub requested_cut_bytes: Option<u64>,
     pub uncut: Option<Uncut>,
     pub format: Option<ExecutableFormat>,
 }

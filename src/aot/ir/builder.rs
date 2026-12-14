@@ -1,12 +1,13 @@
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 use super::entry_parameters::EntryPosition;
 use super::finish::FinishScratch;
 use super::generated::{
-    BlockFrequency, BlockRole, EntryParameter, Function, Opcode, STANDS_IN_TAIL_POSITION,
-    TerminatorKind, ValueHead, visit_terminator_fields, visit_value_fields,
+    BlockFrequency, EntryParameter, Function, Opcode, STANDS_IN_TAIL_POSITION, TerminatorKind,
+    ValueHead, WRITTEN_POSITION_FOLLOWS, visit_terminator_fields, visit_value_fields,
 };
-use super::ids::{BlockId, Id, TypeId, ValueId, optional_id_to_word};
+use super::ids::{BlockId, Id, StringId, TypeId, ValueId, optional_id_to_word};
 use super::ssa::SsaState;
 
 pub(super) const MAX_SPARE_VALUES: usize = 1 << 16;
@@ -24,6 +25,14 @@ pub struct Place {
     pub(super) block: BlockId,
     pub(super) behind: u32,
     position: Option<u32>,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum HandlerRole {
+    Catch,
+    Cleanup,
+    IterationCleanup(ValueId),
+    DisposalCleanup(ValueId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -89,6 +98,47 @@ pub struct BuilderScratch {
     pub(super) listed_values: Vec<ValueId>,
     pub(super) ssa: SsaState,
     pub(super) finish: FinishScratch,
+    pub(super) targets_by_block: TargetsByBlock,
+}
+
+const MAX_TARGETS_GONE_THROUGH: usize = 8;
+
+#[derive(Default)]
+pub(super) struct TargetsByBlock {
+    terminators: Vec<(u32, u32)>,
+    places: Vec<(BlockId, u32)>,
+}
+
+impl TargetsByBlock {
+    fn add(&mut self, first_target: u32, targets: &[PendingTarget]) {
+        if targets.len() > MAX_TARGETS_GONE_THROUGH {
+            let first = self.places.len();
+            self.terminators.push((first_target, first as u32));
+            let blocks = targets.iter().map(|target| target.block);
+            self.places.extend(blocks.zip(first_target..));
+            self.places[first..].sort_numbers();
+        }
+    }
+
+    pub(super) fn find(&self, own: &Range<u32>, block: BlockId) -> Option<&[(BlockId, u32)]> {
+        if own.len() <= MAX_TARGETS_GONE_THROUGH {
+            return None;
+        }
+        let listed = self
+            .terminators
+            .binary_search_by_key(&own.start, |listed| listed.0);
+        let listed = listed.expect("a terminator with many targets is listed");
+        let places = &self.places[self.terminators[listed].1 as usize..][..own.len()];
+        let places = &places[places.partition_point(|place| place.0 < block)..];
+        Some(&places[..places.partition_point(|place| place.0 == block)])
+    }
+
+    pub(super) fn recycle(self) -> TargetsByBlock {
+        TargetsByBlock {
+            terminators: recycle_vector(self.terminators, MAX_SPARE_BLOCKS),
+            places: recycle_vector(self.places, MAX_SPARE_BLOCKS),
+        }
+    }
 }
 
 #[inline]
@@ -162,6 +212,12 @@ impl ListInArena {
 
     #[inline]
     pub(super) fn push<T: Copy>(&mut self, arena: &mut Vec<T>, item: T) {
+        if self.capacity == 0 {
+            self.start = arena.len() as u32;
+            (self.length, self.capacity) = (1, 2);
+            arena.extend_from_slice(&[item; 2]);
+            return;
+        }
         if self.length == self.capacity {
             self.move_to_end(arena, item);
         }
@@ -169,6 +225,7 @@ impl ListInArena {
         self.length += 1;
     }
 
+    #[cold]
     fn move_to_end<T: Copy>(&mut self, arena: &mut Vec<T>, filler: T) {
         let start = arena.len();
         for index in 0..self.len() {
@@ -230,6 +287,17 @@ impl PendingTerminator {
     }
 }
 
+pub(super) struct Covering {
+    pub(super) handler: Handler,
+    pub(super) edge: PendingTarget,
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct Landing {
+    pub(super) role: HandlerRole,
+    pub(super) visible_variable_count: u32,
+}
+
 pub(super) struct PendingBlock {
     pub(super) parameters: ListInArena,
     pub(super) variable_parameters: ListInArena,
@@ -239,12 +307,21 @@ pub(super) struct PendingBlock {
     pub(super) value_count: u32,
     pub(super) value_word_count: u32,
     pub(super) terminator: Option<PendingTerminator>,
-    pub(super) handler: Option<PendingTarget>,
-    pub(super) covering: Option<Handler>,
-    pub(super) role: BlockRole,
+    pub(super) covering: Option<Covering>,
+    pub(super) landing: Option<Landing>,
     pub(super) frequency: BlockFrequency,
-    pub(super) subject: Option<ValueId>,
-    pub(super) visible_variable_count: u32,
+}
+
+impl PendingBlock {
+    #[inline]
+    pub(super) fn handler(&self) -> Option<Handler> {
+        self.covering.as_ref().map(|covering| covering.handler)
+    }
+
+    #[inline]
+    pub(super) fn handler_edge(&self) -> Option<&PendingTarget> {
+        self.covering.as_ref().map(|covering| &covering.edge)
+    }
 }
 
 impl Default for PendingBlock {
@@ -258,12 +335,9 @@ impl Default for PendingBlock {
             value_count: 0,
             value_word_count: 0,
             terminator: None,
-            handler: None,
             covering: None,
-            role: BlockRole::Ordinary,
+            landing: None,
             frequency: BlockFrequency::Normal,
-            subject: None,
-            visible_variable_count: 0,
         }
     }
 }
@@ -277,12 +351,17 @@ pub struct FunctionBuilder {
     pub(super) listed_values: Vec<ValueId>,
     pub(super) current_block: BlockId,
     pub(super) position: Option<u32>,
+    construction_start: Option<u32>,
+    is_position_held: bool,
     stands_in_tail_position: bool,
     pub(super) ssa: SsaState,
     pub(super) finish_scratch: FinishScratch,
+    pub(super) targets_by_block: TargetsByBlock,
+    last_in_front_of_entry: u32,
 }
 
 impl FunctionBuilder {
+    #[inline(always)]
     pub fn new(function: Function, scratch: BuilderScratch) -> FunctionBuilder {
         debug_assert!(function.body.code.is_empty());
         let mut builder = FunctionBuilder {
@@ -294,9 +373,13 @@ impl FunctionBuilder {
             listed_values: scratch.listed_values,
             current_block: ENTRY_BLOCK,
             position: None,
+            construction_start: None,
+            is_position_held: false,
             stands_in_tail_position: false,
             ssa: scratch.ssa,
             finish_scratch: scratch.finish,
+            targets_by_block: scratch.targets_by_block,
+            last_in_front_of_entry: NO_VALUE,
         };
         let entry = builder.create_block(None);
         for index in 0..builder.function.entry_parameter_count() {
@@ -359,9 +442,8 @@ impl FunctionBuilder {
                 !self.ssa.is_sealed(handler.block),
                 "a sealed handler covers no new block"
             );
-            let pending = &mut self.blocks[block.index()];
-            pending.handler = Some(PendingTarget::new(handler.block));
-            pending.covering = Some(handler);
+            let edge = PendingTarget::new(handler.block);
+            self.blocks[block.index()].covering = Some(Covering { handler, edge });
             self.ssa.add_predecessor(handler.block, block);
         }
         block
@@ -371,19 +453,13 @@ impl FunctionBuilder {
         self.blocks[block.index()].frequency = frequency;
     }
 
-    pub fn create_handler(
-        &mut self,
-        role: BlockRole,
-        subject: Option<ValueId>,
-        outer: Option<Handler>,
-    ) -> Handler {
-        debug_assert!(role != BlockRole::Ordinary, "a handler block has a role");
+    pub fn create_handler(&mut self, role: HandlerRole, outer: Option<Handler>) -> Handler {
         let block = self.create_block(outer);
         let visible_variable_count = self.ssa.variable_count();
-        let pending = &mut self.blocks[block.index()];
-        pending.role = role;
-        pending.subject = subject;
-        pending.visible_variable_count = visible_variable_count;
+        self.blocks[block.index()].landing = Some(Landing {
+            role,
+            visible_variable_count,
+        });
         Handler {
             block,
             visible_variable_count,
@@ -393,7 +469,7 @@ impl FunctionBuilder {
 
     #[inline]
     pub fn handler_of(&self, block: BlockId) -> Option<Handler> {
-        self.blocks[block.index()].covering
+        self.blocks[block.index()].handler()
     }
 
     pub fn add_parameter(&mut self, block: BlockId, declared: Option<TypeId>) -> ValueId {
@@ -422,7 +498,7 @@ impl FunctionBuilder {
             "explicit parameters are added before the first edge"
         );
         debug_assert!(
-            self.blocks[block.index()].role == BlockRole::Ordinary,
+            self.blocks[block.index()].landing.is_none(),
             "a handler block has variable parameters only"
         );
     }
@@ -477,7 +553,29 @@ impl FunctionBuilder {
 
     #[inline]
     pub fn set_position(&mut self, position: Option<u32>) {
-        self.position = position;
+        if !self.is_position_held {
+            self.position = position;
+        }
+    }
+
+    #[inline]
+    pub fn hold_position(&mut self, is_held: bool) {
+        self.is_position_held = is_held;
+    }
+
+    /// The position of the emitted operation identifies its site, also while the position is held.
+    pub fn emit_at_site<R>(&mut self, position: u32, emit: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.position.replace(position);
+        let emitted = emit(self);
+        self.position = outer;
+        emitted
+    }
+
+    /// Where `new` stands, for the next operation, which is a construction. An uncaught error and a call site report there, as under `bun run`.
+    /// `Error.stack` reports at the operation's own position.
+    pub fn set_construction_start(&mut self, start: u32) {
+        let is_elsewhere = !self.is_position_held && self.position != Some(start);
+        self.construction_start = is_elsewhere.then_some(start);
     }
 
     #[inline]
@@ -503,16 +601,19 @@ impl FunctionBuilder {
             self.seal(block);
             self.switch_to(block);
         }
-        let mark = if self.stands_in_tail_position {
-            STANDS_IN_TAIL_POSITION
-        } else {
-            0
-        };
+        let mut marks = 0;
+        if self.stands_in_tail_position {
+            marks |= STANDS_IN_TAIL_POSITION;
+        }
+        let construction_start = self.construction_start.take();
+        if construction_start.is_some() {
+            marks |= WRITTEN_POSITION_FOLLOWS;
+        }
         let head = ValueHead {
-            opcode: opcode as u32 | mark,
+            opcode: opcode as u32 | marks,
             position: self.position,
         };
-        self.append_value(self.current_block, head, fields, false)
+        self.append_value(self.current_block, head, fields, construction_start, false)
     }
 
     pub fn place(&self) -> Place {
@@ -553,7 +654,11 @@ impl FunctionBuilder {
         let pending = &mut self.blocks[place.block.index()];
         pending.value_count += 1;
         pending.value_word_count += word_count;
-        let next = match place.behind {
+        let behind = match place.behind {
+            NO_VALUE if place.block == ENTRY_BLOCK => self.last_in_front_of_entry,
+            behind => behind,
+        };
+        let next = match behind {
             NO_VALUE => core::mem::replace(&mut pending.first_value, id),
             behind => core::mem::replace(&mut self.values[behind as usize].next, id),
         };
@@ -576,7 +681,7 @@ impl FunctionBuilder {
             opcode: opcode.to_wire(),
             position,
         };
-        self.append_value(block, head, fields, at_front)
+        self.append_value(block, head, fields, None, at_front)
     }
 
     #[inline]
@@ -585,15 +690,20 @@ impl FunctionBuilder {
         block: BlockId,
         head: ValueHead,
         fields: &[u32],
+        second_position: Option<u32>,
         at_front: bool,
     ) -> ValueId {
         let value = self.next_value_id();
         head.append_to(&mut PushedWords(&mut self.words));
         push_words(&mut self.words, fields);
-        let word_count = (ValueHead::WORDS + fields.len()) as u32;
+        push_words(&mut self.words, second_position.as_slice());
+        let word_count = (ValueHead::WORDS + fields.len() + second_position.iter().len()) as u32;
         let at = self.end_of_words() - word_count;
 
         let id = value.to_word();
+        if at_front && block == ENTRY_BLOCK && self.last_in_front_of_entry == NO_VALUE {
+            self.last_in_front_of_entry = id;
+        }
         let mut next = NO_VALUE;
         let pending = &mut self.blocks[block.index()];
         if pending.first_value == NO_VALUE {
@@ -622,9 +732,18 @@ impl FunctionBuilder {
             return None;
         }
         let head = self.words[pending.at as usize];
-        let opcode = Opcode::from_wire(head & !STANDS_IN_TAIL_POSITION);
+        let opcode =
+            Opcode::from_wire(head & !(STANDS_IN_TAIL_POSITION | WRITTEN_POSITION_FOLLOWS));
         debug_assert!(opcode.is_some(), "an operation begins with its opcode");
         opcode
+    }
+
+    pub fn constant_string(&self, value: ValueId) -> Option<StringId> {
+        if self.opcode_of(value) != Some(Opcode::String) {
+            return None;
+        }
+        let first_field = self.values[value.index()].at as usize + ValueHead::WORDS;
+        Some(StringId::from_word(self.words[first_field]))
     }
 
     pub fn terminate(&mut self, kind: TerminatorKind, fields: &[u32], edges: &[Edge<'_>]) {
@@ -648,6 +767,8 @@ impl FunctionBuilder {
             let target = self.create_target(edge);
             self.targets.push(target);
         }
+        let own = &self.targets[first_target as usize..];
+        self.targets_by_block.add(first_target, own);
         for edge in edges {
             self.ssa.add_predecessor(edge.block, block);
         }
@@ -671,7 +792,7 @@ impl FunctionBuilder {
             "a sealed block gets no new predecessor"
         );
         debug_assert!(
-            target.role == BlockRole::Ordinary,
+            target.landing.is_none(),
             "only handler edges reach a handler block"
         );
         debug_assert!(

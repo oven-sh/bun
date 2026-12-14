@@ -1,3 +1,7 @@
+#![feature(core_io_borrowed_buf)]
+
+use bun_core::vec::BorrowedBuf;
+pub use bun_simdutf_sys::simdutf::base64::Alphabet;
 use bun_simdutf_sys::simdutf::{self, SIMDUTFResult};
 
 // ASCII control codes used in the ignore set below.
@@ -21,7 +25,7 @@ static MIXED_DECODER: zig_base64::Base64DecoderWithIgnore = {
 };
 
 pub fn decode(destination: &mut [u8], source: &[u8]) -> SIMDUTFResult {
-    let result = simdutf::base64::decode(source, destination, false);
+    let result = simdutf::base64::decode(source, destination, Alphabet::Standard);
 
     if !result.is_successful() {
         // The input does not follow the WHATWG forgiving-base64 specification
@@ -59,16 +63,16 @@ pub const fn decode_lenient_len(source_len: usize) -> usize {
 /// bytes are skipped, and decoding stops at the first `'='`. Invalid input
 /// never fails — as much data as possible is decoded.
 ///
-/// Like Node.js, strictly valid input for the requested alphabet
-/// (`is_urlsafe`) is decoded with simdutf's fastest kernel; everything else is
+/// Like Node.js, strictly valid input for the requested
+/// `alphabet` is decoded with simdutf's fastest kernel; everything else is
 /// decoded with simdutf's `base64_default_or_url_accept_garbage` mode.
 ///
 /// Returns the number of bytes written to `destination`.
-pub fn decode_lenient(destination: &mut [u8], source: &[u8], is_urlsafe: bool) -> usize {
+pub fn decode_lenient(destination: &mut [u8], source: &[u8], alphabet: Alphabet) -> usize {
     // Fast path: the common case is strictly valid base64 for the requested
     // alphabet (possibly with whitespace and padding), which simdutf decodes
     // with its fastest kernel. This is the same first attempt Node.js makes.
-    let strict = simdutf::base64::decode(source, destination, is_urlsafe);
+    let strict = simdutf::base64::decode(source, destination, alphabet);
     if strict.is_successful() {
         return strict.count;
     }
@@ -119,19 +123,27 @@ pub fn decode_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
     Ok(dest)
 }
 
+/// https://infra.spec.whatwg.org/#forgiving-base64-decode, without [`decode`]'s lenient fallback.
+pub fn decode_forgiving_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
+    let mut dest = vec![0u8; decode_lenient_len(input.len())];
+    let result = simdutf::base64::decode(input, &mut dest, Alphabet::Standard);
+    if !result.is_successful() {
+        return Err(DecodeAllocError::DecodingFailed);
+    }
+    dest.truncate(result.count);
+    Ok(dest)
+}
+
 pub use bun_core::base64::encode;
 
 /// [`encode`] appended to `out` (reserving the room itself); returns the number of bytes appended.
 pub fn encode_append(out: &mut Vec<u8>, source: &[u8]) -> usize {
-    let len = simdutf::base64::encode_len(source.len(), false);
-    // SAFETY: `encode_raw` writes exactly `len` bytes into the `len` spare bytes reserved here.
-    unsafe {
-        bun_core::vec::fill_spare(out, len, |spare| {
-            let written = simdutf::base64::encode_raw(source, spare.as_mut_ptr(), false);
-            debug_assert_eq!(written, len);
-            (written, written)
-        })
-    }
+    let len = simdutf::base64::encode_len(source.len(), Alphabet::Standard);
+    out.reserve(len);
+    bun_core::vec::append_with(out, len, |spare| {
+        simdutf::base64::encode(source, spare, Alphabet::Standard)
+    });
+    len
 }
 
 pub fn encode_alloc(source: &[u8]) -> Vec<u8> {
@@ -141,7 +153,7 @@ pub fn encode_alloc(source: &[u8]) -> Vec<u8> {
 }
 
 fn simdutf_encode_len_url_safe(source_len: usize) -> usize {
-    simdutf::base64::encode_len(source_len, true)
+    simdutf::base64::encode_len(source_len, Alphabet::UrlSafe)
 }
 
 /// Encode with the following differences from regular `encode` function:
@@ -151,7 +163,9 @@ fn simdutf_encode_len_url_safe(source_len: usize) -> usize {
 ///
 /// See the documentation for simdutf's `binary_to_base64` function for more details (simdutf_impl.h).
 pub fn encode_url_safe(dest: &mut [u8], source: &[u8]) -> usize {
-    simdutf::base64::encode(source, dest, true)
+    let mut dest = BorrowedBuf::from(dest);
+    simdutf::base64::encode(source, dest.unfilled(), Alphabet::UrlSafe);
+    dest.len()
 }
 
 pub fn decode_len(source: &[u8]) -> usize {
@@ -213,6 +227,12 @@ pub mod vlq {
         #[inline]
         pub fn slice(&self) -> &[u8] {
             &self.bytes[0..self.len as usize]
+        }
+
+        /// [`Self::slice`] and zeros. A copy of a fixed length needs no call.
+        #[inline]
+        pub fn padded(&self) -> &[u8; VLQ_MAX_IN_BYTES] {
+            &self.bytes
         }
 
         pub const ZERO: VLQ = VLQ_LOOKUP_TABLE[0];
@@ -592,8 +612,7 @@ pub mod zig_base64 {
             let mut dest_idx: usize = 0;
             let mut leftover_idx: Option<usize> = None;
             for (src_idx, &c) in source.iter().enumerate() {
-                // SAFETY: `c: u8` so `c as usize` is in 0..=255, and `char_to_index` is `[u8; 256]`.
-                let d = unsafe { *self.char_to_index.get_unchecked(c as usize) };
+                let d = self.char_to_index[c as usize];
                 if d == Self::INVALID_CHAR {
                     if self.pad_char.is_none() || c != self.pad_char.unwrap() {
                         return Err(Error::InvalidCharacter);
@@ -605,11 +624,7 @@ pub mod zig_base64 {
                 acc_len += 6;
                 if acc_len >= 8 {
                     acc_len -= 8;
-                    debug_assert!(dest_idx < dest.len());
-                    // SAFETY: callers size `dest` via `calc_size_for_slice(source)` (see doc comment),
-                    // which yields exactly the number of output bytes this loop produces; `dest_idx`
-                    // therefore stays in-bounds for any input that reaches this branch.
-                    unsafe { *dest.get_unchecked_mut(dest_idx) = (acc >> acc_len) as u8 };
+                    dest[dest_idx] = (acc >> acc_len) as u8;
                     dest_idx += 1;
                 }
             }

@@ -4,8 +4,10 @@
 //! Functions keep their upstream names. Anything that depends on options the plugins don't set (`retainLines`,
 //! `compact`, `concise`, source maps, ..) is omitted.
 
-use super::babel::{CommentId, Model, Node, SpecifierKind, Which, attribute_key_span};
+use super::babel::{CommentId, ImportKind, Model, Node, SpecifierKind, Which, attribute_key_span};
+use crate::text::CommentKind;
 use bun_core::strings;
+use bun_lint::ast::import_phase_text;
 
 /// `_buf._last` after a string has been appended.
 const LAST_IS_TEXT: i32 = -1;
@@ -52,6 +54,26 @@ enum Join {
     List,
 }
 
+/// The character that is written before whatever comes next.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Queued {
+    Nothing,
+    Space,
+    Semicolon,
+    /// It belongs to a statement that's already an empty line.
+    HiddenSemicolon,
+}
+
+impl Queued {
+    fn char(self) -> Option<u8> {
+        match self {
+            Queued::Nothing => None,
+            Queued::Space => Some(b' '),
+            Queued::Semicolon | Queued::HiddenSemicolon => Some(b';'),
+        }
+    }
+}
+
 pub(super) struct Printer<'m, 'a> {
     model: &'m Model<'a>,
     /// `importAttributesKeyword`
@@ -62,9 +84,7 @@ pub(super) struct Printer<'m, 'a> {
     // `Buffer`
     out: Vec<u8>,
     last: i32,
-    queued: u8,
-    /// The queued `;` belongs to a statement that's already an empty line.
-    is_queued_hidden: bool,
+    queued: Queued,
     /// The end of the last empty line. Nothing before it is trimmed.
     protected_len: usize,
 
@@ -94,8 +114,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             end_of_line,
             out: Vec::with_capacity(1024),
             last: 0,
-            queued: 0,
-            is_queued_hidden: false,
+            queued: Queued::Nothing,
             protected_len: 0,
             current: None,
             indent: 0,
@@ -137,7 +156,7 @@ impl<'m, 'a> Printer<'m, 'a> {
 
         // `Buffer.get`
         let last = self.last;
-        if self.queued != b' ' {
+        if self.queued != Queued::Space {
             self.flush();
         }
         if last == i32::from(b'\n') {
@@ -154,12 +173,12 @@ impl<'m, 'a> Printer<'m, 'a> {
     // ───────────────────────────── buffer.js ─────────────────────────────
 
     fn flush(&mut self) {
-        if self.queued != 0 {
-            if !self.is_queued_hidden {
-                self.out.push(self.queued);
+        if let Some(char) = self.queued.char() {
+            if self.queued != Queued::HiddenSemicolon {
+                self.out.push(char);
             }
-            self.last = i32::from(self.queued);
-            (self.queued, self.is_queued_hidden) = (0, false);
+            self.last = i32::from(char);
+            self.queued = Queued::Nothing;
         }
     }
 
@@ -179,15 +198,14 @@ impl<'m, 'a> Printer<'m, 'a> {
     }
 
     fn get_last_char(&self, checks_queue: bool) -> i32 {
-        if checks_queue && self.queued != 0 {
-            i32::from(self.queued)
-        } else {
-            self.last
+        match self.queued.char() {
+            Some(char) if checks_queue => i32::from(char),
+            _ => self.last,
         }
     }
 
     fn get_newline_count(&self) -> i32 {
-        i32::from(self.queued == 0 && self.last == i32::from(b'\n'))
+        i32::from(self.queued == Queued::Nothing && self.last == i32::from(b'\n'))
     }
 
     fn has_content(&self) -> bool {
@@ -197,7 +215,7 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn get_current_column(&self) -> u32 {
         let line = strings::last_index_of_char(&self.out, b'\n')
             .map_or(&self.out[..], |at| &self.out[at + 1..]);
-        strings::wtf8_len_utf16(line) + u32::from(self.queued != 0)
+        strings::wtf8_len_utf16(line) + u32::from(self.queued != Queued::Nothing)
     }
 
     // ───────────────────────────── printer.js ─────────────────────────────
@@ -205,7 +223,7 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn semicolon(&mut self, is_forced: bool) {
         match is_forced {
             true => self.append_char(b';', false),
-            false => self.queue(b';'),
+            false => self.queue(Queued::Semicolon),
         }
         self.no_line_terminator = false;
     }
@@ -213,7 +231,7 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn space(&mut self) {
         let last = self.get_last_char(true);
         if last != 0 && last != i32::from(b' ') && last != i32::from(b'\n') {
-            self.queue(b' ');
+            self.queue(Queued::Space);
         }
     }
 
@@ -221,7 +239,7 @@ impl<'m, 'a> Printer<'m, 'a> {
         self.maybe_print_inner_comments();
         let last = self.get_last_char(false);
         if last == LAST_IS_WORD || (last == i32::from(b'/') && text.first() == Some(&b'/')) {
-            self.queue(b' ');
+            self.queue(Queued::Space);
         }
         self.append(text);
         self.last = LAST_IS_WORD;
@@ -248,8 +266,8 @@ impl<'m, 'a> Printer<'m, 'a> {
 
     /// `_newline`
     fn newline_char(&mut self) {
-        if self.queued == b' ' {
-            self.queued = 0;
+        if self.queued == Queued::Space {
+            self.queued = Queued::Nothing;
         }
         self.append_char(b'\n', true);
     }
@@ -266,9 +284,9 @@ impl<'m, 'a> Printer<'m, 'a> {
         self.buffer_append_char(char);
     }
 
-    fn queue(&mut self, char: u8) {
+    fn queue(&mut self, queued: Queued) {
         self.flush();
-        self.queued = char;
+        self.queued = queued;
         self.last = LAST_IS_TEXT;
     }
 
@@ -298,7 +316,8 @@ impl<'m, 'a> Printer<'m, 'a> {
         let parent = self.current.replace(node);
 
         self.print_comments(Which::Leading, node, 0);
-        let start = self.out.len() + usize::from(self.queued != 0 && !self.is_queued_hidden);
+        let start =
+            self.out.len() + usize::from(matches!(self.queued, Queued::Space | Queued::Semicolon));
         self.print_node(node);
         let kind = match node {
             Node::Interpreter => Some(PieceKind::Interpreter),
@@ -314,7 +333,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                     Node::Interpreter => {
                         start + self.model.span(node).map_or(0, |span| span.len() as usize)
                     }
-                    _ => self.out.len() + usize::from(self.queued == b';'),
+                    _ => self.out.len() + usize::from(self.queued.char() == Some(b';')),
                 } as u32,
             });
         }
@@ -324,7 +343,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                 .model
                 .list(self.model.comments_of(node, Which::Trailing));
             self.has_failed |= trailing.iter().any(|it| {
-                !self.model.comments[*it as usize].is_block
+                self.model.comments[*it as usize].kind == CommentKind::Line
                     || strings::contains_js_line_break(self.model.comment_value(*it))
             });
             self.no_line_terminator = true;
@@ -436,13 +455,14 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn print_comment(&mut self, id: CommentId, skip_new_lines: SkipNewLines) {
         let comment = self.model.comments[id as usize];
         let no_line_terminator = self.no_line_terminator;
-        let prints_new_lines =
-            comment.is_block && skip_new_lines != SkipNewLines::All && !no_line_terminator;
+        let prints_new_lines = comment.kind == CommentKind::Block
+            && skip_new_lines != SkipNewLines::All
+            && !no_line_terminator;
         if prints_new_lines && self.has_content() && skip_new_lines != SkipNewLines::Leading {
             self.newline(1);
         }
         match u8::try_from(self.get_last_char(true)) {
-            Ok(b'/') => self.queue(b' '),
+            Ok(b'/') => self.queue(Queued::Space),
             Ok(b'[' | b'{' | b'(') => {}
             _ => self.space(),
         }
@@ -452,7 +472,9 @@ impl<'m, 'a> Printer<'m, 'a> {
             self.current,
             Some(Node::Interpreter | Node::Directive(_) | Node::Import(_) | Node::Empty)
         );
-        let adjusted = match comment.is_block && strings::contains_js_line_break(source_text) {
+        let adjusted = match comment.kind == CommentKind::Block
+            && strings::contains_js_line_break(source_text)
+        {
             true => {
                 let mut indent_size = self.get_current_column();
                 if self.should_indent() > 0 {
@@ -468,7 +490,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                     indent_size,
                 ))
             }
-            false if !comment.is_block && no_line_terminator => {
+            false if comment.kind == CommentKind::Line && no_line_terminator => {
                 Some([b"/*", self.model.comment_value(id), b"*/"].concat())
             }
             false => None,
@@ -485,7 +507,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             end: self.out.len() as u32,
         });
 
-        if !comment.is_block && !no_line_terminator {
+        if comment.kind == CommentKind::Line && !no_line_terminator {
             self.newline_char();
         }
         if prints_new_lines && skip_new_lines != SkipNewLines::Trailing {
@@ -523,7 +545,8 @@ impl<'m, 'a> Printer<'m, 'a> {
                     0 if index > 0 => comment.start_line - last_line,
                     0 => {
                         if self.has_content()
-                            && (!comment.is_block || comment.start_line != comment.end_line)
+                            && (comment.kind == CommentKind::Line
+                                || comment.start_line != comment.end_line)
                         {
                             leading_comment_newline = 1;
                         }
@@ -638,7 +661,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             Node::NewLine => {
                 self.print(Node::NewLineLiteral, false, 0);
                 self.semicolon(false);
-                self.is_queued_hidden = true;
+                self.queued = Queued::HiddenSemicolon;
             }
             Node::NewLineLiteral => {
                 self.maybe_print_inner_comments();
@@ -671,8 +694,8 @@ impl<'m, 'a> Printer<'m, 'a> {
                 self.space();
                 self.print(Node::Local(index), false, 0);
             }
-            SpecifierKind::Named => {
-                if specifier.is_type {
+            SpecifierKind::Named(kind) => {
+                if kind == ImportKind::Type {
                     self.word(b"type");
                     self.space();
                 }
@@ -697,10 +720,13 @@ impl<'m, 'a> Printer<'m, 'a> {
         self.flush();
         let out = &mut self.out;
         out.extend_from_slice(b"import ");
-        if declaration.is_type {
+        if declaration.import_kind == ImportKind::Type {
             out.extend_from_slice(b"type ");
-        } else if declaration.import.is_deferred() && declaration.span.is_some() {
-            out.extend_from_slice(b"defer ");
+        } else if let Some(phase) = import_phase_text(declaration.import.phase())
+            && declaration.span.is_some()
+        {
+            out.extend_from_slice(phase.as_bytes());
+            out.push(b' ');
         }
         let specifiers = model.specifiers_of(&declaration);
         let mut is_in_braces = false;
@@ -712,11 +738,11 @@ impl<'m, 'a> Printer<'m, 'a> {
             match specifier.kind {
                 SpecifierKind::Default => {}
                 SpecifierKind::Namespace => out.extend_from_slice(b"* as "),
-                SpecifierKind::Named => {
+                SpecifierKind::Named(kind) => {
                     if !std::mem::replace(&mut is_in_braces, true) {
                         out.extend_from_slice(b"{ ");
                     }
-                    if specifier.is_type {
+                    if kind == ImportKind::Type {
                         out.extend_from_slice(b"type ");
                     }
                     let is_string = specifier.imported.is_string();
@@ -734,10 +760,10 @@ impl<'m, 'a> Printer<'m, 'a> {
         }
         if is_in_braces {
             out.extend_from_slice(b" }");
-        } else if declaration.is_type && specifiers.is_empty() {
+        } else if declaration.import_kind == ImportKind::Type && specifiers.is_empty() {
             out.extend_from_slice(b"{}");
         }
-        if !specifiers.is_empty() || declaration.is_type {
+        if !specifiers.is_empty() || declaration.import_kind == ImportKind::Type {
             out.extend_from_slice(b" from ");
         }
         out.extend_from_slice(model.file.slice(model.source_span(&declaration)));
@@ -784,13 +810,15 @@ impl<'m, 'a> Printer<'m, 'a> {
         let declaration = model.declarations[index as usize];
         self.word(b"import");
         self.space();
-        if declaration.is_type {
+        if declaration.import_kind == ImportKind::Type {
             self.no_indent_inner_comments_here();
             self.word(b"type");
             self.space();
-        } else if declaration.import.is_deferred() && declaration.span.is_some() {
+        } else if let Some(phase) = import_phase_text(declaration.import.phase())
+            && declaration.span.is_some()
+        {
             self.no_indent_inner_comments_here();
-            self.word(b"defer");
+            self.word(phase.as_bytes());
             self.space();
         }
 
@@ -798,7 +826,12 @@ impl<'m, 'a> Printer<'m, 'a> {
         let has_specifiers = !specifiers.is_empty();
         let special = specifiers
             .iter()
-            .take_while(|it| model.specifiers[**it as usize].kind != SpecifierKind::Named)
+            .take_while(|it| {
+                !matches!(
+                    model.specifiers[**it as usize].kind,
+                    SpecifierKind::Named(_)
+                )
+            })
             .count();
         for (at, &specifier) in specifiers[..special].iter().enumerate() {
             self.print(Node::Specifier(specifier), false, 0);
@@ -817,11 +850,11 @@ impl<'m, 'a> Printer<'m, 'a> {
             self.print_list(&nodes);
             self.space();
             self.token_char(b'}');
-        } else if declaration.is_type && !has_specifiers {
+        } else if declaration.import_kind == ImportKind::Type && !has_specifiers {
             self.token_char(b'{');
             self.token_char(b'}');
         }
-        if has_specifiers || declaration.is_type {
+        if has_specifiers || declaration.import_kind == ImportKind::Type {
             self.space();
             self.word(b"from");
             self.space();

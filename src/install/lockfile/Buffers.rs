@@ -1,15 +1,12 @@
 use core::mem::size_of;
 
-#[cfg(debug_assertions)]
-use bun_core::strings;
-
 use super::bun_lockb::StreamType;
 use super::{
     DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, PackageIDList, Stream,
     StringBuffer, Tree, tree,
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{Aligner, DependencyID, PackageID, PackageManager, dependency, invalid_package_id};
+use crate::{Aligner, DependencyID, PackageID, dependency, invalid_package_id};
 use bun_io::Write as _;
 
 #[derive(Default)]
@@ -209,22 +206,21 @@ pub(crate) fn save(
         // We store pointers in Version.Value, so we can't just write it directly
         let remaining = buffers.dependencies.as_slice();
 
-        #[cfg(debug_assertions)]
+        #[cfg(all(windows, debug_assertions))]
         {
-            use bun_install::dependency::version::Tag;
             for dep in remaining {
-                let path = match dep.version.tag {
-                    Tag::Folder => dep.version.folder(),
-                    Tag::Workspace => dep.version.workspace(),
-                    Tag::Symlink => dep.version.symlink(),
-                    Tag::Tarball => match &dep.version.tarball().uri {
-                        crate::dependency::URI::Local(local) => local,
-                        _ => continue,
-                    },
+                let path = match &dep.version.value {
+                    dependency::Value::Folder(path)
+                    | dependency::Value::Workspace(path)
+                    | dependency::Value::Symlink(path)
+                    | dependency::Value::Tarball(dependency::TarballInfo {
+                        uri: dependency::URI::Local(path),
+                        ..
+                    }) => path,
                     _ => continue,
                 };
                 let path = lockfile.str(path);
-                if strings::contains_char(path, b'\\') {
+                if bun_core::strings::contains_char(path, b'\\') {
                     panic!("windows separator in a path: {}", bstr::BStr::new(path));
                 }
             }
@@ -280,8 +276,8 @@ impl Buffers {
 
 pub(crate) fn load(
     stream: &mut Stream,
-    log: &mut bun_ast::Log,
-    pm_: Option<&PackageManager>,
+    log: &bun_ast::Log,
+    options: Option<&PackageManagerOptions>,
     packages_len: usize,
 ) -> crate::Result<Buffers> {
     let mut this = Buffers::default();
@@ -290,8 +286,8 @@ pub(crate) fn load(
     macro_rules! load_generic_field {
         ($field:ident, $name:literal, $elem:ty) => {{
             this.$field = read_array::<$elem>(stream)?;
-            if let Some(pm) = pm_ {
-                if pm.options.log_level.is_verbose() {
+            if let Some(options) = options {
+                if options.log_level.is_verbose() {
                     bun_core::pretty_errorln!("Loaded {} {}", this.$field.len(), $name);
                 }
             }
@@ -317,8 +313,8 @@ pub(crate) fn load(
     // -- dependencies --
     {
         external_dependency_list_ = read_array::<dependency::External>(stream)?;
-        if let Some(pm) = pm_ {
-            if pm.options.log_level.is_verbose() {
+        if let Some(options) = options {
+            if options.log_level.is_verbose() {
                 bun_core::pretty_errorln!(
                     "Loaded {} {}",
                     external_dependency_list_.len(),

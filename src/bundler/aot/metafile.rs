@@ -1,19 +1,23 @@
 //! The metafile of a build with `--aot`, in the format of `linker_context::metafile_builder`.
 //!
 //! Nothing is bundled, so there is one output, the executable. Its "bytes" are those of the compiled program in it, and the
-//! "bytesInOutput" of an input are those of the machine code of its functions.
+//! "bytesInOutput" of an input are those of the machine code of its functions, and of what the bundles of pages have of it.
 
 use std::io::Write;
 
 use bun_aot::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleImportKind, ModuleInput, ModuleList,
+    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
 };
-use bun_ast::ImportKind;
+use bun_ast::{ExportsKind, ImportKind, ImportRecord, ImportRecordFlags};
 use bun_core::fmt::format_json_string_utf8;
+use bun_sema::util::FxHashMap;
+use core::sync::atomic::Ordering;
 
 use crate::bundle_v2::write_metafile_output;
 use crate::linker_context::metafile_builder::generate_markdown;
-use crate::options::OutputKind;
+use crate::mal_prelude::*;
+use crate::options::{Loader, OutputKind};
+use crate::{Chunk, Index, LinkerContext};
 
 pub struct MetafileOutput<'a> {
     pub file_name: &'a [u8],
@@ -51,19 +55,10 @@ pub fn write_metafile(modules: &ModuleList, output: &MetafileOutput<'_>) -> Vec<
             input.code_byte_count
         );
     }
-    json.extend_from_slice(b"\n      },\n      \"imports\": [\n      ],\n      \"exports\": [");
-    for (index, name) in modules.exports.iter().enumerate() {
-        json.extend_from_slice(if index == 0 {
-            b"\n        "
-        } else {
-            b",\n        "
-        });
-        write_string(&mut json, name);
-    }
-    if !modules.exports.is_empty() {
-        json.extend_from_slice(b"\n      ");
-    }
-    json.push(b']');
+    json.extend_from_slice(b"\n      },\n      \"imports\": [\n      ],\n      \"exports\": ");
+    write_strings(&mut json, &modules.exports);
+    json.extend_from_slice(b",\n      \"inlinedStrings\": ");
+    write_strings(&mut json, &modules.inlined_strings);
     if let Some(entry_point) = modules.entry_point {
         json.extend_from_slice(b",\n      \"entryPoint\": ");
         write_string(&mut json, &modules.inputs[entry_point as usize].path);
@@ -131,7 +126,7 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
     json.extend_from_slice(b"\n        {\n          \"path\": ");
     write_string(json, path);
     json.extend_from_slice(b",\n          \"kind\": \"");
-    json.extend_from_slice(import_kind(import.kind).label());
+    json.extend_from_slice(import.kind.label());
     json.push(b'"');
     if !import.original.is_empty() && import.original != *path {
         json.extend_from_slice(b",\n          \"original\": ");
@@ -152,14 +147,155 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
     json.extend_from_slice(b"\n        }");
 }
 
-fn import_kind(kind: ModuleImportKind) -> ImportKind {
-    match kind {
-        ModuleImportKind::ImportStatement => ImportKind::Stmt,
-        ModuleImportKind::RequireCall => ImportKind::Require,
-        ModuleImportKind::DynamicImport => ImportKind::Dynamic,
-        ModuleImportKind::RequireResolve => ImportKind::RequireResolve,
-        ModuleImportKind::HtmlManifest => ImportKind::HtmlManifest,
+/// The files in a bundle of pages. An `ImportTarget::Input` of theirs is a place in the list.
+pub(super) fn list_inputs_of_pages(
+    linker: &LinkerContext<'_, '_>,
+    chunks: &[Chunk<'_>],
+    entry_point: Index,
+) -> Vec<ModuleInput> {
+    let graph = linker.parse_graph();
+    let sources = graph.input_files.items_source();
+    let loaders = graph.input_files.items_loader();
+    let import_records = graph.ast.items_import_records();
+    let exports_kinds = linker.graph.ast.items_exports_kind();
+
+    let mut files: Vec<(u32, u64)> = Vec::new();
+    let mut places: FxHashMap<u32, u32> = FxHashMap::default();
+    for chunk in chunks {
+        let in_chunk = &chunk.files_with_parts_in_chunk;
+        if in_chunk.keys().contains(&entry_point.get()) {
+            continue;
+        }
+        for (&file, byte_count) in in_chunk.keys().iter().zip(in_chunk.values()) {
+            if file == Index::RUNTIME.get() || sources[file as usize].path.pretty.is_empty() {
+                continue;
+            }
+            let place = *places.entry(file).or_insert_with(|| {
+                files.push((file, 0));
+                files.len() as u32 - 1
+            });
+            files[place as usize].1 += byte_count.load(Ordering::Relaxed) as u64;
+        }
     }
+
+    // With `--splitting`, an `import()` names the chunk of its file.
+    let entry_points = chunks
+        .iter()
+        .filter(|chunk| chunk.entry_point.is_entry_point());
+    let files_of_chunks: FxHashMap<&[u8], u32> = entry_points
+        .map(|chunk| (chunk.unique_key, chunk.entry_point.source_index()))
+        .collect();
+
+    let describe_import = |record: &ImportRecord<'_>| {
+        if record.kind == ImportKind::Internal {
+            return None;
+        }
+        let file = match record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK) {
+            true => files_of_chunks.get(record.path.text).copied(),
+            false => record
+                .source_index
+                .is_valid()
+                .then(|| record.source_index.get()),
+        };
+        let loader = file.map(|file| loaders[file as usize]);
+        Some(ModuleImport {
+            target: match file {
+                Some(file) => ImportTarget::Input(*places.get(&file)?),
+                None => ImportTarget::External(record.path.text.to_vec()),
+            },
+            kind: record.kind,
+            original: record.original_path.to_vec(),
+            data_type: match loader {
+                Some(Loader::Json) => Some(DataType::Json),
+                Some(Loader::Toml) => Some(DataType::Toml),
+                Some(Loader::Text) => Some(DataType::Text),
+                _ => None,
+            },
+        })
+    };
+    let described = files.iter().map(|&(file, code_byte_count)| {
+        let source = &sources[file as usize];
+        // The bundler gives up the bytes of a file that it copies.
+        let byte_count = match source.contents.len() {
+            0 => {
+                let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(source.path.text));
+                stat.map_or(0, |stat| stat.st_size as u64)
+            }
+            byte_count => byte_count as u64,
+        };
+        let records = import_records[file as usize].as_slice().iter();
+        ModuleInput {
+            path: source.path.pretty.to_vec(),
+            byte_count,
+            format: match loaders[file as usize] {
+                Loader::Js | Loader::Jsx | Loader::Ts | Loader::Tsx => {
+                    match exports_kinds[file as usize] {
+                        ExportsKind::Cjs | ExportsKind::EsmWithDynamicFallbackFromCjs => {
+                            Some(ModuleFormat::Cjs)
+                        }
+                        ExportsKind::Esm | ExportsKind::EsmWithDynamicFallback => {
+                            Some(ModuleFormat::Esm)
+                        }
+                        ExportsKind::None => None,
+                    }
+                }
+                Loader::Json => Some(ModuleFormat::Json),
+                Loader::Css => Some(ModuleFormat::Css),
+                _ => None,
+            },
+            imports: records.filter_map(describe_import).collect(),
+            code_byte_count,
+        }
+    });
+    described.collect()
+}
+
+/// `pages`: a list that `list_inputs_of_pages` has returned. A file of a page can be a file of the program too.
+pub(super) fn add_inputs_of_pages(modules: &mut ModuleList, pages: Vec<ModuleInput>) {
+    let inputs = &mut modules.inputs;
+    let listed = inputs.iter().map(|input| input.path.clone());
+    let mut places: FxHashMap<Vec<u8>, u32> = listed.zip(0..).collect();
+    let places: Vec<u32> = pages
+        .iter()
+        .map(|page| {
+            *places.entry(page.path.clone()).or_insert_with(|| {
+                inputs.push(ModuleInput {
+                    imports: Vec::new(),
+                    code_byte_count: 0,
+                    ..page.clone()
+                });
+                inputs.len() as u32 - 1
+            })
+        })
+        .collect();
+    for (page, &place) in pages.into_iter().zip(&places) {
+        let input = &mut inputs[place as usize];
+        input.code_byte_count += page.code_byte_count;
+        for mut import in page.imports {
+            if let ImportTarget::Input(target) = &mut import.target {
+                *target = places[*target as usize];
+            }
+            if !input.imports.contains(&import) {
+                input.imports.push(import);
+            }
+        }
+    }
+}
+
+fn write_strings(json: &mut Vec<u8>, strings: &[Vec<u8>]) {
+    json.push(b'[');
+    for (index, string) in strings.iter().enumerate() {
+        json.extend_from_slice(if index == 0 {
+            b"\n        "
+        } else {
+            b",\n        "
+        });
+        write_string(json, string);
+    }
+    if !strings.is_empty() {
+        json.extend_from_slice(b"\n      ");
+    }
+    json.push(b']');
 }
 
 fn write_string(json: &mut Vec<u8>, text: &[u8]) {
@@ -190,6 +326,7 @@ mod tests {
             inputs: vec![input("a.ts", Vec::new())],
             entry_point: Some(0),
             exports: Vec::new(),
+            inlined_strings: Vec::new(),
         };
         let output = MetafileOutput {
             file_name: b"a",
@@ -215,6 +352,7 @@ mod tests {
       "imports": [
       ],
       "exports": [],
+      "inlinedStrings": [],
       "entryPoint": "a.ts"
     }
   }
@@ -226,18 +364,73 @@ mod tests {
         );
     }
 
+    fn import_of(place: u32, kind: ImportKind) -> ModuleImport {
+        ModuleImport {
+            target: ImportTarget::Input(place),
+            kind,
+            original: Vec::new(),
+            data_type: None,
+        }
+    }
+
+    #[test]
+    fn files_of_pages() {
+        let page_of_program = vec![import_of(1, ImportKind::HtmlManifest)];
+        let mut modules = ModuleList {
+            inputs: vec![
+                input("main.ts", page_of_program.clone()),
+                input("page.html", Vec::new()),
+                input("shared.ts", vec![import_of(0, ImportKind::Stmt)]),
+            ],
+            ..ModuleList::default()
+        };
+        let pages = vec![
+            input("shared.ts", vec![import_of(1, ImportKind::Stmt)]),
+            input("deep.ts", Vec::new()),
+            input(
+                "page.html",
+                vec![import_of(0, ImportKind::Stmt), import_of(3, ImportKind::At)],
+            ),
+            input("style.css", Vec::new()),
+        ];
+        add_inputs_of_pages(&mut modules, pages);
+        let expected = [
+            ("main.ts", 64, page_of_program),
+            (
+                "page.html",
+                128,
+                vec![import_of(2, ImportKind::Stmt), import_of(4, ImportKind::At)],
+            ),
+            (
+                "shared.ts",
+                128,
+                vec![
+                    import_of(0, ImportKind::Stmt),
+                    import_of(3, ImportKind::Stmt),
+                ],
+            ),
+            ("deep.ts", 64, Vec::new()),
+            ("style.css", 64, Vec::new()),
+        ];
+        let expected = expected.map(|(path, code_byte_count, imports)| ModuleInput {
+            code_byte_count,
+            ..input(path, imports)
+        });
+        assert_eq!(modules.inputs, expected);
+    }
+
     #[test]
     fn members_of_an_import() {
         let imports = vec![
             ModuleImport {
                 target: ImportTarget::Input(1),
-                kind: ModuleImportKind::ImportStatement,
+                kind: ImportKind::Stmt,
                 original: b"./\"b\".json".to_vec(),
                 data_type: Some(DataType::Json),
             },
             ModuleImport {
                 target: ImportTarget::External(b"fs".to_vec()),
-                kind: ModuleImportKind::RequireCall,
+                kind: ImportKind::Require,
                 original: b"fs".to_vec(),
                 data_type: None,
             },
@@ -246,6 +439,7 @@ mod tests {
             inputs: vec![input("a.ts", imports), input("\"b\".json", Vec::new())],
             entry_point: Some(0),
             exports: vec![b"first".to_vec(), b"second".to_vec()],
+            inlined_strings: vec![b"one \"quoted\"".to_vec(), b"\xED\xA0\x80".to_vec()],
         };
         let output = MetafileOutput {
             file_name: b"a",
@@ -269,6 +463,12 @@ mod tests {
         ));
         assert!(contains(
             "\"exports\": [\n        \"first\",\n        \"second\"\n      ],"
+        ));
+        assert!(contains(
+            r#""inlinedStrings": [
+        "one \"quoted\"",
+        "\uD800"
+      ],"#
         ));
         assert!(generate_markdown(&json).is_ok());
     }

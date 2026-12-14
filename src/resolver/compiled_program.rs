@@ -1,13 +1,14 @@
+use bun_sort::SharedSort;
 use core::cell::RefCell;
 use core::cmp::Ordering;
 use std::sync::OnceLock;
 
+use bun_ast::ImportKind;
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
-use bun_paths::is_sep_native;
-use bun_paths::resolve_path::Platform;
+use bun_paths::{Path, SEP, is_sep};
 
 use crate::package_json::{Package, split_at_star};
-use crate::resolver::Resolver;
+use crate::resolver::{Resolver, WrittenIn, path_in_node_modules};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImageFile {
@@ -49,6 +50,13 @@ pub struct CompiledFurtherPackageName {
     pub hides_other_paths: bool,
 }
 
+/// The option of the tsconfig.json that an alias comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasKind {
+    Paths,
+    BaseUrl,
+}
+
 /// One target of a key of "paths" in a tsconfig.json, or its "baseUrl".
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CompiledPathAlias {
@@ -58,7 +66,58 @@ pub struct CompiledPathAlias {
     pub key: &'static [u8],
     /// A path relative to `folder`, with a `*` where the text that the key's `*` matched goes.
     pub target: &'static [u8],
-    pub is_base_url: bool,
+    pub kind: AliasKind,
+}
+
+/// Names that are decoded when one is first looked up.
+pub struct NamesReadLater<T: 'static> {
+    encoded: &'static [u8],
+    entry_point_count: usize,
+    read: fn(&'static [u8], usize) -> Box<[T]>,
+    names: OnceLock<Box<[T]>>,
+}
+
+impl<T> NamesReadLater<T> {
+    /// Without `encoded` bytes there are no names.
+    pub fn new(
+        encoded: &'static [u8],
+        entry_point_count: usize,
+        read: fn(&'static [u8], usize) -> Box<[T]>,
+    ) -> NamesReadLater<T> {
+        NamesReadLater {
+            encoded,
+            entry_point_count,
+            read,
+            names: OnceLock::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self.names.get() {
+            Some(names) => names.is_empty(),
+            None => self.encoded.is_empty(),
+        }
+    }
+}
+
+impl<T> From<Box<[T]>> for NamesReadLater<T> {
+    fn from(names: Box<[T]>) -> NamesReadLater<T> {
+        NamesReadLater {
+            names: OnceLock::from(names),
+            ..NamesReadLater::new(b"", 0, |_, _| Box::new([]))
+        }
+    }
+}
+
+impl<T> core::ops::Deref for NamesReadLater<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.names.get_or_init(|| match self.encoded {
+            b"" => Box::new([]),
+            encoded => (self.read)(encoded, self.entry_point_count),
+        })
+    }
 }
 
 /// `--aot-program-file`: the file stands where the executable would.
@@ -80,7 +139,7 @@ pub struct CompiledProgram {
     /// Indices into `entry_points`, ascending by `compare_source_paths`.
     source_path_order: Box<[u32]>,
     /// Ascending by `path`.
-    package_names: Box<[CompiledPackageName]>,
+    package_names: NamesReadLater<CompiledPackageName>,
     /// Those of one folder are in the order of its tsconfig.json.
     path_aliases: Box<[CompiledPathAlias]>,
     /// Of an executable that loads code from disk: the root directory of the build, relative to the working directory of the build.
@@ -91,8 +150,14 @@ pub struct CompiledProgram {
     root_on_build_machine: Option<&'static [u8]>,
     /// The paths below the root of the files given to `--asset` that their base names find too, each followed by a zero byte.
     assets_named_at_root: &'static [u8],
+    /// `encode_refused_data`, one record after the other.
+    refused_data: &'static [u8],
+    /// `encode_files_for_file_system_alone`
+    files_for_file_system_alone: &'static [u8],
+    /// `--loader` and `[loader]` of bunfig.toml: `bun_aot::module_keys::encode_loaders_given_to_build`.
+    loaders_given_to_build: &'static [u8],
     /// Ascending by path.
-    further_package_names: Box<[CompiledFurtherPackageName]>,
+    further_package_names: NamesReadLater<CompiledFurtherPackageName>,
     /// Built with `--aot-allow-code-from-disk`. Whether the program itself loads such code is the image's to say.
     pub allows_code_from_disk: bool,
     pub names_plugin: bool,
@@ -121,14 +186,6 @@ pub type TestOfNamesLeftOutside = fn(&[u8], &[u8]) -> bool;
 /// Calls the function with the public path of each compiled file whose path begins with the text, until it answers false. Any thread may ask.
 pub type ModuleListing = fn(&[u8], &mut dyn FnMut(&[u8]) -> bool);
 
-fn to_separators<const FROM: u8, const TO: u8>(path: &mut [u8]) {
-    for byte in path {
-        if *byte == FROM {
-            *byte = TO;
-        }
-    }
-}
-
 /// A `ModuleLookup`, or one among the entry points.
 type Lookup<'a> = &'a dyn Fn(&[u8]) -> Option<&'static [u8]>;
 
@@ -141,11 +198,18 @@ pub struct ExtensionSearch<'a> {
     pub rewritten_extensions: &'a dyn Fn(&[u8], &[u8]) -> &'static [&'static [u8]],
 }
 
+/// How code asks for a name: a package can lead `import` and `require` to different files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadKind {
+    Import,
+    Require,
+}
+
 #[derive(Copy, Clone)]
 pub struct HowNamed {
     /// The specifier was written as the name of a directory, like `./a/`.
     pub names_directory: bool,
-    pub is_require: bool,
+    pub load_kind: LoadKind,
 }
 
 /// What an executable answers for a bare specifier.
@@ -165,17 +229,14 @@ pub const ENDS_SEARCH: &[u8] = b"//";
 
 /// Behind a public path without its extension, or that of a folder: on the disk of the build `bun run` finds a file under it that was not compiled.
 pub const LEADS_OUTSIDE: &[u8] = b"//.";
+/// The same for the name written as that of a folder, `./tool/`.
+pub const LEADS_OUTSIDE_AS_FOLDER: &[u8] = b"///.";
 
 pub(crate) fn is_relative_specifier(specifier: &[u8]) -> bool {
     let after_dots = specifier
         .strip_prefix(b"..")
         .or_else(|| specifier.strip_prefix(b"."));
-    after_dots.is_some_and(|rest| rest.first().is_none_or(|&byte| is_sep_native(byte)))
-}
-
-/// Whether the path that `bun run` joins below `node_modules` ends in a separator: of those at the end of a specifier the join keeps the host's own.
-fn names_directory_below_node_modules(specifier: &[u8], host: Platform) -> bool {
-    specifier.last() == Some(&host.separator())
+    after_dots.is_some_and(|rest| rest.first().is_none_or(|&byte| is_sep(byte)))
 }
 
 /// The name of the package whose `exports` `bun run` reads for the specifier.
@@ -187,9 +248,7 @@ fn find_name_of_package_with_exports(specifier: &[u8]) -> Option<&[u8]> {
 }
 
 fn split_path(path: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let path = bun_paths::string_paths::without_nt_prefix::<u8>(path);
-    // `bun run` takes a backslash for a separator on every host.
-    path.split(|&byte| bun_paths::is_sep_any(byte))
+    bun_paths::without_nt_prefix(path).split(|&byte| is_sep(byte))
 }
 
 /// `..` removes the segment before it. Where there is none it stays.
@@ -356,22 +415,24 @@ pub fn directories_of_importer(
     source_dir: &[u8],
     base: &[u8],
 ) -> Vec<Vec<u8>> {
-    use bun_paths::resolve_path::{join_abs_string_buf_checked, platform};
     let segments = segments_below_public_root(public_root, levels_above_root, source_dir, b"");
     let segments = segments.unwrap_or_default();
     let join = |count: usize| {
-        let mut buffer = bun_paths::path_buffer_pool::get();
         let relative = segments[..count].join(&b"/"[..]);
-        let parts = [&relative[..]];
-        let joined = join_abs_string_buf_checked::<platform::Auto>(base, &mut buffer[..], &parts);
-        joined.map(<[u8]>::to_vec)
+        Path::resolve(&[base, &relative]).to_vec()
     };
-    (1..=segments.len()).rev().filter_map(join).collect()
+    let mut len = 0;
+    let fits = |segment: &&&[u8]| {
+        len += segment.len() + 1;
+        len < bun_paths::MAX_PATH_BYTES
+    };
+    let count = segments.iter().take_while(fits).count();
+    (1..=count).rev().map(join).collect()
 }
 
 /// The path without the extension of its last name: `find_file()` puts others in its place.
 fn start_of_every_spelling(path: &[u8]) -> &[u8] {
-    let is_end_of_start = |&byte: &u8| byte == b'.' || normalize_separator(byte) == b'/';
+    let is_end_of_start = |&byte: &u8| byte == b'.' || is_sep(byte);
     match path.iter().rposition(is_end_of_start) {
         Some(dot) if path[dot] == b'.' => &path[..dot],
         _ => path,
@@ -403,7 +464,7 @@ fn find_file(
     }
     let name_start = path
         .iter()
-        .rposition(|&byte| normalize_separator(byte) == b'/')
+        .rposition(|&byte| is_sep(byte))
         .map_or(0, |separator| separator + 1);
     let dot = name_start + bun_core::strings::last_index_of_char(&path[name_start..], b'.')?;
     let (stem, extension) = path.split_at(dot);
@@ -412,7 +473,7 @@ fn find_file(
 }
 
 #[inline]
-pub(crate) fn normalize_separator(byte: u8) -> u8 {
+fn normalize_separator(byte: u8) -> u8 {
     if cfg!(windows) && byte == b'\\' {
         b'/'
     } else {
@@ -433,7 +494,7 @@ pub fn compare_source_paths(a: &[u8], b: &[u8]) -> Ordering {
 
 fn is_in_directory(path: &[u8], directory: &[u8]) -> bool {
     path.len() > directory.len()
-        && normalize_separator(path[directory.len()]) == b'/'
+        && is_sep(path[directory.len()])
         && compare_source_paths(&path[..directory.len()], directory).is_eq()
 }
 
@@ -446,6 +507,153 @@ fn sorts_before_directory_contents(path: &[u8], directory: &[u8]) -> bool {
             .get(directory.len())
             .is_none_or(|&byte| normalize_separator(byte) < b'/'),
     }
+}
+
+/// Where the parser refused a file of data at the build, and a sentence that holds nothing of the file: what the parser says quotes the text. No byte of the file is in the executable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RefusedData<'a> {
+    /// What the engine's parser of JSON throws. Every other parser is Bun's, and throws a `BuildMessage`.
+    pub is_syntax_error: bool,
+    pub message: &'a [u8],
+    pub line: i32,
+    pub column: i32,
+    pub offset: u32,
+    pub length: u32,
+}
+
+pub fn encode_refused_data(path: &[u8], refused: &RefusedData<'_>) -> Vec<u8> {
+    let mut record = Vec::new();
+    for text in [path, refused.message] {
+        record.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        record.extend_from_slice(text);
+    }
+    record.extend_from_slice(&u32::from(refused.is_syntax_error).to_le_bytes());
+    record.extend_from_slice(&refused.line.to_le_bytes());
+    record.extend_from_slice(&refused.column.to_le_bytes());
+    record.extend_from_slice(&refused.offset.to_le_bytes());
+    record.extend_from_slice(&refused.length.to_le_bytes());
+    record
+}
+
+const FILE_FOR_FILE_SYSTEM_RECORD: usize = 4 * size_of::<u32>() + size_of::<i64>();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathKind {
+    File,
+    Folder,
+}
+
+/// A file that the build laid into the executable for `node:fs` to find, or a folder that only such files bring into sight.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PathForFileSystemAlone {
+    pub path_below_root: Vec<u8>,
+    /// When it was last changed on the disk of the build, in milliseconds. A folder is as new as the newest file in it that the executable holds.
+    pub modified_at: i64,
+    pub kind: PathKind,
+    /// Passed as `--asset`, so `Bun.embeddedFiles` lists it.
+    pub is_asset: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FoundForFileSystemAlone {
+    /// Its place among them, from 1.
+    pub number: u32,
+    pub modified_at: i64,
+    pub kind: PathKind,
+    pub is_asset: bool,
+}
+
+/// The folders that hold `path`, from its own upward, as long as their paths have `least_length` bytes.
+pub fn folders_up_to(path: &[u8], least_length: usize) -> impl Iterator<Item = &[u8]> {
+    fn folder_of<'p>(path: &&'p [u8]) -> Option<&'p [u8]> {
+        bun_core::strings::last_index_of_char(path, b'/').map(|end| &path[..end])
+    }
+    core::iter::successors(folder_of(&path), folder_of)
+        .take_while(move |folder| folder.len() >= least_length)
+}
+
+/// The number of paths, one record for each path (offset, length, is a folder, is an asset, modification time), then the paths.
+pub fn encode_files_for_file_system_alone(mut paths: Vec<PathForFileSystemAlone>) -> Vec<u8> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    paths.shared_sort();
+    paths.dedup_by(|later, earlier| later.path_below_root == earlier.path_below_root);
+    let mut records = (paths.len() as u32).to_le_bytes().to_vec();
+    let mut start = 0u32;
+    for path in &paths {
+        records.extend_from_slice(&start.to_le_bytes());
+        records.extend_from_slice(&(path.path_below_root.len() as u32).to_le_bytes());
+        records.extend_from_slice(&u32::from(path.kind == PathKind::Folder).to_le_bytes());
+        records.extend_from_slice(&u32::from(path.is_asset).to_le_bytes());
+        records.extend_from_slice(&path.modified_at.to_le_bytes());
+        start += path.path_below_root.len() as u32;
+    }
+    records.extend(paths.iter().flat_map(|path| &path.path_below_root));
+    records
+}
+
+fn find_for_file_system_alone(records: &[u8], path: &[u8]) -> Option<FoundForFileSystemAlone> {
+    let (count, records) = records.split_first_chunk::<4>()?;
+    let count = u32::from_le_bytes(*count) as usize;
+    let (records, paths) =
+        records.split_at_checked(count.checked_mul(FILE_FOR_FILE_SYSTEM_RECORD)?)?;
+    let read = |index: usize| -> Option<(&[u8], FoundForFileSystemAlone)> {
+        let record = records.get(index * FILE_FOR_FILE_SYSTEM_RECORD..)?;
+        let (start, record) = record.split_first_chunk::<4>()?;
+        let (length, record) = record.split_first_chunk::<4>()?;
+        let (is_folder, record) = record.split_first_chunk::<4>()?;
+        let (is_asset, record) = record.split_first_chunk::<4>()?;
+        let (modified_at, _) = record.split_first_chunk::<8>()?;
+        let start = u32::from_le_bytes(*start) as usize;
+        let listed = paths.get(start..start.checked_add(u32::from_le_bytes(*length) as usize)?)?;
+        let found = FoundForFileSystemAlone {
+            number: index as u32 + 1,
+            modified_at: i64::from_le_bytes(*modified_at),
+            kind: if u32::from_le_bytes(*is_folder) != 0 {
+                PathKind::Folder
+            } else {
+                PathKind::File
+            },
+            is_asset: u32::from_le_bytes(*is_asset) != 0,
+        };
+        Some((listed, found))
+    };
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (listed, found) = read(middle)?;
+        match listed.cmp(path) {
+            core::cmp::Ordering::Less => low = middle + 1,
+            core::cmp::Ordering::Greater => high = middle,
+            core::cmp::Ordering::Equal => return Some(found),
+        }
+    }
+    None
+}
+
+fn read_refused_data<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], RefusedData<'a>)> {
+    fn read_number(rest: &mut &[u8]) -> Option<u32> {
+        let (number, behind) = rest.split_first_chunk::<4>()?;
+        *rest = behind;
+        Some(u32::from_le_bytes(*number))
+    }
+    fn read_text<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let length = read_number(rest)? as usize;
+        let (text, behind) = rest.split_at_checked(length)?;
+        *rest = behind;
+        Some(text)
+    }
+    let (path, message) = (read_text(rest)?, read_text(rest)?);
+    let refused = RefusedData {
+        is_syntax_error: read_number(rest)? != 0,
+        message,
+        line: read_number(rest)? as i32,
+        column: read_number(rest)? as i32,
+        offset: read_number(rest)?,
+        length: read_number(rest)?,
+    };
+    Some((path, refused))
 }
 
 impl CompiledProgram {
@@ -468,13 +676,16 @@ impl CompiledProgram {
             entry_points,
             preserves_source_paths,
             source_path_order,
-            package_names: Box::new([]),
+            package_names: NamesReadLater::from(Box::default()),
             path_aliases: Box::new([]),
             root_below_working_directory: None,
             root_from_executable: None,
             root_on_build_machine: None,
             assets_named_at_root: b"",
-            further_package_names: Box::new([]),
+            refused_data: b"",
+            files_for_file_system_alone: b"",
+            loaders_given_to_build: b"",
+            further_package_names: NamesReadLater::from(Box::default()),
             allows_code_from_disk: false,
             names_plugin: false,
             root_folders_spelled: b"",
@@ -488,6 +699,7 @@ impl CompiledProgram {
         }
     }
 
+    #[cfg(test)]
     pub fn with_package_names(
         mut self,
         package_names: Box<[CompiledPackageName]>,
@@ -498,7 +710,15 @@ impl CompiledProgram {
             .flat_map(|name| [name.required, name.imported])
             .flatten();
         debug_assert!(indices.all(|index| (index as usize) < self.entry_points.len()));
-        self.package_names = package_names;
+        self.package_names = package_names.into();
+        self
+    }
+
+    pub fn with_package_names_read_later(
+        mut self,
+        names: NamesReadLater<CompiledPackageName>,
+    ) -> CompiledProgram {
+        self.package_names = names;
         self
     }
 
@@ -549,9 +769,14 @@ impl CompiledProgram {
         join_public_path(public_root, self.levels_above_root, source_dir, specifier)
     }
 
+    /// The key under which an asset is mounted. `path` leads to it from the root directory.
+    pub fn join_public_asset_path(&self, public_root: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+        self.join_public_path(public_root, public_root, path)
+    }
+
     pub fn with_further_package_names(
         mut self,
-        names: Box<[CompiledFurtherPackageName]>,
+        names: NamesReadLater<CompiledFurtherPackageName>,
     ) -> CompiledProgram {
         self.further_package_names = names;
         self
@@ -576,9 +801,64 @@ impl CompiledProgram {
         self
     }
 
-    pub fn asset_named_at_root(&self, base_name: &[u8]) -> Option<&'static [u8]> {
-        bun_core::strings::split(self.assets_named_at_root, b"\0")
-            .find(|path| !path.is_empty() && bun_paths::basename(path) == base_name)
+    pub fn with_refused_data(mut self, records: &'static [u8]) -> CompiledProgram {
+        self.refused_data = records;
+        self
+    }
+
+    pub fn with_files_for_file_system_alone(mut self, records: &'static [u8]) -> CompiledProgram {
+        self.files_for_file_system_alone = records;
+        self
+    }
+
+    /// What the build laid at `path_below_root` for `node:fs` to find, where nobody embedded it.
+    pub fn find_for_file_system_alone(
+        &self,
+        path_below_root: &[u8],
+    ) -> Option<FoundForFileSystemAlone> {
+        find_for_file_system_alone(self.files_for_file_system_alone, path_below_root)
+    }
+
+    pub fn with_loaders_given_to_build(mut self, loaders: &'static [u8]) -> CompiledProgram {
+        self.loaders_given_to_build = loaders;
+        self
+    }
+
+    pub fn loaders_given_to_build(&self) -> &'static [u8] {
+        self.loaders_given_to_build
+    }
+
+    /// `path`: that of the module that stands for the file.
+    pub fn find_refused_data(&self, path: &[u8]) -> Option<RefusedData<'static>> {
+        let mut rest = self.refused_data;
+        while !rest.is_empty() {
+            let (of, refused) = read_refused_data(&mut rest)?;
+            if of == path {
+                return Some(refused);
+            }
+        }
+        None
+    }
+
+    pub fn holds_refused_data_starting_with(&self, start: &[u8]) -> bool {
+        let mut rest = self.refused_data;
+        while !rest.is_empty() {
+            match read_refused_data(&mut rest) {
+                Some((of, _)) if of.starts_with(start) => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        false
+    }
+
+    pub fn assets_named_at_root(&self, base_name: &[u8]) -> impl Iterator<Item = &'static [u8]> {
+        self.paths_named_at_root()
+            .filter(move |path| bun_paths::basename(path) == base_name)
+    }
+
+    pub fn paths_named_at_root(&self) -> impl Iterator<Item = &'static [u8]> {
+        bun_core::strings::split(self.assets_named_at_root, b"\0").filter(|path| !path.is_empty())
     }
 
     /// Where the file that the executable knows as `path` lay on the machine that built it: what `require.resolve` answers, as with `bun build --compile`.
@@ -600,19 +880,14 @@ impl CompiledProgram {
         if !bun_paths::is_absolute(path) || is_bun_standalone_file_path(path) {
             return None;
         }
-        let below_root = [b"./", bun_paths::resolve_path::relative(root, path)].concat();
+        let below_root = [b"./", Path::relative(root, path).as_bytes()].concat();
         self.join_public_path(public_root, public_root, &below_root)
     }
 
     /// Where the root directory lies below the folder of this executable, wherever it is installed.
     pub fn root_beside_executable(&self, executable: &[u8]) -> Option<Vec<u8>> {
-        use bun_paths::resolve_path::{dirname, join_abs_string_buf_checked, platform};
         let root = self.root_from_executable?;
-        let mut buffer = bun_paths::path_buffer_pool::get();
-        let folder = dirname::<platform::Auto>(executable);
-        let joined =
-            join_abs_string_buf_checked::<platform::Auto>(folder, &mut buffer[..], &[root])?;
-        Some(joined.to_vec())
+        Some(Path::resolve(&[executable, b"..", root]).to_vec())
     }
 
     pub fn knows_root_on_disk(&self) -> bool {
@@ -621,15 +896,8 @@ impl CompiledProgram {
 
     /// The folder on disk that stands for the root directory of the build.
     pub fn root_on_disk(&self, working_directory: &[u8]) -> Option<Vec<u8>> {
-        use bun_paths::resolve_path::{join_abs_string_buf_checked, platform};
         let root = self.root_below_working_directory?;
-        let mut buffer = bun_paths::path_buffer_pool::get();
-        let joined = join_abs_string_buf_checked::<platform::Auto>(
-            working_directory,
-            &mut buffer[..],
-            &[root],
-        );
-        joined.map(<[u8]>::to_vec)
+        Some(Path::resolve(&[working_directory, root]).to_vec())
     }
 
     pub fn set_module_lookup(&self, lookup: ModuleLookup) {
@@ -721,18 +989,11 @@ impl CompiledProgram {
         let Some(listing) = self.module_listing.get() else {
             return;
         };
-        if cfg!(windows) {
-            to_separators::<b'/', b'\\'>(&mut start);
-        }
+        bun_paths::to_native_in_place(&mut start);
         listing(&start, &mut |path| {
             // A file that only an attribute asks for stands under its path, a question mark and the name of the form.
             let path = bun_core::strings::split(path, b"?").next().unwrap_or(path);
-            if cfg!(windows) {
-                let mut path = path.to_vec();
-                to_separators::<b'\\', b'/'>(&mut path);
-                return each(&path);
-            }
-            each(path)
+            each(&bun_paths::to_portable(path))
         });
     }
 
@@ -775,7 +1036,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         self.search_image(|lookup| {
@@ -784,7 +1045,7 @@ impl CompiledProgram {
                 public_root,
                 source_dir,
                 specifier,
-                is_require,
+                load_kind,
                 search,
             )
         })?
@@ -796,7 +1057,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         if self.preserves_source_paths {
@@ -805,9 +1066,58 @@ impl CompiledProgram {
         let path = self.join_public_path(public_root, source_dir, specifier)?;
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         self.find_file_or_directory(&path, how, search, lookup)
+    }
+
+    /// Whether `bun run` finds under `specifier` a file that the executable does not hold, where the executable would find another.
+    pub fn leads_outside(
+        &self,
+        public_root: &[u8],
+        source_dir: &[u8],
+        specifier: &[u8],
+        load_kind: LoadKind,
+    ) -> bool {
+        let how = HowNamed {
+            names_directory: Resolver::import_path_names_directory(specifier),
+            load_kind,
+        };
+        !self.preserves_source_paths
+            && (self.join_public_path(public_root, source_dir, specifier))
+                .is_some_and(|path| self.is_marked_as_leading_outside(&path, how))
+    }
+
+    fn is_marked_as_leading_outside(&self, path: &[u8], how: HowNamed) -> bool {
+        let mark = match how.names_directory {
+            true => LEADS_OUTSIDE_AS_FOLDER,
+            false => LEADS_OUTSIDE,
+        };
+        !self.package_names.is_empty() && self.is_hidden_name(&[path, mark].concat(), how.load_kind)
+    }
+
+    /// Removes `..` steps that the next name undoes: `../app/note.txt` is `note.txt` in the root directory `app`.
+    fn cancel_root_folders<'p>(&self, parts: &[&'p [u8]]) -> Vec<&'p [u8]> {
+        let folders = split_path(self.root_folders_spelled);
+        let folders: Vec<&[u8]> = folders.collect();
+        let mut above = count_levels_above_root(parts);
+        let mut rest = &parts[above..];
+        while above > 0
+            && let Some(at) = folders.len().checked_sub(above)
+            && rest.first() == Some(&folders[at])
+        {
+            above -= 1;
+            rest = &rest[1..];
+        }
+        [&parts[..above], rest].concat()
+    }
+
+    /// `join_public_path` of a path that `node:fs` is given.
+    pub fn join_public_file_path(&self, public_root: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+        let levels = self.levels_above_root;
+        let parts = join_below_public_root(public_root, levels, public_root, path)?;
+        let parts = self.cancel_root_folders(&parts);
+        Some(spell_public_path(public_root, levels, &parts))
     }
 
     /// The compiled module that `specifier` names by going up out of the root directory and coming back through its folders.
@@ -816,7 +1126,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         if self.root_folders_spelled.is_empty() {
@@ -833,7 +1143,7 @@ impl CompiledProgram {
         let path = [public_root, &parts[above * 2..].join(&b"/"[..])].concat();
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         self.search_image(|lookup| self.find_file_or_directory(&path, how, search, lookup))?
     }
@@ -844,10 +1154,9 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
-        use bun_paths::resolve_path::{join_abs_string_buf_checked, platform};
         let base = match is_relative_specifier(specifier) {
             true => source_dir,
             false => specifier,
@@ -855,22 +1164,17 @@ impl CompiledProgram {
         if !bun_paths::is_absolute(base) || is_bun_standalone_file_path(base) {
             return None;
         }
-        let mut buffer = bun_paths::path_buffer_pool::get();
-        let file = join_abs_string_buf_checked::<platform::Auto>(
-            source_dir,
-            &mut buffer[..],
-            &[specifier],
-        )?;
-        let path = self.public_path_of_source(public_root, file)?;
+        let file = Path::resolve(&[source_dir, specifier]);
+        let path = self.public_path_of_source(public_root, &file)?;
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         self.search_image(|lookup| self.find_file_or_directory(&path, how, search, lookup))?
     }
 
     /// `Some(None)`: the build wrote the name down, and loaded that way it leads to no entry point.
-    fn find_package_name(&self, path: &[u8], is_require: bool) -> Option<Option<&'static [u8]>> {
+    fn find_package_name(&self, path: &[u8], load_kind: LoadKind) -> Option<Option<&'static [u8]>> {
         let position = self
             .package_names
             .binary_search_by_key(&path, |name| name.path);
@@ -878,17 +1182,15 @@ impl CompiledProgram {
             let further = &self.further_package_names;
             let position = further.binary_search_by_key(&path, |name| name.path).ok()?;
             let name = &further[position];
-            return Some(if is_require {
-                name.required
-            } else {
-                name.imported
+            return Some(match load_kind {
+                LoadKind::Require => name.required,
+                LoadKind::Import => name.imported,
             });
         };
         let name = &self.package_names[position];
-        let entry_point = if is_require {
-            name.required
-        } else {
-            name.imported
+        let entry_point = match load_kind {
+            LoadKind::Require => name.required,
+            LoadKind::Import => name.imported,
         };
         Some(entry_point.map(|index| self.entry_points[index as usize].module_path))
     }
@@ -898,10 +1200,10 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
     ) -> Option<&'static [u8]> {
         let folder = self.join_public_path(public_root, source_dir, b".")?;
-        self.find_package_name(&[&folder[..], b"//", specifier].concat(), is_require)?
+        self.find_package_name(&[&folder[..], b"//", specifier].concat(), load_kind)?
     }
 
     /// The order of `bun run`: the file as spelled, with each extension, with a TypeScript extension in place of the written one, then the directory: the main file that its `package.json` names, then its index file. No extension is added to a name that was written as that of a directory, like `./a/`.
@@ -912,16 +1214,13 @@ impl CompiledProgram {
         search: &ExtensionSearch<'_>,
         lookup: Lookup<'_>,
     ) -> Option<&'static [u8]> {
-        let leads_outside = !how.names_directory
-            && !self.package_names.is_empty()
-            && self.is_hidden_name(&[path, LEADS_OUTSIDE].concat(), how.is_require);
-        if leads_outside {
+        if self.is_marked_as_leading_outside(path, how) {
             return None;
         }
         if let Some(file) = find_file(path, how.names_directory, search, lookup) {
             return Some(file);
         }
-        if let Some(listed) = self.find_package_name(&[path, b"/"].concat(), how.is_require) {
+        if let Some(listed) = self.find_package_name(&[path, b"/"].concat(), how.load_kind) {
             return listed;
         }
         // A program that runs in place has the paths of the host.
@@ -943,13 +1242,13 @@ impl CompiledProgram {
                 .is_ok_and(|position| further[position].hides_other_paths)
     }
 
-    fn is_hidden_name(&self, path: &[u8], is_require: bool) -> bool {
+    fn is_hidden_name(&self, path: &[u8], load_kind: LoadKind) -> bool {
         let position = self
             .package_names
             .binary_search_by_key(&path, |name| name.path);
-        position.is_ok_and(|position| match is_require {
-            true => self.package_names[position].is_hidden_from_require,
-            false => self.package_names[position].is_hidden_from_import,
+        position.is_ok_and(|position| match load_kind {
+            LoadKind::Require => self.package_names[position].is_hidden_from_require,
+            LoadKind::Import => self.package_names[position].is_hidden_from_import,
         })
     }
 
@@ -960,10 +1259,10 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
-        let source_dir = bun_paths::strings::without_trailing_slash(source_dir);
+        let source_dir = bun_paths::without_trailing_sep(source_dir);
         let applies = |alias: &&CompiledPathAlias| {
             compare_source_paths(source_dir, alias.folder).is_eq()
                 || is_in_directory(source_dir, alias.folder)
@@ -975,15 +1274,16 @@ impl CompiledProgram {
             return None;
         }
         let aliases = || self.path_aliases.iter().filter(|it| it.folder == folder);
-        let paths = || aliases().filter(|alias| !alias.is_base_url);
+        let paths = || aliases().filter(|alias| alias.kind == AliasKind::Paths);
         let find = |alias: &CompiledPathAlias, matched: &[u8]| {
+            let matched = bun_core::strings::replace_char(matched, b'\\', b'/');
             let target = match split_at_star(alias.target) {
-                Some((start, end)) => [start, matched, end].concat(),
+                Some((start, end)) => [start, &matched, end].concat(),
                 None => alias.target.to_vec(),
             };
             let how = HowNamed {
                 names_directory: Resolver::import_path_names_directory(&target),
-                is_require,
+                load_kind,
             };
             let path = self.join_public_path(public_root, folder, &target)?;
             self.find_file_or_directory(&path, how, search, lookup)
@@ -1013,7 +1313,7 @@ impl CompiledProgram {
                 return Some(found);
             }
         }
-        let mut base_url = aliases().filter(|alias| alias.is_base_url);
+        let mut base_url = aliases().filter(|alias| alias.kind == AliasKind::BaseUrl);
         base_url.find_map(|alias| find(alias, specifier))
     }
 
@@ -1023,7 +1323,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         let found = self.search_image(|lookup| {
@@ -1032,7 +1332,7 @@ impl CompiledProgram {
                 public_root,
                 source_dir,
                 specifier,
-                is_require,
+                load_kind,
                 search,
             )
         });
@@ -1045,7 +1345,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         use PackageLookup::{Found, Hidden, Unknown};
@@ -1061,15 +1361,20 @@ impl CompiledProgram {
             public_root,
             source_dir,
             specifier,
-            is_require,
+            load_kind,
             search,
         );
         if let Some(found) = alias {
             return Found(found);
         }
+        let kind = match load_kind {
+            LoadKind::Require => ImportKind::Require,
+            LoadKind::Import => ImportKind::Stmt,
+        };
+        let as_path: &[u8] = &path_in_node_modules(specifier, kind, WrittenIn::Code);
         let how = HowNamed {
-            names_directory: names_directory_below_node_modules(specifier, Platform::AUTO),
-            is_require,
+            names_directory: as_path.ends_with(&[SEP]),
+            load_kind,
         };
         let package = find_name_of_package_with_exports(specifier);
         let levels = self.levels_above_root;
@@ -1094,7 +1399,7 @@ impl CompiledProgram {
                 segments.push(b"node_modules");
                 let mut node_modules = spell_public_path(public_root, levels, &segments);
                 node_modules.push(b'/');
-                if self.is_hidden_name(&[&node_modules[..], specifier].concat(), is_require) {
+                if self.is_hidden_name(&[&node_modules[..], specifier].concat(), load_kind) {
                     return Hidden;
                 }
                 if let Some(package) = package
@@ -1103,10 +1408,8 @@ impl CompiledProgram {
                     // A key of `exports` is compared as it is written, and none is written down with a separator at its end.
                     let listed = match specifier.ends_with(b"/") {
                         true => None,
-                        false => self.find_package_name(
-                            &[&node_modules[..], specifier].concat(),
-                            is_require,
-                        ),
+                        false => self
+                            .find_package_name(&[&node_modules[..], specifier].concat(), load_kind),
                     };
                     return match listed {
                         Some(Some(found)) => Found(found),
@@ -1115,13 +1418,13 @@ impl CompiledProgram {
                         None => Hidden,
                     };
                 }
-                push_segments(&mut segments, split_path(specifier));
+                push_segments(&mut segments, split_path(as_path));
                 let path = spell_public_path(public_root, levels, &segments);
                 let folder = match how.names_directory {
-                    true => self.find_package_name(&[&path[..], b"/"].concat(), is_require),
+                    true => self.find_package_name(&[&path[..], b"/"].concat(), load_kind),
                     false => None,
                 };
-                if let Some(listed) = folder.or_else(|| self.find_package_name(&path, is_require)) {
+                if let Some(listed) = folder.or_else(|| self.find_package_name(&path, load_kind)) {
                     return listed.map_or(Unknown, Found);
                 }
                 if let Some(found) = self.find_file_or_directory(&path, how, search, lookup) {
@@ -1132,8 +1435,8 @@ impl CompiledProgram {
                     let mark = [&node_modules[..], package, ENDS_SEARCH].concat();
                     let is_name_of_package = matches!(&specifier[package.len()..], b"" | b"/");
                     match is_name_of_package && !self.allows_code_from_disk {
-                        true => self.is_hidden_name(&mark, is_require),
-                        false => self.find_package_name(&mark, is_require).is_some(),
+                        true => self.is_hidden_name(&mark, load_kind),
+                        false => self.find_package_name(&mark, load_kind).is_some(),
                     }
                 });
                 if ends_search {
@@ -1179,20 +1482,20 @@ impl CompiledProgram {
             let names_directory = Resolver::import_path_names_directory(specifier);
             let Some(path) = self.join_public_path(public_root, public_root, specifier) else {
                 // `..` has left nothing of the root in a path that began there. The build wrote down what it leads to.
-                let written: Vec<u8> = specifier.iter().copied().map(normalize_separator).collect();
-                return self.find_package_name(&written, false)?;
+                let written = bun_paths::to_portable(specifier);
+                return self.find_package_name(&written, LoadKind::Import)?;
             };
             if let Some(found) = self.entry_point_from_working_directory(public_root, specifier) {
                 return Some(found.module_path);
             }
-            match self.find_package_name(&path, false) {
+            match self.find_package_name(&path, LoadKind::Import) {
                 Some(listed) if !names_directory => listed,
                 _ => self.resolve_module_among(
                     &lookup,
                     public_root,
                     public_root,
                     specifier,
-                    false,
+                    LoadKind::Import,
                     search,
                 ),
             }
@@ -1204,8 +1507,14 @@ impl CompiledProgram {
                 return found;
             }
         }
-        let package =
-            self.resolve_package_among(&lookup, public_root, public_root, specifier, false, search);
+        let package = self.resolve_package_among(
+            &lookup,
+            public_root,
+            public_root,
+            specifier,
+            LoadKind::Import,
+            search,
+        );
         let module = match package {
             PackageLookup::Found(module) => Some(module),
             PackageLookup::Hidden => None,
@@ -1229,7 +1538,7 @@ impl CompiledProgram {
         let levels = self.levels_above_root;
         let segments = join_below_public_root(public_root, levels, public_root, specifier)?;
         let name = [b"./", &segments.join(&b"/"[..])[..]].concat();
-        self.entry_point_by_module_path(self.find_package_name(&name, false)??)
+        self.entry_point_by_module_path(self.find_package_name(&name, LoadKind::Import)??)
     }
 
     pub fn entry_point_by_source_path(&self, path: &[u8]) -> Option<&CompiledEntryPoint> {
@@ -1273,6 +1582,20 @@ mod tests {
     use bun_sema_standalone as _;
 
     use super::*;
+
+    #[test]
+    fn folders_above_a_path_up_to_a_folder() {
+        let list = |path: &'static [u8], top: &[u8]| -> Vec<&'static [u8]> {
+            folders_up_to(path, top.len()).collect()
+        };
+        assert_eq!(list(b"data/a.json", b"data"), [&b"data"[..]]);
+        assert_eq!(
+            list(b"data/x/y/a.json", b"data"),
+            [&b"data/x/y"[..], b"data/x", b"data"]
+        );
+        assert_eq!(list(b"a/b/c.json", b"a/b"), [&b"a/b"[..]]);
+        assert!(list(b"a.json", b"").is_empty());
+    }
 
     fn program(source_path_order: [u32; 3]) -> CompiledProgram {
         let entry_points: [(u32, &[u8]); 3] =
@@ -1383,7 +1706,7 @@ mod tests {
                 extra_extensions: &[],
                 rewritten_extensions: &rewrite,
             };
-            program.resolve_module(ROOT, source_dir, specifier, true, &search)
+            program.resolve_module(ROOT, source_dir, specifier, LoadKind::Require, &search)
         }
 
         fn program_with_lookup(preserves_source_paths: bool) -> CompiledProgram {
@@ -1437,7 +1760,13 @@ mod tests {
                 rewritten_extensions: &rewrite,
             };
             let find = |source_dir: &[u8], specifier: &[u8]| {
-                program.resolve_module_on_disk(ROOT, source_dir, specifier, false, &search)
+                program.resolve_module_on_disk(
+                    ROOT,
+                    source_dir,
+                    specifier,
+                    LoadKind::Import,
+                    &search,
+                )
             };
             assert_eq!(
                 find(b"/work/app/test/", b"../src/plugins.js"),
@@ -1586,8 +1915,12 @@ mod tests {
             ] {
                 assert_eq!(resolve(ROOT, directory), Some(MODULES[6]));
             }
-            assert_eq!(resolve(ROOT, b"./plugins\\"), Some(MODULES[6]));
-            assert_eq!(resolve(ROOT, b"./plugins\\first.js"), Some(MODULES[7]));
+            let on_windows = |module| cfg!(windows).then_some(module);
+            assert_eq!(resolve(ROOT, b"./plugins\\"), on_windows(MODULES[6]));
+            assert_eq!(
+                resolve(ROOT, b"./plugins\\first.js"),
+                on_windows(MODULES[7])
+            );
             assert_eq!(resolve(ROOT, b"./typed/"), None);
             assert_eq!(resolve(ROOT, b"./typed.js/"), Some(MODULES[3]));
             assert_eq!(resolve(b"/$bunfs/root/plugins/", b"."), Some(MODULES[6]));
@@ -1685,6 +2018,8 @@ mod tests {
             assert_eq!(directories(b"/$bunfs/root/lib/deep/"), nested);
             let above = [b"/shared".to_vec(), b"/".to_vec()];
             assert_eq!(directories(b"/$bunfs/_.._/_.._/shared/"), above);
+            let too_long = [ROOT, &b"a/".repeat(bun_paths::MAX_PATH_BYTES)].concat();
+            assert!(directories(&too_long).len() < bun_paths::MAX_PATH_BYTES / 2);
         }
 
         #[test]
@@ -1730,7 +2065,11 @@ mod tests {
                     folder,
                     key,
                     target,
-                    is_base_url,
+                    kind: if is_base_url {
+                        AliasKind::BaseUrl
+                    } else {
+                        AliasKind::Paths
+                    },
                 });
                 let program =
                     CompiledProgram::new(b"image", None, Box::new([]), Box::new([]), false)
@@ -1742,7 +2081,7 @@ mod tests {
                     extra_extensions: &[],
                     rewritten_extensions: &rewrite,
                 };
-                program.resolve_package(ROOT, source_dir, specifier, true, &search)
+                program.resolve_package(ROOT, source_dir, specifier, LoadKind::Require, &search)
             }
 
             #[test]
@@ -1884,7 +2223,7 @@ mod tests {
                 program: &CompiledProgram,
                 source_dir: &[u8],
                 specifier: &[u8],
-                is_require: bool,
+                load_kind: LoadKind,
             ) -> PackageLookup {
                 let extensions = [&b".js"[..], b".cjs"].map(Box::<[u8]>::from);
                 let search = ExtensionSearch {
@@ -1892,11 +2231,11 @@ mod tests {
                     extra_extensions: &[],
                     rewritten_extensions: &rewrite,
                 };
-                program.resolve_package(ROOT, source_dir, specifier, is_require, &search)
+                program.resolve_package(ROOT, source_dir, specifier, load_kind, &search)
             }
 
             fn require(source_dir: &[u8], specifier: &[u8]) -> PackageLookup {
-                find_in(&program(false), source_dir, specifier, true)
+                find_in(&program(false), source_dir, specifier, LoadKind::Require)
             }
 
             #[test]
@@ -1923,7 +2262,7 @@ mod tests {
                     &program,
                     b"/$bunfs/root/node_modules/orm/lib/",
                     b"driver",
-                    false,
+                    LoadKind::Import,
                 );
                 assert_eq!(imported, Unknown);
             }
@@ -1933,21 +2272,30 @@ mod tests {
                 let held: &[u8] = b"/$bunfs/root/held/deep/";
                 assert_eq!(require(held, b"driver"), Unknown);
                 assert_eq!(require(held, b"driver/"), Unknown);
-                let imported = find_in(&program(false), held, b"driver", false);
+                let imported = find_in(&program(false), held, b"driver", LoadKind::Import);
                 assert_eq!(imported, Found(FILES[1]));
                 assert_eq!(require(held, b"driver/lib/extra.js"), Unknown);
                 assert_eq!(require(held, b"both"), Found(FILES[4]));
                 assert_eq!(require(ROOT, b"driver"), Found(FILES[1]));
                 let open = program(false).with_code_from_disk(true);
-                assert_eq!(find_in(&open, held, b"driver", true), Unknown);
-                assert_eq!(find_in(&open, held, b"driver/lib/extra.js", true), Unknown);
+                assert_eq!(find_in(&open, held, b"driver", LoadKind::Require), Unknown);
+                assert_eq!(
+                    find_in(&open, held, b"driver/lib/extra.js", LoadKind::Require),
+                    Unknown
+                );
             }
 
             #[test]
             fn kind_of_load_chooses() {
                 let program = program(false);
-                assert_eq!(find_in(&program, ROOT, b"both", true), Found(FILES[4]));
-                assert_eq!(find_in(&program, ROOT, b"both", false), Found(FILES[3]));
+                assert_eq!(
+                    find_in(&program, ROOT, b"both", LoadKind::Require),
+                    Found(FILES[4])
+                );
+                assert_eq!(
+                    find_in(&program, ROOT, b"both", LoadKind::Import),
+                    Found(FILES[3])
+                );
             }
 
             #[test]
@@ -1968,20 +2316,29 @@ mod tests {
             #[test]
             fn folder_leads_to_the_main_file_that_was_written_down() {
                 let program = program(false);
-                let load = |specifier: &[u8], is_require| {
+                let load = |specifier: &[u8], load_kind| {
                     let extensions = [&b".js"[..]].map(Box::<[u8]>::from);
                     let search = ExtensionSearch {
                         extensions: &extensions,
                         extra_extensions: &[],
                         rewritten_extensions: &rewrite,
                     };
-                    program.resolve_module(ROOT, ROOT, specifier, is_require, &search)
+                    program.resolve_module(ROOT, ROOT, specifier, load_kind, &search)
                 };
-                assert_eq!(load(b"./node_modules/driver", true), Some(FILES[2]));
-                assert_eq!(load(b"./node_modules/driver/", true), Some(FILES[2]));
-                assert_eq!(load(b"./node_modules/driver", false), None);
-                assert_eq!(load(b"./node_modules/orm", true), None);
-                assert_eq!(load(b"./node_modules/orm/index", true), Some(FILES[8]));
+                assert_eq!(
+                    load(b"./node_modules/driver", LoadKind::Require),
+                    Some(FILES[2])
+                );
+                assert_eq!(
+                    load(b"./node_modules/driver/", LoadKind::Require),
+                    Some(FILES[2])
+                );
+                assert_eq!(load(b"./node_modules/driver", LoadKind::Import), None);
+                assert_eq!(load(b"./node_modules/orm", LoadKind::Require), None);
+                assert_eq!(
+                    load(b"./node_modules/orm/index", LoadKind::Require),
+                    Some(FILES[8])
+                );
                 let directory = [&b"driver"[..], &[bun_paths::SEP]].concat();
                 assert_eq!(require(ROOT, &directory), Found(FILES[2]));
                 assert_eq!(require(ROOT, b"driver"), Found(FILES[1]));
@@ -1993,7 +2350,7 @@ mod tests {
                 assert_eq!(require(b"/$bunfs/root/lib/deep/", b"orm/index.js"), Hidden);
                 assert_eq!(require(ROOT, b"driver/lib/absent.js"), Hidden);
                 assert_eq!(require(ROOT, b"orm/index"), Found(FILES[8]));
-                let imported = find_in(&program(false), ROOT, b"orm/index.js", false);
+                let imported = find_in(&program(false), ROOT, b"orm/index.js", LoadKind::Import);
                 assert_eq!(imported, Found(FILES[8]));
             }
 
@@ -2026,46 +2383,13 @@ mod tests {
             }
 
             #[test]
-            fn name_with_a_backslash_is_a_path() {
-                assert_eq!(require(ROOT, b"both\\common.cjs"), Found(FILES[4]));
-                assert_eq!(require(ROOT, b"@scope\\closed/lib/inner"), Found(FILES[7]));
-            }
-
-            #[test]
-            fn directory_is_named_where_the_join_keeps_the_separator() {
-                use bun_paths::resolve_path::{join_abs_string_buf, platform};
-                let mut buffer = [0u8; 256];
-                for specifier in [
-                    &b"driver/lib"[..],
-                    b"driver/lib/",
-                    b"driver/lib\\",
-                    b"driver/lib//",
-                    b"driver/lib/\\",
-                    b"driver/lib\\/",
-                    b"driver/lib/.",
-                    b"driver/lib/./",
-                    b"driver/",
-                    b"driver\\",
-                ] {
-                    let parts = [&b"node_modules"[..], specifier];
-                    let on_windows =
-                        join_abs_string_buf::<platform::Windows>(b"C:\\app", &mut buffer, &parts)
-                            .ends_with(b"\\");
-                    assert_eq!(
-                        names_directory_below_node_modules(specifier, Platform::Windows),
-                        on_windows,
-                        "{}",
-                        String::from_utf8_lossy(specifier)
-                    );
-                    #[cfg(not(windows))]
-                    assert_eq!(
-                        names_directory_below_node_modules(specifier, Platform::Posix),
-                        join_abs_string_buf::<platform::Loose>(b"/app", &mut buffer, &parts)
-                            .ends_with(b"/"),
-                        "{}",
-                        String::from_utf8_lossy(specifier)
-                    );
-                }
+            fn name_with_a_backslash_is_a_path_on_windows() {
+                let on_windows = |file| if cfg!(windows) { Found(file) } else { Unknown };
+                assert_eq!(require(ROOT, b"both\\common.cjs"), on_windows(FILES[4]));
+                assert_eq!(
+                    require(ROOT, b"@scope\\closed/lib/inner"),
+                    on_windows(FILES[7])
+                );
             }
 
             #[test]
@@ -2098,16 +2422,25 @@ mod tests {
                 program.set_module_lookup(find_file);
                 program.set_test_of_path_starts(|start| FILES[0].starts_with(start));
                 assert_eq!(
-                    find_in(&program, ROOT, b"closed/lib/inner.js", true),
+                    find_in(&program, ROOT, b"closed/lib/inner.js", LoadKind::Require),
                     Hidden
                 );
                 assert_eq!(
-                    find_in(&program, ROOT, b"closed/lib/inner.js", false),
+                    find_in(&program, ROOT, b"closed/lib/inner.js", LoadKind::Import),
                     Hidden
                 );
-                assert_eq!(find_in(&program, ROOT, b"open/absent.js", true), Hidden);
-                assert_eq!(find_in(&program, ROOT, b"open/absent.js", false), Unknown);
-                assert_eq!(find_in(&program, ROOT, b"other", true), Unknown);
+                assert_eq!(
+                    find_in(&program, ROOT, b"open/absent.js", LoadKind::Require),
+                    Hidden
+                );
+                assert_eq!(
+                    find_in(&program, ROOT, b"open/absent.js", LoadKind::Import),
+                    Unknown
+                );
+                assert_eq!(
+                    find_in(&program, ROOT, b"other", LoadKind::Require),
+                    Unknown
+                );
             }
 
             #[test]
@@ -2119,7 +2452,10 @@ mod tests {
                 assert_eq!(require(ROOT, b""), Unknown);
                 assert_eq!(require(b"/project/app/", b"driver"), Unknown);
                 assert_eq!(require(b"/$bunfs/shared/", b"driver"), Unknown);
-                assert_eq!(find_in(&program(true), ROOT, b"driver", true), Unknown);
+                assert_eq!(
+                    find_in(&program(true), ROOT, b"driver", LoadKind::Require),
+                    Unknown
+                );
             }
         }
 

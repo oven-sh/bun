@@ -1,10 +1,10 @@
 use bun_sema::atom::known;
-use bun_sema::hir::{ClassId, MemberId, PropKey};
+use bun_sema::hir::{ClassId, ClassSide, MemberId, PropKey};
 use smallvec::SmallVec;
 
 use super::{DecoratedKind, Decoration, DecorationGroup, StandardDecorationResult};
 use crate::builtins::id::BuiltinId;
-use crate::ir::{ClassSlot, PropertyKeyId, TypeTable, ValueId};
+use crate::ir::{BlockId, ClassSlot, PropertyKeyId, TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::class::{self, AccessorFunction, ClassEvaluation, ClassPlan, find_member_value};
 use crate::lower::layouts;
@@ -87,14 +87,64 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_builtin_call(BuiltinId::CompilerHelpersRunInitializers, &arguments);
     }
 
-    pub(in crate::lower) fn get_initializer_list(
+    pub(in crate::lower) fn drop_empty_initializer_lists(&mut self, class: ClassId) {
+        let lists = self.get_class_slot(class, ClassSlot::DecoratorState);
+        let helper = BuiltinId::CompilerHelpersKeepInitializerLists;
+        let kept = self.emit_builtin_call(helper, &[lists]);
+        self.set_class_slot(class, ClassSlot::DecoratorState, kept);
+    }
+
+    /// A list is undefined where it was empty when the class was made, and so are the lists where all were.
+    fn split_on_initializers(
         &mut self,
         class: ClassId,
         initializers: u32,
+        join: BlockId,
+        unchanged: &[ValueId],
     ) -> ValueId {
-        let state = self.get_class_slot(class, ClassSlot::DecoratorState);
+        let lists = self.get_class_slot(class, ClassSlot::DecoratorState);
+        let split = self.split_on_type(lists, TypeTable::UNDEFINED);
+        self.builder.switch_to(split.taken);
+        self.jump_with(join, unchanged);
+        self.builder.switch_to(split.not_taken);
         let index = self.builder.integer(i64::from(initializers));
-        self.builder.elem_get(state, index)
+        let list = self.builder.elem_get(split.not_taken_value, index);
+        let split = self.split_on_type(list, TypeTable::UNDEFINED);
+        self.builder.switch_to(split.taken);
+        self.jump_with(join, unchanged);
+        self.builder.switch_to(split.not_taken);
+        split.not_taken_value
+    }
+
+    pub(in crate::lower) fn emit_listed_initializer_run(
+        &mut self,
+        class: ClassId,
+        initializers: u32,
+        receiver: ValueId,
+    ) {
+        let join = self.create_block();
+        let list = self.split_on_initializers(class, initializers, join, &[]);
+        self.emit_initializer_run(list, receiver);
+        self.jump_with(join, &[]);
+        self.continue_in(join);
+    }
+
+    pub(in crate::lower) fn emit_listed_value_initializer_run(
+        &mut self,
+        class: ClassId,
+        initializers: u32,
+        receiver: ValueId,
+        value: ValueId,
+    ) -> ValueId {
+        let join = self.create_block();
+        let result = self.builder.add_parameter(join, None);
+        let list = self.split_on_initializers(class, initializers, join, &[value]);
+        let arguments = [list, receiver, value];
+        let helper = BuiltinId::CompilerHelpersRunValueInitializers;
+        let initialized = self.emit_builtin_call(helper, &arguments);
+        self.jump_with(join, &[initialized]);
+        self.continue_in(join);
+        result
     }
 
     fn emit_empty_list(&mut self) -> ValueId {
@@ -127,7 +177,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let kind = self.file.intern_bytes(kind);
         let kind = self.builder.string(kind);
-        let is_static = self.builder.boolean(decoration.is_static);
+        let is_static = self.builder.boolean(decoration.side == ClassSide::Static);
         let is_private = self.builder.boolean(decoration.is_private);
         let arguments = [kind, name, is_static, is_private];
         let element = self.emit_builtin_call(BuiltinId::CompilerHelpersCreateElement, &arguments);
@@ -137,7 +187,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         match (decoration.kind, private_key) {
             (DecoratedKind::Method | DecoratedKind::Getter | DecoratedKind::Setter, None) => {
                 let initializers = find_method_initializers(plan, context, decoration);
-                let holder = self.emit_holder(class_object, decoration.is_static);
+                let holder = self.emit_holder(class_object, decoration.side);
                 let arguments = [decorators, holder, element, metadata, initializers];
                 self.emit_builtin_call(BuiltinId::CompilerHelpersApplyMethodDecorators, &arguments);
             }
@@ -165,7 +215,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             (DecoratedKind::Accessor, None) => {
                 let [value, extra] = find_value_initializers(context, decoration);
-                let holder = self.emit_holder(class_object, decoration.is_static);
+                let holder = self.emit_holder(class_object, decoration.side);
                 let arguments = [decorators, holder, element, metadata, value, extra];
                 let helper = BuiltinId::CompilerHelpersApplyAccessorDecorators;
                 self.emit_builtin_call(helper, &arguments);
@@ -187,7 +237,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         member: MemberId,
     ) -> (ValueId, Option<PropertyKeyId>) {
         let name = match self.file.hir.runtime_member_key(member) {
-            PropKey::Private(name) => {
+            PropKey::Private(_) => {
+                let name = self.file.bound.private_name_of_member(member);
+                let name = name.expect("the binder records the name of a private member");
                 let key = layouts::private_key(self.file, evaluation.layout, name);
                 let text = self
                     .file
@@ -207,8 +259,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         (self.emit_name_value(name), None)
     }
 
-    pub(super) fn emit_holder(&mut self, class_object: ValueId, is_static: bool) -> ValueId {
-        if is_static {
+    pub(super) fn emit_holder(&mut self, class_object: ValueId, side: ClassSide) -> ValueId {
+        if side == ClassSide::Static {
             return class_object;
         }
         let prototype = self.file.name_key(known::prototype);
@@ -234,7 +286,7 @@ fn find_method_initializers(
     context: &DecorationContext<'_>,
     decoration: Decoration,
 ) -> ValueId {
-    if decoration.is_static {
+    if decoration.side == ClassSide::Static {
         return context
             .static_method_initializers
             .expect("a decorated static method has a list of initializers");

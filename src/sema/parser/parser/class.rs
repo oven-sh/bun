@@ -56,7 +56,13 @@ fn is_class_member_modifier(token: T) -> bool {
     )
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeritageClause {
+    Implements,
+    Extends,
+}
+
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseClassDeclaration`
     pub(crate) fn class_declaration(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
         // For `default class {}` without `export`, `default` is only recorded in the modifiers.
@@ -94,7 +100,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let is_at_top_level = self.lists == 1 << ListKind::SourceElements as u32;
             match self.recovers() {
                 // The linter reports this with oxc's message.
-                _ if is_ecmascript && self.options.dialect.oxc => {}
+                _ if is_ecmascript && self.options.dialect.is_oxc() => {}
                 true if is_at_top_level => {}
                 true if !is_ecmascript => {
                     if let Some(class) = self.f.classes.get_mut(class.idx()) {
@@ -123,9 +129,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn decorated_expression(&mut self) -> ExprId {
         let start = self.pos();
         let base = self.s.modifiers.len();
-        let flags = self.modifiers(ModifiersOf::Declaration);
+        let flags = match self.recovers() {
+            true => match self.modifiers_or_missing_identifier(base) {
+                Ok(flags) => flags,
+                Err(missing) => return missing,
+            },
+            false => self.modifiers(ModifiersOf::Declaration),
+        };
         if self.token() != T::Class {
-            return self.missing_declaration_expression(start, base);
+            self.fail();
+            return ExprId::NONE;
         }
         let keyword = self.pos();
         let class = self.class((start, keyword), base, flags & Flags::ABSTRACT);
@@ -135,15 +148,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.finish_expr(ExprKind::Class(class), keyword)
     }
 
-    /// The end of `parseDecoratedExpression` when the token isn't `class`: creates a `MissingDeclaration` at the `@` at
-    /// `start`, with the modifiers on the stack from `base` on.
-    #[cold]
+    /// The modifiers of `parseDecoratedExpression`, with recovery. They're on the stack from `base` on. `Err`: no
+    /// `class` follows them. Then the tree has nothing of them, only a missing identifier behind them
+    /// (`createMissingIdentifier`). Kept out of line so that the checkpoint isn't on the stack while the class is
+    /// parsed.
     #[inline(never)]
-    #[track_caller]
-    fn missing_declaration_expression(&mut self, start: u32, base: usize) -> ExprId {
-        if !self.recovers() {
-            self.fail();
-            return ExprId::NONE;
+    fn modifiers_or_missing_identifier(&mut self, base: usize) -> Result<Flags, ExprId> {
+        let before = self.checkpoint();
+        let flags = self.modifiers(ModifiersOf::Declaration);
+        if self.token() == T::Class {
+            return Ok(flags);
         }
         let end = self.full_start();
         let at = match self.is_for_oxc() {
@@ -151,8 +165,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             false => (end, Diagnostic::NO_LENGTH),
         };
         self.error(1109, at, &[]);
-        self.note_stray_decorators(base, end);
-        self.add_expr(ExprKind::Missing, start, start)
+        self.s.modifiers.truncate(base);
+        self.discard_syntax(&before);
+        Err(self.add_expr(ExprKind::Missing, end, end))
     }
 
     /// `parseTypeArguments`, at the `<`, for an `extends` element that isn't the base class. The tree has nowhere to
@@ -188,14 +203,18 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let mut is_first = true;
         while self.is_at_heritage_clause(std::mem::take(&mut is_first)) {
             let keyword = (self.lx.start, self.lx.end);
-            let is_extends = self.token() == T::Extends;
-            let misplaced = match (is_extends, has_extends, has_implements) {
-                (true, true, _) => 1172,
-                (true, false, true) => 1173,
-                (false, _, true) => 1175,
+            let clause = if self.token() == T::Extends {
+                HeritageClause::Extends
+            } else {
+                HeritageClause::Implements
+            };
+            let misplaced = match (clause, has_extends, has_implements) {
+                (HeritageClause::Extends, true, _) => 1172,
+                (HeritageClause::Extends, false, true) => 1173,
+                (HeritageClause::Implements, _, true) => 1175,
                 _ => 0,
             };
-            if !is_extends && !has_implements {
+            if clause == HeritageClause::Implements && !has_implements {
                 first_implements = keyword;
             }
             if misplaced != 0 && self.is_for_oxc() {
@@ -214,8 +233,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             // The `checkGrammarExpressionWithTypeArguments` error of the first element that has one.
             let mut element_error = None;
             let base = self.s.ids.len();
-            let (count, comma) = match is_extends {
-                true => self.heritage_elements(|p, index| {
+            let (count, comma) = match clause {
+                HeritageClause::Extends => self.heritage_elements(|p, index| {
                     let first_token = (p.lx.start, p.lx.end);
                     let errors = p.f.diagnostics.len();
                     // `parseExpressionWithTypeArguments`
@@ -270,7 +289,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         element_error.or_else(|| p.import_with_type_arguments(first_token));
                     element_error = element_error.or(import_error);
                 }),
-                false => {
+                HeritageClause::Implements => {
                     let saved = self.enter_context(ctx::TYPE, 0);
                     self.is_in_implements_for_oxc = self.is_for_oxc();
                     let list = self.heritage_elements(|p, _| {
@@ -287,7 +306,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
             };
             // oxc's parser requires a name after the keyword and after a comma.
-            if (comma.is_some() || count == 0) && !is_extends && self.is_for_oxc() {
+            if (comma.is_some() || count == 0)
+                && clause == HeritageClause::Implements
+                && self.is_for_oxc()
+            {
                 self.unexpected_like_oxc();
             }
             let is_rejected = self.is_ecmascript && !self.is_for_oxc();
@@ -299,10 +321,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 None if count == 0 && is_rejected => self.report(),
                 None if count == 0 => {
                     let at = (keyword.1, Diagnostic::NO_LENGTH);
-                    let keyword: &[u8] = if is_extends {
-                        b"extends"
-                    } else {
-                        b"implements"
+                    let keyword: &[u8] = match clause {
+                        HeritageClause::Extends => b"extends",
+                        HeritageClause::Implements => b"implements",
                     };
                     self.flag_early_error(1097, at, &[keyword]);
                 }
@@ -311,13 +332,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     None => {}
                 },
             }
-            match (is_extends, has_implements) {
-                (true, _) => has_extends = true,
-                (false, false) => {
+            match (clause, has_implements) {
+                (HeritageClause::Extends, _) => has_extends = true,
+                (HeritageClause::Implements, false) => {
                     heritage.implements = self.take_ids(base);
                     has_implements = true;
                 }
-                (false, true) => {
+                (HeritageClause::Implements, true) => {
                     let types = self.s.ids.get(base..).unwrap_or_default();
                     other_implements.extend(types.iter().map(|&ty| TypeNodeId(ty)));
                     self.s.ids.truncate(base);
@@ -337,6 +358,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return ClassId::NONE;
         }
         let text_start = self.pos();
+        let saved_await_identifier = self.has_await_identifier;
         self.next();
         let outer = self.enter_context(ctx::STRICT, 0);
         // `GetContainingClass`: a class also contains its heritage clauses.
@@ -360,10 +382,17 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let empty_list = less_than.filter(|_| type_params.is_empty());
         let empty_list = empty_list.map(|less_than| (less_than, self.prev_end()));
-        // TypeScript parses the rest of an exported class in the await context even on the first parse.
+        // TypeScript parses the rest of an exported class that isn't in a block in the await context even on the first
+        // parse.
         let saved_names_context = self.names_are_in_await_context;
-        self.names_are_in_await_context |=
-            flags.contains(Flags::EXPORT) && !self.options.dialect.oxc;
+        let blocks =
+            1 << ListKind::BlockStatements as u32 | 1 << ListKind::SwitchClauseStatements as u32;
+        self.names_are_in_await_context |= flags.contains(Flags::EXPORT)
+            && self.lists & blocks == 0
+            && !self.options.dialect.is_oxc();
+        if !self.first_parse_is_off() && flags.contains(Flags::EXPORT) && self.lists & blocks == 0 {
+            self.context |= ctx::AWAIT;
+        }
         let heritage = self.class_heritage();
         // `checkGrammarClassLikeDeclaration`, which checks the heritage clauses first. For every other kind of
         // declaration, the checker finds an empty type parameter list in the text.
@@ -404,6 +433,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.expect(T::CloseBrace);
         }
         self.names_are_in_await_context = saved_names_context;
+        if !self.first_parse_is_off() && flags.contains(Flags::AMBIENT) {
+            self.has_await_identifier = saved_await_identifier;
+        }
         self.context = outer;
         self.class_depth -= 1;
         if std::mem::replace(&mut self.has_odd_members, has_odd_members) {
@@ -586,7 +618,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 member.flags |= Flags::AMBIENT;
                 self.f[member.func].flags |= Flags::AMBIENT;
             }
-            if self.options.is_javascript {
+            if self.options.language.is_javascript() {
                 self.check_js_member(&member, None);
             }
             return self.s.members.push(member);
@@ -642,9 +674,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         key = declared_key(key, name_token, is_default);
         flags |= member_name_flags(name_token, name_kind, key);
         // Neither `tryParseConstructorDeclaration` nor a property with a missing name looks for a `?`.
+        // `parseAccessorDeclaration` doesn't either.
         let mut question = None;
         if self.token() == T::Question
             && has_name
+            && (kind == MemberKind::Property
+                || self.options.compiles
+                || self.is_ecmascript
+                || self.is_for_oxc())
             && !(self.recovers() && is_keyword && kind == MemberKind::Property && !is_generator)
         {
             question = Some(self.pos());
@@ -790,7 +827,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let src = self.lx.src;
             oxc::type_parameters_of_quoted_constructor(&mut self.f, src, member.func, at);
         }
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             self.check_js_member(&member, question);
         }
         let before = self.s.members.get(base..).unwrap_or_default();
@@ -848,8 +885,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor: open,
             start: start.pos,
             text_start: start.pos,
-            is_strict: true,
-            is_strict_by_syntax: true,
+            strictness: Strictness::BySyntax,
         });
         if self.reads_jsdoc() {
             self.static_block_jsdoc(start);

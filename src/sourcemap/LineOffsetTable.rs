@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 /// Generic over `A` so the bundler can put both the SoA slab and every
 /// `columns_for_non_ascii` payload into the per-worker AST heap (`AstAlloc`)
 /// and bulk-free them on `mi_heap_destroy` instead of walking
-/// `LinkerGraph.files` in `deinit_without_freeing_arena`. The runtime printer's
+/// `LinkerGraph.files` in `BundleV2::drop`. The runtime printer's
 /// lazy table keeps the `Global` default and frees normally.
 pub struct LineOffsetTable<A: Allocator = Global> {
     pub columns_for_non_ascii: Box<[i32], A>,
@@ -194,6 +194,16 @@ impl LineOffsetTable {
                 let need = (line_bytes_so_far - column_byte_offset + 1) as usize;
                 columns_for_non_ascii.extend(core::iter::repeat_n(column, need));
                 column_byte_offset = line_bytes_so_far + 1;
+                if let [14..=127, 32..=127, ..] = remaining {
+                    let run =
+                        strings::index_of_newline_or_non_ascii_check_start::<false>(remaining, 1)
+                            .unwrap_or(remaining.len() as u32);
+                    columns_for_non_ascii.extend(column + 1..column + run as i32);
+                    column += run as i32;
+                    column_byte_offset = line_bytes_so_far + run;
+                    remaining = &remaining[run as usize..];
+                    continue;
+                }
             } else {
                 match c {
                     // (@max('\r', '\n') + 1)...127  ==  14..=127

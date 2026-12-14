@@ -1,5 +1,6 @@
 mod support;
 use bun_sema::fold::MadeByCall;
+use bun_sema::resolve::ScriptKind;
 use support::*;
 
 use Data::{Boolean, Number, String as Text};
@@ -900,6 +901,93 @@ const REPEATED_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+const TYPES_OF_OWN_OBJECTS: &[FoldedRow] = &[
+    (
+        "a.cjs",
+        "let o = { p: {} }; v(typeof o.p);",
+        Pure(Text("object")),
+    ),
+    ("a.cjs", "let o = { p() {} }; v(typeof o.p);", Unknown),
+    (
+        "a.cjs",
+        "let o = { p: () => 1 }; v(typeof o.p);",
+        Pure(Text("function")),
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; (function () { v(typeof o.p); o.p = 1; })();",
+        Pure(Text("object")),
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; (function () { v(typeof o); })();",
+        Pure(Text("object")),
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; o.p = f(); v(typeof o.p);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; g(); v(typeof o.p); function g() { o.p = 1; }",
+        Unknown,
+    ),
+    ("a.cjs", "let o = { p: {} }; g(o); v(typeof o.p);", Unknown),
+    (
+        "a.cjs",
+        "let o = { p: {} }; for (;;) { v(typeof o.p); o.p = 1; }",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; (function () { v(typeof o.p); })(o.p = 1);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; (function g(n) { v(typeof o.p); o.p = 1; n && g(); })(1);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { get p() { return 1; } }; v(typeof o.p);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; delete o.p; v(typeof o.p);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; o.q = 1; v(typeof o.p);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "let o = { p: {} }; eval(s); v(typeof o.p);",
+        Unknown,
+    ),
+    (
+        "a.mjs",
+        "export const o = { p: {} }; v(typeof o.p);",
+        Unknown,
+    ),
+    ("a.cjs", "v(typeof o.p); var o = { p: {} };", Unknown),
+    ("a.cjs", "f(); v(typeof module.exports);", Unknown),
+    (
+        "a.cjs",
+        "(function () { v(typeof module.exports); })(module.exports = 1);",
+        Unknown,
+    ),
+    (
+        "a.cjs",
+        "(function (d = f()) { v(typeof module.exports); })();",
+        Unknown,
+    ),
+];
+
 fn folded(path: &str, text: &str, fold: Fold<'_>, test: impl for<'s> FnOnce(&Analyzed<'s>) + Send) {
     with_workspace(|w| {
         let inputs = w.fold_inputs(&fold);
@@ -1044,8 +1132,7 @@ fn check_specifiers(rows: &[SpecifierRow]) {
 
 fn nested_arrays<'s>(w: &Workspace<'s>, depth: usize) -> (File<'s>, ExprId) {
     let mut file = FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         ..FileBuilder::default()
     };
     let mut root = file.expr(ExprKind::Array(IdList::EMPTY), 0, 0);
@@ -1087,6 +1174,13 @@ fn constants_are_published() {
         assert_eq!(tests.len(), 1);
         assert_folded(s, tests[0], Pure(Number(4.0)), "case 1 << 2");
     });
+}
+
+#[test]
+fn own_object_types_are_folded() {
+    for &(path, text, expected) in TYPES_OF_OWN_OBJECTS {
+        analyzed(path, text, |s| assert_folded(s, probe(s), expected, text));
+    }
 }
 
 #[test]
@@ -1217,6 +1311,159 @@ fn const_reads_check_the_dead_zone() {
                 "{text}"
             );
             assert!(!s.analysis.decisions.is_dead_expr(e), "{text}");
+        });
+    }
+}
+
+const INITIALIZED_READS: &[(&str, &str, bool)] = &[
+    ("a.mjs", "let X = 1; v(X);", true),
+    ("a.cjs", "var X = 1; v(X);", true),
+    ("a.mjs", "f(); const X = 1; v(X);", true),
+    ("a.cjs", "f(); var X = 1; function g() { v(X); }", true),
+    (
+        "a.cjs",
+        "var f = () => 1, X = 1; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "class A { m() { v(X); } } var X = 1; new A();",
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import "./b"; var X = 1; function g() { v(X); }"#,
+        true,
+    ),
+    (
+        "a.cjs",
+        "var A = 1, B = 2; var X = (A + B + 1); function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var A = 15; var B = (1 << A) - 1; var X = -B | 0; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.mjs",
+        "const A = 1; const X = A * 2; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var X = A + 1; var A = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; A = 2; var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; g(); var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; var X = A + f(); function g() { v(X); }",
+        false,
+    ),
+    ("a.cjs", "v(X); var X = 1;", false),
+    ("a.cjs", "var X = 1; X = 2; v(X);", false),
+    ("a.cjs", "{ var X = 1; } v(X);", false),
+    ("a.mjs", "function g() { let X = 1; v(X); }", false),
+    ("a.cjs", "g(); var X = 1; function g() { v(X); }", false),
+    ("a.cjs", "f(g); var X = 1; function g() { v(X); }", false),
+    (
+        "a.cjs",
+        "f(() => 1); var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var h = () => g(), y = h(); var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "class A { static x = 1; } var X = 1; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "class A { static x = f(); } var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "class A { static { f(); } } var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "class A { [k] = 1; } var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "class A extends B {} var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.jsx",
+        "f(<a />); var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.ts",
+        "enum E { A = 1 } var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.ts",
+        "namespace N { f(); } var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        r#"import("./b"); var X = 1; function g() { v(X); }"#,
+        false,
+    ),
+    (
+        "a.cjs",
+        "{ let X; eval(s); } var X = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import "./b"; var X = 1; export function g() { v(X); }"#,
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import "./b"; var X = 1; export class A { x = v(X); }"#,
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import "./b"; var X = 1; function g() { v(X); } export { g };"#,
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import "./b"; var X = 1; export default () => v(X);"#,
+        false,
+    ),
+];
+
+#[test]
+fn initialized_reads() {
+    for &(path, text, is_initialized) in INITIALIZED_READS {
+        analyzed(path, text, |s| {
+            let read = s.analysis.decisions.constant_read(probe(s));
+            assert_eq!(read.is_some(), is_initialized, "{text}");
         });
     }
 }
@@ -1409,6 +1656,30 @@ const WRITTEN_WITHOUT_WHAT_NOBODY_TAKES: &[(&str, &str, bool, bool)] = &[
         false,
         true,
     ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = ([], Kind.User); v(KEY);"#,
+        false,
+        false,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = [...[1]] ? Kind.User : "z"; v(KEY);"#,
+        false,
+        false,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = 1 + 1 === 2 ? Kind.User : "z"; v(KEY);"#,
+        false,
+        false,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = "abc".length && Kind.User; v(KEY);"#,
+        false,
+        false,
+    ),
     ("a.mjs", r#"v([f()] ? "a" : "b");"#, false, false),
     ("a.mjs", r#"v([free] ? "a" : "b");"#, false, false),
     ("a.mjs", r#"v([...[]] ? "a" : "b");"#, false, false),
@@ -1473,6 +1744,8 @@ fn bun_build_writes_nothing_for_what_nobody_takes() {
                 let decisions = &s.analysis.decisions;
                 let is_found = decisions.is_string_or_number_in_bun_run(&s.hir, probe(s));
                 assert_eq!(is_found, is_expected, "{text}");
+                let is_found = decisions.is_string_or_number_under_minify_syntax(&s.hir, probe(s));
+                assert_eq!(is_found, is_written_under_minify_syntax, "{text}");
             });
         }
     }

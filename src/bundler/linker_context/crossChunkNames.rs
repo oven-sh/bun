@@ -12,10 +12,11 @@
 use crate::mal_prelude::*;
 use bun_ast::Ref;
 use bun_collections::StringHashMap;
+use bun_sort::SortByNumber;
 
 use crate::bun_renamer as renamer;
 use crate::bun_renamer::ChunkRenamer;
-use crate::chunk::Content;
+use crate::chunk::{ChunkOutput, Content};
 use crate::{Chunk, LinkerContext};
 use std::io::Write as _;
 
@@ -63,12 +64,6 @@ fn reserved_names(
     Ok(reserved)
 }
 
-fn intern(c: &LinkerContext, name: &[u8]) -> &'static [u8] {
-    // SAFETY: the linker arena outlives every chunk, renamer and clause item
-    // that holds one of these names (all dropped with the link pass).
-    unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(c.arena().alloc_slice_copy(name)) }
-}
-
 /// Without `--minify-identifiers`: each binding keeps its own name, numbered
 /// only against reserved names and the other cross-chunk bindings. Runs
 /// before the chunk renamers, which pin these and number the rest around them.
@@ -84,13 +79,7 @@ pub(crate) fn assign_unminified(
     let mut buf: Vec<u8> = Vec::new();
     c.cross_chunk_names.reserve(refs.len());
     for ref_ in refs {
-        let original = c
-            .graph
-            .symbols
-            .get_const(ref_)
-            .unwrap()
-            .original_name
-            .slice();
+        let original = c.graph.symbols.get_const(ref_).unwrap().original_name;
         let base = bun_core::MutableString::ensure_valid_identifier(original)?;
         let mut name: &[u8] = &base;
         // `used[base]` remembers the last suffix handed out for `base`, so a
@@ -110,7 +99,7 @@ pub(crate) fn assign_unminified(
             name = &buf;
         }
         used.put(name, 1)?;
-        let name = intern(c, name);
+        let name: &[u8] = c.arena().alloc_slice_copy(name);
         c.cross_chunk_names.insert(ref_, name);
         // An importing chunk's renamer looks the binding up by the symbol its links lead to.
         let followed = c.graph.symbols.follow(ref_);
@@ -127,7 +116,8 @@ pub(crate) fn assign_unminified(
 /// chunk's renamer so `finish` names the rest around them.
 pub(crate) fn assign_minified(
     c: &mut LinkerContext,
-    chunks: &mut [Chunk],
+    chunks: &[Chunk],
+    outputs: &mut [ChunkOutput],
 ) -> Result<(), crate::Error> {
     let refs = cross_chunk_refs(chunks);
     if refs.is_empty() {
@@ -137,8 +127,8 @@ pub(crate) fn assign_minified(
     // scopes' unbound / pinned names; a bundle-wide name avoids all of them.
     let mut reserved = StringHashMap::<u32>::default();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
-    for chunk in chunks.iter() {
-        if let ChunkRenamer::Minify(r) = &chunk.renamer {
+    for (chunk, output) in chunks.iter().zip(&*outputs) {
+        if let ChunkRenamer::Minify(r) = &output.renamer {
             for (name, _) in r.reserved_names().iter() {
                 reserved.put(name, 1)?;
             }
@@ -164,8 +154,8 @@ pub(crate) fn assign_minified(
         index_of.insert(ref_, i as u32);
         order.push((0, i as u32, ref_, capital));
     }
-    for chunk in chunks.iter() {
-        let (Content::Javascript(js), ChunkRenamer::Minify(r)) = (&chunk.content, &chunk.renamer)
+    for (chunk, output) in chunks.iter().zip(&*outputs) {
+        let (Content::Javascript(js), ChunkRenamer::Minify(r)) = (&chunk.content, &output.renamer)
         else {
             continue;
         };
@@ -176,12 +166,15 @@ pub(crate) fn assign_minified(
                 .flat_map(|items| items.iter().map(|item| item.r#ref)),
         );
         for ref_ in refs_here {
-            if let (Some(&i), Some(count)) = (index_of.get(&ref_), r.top_level_count(ref_)) {
+            if let (Some(&i), Some(count)) = (
+                index_of.get(&ref_),
+                r.top_level_count(&c.graph.symbols, ref_),
+            ) {
                 order[i as usize].0 = order[i as usize].0.saturating_add(count);
             }
         }
     }
-    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    order.sort_by_number(|it| (core::cmp::Reverse(it.0), it.1));
 
     // One name sequence for the bundle, tuned to its overall character mix.
     let mut freq = bun_ast::CharFreq { freqs: [0i32; 64] };
@@ -209,24 +202,32 @@ pub(crate) fn assign_minified(
             }
             break;
         }
-        let interned = intern(c, &name);
-        c.cross_chunk_names.insert(ref_, interned);
+        c.cross_chunk_names
+            .insert(ref_, c.arena().alloc_slice_copy(&name));
     }
 
     // Pin in every chunk that declares or imports the binding.
-    for chunk in chunks.iter_mut() {
+    for (chunk, output) in chunks.iter().zip(outputs) {
         let Content::Javascript(js) = &chunk.content else {
             continue;
         };
-        let ChunkRenamer::Minify(r) = &mut chunk.renamer else {
+        let ChunkRenamer::Minify(r) = &mut output.renamer else {
             continue;
         };
         for &ref_ in js.exports_to_other_chunks.keys() {
-            r.pin(ref_, *c.cross_chunk_names.get(&ref_).unwrap())?;
+            r.pin(
+                &c.graph.symbols,
+                ref_,
+                *c.cross_chunk_names.get(&ref_).unwrap(),
+            )?;
         }
         for items in js.imports_from_other_chunks.values() {
             for item in items.iter() {
-                r.pin(item.r#ref, *c.cross_chunk_names.get(&item.r#ref).unwrap())?;
+                r.pin(
+                    &c.graph.symbols,
+                    item.r#ref,
+                    *c.cross_chunk_names.get(&item.r#ref).unwrap(),
+                )?;
             }
         }
     }

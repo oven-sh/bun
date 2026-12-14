@@ -1,5 +1,6 @@
 mod engine_records;
 mod front_end;
+mod ignore_comments;
 mod int32_flows;
 #[cfg(test)]
 mod shared;
@@ -20,7 +21,10 @@ use bun_sema_driver::{self as driver, LoadedProgram, Locator};
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) use self::front_end::{describe_first_fold_error, syntax_errors_of};
+pub(crate) use self::engine_records::package_with_slow_code;
+pub(crate) use self::front_end::{describe_first_fold_error, module_name, syntax_errors_of};
+use self::ignore_comments::IgnoreComment;
+pub(crate) use self::ignore_comments::IgnoreCommentOptions;
 pub use self::shared::{InternalError, Severity};
 pub use self::sink::log_diagnostic;
 pub(crate) use self::spans::range_of_node;
@@ -36,6 +40,7 @@ pub struct Span {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { Span: (FileId, u32, u32), |it| (it.file, it.start, it.end); }
 
 impl Span {
     pub fn of_node(hir: &File<'_>, file: FileId, node: NodeData) -> Span {
@@ -109,6 +114,12 @@ impl DiagnosticBuffer {
 
     pub fn push(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
+    }
+
+    pub(crate) fn leave_out_errors(&mut self, is_refused: impl Fn(FileId) -> bool) {
+        self.diagnostics.retain(|it| {
+            it.severity != Severity::Error || !it.span.is_some_and(|span| is_refused(span.file))
+        });
     }
 
     pub(crate) fn add_int32_flow(&mut self, flow: Int32Flow) {
@@ -198,13 +209,29 @@ impl LoadMessages {
         self.lists.lock().internal_errors.push(error);
     }
 
+    pub(crate) fn hand_on_to(&self, heard: &LoadMessages) {
+        let LoadMessageLists {
+            log,
+            mut internal_errors,
+        } = std::mem::take(&mut *self.lists.lock());
+        let mut heard = heard.lists.lock();
+        if !log.msgs.is_empty() || log.warnings.get() != 0 || log.errors.get() != 0 {
+            log.append_to(&heard.log);
+        }
+        heard.internal_errors.append(&mut internal_errors);
+    }
+
     pub(crate) fn with_log<R>(&self, call: impl FnOnce(&mut Log) -> R) -> R {
         let mut log = Log::init();
         let result = call(&mut log);
-        if !log.msgs.is_empty() || log.warnings != 0 || log.errors != 0 {
-            log.append_to(&mut self.lists.lock().log);
-        }
+        self.say(&log);
         result
+    }
+
+    pub(crate) fn say(&self, log: &Log) {
+        if !log.msgs.is_empty() || log.warnings.get() != 0 || log.errors.get() != 0 {
+            log.append_to(&self.lists.lock().log);
+        }
     }
 }
 
@@ -280,6 +307,8 @@ pub(crate) fn new_driver_diagnostic(
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: COMPILER_DIAGNOSTIC_CLASS,
         subject: DiagnosticSubject::None,
         file: None,
@@ -297,4 +326,9 @@ pub(crate) struct Diagnostics {
     error_count: u32,
     missing_at_load: FxHashSet<(Vec<u8>, Vec<u8>)>,
     int32_flows: FxHashMap<(Vec<u8>, u32), Int32Flow>,
+    ignore_comments: Vec<IgnoreComment>,
+    withheld: Vec<Entry>,
+    /// The engine has run and nothing failed, so every warning of the build is here.
+    pub(crate) has_run_to_end: bool,
+    should_list_silenced: bool,
 }

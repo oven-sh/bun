@@ -1,20 +1,18 @@
 use bun_collections::{StringArrayHashMap, VecExt};
-use std::io::Write as _;
 
 use bun_ast as js_ast;
-use bun_ast::{E, Expr, G};
+use bun_ast::{E, Expr, G, StoreRef};
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, strings};
-use bun_paths::path_buffer_pool;
-use bun_paths::resolve_path::{join_abs_string_buf, platform};
 use bun_semver as semver;
 
-use crate::bun_fs::FileSystem;
 use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{Dependency, INVALID_PACKAGE_ID, Lockfile, resolution};
 use bun_install_types::{DependencyGroup, PackageNameHash};
 
+use super::add_remove_with_filter::workspace_package_json_path;
 use super::package_manager_options::{Do, Enable};
 use super::workspace_package_json_cache::{GetJSONOptions, GetResult};
 use super::{CatalogUpdateInfo, PackageManager, PackageUpdateInfo, Subcommand, UpdateRequest};
@@ -57,14 +55,7 @@ fn split_npm_alias(literal: &[u8]) -> Option<(&[u8], &[u8])> {
 fn with_alias_of<'a>(arena: &'a bun_alloc::Arena, from: &[u8], version: &'a [u8]) -> &'a [u8] {
     match split_npm_alias(from) {
         Some((alias, _)) if split_npm_alias(version).is_none() => {
-            let mut v = Vec::new();
-            write!(
-                &mut v,
-                "{}@{}",
-                bstr::BStr::new(alias),
-                bstr::BStr::new(version)
-            )
-            .expect("infallible: in-memory write");
+            let v = format!("{}@{}", bstr::BStr::new(alias), bstr::BStr::new(version)).into_bytes();
             arena_dup(arena, &v)
         }
         _ => version,
@@ -143,7 +134,7 @@ pub fn updated_version_literal(
     let mut v = Vec::new();
     let version_literal = match split_npm_alias(original_version_literal) {
         Some((alias, version_literal)) => {
-            write!(&mut v, "{}@", bstr::BStr::new(alias)).expect("infallible: in-memory write");
+            v.push_fmt(format_args!("{}@", bstr::BStr::new(alias)));
             version_literal
         }
         None => dependency::without_npm_protocol(original_version_literal),
@@ -168,8 +159,11 @@ pub fn updated_version_literal(
             semver::PinnedVersion::Major => "^",
         }
     };
-    write!(&mut v, "{}{}", range_prefix, resolved.fmt(resolved_buf))
-        .expect("infallible: in-memory write");
+    v.push_fmt(format_args!(
+        "{}{}",
+        range_prefix,
+        resolved.fmt(resolved_buf)
+    ));
     Some(v)
 }
 
@@ -253,38 +247,23 @@ pub fn edit_trusted_dependencies(
     }
 
     let trusted_dependencies_to_add = len;
-    let new_trusted_deps = js_ast::ExprNodeList::from_owned_slice(
-        (trusted_dependencies.iter().copied())
-            .chain(
-                (names_to_add[..len].iter().rev())
-                    .map(|name| Expr::init(E::EString::init(name), bun_ast::Loc::EMPTY)),
-            )
-            .collect(),
+    let new_trusted_deps = bun_alloc::AstAlloc::vec_from_iter(
+        trusted_dependencies.iter().copied().chain(
+            (names_to_add[..len].iter().rev())
+                .map(|name| Expr::init(E::EString::init(name), bun_ast::Loc::EMPTY)),
+        ),
     );
 
-    let mut needs_new_trusted_dependencies_list = true;
-    let mut trusted_dependencies_array: Expr = 'brk: {
-        if let Some(query) = query {
-            if matches!(query.expr.data, bun_ast::ExprData::EArray(_)) {
-                needs_new_trusted_dependencies_list = false;
-                break 'brk query.expr;
-            }
-        }
-
-        Expr::init(
-            E::Array {
-                items: js_ast::ExprNodeList::from_slice(new_trusted_deps.slice()),
-                ..Default::default()
-            },
-            bun_ast::Loc::EMPTY,
-        )
-    };
+    let existing = query.and_then(|query| query.expr.data.e_array());
+    let needs_new_trusted_dependencies_list = existing.is_none();
+    let mut arr = existing.unwrap_or_else(|| {
+        js_ast::expr::Store::append(E::Array {
+            items: js_ast::ExprNodeList::from_slice(new_trusted_deps.slice()),
+            ..Default::default()
+        })
+    });
 
     if trusted_dependencies_to_add > 0 && new_trusted_deps.len_u32() > 0 {
-        let arr = trusted_dependencies_array
-            .data
-            .e_array_mut()
-            .expect("infallible: variant checked");
         arr.items = new_trusted_deps;
         arr.alphabetize_strings();
     }
@@ -299,12 +278,15 @@ pub fn edit_trusted_dependencies(
                 E::EString::init(TRUSTED_DEPENDENCIES_STRING),
                 bun_ast::Loc::EMPTY,
             )),
-            value: Some(trusted_dependencies_array),
+            value: Some(Expr {
+                loc: bun_ast::Loc::EMPTY,
+                data: bun_ast::ExprData::EArray(arr),
+            }),
             ..Default::default()
         });
         *package_json = Expr::init(
             E::Object {
-                properties: G::PropertyList::move_from_list(root_properties),
+                properties: bun_alloc::AstAlloc::vec_from_iter(root_properties),
                 ..Default::default()
             },
             bun_ast::Loc::EMPTY,
@@ -340,7 +322,7 @@ fn edit_update_aliases_of_requests(
     current_package_json: &mut Expr,
     options: EditOptions,
 ) -> Result<bool, bun_alloc::AllocError> {
-    let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased && r.name == name);
+    let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased() && r.name == name);
     let is_alias_of_request = |key: &[u8], literal: &[u8]| {
         split_npm_alias(literal).is_some_and(|(alias, _)| is_request(&alias[b"npm:".len()..]))
             && !is_request(key)
@@ -431,7 +413,7 @@ pub(crate) fn edit_update_entries(
 
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let workspace = lockfile.get_workspace_package_id(workspace_name_hash) as usize;
-        let packages = lockfile.packages.slice();
+        let packages = &lockfile.packages;
         let resolutions = packages.items_resolution();
         let workspace_deps: &[Dependency] =
             packages.items_dependencies()[workspace].get(lockfile.buffers.dependencies.as_slice());
@@ -465,7 +447,7 @@ pub(crate) fn edit_update_entries(
                 .map(|(row, &package_id)| (row, &resolutions[package_id as usize]))
                 .find(|(workspace_dep, resolution)| {
                     resolution.tag == resolution::Tag::Npm
-                        && strings::eql_long(workspace_dep.name.slice(string_buf), key_str, true)
+                        && strings::eql_long(workspace_dep.name.slice(string_buf), key_str)
                 })
             else {
                 continue;
@@ -633,12 +615,10 @@ pub(crate) fn steer_used_catalogs_to_latest(
 ) -> Result<(), bun_alloc::AllocError> {
     // see note in `edit_update_no_args` — always avoid the store
     let _guard = ExprDisabler::scope();
-    let log = manager.log_mut();
+    let log = manager.log;
     let package_json_cache = &mut manager.workspace_package_json_cache;
     let lockfile = parsed.unwrap_or(&mut *manager.lockfile);
 
-    let top_level = strings::without_trailing_slash(FileSystem::get().top_level_dir());
-    let mut path_buf = path_buffer_pool::get();
     // The root's package.json, then each member's.
     for workspace in 0..=lockfile.workspace_paths.count() {
         let workspace_path: &[u8] = match workspace.checked_sub(1) {
@@ -646,17 +626,13 @@ pub(crate) fn steer_used_catalogs_to_latest(
                 .slice(lockfile.buffers.string_bytes.as_slice()),
             None => b"",
         };
-        let package_json_path = join_abs_string_buf::<platform::Auto>(
-            top_level,
-            &mut path_buf.0,
-            &[workspace_path, b"package.json"],
-        );
+        let package_json_path = workspace_package_json_path(workspace_path);
         let options = GetJSONOptions {
             init_reset_store: false,
             ..Default::default()
         };
         let GetResult::Entry(entry) =
-            package_json_cache.get_with_path(log, package_json_path, options)
+            package_json_cache.get_with_path(log, &package_json_path, options)
         else {
             continue;
         };
@@ -703,15 +679,15 @@ pub(crate) fn record_catalog_originals(
 
     let dependencies = lockfile.buffers.dependencies.iter();
     for (dep, &package_id) in dependencies.zip(lockfile.buffers.resolutions.iter()) {
-        if dep.version.tag != dependency::Tag::Catalog {
+        let dependency::Value::Catalog(catalog) = &dep.version.value else {
             continue;
-        }
+        };
         let resolution = package_resolutions.get(package_id as usize);
         let Some(resolution) = resolution.filter(|r| r.tag == resolution::Tag::Npm) else {
             continue;
         };
         let dep_name = dep.name.slice(string_buf);
-        let catalog_name = dep.version.catalog().slice(string_buf);
+        let catalog_name = catalog.slice(string_buf);
         let Some(info) = by_name
             .pick(infos, dep_name, catalog_name)
             .map(|i| &infos[i])
@@ -769,7 +745,7 @@ pub(crate) fn edit_catalogs_after_update(
                 .and_then(|i| {
                     let info = &infos[i];
                     info.new_version_literal.as_deref().filter(|new_literal| {
-                        !strings::eql_long(new_literal, &info.original_version_literal, true)
+                        !strings::eql_long(new_literal, &info.original_version_literal)
                     })
                 })
             else {
@@ -842,11 +818,14 @@ fn resolve_catalog_literals(
         .iter()
         .zip(lockfile.buffers.resolutions.iter())
     {
-        if dep.version.tag != dependency::Tag::Catalog || package_id == INVALID_PACKAGE_ID {
+        let dependency::Value::Catalog(catalog) = &dep.version.value else {
+            continue;
+        };
+        if package_id == INVALID_PACKAGE_ID {
             continue;
         }
 
-        let catalog_name = dep.version.catalog().slice(string_buf);
+        let catalog_name = catalog.slice(string_buf);
         let Some(index) = by_name
             .pick(infos, dep.name.slice(string_buf), catalog_name)
             .filter(|&index| infos[index].new_version_literal.is_none())
@@ -876,12 +855,14 @@ fn resolve_catalog_literals(
         let exact_versions = exact_versions
             && !lockfile.buffers.dependencies.iter().any(|row| {
                 row.behavior.is_peer()
-                    && row.version.tag == dependency::Tag::Catalog
-                    && by_name.pick(
-                        infos,
-                        row.name.slice(string_buf),
-                        row.version.catalog().slice(string_buf),
-                    ) == Some(index)
+                    && matches!(
+                        &row.version.value,
+                        dependency::Value::Catalog(catalog) if by_name.pick(
+                            infos,
+                            row.name.slice(string_buf),
+                            catalog.slice(string_buf),
+                        ) == Some(index)
+                    )
             });
         if let Some(new_literal) = updated_version_literal(
             &infos[index].original_version_literal,
@@ -985,17 +966,14 @@ pub(crate) fn edit(
     let update_to_latest = manager.subcommand == Subcommand::Update
         && manager.options.do_.contains(Do::UPDATE_TO_LATEST);
     if update_to_latest && options.before_install {
-        if let Some(request) = updates.iter().find(|request| {
-            !request
-                .version
-                .literal
-                .slice(request.version_buf())
-                .is_empty()
-        }) {
+        if let Some(request) = updates
+            .iter()
+            .find(|request| !request.literal(&manager.lockfile).is_empty())
+        {
             Output::err_generic(
                 "--latest cannot be combined with a version: {}\n",
                 (bun_core::fmt::for_terminal(bstr::BStr::new(
-                    request.version_buf(),
+                    request.version_buf(&manager.lockfile),
                 )),),
             );
             Global::crash();
@@ -1006,6 +984,7 @@ pub(crate) fn edit(
 
     // `arena` is a disjoint-field borrow held across the `&mut manager.updating_packages` accesses below.
     let arena = &manager.ast_arena;
+    let lockfile = &*manager.lockfile;
 
     let mut remaining = updates.len();
     let mut replacing: usize = 0;
@@ -1037,13 +1016,17 @@ pub(crate) fn edit(
                 let request = &mut updates[i];
                 // `"<spec>": "<spec>"` has a name now, which the file may declare already.
                 let resolved_name = if fold_positionals
-                    && !request.is_aliased
-                    && string_entry(current_package_json, dependency_list, request.get_name())
-                        .is_some()
+                    && !request.is_aliased()
+                    && string_entry(
+                        current_package_json,
+                        dependency_list,
+                        request.get_name(lockfile),
+                    )
+                    .is_some()
                 {
                     request
-                        .get_name_in_lockfile(&manager.lockfile)
-                        .filter(|name| !name.is_empty() && *name != request.get_name())
+                        .get_name_in_lockfile(lockfile)
+                        .filter(|name| !name.is_empty() && *name != request.get_name(lockfile))
                         .map(|name| arena_dup(arena, name))
                 } else {
                     None
@@ -1079,7 +1062,11 @@ pub(crate) fn edit(
                         }
                     }
                     if let Some(slot) = slot {
-                        remove_entry(current_package_json, dependency_list, request.get_name());
+                        remove_entry(
+                            current_package_json,
+                            dependency_list,
+                            request.get_name(lockfile),
+                        );
                         request.e_string = Some(slot);
                         remaining -= 1;
                         changed = true;
@@ -1090,11 +1077,11 @@ pub(crate) fn edit(
                 // Unless `move_to_target` is set, the scan stops at the first group with the name.
                 'dependency_group: for list in lists.map(|g| g.prop) {
                     if let Some(query) = current_package_json.as_property(list) {
-                        if matches!(query.expr.data, bun_ast::ExprData::EObject(_)) {
-                            let name = request.get_name();
+                        if let Some(declared) = query.expr.data.e_object() {
+                            let name = request.get_name(lockfile);
 
                             if let Some(value) = query.expr.as_property(name) {
-                                if matches!(value.expr.data, bun_ast::ExprData::EString(_)) {
+                                if let Some(e_string) = value.expr.data.e_string() {
                                     // `bun update <pkg>` keeps a `catalog:` reference intact.
                                     let keep_catalog_reference = manager.subcommand
                                         == Subcommand::Update
@@ -1104,8 +1091,7 @@ pub(crate) fn edit(
                                                     == dependency::Tag::Catalog
                                             },
                                         );
-                                    let in_target_list =
-                                        strings::eql_long(list, dependency_list, true);
+                                    let in_target_list = strings::eql_long(list, dependency_list);
 
                                     // `bun update <name>` edits the slot in place; the rebuild below re-sorts the keys.
                                     if request.package_id != INVALID_PACKAGE_ID
@@ -1159,13 +1145,7 @@ pub(crate) fn edit(
                                             }
                                         }
                                         if !only_add_missing {
-                                            request.e_string = Some(
-                                                value
-                                                    .expr
-                                                    .data
-                                                    .e_string()
-                                                    .expect("infallible: variant checked"),
-                                            );
+                                            request.e_string = Some(e_string);
                                             remaining -= 1;
                                         } else {
                                             let last = updates.len() - 1;
@@ -1195,34 +1175,23 @@ pub(crate) fn edit(
                                 // the alias. `e_string.is_none()` guards so a match in an
                                 // earlier dependency list isn't re-counted across iterations.
                                 if request.e_string.is_none()
-                                    && !request.is_aliased
+                                    && !request.is_aliased()
                                     && (!move_to_target || list == dependency_list)
-                                    && (request.version.tag == dependency::Tag::Github
-                                        || request.version.tag == dependency::Tag::Git
-                                        || request.version.tag == dependency::Tag::Tarball
-                                        || request.version.tag == dependency::Tag::Folder
-                                        || request.version.tag == dependency::Tag::Symlink)
+                                    && matches!(
+                                        request.version.tag(),
+                                        dependency::Tag::Github
+                                            | dependency::Tag::Git
+                                            | dependency::Tag::Tarball
+                                            | dependency::Tag::Folder
+                                            | dependency::Tag::Symlink
+                                    )
                                 {
-                                    for item in query
-                                        .expr
-                                        .data
-                                        .e_object()
-                                        .expect("infallible: variant checked")
-                                        .properties
-                                        .slice()
-                                    {
+                                    for item in declared.properties.slice() {
                                         if let Some(v) = &item.value {
-                                            let url = request
-                                                .version
-                                                .literal
-                                                .slice(request.version_buf());
+                                            let url = request.literal(lockfile);
                                             if let bun_ast::ExprData::EString(s) = &v.data {
                                                 if s.eql_bytes(url) {
-                                                    request.e_string = Some(
-                                                        v.data
-                                                            .e_string()
-                                                            .expect("infallible: variant checked"),
-                                                    );
+                                                    request.e_string = Some(*s);
                                                     remaining -= 1;
                                                     break 'dependency_group;
                                                 }
@@ -1278,7 +1247,7 @@ pub(crate) fn edit(
             let mut k: usize = 0;
             while k < new_dependencies.len() {
                 if let Some(key) = &new_dependencies[k].key {
-                    let name = request.get_name();
+                    let name = request.get_name(lockfile);
                     if !key
                         .data
                         .e_string()
@@ -1300,10 +1269,7 @@ pub(crate) fn edit(
 
                 new_dependencies[k].key = Some(Expr::allocate(
                     arena,
-                    E::EString::init(arena_dup(
-                        arena,
-                        request.get_resolved_name(&manager.lockfile),
-                    )),
+                    E::EString::init(arena_dup(arena, request.get_resolved_name(lockfile))),
                     bun_ast::Loc::EMPTY,
                 ));
 
@@ -1317,21 +1283,13 @@ pub(crate) fn edit(
                     Some(literal) => arena_dup(arena, literal),
                     None => b"",
                 };
-                new_dependencies[k].value = Some(Expr::allocate(
-                    arena,
-                    E::EString::init(declared),
-                    bun_ast::Loc::EMPTY,
-                ));
+                let e_string = StoreRef::from_bump(arena.alloc(E::EString::init(declared)));
+                new_dependencies[k].value = Some(Expr {
+                    loc: bun_ast::Loc::EMPTY,
+                    data: bun_ast::ExprData::EString(e_string),
+                });
 
-                request.e_string = Some(
-                    new_dependencies[k]
-                        .value
-                        .as_ref()
-                        .unwrap()
-                        .data
-                        .e_string()
-                        .unwrap(),
-                );
+                request.e_string = Some(e_string);
                 break;
             }
 
@@ -1341,8 +1299,8 @@ pub(crate) fn edit(
             // name. If the list already declared this package under the resolved name
             // with a different literal (e.g. a new commit hash), that stale entry is
             // still present, so drop it or the file ends up with a duplicate key.
-            if !request.is_aliased && k < new_dependencies.len() {
-                let resolved_name = request.get_resolved_name(&manager.lockfile);
+            if !request.is_aliased() && k < new_dependencies.len() {
+                let resolved_name = request.get_resolved_name(lockfile);
                 let mut j = new_dependencies.len();
                 while j > 0 {
                     j -= 1;
@@ -1372,34 +1330,15 @@ pub(crate) fn edit(
             debug_assert!(request.e_string.is_some());
         }
 
-        let mut needs_new_dependency_list = true;
-        let mut dependencies_object: Expr = 'brk: {
-            if let Some(query) = current_package_json.as_property(dependency_list) {
-                if matches!(query.expr.data, bun_ast::ExprData::EObject(_)) {
-                    needs_new_dependency_list = false;
-                    break 'brk query.expr;
-                }
-            }
-
-            Expr::allocate(
-                arena,
-                E::Object {
-                    properties: bun_alloc::AstAlloc::vec(),
-                    ..Default::default()
-                },
-                bun_ast::Loc::EMPTY,
-            )
-        };
-
-        {
-            let obj = dependencies_object
-                .data
-                .e_object_mut()
-                .expect("infallible: variant checked");
-            obj.properties = G::PropertyList::move_from_list(new_dependencies);
-            if obj.properties.len_u32() > 1 {
-                obj.alphabetize_properties();
-            }
+        let existing = current_package_json
+            .get(dependency_list)
+            .and_then(|list| list.data.e_object());
+        let needs_new_dependency_list = existing.is_none();
+        let mut obj =
+            existing.unwrap_or_else(|| StoreRef::from_bump(arena.alloc(E::Object::default())));
+        obj.properties = bun_alloc::AstAlloc::vec_from_iter(new_dependencies);
+        if obj.properties.len_u32() > 1 {
+            obj.alphabetize_properties();
         }
 
         if needs_new_dependency_list {
@@ -1413,13 +1352,16 @@ pub(crate) fn edit(
                     E::EString::init(arena_dup(arena, dependency_list)),
                     bun_ast::Loc::EMPTY,
                 )),
-                value: Some(dependencies_object),
+                value: Some(Expr {
+                    loc: bun_ast::Loc::EMPTY,
+                    data: bun_ast::ExprData::EObject(obj),
+                }),
                 ..Default::default()
             });
             *current_package_json = Expr::allocate(
                 arena,
                 E::Object {
-                    properties: G::PropertyList::move_from_list(root_properties),
+                    properties: bun_alloc::AstAlloc::vec_from_iter(root_properties),
                     ..Default::default()
                 },
                 bun_ast::Loc::EMPTY,
@@ -1454,17 +1396,17 @@ pub(crate) fn edit(
                 let existing: Option<&[u8]> = (manager.subcommand == Subcommand::Update
                     && !e_string.is_blank())
                 .then(|| e_string.data.slice());
-                let requested: &[u8] = request.version.literal.slice(request.version_buf());
+                let requested: &[u8] = request.literal(lockfile);
                 // A bare `bun update <name>` parses as an empty dist-tag; `<name>@<tag>` is an explicit request.
                 let explicit_dist_tag =
-                    request.version.tag == dependency::Tag::DistTag && !requested.is_empty();
+                    request.version.tag() == dependency::Tag::DistTag && !requested.is_empty();
                 let mut version_literal: &[u8] = match existing {
                     Some(existing)
-                        if request.version.tag != dependency::Tag::Npm && !explicit_dist_tag =>
+                        if request.version.tag() != dependency::Tag::Npm && !explicit_dist_tag =>
                     {
                         existing
                     }
-                    _ => match request.version.tag {
+                    _ => match request.version.tag() {
                         dependency::Tag::Uninitialized => b"latest",
                         _ => requested,
                     },
@@ -1481,19 +1423,19 @@ pub(crate) fn edit(
             }
             let new_literal: &[u8] = match resolutions[request.package_id as usize].tag {
                 resolution::Tag::Npm => 'npm: {
-                    let installed = request.version.literal.slice(request.version_buf());
+                    let installed = request.literal(lockfile);
                     let resolved = resolutions[request.package_id as usize].npm().version;
                     let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
                     // `bun update <name>` keeps a dist-tag literal as written unless --latest, like the bare path.
                     if manager.subcommand == Subcommand::Update
-                        && request.version.tag == dependency::Tag::DistTag
+                        && request.version.tag() == dependency::Tag::DistTag
                         && !update_to_latest
                     {
                         break 'npm arena_dup(arena, installed);
                     }
                     if manager.subcommand == Subcommand::Update
                         && matches!(
-                            request.version.tag,
+                            request.version.tag(),
                             dependency::Tag::DistTag | dependency::Tag::Npm
                         )
                     {
@@ -1525,11 +1467,8 @@ pub(crate) fn edit(
                                 Some(new_version) => break 'npm arena_dup(arena, &new_version),
                                 // no explicit `@range`: the row still spells the declared literal, which stays as written
                                 None => {
-                                    if strings::eql_long(
-                                        installed,
-                                        &entry.original_version_literal,
-                                        true,
-                                    ) {
+                                    if strings::eql_long(installed, &entry.original_version_literal)
+                                    {
                                         break 'npm arena_dup(arena, installed);
                                     }
                                 }
@@ -1539,20 +1478,18 @@ pub(crate) fn edit(
                     // `foo@npm:bar` (no version part) is saved like `foo` would be: `npm:bar@^<resolved>`.
                     let bare_alias =
                         split_npm_alias(installed).is_some_and(|(_, version)| version.is_empty());
-                    if request.version.tag == dependency::Tag::DistTag
+                    if request.version.tag() == dependency::Tag::DistTag
                         || bare_alias
                         || ((manager.subcommand == Subcommand::Update || options.exact_versions)
-                            && request.version.tag == dependency::Tag::Npm
-                            && !request.version.npm().version.is_exact())
+                            && (request.version.try_npm())
+                                .is_some_and(|npm| !npm.version.is_exact()))
                     {
                         let mut new_version = Vec::new();
-                        write!(
-                            &mut new_version,
+                        new_version.push_fmt(format_args!(
                             "{}{}",
                             if options.exact_versions { "" } else { "^" },
                             resolved.fmt(string_buf)
-                        )
-                        .expect("infallible: in-memory write");
+                        ));
                         break 'npm with_alias_of(arena, installed, arena_dup(arena, &new_version));
                     }
 
@@ -1570,7 +1507,7 @@ pub(crate) fn edit(
                     _ if split_npm_alias(e_string.data.slice()).is_some() => e_string.data.slice(),
                     _ => b"workspace:*",
                 },
-                _ => arena_dup(arena, request.version.literal.slice(request.version_buf())),
+                _ => arena_dup(arena, request.literal(lockfile)),
             };
             if e_string.data.slice() != new_literal {
                 changed = true;
@@ -1580,7 +1517,7 @@ pub(crate) fn edit(
     }
     if move_to_target && dependency_list == DependencyGroup::PEER.prop {
         for request in updates.iter() {
-            let name = request.get_resolved_name(&manager.lockfile);
+            let name = request.get_resolved_name(lockfile);
             also_declared.extend(
                 string_entry(current_package_json, dependency_list, name).zip(string_entry(
                     current_package_json,
@@ -1595,7 +1532,7 @@ pub(crate) fn edit(
     if !move_to_target && manager.subcommand == Subcommand::Add {
         let features = manager.options.local_package_features;
         for request in updates.iter() {
-            let name = request.get_resolved_name(&manager.lockfile);
+            let name = request.get_resolved_name(lockfile);
             let groups = [
                 (DependencyGroup::DEPENDENCIES, true),
                 (DependencyGroup::DEV, features.dev_dependencies),

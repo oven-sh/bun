@@ -11,7 +11,7 @@ use bun_install::lockfile::Lockfile;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{
     CommandLineArguments, Dependency, DependencyExt as _, DependencyID, PackageID, PackageManager,
-    ResolutionTag, Subcommand, package_manager,
+    ResolutionKind, ResolutionTag, Subcommand, package_manager,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_semver as semver;
@@ -239,7 +239,7 @@ Explain why a package is installed
             all => all,
         };
 
-        let (pm, _cwd) = package_manager::init(&mut *ctx, &cli, Subcommand::Why)?;
+        let (pm, _) = package_manager::init(&mut *ctx, &cli, Subcommand::Why)?;
 
         let Some(&package_pattern) = positionals.first() else {
             Self::print_usage();
@@ -280,7 +280,7 @@ Explain why a package is installed
 
         let lockfile: &Lockfile = &pm.lockfile;
         let string_bytes = lockfile.buffers.string_bytes.as_slice();
-        let packages = lockfile.packages.slice();
+        let packages = &lockfile.packages;
         let dependencies_items = lockfile.buffers.dependencies.as_slice();
         let resolutions_items = lockfile.buffers.resolutions.as_slice();
 
@@ -399,9 +399,9 @@ Explain why a package is installed
                 .into_bytes()
                 .into_boxed_slice();
 
-            let semver_version = match resolution.tag {
-                ResolutionTag::Npm => Some(resolution.npm().version),
-                ResolutionTag::Workspace => lockfile
+            let semver_version = match resolution.kind() {
+                ResolutionKind::Npm(npm) => Some(npm.version),
+                ResolutionKind::Workspace(_) => lockfile
                     .workspace_versions
                     .get(&pkg_name_hashes[pkg_idx])
                     .copied(),

@@ -20,8 +20,8 @@ impl FileRole {
         match hir.kind {
             FileKind::Declaration => FileRole::TypesOnly,
             FileKind::Json => FileRole::Inferred,
-            FileKind::Ts | FileKind::Tsx if hir.is_js => FileRole::Inferred,
-            FileKind::Ts | FileKind::Tsx => FileRole::Checked,
+            FileKind::Code(ScriptKind::Js | ScriptKind::Jsx) => FileRole::Inferred,
+            FileKind::Code(ScriptKind::Ts | ScriptKind::Tsx) => FileRole::Checked,
         }
     }
 }
@@ -38,9 +38,12 @@ pub enum CodeAnswer<'s> {
     HostModule(HostModuleId),
     External { specifier: Atom, kind: ExternalKind },
     Erased,
-    Computed(ComputedTargets<'s>),
+    Computed(&'s ComputedTargets<'s>),
     NotFound(CodeFailure),
 }
+
+// A program has one for every import site.
+const _: () = assert!(size_of::<CodeAnswer<'static>>() == 16);
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ComputedTarget {
@@ -88,6 +91,12 @@ pub trait CodeView<'s>: Sync {
     fn file_name(&self, file: FileId) -> &[u8];
     fn entry_points(&self) -> &[FileId];
     fn compiled_files(&self) -> &[FileId];
+    fn is_only_asked_whether_more_is_named(&self) -> bool {
+        false
+    }
+    fn files_that_guesses_alone_bring(&self) -> &[FileId] {
+        &[]
+    }
     fn host_payload(&self, file: FileId) -> Option<&(dyn Any + Send + Sync)>;
 }
 
@@ -131,9 +140,24 @@ impl<'s> CodeView<'s> for Files<'s> {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Naming {
+    Sure,
+    Guess,
+    GuessThatMayBeLeftOut,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct NamingLoad {
     pub file: FileId,
+    pub written_in: FileId,
     pub requires: bool,
+    pub naming: Naming,
+}
+
+impl NamingLoad {
+    pub fn may_be_left_out(self) -> bool {
+        self.naming == Naming::GuessThatMayBeLeftOut
+    }
 }
 
 #[derive(Default)]
@@ -141,6 +165,7 @@ pub struct EntryPointsFound {
     pub paths: Vec<Vec<u8>>,
     pub dropped: Vec<Vec<u8>>,
     pub named_by: Vec<(Vec<u8>, Option<NamingLoad>)>,
+    pub is_more_named: bool,
 }
 
 pub type FindsEntryPoints<'a> = dyn Fn(&dyn CodeView<'_>) -> EntryPointsFound + Sync + 'a;
@@ -217,7 +242,7 @@ impl<'s> Files<'s> {
         }
     }
 
-    pub fn is_es_module_to_imports(&self, file: FileId) -> bool {
+    pub fn is_imported_as_es_module(&self, file: FileId) -> bool {
         self.compiled(file).is_some_and(|compiled| {
             let analysis = &compiled.analysis;
             analysis.module_format == ModuleFormat::CommonJs
@@ -273,27 +298,22 @@ impl<'s> Files<'s> {
 mod tests {
     use super::*;
 
-    const TREES: [(FileKind, bool, FileRole); 6] = [
-        (FileKind::Ts, false, FileRole::Checked),
-        (FileKind::Tsx, false, FileRole::Checked),
-        (FileKind::Ts, true, FileRole::Inferred),
-        (FileKind::Tsx, true, FileRole::Inferred),
-        (FileKind::Declaration, false, FileRole::TypesOnly),
-        (FileKind::Json, false, FileRole::Inferred),
+    const TREES: [(FileKind, FileRole); 6] = [
+        (FileKind::Code(ScriptKind::Ts), FileRole::Checked),
+        (FileKind::Code(ScriptKind::Tsx), FileRole::Checked),
+        (FileKind::Code(ScriptKind::Js), FileRole::Inferred),
+        (FileKind::Code(ScriptKind::Jsx), FileRole::Inferred),
+        (FileKind::Declaration, FileRole::TypesOnly),
+        (FileKind::Json, FileRole::Inferred),
     ];
 
     #[test]
     fn role_follows_tree() {
-        for (kind, is_js, expected) in TREES {
+        for (kind, expected) in TREES {
             let session = Session::new();
-            let mut hir = hir::File::empty_in(session.arena(), &session);
+            let mut hir = hir::File::empty_in(session.arena());
             hir.kind = kind;
-            hir.is_js = is_js;
-            assert_eq!(
-                FileRole::of_tree(&hir),
-                expected,
-                "{kind:?}, is_js: {is_js}"
-            );
+            assert_eq!(FileRole::of_tree(&hir), expected, "{kind:?}");
         }
     }
 

@@ -4,7 +4,7 @@ use super::inputs::RuntimeValueKind;
 use super::{Constant, Decision, literal_constant};
 use crate::atom::{Atom, known};
 use crate::bind::{Binding, CommonJsVariable};
-use crate::hir::{BinOp, Branches, Chain, ExprId, ExprKind, IdList, UnOp};
+use crate::hir::{BinOp, Branches, Chain, ExprFlags, ExprId, ExprKind, IdList, UnOp};
 use crate::import_sites::is_free_common_js;
 
 #[derive(Copy, Clone)]
@@ -18,6 +18,9 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn fold_expr(&mut self, e: ExprId) -> Folded {
         let hir = self.hir;
         let kind = hir[e].kind;
+        if hir.expr_flags(e).contains(ExprFlags::PASSED_LITERAL) {
+            self.mark_folded_by_build_alone(e);
+        }
         match kind {
             ExprKind::Unary { op, operand } => {
                 let folded = self.fold_unary(op, operand);
@@ -50,7 +53,13 @@ impl<'s> Folder<'_, 's> {
             | ExprKind::AsConst(expr)
             | ExprKind::NonNull(expr)
             | ExprKind::Instantiation { expr, .. } => self.fold_cast(e, expr),
-            ExprKind::Ident(name) => self.fold_ident(e, name),
+            ExprKind::Ident(name) => {
+                let folded = self.fold_ident(e, name);
+                if matches!(folded.value, Value::Unknown) {
+                    self.note_read_of_own_object(e);
+                }
+                folded
+            }
             ExprKind::Dot { obj, chain, .. } | ExprKind::Index { obj, chain, .. } => {
                 let short_circuited = match chain {
                     Chain::No => None,
@@ -58,7 +67,13 @@ impl<'s> Folder<'_, 's> {
                 };
                 match short_circuited {
                     Some(folded) => folded,
-                    None => self.fold_member(e, chain),
+                    None => {
+                        let folded = self.fold_member(e, chain);
+                        if chain == Chain::No && matches!(folded.value, Value::Unknown) {
+                            self.note_read_of_own_object(e);
+                        }
+                        folded
+                    }
                 }
             }
             ExprKind::ImportMeta => self.fold_import_meta(e),
@@ -72,7 +87,7 @@ impl<'s> Folder<'_, 's> {
                 }
                 self.fold_call(e, hir[call])
             }
-            ExprKind::ImportCall { args } => self.fold_import_call(args),
+            ExprKind::ImportCall { args, .. } => self.fold_import_call(args),
             ExprKind::New(call) => self.fold_construction(e, hir[call]),
             ExprKind::Array(items) => {
                 self.note_array_literal(e, items);
@@ -121,6 +136,11 @@ impl<'s> Folder<'_, 's> {
             return Folded::constant(Constant::String(type_name));
         }
         if op == UnOp::Typeof
+            && let Some(type_name) = self.type_of_own_object(operand)
+        {
+            return Folded::constant(Constant::String(type_name));
+        }
+        if op == UnOp::Typeof
             && let Some(kind) = self.find_runtime_value_kind(operand)
         {
             let type_name = Constant::String(match kind {
@@ -131,7 +151,9 @@ impl<'s> Folder<'_, 's> {
             return Folded::new(Value::from(type_name), self.folded(operand).effects);
         }
         let type_of_literal = match self.hir[operand].kind {
-            ExprKind::Fn(_) => Some(known::function),
+            ExprKind::Fn(function) if !self.hir.is_evaluated_function(function) => {
+                Some(known::function)
+            }
             ExprKind::Regex { .. } => Some(known::object),
             _ => None,
         };
@@ -193,6 +215,8 @@ impl<'s> Folder<'_, 's> {
                 };
                 self.fold_logical(e, operator, left, right)
             }
+            // A copy of a factory is called.
+            BinOp::Comma if self.hir.copied_factory_of(e).is_some() => self.folded(right),
             BinOp::Comma => {
                 self.copy_condition(e, right);
                 let right = self.folded(right);
@@ -205,11 +229,11 @@ impl<'s> Folder<'_, 's> {
             }
             BinOp::EqEq | BinOp::EqEqEq => match self.find_main_module_equality(e) {
                 Some(is_equal) => self.decide_main_module_equality(e, is_equal),
-                None => self.fold_equality(op, left, right, true),
+                None => self.fold_equality(op, left, right),
             },
             BinOp::NotEq | BinOp::NotEqEq => match self.find_main_module_equality(e) {
                 Some(is_equal) => self.decide_main_module_equality(e, !is_equal),
-                None => self.fold_equality(op, left, right, false),
+                None => self.fold_equality(op, left, right),
             },
             BinOp::In => self.fold_membership(left, right),
             BinOp::Pow => {
@@ -256,13 +280,7 @@ impl<'s> Folder<'_, 's> {
         Folded::new(value, left.effects.min(right.effects))
     }
 
-    fn fold_equality(
-        &self,
-        op: BinOp,
-        left: ExprId,
-        right: ExprId,
-        answer_when_equal: bool,
-    ) -> Folded {
+    fn fold_equality(&self, op: BinOp, left: ExprId, right: ExprId) -> Folded {
         let is_only_one_nullish = matches!(
             (self.is_nullish(left), self.is_nullish(right)),
             (Some(true), Some(false)) | (Some(false), Some(true))
@@ -271,7 +289,8 @@ impl<'s> Folder<'_, 's> {
             return self.fold_operands(op, left, right);
         }
         let effects = self.folded(left).effects.min(self.folded(right).effects);
-        Folded::new(Value::from(Constant::Boolean(!answer_when_equal)), effects)
+        let answer = matches!(op, BinOp::NotEq | BinOp::NotEqEq);
+        Folded::new(Value::from(Constant::Boolean(answer)), effects)
     }
 
     pub(super) fn is_nullish(&self, e: ExprId) -> Option<bool> {
@@ -404,7 +423,7 @@ impl<'s> Folder<'_, 's> {
         let callee = hir.skip_type_assertions(call.callee);
         hir.ids(call.args).next() == Some(argument)
             && matches!(hir[callee].kind, ExprKind::Ident(known::RegExp))
-            && matches!(self.bound.binding(callee), Binding::Free)
+            && self.bound.static_binding(callee) == Some(Binding::Free)
     }
 
     fn fold_conditional(&mut self, e: ExprId, test: ExprId, branches: Branches) -> Folded {
@@ -456,7 +475,7 @@ impl<'s> Folder<'_, 's> {
         }
         self.copy_condition(e, operand);
         let folded = self.folded(operand);
-        let is_type_test = !self.hir.is_js && matches!(self.hir[e].kind, ExprKind::As { .. });
+        let is_type_test = !self.hir.is_js() && matches!(self.hir[e].kind, ExprKind::As { .. });
         if is_type_test {
             return Folded::new(folded.value, folded.effects.min(Effects::TypeTest));
         }

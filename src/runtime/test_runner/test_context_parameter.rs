@@ -21,7 +21,7 @@ pub(crate) enum ContextParameter {
     TextLeftOut,
 }
 
-pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build holds no function source to read them from (--no-compile-function-source)";
+pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)";
 
 unsafe extern "C" {
     safe fn Bun__JSFunction__sourceFromParameters(
@@ -59,7 +59,7 @@ impl ContextParameter {
             .unwrap_or(ContextParameter::Other(None))
     }
 
-    /// The text of a function that `bun test --aot` compiled is the whole function as it's written, without its types.
+    /// The whole function as written, without its types, if `bun test --aot` compiled it.
     #[cold]
     fn of_compiled(function: JSValue, index: usize) -> ContextParameter {
         let mut is_text_left_out = false;
@@ -96,8 +96,8 @@ impl ContextParameter {
         options.features.no_macros = true;
         options.suppress_warnings_about_weird_code = true;
         let define = bun_js_parser::Define::default();
-        let mut log = bun_ast::Log::init();
-        bun_js_parser::Parser::init(options, &mut log, &source, &define, &arena)
+        let log = bun_ast::Log::init();
+        bun_js_parser::Parser::init(options, &log, &source, &define, &arena)
             .and_then(|parser| {
                 parser.parse_only(|parsed| {
                     let [Stmt { data: StmtData::SExpr(only), .. }] = parsed.stmts else {

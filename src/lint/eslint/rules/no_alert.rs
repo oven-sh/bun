@@ -20,7 +20,7 @@ fn is_shadowed(identifier: Expr) -> bool {
 fn is_global_this_reference_or_global_window<'a>(call: Expr<'a>, object: Expr<'a>) -> bool {
     match object.kind() {
         // oxc has a single top-level scope per file, whether it's a script or a module.
-        ExprKind::This if call.file().language().is_oxlint => {
+        ExprKind::This if call.file().language().is_oxlint() => {
             matches!(Node::Expr(call).scope().kind(), ScopeKind::Global | ScopeKind::Module)
         }
         ExprKind::This => Node::Expr(call).scope().kind() == ScopeKind::Global,
@@ -67,7 +67,7 @@ impl Rule for NoAlert {
             return;
         }
         // oxlint reports at the callee.
-        let report_span = if cx.language().is_oxlint { callee.span() } else { e.span() };
+        let report_span = if cx.language().is_oxlint() { callee.span() } else { e.span() };
         match callee.kind() {
             ExprKind::Ident(name) => {
                 if !is_shadowed(callee) {

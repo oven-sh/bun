@@ -72,10 +72,10 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.js", r#"__filename;"#, CommonJs),
     ("a.js", r#""use strict";"#, CommonJs),
     ("a.js", r#"'use strict'; 1;"#, CommonJs),
-    ("a.js", r#"("use strict");"#, CommonJs),
-    ("a.js", r"'use\x20strict';", CommonJs),
+    ("a.js", r#"("use strict");"#, Esm),
+    ("a.js", r"'use\x20strict';", Esm),
     ("a.ts", r#""use strict" as any;"#, CommonJs),
-    ("a.ts", r#"<any>"use strict";"#, CommonJs),
+    ("a.ts", r#"<any>"use strict";"#, Esm),
     (
         "a.ts",
         r#"import type A = require("a"); "use strict";"#,
@@ -955,14 +955,13 @@ const KINDS_AND_ORDER: &str = r#"import("c1"); import a from "s1"; export { b } 
 const NOT_SITES: &[&str] = &[
     r#"function f(require) { require("a"); }"#,
     r#"const require = f; require("a");"#,
-    r#"with (o) require("a");"#,
+    r#"function f(require) { with (o) require("a"); }"#,
     r#"let r = require; r = f; r("a");"#,
     r#"const r = require; f(r);"#,
     r#"new require("a");"#,
     r#"require();"#,
     r#"x.require("a");"#,
     r#"function f(module) { module.require("a"); }"#,
-    r#"with (o) { (function () { eval(s); require("a"); }); }"#,
 ];
 
 const DEAD_SITES: &[&str] = &[
@@ -974,6 +973,11 @@ const DEAD_SITES: &[&str] = &[
 const ONE_SITE: &[(&str, &str)] = &[
     ("a.ts", r#"require("a");"#),
     ("a.cjs", r#"require?.("a");"#),
+    ("a.cjs", r#"with (o) require("a");"#),
+    (
+        "a.cjs",
+        r#"with (o) { (function () { eval(s); require("a"); }); }"#,
+    ),
     ("a.cjs", r#"const r = require; r("a");"#),
     ("a.ts", r#"(require as any)("a");"#),
     ("a.ts", r#"(module as any).require!("a");"#),
@@ -1176,14 +1180,17 @@ fn last_call_argument(s: &Analyzed<'_>) -> ExprId {
     });
     let args = match s.hir[calls[calls.len() - 1]].kind {
         ExprKind::Call(call) => s.hir[call].args,
-        ExprKind::ImportCall { args } => args,
+        ExprKind::ImportCall { args, .. } => args,
         kind => panic!("{kind:?} is no call"),
     };
     s.hir.id_at(args, 0)
 }
 
 fn strict_flags(hir: &File<'_>) -> Vec<bool> {
-    hir.fns.iter().map(|function| function.is_strict).collect()
+    hir.fns
+        .iter()
+        .map(|function| function.is_strict())
+        .collect()
 }
 
 fn analyzed_with_main(
@@ -1213,6 +1220,40 @@ fn check_main_module_comparison(text: &str, main: Option<bool>, expected: Decisi
         analyzed_with_main(path, text, main, |s| {
             assert_eq!(comparison_decision(s), expected, "{path}: {text}: {main:?}");
             assert_eq!(s.analysis.module_format, format, "{path}: {text}: {main:?}");
+        });
+    }
+}
+
+#[test]
+fn this_in_a_value_assigned_behind_its_class_is_of_the_function_around() {
+    use bun_sema::module_format::{ThisPositions, evaluates_own_this};
+    let text = r#"
+        function mark(target: unknown, key: string) {}
+        function in_moved_value() { class A { @mark static a: unknown = this; } return A; }
+        function in_arrow_of_moved_value() { class A { @mark static a: unknown = (() => this)(); } return A; }
+        function of_static_field() { class A { static a: unknown = this; } return A; }
+        function of_decorated_field() { class A { @mark a: unknown = this; } return A; }
+        function of_function_in_moved_value() { class A { @mark static a: unknown = function () { return this; }; } return A; }
+    "#;
+    let moved: &[&str] = &["in_moved_value", "in_arrow_of_moved_value"];
+    for (experimental_decorators, expected) in [(true, moved), (false, &[][..])] {
+        let source = Source {
+            experimental_decorators,
+            ..Source::new("a.ts", text)
+        };
+        analyzed_source(&source, |s| {
+            let positions = ThisPositions::of(&s.hir, false);
+            let functions = (0..s.hir.fns.len() as u32).map(FnId);
+            let declared = functions.filter(|&it| s.hir[it].kind == FnKind::Decl);
+            let reading = declared.filter(|&it| {
+                let by_walk = evaluates_own_this(&s.hir, it, false);
+                assert_eq!(positions.evaluates_own_this(&s.hir, it), by_walk);
+                by_walk
+            });
+            let names: Vec<String> = reading
+                .map(|it| s.workspace.text(s.hir[it].name).to_owned())
+                .collect();
+            assert_eq!(names, expected, "{experimental_decorators}");
         });
     }
 }
@@ -1728,18 +1769,18 @@ fn default_module_becomes_strict() {
     analyzed("a.js", BLOCK_FUNCTION, |s| {
         let f = s.function("f");
         assert_eq!(s.analysis.module_format, Esm);
-        assert!(s.hir.is_strict);
-        assert!(!s.hir.is_strict_by_syntax);
-        assert!(s.hir[f].is_strict);
-        assert!(!s.hir[f].is_strict_by_syntax);
+        assert!(s.hir.is_strict());
+        assert_ne!(s.hir.strictness, Strictness::BySyntax);
+        assert!(s.hir[f].is_strict());
+        assert_ne!(s.hir[f].strictness, Strictness::BySyntax);
         assert!(s.bound.runtime.annex_b_functions().is_empty());
         assert_eq!(s.binding("f", 0), Binding::Free);
     });
     analyzed("a.cjs", BLOCK_FUNCTION, |s| {
         let f = s.function("f");
         assert_eq!(s.analysis.module_format, CommonJs);
-        assert!(!s.hir.is_strict);
-        assert!(!s.hir[f].is_strict);
+        assert!(!s.hir.is_strict());
+        assert!(!s.hir[f].is_strict());
         assert_eq!(s.bound.runtime.annex_b_functions().len(), 1);
     });
 }
@@ -2088,20 +2129,20 @@ fn macro_results_change_format() {
         let g = w.function(&hir, "g");
         assert_eq!(first.pending_macro_calls, [call]);
         assert_eq!(first.module_format, CommonJs);
-        assert!(!hir[g].is_strict);
+        assert!(!hir[g].is_strict());
         assert_eq!(first.import_sites.len(), 2);
 
         let results = [(call, w.host_data(&Data::Boolean(false)))];
         let (_, second) = w.analyze_tree(&mut hir, &source, &fold, &results);
         assert!(second.pending_macro_calls.is_empty());
         assert_eq!(second.module_format, Esm);
-        assert!(hir[g].is_strict);
+        assert!(hir[g].is_strict());
         assert_eq!(second.import_sites.len(), 1);
 
         let results = [(call, w.host_data(&Data::Boolean(true)))];
         let (_, third) = w.analyze_tree(&mut hir, &source, &fold, &results);
         assert_eq!(third.module_format, CommonJs);
-        assert!(!hir[g].is_strict);
+        assert!(!hir[g].is_strict());
     });
 }
 

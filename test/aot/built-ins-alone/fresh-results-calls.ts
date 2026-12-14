@@ -65,6 +65,26 @@ const ofServers = (member: string, classes: string, text: string[]) =>
   Object.fromEntries([`%HTTPServer%.prototype.${member} > ${classes}`].map(key => [key, text]));
 
 const stats = (bigint: boolean) => `import { statSync } from "node:fs";\nconst stats = statSync(".", { bigint: ${bigint} });`;
+const callsOfFileSystem: Record<string, string[]> = {
+  statSync: [
+    'import { statSync } from "node:fs";\nstatSync(".")',
+    `${stats(false)}\nstats`,
+    `${stats(true)}\nstats`,
+  ],
+  lstatSync: [
+    'import { lstatSync } from "node:fs";\nlstatSync(".")',
+    'import { lstatSync } from "node:fs";\nlstatSync(".", { bigint: true })',
+  ],
+  readdirSync: [
+    'import { readdirSync } from "node:fs";\nreaddirSync("/")',
+    'import { readdirSync } from "node:fs";\nreaddirSync("/", { withFileTypes: true })',
+  ],
+  readFileSync: ['import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")'],
+  fstatSync: [
+    'import { fstatSync } from "node:fs";\nfstatSync(0)',
+    'import { fstatSync } from "node:fs";\nfstatSync(0, { bigint: true })',
+  ],
+};
 const observed = [
   "const { promise, resolve } = Promise.withResolvers();",
   "const observer = new PerformanceObserver(list => (observer.disconnect(), resolve(list)));",
@@ -78,11 +98,13 @@ export const calls: Record<string, string[]> = {
   // The rows under the names of the classes are the constructors'. What native code makes is judged under the methods of the binding, as node:fs hands it on.
   "%Stats%": [`${stats(false)}\nnew stats.constructor(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)`],
   "%BigIntStats%": [`${stats(true)}\nnew stats.constructor(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n)`],
-  "%NodeJSFS%.prototype.statSync": [`${stats(false)}\nstats`, `${stats(true)}\nstats`],
-  "%NodeJSFS%.prototype.lstatSync": ['import { lstatSync } from "node:fs";\nlstatSync(".")', 'import { lstatSync } from "node:fs";\nlstatSync(".", { bigint: true })'],
-  "%NodeJSFS%.prototype.fstatSync": ['import { fstatSync } from "node:fs";\nfstatSync(0)'],
-  "%NodeJSFS%.prototype.readdirSync": ['import { readdirSync } from "node:fs";\nreaddirSync("/")', 'import { readdirSync } from "node:fs";\nreaddirSync("/", { withFileTypes: true })'],
-  "%NodeJSFS%.prototype.readFileSync": ['import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")'],
+  // Only the node:fs of a compiled program holds the functions. A function and the method of its name make what they answer in the same code (node_fs.rs).
+  ...Object.fromEntries(
+    Object.entries(callsOfFileSystem).flatMap(([name, texts]) => [
+      [`%NodeJSFS%.prototype.${name}`, texts],
+      [`native:Bindgen:node_fs_binding.bind.ts:${name}`, texts],
+    ]),
+  ),
   "%NodeJSFS%.prototype.realpathSync": ['import { realpathSync } from "node:fs";\nrealpathSync("/", "buffer")'],
   ...Object.fromEntries(
     ["atime", "birthtime", "ctime", "mtime"].flatMap(name => [
@@ -186,10 +208,17 @@ export const calls: Record<string, string[]> = {
     'new Response("x").headers',
     'Response.json(1, { headers: { first: "1" } }).headers',
   ],
+  "CompressionStream.prototype.readable > ReadableStream": ['new CompressionStream("gzip").readable'],
+  "CompressionStream.prototype.writable > WritableStream": ['new CompressionStream("gzip").writable'],
+  "DecompressionStream.prototype.readable > ReadableStream": ['new DecompressionStream("gzip").readable'],
+  "DecompressionStream.prototype.writable > WritableStream": ['new DecompressionStream("gzip").writable'],
+  "TextDecoderStream.prototype.readable > ReadableStream": ["new TextDecoderStream().readable"],
+  "TextDecoderStream.prototype.writable > WritableStream": ["new TextDecoderStream().writable"],
   "TextEncoderStream.prototype.readable > ReadableStream": ["new TextEncoderStream().readable"],
   "TextEncoderStream.prototype.writable > WritableStream": ["new TextEncoderStream().writable"],
   "TransformStream.prototype.readable > ReadableStream": ["new TransformStream().readable"],
   "TransformStream.prototype.writable > WritableStream": ["new TransformStream().writable"],
+  "WritableStream.prototype.getWriter": ["new WritableStream().getWriter()"],
   "URL.prototype.searchParams > URLSearchParams": ['new URL("https://example.com/a?first=1").searchParams'],
   "FormData.prototype.entries": [`${form}\nform.entries()`],
   "FormData.prototype.keys": [`${form}\nform.keys()`],
@@ -263,6 +292,9 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:event_loop.bind.ts:getActiveTasks": [
     'import { getEventLoopStats } from "bun:internal-for-testing";\ngetEventLoopStats()',
   ],
+  "native:Bindgen:virtual_machine_exports.bind.ts:rustDomainsForTesting": [
+    'import { dedicatedByteRange } from "bun:internal-for-testing";\ndedicatedByteRange.rustDomains()',
+  ],
   "native:Bindgen:headers_jsc.bind.ts:h2LiveCounts": [
     'import { fetchH2Internals } from "bun:internal-for-testing";\nfetchH2Internals.liveCounts()',
   ],
@@ -278,11 +310,17 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:pack_command.bind.ts:readTarball": [
     `import { readTarball } from "bun:internal-for-testing";\n${temporary}\nawait Bun.write(folder + "/a.tgz", await new Bun.Archive({ "package/package.json": "{}" }, { compress: "gzip" }).bytes());\nreadTarball(folder + "/a.tgz")`,
   ],
+  "native:Bindgen:node_tls_binding.bind.ts:getDefaultCA": [
+    'import { getCACertificates, setDefaultCACertificates } from "node:tls";\nsetDefaultCACertificates(getCACertificates("default"));\ngetCACertificates("default")',
+  ],
   "native:NewCppFunction:NodeTLS.cpp:getBundledRootCertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("bundled");\nlist',
   ],
   "native:NewCppFunction:NodeTLS.cpp:getExtraCACertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("extra");\nlist',
+  ],
+  "native:NewCppFunction:NodeTLS.cpp:getOpenSSLDefaultCertificates": [
+    'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("default");\nlist',
   ],
   "native:NewCppFunction:NodeTLS.cpp:getSystemCACertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("system");\nlist',
@@ -361,6 +399,9 @@ export const calls: Record<string, string[]> = {
     'let asked;\nconst server = Bun.serve({\n  port: 0,\n  routes: {\n    "/:name": request => {\n      request.cookies.set("first", "1");\n      asked = request.clone().cookies;\n      return new Response("x");\n    },\n  },\n});\nawait fetch(new URL("/a", server.url));\nawait server.stop(true);\nasked',
   ],
   "%BlockList%": ['import { BlockList } from "node:net";\nnew BlockList()'],
+  "%MIMEParams%": ['import { MIMEParams } from "node:util";\nnew MIMEParams()'],
+  "%MIMEType%": ['import { MIMEType } from "node:util";\nnew MIMEType("text/plain;a=b")'],
+  "%ChannelWrap%": ['import { Resolver } from "node:dns";\nnew (new Resolver()._handle.constructor)(-1, 4, 0)'],
   "%SocketAddress%": [
     'import { SocketAddress } from "node:net";\nnew SocketAddress({ address: "127.0.0.1", port: 1 })',
   ],
@@ -372,7 +413,7 @@ export const calls: Record<string, string[]> = {
     'import { createZstdCompress } from "node:zlib";\nnew (createZstdCompress()._handle.constructor)(10)',
   ],
   "%SecureContext%": ['import { createSecureContext } from "node:tls";\ncreateSecureContext().context'],
-  "%TypedArray%": ["new Uint8Array(2)"],
+  "%HTTPParser%": ['import { HTTPParser } from "node:_http_common";\nnew HTTPParser()'],
   CompressionStream: ['new CompressionStream("gzip")'],
   DecompressionStream: ['new DecompressionStream("gzip")'],
   FinalizationRegistry: ["new FinalizationRegistry(() => {})"],
@@ -380,6 +421,11 @@ export const calls: Record<string, string[]> = {
   Iterator: ["new (class extends Iterator {})()"],
   URL: ['new URL("https://user:secret@example.com:8080/a/b?first=1#part")', 'new URL("/a", "https://example.com")'],
   URLPattern: ['new URLPattern({ pathname: "/a/:b" })', 'new URLPattern("/a/*", "https://example.com")'],
+  "URLPattern.prototype.exec": [
+    'new URLPattern({ pathname: "/a/:b" }).exec("https://example.com/a/1")',
+    'new URLPattern({ pathname: "/a/:b?" }).exec({ pathname: "/a" })',
+    'new URLPattern().exec("/a", "https://example.com")',
+  ],
   "Error.prepareStackTrace > Array": [
     'let handed;\nError.prepareStackTrace = (error, sites) => ((handed = sites), "");\nvoid new Error("x").stack;\nError.prepareStackTrace = undefined;\nhanded',
   ],
@@ -531,7 +577,6 @@ const ofTheCompiler = "the compiler puts it in the place of other calls: only co
 const ofOneModule = (module: string) => `only ${module} holds it, and hands it to nobody`;
 const withCertificate =
   "it takes a server with a certificate; the native code that makes the object is the one of a server without";
-const withAssertions = "no server is of this class in a build without assertions";
 const alwaysThrows = "the constructor throws whatever it is given";
 
 /** Rows that are not called, by what their paths look like. */
@@ -562,6 +607,7 @@ export const notCalled: Record<string, string> = {
   "%Expect%": alwaysThrows,
   "%ExpectTypeOf%": alwaysThrows,
   "%ServerWebSocket%": alwaysThrows,
+  "%TypedArray%": alwaysThrows,
   "%LinkTimeConstant:arrayFromFastWithoutMapFn%": ofTheEngine,
   "%LinkTimeConstant:asyncFromSyncIteratorCreate%": ofTheEngine,
   "%AsyncFromSyncIterator%.prototype.next": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
@@ -594,14 +640,18 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryEntries": ofTheCompiler,
   "%CompilerHelpers%.plainQueryKeys": ofTheCompiler,
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
+  "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
+  "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
+  "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),
   "native:Bindgen:node_fs_binding.bind.ts:binding": ofOneModule("internal/fs/binding"),
+  "native:Bindgen:node_tls_binding.bind.ts:getDefaultCACertificateTypes": ofOneModule("node:tls"),
+  "native:Bindgen:node_util_binding.bind.ts:diffNumbers": ofOneModule("internal/util/diff"),
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:internalErrorEntries": ofOneModule("node:util"),
-  "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": ofOneModule("internal/url"),
   "native:NewCppFunction:BunCompiledModules.cpp:jsFunctionCallOwnFunctionsWithoutParameters": ofOneModule(
     "ahead-of-time/internal/primordials",
   ),
@@ -609,6 +659,7 @@ export const notCalled: Record<string, string> = {
     "native code hands it to a function of builtins/stdio, which hands it to nobody",
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": ofOneModule("node:tls"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
+  "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",
   "node:module.findSourceMap": "it answers undefined for every file that was tried",
   "Bun.secrets.delete": "it writes to the store of secrets of the operating system",
@@ -616,19 +667,12 @@ export const notCalled: Record<string, string> = {
   "Bun.secrets.set": "it writes to the store of secrets of the operating system",
   "process.nextTick > Array": "the list goes to a function of internal/process/task_queues, which hands it to nobody",
   ...Object.fromEntries(
-    ["ServerWebSocket", "Request", "BunRequest", "ArrayBuffer Blob Buffer Uint8Array"].flatMap(classes => [
-      [`%HTTPSServer%.prototype.reload > ${classes}`, withCertificate],
-      [`%DebugHTTPSServer%.prototype.reload > ${classes}`, withAssertions],
-      [`%DebugHTTPServer%.prototype.reload > ${classes}`, withAssertions],
+    ["ServerWebSocket", "Request", "BunRequest", "ArrayBuffer Blob Buffer Uint8Array"].map(classes => [
+      `%HTTPSServer%.prototype.reload > ${classes}`,
+      withCertificate,
     ]),
   ),
   "%HTTPSServer%.prototype.address": withCertificate,
-  "%DebugHTTPSServer%.prototype.address": withAssertions,
-  "%DebugHTTPServer%.prototype.address": withAssertions,
   "%HTTPSServer%.prototype.requestIP": withCertificate,
-  "%DebugHTTPSServer%.prototype.requestIP": withAssertions,
-  "%DebugHTTPServer%.prototype.requestIP": withAssertions,
   "%HTTPSServer%.prototype.fetch > Request": withCertificate,
-  "%DebugHTTPSServer%.prototype.fetch > Request": withAssertions,
-  "%DebugHTTPServer%.prototype.fetch > Request": withAssertions,
 };

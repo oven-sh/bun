@@ -1,3 +1,6 @@
+use bun_sort::SortByNumber;
+use core::cmp::Reverse;
+
 pub(crate) const CHAR_FREQ_COUNT: usize = 64;
 
 #[derive(Copy, Clone, Default)]
@@ -69,19 +72,7 @@ impl CharFreq {
                 };
             }
 
-            // Do NOT route through `CharAndCount::less_than` and map
-            // false→Greater — that comparator never returns `Equal`, which
-            // violates `sort_unstable_by`'s total-order contract (Rust 1.81+
-            // is permitted to panic on inconsistent comparators). `index` is
-            // unique so equality is unreachable in practice, but keep the
-            // comparator well-formed regardless.
-            arr.sort_unstable_by(|a, b| {
-                // descending by count, then ascending by (index, char).
-                b.count
-                    .cmp(&a.count)
-                    .then_with(|| a.index.cmp(&b.index))
-                    .then_with(|| a.char.cmp(&b.char))
-            });
+            arr.sort_by_number(|it| (Reverse(it.count), it.index as u32));
 
             break 'brk arr;
         };

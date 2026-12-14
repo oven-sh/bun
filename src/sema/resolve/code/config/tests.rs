@@ -463,6 +463,7 @@ fn settings_start_from_command_line() {
         experimental_decorators: false,
         emits_decorator_metadata: false,
         use_define_for_class_fields: None,
+        bun_run_assigns_class_fields: false,
     };
     assert_eq!(settings(&create_host(""), "/app/a.tsx"), expected);
     assert_eq!(lib_settings("{}"), expected);
@@ -615,8 +616,12 @@ fn pragmas_override_one_member_each() {
             _ => atoms.intern(text.as_bytes()),
         });
         let pragmas = JsxPragmas {
-            classic,
-            is_development: None,
+            runtime: classic.map(|classic| match classic {
+                true => JsxRuntimePragma::Classic,
+                false => JsxRuntimePragma::Automatic {
+                    is_development: None,
+                },
+            }),
             factory,
             fragment_factory,
             import_source,
@@ -638,8 +643,9 @@ fn pragma_overrides_development() {
         (None, [false, true]),
     ] {
         let pragmas = JsxPragmas {
-            classic: Some(false),
-            is_development: written,
+            runtime: Some(JsxRuntimePragma::Automatic {
+                is_development: written,
+            }),
             ..JsxPragmas::default()
         };
         let found = [false, true].map(|is_development| {

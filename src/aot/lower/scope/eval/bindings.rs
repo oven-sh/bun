@@ -3,7 +3,7 @@ use bun_sema::bind::{
     Binding, BindingKind, Bound, CodeUnit, Decl, EvalScope, PrivateMembers, ScopeId, ScopeKind,
     SymbolId, is_among_parameters,
 };
-use bun_sema::hir::{self, ClassId, ExprId, MemberId};
+use bun_sema::hir::{self, ClassId, ClassSide, ExprId, MemberId};
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -11,7 +11,6 @@ use super::EvalContext;
 use crate::ir::generated::{EvalBinding, EvalBindingKind, EvalScopeFlags, HomeObjectKind};
 use crate::ir::{ClassSlot, StringId, ValueId, VariableKey};
 use crate::lower::captures::Capture;
-use crate::lower::member::PropertyName;
 use crate::lower::private_names::{PrivateBinding, PrivateHolder};
 use crate::lower::scope::{
     ArgumentsObject, BindingForm, BindingRef, ScopeSlot, Storage, environments, find_entry,
@@ -94,6 +93,21 @@ fn find_functions_entered_from_parameters(
     entered
 }
 
+fn name_private_functions_by_index(bindings: &mut [EvalBinding]) {
+    for (index, binding) in bindings.iter_mut().enumerate() {
+        if matches!(
+            binding.kind,
+            EvalBindingKind::PrivateMethod | EvalBindingKind::PrivateAccessor
+        ) {
+            for distance in [&mut binding.function, &mut binding.setter]
+                .into_iter()
+                .flatten()
+            {
+                *distance = index as u32 - *distance;
+            }
+        }
+    }
+}
 fn class_slot(scope: ScopeId, slot: ClassSlot) -> BindingRef {
     BindingRef::Slot(scope, ScopeSlot::Class(slot))
 }
@@ -102,7 +116,7 @@ impl FileLowering<'_, '_, '_, '_> {
     fn has_location(&self, stored: BindingRef) -> bool {
         let placement = self.scopes.placement(stored);
         placement.is_some_and(|placement| match placement.storage {
-            Storage::Field { .. } | Storage::Variable(_) => true,
+            Storage::Field { .. } | Storage::Variable(_) | Storage::Instance { .. } => true,
             Storage::Local => false,
         })
     }
@@ -114,7 +128,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 placement.is_none_or(|placement| matches!(placement.storage, Storage::Variable(_)))
             }
             BindingForm::Import => match self.inputs.modules.import_binding(self.file, symbol) {
-                ImportBinding::Variable(_) => !self.may_be_answered_by_mock(symbol),
+                ImportBinding::Variable(variable) => {
+                    !self.may_be_answered_by_mock(symbol)
+                        && !self.inputs.modules.has_instances(variable.file)
+                }
                 ImportBinding::Synthetic(export) => is_filled_by_loader(self, export),
                 ImportBinding::CapturedBuiltin { .. }
                 | ImportBinding::BuiltinMember { .. }
@@ -163,7 +180,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let variables = BindingRef::Slot(file_scope, slot);
             self.file.scopes.placement(variables).is_some()
         });
-        let names = self.file.bound.ids(eval_scope.file_symbols);
+        let names = self.file.bound.ids(eval_scope.names_of_file());
         let (listed_once, handed_over): (Vec<SymbolId>, Vec<SymbolId>) =
             names.partition(|&symbol| {
                 !holds_variables_of_evals && self.file.is_reached_without_operand(symbol)
@@ -173,7 +190,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             context: EvalContext {
                 flags: EvalScopeFlags::default(),
                 this_scope: None,
-                owner: CodeUnit::File,
                 class: None,
             },
             entered_from_parameters: FunctionScopes::new(),
@@ -235,6 +251,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             from = bound.scopes[scope.idx()].kind;
         }
         record.bindings.shared_sort_by_key(|binding| binding.depth);
+        name_private_functions_by_index(&mut record.bindings);
         (record.bindings, record.operands)
     }
 }
@@ -299,7 +316,10 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let file = &*self.lowering.file;
         let import = file.inputs.modules.import_binding(file.file, symbol);
         match import {
-            ImportBinding::Variable(_) if file.may_be_answered_by_mock(symbol) => {
+            ImportBinding::Variable(variable)
+                if file.may_be_answered_by_mock(symbol)
+                    || file.inputs.modules.has_instances(variable.file) =>
+            {
                 let value = self.lowering.get_import(symbol);
                 self.add_value(binding, value);
             }
@@ -369,7 +389,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
 
     fn add_owner_bindings(&mut self, scope: ScopeId, depth: u32) {
         let flags = self.context.flags;
-        let owner = self.context.owner;
+        let owner = self.lowering.file.bound.code_unit(scope);
         let arguments_depth = self.compute_parameter_depth(Binding::Arguments(owner), scope, depth);
         self.add_arguments_binding(owner, arguments_depth);
         let new_target = BindingRef::Slot(scope, ScopeSlot::NewTarget);
@@ -425,8 +445,8 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let allows_super_call = context.class == Some(class)
             && context.flags.contains(EvalScopeFlags::ALLOWS_SUPER_CALL);
         let names = || bound.private_names_of_class(class);
-        let has_static_name = names().any(|(_, name)| name.is_static);
-        let has_instance_name = names().any(|(_, name)| !name.is_static);
+        let has_static_name = names().any(|(_, name)| name.side == ClassSide::Static);
+        let has_instance_name = names().any(|(_, name)| name.side == ClassSide::Instance);
         if allows_super_call || has_static_name {
             let binding = create_binding(EvalBindingKind::ClassObject, None, depth);
             self.add_stored(binding, stored_class_object);
@@ -462,6 +482,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         resolved: PrivateBinding,
         scope: ScopeId,
     ) {
+        let depth = binding.depth;
         let (kind, function, setter) = match resolved.members {
             PrivateMembers::AutoAccessor(member) if resolved.is_decorated => {
                 match resolved.holder {
@@ -470,14 +491,9 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
                     }
                     PrivateHolder::ClassObject => {}
                 }
-                let stored_pair = class_slot(scope, ClassSlot::PrivateMethod(member));
-                let pair = self.lowering.get_stored(stored_pair);
-                let [function, setter] = [known::get, known::set].map(|name| {
-                    let key = self.lowering.file.name_key(name);
-                    let function = self.lowering.emit_get(pair, PropertyName::Constant(key));
-                    Some(self.add_value_operand(function))
-                });
-                (EvalBindingKind::PrivateAccessor, function, setter)
+                let kind = EvalBindingKind::PrivateAccessorPair;
+                let pair = self.add_private_function(kind, scope, Some(member), depth);
+                (EvalBindingKind::PrivateAccessor, pair, pair)
             }
             PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
                 match resolved.holder {
@@ -489,25 +505,38 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
                 return;
             }
             PrivateMembers::Method(member) => {
-                let function = self.add_private_function(scope, Some(member));
+                let kind = EvalBindingKind::PrivateFunction;
+                let function = self.add_private_function(kind, scope, Some(member), depth);
                 (EvalBindingKind::PrivateMethod, function, None)
             }
             PrivateMembers::Accessor { getter, setter } => {
-                let function = self.add_private_function(scope, getter);
-                let setter = self.add_private_function(scope, setter);
+                let kind = EvalBindingKind::PrivateFunction;
+                let function = self.add_private_function(kind, scope, getter, depth);
+                let setter = self.add_private_function(kind, scope, setter, depth);
                 (EvalBindingKind::PrivateAccessor, function, setter)
             }
         };
+        let position = self.bindings.len() as u32;
+        let distance_to = |function: Option<u32>| function.map(|function| position - function);
         self.bindings.push(EvalBinding {
             kind,
-            function,
-            setter,
+            function: distance_to(function),
+            setter: distance_to(setter),
             ..binding
         });
     }
 
-    fn add_private_function(&mut self, scope: ScopeId, member: Option<MemberId>) -> Option<u32> {
-        Some(self.add_stored_operand(class_slot(scope, ClassSlot::PrivateMethod(member?))))
+    fn add_private_function(
+        &mut self,
+        kind: EvalBindingKind,
+        scope: ScopeId,
+        member: Option<MemberId>,
+        depth: u32,
+    ) -> Option<u32> {
+        let stored = class_slot(scope, ClassSlot::PrivateMethod(member?));
+        let position = self.bindings.len() as u32;
+        self.add_stored(create_binding(kind, None, depth), stored);
+        (self.bindings.len() as u32 > position).then_some(position)
     }
 
     fn add_commonjs_bindings(&mut self, depth: u32) {
@@ -520,7 +549,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             }
             return;
         }
-        if self.context.owner == CodeUnit::File {
+        if self.context.this_scope.is_none() {
             self.add_arguments_binding(CodeUnit::File, depth);
         }
         let scope = module::file_scope(self.lowering.file);
@@ -571,6 +600,16 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         };
         match placement.storage {
             Storage::Variable(key) => self.add_variable(binding, key),
+            Storage::Instance { field } => {
+                let instance = self.lowering.get_module_instance();
+                let operand = self.add_value_operand(instance);
+                self.bindings.push(EvalBinding {
+                    layout: Some(environments::instance_layout(self.lowering.file)),
+                    field: Some(field),
+                    operand: Some(operand),
+                    ..binding
+                });
+            }
             Storage::Field { scope, field } if self.lowering.can_reach_environment(scope) => {
                 let operand = match find_entry(&self.environments, scope) {
                     Some(operand) => operand,

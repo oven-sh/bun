@@ -1,14 +1,16 @@
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
-use bun_sema::fold::Decisions;
 use bun_sema::hir::{
-    self, ClassId, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId, PropKey, Span,
+    self, ClassId, ClassSide, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId,
+    PropKey, Span,
 };
 use bun_sema::program::{CompiledModule, FileId};
 use smallvec::{SmallVec, smallvec};
 
+use super::constructor::find_initial_fields;
 use super::{
-    ClassElement, ClassPlan, ClassTransform, FieldSemantics, FieldValue, InitializerCall,
-    InjectionPoint, KeyThatHoldsDecorators, PrintedForEachObject,
+    ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics, FieldValue,
+    FieldsInConstructor, InitializerCall, InjectionPoint, KeyThatHoldsDecorators,
+    PrintedConstructor, PrintedForEachObject,
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
@@ -36,6 +38,11 @@ pub(in crate::lower) fn decorators_of<'h>(
 
 pub(in crate::lower) fn has_decorators(hir: &hir::File<'_>, modifiers: Span<ModifierId>) -> bool {
     decorators_of(hir, modifiers).next().is_some()
+}
+
+/// The slot is undefined until the decorators have run, and what they run may read it.
+pub(in crate::lower) fn is_filled_by_decorators(hir: &hir::File<'_>, slot: ClassSlot) -> bool {
+    matches!(slot, ClassSlot::PrivateMethod(member) if has_decorators(hir, hir[member].modifiers))
 }
 
 pub(in crate::lower) fn is_declaration_only(hir: &hir::File<'_>, member: MemberId) -> bool {
@@ -70,9 +77,9 @@ pub(in crate::lower) fn brand_is_of_methods(
     class: ClassId,
 ) -> bool {
     let has_private_method = bound.runtime.is_computed()
-        && bound
-            .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static && !matches!(name.members, PrivateMembers::Field(_)));
+        && bound.private_names_of_class(class).any(|(_, name)| {
+            name.side == ClassSide::Instance && !matches!(name.members, PrivateMembers::Field(_))
+        });
     has_private_method
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -90,7 +97,7 @@ pub(in crate::lower) fn has_instance_brand(
     let has_private_name = bound.runtime.is_computed()
         && bound
             .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static);
+            .any(|(_, name)| name.side == ClassSide::Instance);
     has_private_name
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -181,13 +188,17 @@ pub(in crate::lower) fn find_fields_under_signed_members(
 
 fn has_key_folded_by_bun_run(
     hir: &hir::File<'_>,
-    decisions: &Decisions<'_>,
+    compiled: &CompiledModule<'_>,
     member: MemberId,
 ) -> bool {
     let PropKey::Computed(key) = hir.runtime_member_key(member) else {
         return false;
     };
-    decisions.is_string_or_number_in_bun_run(hir, hir.skip_type_assertions(key))
+    let (decisions, key) = (&compiled.analysis.decisions, hir.skip_type_assertions(key));
+    match compiled.settings.bun_run_assigns_class_fields {
+        true => decisions.is_string_or_number_under_minify_syntax(hir, key),
+        false => decisions.is_string_or_number_in_bun_run(hir, key),
+    }
 }
 
 fn find_injection_point(hir: &hir::File<'_>, class: ClassId, constructor: FnId) -> InjectionPoint {
@@ -343,11 +354,10 @@ pub(super) fn plan_class(
     let is_asked_to_assign = hir.has_typescript_semantics()
         && compiled.settings.use_define_for_class_fields == Some(false)
         && transform != ClassTransform::Standard;
-    let decisions = &compiled.analysis.decisions;
     let keeps_fields = runtime_members(hir, class).any(|member| {
         has_computed_field_key(hir, member)
             && !hir[member].flags.contains(Flags::STATIC)
-            && !has_key_folded_by_bun_run(hir, decisions, member)
+            && !has_key_folded_by_bun_run(hir, compiled, member)
             && !fields_under_signed_members.contains(&member)
     });
     let field_semantics = if is_asked_to_assign && !keeps_fields {
@@ -419,20 +429,40 @@ fn find_member_slot(
     }
 }
 
-pub(in crate::lower) fn fields_evaluated_in_constructor(
+pub(in crate::lower) fn find_fields_evaluated_in_constructor<'t, 's>(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     compiled: &CompiledModule<'_>,
     fields_under_signed_members: &[MemberId],
     class: ClassId,
-) -> SmallVec<[MemberId; 4]> {
+    get_text: &dyn Fn() -> ClassText<'t, 's>,
+) -> FieldsInConstructor {
     let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
-    let injected = plan.injected_elements.iter();
-    let fields = injected.filter_map(|element| match *element {
+    let assigned = plan.injected_elements.iter();
+    let assigned = assigned.filter_map(|element| match *element {
         ClassElement::AssignedField { member } => Some(member),
         _ => None,
     });
-    fields.collect()
+    let with_value = plan.instance_elements.iter();
+    let with_value = with_value.filter_map(|element| match *element {
+        ClassElement::Field {
+            member,
+            value: FieldValue::Initializer,
+        } => Some(member),
+        _ => None,
+    });
+    let mut defined: SmallVec<[MemberId; 4]> = with_value.collect();
+    let is_at_birth = |constructor| {
+        !is_derived_class(hir, class)
+            && find_initial_fields(get_text(), &plan, constructor).is_some()
+    };
+    if !defined.is_empty() && !plan.constructor.is_some_and(is_at_birth) {
+        defined.clear();
+    }
+    FieldsInConstructor {
+        assigned: assigned.collect(),
+        defined,
+    }
 }
 
 pub(in crate::lower) fn is_printed_as_getter_and_setter(
@@ -476,7 +506,8 @@ fn find_what_standard_decorators_print(
         waits_for_field = is_decorated(member);
         printed.stands_at_statement |= waits_for_field;
     }
-    printed.makes_constructor = waits_for_field || (runs_before_first_field && !has_field);
+    printed.constructor =
+        PrintedConstructor::made_if(waits_for_field || (runs_before_first_field && !has_field));
     printed
 }
 
@@ -562,36 +593,22 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     let printed = match plan.transform {
         ClassTransform::Standard => find_what_standard_decorators_print(hir, class),
         _ if plan.field_semantics == FieldSemantics::Assign => PrintedForEachObject {
-            makes_constructor: runtime_members(hir, class).any(is_instance_field),
+            constructor: PrintedConstructor::made_if(
+                runtime_members(hir, class).any(is_instance_field),
+            ),
             ..PrintedForEachObject::default()
         },
         ClassTransform::Legacy => PrintedForEachObject {
-            makes_constructor: moves_fields,
+            constructor: PrintedConstructor::made_if(moves_fields),
             stands_at_statement: moves_fields && plan.constructor.is_none(),
             ..PrintedForEachObject::default()
         },
         ClassTransform::None => PrintedForEachObject::default(),
     };
     PrintedForEachObject {
-        written_constructor: plan.constructor,
-        makes_constructor: printed.makes_constructor && plan.constructor.is_none(),
+        constructor: (plan.constructor).map_or(printed.constructor, PrintedConstructor::Written),
         ..printed
     }
-}
-
-pub(in crate::lower) fn is_evaluated_in_constructor(
-    hir: &hir::File<'_>,
-    bound: &Bound<'_>,
-    compiled: &CompiledModule<'_>,
-    fields_under_signed_members: &[MemberId],
-    member: MemberId,
-) -> bool {
-    let Some(class) = bound.member_class(member) else {
-        return false;
-    };
-    let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
-    let field = ClassElement::AssignedField { member };
-    plan.injected_elements.contains(&field)
 }
 
 pub(in crate::lower) fn class_slots(

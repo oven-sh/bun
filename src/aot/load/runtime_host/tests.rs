@@ -3,7 +3,7 @@ use bun_builtin_sources::Archive;
 use bun_sema::hir::FileKind;
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::program::HostModuleId;
-use bun_sema::resolve::{CodeImportForm, CodeRead, LoaderRequest, ParseOptions};
+use bun_sema::resolve::{CodeImportForm, CodeRead, JsDocComments, LoaderRequest, ParseOptions};
 use bun_sema::session::Session;
 
 use super::*;
@@ -51,11 +51,10 @@ impl<'s> Fixture<'_, 's> {
     fn parse(&self, path: &[u8]) -> ParsedCode<'s> {
         let settings = default_settings();
         let request = CodeParseRequest {
-            package_module_type: DeclaredModuleType::Unknown,
             path,
             loader: BY_NAME,
             options: ParseOptions::default(),
-            reads_jsdoc: true,
+            jsdoc: JsDocComments::Read,
             settings: &settings,
             declared_module_type: DeclaredModuleType::Unknown,
         };
@@ -310,8 +309,8 @@ fn payload_kind_follows_file_kind() {
         ];
         for (path, kind) in cases {
             let (parsed, name) = (fixture.parse(path), BStr::new(path));
-            assert_eq!(parsed.hir.kind, FileKind::Ts, "{name}");
-            assert!(!parsed.hir.is_js && !parsed.hir.has_errors, "{name}");
+            assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts), "{name}");
+            assert!(!parsed.hir.is_js() && !parsed.hir.has_errors, "{name}");
             assert!(parsed.host_values.is_empty());
             let source = payload_of(&parsed);
             assert_eq!((source.kind, source.loader), (kind, Loader::Ts), "{name}");
@@ -375,13 +374,10 @@ fn unknown_host_path_is_unreadable() {
             panic!("no read of the archive is deferred");
         };
         assert!(code.is_empty());
-        let unreadable: [&[u8]; 3] = [
-            MISSING_SOURCE,
-            b"/$bun/plugin/v/config",
-            MISSING_PROGRAM_FILE,
-        ];
+        let unreadable: [&[u8]; 2] = [MISSING_SOURCE, b"/$bun/plugin/v/config"];
         assert_eq!(host.take_unreadable(), unreadable);
         assert!(host.take_unreadable().is_empty());
+        assert_eq!(host.disk.take_unreadable(), [MISSING_PROGRAM_FILE]);
         assert!(fixture.take_messages().is_empty());
     });
 }

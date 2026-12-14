@@ -1,6 +1,6 @@
 use super::{
-    BindInput, ExportBinding, ImportPhase, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest,
-    bind_modules,
+    BindInput, ExportBinding, ExportOrigin, ImportPhase, ModuleExport, ModuleGraph, ModuleRef,
+    ModuleRequest, RequestForm, bind_modules,
 };
 use crate::compile::testing::{
     default_settings, with_bind_input, with_bind_input_of_test_files, with_runtime_bind_input,
@@ -88,7 +88,7 @@ pub(crate) fn describe_module(
     let interop = graph.interop(ModuleRef::File(file));
     let (kind, rule, result) = (interop.kind, interop.export_rule, interop.require_result);
     let mut lines = vec![format!("kind {kind:?} {rule:?} {result:?}")];
-    if interop.answers_loader_with_namespace {
+    if interop.loader_returns_namespace {
         lines.push(String::from("namespace for the loader"));
     }
     if graph.has_top_level_await(file) {
@@ -125,21 +125,21 @@ pub(crate) fn describe_requests_of(
 fn describe_request(input: &BindInput<'_, '_>, request: ModuleRequest) -> String {
     let target = describe_module_ref(input, request.target);
     let mut line = format!("request {target}");
-    match request.kind {
+    match request.kind() {
         ModuleRequestKind::Import => {}
         ModuleRequestKind::Require => line.push_str(" require"),
     }
-    if !request.completes {
+    if let RequestForm::Require { completes: false } = request.form {
         line.push_str(" may-be-half-done");
     }
     match request.phase {
         ImportPhase::Evaluation => {}
         ImportPhase::Defer => line.push_str(" defer"),
     }
-    if request.is_dynamic_star_export {
+    if request.is_dynamic_star_export() {
         line.push_str(" dynamic-star");
     }
-    if request.is_hoisted {
+    if let RequestForm::Import { is_hoisted: true } = request.form {
         line.push_str(" hoisted");
     }
     line
@@ -153,11 +153,11 @@ fn describe_export(
     let name = atom_text(input, export.name);
     let binding = describe_binding(graph, input, export.binding);
     let mut line = format!("export {name} = {binding}");
-    if export.is_from_star_export {
+    if let ExportOrigin::Star { can_be_ambiguous } = export.origin {
         line.push_str(" star");
-    }
-    if export.can_be_ambiguous {
-        line.push_str(" can-be-ambiguous");
+        if can_be_ambiguous {
+            line.push_str(" can-be-ambiguous");
+        }
     }
     line
 }
@@ -200,7 +200,7 @@ pub(crate) fn describe_module_ref(input: &BindInput<'_, '_>, module: ModuleRef) 
         ModuleRef::Inner { file, callback } => {
             format!("{}#{}", project_path(input, file), callback.0)
         }
-        ModuleRef::Face(file) => format!("face:{}", project_path(input, file)),
+        ModuleRef::Facade(file) => format!("facade:{}", project_path(input, file)),
         ModuleRef::Check(file) => format!("check:{}", project_path(input, file)),
         ModuleRef::Runtime(module) => format!("runtime:{module:?}"),
         ModuleRef::External { specifier, .. } => {

@@ -12,6 +12,7 @@ mod tests;
 pub(crate) enum Prologue {
     Directives,
     None,
+    NoneInModuleBlock,
 }
 
 #[derive(Copy, Clone)]
@@ -42,7 +43,7 @@ pub(super) fn pragma_error_kind(
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(super) fn flags_of(&self, kind: &ExprKind) -> ExprFlags {
         match *kind {
@@ -117,21 +118,36 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let is_of_file = self.has_context(ctx::TOP_LEVEL);
         let Some(&Stmt {
             kind: StmtKind::Expr(expr),
+            start,
             ..
         }) = self.f.stmts.get(statement.idx())
         else {
-            return is_of_file && !self.f.is_js && self.f.is_erased_statement(statement);
+            return (is_of_file || self.options.compiles)
+                && !self.f.is_js()
+                && self.f.is_erased_statement(statement);
         };
         let is_transpiled = self.options.compiles && find_transpiled_mark(self.lx.src).is_none();
-        let raw = match is_of_file && is_transpiled {
-            true => self.f.value_read_as_directive(expr),
-            false => self.text_of_directive(expr),
+        // As the bundler reads it: the string is the first token, and types may follow it.
+        let text = match is_transpiled {
+            true => self.f.skip_type_assertions(expr),
+            false => expr,
         };
-        let Some(raw) = raw else {
+        if self
+            .f
+            .exprs
+            .get(text.idx())
+            .is_none_or(|it| it.pos != start)
+        {
+            return false;
+        }
+        let Some(raw) = self.text_of_directive(text) else {
             return false;
         };
         if let Some(it) = self.f.stmts.get_mut(statement.idx()) {
             it.kind = StmtKind::Directive { expr, raw };
+        }
+        if !is_of_file && self.options.compiles {
+            self.f.rare_syntax |= rare::DIRECTIVE_IN_FUNCTION;
         }
         if raw == known::use_strict && (is_of_file || self.options.compiles) {
             self.context |= ctx::STRICT;
@@ -157,26 +173,32 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         Some(self.atom(text.unwrap_or_default()))
     }
 
-    pub(super) fn is_strict_body(&self, body: FnBody) -> bool {
-        self.has_context(ctx::STRICT)
+    pub(super) fn strictness_of_body(&self, body: FnBody) -> Strictness {
+        if self.has_context(ctx::STRICT)
             || self.options.compiles
                 && self.f.rare_syntax & rare::DIRECTIVE_IN_FUNCTION != 0
                 && self.f.has_use_strict_directive(body)
+        {
+            Strictness::BySyntax
+        } else {
+            Strictness::Sloppy
+        }
     }
 
     pub(super) fn is_module_declaration(&self, statement: StmtId) -> bool {
         let is_import = |it: &Stmt| matches!(it.kind, StmtKind::Import(_));
         self.f.is_export_declaration(statement)
-            || self.f.is_js && self.f.stmts.get(statement.idx()).is_some_and(is_import)
+            || self.f.is_js() && self.f.stmts.get(statement.idx()).is_some_and(is_import)
     }
 
     pub(super) fn set_file_strictness(&mut self, has_module_declaration: bool) {
         if has_module_declaration {
             return self.f.set_strict_by_syntax();
         }
-        let is_strict = self.has_context(ctx::STRICT);
-        self.f.is_strict = is_strict;
-        self.f.is_strict_by_syntax = is_strict;
+        self.f.strictness = match self.has_context(ctx::STRICT) {
+            true => Strictness::BySyntax,
+            false => Strictness::Sloppy,
+        };
     }
 
     pub(super) fn sort_runtime_side_tables(&mut self) {

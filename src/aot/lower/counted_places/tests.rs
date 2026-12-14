@@ -6,12 +6,16 @@ use crate::lower::{Fragment, LoweringOptions};
 fn lower(source: &str) -> Fragment {
     let options = LoweringOptions {
         platform: host_platform(),
-        embeds_function_text: false,
+        embeds_function_source: false,
+        reparses_function_sources: false,
         removable: Default::default(),
         minifies_identifiers: false,
+        minifies_whitespace: false,
         obfuscates: false,
+        lists_names_in_map: false,
         counts_executions: true,
         runs_tests: false,
+        divides_small_files: false,
     };
     let mut lowered = lower_program(&[("main.ts", source)], options);
     assert_eq!(lowered.len(), 1);

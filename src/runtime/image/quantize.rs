@@ -33,14 +33,14 @@ struct ColorBox {
 }
 
 impl ColorBox {
-    fn widest_channel(self) -> u8 {
-        let mut best: u8 = 0;
+    fn widest_channel(self) -> usize {
+        let mut best: usize = 0;
         let mut span: i32 = -1;
         for c in 0..4usize {
             let s: i32 = i32::from(self.max[c]) - i32::from(self.min[c]);
             if s > span {
                 span = s;
-                best = u8::try_from(c).expect("int cast");
+                best = c;
             }
         }
         best
@@ -50,6 +50,16 @@ impl ColorBox {
 unsafe extern "C" {
     fn bun_image_nearest_palette(palette: *const u8, k: u32, r: i32, g: i32, b: i32, a: i32)
     -> u32;
+}
+
+/// The index of the RGBA entry of `palette` that is closest to the colour.
+fn nearest_palette(palette: &[u8], [r, g, b, a]: [u8; 4]) -> u8 {
+    let k = (palette.len() / 4) as u32;
+    // SAFETY: the kernel reads `k` entries of four bytes, and channels of 8 bits do not overflow its distance.
+    let index = unsafe {
+        bun_image_nearest_palette(palette.as_ptr(), k, r.into(), g.into(), b.into(), a.into())
+    };
+    u8::try_from(index).unwrap()
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +97,7 @@ pub(crate) fn quantize(
         let mut best: i32 = -1;
         for (i, b) in boxes.iter().enumerate() {
             let c = b.widest_channel();
-            let s: i32 = i32::from(b.max[c as usize]) - i32::from(b.min[c as usize]);
+            let s: i32 = i32::from(b.max[c]) - i32::from(b.min[c]);
             if s > best {
                 best = s;
                 pick = i;
@@ -106,7 +116,7 @@ pub(crate) fn quantize(
         let slice = &mut order[b.lo as usize..b.hi as usize];
         // u32 ×4 overflows past ~1.07B pixels (allowed when the user raises
         // `maxPixels`); the other order-index sites already widen first.
-        slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch as usize]);
+        slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch]);
         let mid = b.lo + (b.hi - b.lo) / 2;
         boxes[pick] = shrink(rgba, &order, b.lo, mid);
         boxes.push(shrink(rgba, &order, mid, b.hi));
@@ -133,24 +143,13 @@ pub(crate) fn quantize(
 
     let mut indices = vec![0u8; n as usize];
     if opts.dither {
-        map_floyd_steinberg(rgba, w, h, &palette, k, &mut indices)?;
+        map_floyd_steinberg(rgba, w, h, &palette, &mut indices)?;
     } else {
         // Direct nearest-entry mapping. k ≤ 256; the inner search is the
         // highway-dispatched kernel so it runs under the best -march.
         for px in 0..n as usize {
             let p = &rgba[px * 4..][..4];
-            // SAFETY: palette is a valid `[k*4]u8` buffer; FFI fn is pure.
-            indices[px] = u8::try_from(unsafe {
-                bun_image_nearest_palette(
-                    palette.as_ptr(),
-                    u32::from(k),
-                    i32::from(p[0]),
-                    i32::from(p[1]),
-                    i32::from(p[2]),
-                    i32::from(p[3]),
-                )
-            })
-            .unwrap();
+            indices[px] = nearest_palette(&palette, [p[0], p[1], p[2], p[3]]);
         }
     }
 
@@ -179,7 +178,6 @@ fn map_floyd_steinberg(
     w: u32,
     h: u32,
     palette: &[u8],
-    k: u16,
     indices: &mut [u8],
 ) -> Result<(), AllocError> {
     // Two rows of accumulated error, ×4 channels. i32 not i16: when the
@@ -196,11 +194,12 @@ fn map_floyd_steinberg(
     let mut y: u32 = 0;
     while y < h {
         let ltr = (y & 1) == 0;
-        let step: i64 = if ltr { 1 } else { -1 };
-        let mut x: i64 = if ltr { 0 } else { i64::from(w) - 1 };
-        while x >= 0 && x < i64::from(w) {
-            let px: usize = y as usize * w as usize + usize::try_from(x).expect("int cast");
-            let off: usize = usize::try_from(x).expect("int cast") * 4;
+        for visited in 0..w {
+            let x = if ltr { visited } else { w - 1 - visited };
+            let px: usize = y as usize * w as usize + x as usize;
+            let off: usize = x as usize * 4;
+            let (left, right) = (off.checked_sub(4), Some(off + 4).filter(|&it| it < stride));
+            let (ahead, behind) = if ltr { (right, left) } else { (left, right) };
 
             // Candidate colour = source + accumulated error (clamped for the
             // search; the *unclamped* error is what propagates so rounding
@@ -210,39 +209,21 @@ fn map_floyd_steinberg(
                 cand[c] = i32::from(rgba[px * 4 + c]) + cur[off + c];
             }
 
-            // SAFETY: palette is a valid `[k*4]u8` buffer; FFI fn is pure.
-            let idx: u8 = u8::try_from(unsafe {
-                bun_image_nearest_palette(
-                    palette.as_ptr(),
-                    u32::from(k),
-                    clamp255(cand[0]),
-                    clamp255(cand[1]),
-                    clamp255(cand[2]),
-                    clamp255(cand[3]),
-                )
-            })
-            .unwrap();
+            let idx = nearest_palette(palette, cand.map(clamp255));
             indices[px] = idx;
 
             for c in 0..4usize {
                 let err: i32 = cand[c] - i32::from(palette[idx as usize * 4 + c]);
-                // Push to the four neighbours. `dir` is +1 for L→R, −1 for R→L.
-                let dir = step;
-                let xr = x + dir;
-                let xl = x - dir;
-                if xr >= 0 && xr < i64::from(w) {
-                    cur[usize::try_from(xr).expect("int cast") * 4 + c] += (err * 7) >> 4;
+                // Push to the four neighbours.
+                if let Some(ahead) = ahead {
+                    cur[ahead + c] += (err * 7) >> 4;
+                    nxt[ahead + c] += err >> 4;
                 }
-                if xl >= 0 && xl < i64::from(w) {
-                    nxt[usize::try_from(xl).expect("int cast") * 4 + c] += (err * 3) >> 4;
+                if let Some(behind) = behind {
+                    nxt[behind + c] += (err * 3) >> 4;
                 }
                 nxt[off + c] += (err * 5) >> 4;
-                if xr >= 0 && xr < i64::from(w) {
-                    nxt[usize::try_from(xr).expect("int cast") * 4 + c] += err >> 4;
-                }
             }
-
-            x += step;
         }
         // Slide: next row's error becomes current; clear next.
         core::mem::swap(&mut cur, &mut nxt);
@@ -255,8 +236,8 @@ fn map_floyd_steinberg(
 }
 
 #[inline]
-fn clamp255(v: i32) -> i32 {
-    v.clamp(0, 255)
+fn clamp255(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
 }
 
 /// Recompute a box's tight min/max over its pixel slice.

@@ -3141,3 +3141,41 @@ test.concurrent(
     expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("missing\nfound");
   },
 );
+
+test("workers resolve the same files through a link to a directory at the same time", async () => {
+  const [links, files] = [isDebug || isASAN ? 5 : 150, 200];
+  using dir = tempDir("resolve-workers-link", {
+    ...Object.fromEntries(Array.from({ length: files }, (_, file) => [`real/${file}.js`, ""])),
+    "entry.cjs": `
+      const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      const workers = 4;
+      if (isMainThread) {
+        const arrived = new SharedArrayBuffer(4);
+        for (let i = 0; i < workers; i++) new Worker(__filename, { workerData: arrived });
+        process.on("exit", () => console.log(new Int32Array(arrived)[0] / workers));
+      } else {
+        const arrived = new Int32Array(workerData);
+        let round = 0;
+        // The first one to resolve a file records its real path, so all have to get there together.
+        function meet() {
+          const all = workers * ++round;
+          if (Atomics.add(arrived, 0, 1) + 1 === all) return Atomics.notify(arrived, 0);
+          for (let spins = 0, seen; (seen = Atomics.load(arrived, 0)) < all; spins++) {
+            if (spins > 2000) Atomics.wait(arrived, 0, seen);
+          }
+        }
+        for (let link = 0; link < ${links}; link++) {
+          for (let file = 0; file < ${files}; file++) {
+            if (file % 2 === 0) meet();
+            const resolved = Bun.resolveSync("./link" + link + "/" + file + ".js", __dirname);
+            if (resolved !== require("node:path").join(__dirname, "real", file + ".js")) console.log(resolved);
+          }
+        }
+      }
+    `,
+  });
+  for (let link = 0; link < links; link++) {
+    symlinkSync(join(String(dir), "real"), join(String(dir), `link${link}`), "junction");
+  }
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((links * files) / 2));
+});

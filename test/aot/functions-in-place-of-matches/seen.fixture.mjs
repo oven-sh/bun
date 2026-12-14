@@ -1,5 +1,6 @@
 const line = (...values) => console.log(...values.map(v => (typeof v === "string" ? v : JSON.stringify(v))));
-const frames = error => error.stack.split("\n").slice(1).map(l => l.trim().replace(/^at /, "").replace(/ ?\(.*$/, "")).slice(0, 2);
+// A compiled program calls the function without a frame of replace() where it doesn't know the receiver or the name of the method, so that line is left out.
+const frames = error => error.stack.split("\n").slice(1).map(l => l.trim().replace(/^at /, "").replace(/ ?\(.*$/, "")).filter(l => l !== "replace").slice(0, 2);
 function show(name, make) {
   let got;
   try {
@@ -15,6 +16,11 @@ for (let round = 0; round < 3; round++) {
   show("stack", () => "ab".replace(/b/g, function inner() { return frames(new Error("x")).join("<"); }));
   show("stack of a function nobody knows", () => "ab".replace(/b/g, late(function inner() { return frames(new Error("x")).join("<"); })));
   show("stack of replaceAll", () => "ab".replaceAll(/b/g, function inner() { return frames(new Error("x")).join("<"); }));
+  const text = JSON.parse('["ab"]')[0], replace = JSON.parse('["replace"]')[0], known = "ab";
+  const inner = function inner() { return frames(new Error("x")).join("<"); };
+  show("stack of a text nobody knows", () => text.replace(/b/g, inner));
+  show("stack of a name nobody knows", () => known[replace](/b/g, inner));
+  show("stack of neither known", () => text[replace](/b/g, late(inner)));
   for (const at of [0, 1, 3]) {
     let n = 0;
     show("throws at " + at, () => "a1b2c3d4".replace(/\d/g, function thrower(m) { if (n++ === at) throw new RangeError("at " + m); return "<" + m; }));

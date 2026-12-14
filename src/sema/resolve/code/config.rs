@@ -2,8 +2,10 @@ use super::computed::{is_inside, split_after_last_slash};
 use super::search::{is_in_node_modules, join_unrooted};
 use super::*;
 use crate::atom::{Atom, Interner};
-use crate::hir::JsxPragmas;
+use crate::hir::{JsxPragmas, JsxRuntimePragma};
+use crate::resolve::{MemoKind, basename, parent_directory};
 use bun_core::identifier::is_identifier;
+use bun_paths::portable::from_portable_specifier;
 use std::sync::OnceLock;
 
 const MAX_EXTENDED_CONFIGS: usize = 64;
@@ -50,13 +52,16 @@ impl JsxSettings {
             return None;
         }
         let text = |atom: Atom| atom.is_some().then(|| atoms.bytes(atom));
-        let runtime = pragmas.classic.map(|is_classic| match is_classic {
-            true => JsxRuntime::Classic,
-            false => JsxRuntime::Automatic,
-        });
+        let (runtime, is_development) = match pragmas.runtime {
+            None => (None, None),
+            Some(JsxRuntimePragma::Classic) => (Some(JsxRuntime::Classic), None),
+            Some(JsxRuntimePragma::Automatic { is_development }) => {
+                (Some(JsxRuntime::Automatic), is_development)
+            }
+        };
         let fields = JsxFields {
             runtime,
-            is_development: pragmas.is_development,
+            is_development,
             factory: text(pragmas.factory).and_then(split_members),
             fragment: text(pragmas.fragment_factory).and_then(split_members),
             import_source: text(pragmas.import_source).map(<[u8]>::to_vec),
@@ -145,13 +150,13 @@ pub(in crate::resolve) struct ConfigCaches<'h> {
 }
 
 impl<'h> ConfigCaches<'h> {
-    pub(in crate::resolve) fn new(are_small: bool) -> ConfigCaches<'h> {
+    pub(in crate::resolve) fn new(memo_kind: MemoKind) -> ConfigCaches<'h> {
         ConfigCaches {
-            by_directory: Memo::new(are_small),
+            by_directory: Memo::new(memo_kind),
             override_config: OnceLock::new(),
             in_working_directory: OnceLock::new(),
             default_settings: OnceLock::new(),
-            aot_package_settings: Memo::new(are_small),
+            aot_package_settings: Memo::new(memo_kind),
             is_development: OnceLock::new(),
             bun_run_assigns_class_fields: OnceLock::new(),
         }
@@ -180,7 +185,8 @@ impl JsxFields {
             is_development: emit.and_then(|emit| emit.1),
             factory: identifiers(b"jsxFactory"),
             fragment: identifiers(b"jsxFragmentFactory"),
-            import_source: string_entry(options, b"jsxImportSource").map(<[u8]>::to_vec),
+            import_source: string_entry(options, b"jsxImportSource")
+                .map(|text| from_portable_specifier(text).into_owned()),
         }
     }
 
@@ -221,7 +227,7 @@ struct ParsedConfig {
 
 impl ParsedConfig {
     fn parse(path: &[u8], json: &Json) -> ParsedConfig {
-        let config_dir = dirname::<Posix>(path);
+        let config_dir = parent_directory(path);
         let extends = string_entry(json, b"extends")
             .filter(|text| !text.is_empty() && !is_in_node_modules(config_dir))
             .map(|text| join(config_dir, text));
@@ -296,7 +302,7 @@ impl<'h> Resolver<'h> {
         is_javascript: impl FnOnce() -> bool,
     ) -> &'h TranspileSettings {
         match self.is_aot_source_of_dependency(path, is_javascript) {
-            true => self.aot_package_settings(dirname::<Posix>(path)),
+            true => self.aot_package_settings(parent_directory(path)),
             false => self.configured_transpile_settings(path),
         }
     }
@@ -333,7 +339,7 @@ impl<'h> Resolver<'h> {
         let working_directory = &self.code_options().working_directory;
         !is_javascript()
             && (self.aot_package_directory(path)).is_some_and(|package| {
-                !contains_path(package, working_directory, self.host.is_case_sensitive())
+                !contains_path(package, working_directory, self.host.case_sensitivity())
             })
     }
 
@@ -343,7 +349,7 @@ impl<'h> Resolver<'h> {
             return known;
         }
         let stated = ancestors(directory)
-            .take_while(|&ancestor| strings::basename_posix(ancestor) != b"node_modules")
+            .take_while(|&ancestor| basename(ancestor) != b"node_modules")
             .map(|ancestor| inside(ancestor, b"package.json"))
             .filter(|path| self.is_file(path))
             .find_map(|path| self.read_config(&path).filter(|it| it.has_compiler_options));

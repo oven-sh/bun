@@ -14,9 +14,43 @@ pub use tidy::{
 #[cfg(windows)]
 use bun_core::strings::CodeUnitsMut;
 use bun_core::strings::{self, CodeUnits};
-use bun_paths::{self, MAX_PATH_BYTES, Platform};
+use bun_paths::MAX_PATH_BYTES;
+use bun_paths::portable::is_sep as is_sep_windows_t;
 
 const PATH_MIN_WIDE: usize = 4096; // 4 KB
+
+/// The platform whose path rules apply. Windows paths begin with a drive or a share and are case-insensitive.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, core::marker::ConstParamTy)]
+pub enum Style {
+    Posix,
+    Windows,
+}
+
+impl Style {
+    pub const HOST: Style = if cfg!(windows) {
+        Style::Windows
+    } else {
+        Style::Posix
+    };
+
+    /// The style of the absolute path `path`. It's detected from the path itself, like `getPathImpl` in
+    /// `@eslint/config-array`, not from the host platform. That way Windows paths can be tested on every platform.
+    pub fn of(path: &[u8]) -> Style {
+        match path {
+            [b'/', b'/', ..] => Style::Windows,
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => Style::Windows,
+            _ => Style::Posix,
+        }
+    }
+
+    /// For a possible UNC root.
+    fn extra_root_len(self) -> usize {
+        match self {
+            Style::Posix => 0,
+            Style::Windows => 8,
+        }
+    }
+}
 
 /// Canonical path-unit trait — re-export so external callers that named
 /// `crate::node::path::PathChar` keep compiling.
@@ -182,21 +216,6 @@ fn posix_cwd_t<T: PathCharCwd>(buf: &mut [T]) -> &mut [T] {
     cwd
 }
 
-#[cfg(windows)]
-#[inline]
-fn without_trailing_slash(s: &[u8]) -> &[u8] {
-    bun_paths::string_paths::without_trailing_slash_windows_path(s)
-}
-#[cfg(not(windows))]
-#[inline]
-fn without_trailing_slash(s: &[u8]) -> &[u8] {
-    let mut end = s.len();
-    while end > 1 && s[end - 1] == CHAR_FORWARD_SLASH {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 /// What [`resolve_posix_t`] puts in front of a path that is not absolute, where the system's own paths are POSIX paths.
 #[cfg(not(windows))]
 #[inline]
@@ -207,7 +226,9 @@ pub fn posix_working_directory() -> &'static [u8] {
 fn working_directory() -> &'static [u8] {
     match bun_core::working_directory_in_executable() {
         Some(directory) => directory,
-        None => without_trailing_slash(bun_paths::fs::FileSystem::instance().top_level_dir()),
+        None => {
+            bun_paths::without_trailing_sep(bun_paths::fs::FileSystem::instance().top_level_dir())
+        }
     }
 }
 
@@ -639,7 +660,7 @@ pub fn extname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
             // If this is our first dot, mark it as the start of our extension
             if start_dot.is_none() {
                 start_dot = Some(i);
-            } else if pre_dot_state.is_some() && pre_dot_state.unwrap() != 1 {
+            } else if pre_dot_state.is_some_and(|state| state != 1) {
                 pre_dot_state = Some(1);
             }
         } else if start_dot.is_some() {
@@ -750,11 +771,6 @@ pub fn extname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
 
     &path[_start_dot.._end]
 }
-
-use bun_paths::resolve_path::is_sep_posix_t;
-// Node `path.win32.isPathSeparator` accepts BOTH `/` and `\` — semantically
-// `is_sep_any_t`, NOT `is_sep_win32_t` (which is `\`-only). Keep the Node name.
-pub use bun_paths::is_sep_any_t as is_sep_windows_t;
 
 /// `'A' <= byte <= 'Z' || 'a' <= byte <= 'z'`
 #[inline]
@@ -1068,7 +1084,7 @@ fn pop_last_segment_t<T: PathCharCwd>(res: &[T], separator: T) -> (usize, usize)
 /// https://github.com/nodejs/node/blob/6ae20aa63de78294b18d5015481485b7cd8fbb60/lib/path.js#L65C1-L66C77
 ///
 /// Resolves . and .. elements in a path with directory names
-fn normalize_string_t<T: PathCharCwd, const PLATFORM: Platform>(
+fn normalize_string_t<T: PathCharCwd, const IS_WINDOWS: bool>(
     path: &[T],
     allow_above_root: bool,
     separator: T,
@@ -1077,11 +1093,7 @@ fn normalize_string_t<T: PathCharCwd, const PLATFORM: Platform>(
     // Returns length into buf (NUL-terminated at buf[len]) instead of `[:0]T` slice,
     // so callers can re-borrow buf (borrowck).
     let len = path.len();
-    let is_sep_t: fn(T) -> bool = if matches!(PLATFORM, Platform::Posix) {
-        is_sep_posix_t::<T>
-    } else {
-        is_sep_windows_t::<T>
-    };
+    let is_sep_t = |byte: T| byte.eq_ascii(b'/') || (IS_WINDOWS && byte.eq_ascii(b'\\'));
 
     let mut buf_offset: usize;
     let mut buf_size: usize = 0;
@@ -1197,12 +1209,8 @@ pub fn normalize_posix_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'
     let trailing_separator = path[len - 1] == T::from_u8(CHAR_FORWARD_SLASH);
 
     // Normalize the path
-    let mut buf_size = normalize_string_t::<T, { Platform::Posix }>(
-        path,
-        !_is_absolute,
-        T::from_u8(CHAR_FORWARD_SLASH),
-        buf,
-    );
+    let mut buf_size =
+        normalize_string_t::<T, false>(path, !_is_absolute, T::from_u8(CHAR_FORWARD_SLASH), buf);
 
     if buf_size == 0 {
         if _is_absolute {
@@ -1380,7 +1388,7 @@ pub fn normalize_windows_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> 
     buf_offset = device_len.unwrap_or(0) + (_is_absolute as usize);
     // Backed by buf at an offset of  device.len + 1 if _isAbsolute is true.
     let mut tail_len = if root_end < len {
-        normalize_string_t::<T, { Platform::Windows }>(
+        normalize_string_t::<T, true>(
             &path[root_end..len],
             !_is_absolute,
             T::from_u8(CHAR_BACKWARD_SLASH),
@@ -2115,7 +2123,7 @@ pub fn resolve_posix_t<'a, T: PathCharCwd>(
     // handle relative paths to be safe (might happen when process.cwd() fails)
 
     // Normalize the path
-    let normalized_len = normalize_string_t::<T, { Platform::Posix }>(
+    let normalized_len = normalize_string_t::<T, false>(
         &buf2[0..resolved_path_len],
         !resolved_absolute,
         T::from_u8(CHAR_FORWARD_SLASH),
@@ -2375,7 +2383,7 @@ pub fn resolve_windows_t<'a, T: PathCharCwd>(
     // but handle relative paths to be safe (can happen if reading the cwd fails).
 
     // Normalize the tail path
-    let normalized_len = normalize_string_t::<T, { Platform::Windows }>(
+    let normalized_len = normalize_string_t::<T, true>(
         &buf2[0..resolved_tail_len],
         !resolved_absolute,
         T::from_u8(CHAR_BACKWARD_SLASH),
@@ -2496,9 +2504,8 @@ pub fn to_namespaced_path_windows_t<'a, T: PathCharCwd>(
 }
 
 /// How long each of the two buffers of [`resolve_posix_t`] and [`resolve_windows_t`] has to be.
-pub fn resolve_buf_len<T: PathCharCwd>(is_windows: bool, paths: &[&[T]]) -> usize {
-    // Adding 8 bytes when Windows for the possible UNC root.
-    let mut buf_len: usize = if is_windows { 8 } else { 0 };
+pub fn resolve_buf_len<T: PathCharCwd>(style: Style, paths: &[&[T]]) -> usize {
+    let mut buf_len = style.extra_root_len();
     for path in paths {
         buf_len += if buf_len > 0 && !path.is_empty() {
             path.len() + 1
@@ -2535,9 +2542,8 @@ pub fn to_namespaced_path_buf_len<T: PathCharCwd>(path: &[T]) -> usize {
 }
 
 /// How long each of the two buffers of [`join_posix_t`] and [`join_windows_t`] has to be.
-pub fn join_buf_len<T: PathCharCwd>(is_windows: bool, paths: &[&[T]]) -> usize {
-    // Adding 8 bytes when Windows for the possible UNC root.
-    let mut buf_len: usize = if is_windows { 8 } else { 0 };
+pub fn join_buf_len<T: PathCharCwd>(style: Style, paths: &[&[T]]) -> usize {
+    let mut buf_len = style.extra_root_len();
     for path in paths {
         buf_len += if !path.is_empty() {
             path.len() + 1

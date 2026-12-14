@@ -6,24 +6,28 @@ use crate::node::node_zlib_binding::{NodeMode, Z_BUF_ERROR};
 
 // ─── type defs (real) ─────────────────────────────────────────────────────
 
-enum State {
-    Encoder(Box<Encoder>),
-    Decoder(Box<Decoder>),
+enum Codec {
+    Encoder {
+        state: Option<Box<Encoder>>,
+        encoded: bool,
+    },
+    Decoder {
+        state: Option<Box<Decoder>>,
+        needs_input: bool,
+        /// Outlives `reset()`, like in node.
+        error: Option<DecodeError>,
+    },
 }
 
 pub(crate) struct Context {
-    mode: NodeMode,
-    state: Option<State>,
+    codec: Codec,
 
     avail_in: usize,
     avail_out: usize,
 
     flush: Operation,
-
-    encoded: bool,
-    needs_input: bool,
-    /// Outlives `reset()`, like in node.
-    error: Option<DecodeError>,
+    quality: u32,
+    has_dictionary: bool,
 }
 
 // ─── the class + Context method bodies ────────────────────────────────────
@@ -38,7 +42,7 @@ mod _impl {
     use bun_jsc::{ErrorCode, JsResult};
 
     use crate::node::node_zlib_binding::{
-        CompressionContext, CompressionStreamImpl as _, Error, Stream,
+        CompressionContext, CompressionStreamImpl as _, Error, SpareCodecMemory, Stream, Unseen,
     };
     use crate::node::util::validators;
 
@@ -92,11 +96,9 @@ mod _impl {
         ) -> JsResult<bool> {
             let global_this = cx.global();
             let this_value = this_value.to_js();
-            let mode = self.borrow_idle_stream(global_this)?.context.mode;
-            let feature = if mode == NodeMode::BROTLI_ENCODE {
-                bun_removable_features::Feature::BrotliEncoder
-            } else {
-                bun_removable_features::Feature::BrotliDecoder
+            let feature = match self.borrow_idle_stream(global_this)?.context.codec {
+                Codec::Encoder { .. } => bun_removable_features::Feature::BrotliEncoder,
+                Codec::Decoder { .. } => bun_removable_features::Feature::BrotliDecoder,
             };
             if bun_removable_features::is_removed(feature) {
                 return Err(crate::removed_feature::throw_for_removed_feature(
@@ -185,7 +187,7 @@ mod _impl {
             );
 
             let mut stream = self.borrow_idle_stream(global_this)?;
-            if let Err(err) = stream.context.init(dictionary) {
+            if let Err(err) = stream.context_to_init().init(dictionary) {
                 drop(stream);
                 self.emit_error(global_this, this_value, &err);
                 return Ok(false);
@@ -219,14 +221,23 @@ mod _impl {
     impl Context {
         fn new(mode: NodeMode) -> Self {
             Self {
-                mode,
-                state: None,
+                codec: if mode == NodeMode::BROTLI_ENCODE {
+                    Codec::Encoder {
+                        state: None,
+                        encoded: false,
+                    }
+                } else {
+                    Codec::Decoder {
+                        state: None,
+                        needs_input: false,
+                        error: None,
+                    }
+                },
                 avail_in: 0,
                 avail_out: 0,
                 flush: Operation::Process,
-                encoded: false,
-                needs_input: false,
-                error: None,
+                quality: 0,
+                has_dictionary: false,
             }
         }
 
@@ -234,34 +245,122 @@ mod _impl {
             // Mirrors node's Init(): free the previous instance and dictionary
             // before building new ones. `init` is JS-reachable twice on one
             // handle, and ResetStream() lands here with no dictionary.
-            self.state = None;
-            let (state, message) = match self.mode {
-                NodeMode::BROTLI_ENCODE => (
-                    Encoder::with_dictionary(dictionary).map(|e| State::Encoder(Box::new(e))),
-                    c"Failed to prepare brotli dictionary",
-                ),
-                NodeMode::BROTLI_DECODE => (
-                    Decoder::with_dictionary(dictionary).map(|d| State::Decoder(Box::new(d))),
-                    c"Failed to attach brotli dictionary",
-                ),
-                _ => unreachable!(),
-            };
-            let error = || Error::init(message, -1, c"ERR_ZLIB_DICTIONARY_LOAD_FAILED");
-            self.state = Some(state.ok_or_else(error)?);
+            self.free_state();
+            self.quality = bun_brotli::MAX_QUALITY.cast_unsigned();
+            self.has_dictionary = !dictionary.is_empty();
+            let error = |message| Error::init(message, -1, c"ERR_ZLIB_DICTIONARY_LOAD_FAILED");
+            match &mut self.codec {
+                Codec::Encoder { state, .. } => {
+                    let encoder = Encoder::with_dictionary(dictionary).map(Box::new);
+                    let message = c"Failed to prepare brotli dictionary";
+                    *state = Some(encoder.ok_or_else(|| error(message))?);
+                }
+                Codec::Decoder { state, .. } => {
+                    let decoder = Decoder::with_dictionary(dictionary).map(Box::new);
+                    let message = c"Failed to attach brotli dictionary";
+                    *state = Some(decoder.ok_or_else(|| error(message))?);
+                }
+            }
             Ok(())
         }
 
         fn set_params(&mut self, key: c_uint, value: u32) -> bool {
-            match &mut self.state {
-                Some(State::Encoder(encoder)) => encoder.set_parameter(key, value),
-                Some(State::Decoder(decoder)) => decoder.set_parameter(key, value),
-                None => unreachable!(),
+            const BROTLI_PARAM_QUALITY: c_uint = 1;
+            if key == BROTLI_PARAM_QUALITY {
+                self.quality = value;
+            }
+            match &mut self.codec {
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => it.set_parameter(key, value),
+                Codec::Decoder {
+                    state: Some(it), ..
+                } => it.set_parameter(key, value),
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => {
+                    unreachable!()
+                }
             }
         }
     }
 
     impl CompressionContext for Context {
-        fn reset(&mut self) -> Result<(), Error> {
+        fn do_all_work(
+            &mut self,
+            input: &[u8],
+            out: &mut Vec<u8>,
+            max: usize,
+        ) -> Option<Result<usize, Error>> {
+            match &mut self.codec {
+                Codec::Encoder { state, encoded } => {
+                    *encoded = state.as_mut()?.compress_whole(input, out).is_ok();
+                    Some(self.write_result().map(|_| 0))
+                }
+                Codec::Decoder { state, .. } => {
+                    let read = state.as_mut()?.decompress_whole(input, out, max)?;
+                    Some(Ok(input.len() - read))
+                }
+            }
+        }
+
+        fn quick_input_len(&self) -> Option<usize> {
+            match self.quality {
+                _ if !self.is_encoder() => Some(6144),
+                _ if self.has_dictionary => None,
+                0..6 => Some(4096),
+                6..10 => Some(2048),
+                _ => Some(128),
+            }
+        }
+
+        fn fills_window_first(&self) -> bool {
+            !self.is_encoder()
+        }
+
+        fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool {
+            match &self.codec {
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => false,
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => self.flush == Operation::Process && in_len < it.room_in_block().min(1 << 18),
+                Codec::Decoder {
+                    state: Some(it),
+                    needs_input,
+                    ..
+                } => (*needs_input && in_len == 0) || it.only_flushes(out_len),
+            }
+        }
+
+        fn is_eager(&self) -> bool {
+            self.is_encoder() && self.quality < 2
+        }
+
+        fn is_encoder(&self) -> bool {
+            matches!(self.codec, Codec::Encoder { .. })
+        }
+
+        fn swap_memory(&mut self, spare: &mut SpareCodecMemory) {
+            match &mut self.codec {
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => {}
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => it.swap_memory(&mut spare.brotli_encoder),
+                Codec::Decoder {
+                    state: Some(it), ..
+                } => it.swap_tables(&mut spare.brotli_decoder),
+            }
+        }
+
+        fn free_state(&mut self) {
+            match &mut self.codec {
+                Codec::Encoder { state, .. } => *state = None,
+                Codec::Decoder { state, .. } => *state = None,
+            }
+        }
+
+        fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
+            if let Codec::Decoder { error, .. } = &mut self.codec {
+                error.take_if(|_| dropped.error);
+            }
             // Matches node's `BrotliContext::ResetStream()`, which calls `Init()`
             // with its default (empty) dictionary — a reset drops the dictionary.
             // `init` frees the previous state and dictionary itself.
@@ -283,27 +382,33 @@ mod _impl {
         }
 
         fn do_work(&mut self, mut input: &[u8], mut out: BorrowedCursor<'_, u8>) {
-            match &mut self.state {
-                // Driven before `init()`, or after it failed.
-                None => self.encoded = false,
-                Some(State::Encoder(encoder)) => {
-                    let result = encoder.compress(self.flush, &mut input, out.reborrow());
-                    self.encoded = result.is_ok();
+            // No state: driven before `init()`, or after it failed.
+            match &mut self.codec {
+                Codec::Encoder { state, encoded } => {
+                    *encoded = state.as_mut().is_some_and(|encoder| {
+                        let result = encoder.compress(self.flush, &mut input, out.reborrow());
+                        result.is_ok()
+                    });
                 }
-                Some(State::Decoder(decoder)) => {
+                Codec::Decoder { state: None, .. } => {}
+                Codec::Decoder {
+                    state: Some(decoder),
+                    needs_input,
+                    error,
+                } => {
                     let result = decoder.decompress(&mut input, out.reborrow());
-                    self.needs_input = result == Ok(DecodeStatus::NeedsInput);
-                    self.error = result.err().or(self.error);
+                    *needs_input = result == Ok(DecodeStatus::NeedsInput);
+                    *error = result.err().or(*error);
                 }
             }
             self.avail_in = input.len();
             self.avail_out = out.capacity();
         }
 
-        fn write_result(&self) -> Result<[u32; 2], Error> {
-            match self.mode {
-                NodeMode::BROTLI_ENCODE => {
-                    if !self.encoded {
+        fn write_result(&self) -> Result<[usize; 2], Error> {
+            match self.codec {
+                Codec::Encoder { encoded, .. } => {
+                    if !encoded {
                         return Err(Error::init(
                             c"Compression failed",
                             -1,
@@ -311,14 +416,16 @@ mod _impl {
                         ));
                     }
                 }
-                NodeMode::BROTLI_DECODE => {
-                    if let Some(error) = self.error {
+                Codec::Decoder {
+                    needs_input, error, ..
+                } => {
+                    if let Some(error) = error {
                         return Err(Error::init(
                             c"Decompression failed",
                             error as i32,
                             error.code(),
                         ));
-                    } else if self.flush == Operation::Finish && self.needs_input {
+                    } else if self.flush == Operation::Finish && needs_input {
                         return Err(Error::init(
                             c"unexpected end of file",
                             Z_BUF_ERROR,
@@ -326,9 +433,8 @@ mod _impl {
                         ));
                     }
                 }
-                _ => unreachable!(),
             }
-            Ok([self.avail_out, self.avail_in].map(|n| u32::try_from(n).expect("int cast")))
+            Ok([self.avail_out, self.avail_in])
         }
     }
 

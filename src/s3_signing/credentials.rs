@@ -5,6 +5,7 @@ use bstr::BStr;
 
 use bun_core::strings;
 use bun_http_types::ETag::{Header, Headers};
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
 use bun_ptr::{RefCount, RefPtr};
 
@@ -155,7 +156,7 @@ pub struct S3Credentials {
     pub session_token: Box<[u8]>,
     pub(crate) storage_class: Option<StorageClass>,
     /// Important for MinIO support.
-    pub insecure_http: bool,
+    pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
 }
@@ -175,7 +176,7 @@ impl Clone for S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: self.storage_class,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
         }
     }
@@ -192,7 +193,7 @@ impl Default for S3Credentials {
             bucket: Box::default(),
             session_token: Box::default(),
             storage_class: None,
-            insecure_http: false,
+            scheme: HttpScheme::Https,
             virtual_hosted_style: false,
         }
     }
@@ -210,7 +211,7 @@ impl S3Credentials {
         endpoint: Box<[u8]>,
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
-        insecure_http: bool,
+        scheme: HttpScheme,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -221,7 +222,7 @@ impl S3Credentials {
             bucket,
             session_token,
             storage_class: None,
-            insecure_http,
+            scheme,
             virtual_hosted_style: false,
         }
     }
@@ -245,7 +246,7 @@ impl S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: None,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
         })
     }
@@ -352,7 +353,7 @@ impl S3Credentials {
         let path = encode_uri_component::<false>(path, &mut path_buffer)
             .map_err(|_| SignError::InvalidPath)?;
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
-        let protocol: &str = if self.insecure_http { "http" } else { "https" };
+        let protocol = self.scheme.as_str();
 
         // detect service name and host from region or endpoint
         let mut endpoint_owned: Option<Vec<u8>> = None;
@@ -713,7 +714,7 @@ impl S3Credentials {
             } else {
                 let canonical = CanonicalRequest::format(
                     &mut tmp_buffer,
-                    header_key,
+                    request_payer,
                     method_name.as_bytes(),
                     normalized_path,
                     search_params.map(|p| &p[1..]).unwrap_or(b""),
@@ -774,17 +775,17 @@ impl S3Credentials {
             });
         }
 
-        if contains_newline_or_cr(aws_content_hash)
-            || search_params.is_some_and(contains_newline_or_cr)
-            || acl.is_some_and(contains_newline_or_cr)
-            || storage_class.is_some_and(contains_newline_or_cr)
-            || content_md5.as_deref().is_some_and(contains_newline_or_cr)
-            || content_disposition.is_some_and(contains_newline_or_cr)
-            || content_encoding.is_some_and(contains_newline_or_cr)
-            || session_token.is_some_and(contains_newline_or_cr)
-            || contains_newline_or_cr(region)
-            || contains_newline_or_cr(&self.access_key_id)
-            || contains_newline_or_cr(&host)
+        if contains_newline_or_nul(aws_content_hash)
+            || search_params.is_some_and(contains_newline_or_nul)
+            || acl.is_some_and(contains_newline_or_nul)
+            || storage_class.is_some_and(contains_newline_or_nul)
+            || content_md5.as_deref().is_some_and(contains_newline_or_nul)
+            || content_disposition.is_some_and(contains_newline_or_nul)
+            || content_encoding.is_some_and(contains_newline_or_nul)
+            || session_token.is_some_and(contains_newline_or_nul)
+            || contains_newline_or_nul(region)
+            || contains_newline_or_nul(&self.access_key_id)
+            || contains_newline_or_nul(&host)
         {
             return Err(SignError::InvalidHeaderValue);
         }
@@ -1169,8 +1170,7 @@ impl SignedHeaders {
         if key.storage_class {
             push!(b";x-amz-storage-class");
         }
-        // SAFETY: n <= 256 by construction.
-        unsafe { core::slice::from_raw_parts(buf.as_ptr(), n) }
+        &buf[..n]
     }
 }
 
@@ -1184,7 +1184,7 @@ impl CanonicalRequest {
     // Builds the canonical request at runtime with conditional writes; profile if hot.
     fn format<'b>(
         buf: &'b mut [u8],
-        key: SignedHeadersKey,
+        request_payer: bool,
         method: &[u8],
         path: &[u8],
         query: &[u8],
@@ -1210,44 +1210,32 @@ impl CanonicalRequest {
             BStr::new(path),
             BStr::new(query)
         );
-        if key.content_disposition {
-            w!(
-                "content-disposition:{}\n",
-                BStr::new(content_disposition.unwrap())
-            );
+        if let Some(value) = content_disposition {
+            w!("content-disposition:{}\n", BStr::new(value));
         }
-        if key.content_encoding {
-            w!(
-                "content-encoding:{}\n",
-                BStr::new(content_encoding.unwrap())
-            );
+        if let Some(value) = content_encoding {
+            w!("content-encoding:{}\n", BStr::new(value));
         }
-        if key.content_md5 {
-            w!("content-md5:{}\n", BStr::new(content_md5.unwrap()));
+        if let Some(value) = content_md5 {
+            w!("content-md5:{}\n", BStr::new(value));
         }
         w!("host:{}\n", BStr::new(host));
-        if key.acl {
-            w!("x-amz-acl:{}\n", BStr::new(acl.unwrap()));
+        if let Some(value) = acl {
+            w!("x-amz-acl:{}\n", BStr::new(value));
         }
         w!(
             "x-amz-content-sha256:{}\nx-amz-date:{}\n",
             BStr::new(hash),
             BStr::new(date)
         );
-        if key.request_payer {
+        if request_payer {
             w!("x-amz-request-payer:requester\n");
         }
-        if key.session_token {
-            w!(
-                "x-amz-security-token:{}\n",
-                BStr::new(session_token.unwrap())
-            );
+        if let Some(value) = session_token {
+            w!("x-amz-security-token:{}\n", BStr::new(value));
         }
-        if key.storage_class {
-            w!(
-                "x-amz-storage-class:{}\n",
-                BStr::new(storage_class.unwrap())
-            );
+        if let Some(value) = storage_class {
+            w!("x-amz-storage-class:{}\n", BStr::new(value));
         }
         // signed_headers, hash
         w!("\n{}\n{}", BStr::new(signed_headers), BStr::new(hash));
@@ -1261,10 +1249,9 @@ impl CanonicalRequest {
 // Helpers
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Returns true if the given slice contains any CR (\r) or LF (\n) characters,
-/// which would allow HTTP header injection if used in a header value.
-fn contains_newline_or_cr(value: &[u8]) -> bool {
-    strings::index_of_any(value, b"\r\n").is_some()
+/// Returns true if the given slice contains CR, LF or NUL, which a header value cannot hold.
+fn contains_newline_or_nul(value: &[u8]) -> bool {
+    strings::index_of_any(value, b"\r\n\0").is_some()
 }
 
 fn is_valid_host_component(value: &[u8]) -> bool {

@@ -203,6 +203,19 @@ describe("Bun.Cookie and Bun.CookieMap", () => {
     expect(map.toSetCookieHeaders()).toMatchInlineSnapshot(`[]`);
   });
 
+  test("keeps a '%' that isn't followed by two hex digits in a cookie value", () => {
+    const map = new Bun.CookieMap("a=50%-off; b=caf%C3%A9; c=x%zz; d=100%25; e=abc%; f=x%2; g=a%25b%zz");
+    expect(Object.fromEntries(map)).toEqual({
+      a: "50%-off",
+      b: "café",
+      c: "x%zz",
+      d: "100%",
+      e: "abc%",
+      f: "x%2",
+      g: "a%b%zz",
+    });
+  });
+
   test("can create CookieMap from object", () => {
     const map = new Bun.CookieMap({
       name: "value",
@@ -546,5 +559,37 @@ describe("invalid delete usage", () => {
       // @ts-ignore
       v2.delete(v2);
     }).toThrow("Cookie name is required");
+  });
+});
+
+describe.each([
+  ["8-bit", (text: string) => text],
+  ["16-bit", (text: string) => Buffer.from(text, "utf16le").toString("utf16le")],
+])("a header in a string that is %s", (_, store) => {
+  const letters = (length: number) => Buffer.alloc(length, "a").toString();
+
+  test("is split at any distance between separators", () => {
+    for (let length = 1; length < 100; length++) {
+      const part = letters(length);
+      const map = new Bun.CookieMap(store(`${part}=1;b=${part};${part};c=${part}=`));
+      expect([...map]).toEqual([
+        [part, "1"],
+        ["b", part],
+        ["c", part + "="],
+      ]);
+    }
+  });
+
+  test.each([
+    ["%C3%A9", "é"],
+    ["%C2%80%C3%BF", "\x80ÿ"],
+    ["%C3%A9%C4%80", "éĀ"],
+    ["%C3%A9%41%E2%82%AC%C3%A9", "éA€é"],
+    ["%C3%A9%C3", "é\ufffd"],
+    ["%C3%A9%FF%", "é\ufffd%"],
+    ["é%C3%A9", "éé"],
+  ])("has %s decoded", (value, expected) => {
+    for (const before of ["", letters(7), letters(40)])
+      expect(new Bun.CookieMap(store(`a=${before}${value}`)).get("a")).toBe(before + expected);
   });
 });

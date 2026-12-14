@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
 use bun_core::{self, Output};
-use bun_core::{CStringList, ZStr, strings};
-use bun_paths::{self, MAX_PATH_BYTES, PathBuffer};
+use bun_core::{CStringList, strings};
+use bun_paths::{self, Path};
 use bun_sys;
-use bun_url::URL;
+use bun_url::{HttpScheme, URL};
 use bun_which::which;
 use enumset::EnumSet;
 
@@ -133,7 +133,7 @@ pub struct S3Credentials {
     pub bucket: Box<[u8]>,
     pub session_token: Box<[u8]>,
     /// Important for MinIO support.
-    pub insecure_http: bool,
+    pub scheme: HttpScheme,
 }
 
 pub struct Loader {
@@ -199,10 +199,6 @@ impl Loader {
         self.get(upper)
     }
 
-    pub fn iterator(&mut self) -> <HashTable as ArrayHashMapExt>::Iterator<'_> {
-        self.map.iterator()
-    }
-
     pub fn has(&self, input: &[u8]) -> bool {
         let Some(value) = self.get(input) else {
             return false;
@@ -226,30 +222,20 @@ impl Loader {
         self.get_node_env() == Some(b"test")
     }
 
-    pub fn get_node_path<'b>(
-        &mut self,
-        fs: &bun_paths::fs::FileSystem,
-        buf: &'b mut PathBuffer,
-    ) -> Option<&'b ZStr> {
+    pub fn get_node_path(&mut self, fs: &bun_paths::fs::FileSystem) -> Option<Path> {
         // Check NODE or npm_node_execpath env var, but only use it if the file actually exists.
         if let Some(node) = self
             .get(b"NODE")
             .or_else(|| self.get(b"npm_node_execpath"))
-            .filter(|n| !n.is_empty() && n.len() < MAX_PATH_BYTES)
+            .filter(|n| !n.is_empty())
         {
-            buf[..node.len()].copy_from_slice(node);
-            let node = ZStr::nul_terminate(buf, node.len());
-            if bun_sys::is_executable_file_path(node) {
+            let node = Path::from(node);
+            if bun_sys::is_executable_file_path(&node) {
                 return Some(node);
             }
         }
 
-        let path = self.get(b"PATH")?;
-        if let Some(node) = which(buf, path, fs.top_level_dir(), b"node") {
-            return Some(node);
-        }
-
-        None
+        which(self.get(b"PATH")?, fs.top_level_dir(), b"node")
     }
 
     pub fn is_ci(&self) -> bool {
@@ -283,14 +269,14 @@ impl Loader {
                 .unwrap_or_default();
 
             let mut endpoint: Box<[u8]> = Box::default();
-            let mut insecure_http = false;
+            let mut scheme = HttpScheme::Https;
             if let Some(parsed) = self
                 .get(b"S3_ENDPOINT")
                 .or_else(|| self.get(b"AWS_ENDPOINT"))
                 .and_then(URL::parse_s3_endpoint)
             {
                 endpoint = parsed.host_with_path;
-                insecure_http = parsed.is_http;
+                scheme = parsed.scheme;
             }
 
             let bucket: Box<[u8]> = self
@@ -311,7 +297,7 @@ impl Loader {
                 endpoint,
                 bucket,
                 session_token,
-                insecure_http,
+                scheme,
             });
         }
 
@@ -333,8 +319,13 @@ impl Loader {
     }
 
     pub fn get_http_proxy_for(&self, url: &URL<'_>) -> Option<URL<'_>> {
+        let scheme = if url.is_http() {
+            HttpScheme::Http
+        } else {
+            HttpScheme::Https
+        };
         // `http://DOMAIN\user:pass@proxy:8080` is a domain login, as curl reads it.
-        let proxy = URL::parse_single_reader(self.proxy_env_for_scheme(url.is_http())?);
+        let proxy = URL::parse_single_reader(self.proxy_env_for_scheme(scheme)?);
         if self.is_no_proxy(url.hostname, url.get_port_auto()) {
             return None;
         }
@@ -351,13 +342,16 @@ impl Loader {
 
     /// `http_proxy` / `HTTP_PROXY` (or the `https` pair), falling back to
     /// `all_proxy` / `ALL_PROXY`.
-    pub fn proxy_env_for_scheme(&self, is_http: bool) -> Option<&[u8]> {
-        self.scheme_proxy(is_http).or_else(|| self.all_proxy())
+    pub fn proxy_env_for_scheme(&self, scheme: HttpScheme) -> Option<&[u8]> {
+        self.scheme_proxy(scheme).or_else(|| self.all_proxy())
     }
 
-    /// `[proxy_env_for_scheme(true), proxy_env_for_scheme(false)]`.
+    /// `[proxy_env_for_scheme(Http), proxy_env_for_scheme(Https)]`.
     pub fn proxy_env_for_both_schemes(&self) -> [Option<&[u8]>; 2] {
-        let (http, https) = (self.scheme_proxy(true), self.scheme_proxy(false));
+        let (http, https) = (
+            self.scheme_proxy(HttpScheme::Http),
+            self.scheme_proxy(HttpScheme::Https),
+        );
         if http.is_some() && https.is_some() {
             return [http, https];
         }
@@ -365,11 +359,10 @@ impl Loader {
         [http.or(all), https.or(all)]
     }
 
-    fn scheme_proxy(&self, is_http: bool) -> Option<&[u8]> {
-        let specific = if is_http {
-            self.get_lower_then_upper(b"http_proxy", b"HTTP_PROXY")
-        } else {
-            self.get_lower_then_upper(b"https_proxy", b"HTTPS_PROXY")
+    fn scheme_proxy(&self, scheme: HttpScheme) -> Option<&[u8]> {
+        let specific = match scheme {
+            HttpScheme::Http => self.get_lower_then_upper(b"http_proxy", b"HTTP_PROXY"),
+            HttpScheme::Https => self.get_lower_then_upper(b"https_proxy", b"HTTPS_PROXY"),
         };
         specific.filter(|p| !Self::is_emptyish(p))
     }
@@ -413,14 +406,11 @@ impl Loader {
     fn load_ccache_path_impl(&mut self, fs: &bun_paths::fs::FileSystem) -> Result<(), AllocError> {
         // if they have ccache installed, put it in env variable `CMAKE_CXX_COMPILER_LAUNCHER` so
         // cmake can use it to hopefully speed things up
-        let mut buf = bun_paths::path_buffer_pool::get();
         let path = match self.get(b"PATH") {
             Some(p) => p,
             None => return Ok(()),
         };
-        // borrowck — `path` borrows `self.map`; `which` writes into `buf` and
-        // returns a borrow of `buf`. Copy the result before mutating `self.map`.
-        let ccache_path: Box<[u8]> = which(&mut buf, path, fs.top_level_dir(), b"ccache")
+        let ccache_path: Box<[u8]> = which(path, fs.top_level_dir(), b"ccache")
             .map(|z| Box::<[u8]>::from(z.as_bytes()))
             .unwrap_or_default();
 
@@ -453,8 +443,6 @@ impl Loader {
         fs: &bun_paths::fs::FileSystem,
         override_node: &[u8],
     ) -> crate::Result<bool> {
-        let mut buf = bun_paths::path_buffer_pool::get();
-
         let node_path_to_use: Box<[u8]> = if !override_node.is_empty() {
             Box::from(override_node)
         } else {
@@ -466,7 +454,7 @@ impl Loader {
             if let Some(c) = cached {
                 c
             } else {
-                let Some(node) = self.get_node_path(fs, &mut buf) else {
+                let Some(node) = self.get_node_path(fs) else {
                     return Ok(false);
                 };
                 Box::from(node.as_bytes())
@@ -809,9 +797,9 @@ impl Loader {
                     E::EBUSY | E::EACCES => {
                         if !self.quiet {
                             bun_core::pretty_errorln!(
-                                "<r><red>{}<r> error loading {} file",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(base)
+                                "<r><red>error<r><d>:<r> could not load {}: {}",
+                                bstr::BStr::new(base),
+                                bun_core::coreutils_error_map::Described(err.name()),
                             );
                         }
                         // prevent retrying
@@ -828,9 +816,9 @@ impl Loader {
             ReadEnvFile::ReadErr(err) => {
                 if !self.quiet {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> error loading {} file",
-                        bstr::BStr::new(err.name()),
-                        bstr::BStr::new(base)
+                        "<r><red>error<r><d>:<r> could not load {}: {}",
+                        bstr::BStr::new(base),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     );
                 }
             }
@@ -872,9 +860,9 @@ impl Loader {
             ReadEnvFile::ReadErr(err) => {
                 if !self.quiet {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> error loading {} file",
-                        bstr::BStr::new(err.name()),
-                        bstr::BStr::new(file_path)
+                        "<r><red>error<r><d>:<r> could not load {}: {}",
+                        bstr::BStr::new(file_path),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     );
                 }
             }
@@ -889,12 +877,8 @@ impl Loader {
 }
 
 /// `O_NONBLOCK`: a blocking `open` of a FIFO named `.env` waits for a writer.
-#[cfg(unix)]
 const DEFAULT_ENV_FILE_OPEN_FLAGS: i32 =
     bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
-/// No `O_NONBLOCK`: an overlapped Windows handle cannot be read synchronously.
-#[cfg(not(unix))]
-const DEFAULT_ENV_FILE_OPEN_FLAGS: i32 = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
 
 /// Decides what happens to an env file that is not a regular file.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1366,10 +1350,6 @@ impl Map {
         // Terminator: four trailing NUL u16s (already zero-initialized above).
         result.truncate(i + 4);
         result
-    }
-
-    pub fn iterator(&mut self) -> <HashTable as ArrayHashMapExt>::Iterator<'_> {
-        self.map.iterator()
     }
 
     #[inline]

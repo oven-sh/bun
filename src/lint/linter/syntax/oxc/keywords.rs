@@ -15,6 +15,7 @@ use crate::tokens::{skip_trivia, token_len};
 use crate::utils::oxlint::{can_be_script_or_module, source_type};
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{self, DiagnosticKind, PatKind, TypeNodeKind};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 
@@ -26,9 +27,19 @@ enum Role {
     Label,
 }
 
+/// What oxc parses the file as, once it has read all of it.
+enum Goal {
+    /// Also CommonJS.
+    Script,
+    Module {
+        /// See [`Checks::is_in_reparsed_statement`].
+        reparsed: OnceCell<Vec<Span>>,
+    },
+}
+
 struct Checks<'a> {
     file: &'a File<'a>,
-    is_module: bool,
+    goal: Goal,
     /// In a declaration file, only oxc's parser reports errors about these names.
     is_declaration_file: bool,
     /// The offsets the parser recorded, sorted, each with a flag that's set once the name there has been checked.
@@ -37,7 +48,6 @@ struct Checks<'a> {
     unchecked: usize,
     /// The offsets of names that already have an error from oxc's parser. It reports at most one per name.
     reported_by_parser: SmallVec<[u32; 4]>,
-    reparsed: OnceCell<Vec<Span>>,
     errors: Vec<SyntaxError>,
 }
 
@@ -57,6 +67,10 @@ enum Strict {
 }
 
 impl<'a> Checks<'a> {
+    fn is_module(&self) -> bool {
+        matches!(self.goal, Goal::Module { .. })
+    }
+
     fn error(&self, at: u32, message: Vec<u8>) -> SyntaxError {
         let rest = self.file.text().get(at as usize..).unwrap_or_default();
         SyntaxError::oxc_error(Span::new(at, at + token_len(rest) as u32), message)
@@ -106,8 +120,11 @@ impl<'a> Checks<'a> {
     /// does so because of the file extension, or from the first module-only statement on. It only knows after that
     /// statement, except for an `export`, where it knows from the keyword on.
     fn is_module_at(&self, at: u32) -> bool {
-        if !self.is_module || !can_be_script_or_module(self.file) {
-            return self.is_module;
+        let Goal::Module { reparsed } = &self.goal else {
+            return false;
+        };
+        if !can_be_script_or_module(self.file) {
+            return true;
         }
         let file = self.file;
         let is_export = |it: Stmt<'a>| {
@@ -136,7 +153,7 @@ impl<'a> Checks<'a> {
             if is_after_export {
                 return true;
             }
-            if self.is_in_reparsed_statement(at) {
+            if self.is_in_reparsed_statement(reparsed, at) {
                 return true;
             }
             start = span.start.min(at);
@@ -162,10 +179,10 @@ impl<'a> Checks<'a> {
 
     /// True if `at` is in one of the [statements that oxc reparses](super::reparsed_statements) with `await` as the
     /// operator. oxc doesn't reparse after a fatal error.
-    fn is_in_reparsed_statement(&self, at: u32) -> bool {
+    fn is_in_reparsed_statement(&self, reparsed: &OnceCell<Vec<Span>>, at: u32) -> bool {
         let again = || super::reparsed_statements(self.file);
         !self.file.has_parse_errors()
-            && (self.reparsed.get_or_init(again).iter()).any(|it| it.contains_offset(at))
+            && (reparsed.get_or_init(again).iter()).any(|it| it.contains_offset(at))
     }
 
     /// True if oxc's parser is in the await context at `node`, which is at `at`.
@@ -206,7 +223,8 @@ impl<'a> Checks<'a> {
     /// the file turns out to be a module. Returns true if oxc gives up there.
     fn await_before_arrow(&mut self, func: Func<'a>, at: u32) -> bool {
         let (arrow, token, _) = self.token_after(at + 5);
-        let is_keyword = || Self::is_in_async_function(Node::Func(func)).unwrap_or(self.is_module);
+        let is_keyword =
+            || Self::is_in_async_function(Node::Func(func)).unwrap_or_else(|| self.is_module());
         if token != b"=>" || !is_keyword() {
             return false;
         }
@@ -410,10 +428,10 @@ impl<'a> Checks<'a> {
                 _ => {}
             }
         }
-        if !is_in_scope_of_class && !self.is_module && !has_directive {
+        if !is_in_scope_of_class && !self.is_module() && !has_directive {
             return Strict::No;
         }
-        match (is_in_class, self.is_module) {
+        match (is_in_class, self.is_module()) {
             (true, _) => Strict::Class,
             (false, true) => Strict::Module,
             (false, false) => Strict::Directive,
@@ -443,7 +461,7 @@ impl<'a> Checks<'a> {
                 Strict::Directive => "This identifier is reserved in strict mode code",
             };
             self.error(at, reserved).note(note)
-        } else if self.is_module {
+        } else if self.is_module() {
             let note = "The identifier `await` is reserved in module code";
             self.error(at, reserved).note(note)
         } else if is_directly_in_static_block(node) {
@@ -682,14 +700,23 @@ fn is_in_generator(node: Node) -> bool {
     false
 }
 
-/// The function that has a parameter binding `name`, and true if the name is that parameter's whole pattern.
-fn function_of_parameter<'a>(name: Node<'a>) -> Option<(Func<'a>, bool)> {
-    let mut is_all = true;
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ParameterShape {
+    /// The name is the parameter's whole pattern.
+    Simple,
+    Destructured,
+}
+
+/// The function that has a parameter binding `name`, and that parameter's shape.
+fn function_of_parameter<'a>(name: Node<'a>) -> Option<(Func<'a>, ParameterShape)> {
+    let mut shape = ParameterShape::Simple;
     for above in name.ancestors() {
         match above {
             Node::Param(_) => {}
-            Node::Pat(_) | Node::PatProp(_) | Node::PatElem(_) => is_all = false,
-            Node::Func(func) => return Some((func, is_all)),
+            Node::Pat(_) | Node::PatProp(_) | Node::PatElem(_) => {
+                shape = ParameterShape::Destructured
+            }
+            Node::Func(func) => return Some((func, shape)),
             _ => return None,
         }
     }
@@ -732,17 +759,21 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     }
     let positions = hir.keyword_identifier_positions.iter();
     let mut positions: SmallVec<[u32; 8]> = positions.copied().collect();
-    positions.sort_unstable();
+    positions.sort_numbers();
     positions.dedup();
     let recorded: SmallVec<[(u32, bool); 8]> = positions.iter().map(|&at| (at, false)).collect();
     let mut checks = Checks {
         file,
-        is_module: source_type(file) == SourceType::Module,
+        goal: match source_type(file) {
+            SourceType::Module => Goal::Module {
+                reparsed: OnceCell::new(),
+            },
+            SourceType::Script | SourceType::CommonJs => Goal::Script,
+        },
         is_declaration_file: file.is_declaration_file(),
         unchecked: recorded.len(),
         recorded,
         reported_by_parser: SmallVec::new(),
-        reparsed: OnceCell::new(),
         errors: Vec::new(),
     };
     let is_keyword = |name: Atom| name.is_keyword_identifier();
@@ -778,7 +809,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                 // Our parser parses an arrow function's head outside the enclosing context, and learns late that the
                 // function is async.
                 let is_keyword_here = match function_of_parameter(node) {
-                    Some((func, false))
+                    Some((func, ParameterShape::Destructured))
                         if !has_own_context(func)
                             && match name == known::r#await {
                                 true => checks.is_in_async(Node::Func(func), raw.pos),
@@ -790,7 +821,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                     {
                         false
                     }
-                    Some((func, true))
+                    Some((func, ParameterShape::Simple))
                         if name == known::r#await
                             && func.kind() == FnKind::Arrow
                             && func.is_async()
@@ -803,8 +834,9 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                             || (func.kind() == FnKind::Arrow || !has_own_context(func))
                                 && checks.is_in_async(Node::Func(func), raw.pos)
                     }
-                    Some((func, is_all)) if name == known::r#yield => {
-                        (func.kind() == FnKind::Arrow || is_all && !has_own_context(func))
+                    Some((func, shape)) if name == known::r#yield => {
+                        (func.kind() == FnKind::Arrow
+                            || shape == ParameterShape::Simple && !has_own_context(func))
                             && is_in_generator(Node::Func(func))
                     }
                     _ => false,

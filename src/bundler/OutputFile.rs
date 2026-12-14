@@ -3,7 +3,6 @@ use crate::options::Loader;
 // the `options` module already defines them locally.
 use crate::Error;
 use crate::options::{OutputKind, Side};
-use bun_paths::resolve_path::{self, platform};
 use bun_sys::Fd;
 use std::borrow::Cow;
 
@@ -41,6 +40,17 @@ pub struct OutputFile {
     /// Of a `Bytecode` or `BuiltinBytecode` file of a link with an order file, which has no bytes of its own: where its
     /// cache entry starts in the `BytecodePayload`.
     pub bytecode_entry_offset: u32,
+    /// Of the JavaScript of an entry point, with `is_library`.
+    pub exports: BundleExports,
+}
+
+#[derive(Default)]
+pub struct BundleExports {
+    pub names: Vec<Box<[u8]>>,
+    /// It has a `module.exports` that the entry point assigns: as its own, or as its default export.
+    pub is_commonjs: bool,
+    /// An `export *` adds names when it runs.
+    pub has_more_names: bool,
 }
 
 impl OutputFile {
@@ -69,6 +79,7 @@ impl OutputFile {
             loads_at_startup: false,
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
+            exports: BundleExports::default(),
         }
     }
 }
@@ -185,6 +196,7 @@ impl OutputFile {
             loads_at_startup: false,
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
+            exports: BundleExports::default(),
         }
     }
 
@@ -196,22 +208,18 @@ impl OutputFile {
                 // already written to disk
             }
             Value::Buffer { bytes } => {
-                let parent = resolve_path::dirname::<platform::Auto>(&self.dest_path);
+                let parent = bun_paths::dirname_or_root(&self.dest_path);
                 if !parent.is_empty() && parent != b"." {
                     bun_sys::Dir::borrow(&root_dir).make_path(parent)?;
                 }
 
-                let mut path_buf = bun_paths::path_buffer_pool::get();
-                let _ = bun_sys::write_file_with_path_buffer(
-                    &mut path_buf,
-                    &bun_sys::WriteFileArgs {
-                        data: bun_sys::WriteFileData::Buffer { buffer: bytes },
-                        encoding: bun_sys::WriteFileEncoding::Buffer,
-                        mode: if self.is_executable { 0o755 } else { 0o644 },
-                        dirfd: root_dir,
-                        file: bun_sys::PathOrFileDescriptor::Path(&self.dest_path),
-                    },
-                )?;
+                let _ = bun_sys::write_file(&bun_sys::WriteFileArgs {
+                    data: bun_sys::WriteFileData::Buffer { buffer: bytes },
+                    encoding: bun_sys::WriteFileEncoding::Buffer,
+                    mode: if self.is_executable { 0o755 } else { 0o644 },
+                    dirfd: root_dir,
+                    file: bun_sys::PathOrFileDescriptor::Path(&self.dest_path),
+                })?;
             }
             Value::Copy(value) => {
                 self.copy_to(&value.pathname, root_dir)?;
@@ -221,17 +229,15 @@ impl OutputFile {
     }
 
     pub(crate) fn copy_to(&self, rel_path: &[u8], dir: Fd) -> Result<(), Error> {
-        let mut out_buf = bun_paths::path_buffer_pool::get();
         let fd_out = bun_sys::openat(
             dir,
-            resolve_path::z(rel_path, &mut out_buf),
+            &bun_paths::Path::from(rel_path),
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
             0o644,
         )?;
-        let mut in_buf = bun_paths::path_buffer_pool::get();
         let fd_in = bun_sys::openat(
             Fd::cwd(),
-            resolve_path::z(&self.src_path, &mut in_buf),
+            &bun_paths::Path::from(&self.src_path),
             bun_sys::O::RDONLY,
             0,
         )?;

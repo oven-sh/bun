@@ -6,12 +6,14 @@ use std::io::Write as _;
 use bun_core::strings;
 use bun_core::{Environment, Output};
 use bun_http::{self as http, AsyncHTTP};
-use bun_threading::thread_pool::Batch as ThreadPoolBatch;
+use bun_ptr::{IntrusivePtr as _, Unique};
 
 use crate::bun_fs::FileSystem;
 use crate::extract_tarball;
 use crate::network_task::Callback as NetworkTaskCallback;
+use crate::network_task::Streaming;
 use crate::npm;
+use crate::npm::ManifestFormat;
 use crate::patch_install::Callback as PatchTaskCallback;
 use crate::retry_timer;
 use crate::tarball_stream::TarballStream;
@@ -19,11 +21,11 @@ use bun_install::{
     DependencyID, ExtractTarball, INVALID_PACKAGE_ID, NetworkTask, PackageID, Repository,
 };
 // Import the *module* under the `Task` name so `Task::Id` resolves as a path.
-use super::{INBOX, THREAD_POOL, directories, enqueue};
 use super::{
-    ManifestFailure, PackageInstaller, PackageManager, ProgressStrings, RemoteTurn, Subcommand,
-    TaskCallbackList,
+    FailureCause, ManifestFailure, PackageInstaller, PackageManager, ProgressStrings, RemoteTurn,
+    Subcommand, TaskCallbackList,
 };
+use super::{INBOX, THREAD_POOL, directories, enqueue};
 use crate::isolated_install::installer as store_installer;
 use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _};
 use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess};
@@ -32,6 +34,7 @@ use crate::package_manifest_map::Value as ManifestEntry;
 use bun_core::fmt::PathSep;
 use bun_install::lockfile::Package;
 use bun_install::package_manager_task as Task;
+use bun_install_types::resolver_hooks::Requirement;
 // Import the *module* under the `Options` name so `Options::LogLevel` resolves as a path
 // (matches the `Task` module-alias pattern above and `CommandLineArguments.rs`).
 use super::package_manager_options as Options;
@@ -39,11 +42,14 @@ use super::package_manager_options::Do;
 use crate::isolated_install::store as Store;
 
 macro_rules! add_error_or_warning_pretty {
-    ($log:expr, $is_error:expr, $($message:tt)+) => {
-        if $is_error {
-            bun_ast::add_error_pretty!($log, None, bun_ast::Loc::EMPTY, $($message)+)
-        } else {
-            bun_ast::add_warning_pretty!($log, None, bun_ast::Loc::EMPTY, $($message)+)
+    ($log:expr, $requirement:expr, $($message:tt)+) => {
+        match $requirement {
+            bun_install_types::resolver_hooks::Requirement::Required => {
+                bun_ast::add_error_pretty!($log, None, bun_ast::Loc::EMPTY, $($message)+)
+            }
+            bun_install_types::resolver_hooks::Requirement::Optional => {
+                bun_ast::add_warning_pretty!($log, None, bun_ast::Loc::EMPTY, $($message)+)
+            }
         }
     };
 }
@@ -66,36 +72,39 @@ impl Caller<'_, '_> {
         matches!(self, Self::HoistedLinker(_) | Self::IsolatedLinker(_))
     }
 
-    /// Marks the task as failed, so that a later enqueue fails fast. Returns `Some(is_required)` if
-    /// the caller has to report the error.
+    /// Marks the task as failed, so that a later enqueue fails fast. Returns `Some` if the
+    /// caller has to report the error.
     fn dispatch_tarball_error(
         &mut self,
         manager: &mut PackageManager,
         task_id: Task::Id,
-        dependency_id: DependencyID,
+        subject: Task::Subject,
         name: &[u8],
         resolution: &bun_install::Resolution,
         err: crate::Error,
         url: &[u8],
-    ) -> Option<bool> {
+    ) -> Option<Requirement> {
         manager.mark_network_task_failed(task_id);
         // A linker queues a tarball once, for the first dependency that reaches it.
-        let is_required = if self.is_linker() {
-            let package_id = manager.lockfile.buffers.resolutions[dependency_id as usize];
-            manager.is_package_required(dependency_id, package_id)
+        let requirement = if !self.is_linker() {
+            manager.network_task_requirement(task_id)
+        } else if manager
+            .is_package_required(subject.dependency(), subject.package(&manager.lockfile))
+        {
+            Requirement::Required
         } else {
-            manager.is_network_task_required(task_id)
+            Requirement::Optional
         };
-        match self {
-            Self::IsolatedLinker(installer) if is_required => {
+        match (self, requirement) {
+            (Self::IsolatedLinker(installer), Requirement::Required) => {
                 installer.on_package_download_error(task_id, name, resolution, err, url);
                 None
             }
-            Self::IsolatedLinker(installer) => {
+            (Self::IsolatedLinker(installer), Requirement::Optional) => {
                 installer.on_optional_package_download_error(task_id);
-                Some(false)
+                Some(requirement)
             }
-            _ => Some(is_required),
+            _ => Some(requirement),
         }
     }
 }
@@ -137,32 +146,32 @@ impl Drop for FinishPass<'_> {
     }
 }
 
+/// Returns the task, and its network task if it has one, to their pools.
 struct ReturnResolveTask<'a> {
     manager: &'a mut PackageManager,
-    task: *mut Task::Task,
+    task: Unique<Task::Task>,
 }
 
 impl Drop for ReturnResolveTask<'_> {
     fn drop(&mut self) {
-        // SAFETY: `task` is the sole live handle to this pool slot.
-        unsafe { self.manager.preallocated_resolve_tasks.put(self.task) };
-    }
-}
-
-/// Null if the resolve task doesn't own a network task.
-struct ReturnNetworkTask<'a> {
-    manager: &'a mut PackageManager,
-    task: *mut NetworkTask,
-}
-
-impl Drop for ReturnNetworkTask<'_> {
-    fn drop(&mut self) {
-        if self.task.is_null() {
-            return;
+        // SAFETY: each type is only made in its pool, and `task` goes with this guard.
+        unsafe {
+            if let Task::Job::PackageManifest { network, .. }
+            | Task::Job::Extract {
+                source: Task::TarballSource::Network(Some(network)),
+                ..
+            } = &self.task.job
+            {
+                (self.manager.preallocated_network_tasks).put(network.as_ptr());
+            }
+            (self.manager.preallocated_resolve_tasks).put(self.task.as_ptr());
         }
-        // SAFETY: see `ReturnResolveTask`.
-        unsafe { self.manager.preallocated_network_tasks.put(self.task) };
     }
+}
+
+fn return_network_task(manager: &mut PackageManager, task: Unique<NetworkTask>) {
+    // SAFETY: only made in this pool.
+    unsafe { (manager.preallocated_network_tasks).put(task.into_raw()) };
 }
 
 /// Resolves the dependencies that waited for `task_id` to `pkg`, and fills in the package's name
@@ -228,33 +237,19 @@ pub(crate) fn run_tasks(
             manager.set_node_name(manager.downloads_node(), name, emoji.as_bytes());
         }
     };
-    let return_network_task = |manager: &mut PackageManager, task: *mut NetworkTask| {
-        drop(ReturnNetworkTask { manager, task })
-    };
-
-    let patch_tasks_batch = INBOX.patch_tasks.pop_batch();
-    let mut patch_tasks_iter = patch_tasks_batch.iterator();
-    loop {
-        let ptask_ptr = patch_tasks_iter.next();
-        if ptask_ptr.is_null() {
-            break;
-        }
-        // SAFETY: the `Box` that `PatchTask::run` pushed; `next` read its link before returning it.
-        let mut ptask = unsafe { bun_core::heap::take(ptask_ptr) };
+    for mut ptask in INBOX.patch_tasks.pop_batch() {
         debug_assert!(manager.pending_task_count() > 0);
         INBOX.decrement_pending_tasks();
         ptask.run_from_main_thread(manager, log_level)?;
         if let PatchTaskCallback::Apply(apply) = &mut ptask.callback {
-            if apply.logger.errors == 0 {
+            if apply.logger.errors.get() == 0 {
                 if let Caller::HoistedLinker(installer) = &mut caller {
                     if apply.task_id.is_none() {
                         if let Some(ctx) = apply.install_context.as_mut() {
                             // The hoisted loop runs tasks in the middle of a tree.
-                            let prev_node_modules = core::mem::take(&mut installer.node_modules);
-                            let prev_tree_id = installer.current_tree_id;
+                            let mut installer = installer.leave_tree();
                             installer.node_modules.path = core::mem::take(&mut ctx.path);
                             installer.node_modules.tree_id = ctx.tree_id;
-                            installer.current_tree_id = ctx.tree_id;
                             let pkg_id = apply.pkg_id;
                             let resolution =
                                 &manager.lockfile.packages.items_resolution()[pkg_id as usize];
@@ -271,8 +266,6 @@ pub(crate) fn run_tasks(
                                 needs_verify,
                                 is_pending_package_install,
                             );
-                            installer.node_modules = prev_node_modules;
-                            installer.current_tree_id = prev_tree_id;
                         }
                     }
                 }
@@ -285,15 +278,9 @@ pub(crate) fn run_tasks(
 
     if let Caller::IsolatedLinker(installer) = &mut caller {
         let installer_ptr: *mut Store::Installer<'_> = &raw mut **installer;
-        let batch = installer.task_queue.pop_batch();
-        let mut iter = batch.iterator();
-        loop {
-            let task_ptr = iter.next();
-            if task_ptr.is_null() {
-                break;
-            }
-            // SAFETY: `next()` returned non-null; node is exclusively owned by this batch.
-            let task = unsafe { &mut *task_ptr };
+        for task in installer.task_queue.pop_batch() {
+            // SAFETY: it is not running, and each arm is done with it before it starts it again.
+            let task = unsafe { &mut *task.into_raw() };
             match &task.result {
                 store_installer::Result::None => {
                     if Environment::CI_ASSERT {
@@ -365,15 +352,8 @@ pub(crate) fn run_tasks(
         }
     }
 
-    let network_tasks_batch = INBOX.network_tasks.pop_batch();
-    let mut network_tasks_iter = network_tasks_batch.iterator();
-    loop {
-        let task_ptr = network_tasks_iter.next();
-        if task_ptr.is_null() {
-            break;
-        }
-        // SAFETY: `next()` returned non-null; node is exclusively owned by this batch.
-        let task = unsafe { &mut *task_ptr };
+    for mut network_task in INBOX.network_tasks.pop_batch() {
+        let task = &mut *network_task;
         debug_assert!(manager.pending_task_count() > 0);
         INBOX.decrement_pending_tasks();
         // We cannot free the network task at the end of this scope.
@@ -383,11 +363,11 @@ pub(crate) fn run_tasks(
             NetworkTaskCallback::PackageManifest {
                 loaded_manifest,
                 name: stored_name,
-                is_extended_manifest,
+                format,
                 registry,
             } => {
                 let name = stored_name.slice();
-                let is_extended_manifest = *is_extended_manifest;
+                let format = *format;
                 name_progress(manager, name, DOWNLOAD);
 
                 // Headers can arrive and the connection still die before the
@@ -411,14 +391,13 @@ pub(crate) fn run_tasks(
                         < manifest_retry_count(manager, task.task_id, name, task.response.fail)
                     {
                         task.retried += 1;
-                        let wait =
-                            retry_timer::retry(manager, task_ptr, task.retried, &task.response);
-                        // `notify` keeps the metadata it finds here if the next attempt gets none.
+                        let armed = retry_timer::arm(manager, task.retried, &task.response);
+                        // Otherwise `on_finish` reuses this metadata if the next attempt receives none.
                         task.response = Default::default();
 
                         if manager.options.log_level.is_verbose() {
                             bun_ast::add_warning_pretty!(
-                                manager.log_mut(),
+                                manager.log,
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 "{} downloading package manifest <b>{}<r>. Retry {}/{} in {}ms...",
@@ -426,19 +405,22 @@ pub(crate) fn run_tasks(
                                 bun_core::fmt::escape_control_chars(name),
                                 task.retried,
                                 manager.options.max_retry_count,
-                                wait.as_millis(),
+                                armed.wait.as_millis(),
                             );
                         }
 
+                        armed.enqueue(manager, network_task);
                         continue;
                     }
 
                     // Try once more, because the full document was only requested for `libc`.
-                    if is_extended_manifest && manager.options.minimum_release_age_ms.is_none() {
+                    if format == ManifestFormat::Extended
+                        && manager.options.minimum_release_age_ms.is_none()
+                    {
                         let scope = manager.scope_for_package_name(name);
-                        let is_optional = !manager.is_network_task_required(task.task_id);
-                        task.retry_with_abbreviated_manifest(scope, is_optional)?;
-                        enqueue::enqueue_network_task(manager, task_ptr);
+                        let requirement = manager.network_task_requirement(task.task_id);
+                        task.retry_with_abbreviated_manifest(manager, scope, requirement)?;
+                        enqueue::enqueue_network_task(manager, network_task);
                         continue;
                     }
                 }
@@ -447,19 +429,24 @@ pub(crate) fn run_tasks(
                 else {
                     // Handle non-retry-able errors.
                     // The dependency that reports it decides between error and warning.
-                    let is_required = manager.is_network_task_required(task.task_id)
-                        || manager.task_queue.contains_key(&task.task_id);
-                    let log_mark = manager.log_mut().msgs.len();
+                    let requirement = if manager.is_network_task_required(task.task_id)
+                        || manager.task_queue.contains_key(&task.task_id)
+                    {
+                        Requirement::Required
+                    } else {
+                        Requirement::Optional
+                    };
+                    let log_mark = manager.log.msgs.len();
                     add_error_or_warning_pretty!(
-                        manager.log_mut(),
-                        is_required,
+                        manager.log,
+                        requirement,
                         "{} downloading package manifest <b>{}<r>",
                         DownloadFailure(err.name(), &task.response),
                         bstr::BStr::new(name),
                     );
 
                     let failure = ManifestFailure {
-                        is_unanswered: true,
+                        cause: FailureCause::Unanswered,
                         ..Default::default()
                     };
                     if !leave_failure_to_dependencies(
@@ -469,10 +456,16 @@ pub(crate) fn run_tasks(
                         log_mark,
                         failure,
                     )? {
-                        fail_update_requests(manager, task.task_id, name, None, is_required);
+                        fail_update_requests(
+                            manager,
+                            task.task_id,
+                            name,
+                            None,
+                            requirement == Requirement::Required,
+                        );
                     }
 
-                    return_network_task(manager, task_ptr);
+                    return_network_task(manager, network_task);
                     continue;
                 };
 
@@ -494,7 +487,7 @@ pub(crate) fn run_tasks(
                     {
                         manager.mark_network_task_failed(task.task_id);
                         if !manager.task_queue.contains_key(&task.task_id) {
-                            return_network_task(manager, task_ptr);
+                            return_network_task(manager, network_task);
                             continue;
                         }
                     }
@@ -502,10 +495,10 @@ pub(crate) fn run_tasks(
                     // The dependency that reports it decides between error and warning.
                     let is_required = manager.is_network_task_required(task.task_id)
                         || manager.task_queue.contains_key(&task.task_id);
-                    let log_mark = manager.log_mut().msgs.len();
+                    let log_mark = manager.log.msgs.len();
                     if is_required {
                         bun_ast::add_error_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "<r><red><b>GET<r><red> {}<d> - {}<r>",
@@ -516,7 +509,7 @@ pub(crate) fn run_tasks(
                         );
                     } else {
                         bun_ast::add_warning_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "<r><yellow><b>GET<r><yellow> {}<d> - {}<r>",
@@ -527,8 +520,13 @@ pub(crate) fn run_tasks(
                         );
                     }
                     let failure = ManifestFailure {
-                        is_missing: metadata.status_code() == 404,
-                        is_unanswered: retry,
+                        cause: if metadata.status_code() == 404 {
+                            FailureCause::Missing
+                        } else if retry {
+                            FailureCause::Unanswered
+                        } else {
+                            FailureCause::Other
+                        },
                         ..Default::default()
                     };
                     if !leave_failure_to_dependencies(
@@ -542,7 +540,7 @@ pub(crate) fn run_tasks(
                         fail_update_requests(manager, task.task_id, name, None, is_unanswered);
                     }
 
-                    return_network_task(manager, task_ptr);
+                    return_network_task(manager, network_task);
                     continue;
                 }
 
@@ -564,34 +562,23 @@ pub(crate) fn run_tasks(
                     if let Some(mut manifest) = loaded_manifest.take() {
                         // If we requested extended manifest but we somehow got an abbreviated one, this is a bug
                         debug_assert!(
-                            !is_extended_manifest || manifest.pkg.has_extended_manifest()
+                            format == ManifestFormat::Abbreviated
+                                || manifest.pkg.has_extended_manifest()
                         );
 
                         manifest.pkg.public_max_age = npm::Registry::manifest_expiry(metadata);
 
-                        // reshaped for borrowck —
-                        // `bun_collections::HashMap` lacks `get_or_put` for
-                        // non-`Default` values, so insert by-value (overwriting
-                        // any prior entry) and reborrow.
-                        let name_hash = manifest.pkg.name.hash;
+                        if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
+                            npm::package_manifest::Serializer::save_async(
+                                &manifest, *registry, temp_dir,
+                            );
+                        }
+
                         manager
                             .manifests
                             .hash_map
-                            .insert(name_hash, ManifestEntry::Manifest(manifest));
+                            .insert(manifest.pkg.name.hash, ManifestEntry::Manifest(manifest));
                         manager.look_ahead.arrived.push(task.task_id);
-
-                        if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
-                            npm::package_manifest::Serializer::save_async(
-                                manager
-                                    .manifests
-                                    .hash_map
-                                    .get(&name_hash)
-                                    .unwrap()
-                                    .manifest(),
-                                *registry,
-                                temp_dir,
-                            );
-                        }
 
                         // A task that `populate_manifest_cache` started has no entry.
                         if let Some(dependency_list_entry) =
@@ -602,31 +589,21 @@ pub(crate) fn run_tasks(
                             process_dependency_list(manager, &dependency_list, install_peer)?;
                         }
 
-                        return_network_task(manager, task_ptr);
+                        return_network_task(manager, network_task);
                         continue;
                     }
                 }
 
-                // reshaped for borrowck — split the nested `&mut
-                // manager` borrows (`task_batch.push` vs. `enqueue_*`).
-                // SAFETY: `task_ptr` is non-null (checked by the iterator loop guard)
-                // and exclusively owned by this batch; `manager` is the live PackageManager.
-                let queued = unsafe {
-                    enqueue::enqueue_parse_npm_package(
-                        manager,
-                        task.task_id,
-                        *stored_name,
-                        task_ptr,
-                    )
-                };
-                manager.task_batch.push(ThreadPoolBatch::from(queued));
+                let (id, name) = (task.task_id, *stored_name);
+                let queued = enqueue::enqueue_parse_npm_package(manager, id, name, network_task);
+                manager.task_batch.push(queued.into_batch());
             }
             NetworkTaskCallback::Extract(_) => {
                 // A committed stream publishes its result through the extract
                 // Task, except when the connection failed mid-body:
                 // `TarballStream::finish()` then un-commits and sends the
                 // NetworkTask back here to be retried like any failed download.
-                debug_assert!(!task.streaming_committed);
+                debug_assert!(!matches!(task.streaming, Streaming::Committed(_)));
 
                 let (download_failed, retry) =
                     download_outcome(&task.response, manager.options.runtime_auto_install);
@@ -643,14 +620,13 @@ pub(crate) fn run_tasks(
                 if retry {
                     if task.retried < manager.options.max_retry_count {
                         task.retried += 1;
-                        let wait =
-                            retry_timer::retry(manager, task_ptr, task.retried, &task.response);
+                        let armed = retry_timer::arm(manager, task.retried, &task.response);
                         task.reset_streaming_for_retry();
 
                         if manager.options.log_level.is_verbose() {
                             let extract = task.tarball();
                             bun_ast::add_warning_pretty!(
-                                manager.log_mut(),
+                                manager.log,
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 "{} downloading tarball <b>{}@{}<r>. Retrying {}/{} in {}ms...",
@@ -663,10 +639,11 @@ pub(crate) fn run_tasks(
                                 ),
                                 task.retried,
                                 manager.options.max_retry_count,
-                                wait.as_millis(),
+                                armed.wait.as_millis(),
                             );
                         }
 
+                        armed.enqueue(manager, network_task);
                         continue;
                     }
                 }
@@ -681,21 +658,21 @@ pub(crate) fn run_tasks(
 
                 let Some(metadata) = task.response.metadata.as_ref().filter(|_| !download_failed)
                 else {
-                    let Some(is_required) = caller.dispatch_tarball_error(
+                    let Some(requirement) = caller.dispatch_tarball_error(
                         manager,
                         task.task_id,
-                        extract.dependency_id,
+                        extract.subject,
                         extract.name.slice(),
                         &extract.resolution,
                         err,
-                        &task.url_buf,
+                        task.url(),
                     ) else {
                         continue;
                     };
 
                     add_error_or_warning_pretty!(
-                        manager.log_mut(),
-                        is_required,
+                        manager.log,
+                        requirement,
                         "{} downloading tarball <b>{}@{}<r>",
                         DownloadFailure(err.name(), &task.response),
                         bun_core::fmt::for_terminal(bstr::BStr::new(extract.name.slice())),
@@ -709,8 +686,8 @@ pub(crate) fn run_tasks(
                         manager,
                         task.task_id,
                         extract.name.slice(),
-                        Some(extract.dependency_id),
-                        is_required,
+                        Some(extract.subject),
+                        requirement == Requirement::Required,
                     );
 
                     let _ = manager.task_queue.remove(&task.task_id);
@@ -719,10 +696,10 @@ pub(crate) fn run_tasks(
                 };
 
                 if metadata.status_code() > 399 {
-                    let Some(is_required) = caller.dispatch_tarball_error(
+                    let Some(requirement) = caller.dispatch_tarball_error(
                         manager,
                         task.task_id,
-                        extract.dependency_id,
+                        extract.subject,
                         extract.name.slice(),
                         &extract.resolution,
                         match metadata.status_code() {
@@ -734,14 +711,14 @@ pub(crate) fn run_tasks(
                             405..=499 => crate::Error::TarballHTTP4xx,
                             _ => crate::Error::TarballHTTP5xx,
                         },
-                        &task.url_buf,
+                        task.url(),
                     ) else {
                         continue;
                     };
 
-                    if is_required {
+                    if requirement == Requirement::Required {
                         bun_ast::add_error_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "<r><red><b>GET<r><red> {}<d> - {}<r>",
@@ -752,7 +729,7 @@ pub(crate) fn run_tasks(
                         );
                     } else {
                         bun_ast::add_warning_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "<r><yellow><b>GET<r><yellow> {}<d> - {}<r>",
@@ -766,11 +743,11 @@ pub(crate) fn run_tasks(
                         manager,
                         task.task_id,
                         extract.name.slice(),
-                        Some(extract.dependency_id),
+                        Some(extract.subject),
                         // The manifest just listed this version, so an error status for its tarball
                         // counts as no response. It says nothing about the package's other
                         // versions.
-                        is_required,
+                        requirement == Requirement::Required,
                     );
 
                     let _ = manager.task_queue.remove(&task.task_id);
@@ -793,28 +770,17 @@ pub(crate) fn run_tasks(
 
                 name_progress(manager, extract.name.slice(), EXTRACT);
 
-                let queued = enqueue::enqueue_extract_npm_package(manager, task_ptr);
-                manager.task_batch.push(ThreadPoolBatch::from(queued));
+                let queued = enqueue::enqueue_extract_npm_package(manager, network_task);
+                manager.task_batch.push(queued.into_batch());
             }
             _ => unreachable!(),
         }
     }
 
-    let resolve_tasks_batch = INBOX.resolve_tasks.pop_batch();
-    let mut resolve_tasks_iter = resolve_tasks_batch.iterator();
-    loop {
-        let task_ptr = resolve_tasks_iter.next();
-        if task_ptr.is_null() {
-            break;
-        }
+    for task in INBOX.resolve_tasks.pop_batch() {
         debug_assert!(manager.pending_task_count() > 0);
-        // SAFETY: `task_ptr` non-null per loop guard; node exclusively owned by this batch.
-        let task = unsafe { &mut *task_ptr };
-        let task_guard = ReturnResolveTask {
-            manager,
-            task: task_ptr,
-        };
-        let manager = &mut *task_guard.manager;
+        let mut guard = ReturnResolveTask { manager, task };
+        let (manager, task) = (&mut *guard.manager, &mut *guard.task);
         INBOX.decrement_pending_tasks();
 
         // An error in a manifest is reported by the dependency that needs it, if there is one.
@@ -822,34 +788,24 @@ pub(crate) fn run_tasks(
             && task.status == Task::Status::Fail;
         if !task.log.msgs.is_empty() && !holds_log {
             task.log.print(Output::error_writer())?;
-            if task.log.errors > 0 {
+            if task.log.has_errors() {
                 manager.any_failed_to_install = true;
             }
             task.log.reset();
         }
 
         match &mut task.job {
-            Task::Job::PackageManifest {
-                name,
-                network,
-                manifest,
-                ..
-            } => {
-                let network_task_guard = ReturnNetworkTask {
-                    manager,
-                    task: &raw mut **network,
-                };
-                let manager = &mut *network_task_guard.manager;
+            Task::Job::PackageManifest { name, manifest, .. } => {
                 let Some(manifest) = manifest.take() else {
-                    let log_mark = manager.log_mut().msgs.len();
+                    let log_mark = manager.log.msgs.len();
                     if holds_log {
-                        task.log.append_to(manager.log_mut());
+                        task.log.append_to(manager.log);
                     }
                     let name = name.slice();
                     let err = task.err.unwrap_or(crate::Error::Failed);
 
                     bun_ast::add_error_pretty!(
-                        manager.log_mut(),
+                        manager.log,
                         None,
                         bun_ast::Loc::EMPTY,
                         "{} parsing package manifest for <b>{}<r>",
@@ -857,7 +813,7 @@ pub(crate) fn run_tasks(
                         bstr::BStr::new(name),
                     );
                     let failure = ManifestFailure {
-                        spares_optional: false,
+                        cause: FailureCause::Unparsable,
                         ..Default::default()
                     };
                     leave_failure_to_dependencies(
@@ -903,17 +859,8 @@ pub(crate) fn run_tasks(
                 source,
                 data,
             } => {
-                let network_task_guard = ReturnNetworkTask {
-                    manager,
-                    task: match source {
-                        Task::TarballSource::Network(network) => &raw mut **network,
-                        Task::TarballSource::Local { .. } => core::ptr::null_mut(),
-                    },
-                };
-                let manager = &mut *network_task_guard.manager;
-
-                let dependency_id = tarball.dependency_id;
-                let mut package_id = manager.lockfile.buffers.resolutions[dependency_id as usize];
+                let subject = tarball.subject;
+                let mut package_id = subject.package(&manager.lockfile);
                 let alias = tarball.name.slice();
                 let resolution = &tarball.resolution;
 
@@ -921,30 +868,26 @@ pub(crate) fn run_tasks(
                     let err = task.err.unwrap_or(crate::Error::TarballFailedToExtract);
 
                     let fail_url: &[u8] = match source {
-                        Task::TarballSource::Network(network) => &network.url_buf,
-                        Task::TarballSource::Local { .. } => tarball.url.slice(),
+                        Task::TarballSource::Network(Some(network)) => network.url(),
+                        Task::TarballSource::Network(None) | Task::TarballSource::Local { .. } => {
+                            tarball.url.slice()
+                        }
                     };
                     // A linker's task for a local tarball is not in the map, so it gets no mark.
-                    let Some(is_required) = caller.dispatch_tarball_error(
-                        manager,
-                        task.id,
-                        dependency_id,
-                        alias,
-                        resolution,
-                        err,
-                        fail_url,
+                    let Some(requirement) = caller.dispatch_tarball_error(
+                        manager, task.id, subject, alias, resolution, err, fail_url,
                     ) else {
                         continue;
                     };
 
                     add_error_or_warning_pretty!(
-                        manager.log_mut(),
-                        is_required,
+                        manager.log,
+                        requirement,
                         "{} extracting tarball from <b>{}<r>",
                         err.name(),
                         bun_core::fmt::for_terminal(bstr::BStr::new(alias)),
                     );
-                    fail_update_requests(manager, task.id, alias, Some(dependency_id), false);
+                    fail_update_requests(manager, task.id, alias, Some(subject), false);
 
                     // Resolve phase: drain the
                     // `task_queue` entry too so a later install-phase
@@ -960,10 +903,7 @@ pub(crate) fn run_tasks(
                 if let Caller::HoistedLinker(installer) = &mut caller {
                     installer.fix_cached_lockfile_package_slices();
                     installer.install_enqueued_packages_after_extraction(
-                        task.id,
-                        dependency_id,
-                        data,
-                        log_level,
+                        task.id, subject, data, log_level,
                     );
                 } else if let Caller::IsolatedLinker(installer) = &mut caller {
                     installer.on_package_extracted(task.id, data);
@@ -994,16 +934,13 @@ pub(crate) fn run_tasks(
 
                 name_progress(manager, alias, EXTRACT);
             }
-            &mut Task::Job::GitClone {
-                request: ref clone,
-                repo: repo_fd,
-            } => {
+            Task::Job::GitClone { request: clone } => {
                 let name = clone.name.slice();
                 let url = clone.url.slice();
 
                 if task.status == Task::Status::Fail {
                     let err = task.err.unwrap_or(crate::Error::Failed);
-                    let is_required = manager.is_network_task_required(task.id);
+                    let requirement = manager.network_task_requirement(task.id);
                     let waiters = forget_failed_git_task(manager, task.id, name);
 
                     if let Caller::IsolatedLinker(installer) = &mut caller {
@@ -1026,7 +963,7 @@ pub(crate) fn run_tasks(
                                 manager.lockfile.str(&git.repo),
                                 manager.lockfile.str(&git.resolved),
                             );
-                            if is_required {
+                            if requirement == Requirement::Required {
                                 installer.on_package_download_error(
                                     checkout_id,
                                     name,
@@ -1042,10 +979,12 @@ pub(crate) fn run_tasks(
 
                     // If the dependency that requires it joined later, git's own output was only
                     // logged as warnings, so report the error here.
-                    if !is_required || !matches!(caller, Caller::IsolatedLinker(_)) {
+                    if requirement == Requirement::Optional
+                        || !matches!(caller, Caller::IsolatedLinker(_))
+                    {
                         add_error_or_warning_pretty!(
-                            manager.log_mut(),
-                            is_required,
+                            manager.log,
+                            requirement,
                             "{} cloning repository for <b>{}<r>",
                             err.name(),
                             bun_core::fmt::for_terminal(bstr::BStr::new(name)),
@@ -1054,7 +993,7 @@ pub(crate) fn run_tasks(
                     continue;
                 }
 
-                manager.git_repositories.insert(task.id, repo_fd);
+                manager.git_repositories.insert(task.id, ());
 
                 // `bun pm fetch` has no installer, but like an installer, it queues its checkouts
                 // on the clone task.
@@ -1081,9 +1020,9 @@ pub(crate) fn run_tasks(
                         // reshaped for borrowck — copy the small `String` handles
                         // so the `&manager.lockfile` borrow doesn't extend across
                         // the `&mut manager` calls below.
-                        let (dep_name_handle, is_required) = {
+                        let (dep_name_handle, requirement) = {
                             let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
-                            (dep.name, dep.behavior.is_required())
+                            (dep.name, dep.behavior.requirement())
                         };
                         let res = manager.lockfile.packages.items_resolution()[package_id as usize];
                         let git = *res.git();
@@ -1092,7 +1031,7 @@ pub(crate) fn run_tasks(
                             manager.lockfile.str(&git.resolved),
                         );
 
-                        if manager.has_created_network_task(checkout_id, is_required) {
+                        if manager.has_created_network_task(checkout_id, requirement) {
                             continue;
                         }
 
@@ -1100,8 +1039,10 @@ pub(crate) fn run_tasks(
                         let queued = enqueue::enqueue_git_checkout(
                             manager,
                             checkout_id,
-                            repo_fd,
-                            dep_id,
+                            Task::Subject::Package {
+                                id: package_id,
+                                reached_by: dep_id,
+                            },
                             dep_name_handle,
                             &res,
                             resolved,
@@ -1130,7 +1071,7 @@ pub(crate) fn run_tasks(
                 manager.total_tasks.update(|total| total - 1);
 
                 if task.status == Task::Status::Fail {
-                    let is_required = manager.is_network_task_required(task.id);
+                    let requirement = manager.network_task_requirement(task.id);
                     // The repository (with `--offline`, its cached clone) has no such commit.
                     for waiter in forget_failed_git_task(manager, task.id, name).iter() {
                         if let &bun_install::TaskCallbackContext::Dependency(id) = waiter {
@@ -1138,8 +1079,8 @@ pub(crate) fn run_tasks(
                         }
                     }
                     add_error_or_warning(
-                        manager.log_mut(),
-                        is_required,
+                        manager.log,
+                        requirement,
                         format_args!(
                             "no commit matching \"{}\" found for \"{}\" (but repository exists)",
                             bun_core::fmt::escape_control_chars(commit.committish.slice()),
@@ -1183,7 +1124,7 @@ pub(crate) fn run_tasks(
                         );
                     } else {
                         bun_ast::add_error_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "{} checking out repository for <b>{}<r>",
@@ -1206,7 +1147,7 @@ pub(crate) fn run_tasks(
 
                     installer.install_enqueued_packages_after_extraction(
                         task.id,
-                        git_checkout.dependency_id,
+                        git_checkout.subject,
                         data,
                         log_level,
                     );
@@ -1260,14 +1201,8 @@ pub(crate) fn download_outcome(
                 | http::Error::TooManyRedirects
         )
     );
-    // `connect_errno` is a Winsock code on Windows: WSAETIMEDOUT.
-    const CONNECT_TIMED_OUT: i32 = if cfg!(windows) {
-        10060
-    } else {
-        bun_errno::SystemErrno::ETIMEDOUT as i32
-    };
     let silence = matches!(response.fail, Some(http::Error::Timeout))
-        || response.connect_errno == CONNECT_TIMED_OUT;
+        || response.connect_errno == Some(bun_errno::SystemErrno::ETIMEDOUT);
     let retry = !is_final
         && !(blocking && (silence || status == Some(501)))
         && (failed || status.is_some_and(|status| status > 499 || status == 429 || status == 408));
@@ -1308,15 +1243,12 @@ pub fn flush_network_queue(this: &mut PackageManager) {
         .read_item()
         .or_else(|| this.retry_queue.pop_due())
     {
-        // SAFETY: both queues store live `*mut NetworkTask` pushed by
-        // `enqueue_network_task` / `retry_timer::retry`; exclusive ownership transferred here.
-        let nt = unsafe { &mut *network_task };
-        let batch = if matches!(nt.callback, NetworkTaskCallback::Extract(_)) {
+        let batch = if matches!(network_task.callback, NetworkTaskCallback::Extract(_)) {
             &mut this.network_tarball_batch
         } else {
             &mut this.network_resolve_batch
         };
-        batch.push(nt.take_request());
+        batch.push(network_task.into_request());
     }
 }
 
@@ -1347,14 +1279,6 @@ pub fn schedule_tasks(manager: &mut PackageManager) -> usize {
     // Git tasks were counted as pending when they were queued.
     manager.start_git_tasks();
     count
-}
-
-pub fn get_network_task(this: &mut PackageManager) -> *mut NetworkTask {
-    // Forget the slot token so its `Drop` does not release the slot — the
-    // caller owns the slot until a later `put()`.
-    core::mem::ManuallyDrop::new(this.preallocated_network_tasks.claim())
-        .addr()
-        .as_ptr()
 }
 
 pub(crate) fn alloc_github_url_for_ref(
@@ -1450,7 +1374,7 @@ pub fn is_bunx_tree(dir: &[u8]) -> bool {
     if !bun_paths::is_absolute(tree) {
         return false;
     }
-    let [tree, dir] = [tree, dir].map(strings::without_trailing_slash);
+    let [tree, dir] = [tree, dir].map(bun_paths::without_trailing_sep);
     if tree == dir {
         return true;
     }
@@ -1504,7 +1428,7 @@ pub(crate) fn fail_update_requests(
     this: &mut PackageManager,
     task_id: Task::Id,
     package_name: &[u8],
-    tarball_dependency_id: Option<DependencyID>,
+    tarball: Option<Task::Subject>,
     unanswered: bool,
 ) {
     if this.subcommand == Subcommand::Remove {
@@ -1520,10 +1444,12 @@ pub(crate) fn fail_update_requests(
     let waiters = this.task_queue.get(&task_id).map_or(&[][..], Vec::as_slice);
     // An npm tarball task has no waiters: the dependencies it was for already resolved to its package.
     // A dependency that is refreshed still has the package of bun.lock, which the task was not for.
-    let package_id = tarball_dependency_id
-        .filter(|&id| !lockfile.is_refreshing(id))
-        .and_then(|id| resolutions.get(id as usize).copied())
-        .filter(|&package_id| package_id != INVALID_PACKAGE_ID);
+    let package_id = tarball.and_then(|subject| match subject {
+        Task::Subject::Dependency(id) if lockfile.is_refreshing(id) => None,
+        Task::Subject::Dependency(id) => (resolutions.get(id as usize).copied())
+            .filter(|&package_id| package_id != INVALID_PACKAGE_ID),
+        Task::Subject::Package { id, .. } => Some(id),
+    });
     let was_for = |id: DependencyID| {
         package_id.is_some_and(|package_id| resolutions.get(id as usize) == Some(&package_id))
             || waiters.iter().any(|waiter| {
@@ -1580,7 +1506,7 @@ fn throttle_after_network_error(manager: &PackageManager, has_network_error: &mu
         AsyncHTTP::max_simultaneous_requests().store(lowered, Ordering::Relaxed);
         if manager.options.log_level.is_verbose() {
             bun_ast::add_warning_pretty!(
-                manager.log_mut(),
+                manager.log,
                 None,
                 bun_ast::Loc::EMPTY,
                 "request failed twice, limiting to {} concurrent requests",
@@ -1590,28 +1516,23 @@ fn throttle_after_network_error(manager: &PackageManager, has_network_error: &mu
     }
 }
 
-pub fn generate_network_task_for_tarball<'a>(
-    this: &'a mut PackageManager,
+pub fn generate_network_task_for_tarball(
+    this: &mut PackageManager,
     task_id: Task::Id,
     github_url: Option<&[u8]>,
-    is_required: bool,
-    dependency_id: DependencyID,
+    requirement: Requirement,
+    subject: Task::Subject,
     package: &Package,
-) -> Result<Option<&'a mut NetworkTask>, ForTarballError> {
+) -> Result<Option<Unique<NetworkTask>>, ForTarballError> {
     // Only reached when the tarball is not already extracted in the cache.
     if this.options.offline == Options::OfflineMode::Offline {
-        enqueue::offline_miss(this, task_id, "", package.name, is_required);
+        enqueue::offline_miss(this, task_id, "", package.name, requirement);
         return Err(ForTarballError::Offline);
     }
-    if this.has_created_network_task(task_id, is_required) {
+    if this.has_created_network_task(task_id, requirement) {
         return Ok(None);
     }
 
-    // reshaped for borrowck —
-    // all `&mut this` uses (cache/temp dir, pool slot) happen
-    // first; the immutable `pkg_name`/`scope` borrows are taken afterwards and
-    // live only through `for_tarball`, leaving `this` free for the streaming
-    // tail.
     let temp_dir = match directories::try_get_temporary_directory(this) {
         Ok(temp_dir) => temp_dir,
         Err(why) => {
@@ -1624,19 +1545,7 @@ pub fn generate_network_task_for_tarball<'a>(
         }
     };
 
-    // Take the pool slot as a raw pointer so borrowck releases `this` for the
-    // streaming-setup tail. Reborrowed `&mut` per-statement below.
-    let net_ptr: *mut NetworkTask = get_network_task(this);
-    // Full struct overwrite that resets
-    // every other field (`retried`, `response`, `streaming_committed`,
-    // `tarball_stream`, `streaming_extract_task`, `next`, `url_buf`,
-    // `signal_store`) to its struct default. The slot may be uninitialized
-    // (`HiveArrayFallback::get()` heap fallback) or stale (reused hive slot).
-    // SAFETY: `net_ptr` is the unique handle to a freshly-vended pool slot; no
-    // other alias exists until we return it.
-    unsafe { NetworkTask::write_init(net_ptr, task_id, bun_ptr::ParentRef::new(this)) };
-    // SAFETY: `write_init` populated every field.
-    let network_task = unsafe { &mut *net_ptr };
+    let mut network_task = NetworkTask::create(this, task_id);
 
     let pkg_name = this.lockfile.str(&package.name);
     let url = match (github_url, package.resolution.tag) {
@@ -1666,11 +1575,11 @@ pub fn generate_network_task_for_tarball<'a>(
         name: stored_string(pkg_name),
         resolution: package.resolution,
         temp_dir,
-        dependency_id,
+        subject,
         skip_verify: false,
         in_trusted_dependencies: this.lockfile.in_trusted_dependencies(pkg_name),
         integrity: package.meta.integrity,
-        stays_unpinned: package.meta.id != bun_install::invalid_package_id && !this.pins_tarballs(),
+        stays_unpinned: subject.stays_unpinned(this),
         url: stored_string(url),
         // Copied here: extract workers must not read lockfile buffers.
         github_resolved: if package.resolution.tag == bun_install::ResolutionTag::Github
@@ -1682,7 +1591,7 @@ pub fn generate_network_task_for_tarball<'a>(
         },
     };
 
-    if let Err(err) = network_task.for_tarball(extract_tarball, scope, authorization) {
+    if let Err(err) = network_task.for_tarball(this, extract_tarball, scope, authorization) {
         // No task will ever complete the dedupe entry, so a later enqueue would wait forever.
         this.mark_network_task_failed(task_id);
         return Err(err);
@@ -1693,18 +1602,11 @@ pub fn generate_network_task_for_tarball<'a>(
         // main thread: `preallocated_resolve_tasks` is not thread-safe,
         // and the streaming extractor needs a stable `Task` pointer so
         // it can push the result onto `resolve_tasks` when it finishes.
-        let extract_task = enqueue::create_extract_task_for_streaming(this, net_ptr);
-        // SAFETY: `net_ptr` is the unique handle to the freshly-vended pool slot
-        // (see `write_init` above).
-        unsafe {
-            (*net_ptr).streaming_extract_task = extract_task;
-            (*net_ptr).tarball_stream = Some(TarballStream::init(extract_task, net_ptr));
-        }
+        let extract_task = enqueue::create_extract_task_for_streaming(this, &network_task);
+        network_task.streaming = Streaming::Ready(TarballStream::init(extract_task));
     }
 
-    // SAFETY: final reborrow of the pool slot for the caller; `net_ptr` is the
-    // sole live handle (see above) and outlives nothing past this return.
-    Ok(Some(unsafe { &mut *net_ptr }))
+    Ok(Some(network_task))
 }
 
 impl PackageManager {
@@ -1748,7 +1650,7 @@ impl PackageManager {
     pub(crate) fn has_created_network_task(
         &mut self,
         task_id: Task::Id,
-        is_required: bool,
+        requirement: Requirement,
     ) -> bool {
         let gpe = self
             .network_dedupe_map
@@ -1756,20 +1658,22 @@ impl PackageManager {
             .expect("unreachable");
 
         // if there's an existing network task that is optional, we want to make it non-optional if this one would be required
-        gpe.value_ptr.is_required = if !gpe.found_existing {
-            is_required
-        } else {
-            gpe.value_ptr.is_required || is_required
-        };
+        if !gpe.found_existing || requirement == Requirement::Required {
+            gpe.value_ptr.requirement = requirement;
+        }
 
         gpe.found_existing
     }
 
-    pub(crate) fn is_network_task_required(&self, task_id: Task::Id) -> bool {
+    fn network_task_requirement(&self, task_id: Task::Id) -> Requirement {
         match self.network_dedupe_map.get(&task_id) {
-            Some(v) => v.is_required,
-            None => true,
+            Some(v) => v.requirement,
+            None => Requirement::Required,
         }
+    }
+
+    pub(crate) fn is_network_task_required(&self, task_id: Task::Id) -> bool {
+        self.network_task_requirement(task_id) == Requirement::Required
     }
 
     pub(crate) fn mark_network_task_failed(&mut self, task_id: Task::Id) {

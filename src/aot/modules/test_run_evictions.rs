@@ -91,7 +91,7 @@ pub(super) fn find_statement_checking_files(
     let loads = &input.run.loads;
     if !input.runs_in_several_realms
         || input.entry_points_run_again
-        || loads.is_any_file_taken_out
+        || loads.is_any_file_taken_out()
         || loads.why_every_file.is_empty()
     {
         return None;
@@ -645,16 +645,22 @@ pub(super) fn find_test_files_that_ask_loader(
 }
 
 /// The CommonJS files that `bun test` may evict with a mocked module: the files that a mock names, and those that import
-/// or require one of them, directly or through other files. The requirer of a mocked built-in module stays loaded.
+/// or require one of them or an absent module that a mock names, directly or through other files. The requirer of a mocked
+/// built-in module stays loaded.
 pub(super) fn find_reloadable_commonjs_files(
     input: &BindInput<'_, '_>,
     scans: &Scans,
+    absent: &[ModuleRef],
     is_reloadable: &[bool],
 ) -> Vec<FileId> {
     let files = input.files;
     let mut is_started = vec![false; files.modules.len()];
     for entry_point in input.sources.entry_points() {
         is_started[entry_point.file.idx()] = entry_point.kind != EntryPointKind::LoadedByTestRunner;
+    }
+    let found_by_load = files.entry_points().iter();
+    for file in found_by_load.skip(input.written_entry_point_count) {
+        is_started[file.idx()] = false;
     }
     for file in input.run.preloads.iter().chain(&input.run.test_files) {
         is_started[file.idx()] = true;
@@ -696,7 +702,9 @@ pub(super) fn find_reloadable_commonjs_files(
             match target {
                 _ if !binds_importer_to_module(site.kind) => {}
                 ModuleRef::File(target) => importers.push((target, file)),
-                _ if is_es_module && named.contains(&target) => to_follow.push(file),
+                _ if absent.contains(&target) || (is_es_module && named.contains(&target)) => {
+                    to_follow.push(file);
+                }
                 _ => {}
             }
         }
@@ -747,7 +755,7 @@ pub(super) fn fill_plan_of_reloads(
 pub(super) fn find_files_that_leave(input: &BindInput<'_, '_>, scans: &Scans) -> Vec<ModuleRef> {
     let loads = &input.run.loads;
     if !input.runner_starts_entry_points
-        || (input.any_module_loads_again && loads.is_any_file_taken_out)
+        || (input.any_module_loads_again && loads.is_any_file_taken_out())
     {
         return Vec::new();
     }
@@ -831,15 +839,17 @@ fn find_mocked_import_cycles(
         .collect()
 }
 
-#[derive(Default)]
-pub(super) struct NamedByCopies {
-    is_every_file: bool,
-    is_named: Vec<bool>,
+pub(super) enum NamedByCopies {
+    EveryFile,
+    Files(Vec<bool>),
 }
 
 impl NamedByCopies {
     pub(super) fn contains(&self, module: ModuleRef) -> bool {
-        self.is_every_file || is_marked(&self.is_named, module)
+        match self {
+            NamedByCopies::EveryFile => true,
+            NamedByCopies::Files(is_named) => is_marked(is_named, module),
+        }
     }
 }
 
@@ -955,8 +965,8 @@ pub(super) fn fill_plan_of_copies(
     for module in library_modules {
         plan.expose_runtime_module(module);
     }
-    plan.named_by_copies = NamedByCopies {
-        is_every_file,
-        is_named,
+    plan.named_by_copies = match is_every_file {
+        true => NamedByCopies::EveryFile,
+        false => NamedByCopies::Files(is_named),
     };
 }

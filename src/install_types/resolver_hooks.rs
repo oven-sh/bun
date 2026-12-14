@@ -20,6 +20,16 @@ use bun_semver::{
     self as semver, ExternalString, String as SemverString, Version as SemverVersion,
 };
 
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is not an error.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
+
 // ─── Identity / sentinel ──────────────────────────────────────────────────
 
 pub type PackageID = u32;
@@ -242,6 +252,14 @@ impl Behavior {
     pub fn is_required(self) -> bool {
         !self.is_optional()
     }
+    #[inline]
+    pub fn requirement(self) -> Requirement {
+        if self.is_optional() {
+            Requirement::Optional
+        } else {
+            Requirement::Required
+        }
+    }
 
     #[inline]
     pub fn add(self, kind: Behavior) -> Behavior {
@@ -384,7 +402,6 @@ impl TarballInfo {
 #[derive(Default, Clone, bun_core::EnumTag)]
 #[enum_tag(existing = DependencyVersionTag)]
 #[repr(u8)]
-#[expect(clippy::large_enum_variant, reason = "`Npm` is the common case")]
 pub enum DependencyVersionValue {
     #[default]
     Uninitialized,
@@ -913,14 +930,6 @@ impl Repository {
         self.resolved.order(rhs.resolved, lhs_buf, rhs_buf)
     }
 
-    pub fn count<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) {
-        builder.count(self.owner.slice(buf));
-        builder.count(self.repo.slice(buf));
-        builder.count(self.committish.slice(buf));
-        builder.count(self.resolved.slice(buf));
-        builder.count(self.package_name.slice(buf));
-    }
-
     /// Re-interns each field
     /// into `builder`. Named `clone` so existing `repo.clone(buf, builder)`
     /// call sites resolve; bitwise copy goes through `Copy`/`*repo`.
@@ -991,11 +1000,6 @@ impl<SemverInt: bun_semver::version::VersionInt> VersionedURLType<SemverInt> {
     #[inline]
     pub fn order(&self, other: &Self, lhs_buf: &[u8], rhs_buf: &[u8]) -> core::cmp::Ordering {
         self.version.order(other.version, lhs_buf, rhs_buf)
-    }
-
-    pub fn count<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) {
-        self.version.count(buf, builder);
-        builder.count(self.url.slice(buf));
     }
 
     pub fn clone<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) -> Self {
@@ -1081,13 +1085,27 @@ pub enum PreinstallState {
     ApplyingPatch,
 }
 
+/// Whose package.json is parsed.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PackageKind {
+    Main,
+    Workspace,
+    Folder,
+    Other,
+}
+
+impl PackageKind {
+    #[inline]
+    pub const fn is_project(self) -> bool {
+        matches!(self, PackageKind::Main | PackageKind::Workspace)
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct Features {
     pub dependencies: bool,
     pub dev_dependencies: bool,
-    pub is_main: bool,
-    pub is_workspace: bool,
-    pub is_folder: bool,
+    pub kind: PackageKind,
     pub optional_dependencies: bool,
     pub peer_dependencies: bool,
     pub trusted_dependencies: bool,
@@ -1102,9 +1120,7 @@ impl Default for Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
+            kind: PackageKind::Other,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1126,9 +1142,7 @@ impl Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
+            kind: PackageKind::Other,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1142,7 +1156,7 @@ impl Features {
     pub(crate) const MAIN: Self = Self {
         check_for_duplicate_dependencies: true,
         dev_dependencies: true,
-        is_main: true,
+        kind: PackageKind::Main,
         optional_dependencies: true,
         trusted_dependencies: true,
         patched_dependencies: true,
@@ -1152,14 +1166,14 @@ impl Features {
 
     pub const FOLDER: Self = Self {
         dev_dependencies: true,
-        is_folder: true,
+        kind: PackageKind::Folder,
         optional_dependencies: true,
         ..Self::base()
     };
 
     pub const WORKSPACE: Self = Self {
         dev_dependencies: true,
-        is_workspace: true,
+        kind: PackageKind::Workspace,
         optional_dependencies: true,
         trusted_dependencies: true,
         ..Self::base()
@@ -1300,22 +1314,20 @@ pub trait AutoInstaller {
     // ── PackageManager ops ────────────────────────────────────────────────
     /// Returns the folder that `bun install` would link `name` to: a workspace, or the target of
     /// `file:` or `link:`. `package_json_dir` is `None` unless the package.json is the project's.
-    fn project_folder<'b>(
+    fn project_folder(
         &mut self,
         name: &[u8],
         version: &DependencyVersion,
         version_buf: &[u8],
         package_json_dir: Option<&[u8]>,
-        buf: &'b mut [u8],
-    ) -> Option<&'b [u8]>;
+    ) -> Option<bun_paths::Path>;
     /// Returns the package's folder in the cache. An npm package that is not cached yet is
     /// downloaded first, and the call blocks until that finishes.
-    fn path_for_resolution<'b>(
+    fn path_for_resolution(
         &mut self,
         package_id: PackageID,
         resolution: &Resolution,
-        buf: &'b mut bun_core::PathBuffer,
-    ) -> core::result::Result<&'b [u8], bun_core::Error>;
+    ) -> core::result::Result<bun_paths::Path, bun_core::Error>;
     fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState;
     /// `package_json_dir` means the same as in `project_folder`. The path of a `file:` tarball is
     /// relative to it.
@@ -1336,7 +1348,7 @@ pub trait AutoInstaller {
         name_hash: Option<u64>,
         version: &[u8],
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// A package's own `version`: records nothing.
     fn parse_dependency_with_tag(
@@ -1346,7 +1358,7 @@ pub trait AutoInstaller {
         version: &[u8],
         tag: DependencyVersionTag,
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// Pure string
     /// classification, but the table lives in `bun_install`.

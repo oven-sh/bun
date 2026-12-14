@@ -45,16 +45,16 @@ impl Rule for Named {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().import_specs().export_specs();
-        match file.language().is_oxlint {
+        match file.language().tool() {
             // oxlint has no option, and treats an `export { a }` of an imported binding as `export { a } from "m"`.
-            true => on.finish(),
-            false if self.commonjs && file.mentions("require") => on.var_decls(),
-            false => on,
+            Tool::Oxlint => on.finish(),
+            Tool::Eslint if self.commonjs && file.mentions("require") => on.var_decls(),
+            Tool::Eslint => on,
         }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return Some(State { maps: Some(ExportMaps::of(file)?), ..State::default() });
         }
         // `is_waiting_for_modules` has to run first, because it records this file's exports for the other files.
@@ -171,10 +171,9 @@ fn check<'a>(name: Name<'a>, at: Span, source: Name<'a>, name_use: NameUse, cx: 
     let Some(imports) = imports else {
         return;
     };
-    let (found, path) = maps.has_deep(imports, name.bytes());
-    if found {
+    let Err(path) = maps.has_deep(imports, name.bytes()) else {
         return;
-    }
+    };
     let Some(modules) = file.modules().filter(|_| path.len() > 1) else {
         cx.report(at, NOT_FOUND).data("name", name).data("source", source);
         return;

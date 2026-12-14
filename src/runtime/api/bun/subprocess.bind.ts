@@ -15,9 +15,11 @@ const whatChildHasWritten = table.union(
   table.strictNull,
 );
 const output = { ...stdio, getter: b.any.returning(whatChildHasWritten.spec) } as const;
-/** Writable.rs `to_js`: the sink of a pipe, the number of a descriptor, undefined for all else. `null` where a terminal stands in. */
-const whatChildReads = table.union(table.instance("FileSink"), table.f64, table.undefined, table.strictNull);
-const input = { ...stdio, getter: b.any.returning(whatChildReads.spec) } as const;
+/** Writable.rs `to_js`: the sink of a pipe, the number of a descriptor, undefined for all else. `null` where a terminal stands in. `Bun.spawn` puts the stream that it reads from into the field itself. */
+const input = {
+  ...stdio,
+  getter: b.any.returning("FileSink", "ReadableStream", "number", "undefined", "null"),
+} as const;
 /** `get_stdio`: a new list each time, `null` for the first three and for a pipe that is gone, the number of a descriptor for the others. */
 const extraPipes = table.instance("Array").holding({ element: table.union(table.f64, table.strictNull) }).fresh;
 
@@ -26,6 +28,7 @@ export const Subprocess = b.class({
   rustPath: "crate::api::bun::subprocess::Subprocess<'static>",
   refCounted: true,
   finalize: true,
+  thisValue: "this_value",
   memoryCost: true,
   internalFields: ["exitedPromise", "ipcCallback", "onDisconnectCallback", "onExitCallback", "terminal"],
   proto: {
@@ -37,7 +40,7 @@ export const Subprocess = b.class({
       capability: "js",
       passThis: true,
     },
-    kill: { args: { signal: b.any }, capability: "js", throws: true, passThis: true },
+    kill: { args: { signal: b.any }, capability: "js", throws: true },
     killed: { getter: b.bool },
     pid: { getter: b.i32 },
     readable: { ...output, throws: true, cache: "stdout", rustName: "stdout" },

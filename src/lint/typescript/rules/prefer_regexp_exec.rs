@@ -142,7 +142,7 @@ fn is_reg_exp_of_global_literal(node: Expr) -> bool {
 
 /// True if the syntax proves that there's no `g` flag. False means there may or may not be one.
 fn definitely_does_not_contain_global_flag(node: Expr) -> bool {
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         // tsgolint only looks at the syntax of the flags.
         let Some(call) = as_reg_exp_constructor_call(node) else {
             return false;
@@ -294,15 +294,15 @@ impl Rule for PreferRegexpExec {
         let Some(argument_node) = call.args().first().filter(|_| call.args().len() == 1) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let is_match = match is_oxlint {
+        let tool = cx.language().tool();
+        let is_match = match tool {
             // `(a?.match)(b)` calls a `ChainExpression`.
-            true => {
+            Tool::Oxlint => {
                 !member_node.is_chain_root()
                     && matches!(cx.file().type_checker().get_accessed_property_name(member_node), Some(b"match"))
             }
             // `(a?.match)(b)` calls a `ChainExpression`.
-            false => !member_node.is_chain_root() && is_static_member_access_of_value(member_node, &["match"]),
+            Tool::Eslint => !member_node.is_chain_root() && is_static_member_access_of_value(member_node, &["match"]),
         };
         if !is_match {
             return;
@@ -312,7 +312,7 @@ impl Rule for PreferRegexpExec {
         }
 
         // Regular expressions with the global flag aren't reported.
-        let is_static_value_unknown = if is_oxlint {
+        let is_static_value_unknown = if tool == Tool::Oxlint {
             match get_static_argument_value(argument_node) {
                 StaticArgumentValue::RegExp { flags } if strings::contains_char(flags, b'g') => return,
                 value => matches!(value, StaticArgumentValue::Unknown),
@@ -335,14 +335,14 @@ impl Rule for PreferRegexpExec {
 
         if let ExprKind::String(pattern) = argument_node.kind()
             // tsgolint doesn't treat a parenthesized string literal as one.
-            && !(is_oxlint && argument_node.is_parenthesized())
+            && !(tool == Tool::Oxlint && argument_node.is_parenthesized())
         {
             let reg_exp = match Regex::from_bytes(pattern.bytes(), b"") {
                 Ok(reg_exp) => reg_exp,
                 Err(_) => return,
             };
             cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH).fix(|fixer| {
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     let literal = build_string_to_reg_exp_literal(&reg_exp, pattern.bytes());
                     let object = inner_code(object_node);
                     let code = [&literal[..], b".exec(", &object[..], b")"].concat();
@@ -373,12 +373,12 @@ impl Rule for PreferRegexpExec {
             ArgumentType::String => b"RegExp(",
             ArgumentType::Other | ArgumentType::Both => return,
         };
-        if is_oxlint && is_reg_exp_of_global_literal(argument_node) {
+        if tool == Tool::Oxlint && is_reg_exp_of_global_literal(argument_node) {
             cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH);
             return;
         }
         cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH).fix(|fixer| {
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 let (object, argument) = (inner_code(object_node), inner_code(argument_node));
                 let suffix: &[u8] = if prefix.is_empty() { b"" } else { b")" };
                 let code = [prefix, &argument[..], suffix, b".exec(", &object[..], b")"].concat();

@@ -78,7 +78,6 @@ impl<E, C> Statement<E, C> {
             })
     }
 
-    /// A read replaces them: not to be held across user code.
     pub fn described(&self) -> &[u32] {
         self.described.get()
     }
@@ -419,9 +418,10 @@ impl<R, E, C> Pipeline<R, E, C> {
         Ok((!head.is_rejected()).then_some(head))
     }
 
-    pub fn on_result(&mut self) -> Result<(), AnyPostgresError> {
-        self.head_mut()?.stage = Stage::Answered;
-        Ok(())
+    pub fn on_result(&mut self) -> Result<&R, AnyPostgresError> {
+        let head = self.head_mut()?;
+        head.stage = Stage::Answered;
+        Ok(&head.request)
     }
 
     pub fn on_parse_complete(&mut self) -> Result<(), AnyPostgresError> {

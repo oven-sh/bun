@@ -554,6 +554,36 @@ describe("bundler metafile", () => {
     expect({ a: split("a.js"), b: split("b.js") }).toEqual({ a: [input("lazy.js")], b: [input("lazy.js")] });
   });
 
+  test("metafile lists a file that the server and an HTML page share once, with the imports of both", async () => {
+    using dir = tempDir("metafile-shared-with-page", {
+      "main.ts": `import page from "./page.html"; import { side } from "./shared"; console.log(page, side);`,
+      "page.html": `<script type="module" src="./app.ts"></script>`,
+      "app.ts": `import { side } from "./shared"; console.log(side);`,
+      "shared.ts": `export { side } from "lib";`,
+      "node_modules/lib/package.json": JSON.stringify({
+        name: "lib",
+        exports: { browser: "./browser.js", default: "./server.js" },
+      }),
+      "node_modules/lib/browser.js": `export const side = "browser";`,
+      "node_modules/lib/server.js": `export const side = "server";`,
+    });
+    const result = await Bun.build({
+      entrypoints: [`${dir}/main.ts`],
+      outdir: `${dir}/out`,
+      target: "bun",
+      metafile: "meta.json",
+    });
+    expect(result.success).toBe(true);
+    const json = await Bun.file(`${dir}/out/meta.json`).text();
+    const { inputs } = JSON.parse(json) as Metafile;
+    const keys = Object.keys(inputs);
+    const inputKeyCount = json.slice(0, json.indexOf('"outputs"')).match(/^    "[^"]+": \{$/gm)!.length;
+    expect(inputKeyCount).toBe(keys.length);
+    const shared = inputs[keys.find(path => path.endsWith("shared.ts"))!];
+    const libFiles = shared.imports.map(({ path }) => path.slice(path.lastIndexOf("/") + 1));
+    expect(libFiles.sort()).toEqual(["browser.js", "server.js"]);
+  });
+
   test("metafile includes cssBundle for CSS outputs", async () => {
     using dir = tempDir("metafile-css-bundle-test", {
       "entry.js": `import "./styles.css"; console.log("styled");`,
@@ -1450,6 +1480,20 @@ describe("bun build --metafile-md", () => {
 });
 
 describe("bun build --metafile", () => {
+  test.skipIf(isWindows)("is valid JSON when the name of a chunk has a backslash", async () => {
+    using dir = tempDir("metafile-backslash", { "a.js": `import("./lazy.js");`, "lazy.js": `console.log(1);` });
+    const { metafile } = await Bun.build({
+      entrypoints: [`${dir}/a.js`],
+      outdir: `${dir}/out`,
+      splitting: true,
+      metafile: true,
+      naming: { entry: "[name].js", chunk: "c\\[name].[ext]" },
+    });
+    const imported = Object.values(metafile!.outputs).flatMap(output => output.imports.map(it => it.path));
+    expect(imported).toEqual(["./c\\lazy.js"]);
+    expect(Object.values(metafile!.inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(imported);
+  });
+
   // Bun.spawn replaces a lone surrogate in a JS string with U+FFFD before it reaches argv,
   // so the raw bytes have to come from the shell. Windows argv is UTF-16 and cannot carry them.
   test.skipIf(isWindows)("escapes a lone surrogate and an invalid byte in an output path", async () => {

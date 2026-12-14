@@ -2,7 +2,7 @@
 // # testing=CheckEffectsAtRunTime (ir/AOTEffectsNet.h): what the entries of the effects tables say that a call does not do is checked against what the call did.
 // # Where the two differ, the process crashes with a named error.
 // # Fault injection, testing=UnderstateEffects:<kind>/<row>/<part>: the walk, the sweep and the back end alike read one entry as claiming fewer effects than it does.
-// # Each kind of entry and each part is understated once.
+// # Each kind of entry is understated, and each part but ArrayStorage: a call that may change the capacity of an array may change its storage too.
 // # f2 = bump
 // # RUN(NET): run-in-shell testing=CheckEffectsAtRunTime mechanisms=all globalThis.report = value => print(String(value));
 // # NET: 491
@@ -21,11 +21,7 @@
 // # REVIVER: bun: internal AOT error: effects check failed
 // # REVIVER-NEXT: the declared effects of operation:CallBuiltin and of built-in:JSON.parse say that the call runs no other code, but compiled code was entered
 // # REVIVER-NOT: end
-// # "Does not write X": a store past the end of an array, a method that reverses its receiver, and a callee that writes a field of its argument.
-// # RUN(STORE): run-in-shell testing=CheckEffectsAtRunTime,UnderstateEffects:Stub/PutByValCached/ArrayStorage mechanisms=all globalThis.report = value => print(String(value));
-// # STORE: bun: internal AOT error: effects check failed
-// # STORE-NEXT: the declared effects of operation:ElemSet and of stub:PutByValCached say that the call does not write ArrayStorage, but operand 0 changed there
-// # STORE-NOT: end
+// # "Does not write X": a method that reverses its receiver and a callee that writes a field of its argument.
 // # RUN(METHOD): run-in-shell testing=CheckEffectsAtRunTime,UnderstateEffects:Builtin/Array.prototype.reverse/Elements mechanisms=all globalThis.report = value => print(String(value));
 // # METHOD: bun: internal AOT error: effects check failed
 // # METHOD-NEXT: the declared effects of operation:CallBuiltin and of built-in:Array.prototype.reverse say that the call does not write Elements, but operand 0 changed there

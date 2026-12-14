@@ -5,9 +5,8 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-#[cfg(unix)]
 use crate::api::bun::process::SpawnResultExt as _;
-use crate::api::bun::process::{self as spawn, Rusage, SpawnOptions, Status};
+use crate::api::bun::process::{self as spawn, SpawnOptions, Status};
 use crate::cli::Command;
 use crate::cli::filter_arg as FilterArg;
 use crate::cli::run_command::{ConfigureEnvOptions, RunCommand};
@@ -19,6 +18,7 @@ use bun_event_loop::MiniEventLoop::{self as MiniEventLoopMod, MiniEventLoop};
 use bun_install::lifecycle_script_runner::ScriptArgv;
 use bun_io::max_buf::Kind;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag};
+use bun_paths::{dirname_or_root, without_trailing_sep};
 
 // The string fields below are owned boxes, except `combined` which is interned
 // in the process-lifetime CLI arena.
@@ -53,21 +53,41 @@ struct ProcessInfo {
 /// What the callbacks of every script need.
 struct Shared {
     event_loop: &'static MiniEventLoop,
-    pretty_output: bool,
-    /// Buffer for batched output, unless `pretty_output`.
-    print_buf: Cell<Vec<u8>>,
-    /// There is output that `State::redraw` has not drawn.
-    needs_redraw: Cell<bool>,
+    view: View,
     /// A process has exited since `State::finish_exited` last looked.
     has_exits: Cell<bool>,
 }
 
-impl Shared {
-    /// `buf` was taken out of `print_buf`.
+enum View {
+    /// One frame for all scripts, which `State::redraw` draws over the last one.
+    Frame {
+        /// There is output that `State::redraw` has not drawn.
+        needs_redraw: Cell<bool>,
+    },
+    /// Line by line, each with its script in front.
+    Lines(PrintBuf),
+}
+
+impl View {
+    fn needs_redraw(&self) -> bool {
+        matches!(self, View::Frame { needs_redraw } if needs_redraw.get())
+    }
+}
+
+/// Buffer for batched output.
+#[derive(Default)]
+struct PrintBuf(Cell<Vec<u8>>);
+
+impl PrintBuf {
+    fn take(&self) -> Vec<u8> {
+        self.0.take()
+    }
+
+    /// `buf` comes from `take`.
     fn print(&self, mut buf: Vec<u8>) {
         write_to_stdout(&buf);
         buf.clear();
-        self.print_buf.set(buf);
+        self.0.set(buf);
     }
 }
 
@@ -84,12 +104,15 @@ struct ScriptOutput<'a> {
 
 impl ScriptOutput<'_> {
     fn read_chunk(&mut self, chunk: &[u8]) -> crate::Result<()> {
-        if self.shared.pretty_output {
-            self.buffer.extend_from_slice(chunk);
-            self.shared.needs_redraw.set(true);
-            return Ok(());
-        }
-        let mut buf = self.shared.print_buf.take();
+        let print_buf = match &self.shared.view {
+            View::Frame { needs_redraw } => {
+                self.buffer.extend_from_slice(chunk);
+                needs_redraw.set(true);
+                return Ok(());
+            }
+            View::Lines(print_buf) => print_buf,
+        };
+        let mut buf = print_buf.take();
         let mut content = chunk;
         while let Some(i) = strings::index_of_char_usize(content, b'\n') {
             let mut line;
@@ -108,7 +131,7 @@ impl ScriptOutput<'_> {
             self.buffer.clear();
         }
         self.buffer.extend_from_slice(content);
-        self.shared.print(buf);
+        print_buf.print(buf);
         Ok(())
     }
 }
@@ -151,7 +174,7 @@ impl<'a> ProcessHandle<'a> {
 
         let argv = ScriptArgv::new(shell_bin, handle.output.config.combined)?;
         let start_time = Instant::now();
-        let mut spawned: spawn::SpawnProcessResult = 'brk: {
+        let mut spawned: spawn::SpawnResult = 'brk: {
             // Get the envp with the PATH configured
             // There's probably a more optimal way to do this where you have a Vec shared
             // instead of creating a new one for each process
@@ -168,9 +191,7 @@ impl<'a> ProcessHandle<'a> {
             let envp = crate::cli::script_or_command::with_package_script(
                 &mut env,
                 &handle.output.config.script_name,
-                bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(
-                    &handle.output.config.package_json_path,
-                ),
+                without_trailing_sep(dirname_or_root(&handle.output.config.package_json_path)),
                 |env| env.map.to_envp(),
             );
             break 'brk spawn::spawn_process(
@@ -191,28 +212,12 @@ impl<'a> ProcessHandle<'a> {
             unsafe { handle.reader(kind).set_owner(owner) };
         }
 
-        #[cfg(windows)]
-        {
-            if let spawn::WindowsStdioResult::Buffer(pipe) = stdout_pipe {
-                handle.stdout.set_source(bun_io::Source::Pipe(pipe));
-            }
-            if let spawn::WindowsStdioResult::Buffer(pipe) = stderr_pipe {
-                handle.stderr.set_source(bun_io::Source::Pipe(pipe));
-            }
-        }
-
-        #[cfg(unix)]
         for (reader, pipe) in [(&handle.stdout, stdout_pipe), (&handle.stderr, stderr_pipe)] {
             if let Some(pipe) = pipe {
                 let _ = bun_sys::set_nonblocking(pipe.fd());
                 let event_loop = handle.output.shared.event_loop.as_event_loop_ctx();
-                let _ = reader.start(event_loop, pipe.into(), true)?;
+                let _ = reader.start_exclusive_pipe(event_loop, pipe)?;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            handle.stdout.start_with_current_pipe()?;
-            handle.stderr.start_with_current_pipe()?;
         }
 
         handle.process = Some(ProcessInfo {
@@ -222,23 +227,16 @@ impl<'a> ProcessHandle<'a> {
             end_time: None,
         });
         let handle_ptr = std::ptr::from_mut::<ProcessHandle<'a>>(handle);
-        // Not a borrow of the slot, which the exit handler borrows again.
-        let process = handle.process.as_ref().unwrap().process.this_ptr();
+        let process = &handle.process.as_ref().unwrap().process;
         // SAFETY: `handle` is the live `ProcessHandle` slot in `State.handles`;
         // it owns `process` and outlives it.
         process.set_exit_handler(unsafe {
             bun_spawn::ProcessExit::new(bun_spawn::ProcessExitKind::FilterRunHandle, handle_ptr)
         });
 
-        match spawn::Process::watch_or_reap(process) {
-            Ok(_) => {}
-            Err(err) => {
-                if !process.has_exited() {
-                    // SAFETY: all-zero is a valid Rusage (POD C struct)
-                    let rusage = bun_core::ffi::zeroed::<Rusage>();
-                    spawn::Process::on_exit(process, Status::Err(err), &rusage);
-                }
-            }
+        let mut rusage = bun_core::ffi::zeroed();
+        if let Some(exit) = process.watch_or_exit(&mut rusage) {
+            exit.dispatch(&rusage);
         }
         Ok(())
     }
@@ -266,7 +264,10 @@ impl<'a> ProcessHandle<'a> {
     /// After the exit: a leftover child may hold the pipes open, so their EOF may never come.
     fn drain_and_close_pipes(&mut self) {
         for kind in [Kind::Stdout, Kind::Stderr] {
-            // Windows has no synchronous drain.
+            #[cfg(windows)]
+            if let Some(event) = self.reader(kind).try_read() {
+                self.read(kind, Some(event));
+            }
             #[cfg(unix)]
             if !self.reader(kind).is_done() && self.reader(kind).get_fd() != bun_sys::Fd::INVALID {
                 self.read(kind, None);
@@ -281,12 +282,12 @@ impl<'a> ProcessHandle<'a> {
 bun_spawn::link_impl_ProcessExit! {
     FilterRunHandle for ProcessHandle<'static> => |this| {
         // The Process is never freed; the program exits when all scripts finish.
-        on_process_exit(status, _rusage) => {
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(Tools, {
             let info = (*this).process.as_mut().unwrap();
             info.status = status;
             info.end_time = Some(Instant::now());
             (*this).output.shared.has_exits.set(true);
-        },
+        }),
     }
 }
 
@@ -328,11 +329,17 @@ impl<'a> State<'a> {
         self.remaining_scripts += 1;
         // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
         let env = unsafe { &mut *self.env };
-        if self.handles[index].start(self.shell_bin, env).is_err() {
-            if self.shared.needs_redraw.get() {
+        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+            if self.shared.view.needs_redraw() {
                 let _ = self.redraw(false);
             }
-            bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
+            let config = self.handles[index].output.config;
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Failed to start <b>{}<r> in {}: {}",
+                bun_core::fmt::escape_control_chars(&config.script_name),
+                bun_core::fmt::escape_control_chars(&config.package_name),
+                bstr::BStr::new(err.name()),
+            );
             Global::exit(1);
         }
     }
@@ -359,15 +366,15 @@ impl<'a> State<'a> {
                 continue;
             }
             if dependent.skipped {
-                if !self.shared.pretty_output {
-                    let mut buf = self.shared.print_buf.take();
+                if let View::Lines(print_buf) = &self.shared.view {
+                    let mut buf = print_buf.take();
                     let _ = writeln!(
                         buf,
                         "{} {}: Skipped",
                         bun_core::fmt::escape_control_chars(&dependent.output.config.package_name),
                         bun_core::fmt::escape_control_chars(&dependent.output.config.script_name),
                     );
-                    self.shared.print(buf);
+                    print_buf.print(buf);
                 }
                 self.finish(dependent_index);
             } else {
@@ -395,8 +402,8 @@ impl<'a> State<'a> {
         if !self.aborted {
             handle.drain_and_close_pipes();
         }
-        if !self.shared.pretty_output {
-            let mut buf = self.shared.print_buf.take();
+        if let View::Lines(print_buf) = &self.shared.view {
+            let mut buf = print_buf.take();
             // flush any remaining buffer
             if !handle.output.buffer.is_empty() {
                 writeln!(
@@ -429,14 +436,14 @@ impl<'a> State<'a> {
                 }
                 _ => {}
             }
-            self.shared.print(buf);
+            print_buf.print(buf);
         }
         // `start` incremented this. Skipped scripts never start, so `finish` doesn't decrement it.
         self.remaining_scripts -= 1;
         self.finish(index);
         // On abort, `finalize` draws the last frame. Drawing it here too would print everything
         // twice once it no longer fits on the screen.
-        if self.shared.pretty_output && !self.aborted {
+        if !self.aborted {
             let _ = self.redraw(false);
         }
         Ok(())
@@ -491,10 +498,10 @@ impl<'a> State<'a> {
     }
 
     fn redraw(&mut self, is_abort: bool) -> crate::Result<()> {
-        if !self.shared.pretty_output {
+        let View::Frame { needs_redraw } = &self.shared.view else {
             return Ok(());
-        }
-        self.shared.needs_redraw.set(false);
+        };
+        needs_redraw.set(false);
         self.draw_buf.clear();
         self.draw_buf
             .extend_from_slice(Output::SYNCHRONIZED_START.as_bytes());
@@ -881,7 +888,7 @@ pub(crate) fn run_scripts_with_filter(
         Some(unsafe { &mut *env_ptr }),
     );
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
-    // (which escape libuv's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
+    // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
     // --no-orphans: register the macOS kqueue parent watch on this MiniEventLoop
     // (the VirtualMachine.init path is never reached for --filter). Linux is
@@ -896,20 +903,19 @@ pub(crate) fn run_scripts_with_filter(
         None
     };
 
+    #[cfg(windows)]
+    let pretty_output = windows_is_terminal() && Output::enable_ansi_colors_stdout();
+    #[cfg(not(windows))]
+    let pretty_output = Output::enable_ansi_colors_stdout();
     let shared = Shared {
         event_loop,
-        pretty_output: {
-            #[cfg(windows)]
-            {
-                windows_is_terminal() && Output::enable_ansi_colors_stdout()
+        view: if pretty_output {
+            View::Frame {
+                needs_redraw: Cell::new(false),
             }
-            #[cfg(not(windows))]
-            {
-                Output::enable_ansi_colors_stdout()
-            }
+        } else {
+            View::Lines(PrintBuf::default())
         },
-        print_buf: Cell::default(),
-        needs_redraw: Cell::new(false),
         has_exits: Cell::new(false),
     };
 
@@ -931,16 +937,10 @@ pub(crate) fn run_scripts_with_filter(
                 stdin: spawn::Stdio::Ignore,
                 stdout: spawn::Stdio::Buffer,
                 stderr: spawn::Stdio::Buffer,
-                cwd: bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(
-                    &script.package_json_path,
-                )
-                .into(),
-                #[cfg(windows)]
-                windows: spawn::WindowsOptions {
-                    loop_: EventLoopHandle::init_mini(event_loop),
-                    ..Default::default()
-                },
+                cwd: without_trailing_sep(dirname_or_root(&script.package_json_path)).into(),
                 stream: true,
+                #[cfg(windows)]
+                inherited_handles: bun_sys::windows::process::InheritedHandles::All,
                 ..Default::default()
             },
             remaining_dependencies: 0,
@@ -1007,7 +1007,7 @@ pub(crate) fn run_scripts_with_filter(
     AbortHandler::install();
 
     loop {
-        if shared.needs_redraw.get() {
+        if shared.view.needs_redraw() {
             let _ = state.redraw(false);
         }
         state.finish_exited();

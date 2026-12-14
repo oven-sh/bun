@@ -4,8 +4,6 @@
 pub(crate) use crate::server;
 pub(crate) use crate::server::AnyRequestContext;
 pub(crate) use crate::server::AnyServer;
-pub(crate) use crate::server::DebugHTTPSServer;
-pub(crate) use crate::server::DebugHTTPServer;
 pub(crate) use crate::server::HTMLBundle;
 pub(crate) use crate::server::HTTPSServer;
 pub(crate) use crate::server::HTTPServer;
@@ -13,7 +11,6 @@ pub(crate) use crate::server::SavedRequest;
 
 pub(crate) use crate::socket;
 pub(crate) use crate::socket::Listener;
-pub(crate) use crate::socket::NewSocket;
 pub(crate) use crate::socket::SocketAddress;
 
 pub(crate) use crate::crypto;
@@ -36,6 +33,8 @@ pub(crate) mod cron;
 pub(crate) mod cron_os;
 #[path = "api/csrf_jsc.rs"]
 pub(crate) mod csrf_jsc;
+#[path = "api/DiffObject.rs"]
+pub(crate) mod diff_object;
 #[path = "api/filesystem_router.rs"]
 pub(crate) mod filesystem_router;
 #[path = "api/glob.rs"]
@@ -80,7 +79,7 @@ pub(crate) mod yaml_object;
 // inline `mod bun { }` below is a re-export façade only — module bodies are
 // declared flat to avoid the non-mod-rs nested-path resolution rules.
 
-// Process struct + posix_spawn/uv_spawn machinery.
+// Process struct + spawn machinery.
 #[path = "api/bun/process.rs"]
 pub(crate) mod bun_process;
 
@@ -100,11 +99,11 @@ pub(crate) mod js_bun_spawn_bindings;
 #[path = "api/bun/Terminal.rs"]
 pub(crate) mod bun_terminal_body;
 
-// H2FrameParser — ~338 jsc refs (Strong, JsRef, host_fn getters, AbortSignal).
-// From-scratch node:http2 engine rewrite (will replace h2_frame_parser.rs).
+// node:http2's protocol state and receive half.
 #[path = "api/bun/h2/mod.rs"]
 pub(crate) mod h2;
 
+// node:http2's JS binding, transport and send half.
 #[path = "api/bun/h2_frame_parser.rs"]
 pub(crate) mod h2_frame_parser_body;
 

@@ -3378,17 +3378,20 @@ test_ungated_calls_with_engine_exception(const Napi::CallbackInfo &info) {
   return ok(env);
 }
 
-// ungated_calls_through_timeout(ms): run from a node:vm script whose `timeout`
-// is much shorter than `ms`. With an engine exception pending, loops through
-// the ungated calls for `ms`, so the timeout is requested while they run. None
-// of them may report it, the exception they found pending must still be the
-// (clearable) one pending afterwards, and the timeout must still stop the
-// script once this returns.
+// ungated_calls_through_timeout(ms, armed: Uint8Array): run from a node:vm
+// script whose `timeout` is much shorter than `ms`. With an engine exception
+// pending, sets armed[0] and loops through the ungated calls for `ms`, so the
+// timeout is requested while they run. None of them may report it, the
+// exception they found pending must still be the (clearable) one pending
+// afterwards, and the timeout must still stop the script once this returns.
 static napi_value
 ungated_calls_through_timeout(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
   const auto duration =
       std::chrono::milliseconds(info[0].As<Napi::Number>().Int64Value());
+  void *armed;
+  NODE_API_CALL(env, napi_get_typedarray_info(env, info[1], nullptr, nullptr,
+                                              &armed, nullptr, nullptr));
 
 #ifndef _WIN32
   BlockingStdoutScope stdout_scope;
@@ -3401,6 +3404,7 @@ ungated_calls_through_timeout(const Napi::CallbackInfo &info) {
   if (!arm_engine_exception(env)) {
     return nullptr;
   }
+  *static_cast<uint8_t *>(armed) = 1;
 
   const auto deadline = std::chrono::steady_clock::now() + duration;
   unsigned failures = 0;

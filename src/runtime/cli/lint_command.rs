@@ -5,12 +5,14 @@
 use bstr::BStr;
 
 use bun_core::{Global, Output, ZStr};
+use bun_lint_driver::bunfig::{BunfigError, BunfigOrigin};
 use bun_lint_driver::cli::{Options, UsageError};
 use bun_lint_driver::{Environment, Outcome, Script, Stream, bunfig, git};
 use bun_sys::{Fd, File};
 
 use super::check_command::working_directory;
 use super::command::{ContextData, Tag};
+use super::lint_js::Engines;
 use super::script_or_command::{arguments_before, directory_of_cwd, place_of_command};
 use bun_bunfig::Above;
 
@@ -24,7 +26,7 @@ const HAS_TEST_RUNNER: bool = bun_core::Environment::IS_CANARY || bun_core::Envi
 
 fn change_directory(cwd: &[u8]) {
     // Free the copy here, because `exit` doesn't return and nothing would free it later.
-    let changed = bun_sys::chdir(&bun_core::ZBox::from_vec(directory_of_cwd(cwd)));
+    let changed = bun_sys::chdir(&directory_of_cwd(cwd));
     if let bun_sys::Result::Err(err) = changed {
         Output::err(
             err,
@@ -62,19 +64,23 @@ fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
 }
 
 /// Calls `read` with each bunfig.toml that can apply to `command`, its path relative to the working directory, and
-/// whether `--config` specified it. It starts with the file in the working directory and continues with the parent
+/// how it was found. It starts with the file in the working directory and continues with the parent
 /// directories, nearest first, until `read` doesn't want the next one. With `--config` it only reads that file. Call
 /// this after applying `--cwd`.
 pub(crate) fn read_bunfigs(
     ctx: &mut ContextData,
+    js_engine: &Engines,
     tag: Tag,
     command: &[u8],
-    read: &mut dyn FnMut(&bun_ast::Expr, &[u8], bool) -> Result<Above, bunfig::BunfigError>,
+    read: &mut dyn FnMut(&bun_ast::Expr, &[u8], BunfigOrigin) -> Result<Above, BunfigError>,
 ) {
     let config_path = bunfig_before(command);
+    let origin = match config_path {
+        Some(_) => BunfigOrigin::Flag,
+        None => BunfigOrigin::Lookup,
+    };
     let mut read = |file: &bun_ast::Expr, path: &[u8]| {
-        read(file, path, config_path.is_some())
-            .map_err(|rejection| (rejection.at, rejection.message))
+        read(file, path, origin).map_err(|rejection| (rejection.at, rejection.message))
     };
     let mut above = Above::Needed;
     let here = &mut |file: &bun_ast::Expr| {
@@ -88,6 +94,7 @@ pub(crate) fn read_bunfigs(
     if config_path.is_none() && above != Above::Unwanted {
         bun_bunfig::load_config_above_for_tool(tag, ctx, above, &mut read);
     }
+    js_engine.set_cli_args(core::mem::take(&mut ctx.args));
 }
 
 /// Applies `--disallow-code-generation-from-strings` from `bun`'s own flags, which precede `command`. It also covers
@@ -184,9 +191,8 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
 
 /// Runs git and waits for it to exit.
 fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
-    let mut buffer = bun_paths::path_buffer_pool::get();
     let path = bun_core::env_var::PATH.get().unwrap_or(b"");
-    let Some(found) = bun_which::which(&mut buffer, path, command.cwd, b"git") else {
+    let Some(found) = bun_which::which(path, command.cwd, b"git") else {
         return Err(git::NotRun::NotFound);
     };
     let argv = std::iter::once(found.as_bytes())
@@ -239,13 +245,6 @@ fn run_to_end(
         stdin: SyncStdio::Pipe(read_end.handle()),
         cwd: Box::<[u8]>::from(cwd),
         envp: Some(envp.as_list()),
-        #[cfg(windows)]
-        windows: crate::api::bun::process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
         ..Default::default()
     };
     // Write the input while reading the program's output, so that neither side blocks the other.
@@ -302,7 +301,7 @@ pub(crate) fn print(stdout: &[u8], stderr: &[u8], exit_code: u8) -> u8 {
 pub(crate) fn run_and_exit(
     command: &[u8],
     cwd: Option<&[u8]>,
-    run: impl FnOnce(&Environment) -> Outcome,
+    run: impl FnOnce(&Environment, &Engines) -> Outcome,
 ) -> ! {
     disallow_code_generation_before(command);
     super::short_run::expect_many_threads();
@@ -323,7 +322,7 @@ pub(crate) fn run_and_exit(
         run_git(command)
     };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
-    let js_engine = super::lint_js::Engines::default();
+    let js_engine = Engines::default();
     // `path.win32.resolve` needs it when a path is on a different drive than its base.
     bun_paths::fs::FileSystem::init(&working_directory());
     let environment = Environment {
@@ -347,7 +346,7 @@ pub(crate) fn run_and_exit(
         version: Global::package_json_version.as_bytes(),
         memory: super::lint_js::memory(),
     };
-    let outcome = run(&environment);
+    let outcome = run(&environment, &js_engine);
     // The report is the output. Everything else is printed separately.
     let exit_code = print(&outcome.stdout, &outcome.stderr, outcome.exit_code);
     js_engine.end_all();
@@ -364,7 +363,7 @@ impl LintCommand {
     pub(crate) fn exec(ctx: &mut ContextData, args: &[&ZStr]) -> ! {
         let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
         if HAS_TEST_RUNNER && let [b"--run-eslint-tests", rest @ ..] = &args[..] {
-            run_and_exit(b"lint", None, |environment| Outcome {
+            run_and_exit(b"lint", None, |environment, _| Outcome {
                 exit_code: u8::from(!bun_lint_driver::for_tests::run_eslint_tests(
                     rest,
                     environment,
@@ -373,7 +372,7 @@ impl LintCommand {
             })
         }
         if HAS_TEST_RUNNER && let [b"--print-markdown-trees", rest @ ..] = &args[..] {
-            run_and_exit(b"lint", None, |_| {
+            run_and_exit(b"lint", None, |_, _| {
                 let trees = bun_lint_driver::for_tests::print_markdown_trees(rest);
                 Outcome {
                     exit_code: u8::from(trees.is_none()),
@@ -383,7 +382,7 @@ impl LintCommand {
             })
         }
         if HAS_TEST_RUNNER && let [b"--run-path-tests", rest @ ..] = &args[..] {
-            run_and_exit(b"lint", None, |_| {
+            run_and_exit(b"lint", None, |_, _| {
                 let answers = bun_lint_driver::for_tests::run_path_tests(rest);
                 Outcome {
                     exit_code: u8::from(answers.is_none()),
@@ -394,7 +393,7 @@ impl LintCommand {
         }
         let options = match Options::parse(&args) {
             Ok(options) => options,
-            Err(UsageError(message)) => run_and_exit(b"lint", None, |environment| {
+            Err(UsageError(message)) => run_and_exit(b"lint", None, |environment, _| {
                 bun_lint_driver::reject_command_line(&message, environment)
             }),
         };
@@ -402,22 +401,23 @@ impl LintCommand {
             crate::cli::command::tag_print_help(Tag::LintCommand, options.all);
             Global::exit(0);
         }
-        run_and_exit(b"lint", options.cwd.as_deref(), |environment| {
+        run_and_exit(b"lint", options.cwd.as_deref(), |environment, js_engine| {
             // `[fmt]` is for the rule that compares a file with `bun fmt`'s output. It's the same `[fmt]` that
             // `bun fmt` would read.
             let (mut defaults, mut bun_format_defaults) = (None, None);
             read_bunfigs(
                 ctx,
+                js_engine,
                 Tag::LintCommand,
                 b"lint",
-                &mut |file, path, is_named| {
+                &mut |file, path, origin| {
                     if defaults.is_none() {
                         defaults = bunfig::lint(file)?
-                            .map(|it| it.from_bunfig_at(path, is_named, &environment.cwd));
+                            .map(|it| it.from_bunfig_at(path, origin, &environment.cwd));
                     }
                     if bun_format_defaults.is_none() {
                         bun_format_defaults =
-                            bunfig::format(file)?.map(|it| it.from_bunfig_at(path, is_named));
+                            bunfig::format(file)?.map(|it| it.from_bunfig_at(path, origin));
                     }
                     Ok(match (&defaults, &bun_format_defaults) {
                         (Some(_), Some(_)) => Above::Unwanted,

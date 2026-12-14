@@ -27,9 +27,37 @@ use crate::ir::{BlockId, DeclaredType, ValueId};
 pub(in crate::lower) use self::assignment::AssignmentTarget;
 pub(in crate::lower) use self::chain::{ShortCircuit, is_link_in_brackets};
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateStep {
+    Decrement,
+    Increment,
+}
+
+/// The value that `++` or `--` yields.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateValue {
+    New,
+    Old,
+}
+
+/// The operand of `++` or `--`, and the value one step from it.
+pub(in crate::lower) struct Stepped {
+    pub(in crate::lower) old: ValueId,
+    pub(in crate::lower) updated: ValueId,
+}
+
+impl UpdateValue {
+    pub(in crate::lower) fn pick(self, old: ValueId, new: ValueId) -> ValueId {
+        match self {
+            UpdateValue::Old => old,
+            UpdateValue::New => new,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct TailCast<'t> {
-    pub(in crate::lower) positions: &'t [DeclaredType],
+    pub(in crate::lower) position: DeclaredType,
     pub(in crate::lower) outer: Option<&'t TailCast<'t>>,
     pub(in crate::lower) breaks_no_int32_promise: bool,
 }
@@ -622,13 +650,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         ty: TypeNodeId,
         evaluation: Evaluation<'_>,
     ) -> ValueId {
-        let position;
         let cast;
         let tail = match evaluation.tail {
             Tail::Yes { casts } if self.file.is_checked() => {
-                position = self.file.assertion_position(ty);
                 cast = TailCast {
-                    positions: std::slice::from_ref(&position),
+                    position: self.file.assertion_position(ty),
                     outer: casts,
                     breaks_no_int32_promise: false,
                 };

@@ -1,6 +1,7 @@
 use bun_sema::check::aot::{
     FunctionRef, FunctionSignatures, MemberName, ObjectMemberKind, ShapeKind, TupleElementKind,
 };
+use bun_sema::hir::ClassSide;
 use smallvec::SmallVec;
 
 use super::{find_flow_target, record_flow_at};
@@ -71,7 +72,10 @@ fn record_symbol_member_flows(
         return;
     };
     let members = file.queries.class_shape(class).members;
-    for member in members.iter().filter(|member| !member.is_static) {
+    for member in members
+        .iter()
+        .filter(|member| member.side == ClassSide::Instance)
+    {
         let MemberName::Symbol(name) = member.name else {
             continue;
         };

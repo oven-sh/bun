@@ -1,16 +1,16 @@
 //! The `bun.strings` namespace:
 //! SIMD-accelerated immutable string utilities operating on `&[u8]` (NOT `&str`).
 
+use bun_sort::SharedSort;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
 
 use crate::BoundedArray;
-use crate::CrateError as Error;
 use crate::vec::{BorrowedBuf, BorrowedCursor};
 use bun_alloc::AllocError;
 use bun_highway as highway;
-use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
 
 pub use self::unicode::{
     CodepointIterator, Cursor, NewCodePointIterator, UnsignedCodepointIterator,
@@ -37,12 +37,18 @@ pub use whitespace::{
 };
 #[path = "immutable/icu_collation.rs"]
 mod icu_collation;
+#[path = "immutable/icu_idna.rs"]
+pub(crate) mod icu_idna;
 #[path = "immutable/icu_normalize.rs"]
 mod icu_normalize;
+#[path = "immutable/icu_properties.rs"]
+mod icu_properties;
 #[path = "immutable/unicode.rs"]
 mod unicode_draft;
 pub use icu_collation::{locale_compare, locale_compare_numeric_base};
 pub use icu_normalize::{NormalizationForm, normalize};
+pub use icu_properties::{is_id_continue, is_id_start};
+pub(crate) use icu_properties::{is_mark, is_right_to_left_or_arabic_number};
 #[path = "immutable/utf16_offsets.rs"]
 mod utf16_offsets;
 pub use utf16_offsets::Utf16OffsetTable;
@@ -72,13 +78,14 @@ pub use crate::strings_impl::{
 };
 // Transcoding helpers from `unicode_draft` — re-exported so downstream
 // `bun_core::strings::*` callers (e.g. runtime/webcore/encoding.rs) resolve.
+pub(crate) use unicode_draft::utf8_to_latin1;
 pub use unicode_draft::{
-    BOM, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
-    copy_latin1_into_ascii, copy_latin1_into_utf8_stop_on_non_ascii, copy_latin1_into_utf16,
-    copy_u8_into_u16, copy_u16_into_u8, copy_utf16_into_utf8_impl,
-    element_length_cp1252_into_utf16, element_length_utf8_into_utf16, push_codepoint_wtf8,
-    to_utf8_list_with_type_bun, to_utf16_alloc_maybe_buffered, u16_is_lead, u16_is_trail,
-    utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd, wtf8_sequence,
+    BOM, DecodedUtf8, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
+    copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
+    copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
+    element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
+    u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
+    wtf8_sequence,
 };
 
 /// `bun.strings.visible` — terminal-visible-width helpers. The implementation
@@ -296,16 +303,18 @@ pub fn without_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
+pub use crate::string::code_units::{cmp_short, copy_replacing_until};
+
 // Transcoding suite re-exported from bun_core (T0).
 /// Compile-time UTF-8→UTF-16 literal. This **must** be a
 /// macro (callers write `bun_core::strings::w!("…")`); a `fn` returning
 /// `&'static [u16]` would require leaking. Re-export of the crate-root `w!`.
 pub use crate::string::w;
 pub use crate::strings_impl::{
-    EncodeIntoResult, copy_latin1_into_utf8, copy_utf16_into_utf8,
-    copy_utf16_into_utf8_with_utf8_len, element_length_latin1_into_utf8,
-    element_length_utf16_into_utf8, encode_surrogate_pair, push_codepoint_utf16, to_utf8_alloc_z,
-    to_utf8_from_latin1_z, u16_lead, u16_trail,
+    EncodeIntoResult, copy_ascii_prefix, copy_latin1_into_utf8, copy_utf16_into_utf8,
+    element_length_latin1_into_utf8, element_length_utf16_into_utf8, encode_surrogate_pair,
+    push_codepoint_utf16, to_utf8_alloc_z, to_utf8_from_latin1_z, u16_lead, u16_trail,
+    write_utf16_as_utf8,
 };
 
 /// memmem — `highway_memmem` (HWY_DYNAMIC_DISPATCH MemMemImpl), same on all platforms.
@@ -350,15 +359,6 @@ pub enum EncodingNonAscii {
 #[inline]
 pub fn contains_char(self_: &[u8], char: u8) -> bool {
     index_of_char(self_, char).is_some()
-}
-
-/// `char` is an ASCII byte compared against each (possibly wider) element.
-#[inline]
-pub fn contains_char_t<T: PathByte>(self_: &[T], char: u8) -> bool {
-    match T::units(self_) {
-        CodeUnits::U8(s) => contains_char(s, char),
-        CodeUnits::U16(s) => highway::memmem16(s, &[u16::from(char)]).is_some(),
-    }
 }
 
 #[inline]
@@ -415,15 +415,8 @@ pub fn contains_any(slice: &[u8], chars: &[u8]) -> bool {
 }
 
 pub fn index_of_any16(self_: &[u16], chars: &[u16]) -> Option<usize> {
-    index_of_any_t(self_, chars)
-}
-
-pub fn index_of_any_t<T: PathByte>(str: &[T], chars: &[T]) -> Option<usize> {
-    if let (CodeUnits::U8(s), CodeUnits::U8(c)) = (T::units(str), T::units(chars)) {
-        return index_of_any(s, c);
-    }
     // No multi-needle highway kernel for u16; `chars` is a short constant set.
-    str.iter().position(|c| chars.iter().any(|d| d == c))
+    self_.iter().position(|c| chars.iter().any(|d| d == c))
 }
 
 pub use contains as includes;
@@ -528,6 +521,12 @@ pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
 pub fn last_index_before_char(in_: &[u8], char: u8, before: u8) -> Option<usize> {
     let before_pos = index_of_char(in_, before).map_or(in_.len(), |i| i as usize);
     last_index_of_char(&in_[0..before_pos], char)
+}
+
+/// The part of `text` after its last `char`, or all of it.
+#[inline]
+pub fn after_last_char(text: &[u8], char: u8) -> &[u8] {
+    last_index_of_char(text, char).map_or(text, |at| &text[at + 1..])
 }
 
 #[inline]
@@ -910,11 +909,6 @@ pub fn starts_with_case_insensitive_ascii(self_: &[u8], prefix: &[u8]) -> bool {
         && eql_case_insensitive_ascii(&self_[0..prefix.len()], prefix, false)
 }
 
-pub use crate::strings_impl::{
-    has_prefix_t, has_prefix_t as starts_with_generic, has_suffix_t,
-    has_suffix_t as ends_with_generic,
-};
-
 #[inline]
 pub fn ends_with(self_: &[u8], str: &[u8]) -> bool {
     str.is_empty() || self_.ends_with(str)
@@ -928,11 +922,6 @@ pub fn starts_with_char(self_: &[u8], char: u8) -> bool {
 #[inline]
 pub fn ends_with_char(self_: &[u8], char: u8) -> bool {
     !self_.is_empty() && self_[self_.len() - 1] == char
-}
-
-#[inline]
-pub fn ends_with_char_or_is_zero_length(self_: &[u8], char: u8) -> bool {
-    self_.is_empty() || self_[self_.len() - 1] == char
 }
 
 pub fn ends_with_any(self_: &[u8], str: &[u8]) -> bool {
@@ -1066,7 +1055,7 @@ pub fn eql_case_insensitive_t<T: crate::NoUninit + Into<u32>>(a: &[T], b: &[u8])
     true
 }
 
-pub(crate) fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
+pub fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
     str: &[T],
     prefix: &[u8],
 ) -> bool {
@@ -1104,19 +1093,6 @@ pub fn append(self_: &[u8], other: &[u8]) -> Box<[u8]> {
     buf.extend_from_slice(self_);
     buf.extend_from_slice(other);
     buf.into_boxed_slice()
-}
-
-#[inline]
-pub fn concat_buf_t<'a, T: Copy>(out: &'a mut [T], strs: &[&[T]]) -> Result<&'a mut [T], Error> {
-    let mut off: usize = 0;
-    for s in strs {
-        if s.len() > out.len() - off {
-            return Err(crate::CrateError::NoSpaceLeft);
-        }
-        out[off..off + s.len()].copy_from_slice(s);
-        off += s.len();
-    }
-    Ok(&mut out[0..off])
 }
 
 /// Returns a substring starting at `start` up to the end of the string.
@@ -1242,8 +1218,8 @@ pub fn index_of_newline_or_non_ascii_check_start<const CHECK_START: bool>(
 
 pub use highway::ByteSet;
 pub use highway::contains_newline_or_non_ascii_or_quote;
-pub use highway::line_starts;
 pub use highway::{ScannerStops, ScannerStopsBuffer};
+pub use highway::{byte_bits, line_starts};
 pub use highway::{pack_words, unpack_words};
 
 /// Supports:
@@ -1350,7 +1326,7 @@ pub enum DecodeHexError {
 
 /// Source character types accepted by the hex decoder: `u8` (Latin-1) and
 /// `u16` (UTF-16). The associated function routes full pairs through the
-/// matching Highway kernel while `_decode_hex_to_bytes` keeps the generic
+/// matching Highway kernel while `decode_hex_to_bytes_truncate` keeps the generic
 /// scalar path for short inputs.
 ///
 /// A UTF-16 code unit is classified by its low byte, which is what Node's
@@ -1391,46 +1367,29 @@ impl HexChar for u16 {
     }
 }
 
+/// Fails if there is room left and input left: an invalid pair or a lone last digit.
 pub fn decode_hex_to_bytes<Char: HexChar>(
     destination: &mut [u8],
     source: &[Char],
 ) -> Result<usize, DecodeHexError> {
-    _decode_hex_to_bytes::<Char, false>(destination, source)
+    let written = decode_hex_to_bytes_truncate(destination, source);
+    if destination.len() > written && source.len() > written * 2 {
+        return Err(DecodeHexError::InvalidByteSequence);
+    }
+    Ok(written)
 }
 
+/// Stops at the first invalid pair.
 pub fn decode_hex_to_bytes_truncate<Char: HexChar>(
     destination: &mut [u8],
     source: &[Char],
 ) -> usize {
-    _decode_hex_to_bytes::<Char, true>(destination, source).unwrap_or(0)
-}
-
-#[inline]
-fn _decode_hex_to_bytes<Char: HexChar, const TRUNCATE: bool>(
-    destination: &mut [u8],
-    source: &[Char],
-) -> Result<usize, DecodeHexError> {
-    // Highway fast path: decode whole pairs in bulk, stopping at the first
-    // invalid pair — the same semantics as the scalar loop below. Short inputs
-    // stay scalar; the dynamically-dispatched FFI call isn't worth it for a
-    // handful of pairs.
+    // Short inputs stay scalar; the dynamically-dispatched FFI call isn't worth
+    // it for a handful of pairs.
     const HIGHWAY_MIN_PAIRS: usize = 16;
     let pairs = destination.len().min(source.len() / 2);
     if pairs >= HIGHWAY_MIN_PAIRS {
-        let written = Char::decode_hex_highway(&source[..pairs * 2], &mut destination[..pairs]);
-        if written < pairs {
-            // Stopped at an invalid character.
-            if TRUNCATE {
-                return Ok(written);
-            }
-            return Err(DecodeHexError::InvalidByteSequence);
-        }
-        if !TRUNCATE && destination.len() > pairs && source.len() > pairs * 2 {
-            // Destination space left over with a trailing lone hex digit
-            // (mirrors the `!remain.is_empty() && !input.is_empty()` check below).
-            return Err(DecodeHexError::InvalidByteSequence);
-        }
-        return Ok(pairs);
+        return Char::decode_hex_highway(&source[..pairs * 2], &mut destination[..pairs]);
     }
 
     let dest_len = destination.len();
@@ -1441,23 +1400,14 @@ fn _decode_hex_to_bytes<Char: HexChar, const TRUNCATE: bool>(
         let a = HEX_TABLE[input[0].hex_byte() as usize];
         let b = HEX_TABLE[input[1].hex_byte() as usize];
         if a == INVALID_CHAR || b == INVALID_CHAR {
-            if TRUNCATE {
-                break;
-            }
-            return Err(DecodeHexError::InvalidByteSequence);
+            break;
         }
         remain[0] = (a << 4) | b;
         remain = &mut remain[1..];
         input = &input[2..];
     }
 
-    if !TRUNCATE {
-        if !remain.is_empty() && !input.is_empty() {
-            return Err(DecodeHexError::InvalidByteSequence);
-        }
-    }
-
-    Ok(dest_len - remain.len())
+    dest_len - remain.len()
 }
 
 pub fn encode_bytes_to_hex(destination: &mut [u8], source: &[u8]) -> usize {
@@ -1504,11 +1454,6 @@ pub fn trim_leading_char(slice: &[u8], char: u8) -> &[u8] {
         return &slice[i as usize..];
     }
     b""
-}
-
-/// prefix is of type &[u8] or &[u16]
-pub fn trim_prefix_comptime<'a, T: Eq>(buffer: &'a [T], prefix: &'static [T]) -> &'a [T] {
-    buffer.strip_prefix(prefix).unwrap_or(buffer)
 }
 
 /// Runtime variants — prefix/suffix may borrow from a non-static
@@ -1781,12 +1726,12 @@ pub type U3Fast = u8;
 
 pub fn sort_asc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(a, b));
+    in_.shared_sort_by(|a, b| order(a, b));
 }
 
 pub fn sort_desc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(b, a));
+    in_.shared_sort_by(|a, b| order(b, a));
 }
 
 #[inline]
@@ -1873,7 +1818,6 @@ pub fn must_escape_yaml_string(contents: &[u8]) -> bool {
 #[derive(Copy, Clone)]
 pub struct QuoteEscapeFormatFlags {
     pub quote_char: u8,
-    pub json: bool,
     pub str_encoding: Encoding,
 }
 
@@ -1881,7 +1825,6 @@ impl Default for QuoteEscapeFormatFlags {
     fn default() -> Self {
         Self {
             quote_char: b'"',
-            json: false,
             str_encoding: Encoding::Utf8,
         }
     }
@@ -1907,9 +1850,10 @@ impl core::fmt::Display for QuoteEscapeFormat<'_> {
         crate::string::printer::write_pre_quoted_string(
             self.data,
             &mut buf,
-            self.flags.quote_char,
+            crate::string::printer::StringSyntax::Js {
+                quote_char: self.flags.quote_char,
+            },
             false, // ascii_only
-            self.flags.json,
             self.flags.str_encoding,
         )
         .map_err(|_| core::fmt::Error)?;
@@ -1956,28 +1900,16 @@ pub fn split_first_with_expected(self_: &[u8], expected: u8) -> Option<&[u8]> {
     None
 }
 
-#[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
-pub enum PercentEncodeError {
-    #[error("OutOfMemory")]
-    OutOfMemory,
-    #[error("IncompleteUTF8")]
-    IncompleteUTF8,
-}
-
-pub fn percent_encode_write(
-    utf8_input: &[u8],
-    writer: &mut Vec<u8>,
-) -> Result<(), PercentEncodeError> {
+pub fn percent_encode_write(utf8_input: &[u8], writer: &mut Vec<u8>) {
     let mut remaining = utf8_input;
     while let Some(j) = index_of_needs_url_encode(remaining) {
         let j = j as usize;
         let safe = &remaining[0..j];
         remaining = &remaining[j..];
-        let code_point_len: usize = wtf8_byte_sequence_length_with_invalid(remaining[0]) as usize;
-        if remaining.len() < code_point_len {
-            crate::hint::cold();
-            return Err(PercentEncodeError::IncompleteUTF8);
-        }
+        let continuation = remaining[1..]
+            .iter()
+            .take_while(|&&byte| !is_utf8_char_boundary(byte));
+        let code_point_len = 1 + continuation.count();
 
         let to_encode = &remaining[0..code_point_len];
         remaining = &remaining[code_point_len..];
@@ -1996,7 +1928,6 @@ pub fn percent_encode_write(
 
     // Write the rest of the string
     writer.extend_from_slice(remaining);
-    Ok(())
 }
 
 /// JavaScript's `encodeURIComponent` on bytes: every byte but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` becomes `%XX`.
@@ -2123,7 +2054,7 @@ unsafe extern "C" {
 pub use crate::strings_impl::{
     allocate_latin1_into_utf8_with_list, convert_utf16_to_utf8_append, encode_wtf8_rune,
     is_all_ascii, latin1_to_codepoint_bytes_assume_not_ascii, narrow_ascii_u16, to_utf8_alloc,
-    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1,
+    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1, try_concat_to_utf8,
 };
 
 #[inline]
@@ -2144,7 +2075,9 @@ pub use crate::strings_impl::trim_left;
 /// Strip trailing chars in `values_to_strip`.
 pub use crate::strings_impl::trim_right;
 
-pub use crate::strings_impl::{replace, replace_owned, replacement_size};
+pub use crate::strings_impl::{
+    replace, replace_char, replace_char_in_place, replace_owned, replacement_size,
+};
 
 // Defined in crate::fmt; re-exported here for back-compat.
 pub use crate::fmt::{ParseIntError, parse_int};
@@ -2179,12 +2112,8 @@ pub fn utf16_eql_string(text: &[u16], str: &[u8]) -> bool {
 /// `strings.toUTF16AllocForReal` — like [`to_utf16_alloc`] but **always**
 /// returns a `Vec<u16>` (pure-ASCII inputs are widened 1:1 instead of
 /// returning `None`).
-pub fn to_utf16_alloc_for_real(
-    bytes: &[u8],
-    fail_if_invalid: bool,
-    sentinel: bool,
-) -> Result<Vec<u16>, ToUTF16Error> {
-    if let Some(v) = to_utf16_alloc(bytes, fail_if_invalid, sentinel)? {
+pub fn to_utf16_alloc_for_real(bytes: &[u8], sentinel: bool) -> Result<Vec<u16>, ToUTF16Error> {
+    if let Some(v) = to_utf16_alloc(bytes, sentinel)? {
         return Ok(v);
     }
     // All-ASCII path: widen each byte.
@@ -2209,25 +2138,10 @@ pub fn without_prefix<'a>(input: &'a [u8], prefix: &[u8]) -> &'a [u8] {
     }
 }
 
-// The full `paths` submodule lives in
-// `bun_paths::string_paths` (it depends upward on `bun_paths` resolve/pool
-// helpers and would cycle here). Callers reach the Windows path-shape
-// helpers (`to_nt_path` / `to_kernel32_path` / `from_w_path` / …) via
-// `bun_paths::strings::*`; this module re-exports only the path-shape
-// primitives that must live at tier-0 (`crate::strings_impl`) so `bun_paths`
-// itself can build on them.
-pub use crate::strings_impl::{
-    CodeUnits, CodeUnitsMut, PathByte, basename, basename_posix, basename_windows,
-    is_windows_absolute_path_missing_drive_letter, remove_leading_dot_slash,
-    without_trailing_slash,
-};
+pub use crate::strings_impl::{CodeUnits, CodeUnitsMut, PathByte, without_trailing_slash};
 // Re-export the bun_core implementation so callers can spell
 // `strings::convert_utf16_to_utf8_in_buffer` without reaching into `unicode`.
 pub use crate::strings_impl::convert_utf16_to_utf8_in_buffer;
-// Re-export the NUL-terminated variant so callers can spell
-// `strings::convert_utf8_to_utf16_in_buffer_z` (used by the Windows profilers
-// to widen output paths for `File::write_file_os_path`).
-pub use unicode_draft::convert_utf8_to_utf16_in_buffer_z;
 
 /// `strings.convertUTF8toUTF16InBuffer` — UTF-8 → UTF-16LE into a caller-supplied
 /// buffer (capacity ≥ `input.len()` u16). SIMD fast path via simdutf; on invalid
@@ -2260,7 +2174,7 @@ pub fn try_convert_utf8_to_utf16_in_buffer<'a>(
 }
 
 /// Returns false if `out` is too short (invalid byte → U+FFFD; lone surrogates pass through).
-fn try_write_wtf8_as_utf16(input: &[u8], mut out: BorrowedCursor<'_, u16>) -> bool {
+pub fn try_write_wtf8_as_utf16(input: &[u8], mut out: BorrowedCursor<'_, u16>) -> bool {
     if input.is_empty() {
         return true;
     }
@@ -2287,6 +2201,30 @@ fn try_write_wtf8_as_utf16(input: &[u8], mut out: BorrowedCursor<'_, u16>) -> bo
             _ => return false,
         }
         rest = &rest[adv..];
+    }
+    true
+}
+
+/// Returns false if `out` is too short (lone surrogates pass through, three bytes each).
+pub fn try_write_utf16_as_wtf8(input: &[u16], mut out: BorrowedCursor<'_, u8>) -> bool {
+    if input.is_empty() {
+        return true;
+    }
+    let bounded = WithUtf8Len::utf16_worst_case(input, out.capacity())
+        .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(input));
+    if bounded.utf8_len() > out.capacity() {
+        return false;
+    }
+    if simdutf::convert::utf16::to::utf8::with_errors::le(bounded, out.reborrow()).is_successful() {
+        return true;
+    }
+    let mut rest = input;
+    let mut bytes = [0u8; 4];
+    while !rest.is_empty() {
+        let (cp, adv) = decode_wtf16_raw(rest);
+        let len = encode_wtf8_rune(&mut bytes, cp);
+        out.append(&bytes[..len]);
+        rest = &rest[adv as usize..];
     }
     true
 }
@@ -2327,11 +2265,11 @@ pub fn to_utf8_list_with_type(mut list: Vec<u8>, utf16: &[u16]) -> Result<Vec<u8
     Ok(list)
 }
 
-/// Errors from `to_utf16_alloc`. `InvalidByteSequence` is only returned when
+/// Errors from `decode_utf8_alloc`. `InvalidByteSequence` is only returned when
 /// `fail_if_invalid = true`; `OutOfMemory` can be returned by any call.
 ///
-/// Re-exported from `unicode_draft` so that `to_utf16_alloc_maybe_buffered`
-/// (defined there) and `to_utf16_alloc` (defined here) share a single error
+/// Re-exported from `unicode_draft` so that `decode_utf8_alloc_maybe_buffered`
+/// (defined there) and `decode_utf8_alloc` (defined here) share a single error
 /// type — callers like `TextDecoder` match on `strings::ToUTF16Error` for both.
 pub use unicode_draft::ToUTF16Error;
 impl From<ToUTF16Error> for crate::CrateError {
@@ -2345,19 +2283,31 @@ impl From<ToUTF16Error> for crate::CrateError {
 
 /// `strings.toUTF16Alloc` — convert UTF-8 → UTF-16LE **iff** `bytes` contains
 /// any non-ASCII byte; pure-ASCII inputs return `Ok(None)` (caller keeps the
-/// 8-bit form). When `fail_if_invalid` is set, invalid UTF-8 yields
-/// `Err(InvalidByteSequence)`; otherwise invalid sequences are replaced with
-/// U+FFFD. When `sentinel` is set the result
-/// includes a trailing 0 u16.
-pub fn to_utf16_alloc(
+/// 8-bit form). Invalid sequences are replaced with U+FFFD. When `sentinel` is
+/// set the result includes a trailing 0 u16.
+pub fn to_utf16_alloc(bytes: &[u8], sentinel: bool) -> Result<Option<Vec<u16>>, ToUTF16Error> {
+    first_non_ascii_usize(bytes)
+        .map(|_| non_ascii_to_utf16_alloc(bytes, false, sentinel))
+        .transpose()
+}
+
+/// [`to_utf16_alloc`] for text that becomes a JS string: half the size where no code point is above U+00FF.
+pub fn decode_utf8_alloc(bytes: &[u8], fail_if_invalid: bool) -> Result<DecodedUtf8, ToUTF16Error> {
+    let Some(first) = first_non_ascii_usize(bytes) else {
+        return Ok(DecodedUtf8::Ascii);
+    };
+    match unicode_draft::utf8_to_latin1(bytes, first) {
+        Some(latin1) => Ok(DecodedUtf8::Latin1(latin1)),
+        None => non_ascii_to_utf16_alloc(bytes, fail_if_invalid, false).map(DecodedUtf8::Utf16),
+    }
+}
+
+#[inline(always)]
+fn non_ascii_to_utf16_alloc(
     bytes: &[u8],
     fail_if_invalid: bool,
     sentinel: bool,
-) -> Result<Option<Vec<u16>>, ToUTF16Error> {
-    let Some(_first) = first_non_ascii(bytes) else {
-        return Ok(None);
-    };
-
+) -> Result<Vec<u16>, ToUTF16Error> {
     let input = WithUtf16Len::utf8(bytes);
     let out_length = input.utf16_len();
     let cap = out_length + if sentinel { 1 } else { 0 };
@@ -2376,7 +2326,7 @@ pub fn to_utf16_alloc(
         if sentinel {
             out.push(0);
         }
-        return Ok(Some(out));
+        return Ok(out);
     }
     if fail_if_invalid {
         return Err(ToUTF16Error::InvalidByteSequence);
@@ -2389,7 +2339,7 @@ pub fn to_utf16_alloc(
     while let Some(i) = first_non_ascii(remaining) {
         let i = i as usize;
         // Copy ASCII prefix as-is (one u16 per byte).
-        out.extend(remaining[..i].iter().map(|&b| u16::from(b)));
+        unicode_draft::append_u8_as_u16(&mut out, &remaining[..i]);
         remaining = &remaining[i..];
         // Decode one codepoint via `convert_utf8_bytes_into_utf16` so the
         // number/position of U+FFFD emissions stays consistent: advance by
@@ -2398,11 +2348,11 @@ pub fn to_utf16_alloc(
         remaining = &remaining[(replacement.len as usize).max(1)..];
         push_codepoint_utf16(&mut out, replacement.code_point);
     }
-    out.extend(remaining.iter().map(|&b| u16::from(b)));
+    unicode_draft::append_u8_as_u16(&mut out, remaining);
     if sentinel {
         out.push(0);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// WTF-8 → UTF-16LE iff `bytes` contains any non-ASCII byte; pure-ASCII inputs return `None`.
@@ -2578,7 +2528,7 @@ mod tests {
         for &(input, code_point, len, fail) in cases {
             let r = super::utf8_codepoint_with_fffd(input);
             assert_eq!(
-                (r.code_point, r.len, r.fail),
+                (r.code_point, r.len, r.failed()),
                 (code_point, len, fail),
                 "input {:x?}",
                 input

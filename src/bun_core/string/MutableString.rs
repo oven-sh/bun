@@ -72,11 +72,6 @@ impl MutableString {
         MutableString { list: Vec::new() }
     }
 
-    #[inline]
-    pub fn ensure_unused_capacity(&mut self, amount: usize) -> Result<(), AllocError> {
-        self.grow_if_needed(amount)
-    }
-
     pub(crate) fn init_copy(str: impl AsRef<[u8]>) -> Result<MutableString, AllocError> {
         let str = str.as_ref();
         let mut mutable = MutableString::init(str.len())?;

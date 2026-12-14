@@ -17,7 +17,7 @@ fn keyword_of(stmt: Stmt) -> Option<&'static str> {
     Some(match stmt.tag() {
         StmtTag::If => {
             // For oxlint the inner `if` of `if (a) if (b) ..` doesn't count either.
-            let is_oxlint = stmt.file().language().is_oxlint;
+            let is_oxlint = stmt.file().language().is_oxlint();
             let is_else_if = matches!(stmt.parent(), Node::Stmt(parent) if parent.tag() == StmtTag::If
                 && (is_oxlint || parent.as_if().is_some_and(|it| it.2 == Some(stmt))));
             if is_else_if {
@@ -199,7 +199,7 @@ impl Rule for MaxDepth {
         if depth > max {
             let whole = stmt.span();
             // oxlint reports the whole statement.
-            let end = if cx.language().is_oxlint {
+            let end = if cx.language().is_oxlint() {
                 whole.end
             } else {
                 whole.start + keyword.len() as u32

@@ -4393,7 +4393,7 @@
         },
         {
           "name": "compile",
-          "description": "Generate a standalone Bun executable containing your bundled code. Implies --production",
+          "description": "Generate a standalone Bun executable containing your bundled code",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4669,8 +4669,15 @@
           "multiple": false
         },
         {
+          "name": "library",
+          "description": "Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "aot",
-          "description": "Compile JavaScript and TypeScript to machine code at build time. Requires --compile",
+          "description": "(EXPERIMENTAL) Compile JavaScript and TypeScript to machine code at build time. Requires --compile",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4699,7 +4706,7 @@
         },
         {
           "name": "aot-harden",
-          "description": "With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, ignore-told-ranges. Runs slower",
+          "description": "With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower",
           "hasValue": true,
           "valueType": "val",
           "required": false,
@@ -4736,7 +4743,7 @@
         },
         {
           "name": "trim",
-          "description": "Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile",
+          "description": "(EXPERIMENTAL) Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile",
           "hasValue": false,
           "required": false,
           "multiple": false

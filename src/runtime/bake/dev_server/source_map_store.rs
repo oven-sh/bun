@@ -103,17 +103,9 @@ impl Entry {
         // `percent_encode_write` takes `&mut Vec<u8>`.
         let mut source_map_strings: Vec<u8> = Vec::new();
 
-        #[cfg(windows)]
-        let mut buf = bun_paths::path_buffer_pool::get();
-
         for native_file_path in paths.iter() {
-            let native_file_path: &[u8] = native_file_path;
             source_map_strings.extend_from_slice(b",");
-            #[cfg(windows)]
-            let path: &[u8] =
-                bun_paths::resolve_path::path_to_posix_buf::<u8>(native_file_path, &mut **buf);
-            #[cfg(not(windows))]
-            let path: &[u8] = native_file_path;
+            let path: &[u8] = &bun_paths::to_portable(native_file_path);
 
             if bun_paths::is_absolute(path) {
                 let is_windows_drive_path = cfg!(windows) && path[0] != b'/';
@@ -137,42 +129,18 @@ impl Entry {
                     } else {
                         path // invalid but must not crash
                     };
-                    match Self::encode_source_map_path(side, unc_path, &mut source_map_strings) {
-                        Ok(()) => {}
-                        Err(EncodeSourceMapPathError::IncompleteUTF8) => {
-                            panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                        }
-                        Err(EncodeSourceMapPathError::OutOfMemory) => {
-                            return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                        }
-                    }
+                    Self::encode_source_map_path(side, unc_path, &mut source_map_strings)?;
                 } else {
                     // posix paths always start with '/'
                     // -> file:///path/to/file.js
                     // windows drive letter paths have the extra slash added
                     // -> file:///C:/path/to/file.js
-                    match Self::encode_source_map_path(side, path, &mut source_map_strings) {
-                        Ok(()) => {}
-                        Err(EncodeSourceMapPathError::IncompleteUTF8) => {
-                            panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                        }
-                        Err(EncodeSourceMapPathError::OutOfMemory) => {
-                            return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                        }
-                    }
+                    Self::encode_source_map_path(side, path, &mut source_map_strings)?;
                 }
                 source_map_strings.extend_from_slice(b"\"");
             } else {
                 source_map_strings.extend_from_slice(b"\"bun://");
-                match bun_core::percent_encode_write(path, &mut source_map_strings) {
-                    Ok(()) => {}
-                    Err(bun_core::PercentEncodeError::IncompleteUTF8) => {
-                        panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                    }
-                    Err(bun_core::PercentEncodeError::OutOfMemory) => {
-                        return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                    }
-                }
+                bun_core::percent_encode_write(path, &mut source_map_strings);
                 source_map_strings.extend_from_slice(b"\"");
             }
         }
@@ -222,8 +190,8 @@ impl Entry {
     ) -> Result<(), EncodeSourceMapPathError> {
         // On the client, percent encode everything so it works in the browser
         if side == Side::Client {
-            return bun_core::percent_encode_write(utf8_input, out)
-                .map_err(EncodeSourceMapPathError::from);
+            bun_core::percent_encode_write(utf8_input, out);
+            return Ok(());
         }
         bun_js_printer::write_pre_quoted_string::<
             _,
@@ -320,14 +288,10 @@ impl Entry {
 #[derive(Debug)]
 pub(crate) enum EncodeSourceMapPathError {
     OutOfMemory,
-    IncompleteUTF8,
 }
-impl From<bun_core::PercentEncodeError> for EncodeSourceMapPathError {
-    fn from(e: bun_core::PercentEncodeError) -> Self {
-        match e {
-            bun_core::PercentEncodeError::IncompleteUTF8 => Self::IncompleteUTF8,
-            bun_core::PercentEncodeError::OutOfMemory => Self::OutOfMemory,
-        }
+impl From<EncodeSourceMapPathError> for crate::Error {
+    fn from(EncodeSourceMapPathError::OutOfMemory: EncodeSourceMapPathError) -> Self {
+        Self::Alloc(bun_alloc::AllocError)
     }
 }
 
@@ -530,27 +494,23 @@ impl SourceMapStore {
         key: Key,
         mode: RemoveOrUpgradeMode,
     ) -> bool {
-        if self.entries.get(&key).is_none() {
+        let Some(entry) = self.entries.get_mut(&key) else {
             return false;
-        }
-        let mut found = false;
-        for i in 0..self.weak_refs.readable_length() {
+        };
+        let weak_refs = &self.weak_refs;
+        if let Some(i) =
+            (0..weak_refs.readable_length()).find(|&i| weak_refs.peek_item(i).key() == key)
+        {
             let r = self.weak_refs.peek_item_mut(i);
-            if r.key() == key {
-                r.count = r.count.saturating_sub(1);
-                let r_count = r.count;
-                if mode == RemoveOrUpgradeMode::Remove {
-                    self.unref(key);
-                }
-                if r_count == 0 {
-                    self.weak_refs.ordered_remove_item(i);
-                }
-                found = true;
-                break;
+            r.count = r.count.saturating_sub(1);
+            let r_count = r.count;
+            if mode == RemoveOrUpgradeMode::Remove {
+                self.unref(key);
             }
-        }
-        if !found {
-            let entry = self.entries.get_mut(&key).unwrap();
+            if r_count == 0 {
+                self.weak_refs.ordered_remove_item(i);
+            }
+        } else {
             entry.ref_count += mode as u32;
         }
         let entry_ref_count = self.entries.get(&key).map(|e| e.ref_count).unwrap_or(0);

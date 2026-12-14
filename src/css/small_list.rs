@@ -111,8 +111,8 @@ pub(crate) mod fallbacks_gated {
 
         // Legacy -webkit-gradient()
         if prefixes.contains(css::VendorPrefix::WEBKIT)
-            && targets.browsers.is_some()
-            && css::prefixes::Feature::is_webkit_gradient(&targets.browsers.unwrap())
+            && let Some(browsers) = &targets.browsers
+            && css::prefixes::Feature::is_webkit_gradient(browsers)
         {
             let images = 'images: {
                 let mut images = SmallList::<T, 1>::default();

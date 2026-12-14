@@ -41,7 +41,7 @@ unsafe extern "C" {
     safe fn Process__emitMemoryPressureEvent(global: &JSGlobalObject, level: i32);
 }
 
-/// `run_task` target for `task_tag::MemoryPressureTask`. `lvl` is the packed
+/// `run_task` target for `task_tag::MemoryPressureTask`. `lvl` is the
 /// task payload (macOS kevent `fflags`, or `level::CRITICAL` elsewhere).
 pub(crate) fn emit(global: &JSGlobalObject, lvl: i32) {
     // macOS can deliver WARN|CRITICAL together under EV_CLEAR; pick the more severe.
@@ -53,21 +53,17 @@ pub(crate) fn emit(global: &JSGlobalObject, lvl: i32) {
     Process__emitMemoryPressureEvent(global, lvl);
 }
 
-/// The queued form of a pressure notification: `Task::ptr` packs the level,
-/// there is no allocation.
+/// The queued form of a pressure notification.
 pub(crate) struct MemoryPressureTask;
 impl bun_event_loop::Taskable for MemoryPressureTask {
     const TAG: bun_event_loop::TaskTag = task_tag::MemoryPressureTask;
-    /// Nothing is owned (`this` is the packed level).
-    unsafe fn release_unrun(_: *mut Self) {}
+    /// The level.
+    type Payload = i32;
+    fn release_unrun(_: i32) {}
     /// The process's memory pressure: listeners of the realm.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &i32) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
-}
-
-fn pressure_task(lvl: i32) -> *mut MemoryPressureTask {
-    lvl as usize as *mut MemoryPressureTask
 }
 
 #[cfg(not(windows))]
@@ -88,19 +84,22 @@ mod posix {
     use bun_io::OwnedFilePoll;
     use bun_io::posix_event_loop::FlagsSet;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    use bun_io::posix_event_loop::{Flags, Owner, PollTag};
+    use bun_io::{Owner, PollFlag as Flags, PollTag};
     use bun_jsc::JSGlobalObject;
     use bun_jsc::virtual_machine::VirtualMachine;
 
     use super::slot;
 
-    /// `poll` is `None` without an OS backend: `isInstalled` still reflects listener presence.
-    #[derive(Default)]
+    /// `os` is `None` without an OS backend: `isInstalled` still reflects listener presence.
     pub(crate) struct MemoryPressureWatcher {
-        poll: Option<OwnedFilePoll>,
-        /// After `poll`, which watches it.
+        os: Option<OsWatch>,
+    }
+
+    struct OsWatch {
+        _poll: OwnedFilePoll,
+        /// After `_poll`, which watches it.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        psi: Option<bun_sys::CloseOnDrop>,
+        psi: bun_sys::CloseOnDrop,
         /// PSI `some total=` at arm time, then at the last emitted event.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         psi_some_total: u64,
@@ -206,7 +205,7 @@ mod posix {
         None
     }
 
-    fn register_os_watch(global: &JSGlobalObject) -> Option<MemoryPressureWatcher> {
+    fn register_os_watch(global: &JSGlobalObject) -> Option<OsWatch> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (psi, psi_some_total) = open_psi_file()?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -224,10 +223,10 @@ mod posix {
             // SAFETY: this tag has no pointee.
             let poll = unsafe { OwnedFilePoll::new(global.bun_vm().loop_ctx(), fd, owner) };
             poll.register(Flags::MemoryPressure, false).ok()?;
-            Some(MemoryPressureWatcher {
-                poll: Some(poll),
+            Some(OsWatch {
+                _poll: poll,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                psi: Some(psi),
+                psi,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 psi_some_total,
             })
@@ -239,7 +238,9 @@ mod posix {
         if slot(vm).get().is_some() {
             return;
         }
-        slot(vm).set(Some(register_os_watch(global).unwrap_or_default()));
+        slot(vm).set(Some(MemoryPressureWatcher {
+            os: register_os_watch(global),
+        }));
     }
 
     /// Whether the installed watcher holds a live OS source. `install` still
@@ -247,7 +248,7 @@ mod posix {
     /// alone cannot tell the two apart.
     pub(super) fn has_os_backend(global: &JSGlobalObject) -> bool {
         let watcher = slot(global.bun_vm()).get().as_ref();
-        watcher.is_some_and(|watcher| watcher.poll.is_some())
+        watcher.is_some_and(|watcher| watcher.os.is_some())
     }
 
     pub(super) fn uninstall(global: &JSGlobalObject) {
@@ -270,17 +271,13 @@ mod posix {
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if !slot(vm).with_mut(|watcher| {
-            let Some(MemoryPressureWatcher {
-                psi: Some(psi),
-                psi_some_total,
-                ..
-            }) = watcher
-            else {
+            let Some(MemoryPressureWatcher { os: Some(os) }) = watcher else {
                 return false;
             };
             let mut buf = [0u8; 256];
-            read_psi_file(psi, &mut buf)
-                .is_none_or(|contents| psi_growth_reached_threshold(psi_some_total, contents))
+            read_psi_file(&os.psi, &mut buf).is_none_or(|contents| {
+                psi_growth_reached_threshold(&mut os.psi_some_total, contents)
+            })
         }) {
             return;
         }
@@ -294,7 +291,7 @@ mod posix {
             let _ = fflags;
             super::level::CRITICAL
         };
-        vm.enqueue_task(bun_event_loop::Task::init(super::pressure_task(lvl)));
+        vm.enqueue_task(bun_event_loop::Task::new::<super::MemoryPressureTask>(lvl));
     }
 }
 
@@ -307,6 +304,7 @@ mod windows {
     use core::ffi::c_void;
 
     use bun_jsc::JSGlobalObject;
+    use bun_sys::windows::kernel32::WaitForSingleObject;
     use std::os::windows::io::{AsRawHandle as _, HandleOrNull, OwnedHandle};
 
     use super::slot;
@@ -315,18 +313,19 @@ mod windows {
     type BOOL = i32;
     type DWORD = u32;
     const WAIT_OBJECT_0: DWORD = 0;
-    const LOW_MEMORY_RESOURCE_NOTIFICATION: i32 = 0;
+    #[repr(i32)]
+    enum MemoryResourceNotification {
+        Low = 0,
+    }
     /// The notification handle stays signalled while memory is low; after
     /// posting once we wait on `shutdown` alone for this long before
     /// re-checking, so sustained pressure fires at most every 30 s.
     const HOLDOFF_MS: DWORD = 30_000;
 
     unsafe extern "system" {
-        safe fn CreateMemoryResourceNotification(kind: i32) -> HANDLE;
+        safe fn CreateMemoryResourceNotification(kind: MemoryResourceNotification) -> HandleOrNull;
         /// A bad handle yields `FALSE`.
         safe fn SetEvent(h: HANDLE) -> BOOL;
-        /// A bad handle yields `WAIT_FAILED`.
-        safe fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
         fn WaitForMultipleObjects(n: DWORD, h: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD;
     }
 
@@ -353,9 +352,9 @@ mod windows {
             if rc != WAIT_OBJECT_0 + 1 {
                 break;
             }
-            let task = super::pressure_task(super::level::CRITICAL);
+            let lvl = super::level::CRITICAL;
             if let bun_jsc::vm_handle::Posted::Refused(_) =
-                vm.post(bun_jsc::LoopKind::Regular, task)
+                vm.post::<super::MemoryPressureTask>(lvl)
             {
                 // VM torn down: drop the notification.
                 break;
@@ -372,10 +371,8 @@ mod windows {
             return;
         }
 
-        let notify = CreateMemoryResourceNotification(LOW_MEMORY_RESOURCE_NOTIFICATION);
-        // SAFETY: a new handle, or null.
-        let Ok(notify) = OwnedHandle::try_from(unsafe { HandleOrNull::from_raw_handle(notify) })
-        else {
+        let notify = CreateMemoryResourceNotification(MemoryResourceNotification::Low);
+        let Ok(notify) = OwnedHandle::try_from(notify) else {
             return;
         };
         let Ok(shutdown) = bun_sys::windows::CreateEventW() else {

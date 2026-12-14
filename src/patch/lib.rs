@@ -4,6 +4,7 @@
 #![warn(unused_must_use)]
 
 pub mod error;
+use bun_sort::SortByNumber;
 pub use error::{ApplyError, Error, Result};
 
 use core::mem;
@@ -40,15 +41,22 @@ pub struct PatchFile<'a> {
     pub skipped: Vec<SkippedSection<'a>>,
 }
 
+/// Why `apply` ignores a section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The section produces no part, like a file copy or text that is not a diff.
+    NoApplicableChanges,
+    /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new content.
+    BinaryContent,
+}
+
 /// A section of the patch file that `apply` ignores. It is not an error, because older versions of
 /// Bun wrote such sections and applied the rest of the patch.
 pub struct SkippedSection<'a> {
     /// Byte offset of the section's first line in the patch file.
     pub offset: usize,
     pub path: Option<&'a [u8]>,
-    /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new
-    /// content.
-    pub is_binary: bool,
+    pub reason: SkipReason,
 }
 
 impl<'a> PatchFile<'a> {
@@ -120,8 +128,6 @@ fn patch_file(patch_dir: Fd, patch: &FilePatch<'_>) -> Result<(), ApplyError> {
 fn change_mode(patch_dir: Fd, change: &FileModeChange<'_>) -> sys::Result<()> {
     let (parent, base) = resolve_target(patch_dir, change.path, None)?;
     let (file, _) = open_target_file(parent.fd(), &base, sys::O::RDONLY, 0)?;
-    // On Windows, `fchmod` needs a CRT-backed fd. Closing that fd also closes the HANDLE.
-    let file = file.make_lib_uv_owned_for_syscall(sys::Tag::chmod)?;
     sys::fchmod(file.fd(), change.new_mode.to_bun_mode())
 }
 
@@ -151,7 +157,7 @@ fn apply_patch(patch: &FilePatch<'_>, parent: Fd, base: &ZStr) -> Result<(), App
     // With the hunks sorted by start line, one pass over the old lines is enough. Only a
     // hand-edited patch has them out of order.
     let mut hunks: Vec<(usize, &Hunk<'_>)> = patch.hunks.iter().enumerate().collect();
-    hunks.sort_by_key(|(_, hunk)| hunk.header.original.start);
+    hunks.sort_by_number(|(_, hunk)| hunk.header.original.start);
     let mut patched: Vec<&[u8]> = Vec::with_capacity(lines.len());
     // Index of the first old line that has not yet been copied to `patched` or deleted.
     let mut line_cursor: usize = 0;
@@ -292,43 +298,24 @@ impl ParentDir {
     }
 }
 
-/// The separators [`paths::dirname_simple`] splits on, so the walk and the basename agree.
-const PATH_SEPS: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
-
 /// The verified directory holding `path`'s final component, and that component.
+/// One component at a time, refusing symlinks. [`is_safe_patch_path`] has ruled out `..`.
 fn resolve_target(
     patch_dir: Fd,
     path: &[u8],
     create_mode: Option<sys::Mode>,
 ) -> sys::Result<(ParentDir, ZBox)> {
-    if !is_safe_patch_path(path) {
+    if !is_safe_patch_path(path) || bun_paths::has_trailing_sep(path) {
         return Err(sys::Error::from_code(sys::E::EINVAL, sys::Tag::open));
     }
-    let parent = open_parent_beneath(patch_dir, path, create_mode)?;
-    let dir = paths::dirname_simple(path);
-    let base = if dir.is_empty() {
-        path
-    } else {
-        &path[dir.len() + 1..]
-    };
-    Ok((parent, ZBox::from_vec_with_nul(base.to_vec())))
-}
-
-/// One component at a time, refusing symlinks. [`is_safe_patch_path`] has ruled out `..`.
-fn open_parent_beneath(
-    patch_dir: Fd,
-    path: &[u8],
-    create_mode: Option<sys::Mode>,
-) -> sys::Result<ParentDir> {
-    let mut cur = ParentDir::PatchDir(patch_dir);
-    for component in strings::split_any(paths::dirname_simple(path), PATH_SEPS) {
-        if component.is_empty() || component == b"." {
-            continue;
-        }
-        let component_z = ZBox::from_vec_with_nul(component.to_vec());
-        cur = ParentDir::Opened(open_dir_component(cur.fd(), &component_z, create_mode)?);
+    let mut components = paths::components(path);
+    let base = components.next_back().unwrap_or_default();
+    let mut parent = ParentDir::PatchDir(patch_dir);
+    for component in components.filter(|&component| component != b".") {
+        let component = ZBox::from_bytes(component);
+        parent = ParentDir::Opened(open_dir_component(parent.fd(), &component, create_mode)?);
     }
-    Ok(cur)
+    Ok((parent, ZBox::from_bytes(base)))
 }
 
 /// `O_NOFOLLOW` here opens the reparse point itself and `fstat` hides it. Not atomic with the open.
@@ -393,8 +380,8 @@ fn open_target_file(
     #[cfg(windows)]
     reject_reparse_point(parent, base)?;
     // Without `O_NONBLOCK`, opening a FIFO blocks before the `!ISREG` rejection below.
-    let nonblock = if cfg!(windows) { 0 } else { sys::O::NONBLOCK };
-    let file = sys::openat(parent, base, flags | sys::O::NOFOLLOW | nonblock, mode)
+    let flags = flags | sys::O::NOFOLLOW | sys::O::NONBLOCK;
+    let file = sys::openat(parent, base, flags, mode)
         .map_err(|e| symlink_component_err(parent, base, e))
         .map(sys::CloseOnDrop::new)?;
     let stat = file.stat()?;
@@ -586,11 +573,11 @@ struct FileCreation<'a> {
     pub(crate) hash: Option<&'a [u8]>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PatchFilePartKind {
+#[derive(Copy, Clone)]
+pub(crate) enum PatchFilePartKind<'a> {
     FilePatch,
-    FileDeletion,
-    FileCreation,
+    FileDeletion { mode: &'a [u8] },
+    FileCreation { mode: &'a [u8] },
     FileRename,
     FileModeChange,
 }
@@ -789,29 +776,29 @@ mod json {
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ParseErr {
-    #[error("unrecognized_pragma")]
+    #[error("a line that starts with \"\\\" is not \"\\ No newline at end of file\"")]
     unrecognized_pragma,
-    #[error("no_newline_at_eof_pragma_encountered_without_context")]
+    #[error("\"\\ No newline at end of file\" follows no line of a hunk")]
     no_newline_at_eof_pragma_encountered_without_context,
-    #[error("hunk_lines_encountered_before_hunk_header")]
+    #[error("a line of a hunk comes before its \"@@\" header")]
     hunk_lines_encountered_before_hunk_header,
-    #[error("hunk_header_integrity_check_failed")]
+    #[error("a hunk has a different number of lines than its \"@@\" header says")]
     hunk_header_integrity_check_failed,
-    #[error("bad_diff_line")]
+    #[error("a \"diff --git\" line does not have the form \"diff --git a/<path> b/<path>\"")]
     bad_diff_line,
-    #[error("bad_header_line")]
+    #[error("a hunk header does not have the form \"@@ -<start>,<count> +<start>,<count> @@\"")]
     bad_header_line,
-    #[error("rename_from_and_to_not_give")]
+    #[error("a rename needs both a \"rename from\" and a \"rename to\" line")]
     rename_from_and_to_not_give,
-    #[error("no_path_given_for_file_deletion")]
+    #[error("a deleted file has no path")]
     no_path_given_for_file_deletion,
-    #[error("no_path_given_for_file_creation")]
+    #[error("a new file has no path")]
     no_path_given_for_file_creation,
-    #[error("bad_file_mode")]
+    #[error("a file mode is not valid")]
     bad_file_mode,
-    #[error("git_binary_patch_not_supported")]
+    #[error("binary patches (\"GIT binary patch\") are not supported")]
     git_binary_patch_not_supported,
-    #[error("no_path_given_for_hunk")]
+    #[error("a hunk follows no file path")]
     no_path_given_for_hunk,
 }
 
@@ -853,10 +840,10 @@ fn patch_file_second_pass<'a>(
         let parts_before = result.parts.len();
         let ty: PatchFilePartKind = if file.rename_from.is_some_and(|s| !s.is_empty()) {
             PatchFilePartKind::FileRename
-        } else if file.deleted_file_mode.is_some_and(|s| !s.is_empty()) {
-            PatchFilePartKind::FileDeletion
-        } else if file.new_file_mode.is_some_and(|s| !s.is_empty()) {
-            PatchFilePartKind::FileCreation
+        } else if let Some(mode) = file.deleted_file_mode.filter(|s| !s.is_empty()) {
+            PatchFilePartKind::FileDeletion { mode }
+        } else if let Some(mode) = file.new_file_mode.filter(|s| !s.is_empty()) {
+            PatchFilePartKind::FileCreation { mode }
         } else if !file.hunks.is_empty() {
             PatchFilePartKind::FilePatch
         } else {
@@ -867,20 +854,20 @@ fn patch_file_second_pass<'a>(
 
         match ty {
             PatchFilePartKind::FileRename => {
-                if file.rename_from.is_none() || file.rename_to.is_none() {
+                let (Some(from_path), Some(to_path)) = (file.rename_from, file.rename_to) else {
                     return Err(ParseErr::rename_from_and_to_not_give);
-                }
+                };
 
                 result
                     .parts
                     .push(PatchFilePart::FileRename(Box::new(FileRename {
-                        from_path: file.rename_from.unwrap(),
-                        to_path: file.rename_to.unwrap(),
+                        from_path,
+                        to_path,
                     })));
 
                 destination_file_path = file.rename_to;
             }
-            PatchFilePartKind::FileDeletion => {
+            PatchFilePartKind::FileDeletion { mode } => {
                 let path = file
                     .from_path
                     .or(file.diff_line_from_path)
@@ -890,15 +877,14 @@ fn patch_file_second_pass<'a>(
                     .push(PatchFilePart::FileDeletion(Box::new(FileDeletion {
                         hunk: file.hunks.first_mut().map(mem::take).map(Box::new),
                         path,
-                        mode: parse_file_mode(file.deleted_file_mode.unwrap())
-                            .ok_or(ParseErr::bad_file_mode)?,
+                        mode: parse_file_mode(mode).ok_or(ParseErr::bad_file_mode)?,
                         hash: file.before_hash,
                     })));
             }
             // The patch doesn't have the content, and creating an empty file isn't what it asks
             // for.
-            PatchFilePartKind::FileCreation if file.is_binary => {}
-            PatchFilePartKind::FileCreation => {
+            PatchFilePartKind::FileCreation { .. } if file.is_binary => {}
+            PatchFilePartKind::FileCreation { mode } => {
                 let path = file
                     .to_path
                     .or(file.diff_line_to_path)
@@ -908,8 +894,7 @@ fn patch_file_second_pass<'a>(
                     .push(PatchFilePart::FileCreation(Box::new(FileCreation {
                         hunk: file.hunks.first_mut().map(mem::take).map(Box::new),
                         path,
-                        mode: parse_file_mode(file.new_file_mode.unwrap())
-                            .ok_or(ParseErr::bad_file_mode)?,
+                        mode: parse_file_mode(mode).ok_or(ParseErr::bad_file_mode)?,
                         hash: file.after_hash,
                     })));
             }
@@ -950,12 +935,16 @@ fn patch_file_second_pass<'a>(
             *offset = hunk.offset;
             return Err(ParseErr::no_path_given_for_hunk);
         }
-        let is_binary = file.is_binary && ty != PatchFilePartKind::FileDeletion;
+        let is_binary = file.is_binary && !matches!(ty, PatchFilePartKind::FileDeletion { .. });
         if has_no_part || is_binary {
             result.skipped.push(SkippedSection {
                 offset: file.offset,
                 path: file.to_path.or(file.diff_line_to_path),
-                is_binary,
+                reason: if is_binary {
+                    SkipReason::BinaryContent
+                } else {
+                    SkipReason::NoApplicableChanges
+                },
             });
         }
     }
@@ -973,11 +962,11 @@ fn parse_file_mode(mode: &[u8]) -> Option<FileMode> {
 pub fn is_safe_patch_path(path: &[u8]) -> bool {
     !path.is_empty()
         && !strings::contains_char(path, 0)
-        && !paths::is_absolute_loose(path)
+        && !paths::portable::is_absolute(path)
         // On Windows, openat strips a drive prefix from a component, so `C:..` resolves to a real
         // `..`.
         && !(cfg!(windows) && strings::contains_char(path, b':'))
-        && !strings::split_any(path, b"/\\").any(|part| part == b"..")
+        && !paths::portable::has_dot_dot(path)
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1368,7 +1357,6 @@ pub fn spawn_git_diff(
     new_folder: &[u8],
     cwd: &ZStr,
     git: &ZStr,
-    loop_: bun_event_loop::EventLoopHandle,
 ) -> bun_spawn::Result<bun_sys::Result<bun_spawn::sync::Result>> {
     let argv: Vec<Box<[u8]>> = {
         const ARGS: [&[u8]; 11] = [
@@ -1410,22 +1398,12 @@ pub fn spawn_git_diff(
     let variables = path_var.as_deref().into_iter().chain(ENV_STATIC);
     envp.extend(variables.map(|variable| Some(CStrRef::from_slice_with_nul(variable))));
 
-    #[cfg(not(windows))]
-    let _ = loop_;
-
     bun_spawn::sync::spawn(&bun_spawn::sync::Options {
         stdout: bun_spawn::sync::Stdio::Buffer,
         stderr: bun_spawn::sync::Stdio::Buffer,
         cwd: cwd.as_bytes().into(),
         envp: Some(CStrList::from_unterminated(&mut envp)),
         argv,
-        // `spawn` dereferences `windows.loop_` unconditionally, and `WindowsOptions::default()` is
-        // zeroed.
-        #[cfg(windows)]
-        windows: bun_spawn::sync::WindowsOptions {
-            loop_,
-            ..Default::default()
-        },
         ..Default::default()
     })
 }
@@ -1457,19 +1435,12 @@ pub fn diff_post_process(
 }
 
 pub fn git_diff_preprocess_paths(old_folder: &[u8], new_folder: &[u8]) -> [Vec<u8>; 2] {
-    #[allow(unused_mut)]
-    let mut folders = [old_folder.to_vec(), new_folder.to_vec()];
-    #[cfg(windows)]
-    for folder in &mut folders {
-        paths::slashes_to_posix_in_place(&mut folder[..]);
-    }
-    folders
+    [old_folder, new_folder].map(|folder| paths::to_portable(folder).into_owned())
 }
 
 pub fn git_diff_internal(
     old_folder_: &[u8],
     new_folder_: &[u8],
-    loop_: bun_event_loop::EventLoopHandle,
 ) -> crate::Result<core::result::Result<Vec<u8>, Vec<u8>>> {
     let paths = git_diff_preprocess_paths(old_folder_, new_folder_);
     let old_folder = &paths[0][..];
@@ -1477,16 +1448,10 @@ pub fn git_diff_internal(
 
     // `bun_spawn::sync` execs argv[0] verbatim (execve, no PATH search), so
     // resolve `git` here — same as `patchCommit`'s `bun.which` call.
-    let mut gitbuf = bun_paths::path_buffer_pool::get();
-    let git = bun_which::which(
-        &mut gitbuf,
-        bun_core::env_var::PATH.get().unwrap_or(b""),
-        b"",
-        b"git",
-    )
-    .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))?;
+    let git = bun_which::which(bun_core::env_var::PATH.get().unwrap_or(b""), b"", b"git")
+        .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))?;
 
-    let mut result = spawn_git_diff(old_folder, new_folder, ZStr::EMPTY, git, loop_)??;
+    let mut result = spawn_git_diff(old_folder, new_folder, ZStr::EMPTY, &git)??;
     diff_post_process(&mut result, old_folder, new_folder)
 }
 
@@ -1532,13 +1497,19 @@ fn git_diff_postprocess(
     let old_folder_trimmed = strings::trim(old_folder, b"/");
     let new_folder_trimmed = strings::trim(new_folder, b"/");
 
+    #[derive(Clone, Copy)]
+    enum Folder {
+        Old,
+        New,
+    }
+
     let prefixed = |prefix: &[u8], folder: &[u8]| [prefix, folder, b"/"].concat();
     // An added file has the new folder on both sides of its headers, a deleted one the old folder.
-    let prefixed_folders: [(Vec<u8>, bool); 4] = [
-        (prefixed(b"a/", old_folder_trimmed), true),
-        (prefixed(b"b/", old_folder_trimmed), true),
-        (prefixed(b"a/", new_folder_trimmed), false),
-        (prefixed(b"b/", new_folder_trimmed), false),
+    let prefixed_folders: [(Vec<u8>, Folder); 4] = [
+        (prefixed(b"a/", old_folder_trimmed), Folder::Old),
+        (prefixed(b"b/", old_folder_trimmed), Folder::Old),
+        (prefixed(b"a/", new_folder_trimmed), Folder::New),
+        (prefixed(b"b/", new_folder_trimmed), Folder::New),
     ];
 
     // these vars are here to disambguate `a/$OLD_FOLDER` when $OLD_FOLDER itself contains "a/"
@@ -1574,23 +1545,22 @@ fn git_diff_postprocess(
 
         if !skip {
             // (a|b)/$old_folder/ and (a|b)/$new_folder/
-            if let Some((idx, len, is_old)) =
-                prefixed_folders.iter().find_map(|(needle, is_old)| {
+            if let Some((idx, len, folder)) =
+                prefixed_folders.iter().find_map(|(needle, folder)| {
                     strings::index_of(&stdout[line_start..line_end], needle)
-                        .map(|idx| (idx, needle.len(), *is_old))
+                        .map(|idx| (idx, needle.len(), *folder))
                 })
             {
                 stdout.drain(line_start + idx + 2..line_start + idx + len);
                 // Re-examine this same line.
                 cursor = line_start;
-                if is_old {
-                    saw_a_folder = Some(line_idx as usize);
-                } else {
-                    saw_b_folder = Some(line_idx as usize);
+                match folder {
+                    Folder::Old => saw_a_folder = Some(line_idx as usize),
+                    Folder::New => saw_b_folder = Some(line_idx as usize),
                 }
                 continue;
             }
-            if saw_a_folder.is_none() || saw_a_folder.unwrap() != line_idx as usize {
+            if saw_a_folder != Some(line_idx as usize) {
                 if let Some(idx) = strings::index_of(&stdout[line_start..line_end], old_folder) {
                     let line = &stdout[line_start..line_end];
                     if idx + old_folder.len() < line_len && line[idx + old_folder.len()] == b'/' {
@@ -1601,7 +1571,7 @@ fn git_diff_postprocess(
                     }
                 }
             }
-            if saw_b_folder.is_none() || saw_b_folder.unwrap() != line_idx as usize {
+            if saw_b_folder != Some(line_idx as usize) {
                 if let Some(idx) = strings::index_of(&stdout[line_start..line_end], new_folder) {
                     let line = &stdout[line_start..line_end];
                     if idx + new_folder.len() < line_len && line[idx + new_folder.len()] == b'/' {

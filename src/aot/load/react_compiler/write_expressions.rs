@@ -10,8 +10,8 @@ use bun_react_compiler::SymbolOrigin;
 use bun_sema::atom::{Atom, known, number_to_string};
 use bun_sema::hir::{
     BinOp, Branches, Call, CallId, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind,
-    Func, IdList, ListAt, NameKind, Param, ParamId, PatKind, Prop, PropKey, PropKind, Span,
-    TemplatePart, TextRange, TypeNodeId, UnOp, rare,
+    Func, IdList, ImportPhase, ListAt, NameKind, Param, ParamId, PatKind, Prop, PropKey, PropKind,
+    Span, TemplatePart, TextRange, TypeNodeId, UnOp, rare,
 };
 use std::borrow::Cow;
 
@@ -157,7 +157,10 @@ impl TreeWriter<'_, '_> {
                         self.file.list(&[specifier, options])
                     }
                 };
-                ExprKind::ImportCall { args }
+                ExprKind::ImportCall {
+                    args,
+                    phase: ImportPhase::Evaluation,
+                }
             }
             ExprData::EImportMeta(_) => {
                 self.file.rare_syntax |= rare::IMPORT_META;
@@ -348,10 +351,10 @@ impl TreeWriter<'_, '_> {
 
     fn write_template(&mut self, template: &E::Template, loc: Loc) -> Written<ExprId> {
         let tag = match &template.tag {
-            Some(tag) => Some(self.write_chain_base(tag, None)?.0),
+            Some(tag) => Some(self.write_chain_base(&tag.expr, None)?.0),
             None => None,
         };
-        let is_raw = matches!(&template.tag, Some(tag) if self.is_call_of_raw_template(tag));
+        let is_raw = matches!(&template.tag, Some(tag) if self.is_call_of_raw_template(&tag.expr));
         let range = match tag {
             Some(_) if !is_raw => self.range_of_shape(loc, NodeShape::Call),
             Some(_) | None => self.range_of(loc),
@@ -556,15 +559,11 @@ impl TreeWriter<'_, '_> {
             ExprKind::Call(call) => self.file[call].chain,
             _ => Chain::No,
         };
-        let is_base_in_chain = match base_chain {
-            Chain::Start | Chain::Continue => true,
-            Chain::No => false,
-        };
-        let chain = match (link, is_base_in_chain) {
+        let chain = match (link, base_chain) {
             (Some(OptionalChain::Start), _) => Chain::Start,
-            (Some(OptionalChain::Continuation), true) => Chain::Continue,
-            (Some(OptionalChain::Continuation), false) | (None, false) => Chain::No,
-            (None, true) => {
+            (Some(OptionalChain::Continuation), Chain::Start | Chain::Continue) => Chain::Continue,
+            (Some(OptionalChain::Continuation) | None, Chain::No) => Chain::No,
+            (None, Chain::Start | Chain::Continue) => {
                 self.parenthesize(written);
                 Chain::No
             }
@@ -694,7 +693,7 @@ impl TreeWriter<'_, '_> {
         first_expression: usize,
         position: u32,
     ) -> ParamId {
-        if self.file.is_js || !matches!(kind, FnKind::Decl | FnKind::Expr) {
+        if self.file.is_js() || !matches!(kind, FnKind::Decl | FnKind::Expr) {
             return ParamId::NONE;
         }
         let mut written = self.file.exprs[first_expression..].iter();
@@ -748,8 +747,7 @@ impl TreeWriter<'_, '_> {
             anchor: start,
             start,
             text_start: start,
-            is_strict: self.function.is_strict,
-            is_strict_by_syntax: self.function.is_strict_by_syntax,
+            strictness: self.function.strictness,
         });
         let body_start = self.range_of(body.loc).0;
         self.file.body_starts.push((id, body_start));
@@ -877,7 +875,7 @@ fn operator_of(code: OpCode) -> Operator {
 }
 
 fn string_text(text: &E::EString) -> Cow<'_, [u8]> {
-    if text.is_utf16 {
+    if text.is_utf16() {
         return Cow::Owned(wtf16_to_wtf8(text.slice16()));
     }
     let bytes = match text.next {

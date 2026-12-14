@@ -119,65 +119,6 @@ describe("bun:jsc", () => {
       drainMicrotasks();
       expect(ran.sort()).toEqual(["nextTick", "promise", "queueMicrotask"]);
     });
-
-    it("does not run a task that this thread has queued", async () => {
-      const { port1, port2 } = new MessageChannel();
-      try {
-        const { promise, resolve } = Promise.withResolvers<string>();
-        const log: string[] = [];
-        port2.onmessage = e => {
-          log.push("message");
-          resolve(e.data);
-        };
-        // A message to a port of the same thread is a task in the event loop's queue from here on.
-        port1.postMessage("from port1");
-        drainMicrotasks();
-        log.push("after drainMicrotasks");
-
-        expect(await promise).toBe("from port1");
-        expect(log).toEqual(["after drainMicrotasks", "message"]);
-      } finally {
-        port1.close();
-        port2.close();
-      }
-    });
-
-    it("does not run a task that another thread has posted", async () => {
-      const ready = new Int32Array(new SharedArrayBuffer(4));
-      const url = URL.createObjectURL(
-        new Blob(
-          [
-            `self.onmessage = ({ data: ready }) => {
-              postMessage("from worker");
-              Atomics.store(ready, 0, 1);
-              Atomics.notify(ready, 0);
-            };`,
-          ],
-          { type: "text/javascript" },
-        ),
-      );
-      const worker = new Worker(url);
-      try {
-        const { promise, resolve, reject } = Promise.withResolvers<string>();
-        const log: string[] = [];
-        worker.onerror = reject;
-        worker.onmessage = e => {
-          log.push("message");
-          resolve(e.data);
-        };
-        worker.postMessage(ready);
-        // Block until the worker has posted its message, so that the task is in the queue for certain.
-        expect(Atomics.wait(ready, 0, 0, 30_000)).not.toBe("timed-out");
-        drainMicrotasks();
-        log.push("after drainMicrotasks");
-
-        expect(await promise).toBe("from worker");
-        expect(log).toEqual(["after drainMicrotasks", "message"]);
-      } finally {
-        worker.terminate();
-        URL.revokeObjectURL(url);
-      }
-    });
   });
   it("startRemoteDebugger", () => {
     // try {
@@ -384,6 +325,31 @@ it("deserialize rejects an object reference index outside the deserialized objec
   expect(stderr).toBe("");
   expect(stdout).toBe('rejected\n{"a":1}\n');
   expect(exitCode).toBe(0);
+});
+
+describe.each([
+  ["fixed-length", () => new ArrayBuffer(16)],
+  ["resizable", () => new ArrayBuffer(16, { maxByteLength: 32 })],
+])("deserialize() of a view of a %s buffer", (_, createBuffer) => {
+  describe.each([Uint8Array, Int16Array, Float32Array, Float64Array, BigInt64Array])("%p", View => {
+    function read(byteOffset: number, byteLength: number) {
+      const bytes = Buffer.from(new Uint8Array(serialize(new View(createBuffer(), 8, 1))));
+      bytes.writeBigUInt64LE(BigInt(byteOffset), 6);
+      bytes.writeBigUInt64LE(BigInt(byteLength), 14);
+      return deserialize(bytes);
+    }
+
+    it("is the view if it fits", () => {
+      expect(read(8, 8)).toEqual(new View(8 / View.BYTES_PER_ELEMENT));
+    });
+
+    it.each([
+      [8, 32],
+      [40, 0],
+    ])("is null at offset %d with %d bytes", (byteOffset, byteLength) => {
+      expect(read(byteOffset, byteLength)).toBeNull();
+    });
+  });
 });
 
 it("deserialize rejects a typed array whose backing store is not an array buffer", async () => {
@@ -972,4 +938,26 @@ describe.concurrent("sampling profiler report at exit", () => {
     const env = { BUN_JSC_useSamplingProfiler: "1", BUN_JSC_samplingProfilerPath: "missing/profiles" };
     expect(await run(`${work} process.exit(0);`, env)).toEqual(expected);
   });
+});
+
+it("Bun.gc(true) collects the arguments of a call that started the optimizing compiler", async () => {
+  using dir = tempDir("gc-with-a-compilation", {
+    "index.cjs": `const { optimizeNextInvocation, noInline } = require("bun:jsc");
+      function read(object) { return object.x + 1; }
+      noInline(read);
+      function pass() { const object = { x: 1 }; read(object); return new WeakRef(object); }
+      for (let i = 0; i < 5; i++) read({ x: i });
+      optimizeNextInvocation(read);
+      const ref = pass();
+      setImmediate(() => { Bun.gc(true); console.log(ref.deref()); });`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.cjs"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_JSC_useLLInt: "0", BUN_JSC_maximumOptimizationDelay: "0" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
 });

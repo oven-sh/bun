@@ -11,6 +11,13 @@ use bun_wyhash::Wyhash;
 
 pub use bun_paths::fs;
 
+/// How a function or class is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Declaration,
+    Expression,
+}
+
 /// `bun_options_types` is missing several items P.rs/Parser.rs reference
 /// (`JSX`, `ServerComponents`, `ModuleType`, etc.); provide a local
 /// `options` mod that re-exports the real crate plus stand-ins.
@@ -189,9 +196,7 @@ pub mod Runtime {
         pub allow_runtime: bool,
         pub inlining: bool,
 
-        pub inject_jest_globals: bool,
-        /// True for a `bun test` test file or preload, but not for the modules they import.
-        pub is_test_entry_point: bool,
+        pub test_role: TestRunRole,
         /// Inject the globals from "vitest" instead of "bun:test".
         pub vitest_globals: bool,
         /// Bitset indexed like `Jest::GLOBALS`, set for the ones a script put on `globalThis` itself.
@@ -294,8 +299,7 @@ pub mod Runtime {
                 auto_import_jsx: false,
                 allow_runtime: true,
                 inlining: false,
-                inject_jest_globals: false,
-                is_test_entry_point: false,
+                test_role: TestRunRole::None,
                 vitest_globals: false,
                 own_test_globals: 0,
                 no_macros: false,
@@ -377,7 +381,7 @@ pub mod Runtime {
                 self.lower_using,
                 self.repl_mode,
                 self.ascii_only,
-                // `hash_test_features_for_runtime_transpiler` hashes `inject_jest_globals` and `vitest_globals`.
+                // `hash_test_features_for_runtime_transpiler` hashes `test_role.injects_globals()` and `vitest_globals`.
             ];
 
             // `[bool; N]` is N bytes of 0x00/0x01.
@@ -385,7 +389,7 @@ pub mod Runtime {
             hasher.update(&[self.react_compiler as u8]);
 
             // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
-            if self.is_test_entry_point {
+            if self.test_role == TestRunRole::EntryPoint {
                 hasher.update(&[b'e', u8::from(self.vitest_globals)]);
             }
 
@@ -414,7 +418,7 @@ pub mod Runtime {
         /// Only part of the cache key for a file with `P::uses_test_api`.
         pub(crate) fn hash_test_features_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
             hasher.update(&[
-                u8::from(self.inject_jest_globals),
+                u8::from(self.test_role.injects_globals()),
                 u8::from(self.vitest_globals),
             ]);
             hasher.update(&self.own_test_globals.to_le_bytes());
@@ -432,6 +436,7 @@ pub mod Runtime {
     // `bun_ast::runtime::{...}` are the same nominal types.
     pub(crate) use bun_ast::runtime::{
         Imports, ReactCompilerMode, ReplaceableExport, ReplaceableExportMap, ServerComponentsMode,
+        TestRunRole,
     };
 }
 pub type RuntimeFeatures = Runtime::Features;
@@ -445,7 +450,7 @@ pub use crate::p::P;
 pub use bun_ast as js_ast;
 use js_ast::G;
 pub use js_ast::{
-    B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Scope, Stmt,
+    B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
     StmtNodeIndex, StmtNodeList, Symbol,
 };
 
@@ -469,11 +474,11 @@ pub(crate) const LOC_MODULE_SCOPE: bun_ast::Loc = bun_ast::Loc { start: -100 };
 pub struct DeferredImportNamespace {
     pub(crate) namespace: LocRef,
     pub(crate) import_record_id: u32,
-    /// Scope the namespace binding lives in. Used by
+    /// `visit_span[0]` of the scope the namespace binding lives in. Used by
     /// `imports_to_convert_from_dynamic_import` to bail when a direct
     /// `eval()` can observe the binding by name. Unused by
     /// `imports_to_convert_from_require`.
-    pub(crate) scope: Option<bun_ast::StoreRef<bun_ast::Scope>>,
+    pub(crate) scope: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -645,8 +650,6 @@ pub(crate) const ARGUMENTS_STR: &[u8] = b"arguments";
 // While the names for Expr, Binding, and Stmt are directly copied from esbuild, those were likely inspired by Go's parser.
 // which is another example of a very fast parser.
 
-pub(crate) type ScopeOrderList<'bump> = bun_alloc::ArenaVec<'bump, Option<ScopeOrder<'bump>>>;
-
 // kept as a static reference
 pub(crate) const EXPORTS_STRING_NAME: &[u8] = b"exports";
 
@@ -703,11 +706,20 @@ pub struct VisitDeclOpts {
     pub(crate) could_be_macro: bool,
 }
 
+/// What takes the value of an `import()` or `require()` call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Consumer {
+    Await,
+    /// A `.then()` / `.catch()` chain that has a handler for errors.
+    CatchChain,
+    /// `const a = require("a")`
+    Declaration,
+    Other,
+}
+
 #[derive(Clone, Copy)]
 pub struct TransposeState {
-    pub(crate) is_await_target: bool,
-    pub(crate) is_then_catch_target: bool,
-    pub(crate) is_require_immediately_assigned_to_decl: bool,
+    pub(crate) consumer: Consumer,
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
@@ -716,9 +728,7 @@ pub struct TransposeState {
 impl Default for TransposeState {
     fn default() -> Self {
         Self {
-            is_await_target: false,
-            is_then_catch_target: false,
-            is_require_immediately_assigned_to_decl: false,
+            consumer: Consumer::Other,
             loc: bun_ast::Loc::EMPTY,
             import_loader: None,
             import_options: Expr::EMPTY,
@@ -748,9 +758,9 @@ pub(crate) struct JSXTag<'a> {
 }
 
 impl<'a> JSXTag<'a> {
-    pub(crate) fn parse<P>(p: &mut P) -> crate::CrateResult<JSXTag<'a>>
+    pub(crate) fn parse<'log, P>(p: &mut P) -> crate::CrateResult<JSXTag<'a>>
     where
-        P: crate::p::ParserLike<'a>,
+        P: crate::p::ParserLike<'a, 'log>,
     {
         use bun_core::strings;
 
@@ -806,9 +816,7 @@ impl<'a> JSXTag<'a> {
 
             if let Some(index) = strings::index_of_char(member, b'-') {
                 let source = p.source();
-                // SAFETY: `log_ptr()` returns the externally-lent `&mut Log`;
-                // sole live alias while `P` lives.
-                unsafe { p.log_ptr().as_mut() }.add_error(
+                p.lexer().log.add_error(
                     Some(source),
                     bun_ast::Loc {
                         start: member_range.loc.start + i32::try_from(index).expect("int cast"),
@@ -899,97 +907,6 @@ impl AsyncPrefixExpression {
     }
 }
 
-// Packed u8 — assign_target:u2, is_delete_target:b1,
-// was_originally_identifier:b1, is_call_target:b1, _padding:u3 (LSB-first).
-// Not all-bool (assign_target is a 2-bit enum), so per PORTING.md we use a
-// transparent u8 with manual shift accessors.
-#[repr(transparent)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct IdentifierOpts(u8);
-
-impl IdentifierOpts {
-    const ASSIGN_TARGET_MASK: u8 = 0b0000_0011; // bits 0-1
-    const IS_DELETE_TARGET: u8 = 1 << 2;
-    const WAS_ORIGINALLY_IDENTIFIER: u8 = 1 << 3;
-    const IS_CALL_TARGET: u8 = 1 << 4;
-    const IS_TEMPLATE_TAG: u8 = 1 << 5;
-    const IS_PROPERTY_ACCESS_TARGET: u8 = 1 << 6;
-
-    #[inline]
-    pub(crate) const fn assign_target(self) -> js_ast::AssignTarget {
-        // AssignTarget is #[repr(u8)] with discriminants 0/1/2 only; the 2-bit
-        // mask admits `3`, which would be UB to transmute. Exhaustive match
-        // keeps the packed-u8 layout without the hazard. bits 0-1 are always
-        // written via set_assign_target from a valid variant, so the `_` arm
-        // is unreachable by construction.
-        match self.0 & Self::ASSIGN_TARGET_MASK {
-            0 => js_ast::AssignTarget::None,
-            1 => js_ast::AssignTarget::Replace,
-            2 => js_ast::AssignTarget::Update,
-            _ => unreachable!(),
-        }
-    }
-    #[inline]
-    pub(crate) const fn is_delete_target(self) -> bool {
-        self.0 & Self::IS_DELETE_TARGET != 0
-    }
-    #[inline]
-    pub(crate) const fn was_originally_identifier(self) -> bool {
-        self.0 & Self::WAS_ORIGINALLY_IDENTIFIER != 0
-    }
-    #[inline]
-    pub(crate) const fn is_call_target(self) -> bool {
-        self.0 & Self::IS_CALL_TARGET != 0
-    }
-    /// The tag of a tagged template, which passes `this` like a call target.
-    #[inline]
-    pub(crate) const fn is_template_tag(self) -> bool {
-        self.0 & Self::IS_TEMPLATE_TAG != 0
-    }
-    /// See `ExprIn::is_property_access_target`.
-    #[inline]
-    pub(crate) const fn is_property_access_target(self) -> bool {
-        self.0 & Self::IS_PROPERTY_ACCESS_TARGET != 0
-    }
-
-    // Builder-style helpers (this stays a packed u8 rather than a
-    // named-field struct).
-    #[inline]
-    pub(crate) const fn new() -> Self {
-        Self(0)
-    }
-    #[inline]
-    pub(crate) const fn with_assign_target(mut self, v: js_ast::AssignTarget) -> Self {
-        self.0 = (self.0 & !Self::ASSIGN_TARGET_MASK) | (v as u8 & Self::ASSIGN_TARGET_MASK);
-        self
-    }
-    #[inline]
-    pub(crate) const fn with_is_delete_target(mut self, v: bool) -> Self {
-        self.0 = (self.0 & !Self::IS_DELETE_TARGET) | ((v as u8) << 2);
-        self
-    }
-    #[inline]
-    pub(crate) const fn with_was_originally_identifier(mut self, v: bool) -> Self {
-        self.0 = (self.0 & !Self::WAS_ORIGINALLY_IDENTIFIER) | ((v as u8) << 3);
-        self
-    }
-    #[inline]
-    pub(crate) const fn with_is_call_target(mut self, v: bool) -> Self {
-        self.0 = (self.0 & !Self::IS_CALL_TARGET) | ((v as u8) << 4);
-        self
-    }
-    #[inline]
-    pub(crate) const fn with_is_template_tag(mut self, v: bool) -> Self {
-        self.0 = (self.0 & !Self::IS_TEMPLATE_TAG) | ((v as u8) << 5);
-        self
-    }
-    #[inline]
-    pub(crate) const fn with_is_property_access_target(mut self, v: bool) -> Self {
-        self.0 = (self.0 & !Self::IS_PROPERTY_ACCESS_TARGET) | ((v as u8) << 6);
-        self
-    }
-}
-
 pub(crate) fn statement_cares_about_scope(stmt: &Stmt) -> bool {
     use js_ast::StmtData::*;
     match stmt.data {
@@ -1005,51 +922,89 @@ pub(crate) fn statement_cares_about_scope(stmt: &Stmt) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct ExprIn {
-    /// This tells us if there are optional chain expressions (EDot, EIndex, or
-    /// ECall) that are chained on to this expression. Because of the way the AST
-    /// works, chaining expressions on to this expression means they are our
-    /// parent expressions.
-    ///
-    /// Some examples:
-    ///
-    ///   a?.b.c  // EDot
-    ///   a?.b[c] // EIndex
-    ///   a?.b()  // ECall
-    ///
-    /// Note that this is false if our parent is a node with a OptionalChain
-    /// value of OptionalChainStart. That means it's the start of a new chain, so
-    /// it's not considered part of this one.
-    ///
-    /// Some examples:
-    ///
-    ///   a?.b?.c   // EDot
-    ///   a?.b?.[c] // EIndex
-    ///   a?.b?.()  // ECall
-    ///
-    /// Also note that this is false if our parent is a node with a OptionalChain
-    /// value of OptionalChainNone. That means it's outside parentheses, which
-    /// means it's no longer part of the chain.
-    ///
-    /// Some examples:
-    ///
-    /// Certain substitutions of identifiers are disallowed for assignment targets.
-    /// For example, we shouldn't transform "undefined = 1" into "void 0 = 1". This
-    /// isn't something real-world code would do but it matters for conformance
-    /// tests.
-    pub(crate) assign_target: js_ast::AssignTarget,
+/// What the parent expression does with "x".
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsedAs {
+    Value,
+    /// "x()"
+    CallTarget,
+    /// "x``"
+    TemplateTag,
+    /// "delete x"
+    DeleteTarget,
+    /// "x = a", "[x] = a", "for (x of a)"
+    AssignTarget,
+    /// "x += a", "x++"
+    UpdateTarget,
+    /// "x.a", "x[a]", but not "delete x.a"
+    Object,
+    /// "x.a()", "x.a.b()"
+    ObjectOfCallTarget,
+    /// "const a = x"
+    Initializer,
+    /// "const { a } = x"
+    DestructuredInitializer,
+    /// "Object.keys(x)"
+    ObjectKeysArgument,
+}
 
-    /// Currently this is only used when unwrapping a call to `require()`
-    /// with `__toESM()`.
-    pub(crate) is_immediately_assigned_to_decl: bool,
+impl UsedAs {
+    #[inline]
+    pub(crate) const fn is_assigned(self) -> bool {
+        matches!(self, Self::AssignTarget | Self::UpdateTarget)
+    }
 
-    pub(crate) property_access_for_method_call_maybe_should_replace_with_undefined: bool,
+    #[inline]
+    pub(crate) const fn is_assigned_or_deleted(self) -> bool {
+        self.is_assigned() || matches!(self, Self::DeleteTarget)
+    }
 
-    /// The parent only reads, calls or assigns a property of this: `x.a`, `x[a]`, `const { a } = x`, not `delete x.a`.
-    pub(crate) is_property_access_target: bool,
+    /// Both pass `this`.
+    #[inline]
+    pub(crate) const fn is_callee(self) -> bool {
+        matches!(self, Self::CallTarget | Self::TemplateTag)
+    }
 
-    pub(crate) is_object_keys_argument: bool,
+    /// The parent only reads, calls or assigns a property of this.
+    #[inline]
+    pub(crate) const fn is_object(self) -> bool {
+        matches!(
+            self,
+            Self::Object | Self::ObjectOfCallTarget | Self::DestructuredInitializer
+        )
+    }
+
+    #[inline]
+    pub(crate) const fn is_initializer(self) -> bool {
+        matches!(self, Self::Initializer | Self::DestructuredInitializer)
+    }
+
+    /// The call that `--drop` removes if this is one of its names.
+    #[inline]
+    pub(crate) const fn leads_to_call(self) -> bool {
+        matches!(self, Self::CallTarget | Self::ObjectOfCallTarget)
+    }
+
+    /// The use of "x" when this is the use of "[x]" or "{ a: x }".
+    #[inline]
+    pub(crate) const fn of_item(self) -> Self {
+        if self.is_assigned() {
+            self
+        } else {
+            Self::Value
+        }
+    }
+}
+
+impl From<js_ast::AssignTarget> for UsedAs {
+    #[inline]
+    fn from(target: js_ast::AssignTarget) -> Self {
+        match target {
+            js_ast::AssignTarget::None => Self::Value,
+            js_ast::AssignTarget::Replace => Self::AssignTarget,
+            js_ast::AssignTarget::Update => Self::UpdateTarget,
+        }
+    }
 }
 
 /// This function exists to tie all of these checks together in one place
@@ -1126,7 +1081,7 @@ pub enum InvalidLocTag {
 
 impl InvalidLoc {
     #[cold]
-    pub(crate) fn add_error(self, log: &mut bun_ast::Log, source: &bun_ast::Source) {
+    pub(crate) fn add_error(self, log: &bun_ast::Log, source: &bun_ast::Source) {
         let text: &'static [u8] = match self.kind {
             InvalidLocTag::Spread => b"Unexpected trailing comma after rest element",
             InvalidLocTag::Parentheses => b"Unexpected parentheses in binding pattern",
@@ -1187,38 +1142,6 @@ bun_collections::object_pool!(pub StringVoidMapPool: StringVoidMap, threadsafe, 
 pub(crate) type StringBoolMap = StringHashMap<bool>;
 pub(crate) type RefMap = HashMap<Ref, ()>;
 pub(crate) type RefRefMap = HashMap<Ref, Ref>;
-
-// `scope` is `*mut` (not `&'arena`) because the visit pass writes
-// through it (push_scope_for_visit_pass assigns it to `current_scope: *mut`)
-// and the parse pass needs Copy for the BumpVec<Option<ScopeOrder>> to be
-// indexable + truncatable. The Scope itself is arena-owned for `'arena`.
-#[derive(Clone, Copy)]
-pub struct ScopeOrder<'arena> {
-    pub(crate) loc: bun_ast::Loc,
-    pub(crate) scope: *mut Scope,
-    _phantom: core::marker::PhantomData<&'arena Scope>,
-}
-impl<'arena> ScopeOrder<'arena> {
-    #[inline]
-    pub(crate) fn new(loc: bun_ast::Loc, scope: *mut Scope) -> Self {
-        Self {
-            loc,
-            scope,
-            _phantom: core::marker::PhantomData,
-        }
-    }
-    /// Arena-backed handle to the scope. `StoreRef` has safe `Deref`/`DerefMut`,
-    /// so callers read `order.scope_ref().kind` instead of open-coding
-    /// `unsafe { &*order.scope }` at every visit-pass check.
-    #[inline]
-    pub(crate) fn scope_ref(&self) -> js_ast::StoreRef<Scope> {
-        // `scope` is always set from a live arena allocation in
-        // `push_scope_for_parse_pass`; never null in practice.
-        js_ast::StoreRef::from(
-            core::ptr::NonNull::new(self.scope).expect("ScopeOrder.scope non-null"),
-        )
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 pub struct ParenExprOpts {
@@ -1354,17 +1277,41 @@ pub(crate) struct ImportClause<'a> {
     pub(crate) had_type_only_imports: bool,
 }
 
+/// Where a list of type arguments is, which decides how its `>` is read.
+#[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(crate) enum TypeArgumentsIn {
+    Type,
+    JsxElement,
+    /// TypeScript's `parseTypeArgumentsInExpression`.
+    Expression,
+}
+
+/// What a property belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// An object literal.
+    Object,
+    Class {
+        side: ClassSide,
+        is_ts_abstract: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassSide {
+    Instance,
+    Static,
+}
+
 pub struct PropertyOpts {
     pub(crate) declare_range: bun_ast::Range,
     pub(crate) is_async: bool,
     pub(crate) is_generator: bool,
+    pub(crate) placement: Placement,
 
     // Class-related options
-    pub(crate) is_static: bool,
-    pub(crate) is_class: bool,
     pub(crate) class_has_extends: bool,
     pub(crate) allow_ts_decorators: bool,
-    pub(crate) is_ts_abstract: bool,
     pub(crate) ts_decorators: js_ast::StoreSlice<Expr>,
     pub(crate) has_argument_decorators: bool,
     pub(crate) has_class_decorators: bool,
@@ -1376,15 +1323,31 @@ impl Default for PropertyOpts {
             declare_range: bun_ast::Range::NONE,
             is_async: false,
             is_generator: false,
-            is_static: false,
-            is_class: false,
+            placement: Placement::Object,
             class_has_extends: false,
             allow_ts_decorators: false,
-            is_ts_abstract: false,
             ts_decorators: js_ast::StoreSlice::EMPTY,
             has_argument_decorators: false,
             has_class_decorators: false,
         }
+    }
+}
+
+impl PropertyOpts {
+    #[inline]
+    pub(crate) fn is_class(&self) -> bool {
+        self.placement != Placement::Object
+    }
+
+    #[inline]
+    pub(crate) fn is_static(&self) -> bool {
+        matches!(
+            self.placement,
+            Placement::Class {
+                side: ClassSide::Static,
+                ..
+            }
+        )
     }
 }
 
@@ -1430,10 +1393,9 @@ impl<'a> ScanPassResult<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct FindLabelSymbolResult {
+pub struct FoundLabel {
     pub(crate) r#ref: Ref,
     pub(crate) is_loop: bool,
-    pub(crate) found: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1500,15 +1462,24 @@ impl StatementScope {
     }
 }
 
+/// What comes before a statement.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Export {
+    #[default]
+    None,
+    /// `export`
+    Named,
+    /// `export default`
+    Default,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct ParseStatementOptions<'a> {
     pub(crate) ts_decorators: Option<DeferredTsDecorators<'a>>,
     pub(crate) lexical_decl: LexicalDecl,
     pub(crate) scope: StatementScope,
-    pub(crate) is_export: bool,
+    pub(crate) export: Export,
     pub(crate) is_using_statement: bool,
-    /// For "export default" pseudo-statements,
-    pub(crate) is_name_optional: bool,
     pub(crate) is_typescript_declare: bool,
     pub(crate) is_for_loop_init: bool,
     /// The statement list is a module, function or namespace body, so it can start with a
@@ -1524,6 +1495,17 @@ impl<'a> ParseStatementOptions<'a> {
             return false;
         };
         !decs.values.is_empty()
+    }
+
+    /// The statement exports the names it declares.
+    #[inline]
+    pub(crate) fn is_export(&self) -> bool {
+        self.export == Export::Named
+    }
+
+    #[inline]
+    pub(crate) fn is_name_optional(&self) -> bool {
+        self.export == Export::Default
     }
 
     #[inline]
@@ -1705,7 +1687,7 @@ pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
     define: &'bump mut Define,
     opts: ParserOptions<'bump>,
-    log_to_copy_into: &mut bun_ast::Log,
+    log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
@@ -1726,32 +1708,24 @@ pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
     define: &'bump Define,
     opts: ParserOptions<'bump>,
-    log_to_copy_into: &mut bun_ast::Log,
+    log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
     symbols: js_ast::symbol::List<'bump>,
 ) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
-    let mut temp_log = bun_ast::Log::init();
-    // parser.log and lexer.log both store `NonNull<Log>`; copy the lexer's
-    // pointer so they share one provenance chain. See `Parser::init` for the
-    // same pattern.
-    let lexer = js_lexer::Lexer::init_without_reading(&mut temp_log, source, bump);
-    let log_ptr = lexer.log;
+    let temp_log = bun_ast::Log::init();
+    let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
-    let parser = Parser {
-        options: opts,
-        bump,
-        lexer,
-        define,
-        source,
-        log: log_ptr,
-        orig_error_count: 0,
-    };
-    let result = match parser.into_lazy_export_ast(expr, runtime_api_call, symbols) {
+    let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
+        expr,
+        runtime_api_call,
+        symbols,
+    );
+    let result = match result {
         Ok(r) => r,
         Err(err) => {
-            if temp_log.errors == 0 {
+            if temp_log.errors.get() == 0 {
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
             }
             temp_log.append_to(log_to_copy_into);
@@ -1765,8 +1739,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
             ast.has_lazy_export = true;
             Ok(Some(*ast))
         }
-        // `into_lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("into_lazy_export_ast returns Result::Ast"),
+        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
+        _ => unreachable!("lazy_export_ast returns Result::Ast"),
     }
 }
 
@@ -1905,7 +1879,7 @@ impl ReactRefresh<'_> {
     /// stack frame (set/restored around each visit), disjoint from the parser
     /// struct. Centralises the one `unsafe` so call sites in `p.rs` /
     /// `visit/mod.rs` stay safe; callers must not hold two results live at
-    /// once (same uniqueness contract as `P::log()`).
+    /// once.
     #[inline]
     pub(crate) fn hook_ctx_mut<'s>(&self) -> Option<&'s mut Option<HookContext>> {
         // SAFETY: `hook_ctx_storage` is `Some` only while a `visit_*` frame

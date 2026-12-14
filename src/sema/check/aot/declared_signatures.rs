@@ -2,6 +2,7 @@ use super::answers::QueryLimit;
 use super::queries::Queries;
 use crate::atom::known;
 use crate::bind::{PatParent, SymFlags};
+use crate::check::services::SignatureKind;
 use crate::hir::{FnId, PatId, ResolutionMode};
 use crate::program::{FileId, Sym};
 use crate::types::{PropFlags, SigId, TypeId};
@@ -31,7 +32,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         for &signature in signatures {
             let signature = self.c.erased_sig(signature);
             let parameters = self.c.sig_params(signature);
-            let Some(parameter) = parameters.get(index).filter(|it| !it.rest) else {
+            let Some(parameter) = parameters.get(index).filter(|it| !it.is_rest()) else {
                 return TypeId::ANY;
             };
             if self.c.has_type_variables(parameter.ty) {
@@ -115,11 +116,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.c.is_any(written) || self.c.is_any(declared) {
             return;
         }
-        for is_construct in [false, true] {
-            let &[written] = &self.c.signatures(written, is_construct)[..] else {
+        for kind in [SignatureKind::Call, SignatureKind::Construct] {
+            let &[written] = &self.c.signatures(written, kind)[..] else {
                 continue;
             };
-            let declared = self.c.signatures(declared, is_construct);
+            let declared = self.c.signatures(declared, kind);
             if declared.is_empty() {
                 continue;
             }
@@ -129,7 +130,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 let entry = signatures.entry(function);
                 entry.or_insert_with(|| SmallVec::from_slice(&declared));
             }
-            if is_construct {
+            if kind == SignatureKind::Construct {
                 let written = self.c.sig_return(written);
                 let declared = self.c.sig_return(declared[0]);
                 self.pair_types(written, declared, depth + 1, signatures);

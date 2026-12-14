@@ -2,6 +2,8 @@ use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
 use bun_parsers::json_parser;
+use bun_paths::portable::{self, from_portable_rooted};
+use bun_sys::converted_spelling;
 use enumset::{EnumSet, EnumSetType};
 
 // D042: `options::jsx::{Pragma, Runtime, ImportSource, RUNTIME_MAP, ...}` is
@@ -40,17 +42,17 @@ impl JsonCache {
     #[inline]
     fn parse(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         func: fn(
             &bun_ast::Source,
-            &mut bun_ast::Log,
+            &bun_ast::Log,
             &bun_alloc::Arena,
         ) -> Result<bun_ast::Expr, bun_parsers::Error>,
     ) -> Result<Option<bun_ast::Expr>, crate::Error> {
-        let mut temp_log = bun_ast::Log::init();
+        let temp_log = bun_ast::Log::init();
         let bump = self.bump.get_or_insert_with(bun_alloc::Arena::new);
-        let result = func(source, &mut temp_log, bump).ok();
+        let result = func(source, &temp_log, bump).ok();
         temp_log.append_to(log);
         Ok(result)
     }
@@ -58,15 +60,15 @@ impl JsonCache {
     #[inline]
     fn parse_rows(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         func: fn(
             &bun_ast::Source,
-            &mut bun_ast::Log,
+            &bun_ast::Log,
         ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
     ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
-        let mut temp_log = bun_ast::Log::init();
-        let result = func(source, &mut temp_log).ok();
+        let temp_log = bun_ast::Log::init();
+        let result = func(source, &temp_log).ok();
         temp_log.append_to(log);
         Ok(result)
     }
@@ -75,7 +77,7 @@ impl JsonCache {
     #[inline]
     pub(crate) fn parse_tsconfig(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
     ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)
@@ -85,7 +87,7 @@ impl JsonCache {
     #[inline]
     pub(crate) fn parse_package_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
     ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
@@ -96,7 +98,7 @@ impl JsonCache {
     #[inline]
     pub fn parse_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         mode: JsonMode,
     ) -> Result<Option<bun_ast::Expr>, crate::Error> {
@@ -359,7 +361,7 @@ impl TSConfigJSON {
 
     #[inline(never)]
     pub fn parse(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
     ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
@@ -413,7 +415,7 @@ impl TSConfigJSON {
         if let Some(extends_value) = extends_value {
             if !source.path.is_node_module() {
                 if let Some(str) = extends_value.as_str() {
-                    result.extends = Box::from(str);
+                    result.extends = converted_spelling(str, from_portable_rooted).into();
                 }
             }
         }
@@ -476,6 +478,7 @@ impl TSConfigJSON {
             // Parse "baseUrl"
             if let Some(base_url_prop) = base_url_v {
                 if let Some(base_url) = base_url_prop.as_str() {
+                    let base_url = converted_spelling(base_url, from_portable_rooted);
                     result.base_url =
                         match Self::str_replacing_templates(Box::from(base_url), source) {
                             Ok(v) => v,
@@ -549,7 +552,8 @@ impl TSConfigJSON {
             // Parse "jsxImportSource"
             if let Some(jsx_prop) = jsx_import_source_v {
                 if let Some(str) = jsx_prop.as_str() {
-                    result.jsx.package_name = str.to_vec().into();
+                    result.jsx.package_name =
+                        portable::from_portable_specifier(str).into_owned().into();
                     result.jsx.set_import_source();
                     result.jsx_flags.insert(JsxField::ImportSource);
                 }
@@ -667,6 +671,8 @@ impl TSConfigJSON {
                                         });
                                         if let Some(str_) = item.as_str() {
                                             let item_loc = this_item_loc;
+                                            let str_ =
+                                                converted_spelling(str_, from_portable_rooted);
                                             let str = match Self::str_replacing_templates(
                                                 Box::from(str_),
                                                 source,
@@ -723,7 +729,7 @@ impl TSConfigJSON {
 
     pub(crate) fn is_valid_tsconfig_path_pattern(
         text: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
@@ -753,7 +759,7 @@ impl TSConfigJSON {
     /// a warning, unless `text` is empty) when `text` is not a dotted chain
     /// of identifiers.
     pub(crate) fn parse_member_expression_for_jsx(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
         text: &[u8],
@@ -788,7 +794,7 @@ impl TSConfigJSON {
 
     pub(crate) fn is_valid_tsconfig_path_no_base_url_pattern(
         text: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
@@ -817,12 +823,12 @@ impl TSConfigJSON {
         }
 
         // Relative "./" or "../" or ".\\" or "..\\"
-        if c0 == b'.' && (bun_paths::is_sep_any(c1) || (c1 == b'.' && bun_paths::is_sep_any(c2))) {
+        if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
             return true;
         }
 
         // Absolute DOS "c:/" or "c:\\"
-        if c1 == b':' && bun_paths::is_sep_any(c2) {
+        if c1 == b':' && portable::is_sep(c2) {
             match c0 {
                 b'a'..=b'z' | b'A'..=b'Z' => {
                     return true;
@@ -832,7 +838,7 @@ impl TSConfigJSON {
         }
 
         // Absolute unix "/"
-        if bun_paths::is_sep_any(c0) {
+        if portable::is_sep(c0) {
             return true;
         }
 

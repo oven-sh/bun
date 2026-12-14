@@ -2,7 +2,7 @@ use super::{AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, has_live
 use crate::atom::Interner;
 use crate::bind::{BindOptions, Bound, bind_below_defines};
 use crate::fold::{FoldError, FoldInputs, FoldResult, fold_file};
-use crate::hir::{File, FileKind};
+use crate::hir::{File, FileKind, Strictness};
 use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites};
 use crate::module_format::{
     EsmSyntax, FormatDecision, ModuleFormat, decide_module_format, file_esm_syntax,
@@ -39,9 +39,9 @@ pub(super) fn run<'s>(
     }
     let (mut folded, mut scan) = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
     let decision = decide_format(hir, &bound, &folded, &scan);
-    let is_module = decision.formats.get(file.declared_module_type) == ModuleFormat::Esm;
+    let format = decision.formats.get(file.declared_module_type);
     let has_sloppy_functions = hir.makes_sloppy_functions();
-    if is_module && !hir.is_strict_by_syntax {
+    if format == ModuleFormat::Esm && hir.strictness != Strictness::BySyntax {
         hir.set_strict();
         if has_sloppy_functions || bound.runtime.depends_on_sloppy_mode() {
             drop(bound);
@@ -54,9 +54,7 @@ pub(super) fn run<'s>(
             (folded, scan) = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
         }
     }
-    bound
-        .runtime
-        .set_module_goal(is_module, has_sloppy_functions);
+    bound.runtime.set_module_goal(format, has_sloppy_functions);
     let analysis = create_analysis(hir, &folded, &scan, &decision, file, arena);
     (bound, analysis)
 }
@@ -159,6 +157,7 @@ fn create_analysis<'s>(
         folders_entered: scan.folders_entered,
         reads_below_working_folder: scan.reads_below_working_folder,
         named_paths: scan.named_paths,
+        kept_paths: scan.kept_paths,
         paths_created: scan.paths_created,
         web_assembly_names: scan.web_assembly_names,
         reading_functions: scan.reading_functions,

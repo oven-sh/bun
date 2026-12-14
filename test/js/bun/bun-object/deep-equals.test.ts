@@ -88,6 +88,37 @@ describe.each([true, false])("Bun.deepEquals(a, b, strict: %p)", strict => {
     expect(cryptoKey(1)).not[matcher](cryptoKey(2));
   });
 
+  it.each([
+    ["a=1&a=2", "a=1&a=2", true],
+    ["a=1&b=2&a=3", "b=2&a=1&a=3", true],
+    ["a=1&a=2", "a=2&a=1", false],
+    ["a=1&a=1", "a=1&a=2", false],
+    ["a=1&a=1", "a=1&b=1", false],
+  ])("URLSearchParams with a repeated name: %s and %s", (a, b, expected) => {
+    expect(deepEquals(new URLSearchParams(a), new URLSearchParams(b))).toBe(expected);
+    expect(deepEquals(new URLSearchParams(b), new URLSearchParams(a))).toBe(expected);
+  });
+
+  it.each([3, 32, 33, 200])("%d URLSearchParams in another order", length => {
+    const pairs = Array.from({ length }, (_, i) => [`name-${i}`, `${i}`]);
+    const isSame = (a: string[][], b: string[][]) => deepEquals(new URLSearchParams(a), new URLSearchParams(b));
+    const reversed = pairs.toReversed();
+    expect(isSame(pairs, reversed)).toBe(true);
+    expect(isSame(pairs, reversed.with(0, [reversed[0][0], "x"]))).toBe(false);
+    expect(isSame(pairs, reversed.with(-1, ["x", "0"]))).toBe(false);
+    expect(isSame([["x", "1"], ...pairs, ["x", "2"]], [...reversed, ["x", "1"], ["x", "2"]])).toBe(true);
+    expect(isSame([["x", "1"], ...pairs, ["x", "2"]], [...reversed, ["x", "2"], ["x", "1"]])).toBe(false);
+  });
+
+  it("Headers with several Set-Cookie fields", () => {
+    const cookies = (...values: string[]) =>
+      new Headers(values.map(value => ["set-cookie", value] as [string, string]));
+    expect(deepEquals(cookies("a=1", "b=2"), cookies("a=1", "b=2"))).toBe(true);
+    expect(deepEquals(cookies("a=1", "b=2"), cookies("a=1", "b=3"))).toBe(false);
+    expect(deepEquals(cookies("a=1", "b=2"), cookies("b=2", "a=1"))).toBe(false);
+    expect(deepEquals(cookies("a, b", "c"), cookies("a", "b, c"))).toBe(false);
+  });
+
   describe("global object", () => {
     let contexts: [vm.Context, vm.Context];
 
@@ -173,6 +204,103 @@ describe("the global of a node:vm context compares by its properties", () => {
       }).toEqual({ loose: [false, false], strict: [false, false], nodeStrict: [false, false] });
     }
     expect(Bun.deepEquals(globalThis, globalThis, true)).toBe(true);
+  });
+});
+
+describe("objects that list different names", () => {
+  const withGetter = (object: object) =>
+    Object.defineProperty(object, "g", { get: () => 1, enumerable: true, configurable: true });
+  const manyNames = (count: number) => {
+    const object: Record<string, unknown> = { owner: "Ida" };
+    for (let i = 0; i < count; i++) object["w" + i] = 5;
+    return object;
+  };
+
+  it.each([
+    ["getters", () => [withGetter({ a: undefined }), withGetter({ b: 5 })]],
+    ["indices", () => [{ 0: undefined }, { 1: 5 }]],
+    ["proxies", () => [new Proxy({ a: undefined }, {}), new Proxy({ b: 5 }, {})]],
+    ["an inherited name", () => [withGetter({ a: undefined }), withGetter(Object.create({ b: 5 }))]],
+    [
+      "errors",
+      () => [
+        Object.assign(new Error("same"), { a: undefined }),
+        Object.assign(new Error("same"), { b: 5, a: undefined }),
+      ],
+    ],
+    // At these sizes deleting and then adding a name makes an uncacheable dictionary.
+    ...[126, 127, 128, 129].map(count => [
+      `one of ${count} names deleted`,
+      () => {
+        const all = manyNames(count);
+        const fewer = manyNames(count);
+        delete fewer.w0;
+        fewer.spare = undefined;
+        return [fewer, all];
+      },
+    ]),
+  ] as [string, () => [object, object]][])("%s: unequal either way", (_, make) => {
+    const [a, b] = make();
+    expect([Bun.deepEquals(a, b), Bun.deepEquals(b, a)]).toEqual([false, false]);
+    expect(a).not.toEqual(b);
+    expect(b).not.toEqual(a);
+  });
+
+  it("strict: a hidden property does not stand in for a listed one", () => {
+    const a = withGetter({ a: 1 });
+    const b = withGetter(Object.defineProperty({ b: 5 }, "a", { value: 1 }));
+    expect([Bun.deepEquals(a, b, true), Bun.deepEquals(b, a, true)]).toEqual([false, false]);
+  });
+
+  const symbol = Symbol("listed");
+  const hide = (object: object, key: PropertyKey) => Object.defineProperty(object, key, { value: 1 });
+  it.each([
+    [
+      "a getter",
+      () => [
+        withGetter({ second: 2 }),
+        Object.defineProperty({ second: 2, extra: undefined }, "g", { get: () => 1, configurable: true }),
+      ],
+    ],
+    ["a value", () => [withGetter({ a: 1 }), withGetter(hide({ extra: undefined }, "a"))]],
+    [
+      "a property of an error",
+      () => [
+        Object.assign(new Error("same"), { a: 1 }),
+        hide(Object.assign(new Error("same"), { extra: undefined }), "a"),
+      ],
+    ],
+    [
+      "a symbol of an array",
+      () => [Object.assign([], { [symbol]: 1 }), hide(Object.assign([], { [Symbol()]: 2 }), symbol)],
+    ],
+  ] as [string, () => [object, object]][])(
+    "strict: %s that is hidden does not stand in for a listed one beside an undefined name",
+    (_, make) => {
+      const [a, b] = make();
+      expect([Bun.deepEquals(a, b, true), Bun.deepEquals(b, a, true)]).toEqual([false, false]);
+      expect(a).not.toStrictEqual(b);
+      expect(b).not.toStrictEqual(a);
+      expect([isDeepStrictEqual(a, b), isDeepStrictEqual(b, a)]).toEqual([false, false]);
+    },
+  );
+
+  it("names in another order, and extra undefined ones, are still equal", () => {
+    const a = withGetter({ a: 1, b: 2, x: undefined });
+    const b = withGetter({ y: undefined, b: 2, a: 1 });
+    expect([Bun.deepEquals(a, b), Bun.deepEquals(b, a)]).toEqual([true, true]);
+    expect([
+      Bun.deepEquals(withGetter({ a: 1, b: 2 }), withGetter({ b: 2, a: 1 }), true),
+      Bun.deepEquals({ 0: 1, a: undefined }, { b: undefined, 0: 1 }),
+    ]).toEqual([true, true]);
+  });
+
+  it("errors that list names in another order, or undefined ones, are still equal", () => {
+    const make = (fields: object) => Object.assign(new Error("same"), fields);
+    expect([
+      Bun.deepEquals(make({ a: 1, b: 2 }), make({ b: 2, a: 1 }), true),
+      Bun.deepEquals(make({ a: 1, x: undefined }), make({ y: undefined, a: 1 })),
+    ]).toEqual([true, true]);
   });
 });
 
@@ -680,4 +808,24 @@ describe.skipIf(!isASAN)("object mutated from a getter during comparison", () =>
     expect(stderr).not.toContain("ERROR: AddressSanitizer");
     expect(exitCode).toBe(0);
   });
+});
+
+test("an object that lost many keys is compared as any other object", () => {
+  const lostKeys = () => {
+    const object: Record<string, unknown> = {};
+    for (let i = 0; i < 100; i++) object["k" + i] = i;
+    for (let i = 0; i < 100; i++) delete object["k" + i];
+    return object;
+  };
+  const inherits = Object.assign(Object.create({ a: 1 }), { u: undefined });
+  for (const x of [{} as Record<string, unknown>, lostKeys()]) {
+    x.u = undefined;
+    for (const strict of [false, true]) {
+      expect(Bun.deepEquals(x, inherits, strict)).toBe(true);
+      expect(Bun.deepEquals(inherits, x, strict)).toBe(true);
+      expect(Bun.deepEquals(x, {}, strict)).toBe(!strict);
+      expect(Bun.deepEquals(x, { u: 1 }, strict)).toBe(false);
+      expect(Bun.deepEquals(x, { u: undefined, v: 1 }, strict)).toBe(false);
+    }
+  }
 });

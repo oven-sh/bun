@@ -1,6 +1,7 @@
 use crate::lockfile::package::PackageColumns as _;
 use bun_collections::HashMap;
 use bun_core::Output;
+use bun_install_types::resolver_hooks::Requirement;
 
 use crate::DependencyID;
 use crate::NetworkTask;
@@ -14,6 +15,7 @@ use super::PackageManager;
 use super::enqueue;
 use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
+use crate::package_manifest_map::Freshness;
 use crate::resolution::Tag as ResolutionTag;
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
@@ -41,11 +43,10 @@ impl From<StartManifestTaskError> for crate::Error {
     }
 }
 
-/// `is_required`: a failed fetch is logged as an error rather than a warning.
 fn start_manifest_task(
     manager: &mut PackageManager,
     pkg_name: &[u8],
-    is_required: bool,
+    requirement: Requirement,
     needs_extended_manifest: bool,
 ) -> Result<(), StartManifestTaskError> {
     // best-effort metadata backfill: nothing to do without the network
@@ -53,41 +54,24 @@ fn start_manifest_task(
         return Ok(());
     }
     let task_id = Task::Id::for_manifest(pkg_name);
-    if manager.has_created_network_task(task_id, is_required) {
+    if manager.has_created_network_task(task_id, requirement) {
         return Ok(());
     }
     if manager.options.log_level.show_progress() {
         manager.start_progress_bar_if_none();
     }
 
-    // reshaped for borrowck — `get_network_task()`
-    // borrows `&mut manager.preallocated_network_tasks`, so compute everything
-    // that needs `&manager` *before* taking that borrow, then populate the pool
-    // slot through a raw pointer (matches `runTasks::generate_network_task_for_tarball`).
-    let scope = bun_ptr::BackRef::new(manager.scope_for_package_name(pkg_name));
-
-    // Take the pool slot as a raw pointer so borrowck releases `manager` for the
-    // `enqueue_network_task` tail.
-    let net_ptr: *mut NetworkTask = run_tasks::get_network_task(manager);
-    // `write_init` is a full struct overwrite that resets every other field to
-    // its struct default. The slot may be uninitialized (heap fallback) or
-    // stale (reused hive slot).
-    // SAFETY: `net_ptr` is the unique handle to a freshly-vended pool slot; no
-    // other alias exists until we hand it to `enqueue_network_task`.
-    unsafe { NetworkTask::write_init(net_ptr, task_id, bun_ptr::ParentRef::new(manager)) };
-    // SAFETY: `write_init` populated every field.
-    let task = unsafe { &mut *net_ptr };
-    // `scope` points into `manager.options` which is not mutated by
-    // `for_manifest` (it only writes the pool slot and `manager.log`).
+    let mut task = NetworkTask::create(manager, task_id);
     task.for_manifest(
+        manager,
         pkg_name,
-        scope.get(),
+        manager.scope_for_package_name(pkg_name),
         None,
-        !is_required,
+        requirement,
         needs_extended_manifest,
     )?;
 
-    enqueue::enqueue_network_task(manager, net_ptr);
+    enqueue::enqueue_network_task(manager, task);
     Ok(())
 }
 
@@ -174,20 +158,19 @@ pub fn populate_manifest_cache(
                 // holds only `&mut manifests`.
                 let scope =
                     bun_ptr::BackRef::new(mgr_ref.options.scope_for_package_name(pkg_name_slice));
-                let mut expired = false;
                 // SAFETY: `manifests` is disjoint from `options`/`lockfile`;
                 // `manager_ptr` is the SRW root.
                 let cached = unsafe { &mut (*manager_ptr).manifests }.by_name_allow_expired(
                     cache_ctx,
                     scope.get(),
                     pkg_name_slice,
-                    Some(&mut expired),
                     needs_extended_manifest,
                 );
                 // A published version's metadata never changes, so an expired manifest is still
                 // good enough if it lists the resolved version.
-                let has_version = cached.is_some_and(|manifest| {
-                    !expired || manifest.find_by_version(res.npm().version).is_some()
+                let has_version = cached.is_some_and(|(manifest, freshness)| {
+                    freshness == Freshness::Fresh
+                        || manifest.find_by_version(res.npm().version).is_some()
                 });
                 if !has_version {
                     start_manifest_task(
@@ -198,7 +181,7 @@ pub fn populate_manifest_cache(
                         // slice (`pkg_name_slice`) stays valid.
                         unsafe { &mut *manager_ptr },
                         pkg_name_slice,
-                        false,
+                        Requirement::Optional,
                         needs_extended_manifest,
                     )?;
                 }
@@ -252,7 +235,7 @@ pub fn populate_manifest_cache(
                             // `package_name` stays valid.
                             unsafe { &mut *manager_ptr },
                             package_name,
-                            dep.behavior.is_required(),
+                            dep.behavior.requirement(),
                             needs_extended_manifest,
                         )?;
 
@@ -285,7 +268,7 @@ pub fn populate_manifest_cache(
                         // SAFETY: SRW root; `start_manifest_task` never mutates `lockfile`, so `package_name` stays valid.
                         unsafe { &mut *manager_ptr },
                         package_name,
-                        false,
+                        Requirement::Optional,
                         needs_extended_manifest,
                     )?;
                     // SAFETY: SRW root; network-queue flush does not mutate `lockfile`.
@@ -328,7 +311,7 @@ pub fn populate_manifest_cache(
 
 /// Prints the fetch failures a [`Packages::Ids`] pass logged; true when one of them is a required dependency's.
 pub fn print_fetch_failures(manager: &PackageManager) -> crate::Result<bool> {
-    let log = manager.log_mut();
+    let log = manager.log;
     let failed_required = log.has_errors();
     if !log.msgs.is_empty() {
         Output::flush();

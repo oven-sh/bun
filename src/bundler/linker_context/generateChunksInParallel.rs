@@ -1,4 +1,5 @@
 use crate::mal_prelude::*;
+use bun_sort::{SharedSort, SortByNumber};
 use std::borrow::Cow;
 use std::io::Write as _;
 
@@ -25,10 +26,12 @@ use crate::linker_context::generate_compile_result_for_css_chunk::{
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
+use crate::linker_context::post_process_js_chunk::exports_of_bundle;
 use crate::linker_context::static_route_visitor::StaticRouteVisitor;
 use crate::linker_context::write_output_files_to_disk::write_output_files_to_disk;
 use crate::linker_context_mod::GenerateChunkCtx;
 
+use crate::bytecode_order::Goal;
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
 // `Chunk.final_rel_path` is an owned `Box<[u8]>`; assignments
@@ -39,7 +42,7 @@ use crate::linker_context_mod::debug;
 // `Vec<OutputFile>` and the IS_DEV_SERVER path returns an empty Vec.
 pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
     c: &mut LinkerContext<'_, 'a>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     chunks: &mut [Chunk<'a>],
 ) -> crate::Result<Vec<options::OutputFile>> {
     let _trace = bun_core::perf::trace("Bundler.generateChunksInParallel");
@@ -289,7 +292,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                 .template
                 .print(&mut rel_path, !c.options.compile_mode.is_executable())
                 .expect("write to Vec<u8>");
-            path::resolve_path::platform_to_posix_in_place::<u8>(&mut rel_path);
+            path::to_portable_in_place::<u8>(&mut rel_path);
 
             // A `./[dir]/…` template with `[dir] == "."` yields `././x.js`,
             // which importers of the chunk would copy verbatim.
@@ -648,6 +651,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                         // so the sourceMappingURL resolves relative to the HTML
                         // file rather than a JS file next to the .map. Point at
                         // the .map path relative to the HTML chunk's directory.
+                        let from_html_dir;
                         let [a, b]: [&[u8]; 2] = if !c.options.public_path.is_empty() {
                             cheap_prefix_normalizer(
                                 c.options.public_path,
@@ -661,11 +665,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                                     matches!(ch.content, crate::chunk::Content::Html)
                                         && ch.entry_point.entry_point_id() == entry_point_id
                                 })
-                                .map(|ch| {
-                                    path::resolve_path::dirname::<path::platform::Posix>(
-                                        &ch.final_rel_path,
-                                    )
-                                })
+                                .map(|ch| bun_paths::dirname_or_root(&ch.final_rel_path))
                                 .unwrap_or(b"");
                             if html_dir == b"." {
                                 html_dir = b"";
@@ -675,12 +675,10 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                                 if html_dir.is_empty() {
                                     &source_map_final_rel_path
                                 } else {
-                                    path::resolve_path::relative_platform::<
-                                        path::platform::Posix,
-                                        false,
-                                    >(
-                                        html_dir, &source_map_final_rel_path
-                                    )
+                                    from_html_dir =
+                                        path::Path::relative(html_dir, &source_map_final_rel_path)
+                                            .into_portable();
+                                    &from_html_dir
                                 },
                             )
                         };
@@ -1220,6 +1218,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         }
     }
 
+    if c.options.is_library {
+        let files = chunks.iter().zip(&mut output_files.output_files);
+        for (chunk, file) in
+            files.filter(|it| it.0.is_entry_point() && it.0.content.is_javascript())
+        {
+            file.exports = exports_of_bundle(c, chunk.entry_point.source_index());
+        }
+    }
+
     // Only `StandaloneModuleGraph::to_bytes` reads these.
     if is_compile {
         let (order, startup_count) = chunk_load_order(
@@ -1247,9 +1254,14 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             .and_then(|table| table.get())
             .expect("an order file is only loaded for --compile --bytecode");
         let encoder = crate::bundle_v2::dispatch::BytecodeLinkEncoderHandle::new(table, order);
-        linked_bytecode_chunks
-            .sort_by_key(|&(chunk_index, _, _)| output_files.output_files[chunk_index].load_order);
-        let is_esm = c.options.output_format == options::Format::Esm;
+        linked_bytecode_chunks.sort_by_number(|&(chunk_index, _, _)| {
+            output_files.output_files[chunk_index].load_order
+        });
+        let goal = if c.options.output_format == options::Format::Esm {
+            Goal::Module
+        } else {
+            Goal::Script
+        };
         // What `IntermediateOutput::code` wrote where a text imports a chunk.
         let mut chunk_paths: Vec<Vec<u8>> = chunks
             .iter()
@@ -1258,14 +1270,14 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                 cheap_prefix_normalizer(public_path, &chunk.final_rel_path).concat()
             })
             .collect();
-        chunk_paths.sort_unstable();
+        chunk_paths.shared_sort();
         let chunk_paths: Vec<&[u8]> = chunk_paths.iter().map(Vec::as_slice).collect();
         // Everything the link will hold is named in one go: the chunks, then the internal modules.
         let mut named: Vec<crate::bytecode_order::Named<'_>> = linked_bytecode_chunks
             .iter()
             .map(|&(chunk_index, _, _)| crate::bytecode_order::Named::Chunk {
                 text: output_files.output_files[chunk_index].value.as_slice(),
-                is_esm,
+                goal,
                 chunk_paths: &chunk_paths,
             })
             .collect();
@@ -1637,7 +1649,7 @@ fn wanted_internal_modules(
 /// builtins section of the executable the bundle is going into.
 fn append_internal_module_bytecode(
     c: &LinkerContext,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     output_files: &mut Vec<options::OutputFile>,
     external_strings: Option<core::ptr::NonNull<crate::bundle_v2::dispatch::EncoderStringTable>>,
     // With an order file the internal modules are more modules of the link's one payload, and their output files say

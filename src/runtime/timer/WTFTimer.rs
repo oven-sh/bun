@@ -5,11 +5,11 @@
 //! `()` placeholder, so this module resolves the timer heap through
 //! [`crate::jsc_hooks::runtime_state_ptr_of`] instead.
 
-use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_core::{Timespec, TimespecMockMode};
+use bun_ptr::AliasableBox;
 
 use crate::jsc::virtual_machine::VirtualMachine;
 use crate::webcore::script_execution_context::Identifier as ScriptExecutionContextIdentifier;
@@ -18,7 +18,7 @@ use super::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
 const NS_PER_S: i64 = bun_core::time::NS_PER_S as i64;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `WTF::RunLoop::TimerBase` from WebKit — opaque FFI handle.
     pub(crate) struct RunLoopTimer;
 }
@@ -63,15 +63,10 @@ impl WTFTimer {
     /// `this` was published by [`WTFTimer::update`] into
     /// `imminent_gc_timer` and remains live; `vm` owns this timer.
     pub(crate) unsafe fn run(this: *mut Self, vm: &VirtualMachine) {
-        // SAFETY: per fn contract — `this` is live.
-        let t = unsafe { bun_ptr::ThisPtr::new(this) };
+        // SAFETY: per fn contract — `this` is live until `fire`, which is handed a copy.
+        let t = unsafe { &*this };
         crate::jsc_hooks::timer_all_of(vm).wtf_disarm(&t.event_loop_timer);
-        t.run_without_removing();
-    }
-
-    #[inline]
-    fn run_without_removing(&self) {
-        RunLoopTimer::fire(self.run_loop_timer);
+        RunLoopTimer::fire(t.run_loop_timer);
     }
 
     #[bun_uws::uws_callback(export = "WTFTimer__isActive", no_catch)]
@@ -97,16 +92,11 @@ impl WTFTimer {
         f64::INFINITY
     }
 
-    /// # Safety
-    /// `this` must point at a live heap-allocated `WTFTimer`.
-    pub(crate) unsafe fn update(this: *mut Self, seconds: f64) {
-        let self_opaque = this.cast::<()>();
-        // SAFETY: per fn contract — `this` is live; `ThisPtr` vends only fresh
-        // short-lived `&Self` per Deref. Copy the `BackRef` out so the
-        // subsequent `&AtomicPtr` borrow is detached from `*this`.
-        let t = unsafe { bun_ptr::ThisPtr::new(this) };
-        let imminent_br = t.imminent;
-        let imminent = imminent_br.get();
+    #[bun_uws::uws_callback(export = "WTFTimer__update", no_catch)]
+    fn update(&self, seconds: f64, _repeat: bool) {
+        let this = ptr::from_ref(self);
+        let self_opaque = this.cast_mut().cast::<()>();
+        let imminent = self.imminent.get();
 
         // There's only one of these per VM, and each VM has its own imminent_gc_timer.
         // Only set imminent if it's not already set to avoid overwriting another timer.
@@ -142,40 +132,35 @@ impl WTFTimer {
             interval.nsec -= NS_PER_S;
         }
 
-        // SAFETY: `t.vm` owns this timer's heap; `wtf_arm` is safe from any thread.
+        // SAFETY: `self.vm` owns this timer's heap; `wtf_arm` is safe from any thread.
+        // `self` is pinned in the box that `WTFTimer__create` allocated.
         unsafe {
-            let state = crate::jsc_hooks::runtime_state_ptr_of(t.vm.as_ptr());
+            let state = crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr());
             (*state)
                 .timer
-                .wtf_arm(ptr::addr_of_mut!((*this).event_loop_timer), &interval);
+                .wtf_arm(&raw const (*this).event_loop_timer, &interval);
         }
     }
 
-    /// # Safety
-    /// `this` must point at a live heap-allocated `WTFTimer`.
-    pub(crate) unsafe fn cancel(this: *mut Self) {
-        // SAFETY: per fn contract — `this` outlives this scope. `ThisPtr` vends
-        // only fresh short-lived `&Self` per Deref.
-        let t = unsafe { bun_ptr::ThisPtr::new(this) };
-
-        if t.script_execution_context_id.valid() {
+    #[bun_uws::uws_callback(export = "WTFTimer__cancel", no_catch)]
+    fn cancel(&self) {
+        if self.script_execution_context_id.valid() {
             // Only clear imminent if this timer was the one that set it.
-            let self_opaque = this.cast::<()>();
+            let self_opaque = ptr::from_ref(self).cast_mut().cast::<()>();
             // `imminent` is a `BackRef` into the VM's event loop, which
             // outlives this timer.
-            let imminent_br = t.imminent;
-            let _ = imminent_br.compare_exchange(
+            let _ = self.imminent.compare_exchange(
                 self_opaque,
                 ptr::null_mut(),
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
 
-            // SAFETY: `t.vm` owns this timer's heap; `wtf_disarm` is safe from
+            // SAFETY: `self.vm` owns this timer's heap; `wtf_disarm` is safe from
             // any thread and is a no-op for a node that is no longer linked.
             unsafe {
-                let state = crate::jsc_hooks::runtime_state_ptr_of(t.vm.as_ptr());
-                (*state).timer.wtf_disarm(&t.event_loop_timer);
+                let state = crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr());
+                (*state).timer.wtf_disarm(&self.event_loop_timer);
             }
         }
     }
@@ -186,9 +171,8 @@ impl WTFTimer {
     /// `this` is the container of an `EventLoopTimer` just popped from
     /// `All.wtf_timers`.
     pub(crate) unsafe fn fire(this: *mut Self) {
-        // SAFETY: per fn contract — `this` is live; `ThisPtr` vends only fresh
-        // short-lived `&Self` per Deref.
-        let t = unsafe { bun_ptr::ThisPtr::new(this) };
+        // SAFETY: as in `run`.
+        let t = unsafe { &*this };
         // Only clear imminent if this timer was the one that set it.
         let self_opaque = this.cast::<()>();
         // `imminent` is a `BackRef` into the VM's event loop, which outlives
@@ -200,17 +184,7 @@ impl WTFTimer {
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
-        t.run_without_removing();
-    }
-
-    /// # Safety
-    /// `this` must be the unique owner of a `WTFTimer` produced by `WTFTimer__create`.
-    pub(crate) unsafe fn deinit(this: *mut Self) {
-        // SAFETY: per fn contract.
-        unsafe { Self::cancel(this) };
-        // SAFETY: `WTFTimer__create` handed its `Box` over via `heap::into_raw`,
-        // so `heap::take` is the paired reclaim.
-        drop(unsafe { bun_core::heap::take(this) });
+        RunLoopTimer::fire(t.run_loop_timer);
     }
 }
 
@@ -219,54 +193,26 @@ impl WTFTimer {
 /// `RunLoop::TimerBase` accepts.
 ///
 /// # Safety
-/// `run_loop_timer` must be a non-null, live `WTF::RunLoop::TimerBase` owned
-/// by the caller for the lifetime of the returned `WTFTimer`.
+/// `run_loop_timer` owns the result and passes it to [`WTFTimer__deinit`] before it is destroyed.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn WTFTimer__create(run_loop_timer: *mut RunLoopTimer) -> *mut c_void {
-    let Some(vm) = VirtualMachine::get_or_null() else {
-        return ptr::null_mut();
-    };
-
-    // SAFETY: `run_loop_timer` is non-null per caller contract.
-    let this = unsafe {
-        let el = vm.event_loop();
-        Box::new(WTFTimer {
-            vm: NonNull::from(vm),
-            imminent: bun_ptr::BackRef::new(&el.imminent_gc_timer),
-            event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WTFTimer),
-            run_loop_timer: NonNull::new_unchecked(run_loop_timer),
-            script_execution_context_id: ScriptExecutionContextIdentifier(
-                vm.initial_script_execution_context_identifier as u32,
-            ),
-        })
-    };
-
-    bun_core::heap::into_raw(this).cast::<c_void>()
+unsafe extern "C" fn WTFTimer__create(
+    run_loop_timer: NonNull<RunLoopTimer>,
+) -> Option<AliasableBox<WTFTimer>> {
+    let vm = VirtualMachine::get_or_null()?;
+    Some(AliasableBox::new(WTFTimer {
+        vm: NonNull::from(vm),
+        imminent: bun_ptr::BackRef::new(&vm.event_loop().imminent_gc_timer),
+        event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WTFTimer),
+        run_loop_timer,
+        script_execution_context_id: ScriptExecutionContextIdentifier(
+            vm.initial_script_execution_context_identifier as u32,
+        ),
+    }))
 }
 
-/// # Safety
-/// `this` must point at a live `WTFTimer` produced by [`WTFTimer__create`].
 #[unsafe(no_mangle)]
-unsafe extern "C" fn WTFTimer__update(this: *mut WTFTimer, seconds: f64, _repeat: bool) {
-    // SAFETY: per fn contract.
-    unsafe { WTFTimer::update(this, seconds) };
-}
-
-/// # Safety
-/// `this` must be the unique owner of a `WTFTimer` produced by
-/// [`WTFTimer__create`]; it is freed by this call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn WTFTimer__deinit(this: *mut WTFTimer) {
-    // SAFETY: per fn contract.
-    unsafe { WTFTimer::deinit(this) };
-}
-
-/// # Safety
-/// `this` must point at a live `WTFTimer` produced by [`WTFTimer__create`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn WTFTimer__cancel(this: *mut WTFTimer) {
-    // SAFETY: per fn contract.
-    unsafe { WTFTimer::cancel(this) };
+extern "C" fn WTFTimer__deinit(this: AliasableBox<WTFTimer>) {
+    this.cancel();
 }
 
 unsafe extern "C" {

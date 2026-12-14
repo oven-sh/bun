@@ -1,5 +1,6 @@
 //! Finishing a bundle: applying results to the graphs and sending hot updates.
 
+use super::incremental_graph::ServerGraph;
 use super::*;
 
 pub(crate) struct HotUpdateContext<'a> {
@@ -90,7 +91,7 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
             dev.serve_client_script(
                 deferred.route_bundle_index,
                 deferred.generation,
-                response,
+                response.get(),
                 method,
             );
         }
@@ -105,7 +106,7 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
         dev.publish(
             HmrTopic::TestingWatchSynchronization,
             &[MessageId::TestingWatchSynchronization.char(), 0],
-            Opcode::BINARY,
+            Opcode::Binary,
         );
     } else {
         dev.publish(
@@ -114,7 +115,7 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
                 MessageId::TestingWatchSynchronization.char(),
                 if had_sent_hmr_event { 4 } else { 3 },
             ],
-            Opcode::BINARY,
+            Opcode::Binary,
         );
     }
 
@@ -317,7 +318,7 @@ fn finalize_bundle_inner(
         } = compile_result
         {
             let source = &ctx.sources[index.get() as usize];
-            let mut log = Log::init();
+            let log = Log::init();
             match err {
                 bun_js_printer::Error::StackOverflow => log.add_error(
                     Some(source),
@@ -375,8 +376,11 @@ fn finalize_bundle_inner(
         };
         match targets[part_range.source_index.get() as usize].bake_graph() {
             bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content)?,
-            graph @ (bake::Graph::Server | bake::Graph::Ssr) => {
-                dev.receive_server_chunk(&mut ctx, index, content, graph == bake::Graph::Ssr)?
+            bake::Graph::Server => {
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc)?
+            }
+            bake::Graph::Ssr => {
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr)?
             }
         }
     }
@@ -391,7 +395,7 @@ fn finalize_bundle_inner(
         // Report a chunk that failed to print as its entry point's failure. The next
         // good build's `receive_client_chunk` clears it.
         let entry_source = &ctx.sources[index.get() as usize];
-        let mut log = Log::init();
+        let log = Log::init();
         for compile_result in chunk.compile_results_for_chunk.iter() {
             let (err, err_source_index) = match compile_result {
                 bundler::CompileResult::Css {
@@ -412,7 +416,7 @@ fn finalize_bundle_inner(
                 format_args!("Failed to generate CSS for this file ({})", err.name()),
             );
         }
-        if log.errors > 0 {
+        if log.has_errors() {
             let entry_key = entry_source.path.key_for_incremental_graph();
             dev.graphs.insert_failure::<{ Side::Client }>(
                 incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
@@ -552,8 +556,10 @@ fn finalize_bundle_inner(
         // Drops the previous text and transfers ownership of the chunk's
         // compile-result code, leaving an empty
         // boxed slice behind in the chunk — nothing reads it after this.
-        html.bundled_html_text = Some(std::mem::take(compile_result_code));
-        html.script_injection_offset = Some(route_bundle::ByteOffset::init(compile_result_offset));
+        html.bundled_html = Some(route_bundle::BundledHtml {
+            text: std::mem::take(compile_result_code),
+            script_injection_offset: route_bundle::ByteOffset::init(compile_result_offset),
+        });
 
         chunk
             .entry_point
@@ -1010,10 +1016,8 @@ fn finalize_bundle_inner(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        kind: crate::bake::dev_server::ChunkKind::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk,
                         script_id,
-                        console_log: dev.should_receive_console_log_from_browser(),
-                        ..Default::default()
                     },
                 )?;
             }
@@ -1021,7 +1025,7 @@ fn finalize_bundle_inner(
             w_int!(i32, 0);
         }
 
-        dev.publish(HmrTopic::HotUpdate, &hot_update_payload, Opcode::BINARY);
+        dev.publish(HmrTopic::HotUpdate, &hot_update_payload, Opcode::Binary);
         *had_sent_hmr_event = true;
     }
 
@@ -1097,12 +1101,12 @@ fn finalize_bundle_inner(
         // Intentionally creating a new scope here so we can limit the lifetime
         // of the `relative_path_buf`
         {
-            let mut buf = paths::path_buffer_pool::get();
+            let mut buf = paths::Path::new();
 
             // Compute a file name to display
             let file_name: Option<&[u8]> = if current_bundle!().had_reload_event {
                 if !bv2.graph.entry_points.is_empty() {
-                    Some(dev.relative_path(&mut *buf, {
+                    Some(dev.relative_path(&mut buf, {
                         use bun_bundler::Graph::InputFileColumns as _;
                         bv2.graph.input_files.items_source()
                             [bv2.graph.entry_points[0].get() as usize]
@@ -1123,7 +1127,7 @@ fn finalize_bundle_inner(
                     // / `dev.router` / `dev.graphs` reads below stay disjoint.
                     break 'brk match &dev.route_bundles[route_bundle_index.get() as usize].data {
                         route_bundle::Data::Html(html) => {
-                            Some(dev.relative_path(&mut *buf, &html.html_bundle.bundle.path))
+                            Some(dev.relative_path(&mut buf, &html.html_bundle.bundle.path))
                         }
                         route_bundle::Data::Framework(fw) => 'file_name: {
                             let route = dev.router.route_ptr(fw.route_index);
@@ -1135,7 +1139,7 @@ fn finalize_bundle_inner(
                                 from_opaque_file_id::<{ bake::Side::Server }>(opaque_id);
                             let abs_path = &dev.graphs.server.bundled_files.keys()
                                 [server_index.get() as usize];
-                            break 'file_name Some(dev.relative_path(&mut *buf, abs_path));
+                            break 'file_name Some(dev.relative_path(&mut buf, abs_path));
                         }
                     };
                 }
@@ -1195,11 +1199,13 @@ fn finalize_bundle_inner(
             Handler::ServerHandler(saved) => dev.on_framework_request_with_bundle(
                 req.route_bundle_index,
                 SavedRequestUnion::Saved(&saved),
-                saved.response,
+                saved.response.get(),
             )?,
-            Handler::BundledHtmlPage(ram) => {
-                dev.on_html_request_with_bundle(req.route_bundle_index, ram.response, ram.method)
-            }
+            Handler::BundledHtmlPage(ram) => dev.on_html_request_with_bundle(
+                req.route_bundle_index,
+                ram.response.get(),
+                ram.method,
+            ),
         }
     }
     Ok(())
@@ -1217,8 +1223,8 @@ impl DevServer {
         let arr = jsc::JSArray::create_empty(global, items.len())?;
         let names = self.graphs.server.bundled_files.keys();
         for (i, item) in items.iter().enumerate() {
-            let mut buf = paths::path_buffer_pool::get();
-            let s = self.relative_path(&mut *buf, &names[item.get() as usize]);
+            let mut buf = paths::Path::new();
+            let s = self.relative_path(&mut buf, &names[item.get() as usize]);
             arr.put_index(
                 global,
                 u32::try_from(i).expect("int cast"),

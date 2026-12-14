@@ -10,7 +10,6 @@ template<typename JSClass, typename Impl, typename Parent = JSDOMWrapper<Impl>>
 class JSDOMInterface : public Parent {
 public:
     using Base = Parent;
-    using DOMWrapped = Impl;
 
     static JSClass* create(JSC::Structure* structure, JSDOMGlobalObject* globalObject, Ref<Impl>&& impl)
     {
@@ -45,7 +44,6 @@ public:
     }
 
     Impl& wrapped() const { return static_cast<Impl&>(Parent::wrapped()); }
-    Ref<Impl> protectedWrapped() const { return wrapped(); }
 
     // JSClass declares its own: those of `Parent` are not inherited.
     static void createPrototype() = delete;

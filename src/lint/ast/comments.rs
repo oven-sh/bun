@@ -52,8 +52,7 @@ impl<'a> Comment<'a> {
             end: 0,
             prev_token_end: 0,
             next_token_start: 0,
-            is_block: false,
-            is_multiline: false,
+            form: hir::CommentForm::Line,
             has_newline_before: false,
             has_newline_after: false,
             enclosing_node: hir::NodeOrName::None,
@@ -86,17 +85,17 @@ impl<'a> Comment<'a> {
 
     /// `// comment`
     pub fn is_line(self) -> bool {
-        !self.raw().is_block
+        self.raw().form == hir::CommentForm::Line
     }
 
     /// `/* comment */`
     pub fn is_block(self) -> bool {
-        self.raw().is_block
+        self.raw().form != hir::CommentForm::Line
     }
 
     /// A block comment that spans more than one line.
     pub fn is_multiline_block(self) -> bool {
-        self.raw().is_multiline
+        self.raw().form == hir::CommentForm::MultilineBlock
     }
 
     /// True if there's a line break between the comment and the token or comment before it.

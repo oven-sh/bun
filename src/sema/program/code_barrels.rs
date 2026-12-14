@@ -4,6 +4,7 @@ use super::code_load::{LoadKey, LoadedCode};
 use super::*;
 use crate::bind::{Binding, Parent};
 use crate::file_analysis::FileAnalysis;
+use crate::hir::ImportPhase;
 use crate::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
 use crate::module_format::ModuleFormat;
 use crate::resolve::{CodeResolution, DeclaredSideEffects, SiteResolution};
@@ -229,14 +230,9 @@ struct ImportUses {
     used_otherwise: FxHashSet<SymbolId>,
     exported: FxHashSet<SymbolId>,
     reads_of_sites: Vec<Option<ObjectReads>>,
-    holders: FxHashMap<SymbolId, HolderUses>,
+    /// `None` for a holder that is used otherwise.
+    holders: FxHashMap<SymbolId, Option<ObjectReads>>,
     mentioned: SymbolSet,
-}
-
-#[derive(Default)]
-struct HolderUses {
-    reads: ObjectReads,
-    is_used_otherwise: bool,
 }
 
 struct MemberNames {
@@ -349,9 +345,10 @@ impl Summary<'_, '_> {
         }
         let mut followed = SymbolSet::for_symbols_of(bound);
         let mut imports_known: Vec<Option<bool>> = vec![None; bound.symbols.len()];
+        let no_reads = || Some(ObjectReads::default());
         while is_first_pass || !holders.is_empty() {
             for &holder in &holders {
-                uses.holders.entry(holder).or_default();
+                uses.holders.entry(holder).or_insert_with(no_reads);
                 followed.set(holder, true);
             }
             let mut found = Vec::new();
@@ -360,13 +357,15 @@ impl Summary<'_, '_> {
                     uses.mentioned.set(symbol, true);
                 }
                 if followed.contains(symbol) {
-                    let holder = uses.holders.entry(symbol).or_default();
+                    let holder = uses.holders.entry(symbol).or_insert_with(no_reads);
                     match self.find_reads_of_mention(mention) {
                         Some(reads) => {
                             found.extend_from_slice(&reads.holders);
-                            holder.reads.add(reads);
+                            if let Some(so_far) = holder {
+                                so_far.add(reads);
+                            }
                         }
-                        None => holder.is_used_otherwise = true,
+                        None => *holder = None,
                     }
                 } else if is_first_pass && self.is_import(symbol, &mut imports_known) {
                     match self.find_member_read_from(mention) {
@@ -448,7 +447,8 @@ impl Summary<'_, '_> {
     }
 
     fn asked_by_import(&self, import: ImportId) -> Asked {
-        let follows_members = !self.hir[import].is_deferred && !self.runs_all_that_is_loaded;
+        let follows_members =
+            self.hir[import].phase == ImportPhase::Evaluation && !self.runs_all_that_is_loaded;
         let bindings = self.bindings_of(import);
         let mut names = Vec::with_capacity(bindings.len());
         for (symbol, imported) in bindings {
@@ -490,8 +490,8 @@ impl Summary<'_, '_> {
             followed.push(*holder);
             !uses.exported.contains(holder)
                 && !uses.used_otherwise.contains(holder)
-                && uses.holders.get(holder).is_none_or(|holder| {
-                    !holder.is_used_otherwise && self.add_names_read(&holder.reads, names, followed)
+                && uses.holders.get(holder).is_none_or(|reads| {
+                    (reads.as_ref()).is_some_and(|it| self.add_names_read(it, names, followed))
                 })
         })
     }
@@ -568,7 +568,7 @@ impl Summary<'_, '_> {
             ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_) => true,
             ImportSiteKind::Import(import) => {
                 let mut bindings = self.bindings_of(import).into_iter();
-                !self.hir[import].is_deferred
+                self.hir[import].phase == ImportPhase::Evaluation
                     && bindings.all(|(symbol, _)| {
                         self.uses.exported.contains(&symbol) && !self.is_evaluated(symbol)
                     })

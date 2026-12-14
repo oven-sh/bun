@@ -4,17 +4,15 @@ use std::io::Write as _;
 use bun_ast as js_ast;
 use bun_ast::{E, Expr, G};
 use bun_core::{Global, Output, strings};
-use bun_paths::path_buffer_pool;
-use bun_paths::resolve_path::{join_abs_string_buf, platform};
 use bun_semver as semver;
 
-use crate::bun_fs::FileSystem;
 use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{Dependency, INVALID_PACKAGE_ID, Lockfile, resolution};
 use bun_install_types::{DependencyGroup, PackageNameHash};
 
+use super::add_remove_with_filter::workspace_package_json_path;
 use super::package_manager_options::{Do, Enable};
 use super::workspace_package_json_cache::{GetJSONOptions, GetResult};
 use super::{CatalogUpdateInfo, PackageManager, PackageUpdateInfo, Subcommand, UpdateRequest};
@@ -338,7 +336,7 @@ fn edit_update_aliases_of_requests(
     current_package_json: &mut Expr,
     options: EditOptions,
 ) -> Result<bool, bun_alloc::AllocError> {
-    let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased && r.name == name);
+    let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased() && r.name == name);
     let is_alias_of_request = |key: &[u8], literal: &[u8]| {
         split_npm_alias(literal).is_some_and(|(alias, _)| is_request(&alias[b"npm:".len()..]))
             && !is_request(key)
@@ -631,12 +629,10 @@ pub(crate) fn steer_used_catalogs_to_latest(
 ) -> Result<(), bun_alloc::AllocError> {
     // see note in `edit_update_no_args` — always avoid the store
     let _guard = ExprDisabler::scope();
-    let log = manager.log_mut();
+    let log = manager.log;
     let package_json_cache = &mut manager.workspace_package_json_cache;
     let lockfile = parsed.unwrap_or(&mut *manager.lockfile);
 
-    let top_level = strings::without_trailing_slash(FileSystem::get().top_level_dir());
-    let mut path_buf = path_buffer_pool::get();
     // The root's package.json, then each member's.
     for workspace in 0..=lockfile.workspace_paths.count() {
         let workspace_path: &[u8] = match workspace.checked_sub(1) {
@@ -644,17 +640,13 @@ pub(crate) fn steer_used_catalogs_to_latest(
                 .slice(lockfile.buffers.string_bytes.as_slice()),
             None => b"",
         };
-        let package_json_path = join_abs_string_buf::<platform::Auto>(
-            top_level,
-            &mut path_buf.0,
-            &[workspace_path, b"package.json"],
-        );
+        let package_json_path = workspace_package_json_path(workspace_path);
         let options = GetJSONOptions {
             init_reset_store: false,
             ..Default::default()
         };
         let GetResult::Entry(entry) =
-            package_json_cache.get_with_path(log, package_json_path, options)
+            package_json_cache.get_with_path(log, &package_json_path, options)
         else {
             continue;
         };
@@ -1040,7 +1032,7 @@ pub(crate) fn edit(
                 let request = &mut updates[i];
                 // `"<spec>": "<spec>"` has a name now, which the file may declare already.
                 let resolved_name = if fold_positionals
-                    && !request.is_aliased
+                    && !request.is_aliased()
                     && string_entry(current_package_json, dependency_list, request.get_name())
                         .is_some()
                 {
@@ -1197,7 +1189,7 @@ pub(crate) fn edit(
                                 // the alias. `e_string.is_none()` guards so a match in an
                                 // earlier dependency list isn't re-counted across iterations.
                                 if request.e_string.is_none()
-                                    && !request.is_aliased
+                                    && !request.is_aliased()
                                     && (!move_to_target || list == dependency_list)
                                     && matches!(
                                         request.version.tag(),
@@ -1346,7 +1338,7 @@ pub(crate) fn edit(
             // name. If the list already declared this package under the resolved name
             // with a different literal (e.g. a new commit hash), that stale entry is
             // still present, so drop it or the file ends up with a duplicate key.
-            if !request.is_aliased && k < new_dependencies.len() {
+            if !request.is_aliased() && k < new_dependencies.len() {
                 let resolved_name = request.get_resolved_name(&manager.lockfile);
                 let mut j = new_dependencies.len();
                 while j > 0 {

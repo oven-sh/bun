@@ -30,7 +30,7 @@ import {
   tempDir,
 } from "harness";
 import { constants as osConstants, type as osType, tmpdir } from "os";
-import { join, sep } from "path";
+import { delimiter, join, parse, sep } from "path";
 import { TestRegistry } from "registry";
 import { pathToFileURL } from "url";
 
@@ -684,6 +684,41 @@ test.concurrent.skipIf(!canForceExdevTmpdir)(
     } finally {
       rmSync(shmTmp, { recursive: true, force: true });
     }
+  },
+);
+
+// The system follows `link` before it goes up, to `real/tmp`.
+test.concurrent.skipIf(isWindows).each(["tmp", "link/../tmp"])(
+  "node-gyp shim is reachable from a workspace with the relative tempdir %s",
+  async tempdir => {
+    using ctx = await setupTest();
+    const { packageDir, packageJson, env } = ctx;
+
+    const fakeNodeGyp = join(packageDir, "fake-node-gyp.sh");
+    await Promise.all([
+      write(packageJson, JSON.stringify({ name: "root", workspaces: ["member"] })),
+      write(
+        join(packageDir, "member", "package.json"),
+        JSON.stringify({ name: "member", scripts: { postinstall: "node-gyp > ran.txt" } }),
+      ),
+      write(fakeNodeGyp, "#!/bin/sh\necho fake-node-gyp-ok\n"),
+      mkdir(join(packageDir, "real", "dir"), { recursive: true }),
+      symlink(join("real", "dir"), join(packageDir, "link")),
+    ]);
+    chmodSync(fakeNodeGyp, 0o755);
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "install"],
+      cwd: packageDir,
+      env: { ...env, BUN_TMPDIR: tempdir, PATH: "/usr/bin:/bin", npm_config_node_gyp: fakeNodeGyp },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(err).not.toContain("error:");
+    expect(await file(join(packageDir, "member", "ran.txt")).text()).toBe("fake-node-gyp-ok\n");
+    expect(existsSync(join(packageDir, "tmp"))).toBe(tempdir === "tmp");
+    expect(exitCode).toBe(0);
   },
 );
 
@@ -1876,7 +1911,7 @@ describe("the trusted set", () => {
       expect((await bun(ctx, ["install"])).exitCode).toBe(0);
 
       const trust = await bun(ctx, ["pm", "trust", "lifecycle-postinstall", "--frozen-lockfile"]);
-      expect(trust.err).toContain("error: lockfile is frozen");
+      expect(trust.err).toContain("error: the lockfile is frozen");
       expect(await textOf(packageDirOf(ctx, linker, "lifecycle-postinstall"), "postinstall.txt")).toBeNull();
       expect(await recorded(ctx)).toEqual({ "package.json": null, "bun.lock": null });
       expect(trust.exitCode).toBe(1);
@@ -2380,14 +2415,17 @@ describe("the trusted set", () => {
       expect(exitCode).toBe(0);
     });
 
-    test.concurrent.skipIf(isWindows)("keeps commands in PATH", async () => {
+    test.concurrent.skipIf(isWindows).each([
+      ["keeps commands in PATH", "system"],
+      ["keeps commands in a PATH directory whose name ends with a backslash", "system\\"],
+    ])("%s", async (_, system) => {
       using ctx = await project("hoisted", {
         ...projectFiles(true),
-        "system/what-bin": "#!/bin/sh\nprintf system > what-bin.txt\n",
+        [`${system}/what-bin`]: "#!/bin/sh\nprintf system > what-bin.txt\n",
       });
-      await chmod(join(ctx.packageDir, "system", "what-bin"), 0o755);
+      await chmod(join(ctx.packageDir, system, "what-bin"), 0o755);
       const { err, exitCode } = await bun(ctx, ["install"], {
-        PATH: `${join(ctx.packageDir, "system")}:${ctx.env.PATH}`,
+        PATH: `${join(ctx.packageDir, system)}:${ctx.env.PATH}`,
       });
       expect(err).not.toContain("error:");
       expect(await readOutput(ctx, "hoisted")).toBe("system");
@@ -2442,6 +2480,29 @@ describe("the trusted set", () => {
     expect(await file(env.RUNS).text()).toBe(".");
     expect(exitCode).toBe(0);
   });
+
+  // `C:` is the current directory of that drive, not `C:\`.
+  test.concurrent(
+    "a dependency's script gets the entries of PATH without a trailing separator, but for a root",
+    async () => {
+      const printPath = `${bunExe()} -e 'await Bun.write("path.txt", String(process.env.PATH))'`;
+      using ctx = await project("hoisted", {
+        "package.json": { name: "foo", dependencies: { native: "file:./native" }, trustedDependencies: ["native"] },
+        "native/package.json": { name: "native", version: "1.0.0", scripts: { postinstall: printPath } },
+      });
+      const { root } = parse(ctx.packageDir);
+      const extra = join(ctx.packageDir, "extra");
+
+      const { err, exitCode } = await bun(ctx, ["install"], {
+        PATH: [ctx.env.PATH, root, extra + sep].join(delimiter),
+      });
+
+      expect(err).not.toContain("error:");
+      const path = await textOf(ctx.packageDir, "node_modules", "native", "path.txt");
+      expect(path!.split(delimiter)).toEqual(expect.arrayContaining([root, extra]));
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // A working directory keeps the case it was typed in, and `bun run` writes PATH from it.
   test.concurrent.skipIf(!isWindows)(
@@ -3382,7 +3443,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the install after a 
 
     const first = await ctx.bun("install", "--concurrent-scripts=1");
     expect(splitErrLines(first.err).filter(line => line.startsWith("error:"))).toEqual([
-      "error: Failed to run script postinstall due to error ENOENT",
+      "error: Failed to run script postinstall: ENOENT",
     ]);
     expect(ran("first.txt")).toHaveLength(1);
     expect(first.exitCode).toBe(1);
@@ -7211,6 +7272,26 @@ for (const forceWaiterThread of isLinux ? [false, true] : [false]) {
         expect(await proc.exited).toBe(0);
         assertManifestsPopulated(join(packageDir, ".bun-cache"), verdaccio.registryUrl());
 
+        expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
+      });
+
+      test("a script waits for another one to exit", async () => {
+        const pkg = { scripts: { postinstall: `if mkdir ../first; then ${bunExe()} -e 'Bun.sleepSync(1000)'; fi` } };
+        using ctx = await setupScriptPackages("hoisted", { a: pkg, b: pkg });
+        await writeFile(
+          ctx.packageJson,
+          JSON.stringify({ dependencies: { a: "1.0.0", b: "1.0.0" }, trustedDependencies: ["a", "b"] }),
+        );
+
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--concurrent-scripts=1"],
+          cwd: ctx.packageDir,
+          stdio: ["ignore", "ignore", "ignore"],
+          env: forceWaiterThread ? { ...ctx.env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" } : ctx.env,
+        });
+
+        expect(await proc.exited).toBe(0);
+        expect(existsSync(ctx.installed("first"))).toBeTrue();
         expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
       });
 

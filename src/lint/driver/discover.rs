@@ -17,6 +17,7 @@ use bun_lint::js_plugin::{Host, Route};
 use bun_lint::linter::config::{Dotfiles, Seen};
 use bun_lint::linter::{FileConfig, ResolvedConfig};
 use bun_lint::modules::Listed;
+use bun_lint::paths::PathKind;
 use bun_lint::rule::Frameworks;
 use bun_threading::Guarded;
 use std::borrow::Cow;
@@ -110,15 +111,20 @@ impl Matcher {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WantedKind {
+    Directory,
+    Glob,
+}
+
 /// An argument that is a directory or a pattern.
 struct Wanted {
     /// Absolute.
     pattern: Vec<u8>,
     /// As written.
     raw: Vec<u8>,
-    /// True if it's a pattern. ESLint 8 lints everything a pattern matches, but in a directory only what it has `files`
-    /// for.
-    is_glob: bool,
+    /// ESLint 8 lints everything a pattern matches, but in a directory only what it has `files` for.
+    kind: WantedKind,
 }
 
 /// ESLint's `GlobSearch`, plus the directory.
@@ -240,7 +246,7 @@ fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
             } else {
                 paths::join(&relative, &entry.name)
             };
-            if entry.is_directory {
+            if entry.is_directory() {
                 if matcher.matches_partially(&relative) {
                     pending.push((paths::join(&path, &entry.name), relative));
                 }
@@ -310,7 +316,7 @@ fn search(
             // TypeScript reads one even if an ignore file excludes it. The consumer knows whether file names are
             // case-sensitive here.
             let names = [&b"tsconfig.json"[..], b"jsconfig.json"];
-            let files = entries.iter().filter(|it| !it.is_directory);
+            let files = entries.iter().filter(|it| !it.is_directory());
             for file in
                 files.filter(|it| names.iter().any(|name| it.name.eq_ignore_ascii_case(name)))
             {
@@ -323,7 +329,7 @@ fn search(
             false => {
                 let files = entries
                     .iter()
-                    .filter(|it| !it.is_directory)
+                    .filter(|it| !it.is_directory())
                     .map(|it| &it.name[..]);
                 let inherited = &directory.inherited;
                 loader.for_listed_directory(&directory.path, files, inherited, await_turn)?
@@ -331,7 +337,7 @@ fn search(
         };
         // ESLint looks up the configuration for anything that isn't a directory, whatever its name.
         let lacks_file = loader.lacks_eslint_config_file(&own);
-        if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory) {
+        if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory()) {
             let path = paths::join(&directory.path, &file.name);
             return Err(config_file_missing(&path));
         }
@@ -372,7 +378,7 @@ fn search(
             // ESLint treats a link as a file, and finds out what it is when it reads it. ESLint 8 and oxlint
             // resolve the link and follow it. As in the `ignore` crate, which oxlint walks with, a loop is a link
             // to one of the directories on the path from the search's starting directory.
-            if entry.is_link && own.flavor != Flavor::Eslint {
+            if entry.kind == fs::LinkKind::Link && own.flavor != Flavor::Eslint {
                 match fs::link_target_kind(&path) {
                     Ok(Some(fs::Kind::Directory)) => {
                         let Some(end) = fs::real_path(&path) else {
@@ -382,7 +388,7 @@ fn search(
                         if is_loop && own.flavor != Flavor::EslintRc {
                             continue;
                         }
-                        (real, entry.is_directory) = (Some(end), true);
+                        (real, entry.kind) = (Some(end), fs::LinkKind::Directory);
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -397,18 +403,18 @@ fn search(
                     }
                 }
             }
-            if reads_ignore_files && ignores.is_ignored(&path, entry.is_directory) {
+            if reads_ignore_files && ignores.is_ignored(&path, entry.path_kind()) {
                 continue;
             }
             if exclusions.matches(&loader.environment().cwd, &path) {
                 continue;
             }
             let relative = match directory.relative.is_empty() {
-                _ if !entry.is_directory && matches_everything => Vec::new(),
+                _ if !entry.is_directory() && matches_everything => Vec::new(),
                 true => entry.name.clone(),
                 false => paths::join(&directory.relative, &entry.name),
             };
-            if entry.is_directory {
+            if entry.is_directory() {
                 if !matchers.iter().any(|it| it.matches_partially(&relative)) {
                     continue;
                 }
@@ -447,7 +453,7 @@ fn search(
             let (mut config, mut selected) = (None, None);
             let wanted = matchers.iter().zip(&search.patterns).zip(&is_matched);
             for ((matcher, wanted), is_matched) in wanted {
-                let selects = wanted.is_glob && own.flavor == Flavor::EslintRc;
+                let selects = wanted.kind == WantedKind::Glob && own.flavor == Flavor::EslintRc;
                 let config = if selects { &mut selected } else { &mut config };
                 // The rest only matters until the pattern is known to match something.
                 if (config.is_some() && is_matched.load(Ordering::Relaxed))
@@ -642,7 +648,7 @@ pub(crate) fn find_files(
                     Wanted {
                         pattern: everything,
                         raw: pattern,
-                        is_glob: false,
+                        kind: WantedKind::Directory,
                     },
                 )
             }
@@ -651,7 +657,7 @@ pub(crate) fn find_files(
                 Wanted {
                     pattern: path,
                     raw: pattern,
-                    is_glob: true,
+                    kind: WantedKind::Glob,
                 },
             ),
             None => {
@@ -750,8 +756,9 @@ pub(crate) fn find_files_not_on_disk<'f>(
             return Err(config_file_missing(file));
         }
         let is_ignored = (loader.ignore_files_at(directory, &loaded, &|| true)).is_none_or(|it| {
-            it.is_ignored(file, false)
-                || paths::ancestors(directory).any(|above| it.is_ignored(above, true))
+            it.is_ignored(file, PathKind::File)
+                || paths::ancestors(directory)
+                    .any(|above| it.is_ignored(above, PathKind::Directory))
         });
         if !is_ignored && let FileConfig::Matched(config) = loader.config_of(&loaded, file) {
             found.push(Target {

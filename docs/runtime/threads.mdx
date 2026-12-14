@@ -380,6 +380,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
+- On a thread, `import()` fetches a module's imports one at a time. If a plugin's asynchronous `onLoad` or `module` callback waits for the callback of a later import to start, the `import()` hangs without an error.
 
 ### A top-level `await` that ends on a thread
 

@@ -830,7 +830,7 @@ fn spawn_maybe_sync(
     let mut env_array = match &env_override {
         Some(lines) => borrow_c_strings(lines),
         None => {
-            inherited_env = jsc_vm.env_loader().map.to_envp();
+            inherited_env = jsc_vm.latest_env_loader().map.to_envp();
             let entries = inherited_env.unterminated();
             let mut env_array = Vec::with_capacity(entries.len() + SPARE_SLOTS);
             env_array.extend_from_slice(entries);

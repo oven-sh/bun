@@ -97,12 +97,14 @@ struct Seed {
     transform_options: TransformOptions,
     cli_args: Arc<TransformOptions>,
     env_loader: bun_dotenv::Loader,
+    /// `Bun.serve()` reads it. The other options of the root can wait for `take_loader_settings`.
+    production: bool,
 }
 
 impl Group {
     fn new(root: &VirtualMachine) -> Self {
         let options = &root.transpiler.get().options;
-        let mut env_loader = bun_core::handle_oom(root.env_loader().clone_for_worker());
+        let mut env_loader = bun_core::handle_oom(root.env_loader().clone_loaded());
         env_loader.map.map.share();
         Self {
             root: Root(NonNull::from(root)),
@@ -114,6 +116,7 @@ impl Group {
                 transform_options: (*options.transform_options).clone(),
                 cli_args: Arc::clone(options.cli_args()),
                 env_loader,
+                production: options.production,
             }),
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
@@ -487,7 +490,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     }
 
     let seed = group.seed.lock();
-    let mut env_loader = bun_core::handle_oom(seed.env_loader.clone_for_worker());
+    let mut env_loader = bun_core::handle_oom(seed.env_loader.clone_loaded());
     let options = InitOptions {
         transform_options: seed.transform_options.clone(),
         cli_args: Some(Arc::clone(&seed.cli_args)),
@@ -499,6 +502,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         },
         ..Default::default()
     };
+    let production = seed.production;
     drop(seed);
 
     let log = bun_ast::Log::default();
@@ -508,7 +512,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         // SAFETY: nothing is on the loop.
         return unsafe { bun_uws::free_thread_loop() };
     };
-    configure(vm);
+    configure(vm, production);
     seats::create(vm);
 
     // SAFETY: fn contract. `body` has been through `will_destroy_vm` when it returns.
@@ -528,7 +532,7 @@ impl Group {
     }
 }
 
-fn configure(vm: &VirtualMachine) {
+fn configure(vm: &VirtualMachine, production: bool) {
     // SAFETY: these are set before the root runs JavaScript.
     let root = unsafe { vm.root_vm() };
     if let Some(worker) = root.worker.get() {
@@ -549,6 +553,7 @@ fn configure(vm: &VirtualMachine) {
 
     vm.transpiler.with_mut(|transpiler| {
         transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+        transpiler.options.production = production;
         transpiler.options.env.behavior = DotEnvBehavior::LoadAllWithoutInlining;
         if let Some(graph) = vm.standalone_module_graph {
             transpiler.resolver.standalone_module_graph = Some(graph);

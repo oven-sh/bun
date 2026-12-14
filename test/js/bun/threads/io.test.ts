@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
-import { join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 // LeakSanitizer takes what a live VM owns for leaked.
 const withoutLeakCheck = { ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
@@ -85,6 +85,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       "TLS defaults": ["refused refused", "trusted trusted", "refused refused", "trusted trusted", "refused refused"],
       "proxy variables": ["direct direct", "proxied proxied", "direct direct"],
       "settings that a joined thread has changed": "proxied",
+      "children get the proxy variables that another thread has changed": ["a", "none", "b"],
       "TLS over a duplex of another thread": "ConcurrentAccessError",
       "CSRF secret": perThread(() => true),
       "Postgres": [3, 3, 3, 3, 3],
@@ -99,11 +100,41 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     }),
   )("%s", expectResult);
 
+  test.each([
+    [{}, true],
+    [{ NODE_ENV: "production" }, false],
+    [{ BUN_ENV: "production" }, false],
+  ])("a thread's server has the mode of the main thread with %j", async (variables, development) => {
+    const options = { env: { ...env, NODE_ENV: undefined, BUN_ENV: undefined, ...variables } };
+    expect(await run("development mode", options)).toEqual(success([development, development]));
+  });
+
+  if (mode === "interpreted") {
+    test("a thread's server has the mode that --define sets", async () => {
+      const cmd = [bunExe(), '--define=process.env.NODE_ENV="production"', ...command.slice(1), "development mode"];
+      expect(await run("development mode", { cmd })).toEqual(success([false, false]));
+    });
+  }
+
   test("an error in the handler of a thread's server does not end the process", async () => {
     expect(await run("error in the handler of a thread's server")).toEqual({
       ...success([500, "still serving"]),
       stderr: expect.stringContaining("error: not handled"),
     });
+  });
+
+  test("Bun.Transpiler does not bring back the proxy variables that the process started with", async () => {
+    const options = { env: { ...env, no_proxy: "*" } };
+    const result = await run("Bun.Transpiler after the proxy variables have changed", options);
+    expect(result).toEqual(success(["proxied", "proxied"]));
+  });
+
+  test("spawn keeps its PATH while the environment changes", async () => {
+    const rest = Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "PATH"));
+    // Little else has this size, so if it is freed, a blob takes its place.
+    const PATH = (dirname(bunExe()) + delimiter + process.env.PATH).padEnd(20_000, delimiter);
+    const options = { env: { ...rest, PATH, TEST_COMMAND: basename(bunExe()) } };
+    expect(await run("spawn while the environment changes", options)).toEqual(success([0, 0, 0]));
   });
 
   test.each(["json", "advanced"])("process.send with %s serialization", async serialization => {
@@ -194,5 +225,44 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       stderr: "",
       exitCode: 0,
     });
+  });
+});
+
+test.concurrent.each(
+  Object.entries({
+    "a Worker": `await new Promise((onmessage, onerror) => Object.assign(new Worker("./worker.js"), { onmessage, onerror })).then(it => it.data)`,
+    "a ShadowRealm": `new ShadowRealm().evaluate("process.env.HTTP_PROXY")`,
+    "Bun.build()": `await (await Bun.build({ entrypoints: ["./worker.js"], env: "inline" })).outputs[0].text()`,
+    "auto-install": `require("from-registry")`,
+  }),
+)("%s gets the proxy variables that a joined thread has changed", async (_, expression) => {
+  const serve = (fetch: (request: Request) => Response) => Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
+  using registry = serve(() => new Response(null, { status: 404 }));
+  const manifest = { name: "from-registry", version: "1.0.0", dist: { tarball: `${registry.url}package.tgz` } };
+  using proxy = serve(({ url }) =>
+    url.endsWith(".tgz")
+      ? new Response(tarball)
+      : Response.json({ name: manifest.name, "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": manifest } }),
+  );
+  const files = {
+    "package/package.json": JSON.stringify(manifest),
+    "package/index.js": `module.exports = "${proxy.url}";`,
+  };
+  const tarball: Uint8Array<ArrayBuffer> = Bun.gzipSync(await new Bun.Archive(files).bytes());
+  using dir = tempDir("threads-proxy", {
+    "worker.js": `postMessage(process.env.HTTP_PROXY);`,
+    "index.js": `new Thread(() => (process.env.HTTP_PROXY = "${proxy.url}")).join(); console.log(${expression});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "--install=fallback", "index.js"],
+    env: { ...env, BUN_CONFIG_REGISTRY: registry.url.href, BUN_INSTALL_CACHE_DIR: join(String(dir), "cache") },
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: expect.stringContaining(proxy.url.href),
+    stderr: "",
+    exitCode: 0,
   });
 });

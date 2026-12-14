@@ -370,6 +370,40 @@ const scenarios: Record<string, () => unknown> = {
     return results;
   },
 
+  async "Bun.Transpiler after the proxy variables have changed"() {
+    using origin = serve(() => new Response("direct"));
+    using proxy = serve(() => new Response("proxied"));
+    const url = origin.url.href;
+    process.env.http_proxy = proxy.url.href;
+    delete process.env.no_proxy;
+    const ofThread = await onThread(() => {
+      new Bun.Transpiler();
+      // This hands the thread's copy of all of them to the others.
+      process.env.https_proxy = "";
+      return get(url);
+    });
+    return [ofThread, await get(url)];
+  },
+
+  "spawn while the environment changes"() {
+    const junk = Buffer.alloc(Buffer.byteLength(process.env.PATH!), "x");
+    const blobs: Blob[] = [];
+    const spawnDuring = (change: () => unknown) =>
+      Bun.spawnSync([process.env.TEST_COMMAND!, "--version"], {
+        get cwd() {
+          change();
+          for (let i = 0; i < 500; i++) blobs.push(new Blob([junk]));
+          return undefined;
+        },
+      }).exitCode;
+    return onThread(() => [
+      // This gives the thread its own copy of the environment.
+      spawnDuring(() => (process.env.no_proxy = "a")),
+      spawnDuring(() => new Bun.Transpiler()),
+      spawnDuring(() => delete process.env.no_proxy),
+    ]);
+  },
+
   async "proxy variables"() {
     using origin = serve(() => new Response("direct"));
     using proxy = serve(() => new Response("proxied"));
@@ -383,12 +417,39 @@ const scenarios: Record<string, () => unknown> = {
     return results;
   },
 
+  async "children get the proxy variables that another thread has changed"() {
+    const cmd = [process.env.TEST_BUN!, "-e", "console.write(process.env.https_proxy ?? 'none')"];
+    new Thread(() => (process.env.https_proxy = "a")).join();
+    const first = Bun.spawnSync(cmd).stdout.toString();
+    new Thread(() => delete process.env.https_proxy).join();
+    await using second = Bun.spawn(cmd);
+    const state = { step: 0 };
+    const advance = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+    const third = new Thread(() => {
+      advance();
+      Atomics.wait(state, "step", 1);
+      return Bun.spawnSync(cmd).stdout.toString();
+    });
+    Atomics.wait(state, "step", 0);
+    process.env.https_proxy = "b";
+    advance();
+    return [first, await second.stdout.text(), third.join()];
+  },
+
   async "settings that a joined thread has changed"() {
     using proxy = serve(() => new Response("proxied"));
     using origin = serve(() => new Response("direct"));
     const url = proxy.url.href;
     new Thread(() => (process.env.http_proxy = url)).join();
     return await get(origin.url.href);
+  },
+
+  "development mode"() {
+    const isInDevelopment = () => {
+      using server = serve(() => new Response());
+      return server.development;
+    };
+    return [isInDevelopment(), new Thread(isInDevelopment).join()];
   },
 
   "error in the handler of a thread's server": () =>

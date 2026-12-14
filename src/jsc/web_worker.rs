@@ -383,9 +383,10 @@ impl WebWorker {
         // every slice copied is backed by a ref the snapshot holds.
         let mut proxy_env_slots = jsc::rare_data::ProxyEnvSlots::default();
         let mut env_loader = {
+            let parent_env = parent.latest_env_loader();
             let parent_slots = parent.proxy_env_storage.lock();
             proxy_env_slots.clone_from(&parent_slots);
-            match parent.env_loader().clone_for_worker() {
+            match parent_env.clone_for_worker() {
                 Ok(loader) => loader,
                 Err(_) => return Err(StartError::Other(BunString::static_("Out of memory"))),
             }

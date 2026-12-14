@@ -866,8 +866,8 @@ fn find_importers_outside_run_in_rounds(
                 left_at_last_look = graph.asked_and_not_taken;
                 work_since_last_look = 0;
             }
-            let is_settled = search == SearchForImporters::UntilOneIsFound
-                && graph.asked_and_not_taken == 0;
+            let is_settled =
+                search == SearchForImporters::UntilOneIsFound && graph.asked_and_not_taken == 0;
             if graph.unexplored.is_empty() || unread.is_empty() || is_settled {
                 break;
             }
@@ -1466,7 +1466,10 @@ mod tests {
     #[test]
     fn importer_of_a_settled_file_is_looked_at_again_for_another() {
         let texts = [
-            ("/made-up/other/both.ts", "import \"./first\";\nimport \"./upper\";\n"),
+            (
+                "/made-up/other/both.ts",
+                "import \"./first\";\nimport \"./upper\";\n",
+            ),
             ("/made-up/other/first.ts", "import \"../support/left\";\n"),
             ("/made-up/other/lower.ts", "import \"../support/right\";\n"),
             ("/made-up/other/root.ts", "import \"../support/left\";\n"),

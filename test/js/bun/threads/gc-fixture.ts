@@ -1,8 +1,11 @@
-// @ts-expect-error generateHeapSnapshotForDebugging has no declaration.
 import { generateHeapSnapshotForDebugging, heapStats, profile } from "bun:jsc";
 import assert from "node:assert";
 import { Session } from "node:inspector/promises";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
+
+declare module "bun:jsc" {
+  function generateHeapSnapshotForDebugging(): unknown;
+}
 
 const MB = 1024 * 1024;
 
@@ -30,6 +33,12 @@ function whileOthersAllocate<T>(fn: () => T): T {
 
 // If `fn` and Bun.gc() wait for each other, each round takes three seconds.
 async function whileAnotherCollects(rounds: number, fn: () => unknown) {
+  async function time() {
+    const start = performance.now();
+    await fn();
+    return performance.now() - start;
+  }
+  const limit = (await time()) + 2500;
   const state = { stop: false, collections: 0 };
   const thread = new Thread(() => {
     while (!Atomics.load(state, "stop")) {
@@ -38,9 +47,10 @@ async function whileAnotherCollects(rounds: number, fn: () => unknown) {
     }
   });
   try {
-    for (let i = 0; i < rounds; i++) {
+    for (let i = 0, slow = 0; i < rounds; i++) {
       for (const seen = Atomics.load(state, "collections"); Atomics.load(state, "collections") === seen;);
-      await fn();
+      const elapsed = await time();
+      if (elapsed > limit) assert(++slow < 3, `Stalled for ${elapsed} ms`);
     }
   } finally {
     Atomics.store(state, "stop", true);
@@ -108,7 +118,7 @@ const cases: Record<string, () => unknown> = {
       for (let round = 1; round <= 3; round++) {
         Atomics.add(barrier, "arrived", 1);
         while (Atomics.load(barrier, "arrived") < 3 * round);
-        assert.equal(generateHeapSnapshotForDebugging().type, "GCDebugging");
+        assert.equal((generateHeapSnapshotForDebugging() as any).type, "GCDebugging");
       }
     });
   },
@@ -199,7 +209,7 @@ const cases: Record<string, () => unknown> = {
   },
 
   async "a heap snapshot for debugging does not wait for another thread's Bun.gc() to give up"() {
-    await whileAnotherCollects(10, () => assert.equal(generateHeapSnapshotForDebugging().type, "GCDebugging"));
+    await whileAnotherCollects(10, () => assert.equal((generateHeapSnapshotForDebugging() as any).type, "GCDebugging"));
   },
 
   async "profilers do not wait for another thread's Bun.gc() to give up"() {

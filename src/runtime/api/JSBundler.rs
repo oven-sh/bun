@@ -1247,12 +1247,12 @@ pub(crate) mod js_bundler {
                     let Some(slice) = jsx_value.get_optional_slice(global_this, name)? else {
                         continue;
                     };
-                    if let Err(expected) = option.check(slice.slice()) {
+                    if let Err(error) = option.check(slice.slice()) {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "Invalid jsx.{}: {}. {}",
                             name,
                             bun_core::fmt::quote(slice.slice()),
-                            expected
+                            error
                         )));
                     }
                     *text = Box::<[u8]>::from(slice.slice());

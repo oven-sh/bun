@@ -304,20 +304,29 @@ pub enum MemberListOption {
     Fragment,
 }
 
+/// Why `MemberListOption::check` refused a text. The message says what the option takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MemberListError {
+    #[error(
+        "Must be an identifier or a dotted chain of identifiers, for example \"h\" or \"React.createElement\""
+    )]
+    NotMemberExpression,
+    #[error(
+        "Must be an identifier, a dotted chain of identifiers or a constant, for example \"Fragment\", \"React.Fragment\" or \"'['\""
+    )]
+    NotMemberExpressionOrConstant,
+}
+
 impl MemberListOption {
-    /// `Err` says what `text` must be. Empty text means unset.
-    pub fn check(self, text: &[u8]) -> Result<(), &'static str> {
+    /// Empty text means unset.
+    pub fn check(self, text: &[u8]) -> Result<(), MemberListError> {
         if text.is_empty() || is_member_expression(text) {
             return Ok(());
         }
         match self {
-            MemberListOption::Factory => Err(
-                "Must be an identifier or a dotted chain of identifiers, for example \"h\" or \"React.createElement\"",
-            ),
+            MemberListOption::Factory => Err(MemberListError::NotMemberExpression),
             MemberListOption::Fragment if is_verbatim_constant(text) => Ok(()),
-            MemberListOption::Fragment => Err(
-                "Must be an identifier, a dotted chain of identifiers or a constant, for example \"Fragment\", \"React.Fragment\" or \"'['\"",
-            ),
+            MemberListOption::Fragment => Err(MemberListError::NotMemberExpressionOrConstant),
         }
     }
 }

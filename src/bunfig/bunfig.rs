@@ -1183,14 +1183,14 @@ impl Parser<'_, '_> {
             let Some(value) = expr.as_string(self.bump) else {
                 continue;
             };
-            if let Err(expected) = option.check(value) {
+            if let Err(error) = option.check(value) {
                 self.add_error_format(
                     expr.loc,
                     format_args!(
                         "Invalid {}: {}. {}",
                         key,
                         bun_core::fmt::quote(value),
-                        expected
+                        error
                     ),
                 )?;
             }

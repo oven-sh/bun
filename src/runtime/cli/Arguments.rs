@@ -1996,11 +1996,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         ),
     ] {
         if let Some(value) = value
-            && let Err(expected) = option.check(value)
+            && let Err(error) = option.check(value)
         {
             Output::err_generic(
                 "Invalid value for {}: {}. {}",
-                (flag, bun_core::fmt::quote(value), expected),
+                (flag, bun_core::fmt::quote(value), error),
             );
             Global::exit(1);
         }

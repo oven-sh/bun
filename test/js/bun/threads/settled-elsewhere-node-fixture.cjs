@@ -320,6 +320,17 @@ const rows = {
     assert.equal((await here(iter.arrayBuffer(iterable(elsewhere, "a", "b")))).byteLength, 2);
     await assert.rejects(iter.text(iterable(elsewhere, "a", boom)), isBoom);
   },
+  async "iter.share: refuses a consumer that has moved"(elsewhere) {
+    const shared = iter.share(iterable(elsewhere, ..."abcdefgh"));
+    assert.deepEqual(await Promise.all([0, 1, 2].map(() => iter.text(shared.pull()))), Array(3).fill("abcdefgh"));
+    const blocking = iter.share(iterable(elsewhere, ..."abcdefgh"), { highWaterMark: 2, backpressure: "block" });
+    const [staying, moved] = [iter.text(blocking.pull()), iter.text(blocking.pull(chunks => elsewhere(chunks)))];
+    const consumer = shared.pull()[Symbol.asyncIterator]();
+    const refused = { name: "ConcurrentAccessError" };
+    await Promise.all([assert.rejects(moved, refused), assert.rejects(staying, refused)]);
+    for (const call of [() => shared.pull(), () => shared.cancel(), consumer.next, consumer.return, consumer.throw])
+      await assert.rejects(new Thread(call).asyncJoin(), refused);
+  },
   async "zlib/iter: next()"(elsewhere) {
     const z = process.getBuiltinModule("node:zlib/iter");
     for (const name of ["Gzip", "Brotli", "Zstd"]) {

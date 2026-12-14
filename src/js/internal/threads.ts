@@ -158,6 +158,22 @@ function leavesCallToHeir(marked: object, method: () => void, receiver: object):
   return true;
 }
 
+/** For `checkOwnerOrCancel`. */
+function keepToThisThread(object: any): void {
+  markAsOfThisThread(object);
+  object.$owningThread = becomeOwner();
+}
+
+/** Its other users get the error too, as they could be waiting for the one that is refused. */
+function checkOwnerOrCancel(object: { cancel(reason: unknown): void }, what: string): void {
+  try {
+    checkOwner(object, what);
+  } catch (error) {
+    callOnThreadOf(object, () => object.cancel(error));
+    throw error;
+  }
+}
+
 /** A function that any thread may call, and that calls `fn` on this one. */
 function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void {
   const kept = (argument?: unknown) => void (leavesCallToItsThread(kept, argument) || fn(argument));
@@ -300,6 +316,8 @@ export default {
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,
+  keepToThisThread,
+  checkOwnerOrCancel,
   onThisThread,
   withHandlersOnThisThread,
   here,

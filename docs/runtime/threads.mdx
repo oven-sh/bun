@@ -356,7 +356,7 @@ When Bun waits for one of your promises and then needs an object that is kept to
 - `captureRejections` of an HTTP/2 session.
 - `util.callbackify()`, the hooks and subtests of `node:test`, and the `onResolve()`, `onLoad()` and `onEnd()` of a bundler plugin. Your next callback runs on the other thread, and after `onEnd()` so does the code that awaits `Bun.build()`.
 - `performance.timerify()`, whose entry doesn't reach your observer, and `node:timers/promises` with a promise as its value, which leaves its abort listener behind.
-- `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()`, `share()` and `Broadcast` can then hang or give wrong data.
+- `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()` and `Broadcast` can then hang or give wrong data. What `share()` returns is kept to its thread, where it also reads its source, so code that has moved gets a `ConcurrentAccessError`, and then so do the other consumers. `shareSync()` has no such check: use it on one thread at a time.
 
 ## Modules
 

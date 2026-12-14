@@ -2445,6 +2445,9 @@ export default class {
         expect(replace.transformSync(code)).toContain("export var loader = 1;");
       }
       expect(replace.transformSync("export { loader } from './db';")).toContain('"./db"');
+      const inject = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: ["N", 1] } } });
+      expect(inject.transformSync("export { loader } from './db';")).toContain('"./db"');
+      expect(inject.scan("export { loader } from './db';").imports.map(i => i.path)).toEqual(["./db"]);
     });
 
     it("matches an export clause by the exported name and drops the imports that only it used", () => {

@@ -333,7 +333,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // alias is arena-owned (`ArenaStr`), valid for 'a.
                 let alias = items[i].alias.slice();
                 if let Some(entry) = replace_exports.get(alias) {
-                    all_deleted &= !entry.is_replace();
+                    all_deleted &= matches!(entry, ReplaceableExport::Delete);
                     Self::replace_reexport(p, stmts, alias, entry);
                     continue;
                 }
@@ -393,7 +393,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let alias_name = alias.original_name.slice();
             if let Some(entry) = p.export_replacement(alias_name) {
                 Self::replace_reexport(p, stmts, alias_name, entry);
-                if !entry.is_replace() {
+                if matches!(entry, ReplaceableExport::Delete) {
                     p.import_records.items_mut()[data.import_record_index as usize]
                         .flags
                         .insert(bun_ast::ImportRecordFlags::IS_UNUSED);

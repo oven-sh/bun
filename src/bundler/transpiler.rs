@@ -1240,7 +1240,7 @@ impl<'a> Transpiler<'a> {
                     Ok(Some(r)) => r,
                     Ok(None) | Err(_) => return None,
                 };
-                return Some(match parsed {
+                Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
                         source: source.clone(),
@@ -1314,49 +1314,19 @@ impl<'a> Transpiler<'a> {
                         loader,
                         empty: false,
                     },
-                });
+                })
             }
-            // TODO: use lazy export AST
-            options::Loader::Toml
-            | options::Loader::Yaml
-            | options::Loader::Json
-            | options::Loader::Jsonc
-            | options::Loader::Json5
-            | options::Loader::Xml => {
-                return parse_data_loader(
-                    source,
-                    loader,
-                    arena,
-                    log,
-                    this_parse.keep_json_and_toml_as_one_statement,
-                );
-            }
-            options::Loader::Text => {
-                return parse_text_loader(source, loader, arena);
-            }
-            options::Loader::Md if !DATA_ONLY => {
-                return parse_md_loader(source, loader, arena, log);
-            }
-            options::Loader::Wasm => {
-                return parse_wasm_loader(source, loader, arena, &path, self.options.target, log);
-            }
-            options::Loader::Css => {}
-            options::Loader::Js
-            | options::Loader::Jsx
-            | options::Loader::Ts
-            | options::Loader::Tsx
-            | options::Loader::Md
-            | options::Loader::File
-            | options::Loader::Napi
-            | options::Loader::Base64
-            | options::Loader::Dataurl
-            | options::Loader::Bunsh
-            | options::Loader::Sqlite
-            | options::Loader::SqliteEmbedded
-            | options::Loader::Html => parse_unsupported_loader(loader, &path),
+            options::Loader::Md if !DATA_ONLY => parse_md_loader(source, loader, arena, log),
+            _ => parse_other_loader(
+                source,
+                loader,
+                arena,
+                &path,
+                self.options.target,
+                log,
+                this_parse.keep_json_and_toml_as_one_statement,
+            ),
         }
-
-        None
     }
 }
 
@@ -1369,10 +1339,12 @@ impl<'a> Transpiler<'a> {
 
 #[cold]
 #[inline(never)]
-fn parse_data_loader<'a>(
+fn parse_other_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
     arena: &'a Arena,
+    path: &bun_paths::fs::Path<'_>,
+    target: options::Target,
     log: &bun_ast::Log,
     keep_json_and_toml_as_one_statement: bool,
 ) -> Option<ParseResult<'a>> {
@@ -1425,8 +1397,26 @@ fn parse_data_loader<'a>(
                 Err(_) => return None,
             }
         }
-        _ => unreachable!(),
+        options::Loader::Text => return parse_text_loader(source, loader, arena),
+        options::Loader::Wasm => {
+            return parse_wasm_loader(source, loader, arena, path, target, log);
+        }
+        options::Loader::Css => return None,
+        options::Loader::Js
+        | options::Loader::Jsx
+        | options::Loader::Ts
+        | options::Loader::Tsx
+        | options::Loader::Md
+        | options::Loader::File
+        | options::Loader::Napi
+        | options::Loader::Base64
+        | options::Loader::Dataurl
+        | options::Loader::Bunsh
+        | options::Loader::Sqlite
+        | options::Loader::SqliteEmbedded
+        | options::Loader::Html => parse_unsupported_loader(loader, path),
     };
+    // TODO: use lazy export AST
     let mut expr = value_expr;
 
     if !keep_json_and_toml_as_one_statement

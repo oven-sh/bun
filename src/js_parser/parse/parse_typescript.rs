@@ -16,7 +16,7 @@ use bun_ast::symbol::Kind as SymbolKind;
 use bun_ast::ts::Data as TSNamespaceMemberData;
 use bun_ast::{
     self as js_ast, B, E, EnumValue, Expr, ExprNodeIndex, ExprNodeList, G, LocRef, S, Stmt,
-    StmtData, TSNamespaceMember, TSNamespaceMemberMap,
+    StmtData, TSNamespaceMember, TSNamespaceScope,
 };
 use bun_core::strings;
 
@@ -219,10 +219,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
 
         // Generate the namespace object
-        let ts_namespace =
-            p.get_or_create_exported_namespace_members(name_text, opts.is_export(), false);
-        let mut exported_members: js_ast::StoreRef<TSNamespaceMemberMap> =
-            ts_namespace.exported_members;
+        let mut exported_members =
+            p.get_or_create_exported_namespace_members(name_text, opts.is_export());
         let ns_member_data = TSNamespaceMemberData::Namespace(exported_members);
 
         // Declare the namespace and create the scope
@@ -231,7 +229,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ref_: Ref::NONE,
         };
         p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
-        p.current_scope.ts_namespace = Some(ts_namespace);
+        // Named after the body is parsed, when the names to avoid are known.
+        let arg_ref = p.new_symbol(SymbolKind::Hoisted, b"");
+        p.current_scope.ts_namespace = Some(p.arena.alloc(TSNamespaceScope {
+            arg_ref,
+            exported_members,
+            property_accesses: Default::default(),
+            is_enum_scope: false,
+        }));
 
         let old_has_non_local_export_declare_inside_namespace =
             p.has_non_local_export_declare_inside_namespace;
@@ -403,7 +408,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
-        let mut arg_ref = Ref::NONE;
         if !opts.is_typescript_declare {
             // Avoid a collision with the namespace closure argument variable if the
             // namespace exports a symbol with the same name as the namespace itself:
@@ -421,7 +425,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             //     console.log(foo_1.foo);
             //   })(foo || (foo = {}));
             //
-            if p.current_scope.members.contains_key(name_text) {
+            let arg_name = if p.current_scope.members.contains_key(name_text) {
                 // Add a "_" to make tests easier to read, since non-bundler tests don't
                 // run the renamer. Keep adding "_" until the argument does not collide
                 // with a symbol declared in the namespace body: paths that skip the
@@ -435,25 +439,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // chosen one becomes the symbol's original name and is freed together
                 // with the rest of the AST arena.
                 let mut underscores: usize = 1;
-                let prefixed: &'a [u8] = loop {
-                    let candidate = p
+                loop {
+                    let candidate: &'a mut [u8] = p
                         .arena
                         .alloc_slice_fill_copy(underscores + name_text.len(), b'_');
                     candidate[underscores..].copy_from_slice(name_text);
                     if !p.current_scope.members.contains_key(candidate) {
-                        break candidate;
+                        break &*candidate;
                     }
                     underscores += 1;
-                };
-                arg_ref = p.new_symbol(SymbolKind::Hoisted, prefixed);
+                }
             } else {
                 // Not a member: a reference to the name inside the namespace
                 // resolves to a merged sibling's export of that name first.
-                arg_ref = p.new_symbol(SymbolKind::Hoisted, name_text);
-            }
+                name_text
+            };
+            p.symbols[arg_ref.inner_index() as usize].original_name = arg_name;
             // Named in this scope so that no binding inside shadows it.
             VecExt::append(&mut p.current_scope.generated, arg_ref);
-            p.current_scope.ts_namespace.as_mut().unwrap().arg_ref = arg_ref;
         }
         p.pop_scope();
 
@@ -588,16 +591,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Generate the namespace object
         let mut arg_ref: Ref = Ref::NONE;
-        let ts_namespace =
-            p.get_or_create_exported_namespace_members(name_text, opts.is_export(), true);
-        let mut exported_members: js_ast::StoreRef<TSNamespaceMemberMap> =
-            ts_namespace.exported_members;
+        let mut exported_members =
+            p.get_or_create_exported_namespace_members(name_text, opts.is_export());
 
         // Declare the enum and create the scope
         if !opts.is_typescript_declare {
             name.ref_ = p.declare_symbol(SymbolKind::TsEnum, name_loc, name_text)?;
             p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
-            p.current_scope.ts_namespace = Some(ts_namespace);
             // Overwrite allowed: on a forbidden redeclaration `declare_symbol` returns
             // the existing ref for every colliding enum, so the key repeats; the value
             // is the same map `get_or_create_exported_namespace_members` already reused.
@@ -716,7 +716,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             p.ref_to_ts_namespace_member
                 .insert(arg_ref, TSNamespaceMemberData::Namespace(exported_members));
-            p.current_scope.ts_namespace.as_mut().unwrap().arg_ref = arg_ref;
+            p.current_scope.ts_namespace = Some(p.arena.alloc(TSNamespaceScope {
+                arg_ref,
+                exported_members,
+                property_accesses: Default::default(),
+                is_enum_scope: true,
+            }));
 
             p.pop_scope();
         }

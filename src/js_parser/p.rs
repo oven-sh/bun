@@ -9217,22 +9217,18 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         mut lexer: js_lexer::Lexer<'a, 'log>,
         mut opts: ParserOptions<'a, 'log>,
     ) -> Self {
-        // Pre-size the parser's per-file name/ref-keyed symbol maps so the
-        // common case never re-hashes while it grows. Profiling the runtime
-        // transpiler showed
-        // `hashbrown` `make_hash` / `reserve_rehash` churn from the module
-        // scope's member map and the visit-pass `symbol_uses` map being created
-        // at zero capacity and reserved one identifier reference at a time. A
-        // `source.len() / 16` hint (≈ one symbol per 16 source bytes) covers
-        // the vast majority of real files in a single allocation.
-        let estimated_symbol_count = source.contents.len() / 16;
+        // Pre-size the symbols and the module scope's members, so that they
+        // rarely grow. Both live as long as the file's AST: what is reserved
+        // and never filled stays until the bundle is linked.
+        let estimated_symbol_count = source.contents.len() / 64;
+        let estimated_top_level_count = source.contents.len() / 512;
 
         let scope = arena.alloc(Scope::new(
             js_ast::scope::Kind::Entry,
             loc_module_scope,
             js_ast::StrictModeKind::SloppyMode,
         ));
-        scope.members.reserve(estimated_symbol_count);
+        scope.members.reserve(estimated_top_level_count);
 
         // Only enable during bundling, when not bundling CJS
         let commonjs_named_exports_deoptimized = if opts.bundle {
@@ -9287,9 +9283,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             fn_or_arrow_data_parse.allow_await = crate::AwaitOrYield::AllowExpr;
             fn_or_arrow_data_parse.is_top_level = true;
         }
-
-        let mut symbol_uses = SymbolUseMap::default();
-        let _ = symbol_uses.ensure_total_capacity(estimated_symbol_count);
 
         // JSX transform mode — was the `<J: JsxT>` const-generic parameter,
         // now a runtime field (matches `Parser::parse`'s own `if jsx.parse`
@@ -9366,7 +9359,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,
-            symbol_uses,
+            symbol_uses: SymbolUseMap::default(),
             part_uses: Vec::new(),
             part_use_slot: Vec::new(),
             part_generation: 1,

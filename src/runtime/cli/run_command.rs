@@ -732,7 +732,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             path,
             loader: Some(Self::loader_of_main(ctx, path, loader)),
             // `[eval]`, `[stdin]`
-            text: Some(ctx.runtime_options.eval.script).filter(|it| !it.is_empty()),
+            text: ctx
+                .runtime_options
+                .eval
+                .has_source()
+                .then_some(ctx.runtime_options.eval.script),
         };
         // src/js/internal/html.ts serves every argument that is a page.
         let is_page = |path: &&[u8]| path.ends_with(b".html");
@@ -750,10 +754,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let loaders = loaders_from_transform_options(loaders, bun_ast::Target::Bun).ok()?;
             crate::jsc_hooks::loader_for_path(&bun_resolver::fs::Path::init(path), &loaders)
         };
-        let is_in_memory = !ctx.runtime_options.eval.script.is_empty();
+        let is_in_memory = ctx.runtime_options.eval.has_source();
         let named = (!is_in_memory).then(|| loader.or_else(by_name)).flatten();
         // `[eval]`, `[stdin]`, and a name that says nothing.
-        named.unwrap_or(Loader::Tsx)
+        named.unwrap_or_else(|| {
+            if is_in_memory {
+                ctx.runtime_options.input_type.loader()
+            } else {
+                Loader::Tsx
+            }
+        })
     }
 
     /// Shared ctx→transpiler/resolver option projection used by [`boot`] and
@@ -1005,10 +1015,13 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         vm.set_main(entry);
 
         if let Some(entry) = entry
-            && !ctx.runtime_options.eval.script.is_empty()
+            && ctx.runtime_options.eval.has_source()
         {
             let source = bun_ast::Source::init_path_string(entry, ctx.runtime_options.eval.script);
             let _ = vm.module_loader.eval_source.set(Box::new(source));
+            vm.module_loader
+                .eval_input_type
+                .set(ctx.runtime_options.input_type);
             vm.module_loader
                 .interactive_eval_script
                 .set(ctx.runtime_options.eval.interactive_script.take());
@@ -1321,7 +1334,8 @@ impl Run<'_> {
             safe fn Bun__NodeVM__setNewContextsHaveGC(value: bool);
         }
         let ro = &ctx.runtime_options;
-        if !ro.eval.script.is_empty() {
+        if ro.eval.has_source() && ro.input_type.module_type() != bun_options_types::ModuleType::Esm
+        {
             bun_jsc::cpp::Bun__ExposeNodeModuleGlobals(global);
         }
         if ro.expose_gc {
@@ -2324,7 +2338,7 @@ impl RunCommand {
 
         // ── stdin (`bun run -`) ─────────────────────────────────────────────
         if target_name.len() == 1 && target_name[0] == b'-' {
-            return Self::exec_stdin(ctx);
+            return Self::exec_stdin(ctx, true);
         }
 
         // ── package.json script lookup ──────────────────────────────────────
@@ -2771,9 +2785,45 @@ impl RunCommand {
         Self::boot_and_handle_error(ctx, &absolute_script_path, None)
     }
 
+    pub(crate) fn try_stdin_source(ctx: &mut ContextData) -> crate::Result<bool> {
+        let eval = &ctx.runtime_options.eval;
+        let empty_print = eval.eval_and_print && eval.script.is_empty();
+        if !empty_print {
+            if eval.has_source()
+                || ctx.runtime_options.input_type
+                    == bun_options_types::context::RuntimeInputType::Auto
+            {
+                return Ok(false);
+            }
+            if ctx.positionals.first().is_some_and(|arg| &**arg != b"-") {
+                return Ok(false);
+            }
+        }
+
+        // Node keeps the empty print argument and any explicit "-" in process.argv.
+        if empty_print || !ctx.positionals.is_empty() {
+            let mut args = Vec::with_capacity(
+                usize::from(empty_print) + ctx.positionals.len() + ctx.passthrough.len(),
+            );
+            if empty_print {
+                args.push(Box::<[u8]>::default());
+            }
+            args.append(&mut ctx.positionals);
+            args.append(&mut ctx.passthrough);
+            ctx.passthrough = args;
+        }
+        if !Self::exec_stdin(ctx, false)? {
+            Global::exit(1);
+        }
+        Ok(true)
+    }
+
     /// `bun run -` — read script from stdin into `ctx.runtime_options.eval`
     /// and boot the VM with the synthetic `[stdin]` path.
-    fn exec_stdin(ctx: &mut ContextData) -> crate::Result<bool> {
+    pub(crate) fn exec_stdin(
+        ctx: &mut ContextData,
+        include_argv_marker: bool,
+    ) -> crate::Result<bool> {
         bun_core::scoped_log!(RUN_LOG, "Executing from stdin");
 
         // read from stdin
@@ -2789,13 +2839,18 @@ impl RunCommand {
             return Ok(false);
         }
         ctx.runtime_options.eval.script = list.leak();
+        ctx.runtime_options.eval.is_present = true;
 
-        // Prepend "-" to `ctx.passthrough` so `process.argv[1]` matches
-        // Node's `node -` semantics.
-        let mut passthrough_list: Vec<Box<[u8]>> = Vec::with_capacity(ctx.passthrough.len() + 1);
-        passthrough_list.push(b"-".to_vec().into_boxed_slice());
-        passthrough_list.append(&mut ctx.passthrough);
-        ctx.passthrough = passthrough_list;
+        if include_argv_marker {
+            // Prepend "-" to `ctx.passthrough` so `process.argv[1]` matches
+            // Node's `node -` semantics. Bare `node --input-type=module` has
+            // no argv marker even though it reads the same stdin source.
+            let mut passthrough_list: Vec<Box<[u8]>> =
+                Vec::with_capacity(ctx.passthrough.len() + 1);
+            passthrough_list.push(b"-".to_vec().into_boxed_slice());
+            passthrough_list.append(&mut ctx.passthrough);
+            ctx.passthrough = passthrough_list;
+        }
 
         // NOT routed through `boot_and_handle_error` — the
         // stdin path skips the
@@ -2812,6 +2867,11 @@ impl RunCommand {
     /// the Node.js-compatible REPL (node:repl). Distinct from `bun repl`,
     /// which is Bun's own native REPL.
     pub(crate) fn exec_node_repl(ctx: &mut ContextData) -> crate::Result<()> {
+        if ctx.runtime_options.input_type != bun_options_types::context::RuntimeInputType::Auto {
+            pretty_errorln!("Cannot specify --input-type for REPL");
+            Output::flush();
+            Global::exit(9);
+        }
         // Every caller has already established there's no user script target;
         // any remaining positionals are dispatch artifacts (e.g. RunCommand's
         // leading "run"), not user data — keep them out of `process.argv`.
@@ -2822,6 +2882,7 @@ impl RunCommand {
         // internal/main/repl.js — no source splicing.
         ctx.runtime_options.eval.interactive_script = Some(ctx.runtime_options.eval.script);
         ctx.runtime_options.eval.script = bootstrap;
+        ctx.runtime_options.eval.is_present = true;
         Self::exec_eval(ctx)
     }
 
@@ -2864,7 +2925,11 @@ impl RunCommand {
             return Self::exec_node_repl(ctx);
         }
 
-        if !ctx.runtime_options.eval.script.is_empty() {
+        if Self::try_stdin_source(ctx)? {
+            return Ok(());
+        }
+
+        if ctx.runtime_options.eval.has_source() {
             return Self::boot(ctx, synthetic_entry_point(b"[eval]"), None);
         }
 

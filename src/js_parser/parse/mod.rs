@@ -1534,11 +1534,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             let mut current_opts = opts;
+            let previous_keywords = (p.esm_import_keyword, p.esm_export_keyword);
             let mut stmt = p.parse_stmt(&mut current_opts)?;
 
             // Skip TypeScript types entirely
             if Self::IS_TYPESCRIPT_ENABLED {
                 if let js_ast::stmt::Data::STypeScript(_) = stmt.data {
+                    // Erased type declarations introduce no runtime module syntax.
+                    if p.options.features.forced_module_type
+                        == crate::parser::options::ModuleType::Cjs
+                    {
+                        (p.esm_import_keyword, p.esm_export_keyword) = previous_keywords;
+                    }
                     continue;
                 }
             }

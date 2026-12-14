@@ -398,7 +398,7 @@ pub mod bv2_impl {
     /// bun_bake (post tier-6 collapse: bun_runtime::bake) re-exports from here.
     pub mod bake_types {
         #[repr(u8)]
-        #[derive(Copy, Clone, Eq, PartialEq, Debug, core::marker::ConstParamTy)]
+        #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, core::marker::ConstParamTy)]
         pub enum Side {
             Client = 0,
             Server = 1,
@@ -660,6 +660,8 @@ pub mod bv2_impl {
         /// and `BundleV2::generate_from_bake_production_cli` share ONE nominal type
         /// (PORTING.md §Layering).
         pub mod production {
+            use bun_collections::array_hash_map::{ArrayHashContext as _, AutoContext};
+
             use super::Side;
 
             /// `OpaqueFileId` is the insertion index into `EntryPointMap.files`.
@@ -680,42 +682,12 @@ pub mod bv2_impl {
                 }
             }
 
-            /// `EntryPointMap.InputFile`. The `Hash`/`Eq` impls below are content-based
-            /// (not byte-layout) — store a
-            /// `RawSlice` and let `bun_ptr` encapsulate the unsafe re-borrow.
-            /// `RawSlice<u8>: Send + Sync`, so no manual auto-trait impls are needed.
-            #[derive(Copy, Clone)]
-            pub struct InputFile {
-                abs_path: bun_ptr::RawSlice<u8>,
+            /// The key of `EntryPointMap.files`. A lookup borrows its path.
+            #[derive(Hash, PartialEq, Eq)]
+            pub struct InputFile<P = Box<[u8]>> {
+                pub abs_path: P,
                 pub(crate) side: Side,
             }
-            impl InputFile {
-                #[inline]
-                pub(crate) fn init(abs_path: &[u8], side: Side) -> Self {
-                    Self {
-                        abs_path: bun_ptr::RawSlice::new(abs_path),
-                        side,
-                    }
-                }
-                #[inline]
-                pub fn abs_path(&self) -> &[u8] {
-                    // Backing allocation is owned by `EntryPointMap.owned_paths`
-                    // (duped on insert) and outlives every key stored in `files`.
-                    self.abs_path.slice()
-                }
-            }
-            impl core::hash::Hash for InputFile {
-                fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-                    state.write(self.abs_path());
-                    state.write_u8(self.side as u8);
-                }
-            }
-            impl PartialEq for InputFile {
-                fn eq(&self, other: &Self) -> bool {
-                    self.side == other.side && self.abs_path() == other.abs_path()
-                }
-            }
-            impl Eq for InputFile {}
 
             /// Value side is `OutputFile.Index` — left as a placeholder until the
             /// bundle is indexed; the bundler never reads it.
@@ -728,27 +700,22 @@ pub mod bv2_impl {
                 pub root: Box<[u8]>,
                 /// `OpaqueFileId` is the insertion index into this map.
                 pub files: EntryPointHashMap,
-                /// Owned backing storage for the duped path bytes that `InputFile`
-                /// keys point into (raw ptr+len) — kept here so the allocations
-                /// drop with the map (no `Box::leak`).
-                pub owned_paths: Vec<Box<[u8]>>,
             }
             impl EntryPointMap {
-                /// Mirrors `getOrPutEntryPoint`. Dupes `abs_path` on first insert
-                /// (owned by `owned_paths`; `Box` heap address is stable across the
-                /// move so the raw key pointer stays valid).
                 pub fn get_or_put_entry_point(
                     &mut self,
                     abs_path: &[u8],
                     side: Side,
                 ) -> crate::Result<OpaqueFileId> {
-                    let probe = InputFile::init(abs_path, side);
-                    if let Some(index) = self.files.get_index(&probe) {
+                    let hash = AutoContext.hash(&InputFile { abs_path, side });
+                    let eql = |key: &InputFile, _| key.side == side && *key.abs_path == *abs_path;
+                    if let Some(index) = self.files.get_index_adapted_raw(hash, eql) {
                         return Ok(OpaqueFileId::init(index as u32));
                     }
-                    let owned: Box<[u8]> = Box::<[u8]>::from(abs_path);
-                    let key = InputFile::init(&owned, side);
-                    self.owned_paths.push(owned);
+                    let key = InputFile {
+                        abs_path: abs_path.into(),
+                        side,
+                    };
                     let index = self.files.count();
                     // Value is the post-bundle output index; left as a placeholder until
                     // the bundle is indexed.
@@ -3217,7 +3184,7 @@ pub mod bv2_impl {
                 .ensure_unused_capacity(num_entry_points)?;
 
             for key in data.files.keys() {
-                let abs_path = key.abs_path();
+                let abs_path = &*key.abs_path;
                 let target = match key.side {
                     bake::Side::Client => Target::Browser,
                     bake::Side::Server => self.transpiler.options.target,

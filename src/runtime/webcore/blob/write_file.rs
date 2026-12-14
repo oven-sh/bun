@@ -1,5 +1,4 @@
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::ManuallyDrop;
 
 #[cfg(not(windows))]
 use bun_io::fd_wait::{Interest, JobFd};
@@ -171,28 +170,19 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     /// The context of the script that asked for the write.
     pub(crate) context: bun_jsc::ContextId,
     /// JSC_BORROW: process-lifetime global; `BackRef` so the deref is safe and
-    /// (being `Copy`) detaches from `&self` for use across `&mut self` and
-    /// past `heap::take(this)`.
+    /// (being `Copy`) detaches from `&self` for use across `&mut self`.
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
 }
 
 impl WriteFileWaitFromLockedValueTask {
-    pub(crate) fn then_wrap(this: NonNull<c_void>, value: &mut body::Value) {
-        // SAFETY: `this` is the Box-allocated task registered as `locked.task` below;
-        // ownership is reclaimed here (the `Locked` arm re-leaks it).
-        let this = unsafe {
-            bun_core::heap::take(this.cast::<WriteFileWaitFromLockedValueTask>().as_ptr())
-        };
-        let _ = Self::then(this, value);
-        // TODO: properly propagate exception upwards
+    pub(crate) fn wait_for(self: Box<Self>, pending: &mut body::PendingValue) {
+        let consumer = body::NativeConsumer::WriteFile(self, Self::then);
+        pending.native_consumer = ManuallyDrop::new(Some(consumer));
     }
 
-    pub(crate) fn then(
-        mut this: Box<WriteFileWaitFromLockedValueTask>,
-        value: &mut body::Value,
-    ) -> jsc::JsResult<()> {
+    fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
         let global_ref = this.global_this;
         let global_this = global_ref.get();
         let context = global_this.bun_vm().context_of(this.context);
@@ -250,11 +240,7 @@ impl WriteFileWaitFromLockedValueTask {
                     }
                 }
             }
-            body::Value::Locked(locked) => {
-                // Re-registering for a future callback — `this` stays alive.
-                locked.on_receive_value = Some(Self::then_wrap);
-                locked.task = Some(bun_core::heap::into_raw_nn(this).cast::<c_void>());
-            }
+            body::Value::Locked(locked) => this.wait_for(locked),
         }
         Ok(())
     }

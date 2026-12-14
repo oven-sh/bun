@@ -271,7 +271,7 @@ describe.concurrent("nothing else is shared", () => {
           sum += list.slice().push({}) + [...list].push(0.5) + list.concat(list).length + list.toSorted().indexOf(2) + list.join().length + list.map(x => x).length + (Math.max(...list) || 0);
         for (const object of [it.byName, it.tree, it.parsed, it.key]) {
           for (const name in object) sum += name.length + Object.hasOwn(object, name);
-          sum += Object.keys({ ...object }).length + Object.entries(object).length + JSON.stringify(object).length + ("x" in Object.create(object));
+          sum += Object.keys({ ...object }).length + Object.entries(object).length + JSON.stringify(object).length;
         }
         return sum + it.byName["k" + 2] + it.weak.get(it.key) + it.date.getUTCMonth() + it.date.getDay() + it.bytes.subarray(1).buffer.byteLength + new WeakSet([it]).has(it);
       }

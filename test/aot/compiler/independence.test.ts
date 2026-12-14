@@ -305,28 +305,36 @@ function blocksFirst(lines: string[]) {
   return [...lines.slice(start), ...lines.slice(0, start)];
 }
 
-async function operationsOf(program: Program, keys: string[]) {
-  const names = keys.map(key => program.units.get(key)!.name);
-  const { lines, stderr, exitCode } = await runOn("walk", program.file, ...names);
-  const texts = new Map<string, string[]>();
-  let text: string[] = [];
-  for (const line of lines) {
-    const name = /^code (f\d+:\S+)/.exec(line)?.[1];
-    if (name) texts.set(name, (text = []));
-    text.push(line);
-  }
-  // `walk` prints the code of every unit that it is given, and stops at one that fails: a control must not take a unit that is missing for one that differs.
-  expect({ notPrinted: names.filter(name => !texts.has(name)), stderr, exitCode }).toEqual({
-    notPrinted: [],
-    stderr: expect.any(String),
-    exitCode: 0,
-  });
-  return (key: string) => texts.get(program.units.get(key)!.name)!;
+// `walk` compiles the whole program before it walks the first unit that it is given, so one unit costs about as much as all of a file. A comparison has
+// every unit of its files walked, and the next comparison of those files in that program reads the same text.
+const whenWalked = new Map<string, Promise<(key: string) => string[]>>();
+function operationsOf(program: Program, files: string[]) {
+  const asked = `${program.title}: ${files.join(", ")}`;
+  const walk = async () => {
+    const names = [...program.units].flatMap(([key, unit]) => (files.includes(fileOf(key)) ? [unit.name] : []));
+    const { lines, stderr, exitCode } = await runOn("walk", program.file, ...names);
+    const texts = new Map<string, string[]>();
+    let text: string[] = [];
+    for (const line of lines) {
+      const name = /^code (f\d+:\S+)/.exec(line)?.[1];
+      if (name) texts.set(name, (text = []));
+      text.push(line);
+    }
+    // `walk` prints the code of every unit that it is given, and stops at one that fails: a control must not take a unit that is missing for one that differs.
+    expect({ notPrinted: names.filter(name => !texts.has(name)), stderr, exitCode }).toEqual({
+      notPrinted: [],
+      stderr: expect.any(String),
+      exitCode: 0,
+    });
+    return (key: string) => texts.get(program.units.get(key)!.name)!;
+  };
+  if (!whenWalked.has(asked)) whenWalked.set(asked, walk());
+  return whenWalked.get(asked)!;
 }
 
-async function explained(programs: Pair, withOtherBytes: string[], judge: Judge) {
+async function explained(programs: Pair, files: string[], withOtherBytes: string[], judge: Judge) {
   if (!withOtherBytes.length) return [];
-  const operations = await Promise.all(programs.map(program => operationsOf(program, withOtherBytes)));
+  const operations = await Promise.all(programs.map(program => operationsOf(program, files)));
   const labeled = (what: string, lines: string[]) =>
     lines.map((line, index) => `  ${what}, ${programs[index].title}: ${line}`);
   return withOtherBytes.flatMap(key => {
@@ -348,7 +356,7 @@ async function compare(programs: Pair, files: string[], judge: Judge = "operatio
   const withOtherBytes = shared.filter(
     key => linesOf(programs[0], key).join("\n") !== linesOf(programs[1], key).join("\n"),
   );
-  const differences = await explained(programs, withOtherBytes, judge);
+  const differences = await explained(programs, files, withOtherBytes, judge);
   console.error(
     `INDEPENDENCE ${programs[0].title} | ${programs[1].title}: ${first.length} | ${second.length} units of ${files.join(", ")}, ${shared.length} in both, ${differences.length} differ, ${withOtherBytes.length - differences.length} same operations, other bytes`,
   );

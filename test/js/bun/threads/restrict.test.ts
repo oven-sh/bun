@@ -183,3 +183,53 @@ test.concurrent.each(["from source", "compiled"])(
   },
   120_000,
 );
+
+test.concurrent.each(["interpreted", "compiled"])(
+  "Error.captureStackTrace refuses an object of another thread, %s",
+  async way => {
+    using dir = tempDir("threads-restrict", {
+      "main.mjs": `
+        import { runInNewContext } from "node:vm";
+        class Point { key = 1; }
+        function errorWithoutFrames() {
+          const limit = Error.stackTraceLimit;
+          Error.stackTraceLimit = 0;
+          const error = new Error();
+          Error.stackTraceLimit = limit;
+          return error;
+        }
+        const kinds = [() => new Error(), errorWithoutFrames, () => ({ stack: "" }), () => new Point(), () => [], () => new Map()];
+        for (const capture of [object => void Error.captureStackTrace(object), runInNewContext("Error.captureStackTrace")]) {
+          function attempt(object) {
+            try {
+              capture(object);
+            } catch (error) {
+              return error.name;
+            }
+          }
+          const elsewhere = object => new Thread(attempt, object).join();
+          function outcome(run, object) {
+            const before = object.stack;
+            return (run(object) ?? "allowed") + (object.stack === before ? " unchanged" : " changed");
+          }
+          for (const create of kinds) {
+            const object = Thread.restrict(create());
+            console.log([outcome(elsewhere, object), outcome(attempt, object), outcome(elsewhere, create())].join(", "));
+          }
+        }`,
+    });
+    let command = [bunExe(), "--useJSThreads", "main.mjs"];
+    if (way === "compiled") {
+      command = [join(String(dir), isWindows ? "program.exe" : "program")];
+      expect(await spawn(String(dir), bunExe(), "compile", "main.mjs", "--outfile", command[0])).toMatchObject({
+        exitCode: 0,
+      });
+    }
+    expect(await spawn(String(dir), ...command)).toEqual({
+      stdout: Array(12).fill("ConcurrentAccessError unchanged, allowed changed, allowed changed").join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);

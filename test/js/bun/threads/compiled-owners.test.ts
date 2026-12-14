@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { compiled } from "./schedules";
+import { badSchedules, compiled, run as runOnSchedule } from "./schedules";
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -48,9 +48,21 @@ describe.each([
     "tableThatAllReadIsWritten",
     "storesOfAllSurviveGrowth",
     "loopsGoOnWhileAnotherThreadAppends",
+    "spreadKeepsPushOfOther",
+    "concatSeesNoHalfClearedList",
+    "writerDoesNotWaitForSpreadsOfOthers",
   ])("%s", async name => {
     expect(await run([executable, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
+
+  // With more cores, the call is over before the other thread could get into it.
+  test.skipIf(!isLinux).each(["spreadKeepsPushOfOther", "concatSeesNoHalfClearedList"])(
+    "%s on one core",
+    async name => {
+      const result = await runOnSchedule([executable, name], badSchedules["on one core"]);
+      expect(result).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    },
+  );
 
   test.each([
     "factoryKeepsFieldsOfOthers",

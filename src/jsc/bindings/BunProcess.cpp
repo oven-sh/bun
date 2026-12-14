@@ -5895,6 +5895,7 @@ JSValue Process::constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObjec
         if (JSC::threadsEnabled()) {
             // Several threads may run the initializer, the last one after the first tick was queued.
             nextTickQueueObject->discard(vm);
+            nextTickQueueObject->wasMadeBySpawnedThread().setWithoutWriteBarrier(jsBoolean(vm.isThreadVM()));
             WTF::storeStoreFence();
         }
         globalObject->m_nextTickQueue.set(vm, globalObject, nextTickQueueObject);

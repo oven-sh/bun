@@ -176,6 +176,15 @@ const cases = {
     assert.strictEqual(order.at(-1), "main");
   },
 
+  async "a tick of the entry point runs before its microtasks when a thread has queued the first one"() {
+    const order = [];
+    new Thread(() => process.nextTick(() => order.push("thread"))).join();
+    queueMicrotask(() => order.push("microtask"));
+    process.nextTick(() => order.push("tick"));
+    await new Promise(setImmediate);
+    assert.deepStrictEqual(order, ["thread", "tick", "microtask"]);
+  },
+
   async "no tick is lost when every thread is the first to queue one"() {
     await race(async () => {
       const thread = Thread.current;

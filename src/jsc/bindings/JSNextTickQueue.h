@@ -43,6 +43,8 @@ public:
         JSValue scheduled = internalField(0).get();
         return !scheduled || scheduled == jsNumber(0);
     }
+    // Only the main thread's queue has this.
+    JSC::WriteBarrier<JSC::Unknown>& wasMadeBySpawnedThread() { return internalField(1); }
     void drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject);
     // Teardown: whatever was queued no longer runs (field 0 = scheduled flag, field 2 = the JS
     // drain function). The queued callbacks go with the heap.

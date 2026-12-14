@@ -27,6 +27,7 @@ const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
 );
 /** A JSNextTickQueue, whose field 1 is for this module. */
 const createTickQueue: () => any = $newCppFunction("InternalThreads.cpp", "jsCreateTickQueue", 0);
+const willQueueFirstTick: () => void = $newCppFunction("InternalThreads.cpp", "jsWillQueueFirstTick", 0);
 /** In place of a change to Error.prepareStackTrace and Error.stackTraceLimit, which all threads share once they are redefined. */
 const captureCallSites: (limit: number, below: Function) => any[] = $newCppFunction(
   "FormatStackTraceForJS.cpp",
@@ -219,6 +220,7 @@ export default {
   mainThread,
   asyncContextOfMainThread,
   currentThread,
+  willQueueFirstTick,
   noTickWaits,
   becomeOwner,
   ofThread,

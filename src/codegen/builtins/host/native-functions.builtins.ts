@@ -366,6 +366,12 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsWillQueueFirstTick"), {
+    returns: b.undefined,
+    capability: "none",
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsAsyncContextOfMainThread"), {
     returns: b.object,
     capability: "heap",

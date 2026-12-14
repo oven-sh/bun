@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/tick_ring.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 93cc1a33c9b85ae0b79a128f174b837ec9be5bcc51371d15567f68c8c85ab092.
+// Written against that file with the SHA-256 8974e86f54343172b07ecdfc32ea0d7311d79e0659053c65e17a5967c8541696.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // The ticks that wait are in a ring of nodes, from `ring.read` up to `ring.write`, which is always free.
@@ -224,6 +224,7 @@ function start(process: NodeJS.Process, marker: any, processTicksAndRejections: 
   tickingProcess = process;
   nextTickQueue = marker;
   $putInternalField(USES_THREADS ? (currentThread().tickQueue ??= marker) : marker, 2, processTicksAndRejections);
+  if (USES_THREADS) require("internal/threads").willQueueFirstTick();
 }
 
 // pushWithInitHooks() as a part of process.nextTick: without ahead-of-time compilation nextTick calls the hooks itself, so a hook finds nextTick below it.

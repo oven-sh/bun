@@ -19,6 +19,7 @@ JSC_DECLARE_HOST_FUNCTION(jsSendOutputOfWorker);
 JSC_DECLARE_HOST_FUNCTION(jsSourceOfOpenedStream);
 JSC_DECLARE_HOST_FUNCTION(jsUnrefStreamWhenOpened);
 JSC_DECLARE_HOST_FUNCTION(jsCreateTickQueue);
+JSC_DECLARE_HOST_FUNCTION(jsWillQueueFirstTick);
 JSC_DECLARE_HOST_FUNCTION(jsAsyncContextOfMainThread);
 JSC_DECLARE_HOST_FUNCTION(jsAsyncContextOfThisThread);
 JSC_DECLARE_HOST_FUNCTION(jsThreadBehindStandIn);

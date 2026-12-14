@@ -216,6 +216,7 @@ function start(process: NodeJS.Process, marker: any, processTicksAndRejections: 
   tickingProcess = process;
   nextTickQueue = marker;
   $putInternalField(USES_THREADS ? (currentThread().tickQueue ??= marker) : marker, 2, processTicksAndRejections);
+  if (USES_THREADS) require("internal/threads").willQueueFirstTick();
 }
 
 // pushWithInitHooks() as a part of process.nextTick: without ahead-of-time compilation nextTick calls the hooks itself, so a hook finds nextTick below it.

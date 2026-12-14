@@ -215,5 +215,6 @@ export default {
   exemptFromOwnerCheck,
   guardListen,
   checkNotSpawned,
+  throwConcurrentAccessError,
   captureCallSites,
 };

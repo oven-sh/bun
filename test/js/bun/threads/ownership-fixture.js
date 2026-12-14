@@ -8,6 +8,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
+import https from "node:https";
 import net from "node:net";
 import { devNull } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -86,6 +87,19 @@ async function exchange() {
   quiet(net.connect(server.address().port, "127.0.0.1")).write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   const [request, response] = await once(server, "request");
   return { request, response };
+}
+
+const createImpatientServer = () =>
+  http.createServer({ headersTimeout: 1, connectionsCheckingInterval: 1 }, (request, response) => response.end());
+
+async function statusOf(server, request) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const socket = new Duplex({ read: ignore, write: (chunk, encoding, done) => (resolve(String(chunk)), done()) });
+  server.emit("connection", socket.on("close", reject));
+  socket.push(request);
+  const response = await promise;
+  socket.destroy();
+  return response.split(" ")[1];
 }
 
 // (func (export "answer") (result i32) i32.const 42)
@@ -429,6 +443,43 @@ const cases = {
     });
     isDone();
     await blocked;
+  },
+
+  async "an HTTP server refuses connections that it could not time out"() {
+    const refuses = server => () =>
+      assert.throws(() => server.emit("connection", new PassThrough()), {
+        name: "ConcurrentAccessError",
+        message: "An HTTP server can only be given connections by the thread that it listens on",
+      });
+    await besideAnyThreads(() =>
+      onThread(async () => {
+        const server = createImpatientServer().listen(0, "127.0.0.1");
+        new Thread(refuses(server)).join();
+        await once(server, "listening");
+        assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+        await onThread(refuses(server));
+        await once(server.close(), "close");
+      }),
+    );
+    const withoutSocket = http.createServer();
+    withoutSocket.emit("listening");
+    await onThread(refuses(withoutSocket));
+    await onThread(refuses(await listening(https.createServer())));
+  },
+
+  async "an HTTP server takes the connections of any thread while it does not listen"() {
+    const server = createImpatientServer();
+    const serve = async () => assert.strictEqual(await statusOf(server, "GET / HTTP/1.0\r\n\r\n"), "200");
+    const listen = async () => {
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+      await once(server.close(), "close");
+    };
+    await Promise.all([onThread(serve), onThread(serve)]);
+    await listen();
+    await onThread(serve);
+    await onThread(listen);
+    await serve();
   },
 
   async "a read of a body whose owner joins the reader is rejected"() {

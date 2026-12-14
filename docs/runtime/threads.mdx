@@ -605,7 +605,9 @@ Don't count on the `ConcurrentAccessError` to protect such an object from anothe
 - A refused call can leave the object unusable by its owner. Examples are `close()` of an HTTP/2 session, a `WebSocketServer` or a QUIC endpoint, `abort()` of a request, and `end()` of an HTTP/2 response, whose client then never gets it.
 - Some calls aren't refused, and change the object under its owner. They include `setTimeout()` of a socket or an HTTP message, `writeHead()` and `cork()` of an HTTP/1 message, `removeAllListeners()` of a stream, and `respondWithFile()`. After `setTimeout()` or `respondWithFile()`, the error can come later as an uncaught exception.
 
-Make a new server object for each thread that listens, also if the one before it has closed its own. An `http2.createSecureServer({ allowHTTP1: true })` that has served HTTP/1 on one thread throws a `ConcurrentAccessError` on the next, from `close()` and from the timer that checks for slow requests.
+Make a new server object for each thread that listens, also if the one before it has closed its own.
+
+While an HTTP/1 server listens, only that thread can give it connections. On another thread, `server.emit("connection", socket)` throws a `ConcurrentAccessError`, because the server couldn't apply `headersTimeout` and `requestTimeout` to that socket. An HTTP/2 server with `allowHTTP1` refuses an HTTP/1 client only after the TLS handshake, where the error can be uncaught. A server that isn't listening takes connections from any thread. It never applies those timeouts or `closeIdleConnections()` to the connections of another thread, even if it listens later.
 
 A histogram from `monitorEventLoopDelay()` measures the event loop of the thread that enabled it, and stops when that thread ends.
 

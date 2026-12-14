@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f1e829e9b26850bca9b09221e83a91c07f5d747918e84e7bb629aa57c9c0ea58.
+// Written against that file with the SHA-256 b6e4e8f1f2035a9f7020145360f818fb6e0a95a645ea07aa792481121c0328e7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -554,6 +554,7 @@ function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSock
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
+  if (USES_THREADS && tlsServer) checkListeningThread(this);
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (tlsServer) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
@@ -561,6 +562,14 @@ function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSock
 
 function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
+}
+
+// checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
+function checkListeningThread(server: $Node.HttpServer) {
+  const threads = require("internal/threads");
+  const timer = server[kConnectionsCheckingInterval];
+  if (threads.isOfAnotherThread(server[serverSymbol]) || (threads.isOfAnotherThread(timer) && !timer!._destroyed))
+    threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -1046,6 +1055,8 @@ function setupConnectionsTracking(this: $Node.HttpServer) {
   if (this[kConnectionsCheckingInterval]) {
     clearInterval(this[kConnectionsCheckingInterval]);
   }
+  // As in Node, which has no list before 'listening', the earlier connections of another thread are not checked.
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(this[kConnections])) this[kConnections] = undefined;
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
   this[kConnectionsCheckingInterval]!.unref();
@@ -2607,6 +2618,7 @@ if (IS_COMPILED_AHEAD_OF_TIME) {
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.HttpSocket) {
+  if (USES_THREADS) checkListeningThread(server);
   socket.server = server;
 
   const { timeout } = server;

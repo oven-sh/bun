@@ -371,6 +371,7 @@ function connectionListener(this: Server, socket) {
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
+  if (USES_THREADS && tlsServer) checkListeningThread(this);
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (tlsServer) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
@@ -378,6 +379,14 @@ function connectionListener(this: Server, socket) {
 
 function secureConnectionListener(this: Server, socket) {
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
+}
+
+// checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
+function checkListeningThread(server: Server) {
+  const threads = require("internal/threads");
+  const timer = server[kConnectionsCheckingInterval];
+  if (threads.isOfAnotherThread(server[serverSymbol]) || (threads.isOfAnotherThread(timer) && !timer._destroyed))
+    threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -602,6 +611,8 @@ function setupConnectionsTracking(this: any) {
   if (this[kConnectionsCheckingInterval]) {
     clearInterval(this[kConnectionsCheckingInterval]);
   }
+  // As in Node, which has no list before 'listening', the earlier connections of another thread are not checked.
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(this[kConnections])) this[kConnections] = undefined;
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
   this[kConnectionsCheckingInterval].unref();
@@ -1863,6 +1874,7 @@ function refuseRequest(socket, err) {
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server, socket) {
+  if (USES_THREADS) checkListeningThread(server);
   socket.server = server;
 
   const { timeout } = server;

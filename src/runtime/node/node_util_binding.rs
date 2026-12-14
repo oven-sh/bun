@@ -352,11 +352,7 @@ pub(crate) fn resolve_worker_url<'a>(
     Ok(url)
 }
 
-pub(crate) fn script_of_url(
-    _cx: &mut bun_jsc::bindgen::JsScope<'_>,
-    url: &[u8],
-    allows_blob_without_type: bool,
-) -> Option<BunString> {
+pub(crate) fn script_of_url(url: &[u8], allows_blob_without_type: bool) -> Option<BunString> {
     use crate::webcore::BlobExt as _;
     let decode = |bytes: &[u8]| BunString::clone_utf8(strings::without_utf8_bom(bytes));
     let Some(blob_id) = url.strip_prefix(b"blob:") else {

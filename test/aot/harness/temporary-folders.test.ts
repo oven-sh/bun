@@ -78,7 +78,7 @@ test.skipIf(isWindows || !!without("non-root user"))(
     } finally {
       chmodSync(join(dir, "first/unreadable"), 0o700);
     }
-    expect(readdirSync(String(dir)).sort()).toEqual(["bun-test-temporary-folders", "first", "third"]);
+    expect(readdirSync(dir).sort()).toEqual(["bun-test-temporary-folders", "first", "third"]);
     expect(readdirSync(lists)).toContain(list);
   },
 );

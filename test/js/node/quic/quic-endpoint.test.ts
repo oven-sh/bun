@@ -1087,13 +1087,14 @@ describe("ondatagramstatus", () => {
       await until(() => datagramPackets.length === 5);
       const [late, ...rest] = datagramPackets.splice(0);
 
-      // The server's first ACK has a gap where `late` belongs.
-      sendBatch(upstream, serverPort, rest.slice(0, 3));
-      await until(() => received.length === sent - 2 && serverPackets.length >= 1);
+      // The server's first ACK has a gap where `late` belongs. Read by itself, it must not reach four packet numbers
+      // higher, which is a loss, and lsquic leaves out one number at random.
+      sendBatch(upstream, serverPort, rest.slice(0, 2));
+      await until(() => received.length === sent - 3 && serverPackets.length >= 1);
       const withGap = serverPackets.length;
 
       // Its second ACK reaches higher and has no gap.
-      sendBatch(upstream, serverPort, [rest[3], late]);
+      sendBatch(upstream, serverPort, [late, ...rest.slice(2)]);
       await until(() => serverPackets.some(carriesMark));
       expect(serverPackets.findIndex(carriesMark)).toBeGreaterThan(withGap);
 

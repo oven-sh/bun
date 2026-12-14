@@ -639,7 +639,7 @@ impl EventTarget {
         }
         state.set_untrusted();
         Self::dispatch(this, cx, event)?;
-        Ok(state.get_return_value())
+        Ok(!state.get_default_prevented())
     }
 
     pub(crate) fn has_listeners_for<'a>(

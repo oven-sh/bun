@@ -77,9 +77,6 @@ enum Backing {
     Map(sys::Mmap),
 }
 
-// SAFETY: the buffer is plain bytes; ownership is unique to the entry map.
-unsafe impl Send for AlignedBlob {}
-
 /// Blobs displaced by an entry refresh. JSC providers hold raw spans into accepted blobs past the
 /// initial compile, so displaced blobs are retired (leaked), never freed — freeing is a UAF across
 /// the FFI boundary. Bounding this needs a JSC-side provider release hook first, not a cap here.

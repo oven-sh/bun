@@ -18,8 +18,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, Strong, StrongCell, host_fn};
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell, host_fn};
+use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
     SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport, us_bun_verify_error_t,
@@ -41,11 +41,11 @@ pub(crate) struct UpgradedDuplex {
     /// One ref for the open connection, one for the queued `start_tls` and one per entry point on the stack ([`Self::keep_alive`]). At zero the free is queued.
     ref_count: Cell<u32>,
     handle: bun_uws::TransportHandle,
-    connection_ref: JsCell<Option<RefPtr<Self>>>,
+    connection_ref: Cell<Option<RefPtr<Self>>>,
     /// The socket that hears this engine's events. `None` once it heard its close or its connect error.
     tls: SocketOwnerRef<TLSSocket, true>,
     /// Taken by `start_tls`.
-    ctx: JsCell<Option<bun_boringssl_sys::OwnedSslCtx>>,
+    ctx: Cell<Option<bun_boringssl_sys::OwnedSslCtx>>,
     is_open: Cell<bool>,
     role: TlsRole,
     server_verify: ServerVerify,
@@ -79,7 +79,7 @@ pub(crate) struct UpgradedDuplex {
     /// `wrapper` is still `None`. Dropping those bytes deadlocks the handshake
     /// forever, so stage them here and replay them from
     /// [`Self::drain_pending`] as soon as the engine is up.
-    pub pending_data: JsCell<Vec<u8>>,
+    pub pending_data: Cell<Vec<u8>>,
     /// The transport closed before the TLS engine existed (same window as
     /// [`Self::pending_data`]). Consumed by the queued `start_tls`.
     pub pending_close: Cell<bool>,
@@ -155,7 +155,7 @@ impl UpgradedDuplex {
     #[inline]
     fn debug_assert_kept_alive(&self) {
         debug_assert!(
-            self.ref_count.get() > u32::from(self.connection_ref.get().is_some()),
+            self.ref_count.get() > u32::from(self.connection_ref.is_some()),
             "UpgradedDuplex dispatch with no keep_alive() on the stack"
         );
     }
@@ -357,7 +357,7 @@ impl UpgradedDuplex {
         }
         // Engine not up yet - `start_tls` is still queued. Stage the bytes;
         // `drain_pending` feeds them in as soon as the engine is up.
-        self.pending_data.with_mut(|p| p.extend_from_slice(data));
+        self.pending_data.extend_from_slice(data);
     }
 
     /// Replays the bytes that arrived before the engine existed. [`Self::start_tls`] calls it once the engine is up.
@@ -369,7 +369,7 @@ impl UpgradedDuplex {
         if self.wrapper_ref().is_none() {
             return;
         }
-        if self.pending_data.get().is_empty() {
+        if self.pending_data.is_empty() {
             self.drain_pending_shutdown();
             return;
         }
@@ -465,9 +465,9 @@ impl UpgradedDuplex {
         let this = bun_core::heap::into_raw(Box::new(UpgradedDuplex {
             ref_count: Cell::new(1),
             handle: Default::default(),
-            connection_ref: JsCell::new(None),
+            connection_ref: Cell::new(None),
             tls: SocketOwnerRef::new(Some(tls)),
-            ctx: JsCell::new(Some(ctx)),
+            ctx: Cell::new(Some(ctx)),
             is_open: Cell::new(false),
             role,
             server_verify,
@@ -482,7 +482,7 @@ impl UpgradedDuplex {
             on_data_callback: Cell::new(JSValue::ZERO),
             on_end_callback: Cell::new(JSValue::ZERO),
             on_close_callback: Cell::new(JSValue::ZERO),
-            pending_data: JsCell::new(Vec::new()),
+            pending_data: Cell::new(Vec::new()),
             pending_close: Cell::new(false),
             pending_shutdown: Cell::new(false),
             paused_origin: Cell::new(false),

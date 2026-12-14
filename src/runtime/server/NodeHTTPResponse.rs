@@ -65,7 +65,7 @@ mod connection {
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// interior mutability via `Cell` / `JsCell`.
 /// `NodeHTTPResponse`, declared in `NodeHTTPResponse.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct NodeHTTPResponse {
@@ -89,7 +89,7 @@ pub(crate) struct NodeHTTPResponse {
     /// body. Moved off the connection's single per-parse buffer the moment the
     /// body finishes (still inside the parser), because a pipelined request's
     /// parse would otherwise overwrite it before this request's JS reads it.
-    pub(crate) request_trailers: JsCell<Vec<u8>>,
+    pub(crate) request_trailers: Cell<Vec<u8>>,
     /// The JS wrapper. The server socket roots it for as long as `get_this_value()` returns it.
     this_value: Cell<JSValue>,
     /// node:http: this request's header section captured at dispatch as
@@ -97,7 +97,7 @@ pub(crate) struct NodeHTTPResponse {
     /// req.headers materialize lazily instead of paying 2N JSStrings + a
     /// JSArray on every request. headersObject reads it and leaves it in
     /// place; takeRawHeaders empties it.
-    raw_request_headers: JsCell<CapturedHeaders>,
+    raw_request_headers: Cell<CapturedHeaders>,
     pub(crate) bytes_written: Cell<usize>,
 
     /// Number of bytes at the end of `pending_pinned_write_owner` that the socket has not accepted yet.
@@ -106,7 +106,7 @@ pub(crate) struct NodeHTTPResponse {
     /// `Utf8WithString` (holds the WTFStringImpl ref) or a `Buffer`
     /// view. The cached `pendingWriteBuffer` slot GC-roots the JS cell; for
     /// buffers the underlying ArrayBuffer is additionally `pin()`ed.
-    pending_pinned_write_owner: JsCell<crate::node::StringOrBuffer<'static>>,
+    pending_pinned_write_owner: Cell<crate::node::StringOrBuffer<'static>>,
 
     /// Held while the deferred flush is registered.
     auto_flush_ref: Cell<Option<RefPtr<Self>>>,
@@ -2040,7 +2040,7 @@ impl NodeHTTPResponse {
         if self.pending_pinned_write_len.take() > 0 {
             let owner = (self.pending_pinned_write_owner).replace(StringOrBuffer::EMPTY);
             if let StringOrBuffer::Buffer(bytes) = &owner {
-                bytes.buffer.unpin();
+                bytes.unpin();
             }
             drop(owner);
             let this_value = if js_this.is_empty() {
@@ -2438,7 +2438,7 @@ impl NodeHTTPResponse {
                 let remaining = tail.len() as c_uint;
                 debug_assert!(!is_pinned || matches!(string_or_buffer, StringOrBuffer::Buffer(_)));
                 if let StringOrBuffer::Buffer(bytes) = &mut string_or_buffer {
-                    bytes.buffer.pinned = is_pinned;
+                    bytes.pinned = is_pinned;
                 }
                 // `string_or_buffer` owns the bytes (WTFStringImpl ref /
                 // borrowed ArrayBuffer / encoded Vec); move it so it
@@ -2702,7 +2702,7 @@ impl NodeHTTPResponse {
         cx: &mut JsScope<'a>,
         headers: JsLocal<'a>,
     ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
-        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        let captured = self.raw_request_headers.take();
         if captured.is_empty() {
             return Ok(JsLocal::UNDEFINED);
         }
@@ -2715,7 +2715,7 @@ impl NodeHTTPResponse {
         &self,
         cx: &mut JsScope<'a>,
     ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
-        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        let captured = self.raw_request_headers.take();
         if captured.is_empty() {
             return Ok(JsLocal::UNDEFINED);
         }
@@ -2917,12 +2917,12 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         body_read_ref: jsc::Ref::default(),
         pending_ref: Cell::new(None),
         promise: Cell::new(None),
-        request_trailers: JsCell::new(Vec::new()),
+        request_trailers: Cell::new(Vec::new()),
         this_value: Cell::new(JSValue::ZERO),
-        raw_request_headers: JsCell::new(raw_request_headers),
+        raw_request_headers: Cell::new(raw_request_headers),
         bytes_written: Cell::new(0),
         pending_pinned_write_len: Cell::new(0),
-        pending_pinned_write_owner: JsCell::new(crate::node::StringOrBuffer::EMPTY),
+        pending_pinned_write_owner: Cell::new(crate::node::StringOrBuffer::EMPTY),
         auto_flush_ref: Cell::new(None),
         held: JsCell::new(None),
     });

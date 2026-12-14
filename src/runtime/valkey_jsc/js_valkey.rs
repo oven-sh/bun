@@ -14,7 +14,7 @@ use bun_jsc::{
     self as jsc, GlobalRef, JSArray, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue,
     JsCell, JsResult, Strong,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sql_jsc::shared::server_identity;
 use bun_uws as uws;
 use bun_uws::TlsRole;
@@ -236,7 +236,7 @@ pub(crate) struct RefCountedTimer<T> {
     // Must be first (offset 0): `dispatch.rs` recovers `*mut JSValkeyClient`
     // from the fired `*const EventLoopTimer` via `offset_of!(.., timer)`.
     event_loop_timer: Timer::OwnedTimer,
-    held_ref: JsCell<Option<T>>,
+    held_ref: Cell<Option<T>>,
 }
 
 const _: () = assert!(core::mem::offset_of!(RefCountedTimer<()>, event_loop_timer) == 0);
@@ -245,7 +245,7 @@ impl<T> RefCountedTimer<T> {
     fn new(tag: Timer::Tag) -> Self {
         Self {
             event_loop_timer: Timer::OwnedTimer::init_paused(tag),
-            held_ref: JsCell::new(None),
+            held_ref: Cell::new(None),
         }
     }
 
@@ -275,7 +275,7 @@ impl<T> RefCountedTimer<T> {
                 .vm
                 .timer_insert(Timer::OwnedTimer::node(&raw const self.event_loop_timer))
         };
-        if self.held_ref.get().is_none() {
+        if self.held_ref.is_none() {
             self.held_ref.set(Some(hold()));
         }
     }
@@ -297,8 +297,8 @@ impl<T> RefCountedTimer<T> {
 
 impl Drop for JSValkeyClient {
     fn drop(&mut self) {
-        debug_assert!(self.timer.held_ref.get().is_none());
-        debug_assert!(self.reconnect_timer.held_ref.get().is_none());
+        debug_assert!(self.timer.held_ref.is_none());
+        debug_assert!(self.reconnect_timer.held_ref.is_none());
         AutoFlusher::unregister_deferred_microtask_with_type(self, self.vm);
         self.ref_count.assert_no_refs();
     }

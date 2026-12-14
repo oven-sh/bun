@@ -229,7 +229,7 @@ pub(crate) fn on_internal_message_primary<'a>(
 
 pub(crate) fn handle_internal_message_primary(
     global: &JSGlobalObject,
-    subprocess: &Subprocess<'_>,
+    subprocess: &Subprocess,
     message: JSValue,
 ) -> JsResult<()> {
     let Some(ipc_data) = subprocess.ipc() else {
@@ -244,8 +244,7 @@ pub(crate) fn handle_internal_message_primary(
 
     // TODO: investigate if "ack" and "seq" are observable and if they're not, remove them entirely.
     if let Some(p) = message.get(global, "ack")? {
-        if p.is_int32() {
-            let ack = p.as_int32();
+        if let Some(ack) = p.get_int32() {
             let entry = ipc_data.internal_msg_queue.with_mut(|q| {
                 let cb = q.callbacks.get(&ack).and_then(|s| s.get());
                 if q.callbacks.contains_key(&ack) {
@@ -403,13 +402,6 @@ pub(crate) fn cluster_raw_bind<'a>(
         use core::ffi::c_int;
         use core::net::{Ipv4Addr, Ipv6Addr};
 
-        let (is_udp, atype): (bool, i32) = match address_type {
-            BindAddressType::Udp(name) => (true, if name == b"udp6" { 6 } else { 4 }),
-            BindAddressType::Family(6.0) => (false, 6),
-            BindAddressType::Family(-1.0) => (false, -1),
-            BindAddressType::Family(_) | BindAddressType::Ignored(_) => (false, 4),
-        };
-
         use bun_uws::udp::raw::{bsd_close_socket, bsd_create_socket};
 
         fn create_and_bind(
@@ -444,9 +436,9 @@ pub(crate) fn cluster_raw_bind<'a>(
             Ok(fd)
         }
 
-        if atype == -1 {
+        fn bind_pipe(address: BindAddress<'_>) -> BindResult {
             let BindAddress::Text(path_bytes) = address else {
-                return Ok(BindResult::Errno(-(libc::EINVAL)));
+                return BindResult::Errno(-(libc::EINVAL));
             };
             let mut err: c_int = 0;
             // SAFETY: `path_bytes` is readable for its length, and `err` is a live local.
@@ -458,23 +450,22 @@ pub(crate) fn cluster_raw_bind<'a>(
                 )
             };
             if fd < 0 {
-                return Ok(BindResult::Errno(-err));
+                return BindResult::Errno(-err);
             }
-            return Ok(BindResult::Handle(BoundHandle {
+            BindResult::Handle(BoundHandle {
                 fd: fd as u64,
                 port: -1,
-            }));
+            })
         }
 
-        let family: c_int = if atype == 6 {
-            libc::AF_INET6
-        } else {
-            libc::AF_INET
-        };
-        let socktype: c_int = if is_udp {
-            libc::SOCK_DGRAM
-        } else {
-            libc::SOCK_STREAM
+        let (family, socktype) = match address_type {
+            BindAddressType::Udp(b"udp6") => (libc::AF_INET6, libc::SOCK_DGRAM),
+            BindAddressType::Udp(_) => (libc::AF_INET, libc::SOCK_DGRAM),
+            BindAddressType::Family(6.0) => (libc::AF_INET6, libc::SOCK_STREAM),
+            BindAddressType::Family(-1.0) => return Ok(bind_pipe(address)),
+            BindAddressType::Family(_) | BindAddressType::Ignored(_) => {
+                (libc::AF_INET, libc::SOCK_STREAM)
+            }
         };
 
         let bound = if let BindAddress::Text(addr_bytes) = address {

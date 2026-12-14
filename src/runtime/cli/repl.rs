@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::Transpiler;
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -1978,11 +1978,14 @@ impl<'a> Repl<'a> {
         // Create arena for parsing
         let arena = bun_alloc::Arena::new();
 
+        // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
+        let transpiler = unsafe { vm.transpiler.get_mut() };
+        let mut host = ParserHost::new(transpiler, None, vm.log, None);
+        let options = host.options;
+
         // Set up parser options with repl_mode enabled
-        let mut opts = bun_js_parser::ParserOptions::init(
-            vm.transpiler.get().options.jsx.clone(),
-            bun_ast::Loader::Tsx,
-        );
+        let mut opts =
+            bun_js_parser::ParserOptions::init(options.jsx.clone(), bun_ast::Loader::Tsx);
         opts.repl_mode = true;
         opts.features.dead_code_elimination = false; // REPL needs all code
         opts.features.top_level_await = true; // Enable top-level await in REPL
@@ -1994,11 +1997,8 @@ impl<'a> Repl<'a> {
         // until that pass. Lowering wraps the declaration in `try/finally` first,
         // which the REPL transform passes through intact.
 
-        let define = &vm.transpiler.get().options.define;
-        opts.macro_remap = Some(&vm.transpiler.get().options.macro_remap);
-        // SAFETY: JS thread; the VM outlives the parse.
-        opts.macro_context =
-            Some(unsafe { Transpiler::macro_context(vm.transpiler.as_ptr(), vm.log, None) });
+        let define = &options.define;
+        opts.macro_remap = Some(&options.macro_remap);
 
         // Create log for errors
         let log = bun_ast::Log::init();
@@ -2012,7 +2012,7 @@ impl<'a> Repl<'a> {
             Err(_) => return None,
         };
 
-        let parse_result = match parser.parse() {
+        let parse_result = match parser.parse_with(Some(&mut host), None) {
             Ok(r) => r,
             Err(_) => return None,
         };

@@ -159,7 +159,7 @@ where
                 }
 
                 if self.unknown_long_flags_are_errors && !self.iter.last_is_from_bun_options() {
-                    let next = self.iter.remain().first().copied().unwrap_or_default();
+                    let next = self.iter.remain().next().unwrap_or_default();
                     let is_own_flag =
                         |name: &[u8]| params.iter().any(|param| param.names.matches_long(name));
                     let Some(value_is_next_arg) =
@@ -343,7 +343,7 @@ where
                 let value_is_next_arg = from
                     .strip_prefix(full_arg)
                     .and_then(|rest| rest.strip_prefix(b"="))
-                    .is_some_and(|value| self.iter.remain().first() == Some(&value));
+                    .is_some_and(|value| self.iter.remain().next() == Some(value));
                 if value_is_next_arg {
                     let _ = self.iter.next();
                 }
@@ -1227,8 +1227,8 @@ mod tests {
             self.args.next()
         }
 
-        fn remain(&self) -> &[&'a [u8]] {
-            self.args.remain
+        fn remain(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+            self.args.remain()
         }
 
         fn last_is_from_bun_options(&self) -> bool {

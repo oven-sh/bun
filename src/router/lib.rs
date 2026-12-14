@@ -700,7 +700,7 @@ impl Route {
         let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
             let abs_path = entry.build_abs_path().ok_or(())?;
             let opened;
-            let fd = if let Some(cached) = entry.cache().fd.unwrap_valid() {
+            let fd = if let Some(cached) = entry.fd().unwrap_valid() {
                 cached
             } else {
                 match bun_sys::open_file_absolute_z(&abs_path, bun_sys::OpenFlags::READ_ONLY) {

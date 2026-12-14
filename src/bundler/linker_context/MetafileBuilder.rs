@@ -44,7 +44,9 @@ use bun_ast::ExportsKind;
 use bun_ast::ImportKind;
 use bun_ast::ImportRecordFlags;
 
-use crate::chunk::{Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking};
+use crate::chunk::{
+    ChunkOutput, Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking,
+};
 use crate::options::Loader;
 use crate::{Chunk, Index, LinkerContext};
 
@@ -457,17 +459,16 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     }
 
     // Break output into pieces and resolve chunk references to final paths
-    let alloc = c.arena();
-    let mut intermediate = c.break_output_into_pieces(
-        alloc,
-        &mut j,
-        u32::try_from(chunks.len()).expect("int cast"),
-    )?;
+    let mut output = ChunkOutput {
+        intermediate_output: c
+            .break_output_into_pieces(j, u32::try_from(chunks.len()).expect("int cast"))?,
+        ..Default::default()
+    };
 
     // Get final output with all chunk references resolved.
     // `code()` takes the dummy chunk and the full slice as `&`, so pass
     // `&chunks[0]` directly — overlapping shared borrows are fine.
-    let code_result = intermediate.code(
+    let code_result = output.code(
         None,
         c.bundle,
         &c.graph,

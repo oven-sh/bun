@@ -251,10 +251,17 @@ function cannotIterate(stream: any): boolean {
 /** Whether a stream of this thread emits it, or a server emits it with such a stream. */
 function isEventOfOwnStream(emitter: object, argument: unknown): boolean {
   const stream: any = WeakMapPrototypeHas.$call(threadsInListen, emitter) ? argument : emitter;
-  const owner = stream?.$owningThread;
-  return (
-    owner !== undefined && !isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)
-  );
+  try {
+    const owner = stream?.$owningThread;
+    return (
+      owner !== undefined &&
+      !isOfAnotherThread(stream, owner) &&
+      !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)
+    );
+  } catch {
+    // It is restricted, or a revoked Proxy.
+    return false;
+  }
 }
 
 /** Of two threads that each write, call this and read, at least one sees the other's write. */

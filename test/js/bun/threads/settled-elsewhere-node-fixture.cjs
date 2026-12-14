@@ -622,6 +622,17 @@ const rows = {
     await new Promise(resolve => net.connect(port, "127.0.0.1").on("error", noop).on("close", resolve).resume());
     server.close();
   },
+  async "captureRejections: a server emits what cannot be read"(elsewhere) {
+    await using server = capturing(() => net.createServer()).on("custom", () => elsewhere(boom, "reject"));
+    await listen(server);
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    const [restricted] = new Thread(() => [Thread.restrict({})]).join();
+    for (const value of [proxy, restricted]) {
+      server.emit("custom", value);
+      isBoom(...(await here(once(server, "error"))));
+    }
+  },
   async "captureRejections: http.Server"(elsewhere) {
     const http = require("node:http");
     const server = capturing(() => http.createServer(() => elsewhere(boom, "reject")));

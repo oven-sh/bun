@@ -75,51 +75,42 @@ fn generate_congruent(
     const CHECKS: c_int = BN_prime_checks_for_generation;
     /// A factor `q` of `add` is at most `add`, so neither `q` nor `2 * q + 1` is more than two steps away.
     const COMMON_FACTOR_STEPS: u64 = 3;
-    /// Among `2^63` candidates there are primes.
-    const ENOUGH_FREE_BITS: u32 = 64;
     // A short candidate can be one of the small primes.
     let primes = (bits > 32).then(small_odd_primes);
+    let mut is_result = |candidate: &BIGNUM, max_bits: u32| {
+        should_continue().then_some(())?;
+        Some(
+            (bits.cast_unsigned()..=max_bits).contains(&candidate.num_bits())
+                && !(primes.as_ref())
+                    .map_or(Some(false), |it| has_small_factor(kind, candidate, it))?
+                && candidate.is_prime(CHECKS, &mut should_continue)?
+                && (kind == PrimeKind::Any
+                    || (candidate.rshift1()?).is_prime(CHECKS, &mut should_continue)?),
+        )
+    };
     let round_to_congruent = |number: OwnedBignum| number.sub(&*number.rem(add)?)?.add(rem);
 
-    let mut candidate = round_to_congruent(OwnedBignum::random(bits)?)?;
-    let has_common_factor = has_common_factor(kind, add, rem)?;
-    if has_common_factor {
-        candidate = rem.try_clone()?;
-    }
-    let steps = if has_common_factor {
-        COMMON_FACTOR_STEPS
+    let mut candidate = round_to_congruent(OwnedBignum::power_of_two(bits - 1)?)?;
+    let mut steps = u64::MAX;
+    if has_common_factor(kind, add, rem)? {
+        (candidate, steps) = (rem.try_clone()?, COMMON_FACTOR_STEPS);
     } else {
-        u64::MAX
-    };
-    // The tests take variable time on what they reject, so that must say nothing about the result.
-    let draws_independently =
-        !has_common_factor && add.num_bits() + ENOUGH_FREE_BITS <= bits.cast_unsigned();
-    let mut allow_longer = has_common_factor;
-    for _ in 0..steps {
-        if !should_continue() {
-            return None;
+        // At least as many draws as there are candidates of the requested length.
+        let free_bits = bits.cast_unsigned().saturating_sub(add.num_bits());
+        for _ in 0..1u64.checked_shl(free_bits).unwrap_or(u64::MAX) {
+            // The tests take variable time on what they reject, so that must say nothing about the result.
+            let drawn = round_to_congruent(OwnedBignum::random(bits)?)?;
+            if is_result(&drawn, bits.cast_unsigned())? {
+                return Some(drawn);
+            }
         }
-        let length = candidate.num_bits().cmp(&bits.cast_unsigned());
-        if (length.is_eq() || length.is_gt() && allow_longer)
-            && !(primes.as_ref())
-                .map_or(Some(false), |it| has_small_factor(kind, &candidate, it))?
-            && candidate.is_prime(CHECKS, &mut should_continue)?
-            && (kind == PrimeKind::Any
-                || candidate
-                    .rshift1()?
-                    .is_prime(CHECKS, &mut should_continue)?)
-        {
+    }
+    // A longer prime only if none has the requested length.
+    for _ in 0..steps {
+        if is_result(&candidate, u32::MAX)? {
             return Some(candidate);
         }
-        candidate = if draws_independently {
-            round_to_congruent(OwnedBignum::random(bits)?)?
-        } else if length.is_gt() && !allow_longer {
-            // A longer prime only if none has the requested length.
-            allow_longer = true;
-            round_to_congruent(OwnedBignum::power_of_two(bits - 1)?)?
-        } else {
-            candidate.add(add)?
-        };
+        candidate = candidate.add(add)?;
     }
     None
 }

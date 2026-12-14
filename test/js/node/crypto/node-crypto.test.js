@@ -1446,7 +1446,7 @@ describe("generatePrimeSync()", () => {
 
   // A search that goes on from a candidate to its neighbor finds those more often, and doubles the mean.
   it("does not prefer primes that follow a long gap", () => {
-    const [bits, add, totient, samples] = [80, 30030n, 5760, 200];
+    const [bits, add, totient, samples] = [64, 30030n, 5760, 200];
     let steps = 0;
     for (let i = 0; i < samples; i++) {
       let candidate = crypto.generatePrimeSync(bits, { add, rem: add - 1n, bigint: true });
@@ -2754,7 +2754,7 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
 it("callbacks receive objects of the caller's realm", async () => {
   const { promise, resolve, reject } = Promise.withResolvers();
   new ShadowRealm().evaluate(`(done, fail) => {
-    Promise.all([import("node:crypto"), import("node:util")]).then(async ([crypto, { promisify }]) => {
+    Promise.all([import("node:crypto"), import("node:util"), import("node:vm")]).then(async ([crypto, { promisify }, vm]) => {
       const { privateKey } = crypto.generateKeyPairSync("ed25519");
       const results = {
         scrypt: await promisify(crypto.scrypt)("a", "b", 8, { N: 2 }),
@@ -2765,7 +2765,7 @@ it("callbacks receive objects of the caller's realm", async () => {
         generatePrime: await promisify(crypto.generatePrime)(8),
         error: await promisify(crypto.generatePrime)(1).catch(error => error),
         randomFill: await new Promise(resolve => {
-          const buffer = new ArrayBuffer(8);
+          const buffer = vm.runInNewContext("new ArrayBuffer(8)");
           crypto.randomFill(buffer, resolve);
           buffer.transfer();
         }),
@@ -2826,13 +2826,14 @@ describe.concurrent("temporary copies", () => {
       const key = crypto.createPrivateKey(require("node:fs").readFileSync("rsa_private_2048.pem"));
       // From the middle, since the allocator writes at the start of what it frees.
       const secret = key.export({ format: "der", type: "pkcs8" }), needle = secret.subarray(600, 632);
-      const text = secret.toString("hex", 0, secret.length >> 1), textNeedle = Buffer.from(text.slice(600, 632));
+      // Only its UTF-8 has the needle, so what the collector frees of it does not count.
+      const text = secret.map(byte => byte | 0x80).toString("latin1", 0, secret.length >> 1), textNeedle = Buffer.from(text.slice(300, 316));
       const hkdf = await subtle.importKey("raw", zeros, "HKDF", false, ["deriveBits"]);
       const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), retained = [], buffers = [];
       for (let i = 0; i < 20; i++) {
         ${call};
-        // The sizes of a copy, of one with a header, of one in a buffer that has doubled to 2 KiB, and of two bytes for each character.
-        for (const extra of [0, 0, 16, 16, 800, 800, 1300, 1300]) buffers.push(Buffer.allocUnsafeSlow(secret.length + extra));
+        // The sizes of a copy, of one with a header, and of one in a buffer that has doubled to 2 KiB.
+        for (const extra of [0, 0, 16, 16, 800, 800]) buffers.push(Buffer.allocUnsafeSlow(secret.length + extra));
       }
       console.log(buffers.filter(buffer => buffer.includes(needle) || buffer.includes(textNeedle)).length);
     `;
@@ -2850,8 +2851,8 @@ describe.concurrent("temporary copies", () => {
     `crypto.createHmac("sha256", secret).digest()`,
     `crypto.hkdfSync("sha256", secret, "", "", 16)`,
     `crypto.pbkdf2Sync(secret, "", 1, 16, "sha256")`,
-    `crypto.pbkdf2Sync("\\xe9" + text, "", 1, 16, "sha256")`,
-    `crypto.scryptSync("\\xe9" + text, "", 16, { N: 2 })`,
+    `crypto.pbkdf2Sync(text, "", 1, 16, "sha256")`,
+    `crypto.scryptSync(text, "", 16, { N: 2 })`,
     `await promisify(crypto.pbkdf2)(secret, "", 1, 16, "sha256")`,
     `await promisify(crypto.scrypt)(secret, "", 16, { N: 2 })`,
     `await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: secret, info: zeros }, hkdf, 128)`,

@@ -639,8 +639,8 @@ describe("X509Certificate.toLegacyObject()", () => {
   test("raw is a copy", () => {
     const cert = createCertificate({});
     const { raw } = cert.toLegacyObject();
-    expect(raw).not.toBe(cert.raw);
     expect(raw).toEqual(cert.raw);
+    expect(raw.fill(0)).not.toEqual(cert.raw);
   });
 });
 

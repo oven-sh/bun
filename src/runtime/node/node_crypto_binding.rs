@@ -86,6 +86,8 @@ enum RandomFillJob {
 #[derive(bun_jsc::JsAffine)]
 struct RandomFillJs {
     callback: Strong,
+    /// The caller's global object, which may not be the thread's default one.
+    realm: Strong,
     value: ProtectedJSValue,
     /// The `WebAssembly.Memory` that `value` is a view of. `grow()` detaches `value`.
     memory: Option<ProtectedJSValue>,
@@ -127,9 +129,9 @@ impl JobContext for RandomFillJob {
             let target = js.memory.as_ref().unwrap_or(&js.value).value();
             if !ArrayBuffer::write_to_live(target, offset, &scratch) {
                 let error = JsScope::of(global, |cx| {
-                    let buffer = JsLocal::new(&cx.heap, js.value.value()).downcast();
-                    let cx =
-                        (buffer.and_then(|it| cx.in_realm_of(it))).expect("a buffer has a realm");
+                    let realm = JsLocal::new(&cx.heap, js.realm.get()).downcast();
+                    let cx = (realm.and_then(|it| cx.in_realm_of(it)))
+                        .expect("a global object is a realm");
                     let message = "The buffer was detached or resized before it was filled";
                     (util::operation_failed(&cx.heap, message).into_value(cx)).map(JsLocal::to_js)
                 });
@@ -160,6 +162,7 @@ fn schedule(
         job,
         RandomFillJs {
             callback: Strong::create(callback.with_async_context_if_needed(global), global),
+            realm: Strong::create(global.to_js_value(), global),
             value: value.protected(),
             memory: memory.map(JSValue::protected),
         },

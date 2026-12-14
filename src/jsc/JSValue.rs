@@ -2537,8 +2537,7 @@ impl JSValue {
         }
     }
 
-    /// `JSValue.toFmt(formatter)` — reset `formatter` for a
-    /// fresh top-level format of `self` and return a `Display` adapter.
+    /// Updates the stack check of `formatter` and returns a `Display` adapter for `self`.
     ///
     /// The `Formatter` releases any owned `map_node` in `Drop`, so reusing a
     /// formatter that already owns a `map_node` is handled at end-of-scope.
@@ -2548,7 +2547,6 @@ impl JSValue {
         self,
         formatter: &'a mut crate::console_object::Formatter<'b>,
     ) -> crate::console_object::formatter::ZigFormatter<'a, 'b> {
-        formatter.remaining_values = bun_ptr::RawSlice::EMPTY;
         formatter.stack_check.update();
         crate::console_object::formatter::ZigFormatter::new(formatter, self)
     }

@@ -9,9 +9,9 @@ pub(crate) mod visit_stmt;
 use crate::lexer as js_lexer;
 use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
-    FnOnlyDataVisit, FnOrArrowDataVisit, Form, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
-    RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs, VisitArgsOpts,
-    VisitDeclOpts, is_eval_or_arguments,
+    FnOnlyDataVisit, FnOrArrowDataVisit, Form, HookCalls, ImportItemForNamespaceMap,
+    PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
+    UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
@@ -32,7 +32,6 @@ use bun_collections::VecExt;
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::StrictModeKind;
 use bun_collections::HashMap;
-use core::ptr::NonNull;
 
 // In the AST crate, ListManaged is arena-backed.
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
@@ -165,22 +164,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if self.options.features.react_fast_refresh {
-            // react_refresh.hook_ctx_storage is `Option<NonNull<Option<HookContext>>>`
-            // pointing at a stack-local on the visitStmt caller frame.
-            // `ReactRefresh::hook_ctx_mut` centralises the raw-pointer deref and returns a
-            // borrow detached from `self` (the storage is on the caller's stack frame), so
-            // it can be held across the `&mut self` method call below.
-            // There is no storage for a method, which takes no signature.
-            if let Some(hook) = self
-                .react_refresh
-                .hook_ctx_mut()
-                .and_then(|hook_ctx| hook_ctx.as_ref())
-            {
-                // `handle_react_refresh_post_visit_function_body` does not re-enter
-                // `hook_ctx_storage` (it only touches `stmts` and unrelated `P` fields).
-                self.handle_react_refresh_post_visit_function_body(&mut stmts, hook);
-            }
+        if let HookCalls::Seen(hook) = &self.react_refresh.hook_calls {
+            self.handle_react_refresh_post_visit_function_body(&mut stmts, hook.signature_cb);
         }
 
         func.body = G::FnBody {
@@ -292,29 +277,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let prev_macro_call_count = self.macro_call_count;
                 let orig_dead = self.is_control_flow_dead;
                 let orig_in_deleted = self.in_deleted_export;
-                // `replacement` is a `BackRef` so the
-                // borrow of `self.options` does not survive across `visit_expr_as(&mut self)`.
-                // `BackRef` invariant: `self.options.features.replace_exports` is never mutated
-                // during the visit pass, so the entry strictly outlives this loop body.
-                let mut replacement: Option<
-                    bun_ptr::BackRef<crate::parser::Runtime::ReplaceableExport>,
-                > = None;
+                let mut replacement = None;
                 if can_replace_exports {
                     if let BData::BIdentifier(id) = decl.binding.data {
                         let id_ref = id.r#ref;
                         let name = self.load_name_from_ref(id_ref);
-                        let found = self
-                            .options
-                            .features
-                            .replace_exports
-                            .get_ptr(name)
-                            .map(|r| (bun_ptr::BackRef::new(r), r.is_replace()));
-                        if let Some((ptr, is_replace)) = found {
-                            replacement = Some(ptr);
-                            if self.options.features.dead_code_elimination && !is_replace {
-                                self.is_control_flow_dead = true;
-                                self.in_deleted_export = true;
-                            }
+                        replacement = self.export_replacement(name);
+                        if self.options.features.dead_code_elimination
+                            && replacement.is_some_and(|it| !it.is_replace())
+                        {
+                            self.is_control_flow_dead = true;
+                            self.in_deleted_export = true;
                         }
                     }
                 }
@@ -359,25 +332,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 decl.value = Some(val);
                 self.decorator_class_name = prev_decorator_class_name;
 
-                if self.options.features.react_fast_refresh {
-                    // When hooks are immediately assigned to something, we need to hash the binding.
-                    if let Some(last_hook) = self.react_refresh.last_hook_seen {
-                        if let Some(call) = val.data.e_call() {
-                            if core::ptr::eq(last_hook, &raw const *call) {
-                                // disjoint field borrows — `react_refresh.hook_ctx_storage`
-                                // points at caller-frame stack storage (detached lifetime via
-                                // `hook_ctx_mut`), and `symbols` is an independent field of `P`.
-                                let hasher = &mut self
-                                    .react_refresh
-                                    .hook_ctx_mut()
-                                    .unwrap()
-                                    .as_mut()
-                                    .unwrap()
-                                    .hasher;
-                                decl.binding.data.write_to_hasher(hasher, &self.symbols);
-                            }
-                        }
-                    }
+                // When hooks are immediately assigned to something, we need to hash the binding.
+                if let HookCalls::Seen(hook) = &mut self.react_refresh.hook_calls
+                    && let Some(call) = val.data.e_call()
+                    && self.react_refresh.last_hook_seen == Some(call)
+                {
+                    decl.binding
+                        .data
+                        .write_to_hasher(&mut hook.hasher, &self.symbols);
                 }
 
                 if self.should_unwrap_common_js_to_esm() {
@@ -566,10 +528,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.is_control_flow_dead = orig_dead;
                     self.in_deleted_export = orig_in_deleted;
                     if let BData::BIdentifier(_) = decl.binding.data {
-                        if let Some(_ptr) = replacement {
-                            // `BackRef::get` — entry lives in `self.options.features.replace_exports`,
-                            // which is not mutated during the visit pass.
-                            let replacer = _ptr.get();
+                        if let Some(replacer) = replacement {
                             if !self.replace_decl_and_possibly_remove(decl, replacer) {
                                 continue 'outer;
                             }
@@ -594,16 +553,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let BData::BIdentifier(id) = decl.binding.data {
                     let id_ref = id.r#ref;
                     let name = self.load_name_from_ref(id_ref);
-                    if let Some(_ptr) = self
-                        .options
-                        .features
-                        .replace_exports
-                        .get_ptr(name)
-                        .map(bun_ptr::BackRef::new)
-                    {
-                        // `BackRef::get` — entry lives in `self.options.features.replace_exports`,
-                        // which is not mutated during the visit pass.
-                        let replacer = _ptr.get();
+                    if let Some(replacer) = self.export_replacement(name) {
                         if !self.replace_decl_and_possibly_remove(decl, replacer) {
                             continue 'outer;
                         }
@@ -1511,7 +1461,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // path (`?`) skips restore; acceptable because callers `.expect()` or
             // propagate fatally (parse abort) — no resumption after error.
 
-            let mut before: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
             let mut after: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
 
             // Preprocess TypeScript enums to improve code generation. Otherwise
@@ -1539,16 +1488,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut visited: ListManaged<'a, Stmt> =
                 ListManaged::with_capacity_in(stmts.len(), p.arena);
 
-            let prev_nearest_stmt_list = p.nearest_stmt_list;
-            // BACKREF — `before` outlives this block; raw NonNull avoids
-            // the `&'a mut` borrow conflict. Derive via `addr_of_mut!` (no intermediate
-            // `&mut`) so the pointer shares the local's base tag and survives the
-            // direct `&mut before` reborrows in the loop below (Stacked Borrows).
-            p.nearest_stmt_list = NonNull::new(core::ptr::addr_of_mut!(before));
+            let prev_nearest_stmt_list = p.nearest_stmt_list.replace(ListManaged::new_in(p.arena));
 
             let mut preprocessed_enum_i: usize = 0;
 
             'stmt_loop: for stmt in stmts.iter_mut() {
+                let mut hoisted_start = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1567,7 +1512,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .kind
                                     == SymbolKind::HoistedFunction
                             {
-                                break 'list_getter &mut before;
+                                hoisted_start = Some(visited.len());
                             }
                         }
                         StmtData::SEnum(_) => {
@@ -1583,6 +1528,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     break 'list_getter &mut visited;
                 };
                 p.visit_and_append_stmt(list, stmt)?;
+                if let Some(start) = hoisted_start
+                    && let Some(before) = &mut p.nearest_stmt_list
+                {
+                    before.extend_from_slice(&visited[start..]);
+                    visited.truncate(start);
+                }
                 // Outlined functions can use variables from this scope, so they can't go at the end of the module.
                 if p.react_compiler_outlined_from_nested.len() > outlined_around {
                     visited.extend(
@@ -1591,6 +1542,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
             }
+
+            let mut before = core::mem::replace(&mut p.nearest_stmt_list, prev_nearest_stmt_list)
+                .unwrap_or_else(|| ListManaged::new_in(p.arena));
 
             // Transform block-level function declarations into variable declarations
             if before.len() > 0 {
@@ -1748,8 +1702,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             stmts.extend_from_slice(&visited[..visited_count]);
             stmts.extend_from_slice(&after);
 
-            // manual restore for the block-level `defer`s
-            p.nearest_stmt_list = prev_nearest_stmt_list;
             p.is_control_flow_dead = old_is_control_flow_dead;
         }
 

@@ -27,11 +27,10 @@ use crate::generated_bindgen::message_port::{
     BroadcastChannelForInspect, js_BroadcastChannel as js,
 };
 use crate::js_object::Inherited;
-use crate::js_ref::JsCellRefExt as _;
 use crate::virtual_machine::VirtualMachine;
 use crate::vm_handle::VmBound;
 use crate::{
-    DOMExceptionCode, JSGlobalObject, JSString, JsCell, JsRef, JsResult, Stopped, StringBuilder,
+    DOMExceptionCode, JSGlobalObject, JSString, JsRef, JsResult, Stopped, StringBuilder,
     WeakDomContext,
 };
 
@@ -222,7 +221,7 @@ impl BroadcastTask {
 pub struct BroadcastChannel {
     context: OwnerContext,
     /// Strong while it is open and has a listener for `message`.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     membership: Membership,
     is_closed: Cell<bool>,
     keep_alive: EventLoopKeepAlive,
@@ -300,7 +299,7 @@ impl BroadcastChannel {
         if !self.is_closed.replace(true) {
             self.membership.leave();
             self.keep_alive.set_active(false);
-            self.this_value.release_object();
+            self.this_value.downgrade();
         }
     }
 }
@@ -335,7 +334,7 @@ impl BroadcastChannel {
         let identifier = DomContext::current(heap).identifier();
         let channel = context.create_active_object(|this, context| Self {
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             membership: Membership::new(&characters, this, identifier),
             is_closed: Cell::new(false),
             keep_alive: EventLoopKeepAlive::default(),

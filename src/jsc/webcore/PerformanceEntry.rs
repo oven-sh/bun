@@ -17,11 +17,10 @@ use crate::generated_bindgen::performance::{
     js_PerformanceResourceTiming,
 };
 use crate::js_object::Inherited;
-use crate::js_ref::JsCellRefExt as _;
-use crate::{BuiltinName, JSArray, JSAtomString, JSObject, JSString, JsCell, JsRef, StringBuilder};
+use crate::{BuiltinName, JSArray, JSAtomString, JSObject, JSString, JsRef, StringBuilder};
 
 pub struct PerformanceEntry {
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     /// An atom.
     name: WTFString,
     kind: EntryType,
@@ -93,7 +92,7 @@ fn start_time_of_mark<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a
 impl PerformanceEntry {
     fn new(name: Name<'_>, kind: EntryType, start: f64, end: f64, detail: Detail) -> Rc<Self> {
         Rc::new(Self {
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             name: name.to_atom(),
             kind,
             start_time: start,

@@ -29,7 +29,7 @@ use bun_collections::VecExt;
 use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use bun_event_loop::BoxedTask;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
-use bun_jsc::{HasJsRef as _, JsCell, JsCellRefExt as _, JsRef};
+use bun_jsc::{HasJsRef as _, JsRef};
 use bun_ptr::{AliasableBox, RefPtr};
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -357,7 +357,7 @@ pub(crate) struct ShellInterpreter {
     /// Set by `finish`.
     exit_code: Cell<Option<ExitCode>>,
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     pub(crate) estimated_size_for_gc: usize,
     /// The loader's case-insensitive lookup of `PATH`; `fill_env` compares case-sensitively. Mini event loop only.
     #[cfg(windows)]
@@ -536,7 +536,7 @@ impl ShellInterpreter {
             quiet: false,
             started: Cell::new(false),
             exit_code: Cell::new(None),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             estimated_size_for_gc: 0,
             #[cfg(windows)]
             inherited_path: Cell::new(None),
@@ -1194,8 +1194,8 @@ impl ShellInterpreter {
         self.exit_code.set(Some(exit_code));
         if let Some(global_this) = self.global_this_ref() {
             // Roots the wrapper until the promise is settled.
-            let this_value = self.this_value.replace(JsRef::empty());
-            if let Some(this_jsvalue) = this_value.try_get() {
+            let gc_root = self.this_value.take_root();
+            if let Some(this_jsvalue) = gc_root.get() {
                 let (failed, [stdout, stderr]) =
                     self.with_mut(|interp| (interp.failed, interp.take_buffered_output()));
                 if failed {
@@ -1338,7 +1338,7 @@ impl ShellInterpreter {
             let shellerr = ShellErr::new_sys(&e);
             return Err(throw_shell_err(shellerr, self.event_loop, global_this));
         }
-        self.this_value.with_mut(|r| r.upgrade(global_this));
+        self.this_value.upgrade(global_this);
         let vm = global_this.bun_vm();
         self.context.set(
             vm.as_graph_context(vm.context_of_caller())

@@ -574,3 +574,17 @@ inBothModes("it is found to be shared", flags => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
   });
 });
+
+test.concurrent.each([`reverse.call("")`, `concat.call(1n)[0]`, `map.call("a", (value, index, self) => self)[0]`])(
+  "a list is shared through the wrapper that [].%s makes",
+  async call => {
+    const result = await analyze(`const list = [], wrapper = [].${call};
+    wrapper[1] = list;
+    const same = wrapper[1];
+    const thread = new Thread(() => void (same[1] = 1)); // shared
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  },
+);

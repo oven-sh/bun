@@ -386,6 +386,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_leaf_test(&mut self, expression: ExprId, if_true: BlockId, if_false: BlockId) {
+        if let Some(answer) = self.find_answer_of_case(expression) {
+            self.jump(if answer { if_true } else { if_false });
+            return;
+        }
         match self.classify_test_here(expression) {
             LeafTest::Truthiness => self.lower_truthiness(expression, if_true, if_false),
             LeafTest::Type {

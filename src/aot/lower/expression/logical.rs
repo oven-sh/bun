@@ -247,6 +247,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 break;
             }
             let Branches { yes, no } = hir.branches(branches);
+            if let Some(answer) = self.find_answer_of_case(test) {
+                current = if answer { yes } else { no };
+                self.enter_counted_expression(current);
+                if answer {
+                    break;
+                }
+                continue;
+            }
             if decisions.is_dead_expr(yes) {
                 self.lower_test_with_known_answer(test, in_bun_run.is_dead_expr(yes));
                 current = no;

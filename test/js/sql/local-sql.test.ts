@@ -1,6 +1,6 @@
 import { SQL } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, describeWithContainer, tempDir } from "harness";
+import { bunEnv, bunExe, describeWithContainer, isDebug, tempDir } from "harness";
 import net from "node:net";
 import path from "node:path";
 
@@ -109,12 +109,22 @@ describeWithContainer("Postgres TLS (verify-full)", { image: "postgres_tls" }, c
 
     // TCP proxy so we can drop the TLS stream mid-query.
     const activeSockets = new Set<net.Socket>();
+    let cuts = -1;
     const proxy = net.createServer(client => {
       const upstream = net.connect(container.port, container.host);
       activeSockets.add(client);
       activeSockets.add(upstream);
       client.on("error", () => {}).pipe(upstream);
-      upstream.on("error", () => {}).pipe(client);
+      // Each connection gets further: the first ends in its handshake, the others in the rows of a result.
+      let left = 1000 + (isDebug ? 5000 : 25_000) * cuts;
+      upstream
+        .on("error", () => {})
+        .on("data", chunk => {
+          if (cuts < 0 || cuts === 20 || (left -= chunk.length) >= 0) return void client.write(chunk);
+          cuts++;
+          upstream.pause();
+          client.write(chunk.subarray(0, left), () => client.destroy());
+        });
       const cleanup = () => {
         activeSockets.delete(client);
         activeSockets.delete(upstream);
@@ -231,39 +241,21 @@ describeWithContainer("Postgres TLS (verify-full)", { image: "postgres_tls" }, c
     // Bombard while repeatedly tearing the proxy connections. The server's
     // handler catches query errors and returns 500, so every fetch resolves;
     // what matters is that the subprocess never crashes.
-    const controller = new AbortController();
     const seen = { ok: 0, interrupted: 0 };
-    const bombard = (async () => {
-      let batch: Promise<unknown>[] = [];
-      while (!controller.signal.aborted) {
-        batch.push(
-          fetch(url, { signal: controller.signal })
+    cuts = 0;
+    dropAll();
+    while (cuts < 20 && crashExit === null) {
+      await Promise.all(
+        Array.from({ length: 50 }, () =>
+          fetch(url)
             .then(r => {
               if (r.status === 200) seen.ok++;
               else seen.interrupted++;
             })
             .catch(() => {}),
-        );
-        if (batch.length >= 50) {
-          await Promise.all(batch);
-          batch = [];
-        }
-      }
-      await Promise.all(batch);
-    })();
-
-    for (let i = 0; i < 20 && crashExit === null; i++) {
-      dropAll();
-      // Stress-workload spacing, not a condition wait: the first drop already
-      // tears the warm connection from the 200 above, so the seen.interrupted
-      // assertion is not timing-dependent, and a drop that lands mid-handshake
-      // still rejects the queued query into a 500. 100ms leaves room for the
-      // debug+ASAN subprocess to reconnect and reach DataRow on most
-      // iterations, matching the old `docker restart` + `Bun.sleep(500)` loop.
-      await Bun.sleep(100);
+        ),
+      );
     }
-    controller.abort();
-    await bombard;
 
     proc.kill();
     const [stderr] = await Promise.all([stderrText, stdoutDrain, proc.exited]);

@@ -2,6 +2,7 @@ use bun_collections::VecExt;
 use core::cmp::Ordering;
 
 use crate::bun_json::{E, Expr, ExprData, value_loc_of_property};
+use crate::package_manager_real::NpmAliasMap;
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_ast::{Log, Source};
@@ -13,7 +14,7 @@ use bun_install::dependency::{
     Version as DependencyVersion,
 };
 use bun_install::lockfile::{Buffers, StringBuilder};
-use bun_install::{Behavior, Dependency, Lockfile, PackageManager, PackageNameHash};
+use bun_install::{Behavior, Dependency, Lockfile, PackageNameHash};
 use bun_semver::SlicedString;
 use bun_semver::String;
 use bun_semver::string::{ArrayHashContext, Buf as StringBuf, Builder as StringBuilderNs};
@@ -257,7 +258,7 @@ impl CatalogMap {
 
     pub(crate) fn parse_append(
         &mut self,
-        pm: &mut PackageManager,
+        aliases: &mut NpmAliasMap,
         log: &Log,
         source: &Source,
         expr: Expr,
@@ -267,7 +268,7 @@ impl CatalogMap {
         if let Some(default_catalog) = expr.get(b"catalog") {
             let group = self.get_or_put_group(builder.string_bytes.as_slice(), String::EMPTY)?;
             found_any = true;
-            Self::parse_append_group(group, pm, log, source, &default_catalog, builder)?;
+            Self::parse_append_group(group, aliases, log, source, &default_catalog, builder)?;
         }
 
         if let Some(catalogs) = expr.get(b"catalogs") {
@@ -275,7 +276,7 @@ impl CatalogMap {
             catalogs.try_for_each_property(|catalog_name_str, _, catalog_value| {
                 let catalog_name = builder.append::<String>(catalog_name_str);
                 let group = self.get_or_put_group(builder.string_bytes.as_slice(), catalog_name)?;
-                Self::parse_append_group(group, pm, log, source, &catalog_value, builder)
+                Self::parse_append_group(group, aliases, log, source, &catalog_value, builder)
             })?;
         }
 
@@ -316,7 +317,7 @@ impl CatalogMap {
 
     fn parse_append_group(
         group: &mut Map,
-        pm: &mut PackageManager,
+        aliases: &mut NpmAliasMap,
         log: &Log,
         source: &Source,
         catalog: &Expr,
@@ -339,7 +340,7 @@ impl CatalogMap {
                 version_sliced.slice,
                 &version_sliced,
                 log,
-                Some(&mut *pm),
+                Some(&mut *aliases),
             ) else {
                 log.add_error(
                     Some(source),
@@ -444,9 +445,9 @@ impl CatalogMap {
             });
     }
 
-    pub(crate) fn clone<PM: crate::dependency::NpmAliasRegistry>(
+    pub(crate) fn clone(
         &self,
-        pm: &mut PM,
+        aliases: &mut NpmAliasMap,
         old_buf: &[u8],
         builder: &mut StringBuilder,
     ) -> Result<CatalogMap, crate::Error> {
@@ -461,7 +462,7 @@ impl CatalogMap {
         // the slice length pre-append and OOB-panic on any non-inline key.
         for (dep_name, dep) in self.default.keys().iter().zip(self.default.values()) {
             let new_key = builder.append::<String>(dep_name.slice(old_buf));
-            let new_val = dep.clone_in(pm, old_buf, builder)?;
+            let new_val = dep.clone_in(aliases, old_buf, builder)?;
             let buf = builder.string_bytes.as_slice();
             new_catalog.default.put_assume_capacity_context(
                 new_key,
@@ -481,7 +482,7 @@ impl CatalogMap {
 
             for (dep_name, dep) in deps.keys().iter().zip(deps.values()) {
                 let new_key = builder.append::<String>(dep_name.slice(old_buf));
-                let new_val = dep.clone_in(pm, old_buf, builder)?;
+                let new_val = dep.clone_in(aliases, old_buf, builder)?;
                 let buf = builder.string_bytes.as_slice();
                 new_group.put_assume_capacity_context(
                     new_key,

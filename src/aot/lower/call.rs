@@ -219,12 +219,27 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_call_of_named(call, site, named, callee, arguments, evaluation.tail)
     }
 
-    /// What `Array.prototype.slice.call(arguments, n)` passes on, with the list of the arguments behind the parameters in place of the arguments object.
-    fn lower_arguments_behind_parameters(&mut self, site: Call) -> Option<Arguments> {
+    /// Nothing else in the function names its arguments object.
+    fn is_only_mention_of_arguments(&self, list: ExprId) -> bool {
         let (hir, bound) = (self.file.hir, self.file.bound);
         let FunctionKey::Source(source) = self.key else {
-            return None;
+            return false;
         };
+        let function = source.function;
+        let list = self.file.skip_type_syntax(list);
+        let other_ways = FunctionFlags::HAS_DIRECT_EVAL | FunctionFlags::HAS_ARGUMENTS_VARIABLE;
+        let resumes = Flags::ASYNC | Flags::GENERATOR;
+        matches!(hir[list].kind, ExprKind::Ident(_))
+            && bound.binding(list) == Binding::Arguments(CodeUnit::Function(function))
+            && bound.dynamic_lookup_scope(NodeData::Expr(list)).is_none()
+            && !bound.function_flags(function).intersects(other_ways)
+            && !hir[function].flags.intersects(resumes)
+            && self.file.scopes.names_arguments_once(function)
+    }
+
+    /// What `Array.prototype.slice.call(arguments, n)` passes on, with the list of the arguments behind the parameters in place of the arguments object.
+    fn lower_arguments_behind_parameters(&mut self, site: Call) -> Option<Arguments> {
+        let hir = self.file.hir;
         let callee = self.file.skip_type_syntax(site.callee);
         let ExprKind::Dot {
             obj,
@@ -236,22 +251,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return None;
         };
         let mut written = hir.ids(site.args);
-        let list = self.file.skip_type_syntax(written.next()?);
+        let list = written.next()?;
         let start = match written.next() {
             Some(start) => Some(parameters::literal_position(hir, start)?),
             None => None,
         };
-        let function = source.function;
-        let is_arguments_object = matches!(hir[list].kind, ExprKind::Ident(_))
-            && bound.binding(list) == Binding::Arguments(CodeUnit::Function(function))
-            && bound.dynamic_lookup_scope(NodeData::Expr(list)).is_none();
-        let other_ways = FunctionFlags::HAS_DIRECT_EVAL | FunctionFlags::HAS_ARGUMENTS_VARIABLE;
-        let resumes = Flags::ASYNC | Flags::GENERATOR;
-        if !is_arguments_object
+        if !self.is_only_mention_of_arguments(list)
             || written.next().is_some()
-            || bound.function_flags(function).intersects(other_ways)
-            || hir[function].flags.intersects(resumes)
-            || !self.file.scopes.names_arguments_once(function)
             || written_operands::find_locked_builtin(self.file, obj)
                 != Some(BuiltinId::ArrayPrototypeSlice)
         {

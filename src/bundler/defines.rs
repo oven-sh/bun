@@ -36,15 +36,10 @@ fn defines_path() -> FsPath<'static> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// `process.env.*` → define entries
+// `process.env.*` and `Bun.env.*` → define entries
 // ══════════════════════════════════════════════════════════════════════════
 
-fn env_string_store_put(
-    store: &mut UserDefinesArray,
-    bump: &bun_alloc::Arena,
-    key: &[u8],
-    value: &[u8],
-) -> Result<(), crate::Error> {
+fn env_define_data(bump: &bun_alloc::Arena, value: &[u8]) -> DefineData {
     // The `E.String` slab must NOT live in the thread-local
     // `Expr.Data.Store` — `configureDefines` resets that store on return, so
     // the env-define payloads must outlive it. Allocate from `bump` (the
@@ -55,18 +50,17 @@ fn env_string_store_put(
     let value: ExprData = ExprData::EString(bun_ast::StoreRef::from_bump(
         bump.alloc(bun_ast::E::EString::init(value)),
     ));
-    let data = DefineData::init(Options {
+    DefineData::init(Options {
         value,
         can_be_removed_if_unused: true,
         call_can_be_unwrapped_if_unused: bun_ast::E::CallUnwrap::IfUnused,
         ..Default::default()
-    });
-    store.get_or_put_value(key, data)?;
-    Ok(())
+    })
 }
 
-/// Copies `process.env.*` entries from the dotenv loader into `to_string`
-/// according to `behavior` (all of them, or only those starting with `prefix`).
+/// Copies `process.env.*` and `Bun.env.*` entries from the dotenv loader into
+/// `to_string` according to `behavior` (all of them, or only those starting
+/// with `prefix`).
 pub(crate) fn copy_env_for_define(
     env: &bun_dotenv::Loader,
     to_string: &mut UserDefinesArray,
@@ -76,6 +70,7 @@ pub(crate) fn copy_env_for_define(
 ) -> Result<(), crate::Error> {
     use bun_dotenv::DotEnvBehavior;
     const PROCESS_ENV: &[u8] = b"process.env.";
+    const BUN_ENV: &[u8] = b"Bun.env.";
 
     if behavior == DotEnvBehavior::Disable || behavior == DotEnvBehavior::LoadAllWithoutInlining {
         return Ok(());
@@ -96,10 +91,17 @@ pub(crate) fn copy_env_for_define(
         if behavior == DotEnvBehavior::Prefix && !bun_core::strings::starts_with(k, prefix) {
             continue;
         }
+        let data = env_define_data(bump, &v.value);
+
         key_buf.clear();
         key_buf.extend_from_slice(PROCESS_ENV);
         key_buf.extend_from_slice(k);
-        env_string_store_put(to_string, bump, &key_buf, &v.value)?;
+        to_string.get_or_put_value(key_buf.as_slice(), data.clone())?;
+
+        key_buf.clear();
+        key_buf.extend_from_slice(BUN_ENV);
+        key_buf.extend_from_slice(k);
+        to_string.get_or_put_value(key_buf.as_slice(), data)?;
     }
 
     Ok(())

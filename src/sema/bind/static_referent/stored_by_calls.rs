@@ -293,9 +293,7 @@ impl<O: Copy> Search<'_, '_, O> {
         ) else {
             return None;
         };
-        let Some(returned) = find_only_returned_value(hir, bound, function) else {
-            return None;
-        };
+        let returned = find_only_returned_value(hir, bound, function)?;
         if !self.enter(returned, &closure.around) {
             return None;
         }

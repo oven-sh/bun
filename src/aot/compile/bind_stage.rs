@@ -220,7 +220,7 @@ fn hands_module_cache_to_code_out_of_sight(
     })
 }
 
-fn lies_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, span: Span) -> bool {
+pub(super) fn lies_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, span: Span) -> bool {
     let (file, hir) = (span.file, files.hir(span.file));
     let is_left_out = |function| left_out.functions.contains(&FunctionRef { file, function });
     let holds = |node| {

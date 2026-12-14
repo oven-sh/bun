@@ -114,7 +114,9 @@ impl Strong {
     /// Borrow the GC-rooted `JSPromise` cell. Panics if the strong slot is
     /// empty (use [`has_value`] to check first).
     pub fn get(&self) -> &JSPromise {
-        self.strong.as_ref().and_then(JSValue::as_promise).unwrap()
+        // SAFETY: `strong` roots the cell until a `&mut self` method releases it.
+        // After `swap`, the reference on the stack is a conservative GC root.
+        unsafe { detach_lifetime_ref(self.value_or_empty().as_promise().unwrap()) }
     }
 
     pub fn value(&self) -> JSValue {
@@ -130,10 +132,10 @@ impl Strong {
     }
 
     pub fn swap(&mut self) -> &JSPromise {
-        // SAFETY: without the root, the reference keeps the cell alive from the stack.
-        let prom = unsafe { detach_lifetime_ref(self.strong.swap().as_promise().unwrap()) };
-        // Release the handle slot now.
-        self.strong = JscStrong::empty();
+        let prom = self.get();
+        // `clear` does not free the slot during VM shutdown, and the slot must not root the promise then.
+        self.strong.clear_without_deallocation();
+        self.strong.clear();
         prom
     }
 

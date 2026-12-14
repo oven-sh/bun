@@ -5,7 +5,9 @@ use crate::atom::Atom;
 use crate::bind::{Binding, BindingInitializer, Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::check::Checker;
 use crate::check::services::SignatureKind;
-use crate::hir::{self, ExprId, ExprKind, Flags, FnId, FnKind, Func, PatKind, StmtKind, has_body};
+use crate::hir::{
+    self, ExprId, ExprKind, Flags, FnId, FnKind, Func, MappedModifier, PatKind, StmtKind, has_body,
+};
 use crate::program::{FileId, Sym};
 use crate::session::vec_from_iter_in;
 use crate::types::{
@@ -280,7 +282,7 @@ impl Checker<'_, '_> {
                 .iter()
                 .any(|&part| self.has_other_optional_members_than_mapped_type(part));
         }
-        if self.combined_mapped_optionality(object_type) == 0 {
+        if self.combined_mapped_optionality(object_type) == MappedModifier::None {
             return false;
         }
         let source = self.type_behind_mapped_types(object_type);

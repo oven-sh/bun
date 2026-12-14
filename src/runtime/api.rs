@@ -119,11 +119,6 @@ pub(crate) mod bun {
     pub(crate) use super::bun_subprocess as subprocess;
     pub(crate) use process::Rusage;
 
-    pub(crate) mod terminal {
-        pub(crate) use crate::api::bun_terminal_body::Terminal;
-    }
-    pub(crate) use terminal::Terminal;
-
     pub(crate) mod h2_frame_parser {
         pub(crate) use crate::api::h2_frame_parser_body::H2FrameParser;
     }

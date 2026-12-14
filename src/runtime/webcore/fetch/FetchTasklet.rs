@@ -502,8 +502,15 @@ impl FetchTasklet {
             crate::webcore::readable_stream::NativeWireResult::NotNative => {}
         }
 
-        let assignment_result =
-            ReadableSinkController::assign_to_stream(&global_this, stream.value(), sink.into());
+        // SAFETY: the tasklet's `Drop` detaches `source` before it frees the sink.
+        // `task` keeps the tasklet alive until the pump settles.
+        let controller = unsafe { ReadableSinkController::create(&global_this, sink.into()) };
+        let assignment_result = ReadableSinkController::assign_to_stream(
+            &global_this,
+            stream.value(),
+            controller,
+            &sink.source,
+        );
         assignment_result.ensure_still_alive();
 
         if let Some(err) = assignment_result.to_error() {
@@ -2752,7 +2759,7 @@ pub(crate) struct FetchTaskletPromiseSettle {
 
 impl FetchTaskletPromiseSettle {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
-    pub(crate) fn run(mut self: Box<Self>) -> JsResult<()> {
+    pub(crate) fn run(self: Box<Self>) -> JsResult<()> {
         let prom = self.promise.get();
         let res = self.held.swap();
         res.ensure_still_alive();

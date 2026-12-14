@@ -923,9 +923,8 @@ pub(crate) fn migrate_pnpm_lockfile(
         };
 
         // pnpm records injected workspace packages as `name@file:<workspace dir>`.
-        if res.tag == resolution::Tag::Folder {
-            let Some(folder_path) =
-                join_top_level_dir(&[res.folder().slice(string_bytes!(lockfile))])
+        if let resolution::Kind::Folder(folder) = res.kind() {
+            let Some(folder_path) = join_top_level_dir(&[folder.slice(string_bytes!(lockfile))])
             else {
                 bail!(
                     log,
@@ -966,7 +965,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             found.value_ptr.push(key.into_boxed_slice());
         }
 
-        if res.tag == resolution::Tag::Npm {
+        if let Some(npm) = res.try_npm_mut() {
             let scope_registry: &[u8] = manager.scope_for_package_name(name_str).url.href();
             let registry: &[u8] = match registry_name {
                 None => scope_registry,
@@ -1004,13 +1003,13 @@ pub(crate) fn migrate_pnpm_lockfile(
                 .as_ref()
                 .and_then(|r| get_str(r, b"tarball"))
                 .filter(|url| lockfile::bun_lock::url_is_under_registry(url, registry));
-            res.npm_mut().url = match recorded {
+            npm.url = match recorded {
                 Some(url) => sbuf!(lockfile).append(url)?,
                 None => {
                     let url = crate::extract_tarball::build_url(
                         registry,
                         name.slice(string_bytes!(lockfile)),
-                        res.npm().version,
+                        npm.version,
                         string_bytes!(lockfile),
                     )?;
                     sbuf!(lockfile).append(url)?
@@ -1348,10 +1347,9 @@ fn declare_folder_dependencies_relative_to_their_package(
     let mut literal: Vec<u8> = Vec::new();
     for pkg_id in 0..lockfile.packages.len() {
         let pkg_resolution = lockfile.packages.items_resolution()[pkg_id];
-        if pkg_resolution.tag != resolution::Tag::Folder {
+        let resolution::Kind::Folder(&pkg_dir) = pkg_resolution.kind() else {
             continue;
-        }
-        let pkg_dir = *pkg_resolution.folder();
+        };
         let rows = lockfile.packages.items_dependencies()[pkg_id];
 
         for dep_id in rows.begin() as usize..rows.end() as usize {

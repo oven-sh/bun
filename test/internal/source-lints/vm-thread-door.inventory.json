@@ -21,10 +21,7 @@
     ]
   },
   "src/jsc/NodeCompileCache.rs": {
-    "thread spawn": 1,
-    "unsafe impl Send": [
-      "AlignedBlob"
-    ]
+    "thread spawn": 1
   },
   "src/jsc/ProcessEnv.rs": {
     "unsafe impl Send": [
@@ -72,11 +69,9 @@
   },
   "src/jsc/webcore_types.rs": {
     "unsafe impl Send": [
-      "Blob",
       "Store"
     ],
     "unsafe impl Sync": [
-      "Blob",
       "Store"
     ]
   },
@@ -183,9 +178,6 @@
     "owned_task!": [
       "CpSingleTask",
       "ReaddirSubtask"
-    ],
-    "unsafe impl Send": [
-      "AsyncFSTask<R, A, F>"
     ]
   },
   "src/runtime/node/node_fs_stat_watcher.rs": {

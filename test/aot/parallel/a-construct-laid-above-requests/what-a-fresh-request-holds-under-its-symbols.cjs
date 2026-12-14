@@ -23,9 +23,8 @@ const kinds = {
     const line = await new Promise(done => {
       const socket = net.connect(server.address().port, "127.0.0.1");
       let got = "";
-      const limit = setTimeout(() => socket.destroy(), 500);
       socket.on("data", chunk => { got += chunk.toString("latin1"); if (got.includes("\r\n\r\nx")) socket.destroy(); });
-      socket.on("close", () => { clearTimeout(limit); done(got.replace(/Date: [A-Z][^\r]*GMT/, "Date: <now>").replace(/\r\n/g, " | ")); });
+      socket.on("close", () => { done(got.replace(/Date: [A-Z][^\r]*GMT/, "Date: <now>").replace(/\r\n/g, " | ")); });
       socket.on("error", () => {});
       socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     });

@@ -5,7 +5,7 @@ use bun_collections::{StringHashMap, StringHashMapKey};
 use bun_paths::fs::is_file_namespace;
 use enum_map::EnumMap;
 
-use crate::IndexStringMap::IndexInt;
+use crate::IndexInt;
 use crate::options::Loader;
 
 /// Abstracts over the two structurally-identical `Path` ports (`bun_paths::fs::Path`

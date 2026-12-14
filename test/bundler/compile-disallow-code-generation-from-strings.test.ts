@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isMacOS, isWindows, tempDir, testsAtOnce } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir, testsAtOnce } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { built, unsupported } from "../aot/harness/commands";
-import { run } from "../aot/harness/run";
+import { run as runWithEnv } from "../aot/harness/run";
 import { canTrim } from "./compile-trim-features";
 
 const flag = "--disallow-code-generation-from-strings";
 const refused = "EvalError: Code generation from strings disallowed for this context";
+
+// `bun build` takes the options of BUN_OPTIONS as its own, and an executable lists them in process.execArgv. What this file starts gets none from the host.
+const run = (cmd: string[], cwd: string) => runWithEnv(cmd, cwd, { ...bunEnv, BUN_OPTIONS: undefined });
 
 const program = `
 import vm from "node:vm";

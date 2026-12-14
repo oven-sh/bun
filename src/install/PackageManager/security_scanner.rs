@@ -14,7 +14,7 @@ use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
 use bun_core::strings;
 use bun_core::{self, Output, ZStr, zstr};
 use bun_event_loop::EventLoopHandle;
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{
     DependencyID, PackageID, PackageManager, invalid_dependency_id, invalid_package_id,
 };
@@ -209,7 +209,7 @@ pub(crate) fn perform_security_scan_after_resolution(
     }
 
     let has_node_modules = {
-        let _entries_lock = FileSystem::get().fs.entries_mutex.lock_guard();
+        let _entries_lock = FileSystem::get().fs.entries.lock();
         manager.root_dir.has_comptime_query(b"node_modules")
     };
     // A command that names the packages it adds or updates scans only those packages and `seeds`.
@@ -250,7 +250,7 @@ fn scan_installing_scanner_if_needed(
         scan_all,
         seeds,
         original_cwd,
-        false,
+        Attempt::First,
     )? {
         ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
         ScanAttemptResult::NeedsInstall(pkg_id) => {
@@ -265,7 +265,7 @@ fn scan_installing_scanner_if_needed(
                 scan_all,
                 seeds,
                 original_cwd,
-                true,
+                Attempt::AfterInstall,
             )? {
                 ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
                 ScanAttemptResult::NeedsInstall(_) => Err(crate::Error::SecurityScannerRetryFailed),
@@ -583,21 +583,19 @@ fn build_package_json(
         version.clear();
         tarball.clear();
         requested_range.clear();
-        match pkg_res.tag {
-            ResolutionTag::Npm => {
-                let npm = pkg_res.npm();
+        match pkg_res.kind() {
+            ResolutionKind::Npm(npm) => {
                 write!(&mut version, "{}", npm.version.fmt(string_buf))?;
                 append_without_url_userinfo(&mut tarball, npm.url.slice(string_buf));
             }
-            tag => {
-                if tag == ResolutionTag::Folder {
+            kind => {
+                if pkg_res.tag == ResolutionTag::Folder {
                     resolved.extend_from_slice(b"file:");
                 }
                 write!(&mut resolved, "{}", pkg_res.fmt_url(string_buf))?;
                 append_without_url_credentials(&mut version, &resolved);
-                match tag {
-                    ResolutionTag::Github => {
-                        let repository = pkg_res.github();
+                match kind {
+                    ResolutionKind::Github(repository) => {
                         let commit = if repository.resolved.is_empty() {
                             repository.committish.slice(string_buf)
                         } else {
@@ -610,7 +608,7 @@ fn build_package_json(
                             ),
                         );
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         tarball.extend_from_slice(&version);
                     }
                     _ => {}
@@ -656,13 +654,20 @@ fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
     [&source[..index], with, &source[index + placeholder.len()..]].concat()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    /// The scanner was missing and has been installed since.
+    AfterInstall,
+}
+
 fn attempt_security_scan(
     manager: &mut PackageManager,
     security_scanner: &[u8],
     scan_all: bool,
     seeds: &[PackageID],
     original_cwd: &[u8],
-    is_retry: bool,
+    attempt: Attempt,
 ) -> Result<ScanAttemptResult, Error> {
     if manager.options.log_level == crate::package_manager::Options::LogLevel::Verbose {
         bun_core::pretty_errorln!(
@@ -753,7 +758,7 @@ fn attempt_security_scan(
         packages_scanned,
         security_scanner,
         security_scanner_pkg_id,
-        is_retry,
+        attempt,
     )
 }
 
@@ -1054,7 +1059,7 @@ impl<'a> SecurityScanSubprocess<'a> {
         packages_scanned: usize,
         security_scanner: &[u8],
         security_scanner_pkg_id: Option<PackageID>,
-        is_retry: bool,
+        attempt: Attempt,
     ) -> Result<ScanAttemptResult, Error> {
         let Some(status) = self.exit_status.clone() else {
             Output::err_generic(
@@ -1134,7 +1139,7 @@ impl<'a> SecurityScanSubprocess<'a> {
             let (what, err) = match code_str {
                 b"MODULE_NOT_FOUND" => {
                     // Only the first attempt installs it, and only a dependency of the root.
-                    if let (false, Some(pkg_id)) = (is_retry, security_scanner_pkg_id) {
+                    if let (Attempt::First, Some(pkg_id)) = (attempt, security_scanner_pkg_id) {
                         return Ok(ScanAttemptResult::NeedsInstall(pkg_id));
                     }
                     let name = BStr::new(security_scanner);
@@ -1146,7 +1151,7 @@ impl<'a> SecurityScanSubprocess<'a> {
                             ),
                             (name,),
                         );
-                    } else if is_retry {
+                    } else if attempt == Attempt::AfterInstall {
                         Output::err_generic(
                             bun_core::pretty_str!(
                                 stderr,
@@ -1163,10 +1168,9 @@ impl<'a> SecurityScanSubprocess<'a> {
                             (name, name),
                         );
                     }
-                    return Err(if is_retry {
-                        crate::Error::SecurityScannerNotFound
-                    } else {
-                        crate::Error::SecurityScannerNotInDependencies
+                    return Err(match attempt {
+                        Attempt::AfterInstall => crate::Error::SecurityScannerNotFound,
+                        Attempt::First => crate::Error::SecurityScannerNotInDependencies,
                     });
                 }
                 b"INVALID_VERSION" => ("error", crate::Error::InvalidScannerVersion),

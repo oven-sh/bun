@@ -5,7 +5,7 @@
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
 #include "ErrorCode.h"
-#include "JSAbortSignal.h"
+#include "GeneratedEventTarget.h"
 #include "JSDirectStreamSource.h"
 #include "JSStreamsRuntime.h"
 #include "JSDOMBinding.h"
@@ -213,7 +213,7 @@ static ConvertedStreamPipeOptions convertStreamPipeOptions(JSC::VM& vm, JSGlobal
     JSValue signal = optionsObject->get(globalObject, builtinNames(vm).signalPublicName());
     RETURN_IF_EXCEPTION(scope, result);
     if (!signal.isUndefined()) {
-        auto* abortSignal = dynamicDowncast<JSAbortSignal>(signal);
+        auto* abortSignal = dynamicDowncast<Bun::Bindgen::Generated::JSAbortSignal>(signal);
         if (!abortSignal) {
             throwTypeError(globalObject, scope, "The pipe options' 'signal' property must be an AbortSignal"_s);
             return result;

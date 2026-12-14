@@ -54,3 +54,13 @@ for (let round = 0; round < 300; round++) {
   }
 }
 console.log("cannot be read again", wrong, JSON.stringify([leaf(0), "日", leaf(3)]));
+// An object whose one text decides whether the result is Latin-1.
+for (const text of [...texts, "日本語", "日本 café", "語".repeat(300)]) {
+  const alone: Leaf = { type: "Identifier", start: 1, end: 2, name: text, extra: null };
+  const wide = ("日" + text).slice(1);
+  wide.charCodeAt(0);
+  for (const gap of [undefined, 2, "日"]) {
+    const all = [JSON.stringify({ name: text }, null, gap), JSON.stringify([alone, alone], null, gap), JSON.stringify({ type: "a", name: wide }, null, gap), JSON.stringify({ a: 1, b: { c: text, d: true } }, null, gap)];
+    for (const each of all) console.log(hash(each), each.length, gap === "日" || JSON.stringify(JSON.parse(each), null, gap) === each, each.slice(0, 60));
+  }
+}

@@ -8,6 +8,7 @@ use bun_paths::{self, SEP, fs as PFs};
 // the `Path`/`PathName` value types that `ImportRecord.path` is typed against.
 // B-3 collapses them. Until then, construct
 // `import_record.path` via `PFs::Path` so the field assignment unifies.
+use bun_core::UnwrapOrOom as _;
 use bun_core::strings;
 use bun_resolver as resolver;
 use bun_resolver::fs as Fs;
@@ -64,7 +65,7 @@ mod hardcoded_module {
         .map(|a| Alias {
             path: a.path.as_bytes(),
             tag: a.tag,
-            node_builtin: a.node_builtin,
+            node_builtin: a.is_node_builtin(),
         })
     }
 }
@@ -78,7 +79,7 @@ mod hardcoded_module {
 /// singleton (the `OnceLock`-style exception PORTING.md carves out).
 #[inline]
 pub(crate) fn dupe(src: &[u8]) -> &'static [u8] {
-    RELATIVE_PATHS_LIST.append(&src).expect("OOM")
+    RELATIVE_PATHS_LIST.append(&src).unwrap_or_oom()
 }
 impl Linker {
     // ── getModKey / getHashedFilename ────────────────────────────────────

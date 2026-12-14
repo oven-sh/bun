@@ -144,15 +144,15 @@ pub fn strongly_connected_components_of<'e>(
             continue;
         }
         in_progress.push((root, 0));
-        while let Some(&(node, followed)) = in_progress.last() {
-            if followed == 0 {
+        while let Some(&mut (node, ref mut followed)) = in_progress.last_mut() {
+            if *followed == 0 {
                 (nodes[node].index, nodes[node].lowlink) = (visited, visited);
                 nodes[node].is_on_stack = true;
                 visited += 1;
                 stack.push(node);
             }
-            if let Some(&next) = edges_of(node).get(followed) {
-                in_progress.last_mut().unwrap().1 += 1;
+            if let Some(&next) = edges_of(node).get(*followed) {
+                *followed += 1;
                 if Some(next) == no_edge {
                     continue;
                 }

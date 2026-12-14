@@ -36,7 +36,7 @@ impl Rule for NoAmd {
         if !callee.as_ident().is_some_and(|name| name.is_any(&["define", "require"])) {
             return;
         }
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             if Node::Expr(e).scope().is_top_level_of_module() {
                 cx.report(e, EXPECTED_IMPORTS).data("name", callee.text());
             }

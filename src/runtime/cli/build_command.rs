@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use crate::cli::check_command::check_and_emit_declarations_for_build_command;
 use crate::cli::command::{Context, HotReload};
 use bun_bundler::bundle_v2::{self, BundleV2};
 use bun_bundler::linker_context::metafile_builder as MetafileBuilder;
@@ -28,6 +29,14 @@ pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
 
 pub(crate) struct BuildCommand;
 
+pub(crate) struct DependenciesScanner<'s> {
+    pub(crate) analyze: &'s mut dyn FnMut(
+        Context<'_>,
+        &mut bundle_v2::DependenciesScannerResult<'_, '_>,
+    ) -> Result<(), bun_bundler::Error>,
+    pub(crate) entry_points: Box<[Box<[u8]>]>,
+}
+
 impl BuildCommand {
     /// `bun build` subcommand entry point.
     ///
@@ -41,7 +50,7 @@ impl BuildCommand {
     #[inline(never)]
     pub(crate) fn exec(
         ctx: Context,
-        fetcher: Option<&mut bundle_v2::DependenciesScanner<'_>>,
+        fetcher: Option<DependenciesScanner<'_>>,
     ) -> Result<(), crate::Error> {
         Global::configure_allocator(Global::AllocatorConfiguration {
             long_running: true,
@@ -141,6 +150,27 @@ impl BuildCommand {
             Global::exit(1);
         }
 
+        let (module, extension) = match ctx.bundler_options.output_format {
+            options::Format::Cjs => ("a CommonJS", ".cjs"),
+            _ => ("an ES", ".mjs"),
+        };
+        for (flag, naming) in [
+            ("--entry-naming", &ctx.bundler_options.entry_naming),
+            ("--chunk-naming", &ctx.bundler_options.chunk_naming),
+        ] {
+            let is_named = |it: &&str| bun_paths::extension(naming) == it.as_bytes();
+            if ctx.bundler_options.library && !["", ".js", ".[ext]", extension].iter().any(is_named)
+            {
+                let naming = bun_fmt::quote(bun_paths::without_leading_dot_slash(naming));
+                Output::err_generic(
+                    "Invalid {}: {}. Node.js can't import {} module with this extension",
+                    (flag, naming, module),
+                );
+                bun_core::note!("End it with .[ext], .js or {}", extension);
+                Global::exit(1);
+            }
+        }
+
         // Note: clone the first entry point so `outfile` can borrow owned
         // storage instead of `this_transpiler.options.entry_points[0]`, which
         // would otherwise hold an immutable borrow of `this_transpiler` across
@@ -180,8 +210,10 @@ impl BuildCommand {
         let writes_typed_files = ctx.bundler_options.dts
             && has_typescript_entry_point
             && skips_typed_files_for.is_none();
-        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.dts {
-            Some(crate::cli::check_command::check_and_emit_declarations)
+        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.library {
+            Some(|checked, log| check_and_emit_declarations_for_build_command(checked, log, true))
+        } else if ctx.bundler_options.dts {
+            Some(|checked, log| check_and_emit_declarations_for_build_command(checked, log, false))
         } else if ctx.bundler_options.check {
             Some(crate::cli::check_command::check_for_build_command)
         } else {
@@ -193,6 +225,8 @@ impl BuildCommand {
         {
             // Nothing is bundled, so nothing has been resolved or read.
             let entry_points = this_transpiler.options.entry_points.iter();
+            let external = &this_transpiler.resolver.opts.external;
+            let are_packages_external = ctx.args.packages == Some(api::PackagesMode::External);
             let checked = options::TypeChecked {
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
@@ -200,6 +234,15 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                values: &[],
+                completion: None,
+                outdir: &ctx.bundler_options.outdir,
+                root_dir: None,
+                linkage_of: &|it| {
+                    (are_packages_external || options::is_marked_external(external, it))
+                        .then_some(bun_sema::check::Linkage::External)
+                },
+                declared_exports: &mut Vec::new(),
             };
             if !type_check(checked, log) {
                 log.print(Output::error_writer())?;
@@ -234,7 +277,8 @@ impl BuildCommand {
             Global::exit(1);
         }
 
-        let mut outfile: &[u8] = &ctx.bundler_options.outfile;
+        let outfile = core::mem::take(&mut ctx.bundler_options.outfile);
+        let mut outfile: &[u8] = &outfile;
         let output_to_stdout = !ctx.bundler_options.compile
             && outfile.is_empty()
             && ctx.bundler_options.outdir.is_empty();
@@ -501,6 +545,10 @@ impl BuildCommand {
             break 'brk1 &*result;
         };
 
+        if ctx.bundler_options.library {
+            super::compile_command::check_names_of_entry_points(ctx, src_root_dir);
+        }
+
         this_transpiler.options.root_dir = src_root_dir.into();
         this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
         this_transpiler.options.transform_only = ctx.bundler_options.transform_only;
@@ -612,7 +660,6 @@ impl BuildCommand {
             if ctx.bundler_options.transform_only {
                 this_transpiler.options.import_path_format = options::ImportPathFormat::Relative;
                 this_transpiler.options.allow_runtime = false;
-                this_transpiler.resolver.opts.allow_runtime = false;
 
                 // TODO: refactor this .transform function
                 let result = this_transpiler.transform(ctx.args.clone())?;
@@ -652,6 +699,12 @@ impl BuildCommand {
                     bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler);
             }
 
+            let analyze = fetcher.map(|it| {
+                let ctx = &mut *ctx;
+                move |result: &mut bundle_v2::DependenciesScannerResult<'_, '_>| {
+                    (it.analyze)(ctx, result)
+                }
+            });
             let build_result = match BundleV2::generate_from_cli(
                 this_transpiler,
                 arena,
@@ -659,7 +712,7 @@ impl BuildCommand {
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
-                fetcher,
+                analyze,
             ) {
                 Ok(r) => r,
                 Err(err) => {
@@ -765,18 +818,17 @@ impl BuildCommand {
             }
         }
 
+        let mut already_in_outdir = Vec::new();
         if ctx.bundler_options.dts {
-            if let Err(error) = super::compile_command::add_declaration_files(
+            already_in_outdir = super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
                 src_root_dir,
-                !ctx.bundler_options.transform_only,
+                Some(&ctx.bundler_options.outdir),
+                (!ctx.bundler_options.transform_only).then_some(ctx.bundler_options.output_format),
+                ctx.bundler_options.library,
+                log,
                 &mut output_files,
-            ) {
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                Output::err_generic("{}", (bstr::BStr::new(&message),));
-                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
-            }
+            );
             if let Some(option) = skips_typed_files_for {
                 crate::cli::check_command::warn_about_skipped_typed_files(option, log);
             }
@@ -787,6 +839,7 @@ impl BuildCommand {
             let request = super::compile_command::TypedOutputs {
                 working_directory: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 outdir: &ctx.bundler_options.outdir,
+                writes_to_outdir: true,
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
                 loaders: &opt_loaders,
@@ -802,6 +855,7 @@ impl BuildCommand {
                 ctx,
                 src_root_dir,
                 &compiler_options,
+                &already_in_outdir,
                 log,
                 &mut output_files,
             );
@@ -895,6 +949,7 @@ impl BuildCommand {
 
                 Output::flush();
 
+                let compile_target = &ctx.bundler_options.compile_target;
                 let is_cross_compile = !compile_target.is_default();
 
                 outfile = compile_outfile(outfile);
@@ -1176,12 +1231,7 @@ impl BuildCommand {
                     let color = match f.output_kind {
                         options::OutputKind::EntryPoint => bun_core::pretty_fmt!("<blue>", true),
                         options::OutputKind::Chunk => bun_core::pretty_fmt!("<cyan>", true),
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            bun_core::pretty_fmt!("<d>", true)
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
+                        options::OutputKind::Declaration | options::OutputKind::AotSource => {
                             bun_core::pretty_fmt!("<d>", true)
                         }
                         options::OutputKind::Asset => bun_core::pretty_fmt!("<magenta>", true),
@@ -1208,7 +1258,9 @@ impl BuildCommand {
                     // highlight big files
                     let warn_threshold: usize = match f.output_kind {
                         options::OutputKind::EntryPoint | options::OutputKind::Chunk => 128 * 1024,
-                        options::OutputKind::Asset => 16 * 1024 * 1024,
+                        options::OutputKind::Asset
+                        | options::OutputKind::Declaration
+                        | options::OutputKind::AotSource => 16 * 1024 * 1024,
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
@@ -1238,14 +1290,8 @@ impl BuildCommand {
                     match f.output_kind {
                         options::OutputKind::EntryPoint => "entry point",
                         options::OutputKind::Chunk => "chunk",
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            "declaration"
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "aot source"
-                        }
+                        options::OutputKind::Declaration => "declaration",
+                        options::OutputKind::AotSource => "aot source",
                         options::OutputKind::Asset => "asset",
                         options::OutputKind::Sourcemap => "source map",
                         options::OutputKind::Bytecode => "bytecode",

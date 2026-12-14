@@ -13,7 +13,9 @@ use bun_sema::check::aot::{FunctionRef, Queries, QueryStatistics};
 use bun_sema::check::shared_indexes::SharedIndexes;
 use bun_sema::erasure::ReplacedText;
 use bun_sema::fold::Constant;
-use bun_sema::hir::{self, ClassId, ExprId, Flags, FnId, FnKind, MemberKind, PatId, PropKey};
+use bun_sema::hir::{
+    self, ClassId, ClassSide, ExprId, Flags, FnId, FnKind, MemberKind, PatId, PropKey,
+};
 use bun_sema::program::{FileId, FileRole, ReadingTask};
 use bun_sema_driver::PartsOfVisit;
 use bun_threading::Guarded;
@@ -265,11 +267,17 @@ impl PartsOfFile {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Declaration {
+    Named,
+    NamedByComputedKey,
+    ModuleBody,
+}
+
 pub(super) struct Request {
     key: FunctionKey,
     name: Option<Box<[u8]>>,
-    is_named_by_computed_key: bool,
-    is_module_body: bool,
+    declaration: Declaration,
 }
 
 pub(super) struct PartState {
@@ -340,7 +348,7 @@ pub(super) fn plan_parts(
     let is_large = hir.text.len() >= LEAST_TEXT || options.divides_small_files;
     let kind_of_source = inputs.files[file.idx()]?.source;
     let can_be_divided = is_large
-        && hir.is_js
+        && hir.is_js()
         && queries.role(file) == FileRole::Inferred
         && kind_of_source == SourceKind::Program
         && !bound.has_loop_types_that_depend_on_order
@@ -523,13 +531,17 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         if let Some(part) = &mut self.part
             && part.requested.insert(key)
         {
+            let declaration = if header.kind == FunctionKind::CommonJsModule {
+                Declaration::ModuleBody
+            } else if (header.flags).contains(FunctionFlags::IS_NAMED_BY_COMPUTED_KEY) {
+                Declaration::NamedByComputedKey
+            } else {
+                Declaration::Named
+            };
             part.requests.push(Request {
                 key,
                 name,
-                is_named_by_computed_key: header
-                    .flags
-                    .contains(FunctionFlags::IS_NAMED_BY_COMPUTED_KEY),
-                is_module_body: header.kind == FunctionKind::CommonJsModule,
+                declaration,
             });
         }
     }
@@ -566,7 +578,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
 
     fn declare_requested(&mut self, request: &Request) {
         let name = request.name.as_ref().map(|name| self.intern_bytes(name));
-        let is_under_computed_key = request.is_named_by_computed_key;
+        let is_under_computed_key = request.declaration == Declaration::NamedByComputedKey;
         let function = match request.key {
             FunctionKey::Source(source) => source.function,
             FunctionKey::ImplicitConstructor(class) => {
@@ -574,16 +586,16 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
                 return;
             }
             FunctionKey::InstanceInitializer(class) => {
-                class::declare_initializer(self, class.class, false);
+                class::declare_initializer(self, class.class, ClassSide::Instance);
                 return;
             }
             FunctionKey::StaticInitializer(class) => {
-                class::declare_initializer(self, class.class, true);
+                class::declare_initializer(self, class.class, ClassSide::Static);
                 return;
             }
             _ => unreachable!("no other function is lowered in another part"),
         };
-        if request.is_module_body {
+        if request.declaration == Declaration::ModuleBody {
             self.declare_inner_module_body(function);
         } else if self.hir.runtime_function_kind(function) == FnKind::Constructor
             && let Some(class) = self.bound.function_class(function)
@@ -654,8 +666,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
                 beginnings[of_function as usize].requests.push(Request {
                     key,
                     name: None,
-                    is_named_by_computed_key: false,
-                    is_module_body: false,
+                    declaration: Declaration::Named,
                 });
             }
         }

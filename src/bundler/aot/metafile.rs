@@ -8,7 +8,7 @@ use std::io::Write;
 use bun_aot::module_list::{
     DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
 };
-use bun_ast::{ExportsKind, ImportKind, ImportRecord};
+use bun_ast::{ExportsKind, ImportKind, ImportRecord, ImportRecordFlags};
 use bun_core::fmt::format_json_string_utf8;
 use bun_sema::util::FxHashMap;
 use core::sync::atomic::Ordering;
@@ -178,17 +178,29 @@ pub(super) fn list_inputs_of_pages(
         }
     }
 
+    // With `--splitting`, an `import()` names the chunk of its file.
+    let entry_points = chunks
+        .iter()
+        .filter(|chunk| chunk.entry_point.is_entry_point());
+    let files_of_chunks: FxHashMap<&[u8], u32> = entry_points
+        .map(|chunk| (chunk.unique_key, chunk.entry_point.source_index()))
+        .collect();
+
     let describe_import = |record: &ImportRecord<'_>| {
         if record.kind == ImportKind::Internal {
             return None;
         }
-        let loader = match record.source_index.is_valid() {
-            true => Some(loaders[record.source_index.get() as usize]),
-            false => None,
+        let file = match record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK) {
+            true => files_of_chunks.get(record.path.text).copied(),
+            false => record
+                .source_index
+                .is_valid()
+                .then(|| record.source_index.get()),
         };
+        let loader = file.map(|file| loaders[file as usize]);
         Some(ModuleImport {
-            target: match loader {
-                Some(_) => ImportTarget::Input(*places.get(&record.source_index.get())?),
+            target: match file {
+                Some(file) => ImportTarget::Input(*places.get(&file)?),
                 None => ImportTarget::External(record.path.text.to_vec()),
             },
             kind: record.kind,

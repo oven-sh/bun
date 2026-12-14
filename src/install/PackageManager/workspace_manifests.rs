@@ -12,7 +12,7 @@ use crate::lockfile::package::{PackageColumns as _, folder_relative_to_top_level
 use crate::lockfile::{self, DependencySlice, Lockfile, Package};
 use crate::npm::{FindResult, FindVersionResult, MinimumReleaseAgeExcludes, PackageManifest};
 use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag,
+    Dependency, DependencyID, Features, PackageID, PackageKind, PackageNameHash, ResolutionTag,
     invalid_package_id,
 };
 
@@ -39,7 +39,7 @@ impl ScratchManifests {
     }
 
     /// Must run first: it fills `lockfile.workspace_paths`, which `workspace:` rows in every file resolve through.
-    /// `features` must include `workspaces` for that, and `is_main` for the catalogs.
+    /// `features` must include `workspaces` for that, and `PackageKind::Main` for the catalogs.
     pub(crate) fn parse_root(
         &mut self,
         manager: &mut PackageManager,
@@ -383,7 +383,7 @@ impl WorkspaceManifests {
         // Only what pack reads. The checks that `bun install` runs on the root's lists don't fail a
         // pack.
         let features = Features {
-            is_main: true,
+            kind: PackageKind::Main,
             workspaces: true,
             dependencies: false,
             peer_dependencies: false,
@@ -409,7 +409,7 @@ impl WorkspaceManifests {
                 let parsed = Semver::Version::parse(
                     version.sliced(lockfile.buffers.string_bytes.as_slice()),
                 );
-                if parsed.valid && parsed.wildcard == Semver::query::token::Wildcard::None {
+                if parsed.is_valid() && parsed.wildcard == Semver::query::token::Wildcard::None {
                     lockfile
                         .workspace_versions
                         .put(root_name_hash, parsed.version.min())

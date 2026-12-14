@@ -12,14 +12,19 @@ use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
+use crate::bindgen::{JsHeap, JsLocal};
 use crate::bun_string_jsc;
 use crate::counters::Counters;
 use crate::event_loop::EventLoop;
+use crate::generated_bindgen::dom_context::cpp_DomContext;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
+use crate::resolved_source::ModuleSystem;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
+use crate::webcore::DomContext;
 use crate::{
     self as jsc, Exception, JSGlobalObject, JSInternalPromise, JSValue, JsCell, JsResult,
     ResolvedSource, VM, ZigException,
@@ -100,20 +105,36 @@ pub struct InitOptions {
     pub global_cache: bun_options_types::global_cache::GlobalCache,
     pub smol: bool,
     pub eval_mode: bool,
-    pub is_main_thread: bool,
+    pub thread: VmThread,
     /// The arguments of the program.
     pub argv: &'static [Box<[u8]>],
-    /// Forwarded to `Zig__GlobalObject__create` so the C++ ZigGlobalObject is
-    /// created with its `WebCore::Worker*` already wired. `null` for the
-    /// main-thread / bake paths.
-    pub worker_ptr: *mut c_void,
-    /// Debugger script-execution-context id. Main thread = 1, workers receive
-    /// `WebWorker::execution_context_id`; `None` lets [`init`] derive it from
-    /// `is_main_thread` (matches the previous behaviour for non-worker init).
-    pub context_id: Option<i32>,
     /// Forwarded as `mini_mode` to `Zig__GlobalObject__create`. For the
-    /// main-thread path this is `smol`; for workers it is `WebWorker::mini`.
+    /// main-thread path this is `smol`; for workers it is an option of the constructor.
     pub mini_mode: bool,
+}
+
+/// It only moves forward.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Running,
+    ShuttingDown,
+    /// `on_exit()` is past `RareData::cleanup_hooks`, run or not
+    /// (`exit_tears_down_napi_envs`). The list is never walked again, so a hook
+    /// pushed after this (a finalizer deferred from the final collection) would only leak.
+    CleanedUp,
+}
+
+/// The thread that a VM is made for.
+#[derive(Clone, Copy)]
+pub enum VmThread {
+    Main,
+    Worker {
+        kind: crate::web_worker::WorkerKind,
+        /// `WebWorker::execution_context_id`
+        context_id: i32,
+    },
+    /// The debugger's, a macro's, a linter's, or the one of `bun build --app`.
+    Auxiliary,
 }
 
 impl Default for InitOptions {
@@ -127,10 +148,8 @@ impl Default for InitOptions {
             global_cache: bun_options_types::global_cache::GlobalCache::disable,
             smol: false,
             eval_mode: false,
-            is_main_thread: false,
+            thread: VmThread::Auxiliary,
             argv: &[],
-            worker_ptr: core::ptr::null_mut(),
-            context_id: None,
             mini_mode: false,
         }
     }
@@ -218,14 +237,13 @@ pub struct VirtualMachine {
     /// Opaque per-VM `bun_runtime` state (boxed `timer::All` +
     /// `Body::Value::HiveAllocator` + …). Set by
     /// `RuntimeHooks::init_runtime_state` in [`init`]; reclaimed by
-    /// `RuntimeHooks::deinit_runtime_state` on drop. Null when no high
-    /// tier is installed (e.g. `bun_jsc` unit tests).
+    /// `RuntimeHooks::deinit_runtime_state` on drop, and null from then on.
     ///
     /// Note: the per-VM timer state and body-value pool live inside this box —
     /// both types are owned by `bun_runtime` (forward dep). Access goes through
     /// [`RuntimeHooks::timer_insert`] / [`RuntimeHooks::body_value_hive_ref`].
     pub runtime_state: Cell<*mut c_void>,
-    pub event_loop_handle: Cell<Option<&'static uws::ThreadLoop>>,
+    uws_loop: &'static uws::ThreadLoop,
     /// Pending `unref` count drained by the event-loop thread. Atomic because
     /// `KeepAlive::unref_on_next_tick` increments it from OTHER threads.
     pub pending_unref_counter: core::sync::atomic::AtomicI32,
@@ -249,11 +267,7 @@ pub struct VirtualMachine {
     /// hide bun:wrap from stack traces
     pub(crate) hide_bun_stackframes: Cell<bool>,
 
-    pub is_shutting_down: Cell<bool>,
-    /// Set once `on_exit()` is past `RareData::cleanup_hooks`, run or not
-    /// (`exit_tears_down_napi_envs`). The list is never walked again, so a hook
-    /// pushed after this (a finalizer deferred from the final collection) would only leak.
-    pub(crate) has_run_cleanup_hooks: Cell<bool>,
+    lifecycle: Cell<Lifecycle>,
     pub is_main_thread: Cell<bool>,
     pub exit_handler: ExitHandler,
 
@@ -281,7 +295,6 @@ pub struct VirtualMachine {
     pub auto_killer: ProcessAutoKiller::ProcessAutoKiller,
 
     pub has_any_macro_remappings: Cell<bool>,
-    pub(crate) is_from_devserver: bool,
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
@@ -348,15 +361,15 @@ pub struct VirtualMachine {
     pub module_loader: ModuleLoader::ModuleLoader,
     /// Kept between calls of `Bun.TOML.parse` and its siblings.
     pub text_format_arena: Cell<Option<bun_alloc::Arena>>,
+    pub(crate) structured_clone_scratch: crate::webcore::structured_clone::Scratch,
 
     pub gc_controller: crate::GarbageCollectionController,
     /// The `WebWorker` whose thread this VM runs on (`None` on the main thread).
-    /// The thread holds a ref on it for its whole life.
-    pub worker: Cell<Option<*const c_void>>,
+    worker: OnceCell<std::sync::Arc<crate::web_worker::WebWorker>>,
     /// Workers created on this thread and not yet released by it. Parent-thread
-    /// only: `WebWorker::create` pushes, `release_parent_poll_ref` removes,
+    /// only: the constructor inserts, `WorkerThread::release` removes,
     /// `teardown` takes the rest for `join_child_workers`.
-    pub child_workers: JsCell<Vec<*mut crate::web_worker::WebWorker>>,
+    pub(crate) child_workers: JsCell<crate::web_worker::Children>,
     /// This VM's live pool jobs (`bun_jsc::job`); JS thread only.
     pub(crate) jobs: JsCell<crate::job::JobList>,
     /// The door out of this thread (`bun_jsc::vm_handle`): tickets for work
@@ -460,26 +473,7 @@ unsafe extern "C" {
         promise: JSValue,
     ) -> c_int;
     safe fn Bun__emitHandledPromiseEvent(global: &JSGlobalObject, promise: JSValue) -> bool;
-    /// ModuleGraph.cpp: the context of the innermost `Bun.ModuleGraph` the
-    /// current async context is inside of, or null.
-    // Round-tripped opaquely through C++ (from `Bun__ScriptExecutionContext__create`).
-    #[allow(improper_ctypes)]
-    safe fn Bun__currentGraphContext(
-        global: &JSGlobalObject,
-    ) -> *const crate::ScriptExecutionContext;
-    /// The identifier of the global's `WebCore::ScriptExecutionContext`.
-    safe fn Zig__GlobalObject__contextIdentifier(global: &JSGlobalObject) -> u32;
-    /// ModuleGraph.cpp: make the graph of this `WebCore::ScriptExecutionContext` current;
-    /// returns the async context to restore.
-    /// (Empty: there was nothing to do.)
-    fn Bun__ModuleGraph__enterContext(
-        dom_context: *mut c_void,
-        gone: &mut bool,
-        entered: &mut *const JSGlobalObject,
-    ) -> JSValue;
-    safe fn Bun__ModuleGraph__enterRootContext(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__ModuleGraph__leaveEnteredContexts(global: &JSGlobalObject) -> JSValue;
-    safe fn Bun__ModuleGraph__leaveContext(global: &JSGlobalObject, previous: JSValue);
     /// ModuleGraph.cpp: deliver an uncaught exception to the `onError` of the `Bun.ModuleGraph` in
     /// whose context it was thrown (the `Exception` carries it; a bare value: the context that is
     /// current), or an unhandled rejection whose owner promiseRejectionTracker decided. true:
@@ -811,6 +805,11 @@ impl ExitHandler {
     }
 
     #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn WebWorker__endForExhaustedHeap(vm: &VirtualMachine) {
+        crate::web_worker::end_for_exhausted_heap(vm);
+    }
+
+    #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
         vm.exit_handler.exit_code.set(code);
     }
@@ -878,6 +877,13 @@ const _: () = {
     impl<T: ?Sized + Sync> AmbiguousIfImpl<u16> for T {}
     let _ = <VirtualMachine as AmbiguousIfImpl<_>>::some_item;
 };
+
+/// The `origin` that Node passes to an `uncaughtException` listener.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrigin {
+    UncaughtException,
+    UnhandledRejection,
+}
 
 impl VirtualMachine {
     /// The current thread's VM: allocated in [`Self::init`], freed once the thread is done with script.
@@ -965,7 +971,7 @@ impl VirtualMachine {
     ///
     /// This is **not** something callers of `JSValue::call` consult: once
     /// script is forbidden, the native→JS boundary itself
-    /// (`Bun__JSValue__call`, WebCore's `JSEventListener`) turns a call into a
+    /// (`Bun__JSValue__call`, `EventTarget`'s dispatch) turns a call into a
     /// silent no-op and JSC discards microtasks — the same model as Node's
     /// `InternalMakeCallback` and WebCore's `isJSExecutionForbidden`. Read it
     /// only for a *resource* decision that differs during teardown (e.g.
@@ -1025,12 +1031,14 @@ impl VirtualMachine {
         if self.entered_context.get() == Some(self.dead_context.id()) {
             return &self.dead_context;
         }
-        if self.graph_contexts.get().count() == 0 {
+        if !self.has_module_graphs() {
             return &self.root_context;
         }
-        // SAFETY: a graph's context outlives every async context frame that names it, and the
-        // realm's own is `root_context` (every global's context is made with it).
-        unsafe { &*Bun__currentGraphContext(self.global()) }
+        match DomContext::current(JsHeap::from_global(self.global())).native_work() {
+            // SAFETY: a graph's context outlives every async context frame that names it.
+            Some(context) => unsafe { context.0.as_ref() },
+            None => &self.root_context,
+        }
     }
 
     /// The native code that is running continues the script of a `Bun.ModuleGraph` that was
@@ -1076,9 +1084,14 @@ impl VirtualMachine {
         self.graph_context(id).unwrap_or(&self.dead_context)
     }
 
+    #[inline]
+    pub(crate) fn has_module_graphs(&self) -> bool {
+        self.graph_contexts.get().count() != 0
+    }
+
     /// The `Bun.ModuleGraph` context `id` names, until it is freed.
     pub fn graph_context(&self, id: crate::ContextId) -> Option<&crate::ScriptExecutionContext> {
-        if self.graph_contexts.get().count() == 0 || id == self.root_context.id() {
+        if !self.has_module_graphs() || id == self.root_context.id() {
             return None;
         }
         self.graph_contexts.get().get(&id).map(|context| &**context)
@@ -1110,37 +1123,35 @@ impl VirtualMachine {
             previous_entered: self.entered_context.replace(Some(context)),
         };
         if context == self.root_context.id() {
-            if self.graph_contexts.get().count() != 0 && self.script_allowed() {
-                scope.previous = Bun__ModuleGraph__enterRootContext(self.global());
-            }
+            scope.previous = self.leave_module_graphs();
             return scope;
         }
-        let entered = self.graph_contexts.get().get(&context).and_then(|context| {
-            let dom_context = context.dom_context();
-            if dom_context.is_null() || !self.script_allowed() {
-                return None;
-            }
-            let mut gone = false;
-            let mut realm = self.global.get().cast_const();
-            // SAFETY: non-null ⇒ the `WebCore::ScriptExecutionContext` is alive.
-            let previous =
-                unsafe { Bun__ModuleGraph__enterContext(dom_context, &mut gone, &mut realm) };
-            (!gone).then_some((previous, realm))
-        });
+        let entered = (self.graph_contexts.get().get(&context))
+            .filter(|_| self.script_allowed())
+            .map(|it| it.dom_context())
+            .and_then(|it| it.make_current(JsHeap::from_global(self.global())));
         match entered {
-            Some((previous, realm)) => {
-                scope.previous = previous;
-                scope.entered = realm;
+            Some(entered) => {
+                scope.previous = entered.previous.map_or(JSValue::ZERO, JsLocal::to_js);
+                scope.entered = entered.realm.to_js().encoded() as *const JSGlobalObject;
             }
             None => {
                 scope.context = self.dead_context.id();
                 self.entered_context.set(Some(scope.context));
-                if self.graph_contexts.get().count() != 0 && self.script_allowed() {
-                    scope.previous = Bun__ModuleGraph__enterRootContext(self.global());
-                }
+                scope.previous = self.leave_module_graphs();
             }
         }
         scope
+    }
+
+    /// The async context to restore. Empty: nothing to do.
+    #[inline]
+    fn leave_module_graphs(&self) -> JSValue {
+        if !self.has_module_graphs() || !self.script_allowed() {
+            return JSValue::ZERO;
+        }
+        cpp_DomContext::enter_module_graph(JsHeap::from_global(self.global()), None)
+            .map_or(JSValue::ZERO, JsLocal::to_js)
     }
 
     /// With no script on the stack: while the guard lives nothing is entered, as at the top of the event loop.
@@ -1211,23 +1222,21 @@ impl VirtualMachine {
         // By index: an owner's callback may create or free a context.
         let mut i = 0;
         while let Some(context) = self.graph_contexts.get().values().get(i) {
-            let context = context.as_non_null();
             // SAFETY: registered ⇒ not freed.
-            result = result.and(unsafe { self.stop_graph_context(context, reason) });
-            // SAFETY: as above.
-            unsafe { context.as_ref() }.stop_dom_objects();
+            let context = unsafe { context.as_non_null().as_ref() };
+            result = result.and(self.stop_graph_context(context, reason));
+            context.dom_context().stop_active_objects();
             i += 1;
         }
         result
     }
 
-    /// `WebCore::ScriptExecutionContext` for a `Bun.ModuleGraph`: the
-    /// context that owns what the graph's script opens.
-    pub fn create_graph_context(
+    /// The context that owns what the script of a `Bun.ModuleGraph` opens.
+    pub(crate) fn create_graph_context(
         &self,
-        dom_context: *mut c_void,
+        dom_context: crate::WeakDomContext,
         id: crate::ContextId,
-    ) -> NonNull<crate::ScriptExecutionContext> {
+    ) -> GraphContext {
         let owned =
             bun_ptr::AliasableBox::new(crate::ScriptExecutionContext::for_graph(id, dom_context));
         let context = owned.as_non_null();
@@ -1235,23 +1244,17 @@ impl VirtualMachine {
             self.graph_contexts
                 .with_mut(|contexts| contexts.put(id, owned)),
         );
-        context
+        GraphContext(context)
     }
 
     /// Everything the graph's script opened goes (the graph was disposed, or
     /// its realm or VM is going). From here its timers, jobs and late
     /// completions are stale. One stop-phase sweep: may be repeated.
-    ///
-    /// # Safety
-    /// `context` came from [`create_graph_context`](Self::create_graph_context)
-    /// on this VM and was not freed; JS thread.
-    pub unsafe fn stop_graph_context(
+    fn stop_graph_context(
         &self,
-        context: NonNull<crate::ScriptExecutionContext>,
+        context: &crate::ScriptExecutionContext,
         reason: crate::StopReason,
     ) -> SweepResult {
-        // SAFETY: fn contract.
-        let context = unsafe { context.as_ref() };
         let result = {
             // What stopping it makes its owners do (a connecting socket fails, a client drops
             // its queue) is done in its context: reported to nobody.
@@ -1265,17 +1268,15 @@ impl VirtualMachine {
         result
     }
 
-    /// The `WebCore::ScriptExecutionContext` that owned `context` is gone
+    /// The [`DomContext`] that owned `context` is gone
     /// (possibly from a GC finalizer, where nothing may be closed): free it,
     /// after stopping what it still owns from the event loop.
     ///
     /// # Safety
-    /// As [`stop_graph_context`](Self::stop_graph_context); the caller does
-    /// not use `context` again.
-    pub unsafe fn release_graph_context(&self, context: NonNull<crate::ScriptExecutionContext>) {
+    /// `context` came from `create_graph_context` on this VM and was not freed. Nothing borrows it, and the caller does not use it again.
+    unsafe fn release_graph_context(&self, context: NonNull<crate::ScriptExecutionContext>) {
         // SAFETY: fn contract.
         let released = unsafe { context.as_ref() };
-        released.dom_context_released();
         if released.owns_nothing() {
             // SAFETY: fn contract.
             unsafe { self.free_graph_context(released.id()) };
@@ -1296,7 +1297,7 @@ impl VirtualMachine {
 
     /// From here no script runs on this VM: JS entry is refused at the
     /// native→JS boundary (`Bun__JSValue__call`, `EventLoop::run_callback*`,
-    /// WebCore's `JSEventListener`) and JSC discards microtasks. Both the
+    /// `EventTarget`'s dispatch) and JSC discards microtasks. Both the
     /// ordinary teardown (after the stop phase) and a parent-terminated
     /// worker's exit (before it) go through here.
     fn forbid_script(&self) {
@@ -1393,15 +1394,9 @@ impl VirtualMachine {
             .swap(0, core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Safe `&WebWorker` accessor for the optional owning worker. The
-    /// `WebWorker` is a heap allocation owned by C++ that outlives this VM.
     #[inline]
     pub fn worker_ref(&self) -> Option<&crate::web_worker::WebWorker> {
-        // SAFETY: `worker` is a `*const c_void` pointing at a heap `WebWorker`
-        // owned by C++ that outlives this VM (BACKREF — see field decl).
-        self.worker
-            .get()
-            .map(|w| unsafe { &*w.cast::<crate::web_worker::WebWorker>() })
+        self.worker.get().map(|it| &**it)
     }
 
     /// For `print_with_source_map`.
@@ -1448,35 +1443,32 @@ impl VirtualMachine {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.is_shutting_down.get()
+        self.lifecycle.get() != Lifecycle::Running
+    }
+
+    pub fn begin_shutdown(&self) {
+        if self.lifecycle.get() == Lifecycle::Running {
+            self.lifecycle.set(Lifecycle::ShuttingDown);
+        }
     }
 
     pub fn has_run_cleanup_hooks(&self) -> bool {
-        self.has_run_cleanup_hooks.get()
+        self.lifecycle.get() == Lifecycle::CleanedUp
     }
 
     /// Exported to C++ as `Bun__VM__scriptExecutionStatus` via virtual_machine_exports.rs.
     pub fn script_execution_status(&self) -> crate::ScriptExecutionStatus {
-        if self.is_shutting_down.get() || !self.script_allowed() {
+        if self.is_shutting_down() || !self.script_allowed() {
             crate::ScriptExecutionStatus::Stopped
         } else {
             crate::ScriptExecutionStatus::Running
         }
     }
 
-    /// Per-callback hot path: `drain_microtasks_once` calls
-    /// this every time the microtask queue drains, and
-    /// the only call site there is already gated on
-    /// `event_loop_handle.is_some()`.
+    /// Live until teardown, whatever the lifetime says.
     #[inline(always)]
     pub fn uws_loop(&self) -> &'static uws::ThreadLoop {
-        debug_assert!(
-            self.event_loop_handle.get().is_some(),
-            "uws event_loop_handle is null"
-        );
-        // SAFETY: set in `init()` on the JS thread before any host_fn /
-        // event-loop tick runs; never cleared while the VM is live.
-        unsafe { self.event_loop_handle.get().unwrap_unchecked() }
+        self.uws_loop
     }
 
     pub fn on_after_event_loop(&self) {
@@ -1488,10 +1480,6 @@ impl VirtualMachine {
             // SAFETY: called after the tick has dispatched its events.
             unsafe { polls.process_deferred_frees() };
         }
-    }
-
-    fn is_uws_loop_active(&self) -> bool {
-        self.event_loop_handle.get().is_some_and(|h| h.is_active())
     }
 
     fn has_queued_work_excluding_immediates(&self) -> bool {
@@ -1513,7 +1501,7 @@ impl VirtualMachine {
 
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
-            && (self.is_uws_loop_active() || self.has_queued_work_excluding_immediates())
+            && (self.uws_loop.is_active() || self.has_queued_work_excluding_immediates())
     }
 
     pub fn is_event_loop_alive(&self) -> bool {
@@ -1522,7 +1510,7 @@ impl VirtualMachine {
 
     /// `is_event_loop_alive` for `bun test`, which keeps running after an unhandled error.
     pub(crate) fn is_event_loop_alive_despite_errors(&self) -> bool {
-        self.is_uws_loop_active() || self.has_queued_work()
+        self.uws_loop.is_active() || self.has_queued_work()
     }
 
     /// Unlike `is_event_loop_alive`, also counts unref'd handles and timers, since they can still run JS.
@@ -1572,9 +1560,7 @@ impl VirtualMachine {
         #[cfg(windows)]
         let disarmed = 0;
         let fires_nothing = i32::from(timers_hold_loop_ref) + i32::from(has_coordinator) + disarmed;
-        self.event_loop_handle
-            .get()
-            .is_some_and(|h| h.poll_count() > fires_nothing + refs as i32)
+        self.uws_loop.poll_count() > fires_nothing + refs as i32
     }
 
     pub fn wakeup(&self) {
@@ -1704,36 +1690,9 @@ impl VirtualMachine {
         // The actual print path needs `ConsoleObject::Formatter` +
         // `ZigException` (high tier). Dispatch through `RuntimeHooks` —
         // mirroring `auto_tick`/`ensure_debugger` — so the error is actually
-        // emitted to stderr before callers hard-exit. With no hook installed
-        // (low-tier unit tests), fail loudly: PORTING.md §Forbidden bans a
-        // silent no-op here since the real path has observable logic.
+        // emitted to stderr before callers hard-exit.
         if let Some(hooks) = runtime_hooks() {
             (hooks.print_exception)(self, result, exception_list);
-        } else {
-            // Low-tier fallback (no `bun_runtime` installed — unit tests):
-            // we cannot reach `ConsoleObject::Formatter`, so emit a degraded
-            // one-line render via the buffered error writer. The full path
-            // routes through `printErrorlikeObject`
-            // (which formats name/message/stack); the closest we can do here
-            // without the high tier is the value's own `toString`.
-            let writer = bun_core::Output::error_writer();
-            let global = self.global();
-            let display = result
-                .to_error()
-                .unwrap_or(result)
-                .to_js_string_view(global)
-                .ok();
-            match display {
-                Some(s) => {
-                    let utf8 = s.to_utf8();
-                    let _ = writer.write_all(utf8.slice());
-                    let _ = writer.write_all(b"\n");
-                }
-                None => {
-                    let _ = writer.write_all(b"[unhandled exception]\n");
-                }
-            }
-            let _ = writer.flush();
         }
     }
 
@@ -1803,7 +1762,7 @@ impl VirtualMachine {
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
-        is_rejection: bool,
+        origin: ErrorOrigin,
     ) -> bool {
         // A VM that has stopped (or is being torn down) has nobody to report to; and what a caller took
         // to be an error may be its termination.
@@ -1814,7 +1773,9 @@ impl VirtualMachine {
         // An exception thrown by a Bun.ModuleGraph's module code is that graph's to
         // handle, ahead of the test runner and the thread-wide path. (A rejection
         // re-entering here under --unhandled-rejections=strict/throw was already judged.)
-        if !is_rejection && Bun__ModuleGraph__handleUncaughtException(global_object, err) {
+        if origin == ErrorOrigin::UncaughtException
+            && Bun__ModuleGraph__handleUncaughtException(global_object, err)
+        {
             return true;
         }
 
@@ -1825,7 +1786,7 @@ impl VirtualMachine {
                 let handled = Bun__handleUncaughtException(
                     global_object,
                     err.to_error().unwrap_or(err),
-                    if is_rejection { 1 } else { 0 },
+                    c_int::from(origin == ErrorOrigin::UnhandledRejection),
                 ) > 0;
                 if handled {
                     return true;
@@ -1857,7 +1818,7 @@ impl VirtualMachine {
         let handled = Bun__handleUncaughtException(
             global_object,
             err.to_error().unwrap_or(err),
-            if is_rejection { 1 } else { 0 },
+            c_int::from(origin == ErrorOrigin::UnhandledRejection),
         ) > 0;
         if !handled {
             // `beforeExit` has already been dispatched, so the run is winding
@@ -2003,7 +1964,7 @@ impl VirtualMachine {
         // The loop won't tick again, so flush now.
         uws::Loop::get().flush_pending_writes();
 
-        self.is_shutting_down.set(true);
+        self.begin_shutdown();
 
         // Node's FreeEnvironment sets `is_stopping` before `RunCleanup`: the
         // Node-API env teardown below refuses every `NAPI_PREAMBLE` call.
@@ -2017,7 +1978,7 @@ impl VirtualMachine {
         if self.exit_tears_down_napi_envs() {
             self.run_cleanup_hooks();
         }
-        self.has_run_cleanup_hooks.set(true);
+        self.lifecycle.set(Lifecycle::CleanedUp);
 
         // Persist the Node compile cache (NODE_COMPILE_CACHE /
         // module.enableCompileCache()) after user exit handlers ran.
@@ -2092,7 +2053,7 @@ impl VirtualMachine {
     pub unsafe fn exit_and_free(this: *mut Self) -> u8 {
         // SAFETY: fn contract.
         let vm = unsafe { &*this };
-        vm.is_shutting_down.set(true);
+        vm.begin_shutdown();
         vm.on_exit();
         let exit_code = vm.exit_handler.exit_code.get();
         // SAFETY: fn contract; `init` boxed it.
@@ -2151,7 +2112,7 @@ impl VirtualMachine {
     ///
     /// # Safety
     /// `self` is this thread's VM and no other thread can reach it any more
-    /// (worker: its handle unpublished); `is_shutting_down` is set and
+    /// (worker: its handle unpublished); `is_shutting_down()` holds and
     /// the exit handlers have run.
     unsafe fn teardown(&self, kind: Teardown) -> bool {
         let hooks = runtime_hooks();
@@ -2196,7 +2157,7 @@ impl VirtualMachine {
             (hooks.disarm_all_timers_for_vm_teardown)();
         }
         self.gc_controller.disabled.set(true);
-        crate::web_worker::join_child_workers(self.child_workers.take());
+        crate::web_worker::join_child_workers(&self.child_workers.take());
         // Children have closed their own; now this VM's sqlite connections
         // checkpoint and close, before finalizers could.
         self.close_sqlite_databases_for_exit();
@@ -2285,7 +2246,7 @@ impl Drop for VirtualMachine {
         drop(self.rare_data.take());
         if let Some(hooks) = runtime_hooks() {
             let state = self.runtime_state.replace(core::ptr::null_mut());
-            // SAFETY: what `init_runtime_state` returned, on the thread it ran on.
+            // SAFETY: the state that `init_runtime_state` returned, on the thread it ran on.
             unsafe { (hooks.deinit_runtime_state)(state) };
         }
     }
@@ -2335,6 +2296,29 @@ impl VirtualMachine {
     }
 }
 
+/// The context of a `Bun.ModuleGraph`, which the VM frees once this is dropped.
+pub(crate) struct GraphContext(NonNull<crate::ScriptExecutionContext>);
+
+impl GraphContext {
+    pub(crate) fn id(&self) -> crate::ContextId {
+        // SAFETY: it has not been released.
+        unsafe { self.0.as_ref() }.id()
+    }
+
+    pub(crate) fn stop(&self) {
+        // SAFETY: it has not been released, and `self` stays on the thread of the VM that made it.
+        let context = unsafe { self.0.as_ref() };
+        let _ = VirtualMachine::get().stop_graph_context(context, crate::StopReason::Disposed);
+    }
+}
+
+impl Drop for GraphContext {
+    fn drop(&mut self) {
+        // SAFETY: as in `stop`, and this is the last use.
+        unsafe { VirtualMachine::get().release_graph_context(self.0) };
+    }
+}
+
 /// [`VirtualMachine::stop_graph_context_again`]'s task for a `Bun.ModuleGraph` context.
 pub struct GraphContextStopAgain;
 
@@ -2350,9 +2334,8 @@ impl bun_event_loop::Taskable for GraphContextStopAgain {
 
 impl GraphContextStopAgain {
     pub fn run(vm: &VirtualMachine, id: crate::ContextId) {
-        if let Some(context) = vm.graph_context(id).map(NonNull::from) {
-            // SAFETY: registered ⇒ not freed.
-            let _ = unsafe { vm.stop_graph_context(context, crate::StopReason::Disposed) };
+        if let Some(context) = vm.graph_context(id) {
+            let _ = vm.stop_graph_context(context, crate::StopReason::Disposed);
         }
     }
 }
@@ -2489,11 +2472,13 @@ impl AfterPreloads {
 }
 
 pub struct RuntimeHooks {
-    /// `bun.api.Timer.All.init()` + `Body.Value.HiveAllocator.init()` +
-    /// `configureDebugger()` — everything `init()` does that names a
-    /// `bun_runtime` type. Called once, before the global object exists.
-    pub init_runtime_state: fn(vm: &VirtualMachine, opts: &InitOptions) -> RuntimeState,
-    /// Frees what `init_runtime_state` returned and clears the high tier's thread-local.
+    /// Applies `tsconfig.json`, configures the debugger and creates `bun_runtime`'s state. Runs before the VM exists.
+    pub init_runtime_state: fn(
+        handle: crate::VmHandle,
+        transpiler: &mut Transpiler<'static>,
+        opts: &InitOptions,
+    ) -> (RuntimeState, Option<&'static crate::debugger::Debugger>),
+    /// Frees the `RuntimeState` and clears the high tier's thread-local.
     pub deinit_runtime_state: unsafe fn(state: RuntimeState),
     /// Starts the `--preload` scripts. The promise covers them and `then`.
     pub load_preloads:
@@ -2531,12 +2516,6 @@ pub struct RuntimeHooks {
     pub abort_signal_timeout_clock: fn() -> bun_event_loop::EventLoopTimer::Clock,
     /// Reads the calling thread's `Timer::All`; see `timer_insert`.
     pub timers_left: fn() -> TimersLeft,
-    /// `RareData.defaultClientSslCtx()` — lazy default-trust-store client
-    /// `SSL_CTX*`, shared by every `tls: true` outbound connection that didn't
-    /// supply explicit options. The storage slot lives in `RareData`
-    /// (low-tier) but population reaches `RuntimeState.ssl_ctx_cache`
-    /// (`bun_runtime`, b2-cycle).
-    pub default_client_ssl_ctx: fn(vm: &VirtualMachine) -> *mut uws::SslCtx,
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
     /// digest-keyed weak `SSL_CTX*` cache. Returns a +1 ref or `None` on
     /// BoringSSL rejection (`err` populated). `SSLContextCache` lives in
@@ -2585,7 +2564,7 @@ pub struct RuntimeHooks {
     /// Parse a Worker's `execArgv` for the flags in [`WorkerExecArgvFlags`].
     /// `None` if parsing failed.
     pub parse_worker_exec_argv_flags:
-        fn(exec_argv: &[Option<&bun_core::WTFStringImplStruct>]) -> Option<WorkerExecArgvFlags>,
+        fn(exec_argv: &[bun_core::SharedString]) -> Option<WorkerExecArgvFlags>,
     /// OS-level cron calls and the memory pressure watcher, while the loop and `RareData` are alive.
     pub stop_watches_for_vm_teardown: fn(),
     /// Stops the in-process cron jobs. The reloaded script registers them again.
@@ -2648,13 +2627,6 @@ impl VirtualMachine {
         // SAFETY: the VM outlives everything created on its loop. `_pin` makes the VM `!Unpin`, so the
         // `&mut self` of its `drop` can be aliased.
         unsafe { bun_io::EventLoopCtx::of(this) }
-    }
-
-    /// `RareData.defaultClientSslCtx()` — the VM-wide default-trust-store
-    /// client `SSL_CTX*` (see [`RuntimeHooks::default_client_ssl_ctx`]).
-    pub fn default_client_ssl_ctx(&self) -> *mut uws::SslCtx {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-        (hooks.default_client_ssl_ctx)(self)
     }
 
     /// `RareData.sslCtxCache().getOrCreateOpts()` — a +1 `SSL_CTX` for `opts`
@@ -2720,12 +2692,11 @@ pub fn runtime_hooks() -> Option<&'static RuntimeHooks> {
 
 #[allow(improper_ctypes)] // VirtualMachine is opaque to C++; passed as `void*`
 unsafe extern "C" {
-    // safe: `worker_ptr` is C++'s own pointer handed back; remaining args are by-value scalars.
     safe fn Zig__GlobalObject__create(
         context_id: i32,
         mini_mode: bool,
         eval_mode: bool,
-        worker_ptr: *mut c_void,
+        worker_kind: u8,
     ) -> *mut JSGlobalObject;
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
     // ABI-identical to a non-null `*mut`); remaining args are by-value scalars.
@@ -2774,9 +2745,12 @@ impl VirtualMachine {
             (opts.cli_args.as_deref().unwrap_or(&opts.transform_options)).console_depth,
         );
 
-        let context_id = opts
-            .context_id
-            .unwrap_or(if opts.is_main_thread { 1 } else { i32::MAX });
+        let is_main_thread = matches!(opts.thread, VmThread::Main);
+        let (context_id, worker_kind) = match opts.thread {
+            VmThread::Main => (1, 0),
+            VmThread::Worker { kind, context_id } => (context_id, kind as u8),
+            VmThread::Auxiliary => (i32::MAX, 0),
+        };
         if let Some(graph) = opts.graph {
             let _ = STANDALONE_MODULE_GRAPH.set(graph);
         }
@@ -2789,18 +2763,29 @@ impl VirtualMachine {
         let preserve_symlinks = args.preserve_symlinks.unwrap_or(false);
         args.target = Some(bun_options_types::schema::api::Target::Bun);
         let env_loader = opts.env_loader.map(NonNull::as_ptr);
-        let transpiler = Transpiler::init(heap, log, args, env_loader).inspect_err(|_| {
+        let mut transpiler = Transpiler::init(heap, log, args, env_loader).inspect_err(|_| {
             bun_ast::expr::data::Store::deinit();
             bun_ast::stmt::data::Store::deinit();
         })?;
+        transpiler.options.cli_args = opts.cli_args.take();
+        transpiler.options.emit_dce_annotations = false;
+        transpiler.options.global_cache = opts.global_cache;
+        transpiler.resolver.opts.global_cache = opts.global_cache;
+        transpiler.resolver.package_manager_log = is_main_thread.then_some(log);
+        transpiler.resolver.opts.preserve_symlinks = preserve_symlinks;
+        transpiler.resolver.prefer_module_field = false;
 
         let this = bun_core::heap::into_raw_nn(Box::<VirtualMachine>::new_uninit())
             .cast::<VirtualMachine>();
-        let mut event_loop = EventLoop::new(this);
+        let handle = crate::VmHandle::new(this.as_ptr());
+        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let (runtime_state, debugger) =
+            (hooks.init_runtime_state)(handle.clone(), &mut transpiler, &opts);
+        let uws_loop = uws::Loop::get();
+        let mut event_loop = EventLoop::new(this, uws_loop);
         let _ = (event_loop.tasks.get_mut()).ensure_unused_capacity(64);
         let vm = VirtualMachine {
             global: EnginePtr(Cell::new(core::ptr::null_mut())),
-            transpiler: JsCell::new(transpiler),
             bun_watcher: JsCell::new(None),
             console,
             log,
@@ -2816,8 +2801,8 @@ impl VirtualMachine {
             bake_framework: JsCell::default(),
             entry_point: JsCell::default(),
             origin: Default::default(),
-            runtime_state: Cell::new(core::ptr::null_mut()),
-            event_loop_handle: Cell::new(None),
+            runtime_state: Cell::new(runtime_state),
+            uws_loop,
             pending_unref_counter: Default::default(),
             preload: JsCell::default(),
             standalone_module_graph: opts.graph,
@@ -2835,9 +2820,8 @@ impl VirtualMachine {
             hot_reload: Cell::new(HotReload::None),
             jsc_vm: EnginePtr(Cell::new(core::ptr::null_mut())),
             hide_bun_stackframes: Cell::new(true),
-            is_shutting_down: Cell::new(false),
-            has_run_cleanup_hooks: Cell::new(false),
-            is_main_thread: Cell::new(opts.is_main_thread),
+            lifecycle: Cell::new(Lifecycle::Running),
+            is_main_thread: Cell::new(is_main_thread),
             exit_handler: Default::default(),
             default_tls_reject_unauthorized: Cell::new(None),
             default_verbose_fetch: Cell::new(None),
@@ -2849,7 +2833,6 @@ impl VirtualMachine {
             macro_entry_points: JsCell::default(),
             auto_killer: Default::default(),
             has_any_macro_remappings: Cell::new(false),
-            is_from_devserver: false,
             is_in_preload: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
@@ -2886,14 +2869,15 @@ impl VirtualMachine {
             aggressive_garbage_collection: Default::default(),
             module_loader: Default::default(),
             text_format_arena: Cell::new(None),
+            structured_clone_scratch: Default::default(),
             gc_controller: Default::default(),
-            worker: Cell::new(None),
+            worker: OnceCell::new(),
             child_workers: JsCell::default(),
             jobs: JsCell::default(),
-            handle: crate::VmHandle::new(this.as_ptr()),
+            handle,
             pending_ipc: Cell::new(None),
             hot_reload_counter: Cell::new(0),
-            debugger: Cell::new(None),
+            debugger: Cell::new(debugger),
             has_started_debugger: Cell::new(false),
             is_inside_deferred_task_queue: Cell::new(false),
             suppress_microtask_drain: Cell::new(false),
@@ -2914,6 +2898,8 @@ impl VirtualMachine {
             test_isolation_generation: Cell::new(0),
             test_isolation_state: Default::default(),
             _pin: core::marker::PhantomPinned,
+            // Last, so that it is copied into the allocation without a temporary.
+            transpiler: JsCell::new(transpiler),
         };
         // SAFETY: a fresh allocation for a `VirtualMachine`, which lasts as `get` says.
         let vm: &'static VirtualMachine = unsafe {
@@ -2921,34 +2907,19 @@ impl VirtualMachine {
             this.as_ref()
         };
         VM.set(Some(this.as_ptr()));
-        if opts.is_main_thread {
+        if is_main_thread {
             MAIN_THREAD_VM.store(this.as_ptr(), core::sync::atomic::Ordering::Release);
         }
 
-        vm.transpiler.with_mut(|t| {
-            t.options.cli_args = opts.cli_args.take();
-            t.options.emit_dce_annotations = false;
-            t.options.global_cache = opts.global_cache;
-            t.resolver.opts.global_cache = opts.global_cache;
-            t.resolver.package_manager_log = opts.is_main_thread.then_some(log);
-            t.resolver.opts.preserve_symlinks = preserve_symlinks;
-            t.resolver.prefer_module_field = false;
-        });
-
-        // Before the global object, whose creation arms `WTFTimer`s on `RuntimeState::timer`.
-        if let Some(hooks) = runtime_hooks() {
-            vm.runtime_state.set((hooks.init_runtime_state)(vm, &opts));
-        }
-
-        // JSGlobalObject creation. `ensure_waker()` must run before the FFI.
-        vm.event_loop.ensure_waker();
-        if opts.is_main_thread {
+        vm.gc_controller.init();
+        vm.event_loop.as_handle().set_as_parent_of(uws_loop);
+        if is_main_thread {
             if let Some(graph) = standalone_module_graph() {
                 crate::compiled_program::use_image(graph);
             }
         }
         let global =
-            Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, opts.worker_ptr);
+            Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, worker_kind);
         // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
         bun_core::StackCheck::configure_thread();
         vm.global.0.set(global);
@@ -2956,7 +2927,7 @@ impl VirtualMachine {
         // SAFETY: freshly created; live until teardown or an isolation swap.
         let global_ref = unsafe { &*global };
         vm.root_context.bind(crate::ContextId::from_raw(
-            Zig__GlobalObject__contextIdentifier(global_ref),
+            DomContext::of_realm(JsHeap::from_global(global_ref)).identifier(),
         ));
         let jsc_vm = global_ref.vm().as_mut_ptr();
         vm.jsc_vm.0.set(jsc_vm);
@@ -2965,17 +2936,9 @@ impl VirtualMachine {
         // `uws.Loop.get().internal_loop_data.jsc_vm
         // = vm.jsc_vm` — must run AFTER `jsc_vm` is set so C/uws callbacks can
         // recover the JSC VM via `internal_loop_data`.
-        let uws_loop = uws::Loop::get();
         uws_loop.internal_loop_data.jsc_vm.set(jsc_vm.cast());
 
-        // `ParentDeathWatchdog` install for the main thread.
-        // Must run AFTER `ensure_waker()` (above) has set `event_loop_handle`,
-        // since on macOS the kqueue registration resolves the platform loop via
-        // `loop_ctx → uws_loop()`. No-op off macOS / when `--no-orphans`
-        // is not enabled. `init_with_module_graph` / `init_bake` route through
-        // here with their caller's `is_main_thread`; `init_worker` passes
-        // `false` so workers never arm the watchdog.
-        if opts.is_main_thread {
+        if is_main_thread {
             bun_io::ParentDeathWatchdog::install_on_event_loop(vm.loop_ctx());
         }
 
@@ -3109,13 +3072,8 @@ impl VirtualMachine {
                 .and_then(crate::web_worker::WebWorker::exec_argv)
                 .is_some_and(|exec_argv| {
                     use bun_core::WTFStringImplExt as _;
-                    exec_argv.iter().any(|&arg| {
-                        // SAFETY: each entry borrows the C++ `WorkerOptions`
-                        // array, kept alive by the owning `WebCore::Worker`
-                        // for the worker's lifetime (see `WebWorker::argv`).
-                        !arg.is_null()
-                            && is_bootstrap_flag(unsafe { &*arg }.to_owned_slice_z().as_bytes())
-                    })
+                    (exec_argv.iter())
+                        .any(|arg| is_bootstrap_flag(arg.to_owned_slice_z().as_bytes()))
                 });
         if needs_pre_execution && crate::compiled_program::can_load_unused_library_modules() {
             // The C++ side catches and reports any JS exception thrown while
@@ -3484,8 +3442,36 @@ pub struct Options {
     // configuration is plumbed through `RuntimeHooks::ensure_debugger` (the
     // CLI option struct lives in `bun_cli`, a forward dep). See
     // `runtime/jsc_hooks.rs` for the `configureDebugger` call site.
-    pub is_main_thread: bool,
     pub argv: &'static [Box<[u8]>],
+}
+
+/// Mode of Inter-Process Communication.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
+pub enum IpcMode {
+    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
+    /// The first packet sent here is a version packet so that the version of the other end is known.
+    Advanced,
+    /// Uses JSON messages, one message per line.
+    /// This must match the behavior of node.js, and supports bun <--> node.js/etc communication.
+    Json,
+}
+
+bun_core::comptime_string_map! {
+    static IPC_MODE_MAP: IpcMode = {
+        b"advanced" => IpcMode::Advanced,
+        b"json" => IpcMode::Json,
+    };
+}
+
+impl IpcMode {
+    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<IpcMode>> {
+        use crate::ComptimeStringMapExt as _;
+        if !value.is_string() {
+            return Ok(None);
+        }
+        IPC_MODE_MAP.from_js(global, value)
+    }
 }
 
 /// Inherited IPC channel recorded at env load; consumed by `bun_runtime`'s
@@ -3493,7 +3479,7 @@ pub struct Options {
 #[derive(Clone, Copy)]
 pub struct PendingIpc {
     pub fd: bun_sys::Fd,
-    pub advanced: bool,
+    pub mode: IpcMode,
     /// The primary waits for this side to close it, so it opens when the entry point starts to run.
     pub of_cluster_worker: bool,
 }
@@ -3567,10 +3553,16 @@ static SHARED_RESOLUTIONS: bun_threading::RwLock<
 > = bun_threading::RwLock::new(None);
 
 impl SharedResolution {
-    pub fn new(directory: &[u8], specifier: &[u8], is_esm: bool) -> Self {
+    pub fn new(directory: &[u8], specifier: &[u8], system: ModuleSystem) -> Self {
         Self(match bun_paths::is_absolute(specifier) {
-            true => [&[u8::from(is_esm)], specifier].concat(),
-            false => [&[u8::from(is_esm)], directory, b"\0", specifier].concat(),
+            true => [&[u8::from(system == ModuleSystem::Esm)], specifier].concat(),
+            false => [
+                &[u8::from(system == ModuleSystem::Esm)],
+                directory,
+                b"\0",
+                specifier,
+            ]
+            .concat(),
         })
     }
 
@@ -3585,7 +3577,7 @@ impl SharedResolution {
         let mut all = SHARED_RESOLUTIONS.write();
         let all = all.get_or_insert_default();
         // `$Bun_defer` requires what it has resolved.
-        let itself = all.entry(Self::new(b"", path, false).0);
+        let itself = all.entry(Self::new(b"", path, ModuleSystem::CommonJs).0);
         let path = *itself.or_insert_with(|| Box::leak(path.into()));
         all.insert(self.0, path);
     }
@@ -3740,11 +3732,11 @@ impl VirtualMachine {
     pub fn tls_config(
         &self,
         given: bun_http::ssl_config::Builder,
-        is_server: bool,
+        role: TlsRole,
     ) -> bun_http::ssl_config::SSLConfig {
         let reject_unauthorized = given
             .reject_unauthorized
-            .unwrap_or_else(|| is_server || self.get_tls_reject_unauthorized());
+            .unwrap_or_else(|| role == TlsRole::Server || self.get_tls_reject_unauthorized());
         given.build(
             reject_unauthorized,
             self.tls_default_ciphers(),
@@ -3823,16 +3815,17 @@ impl VirtualMachine {
         // Workers and macros have no process.send().
         if self.is_main_thread() && !self.runs_macros() {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
-                let advanced = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE
-                    .get()
-                    .is_some_and(|v| bun_core::strings::eql(v, b"advanced"));
+                let mode = match bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
+                    Some(b"advanced") => IpcMode::Advanced,
+                    _ => IpcMode::Json,
+                };
                 match bun_core::fmt::parse_int::<i32>(fd_s, 10)
                     .ok()
                     .filter(|&n| n >= 0)
                 {
                     Some(fd) => self.pending_ipc.set(Some(PendingIpc {
                         fd: bun_sys::Fd::from_crt(fd),
-                        advanced,
+                        mode,
                         of_cluster_worker: map.get(b"NODE_UNIQUE_ID").is_some(),
                     })),
                     None => bun_core::warn!(
@@ -3948,7 +3941,7 @@ impl VirtualMachine {
             if let Err(e) = r {
                 let exc = global_object.take_exception(e);
                 // `exc` is already the exception's value; report it directly.
-                let _ = this.uncaught_exception(global_object, exc, false);
+                let _ = this.uncaught_exception(global_object, exc, ErrorOrigin::UncaughtException);
             }
         };
 
@@ -3984,7 +3977,11 @@ impl VirtualMachine {
             }
             Mode::Strict => {
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                let _ = self.uncaught_exception(global_object, wrapped, true);
+                let _ = self.uncaught_exception(
+                    global_object,
+                    wrapped,
+                    ErrorOrigin::UnhandledRejection,
+                );
                 let handled = handle_unhandled();
                 if !handled {
                     emit_warning(self);
@@ -3998,7 +3995,8 @@ impl VirtualMachine {
                     return;
                 }
                 let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
-                if self.uncaught_exception(global_object, wrapped, true) {
+                if self.uncaught_exception(global_object, wrapped, ErrorOrigin::UnhandledRejection)
+                {
                     drain(self);
                     return;
                 }
@@ -4091,8 +4089,8 @@ impl VirtualMachine {
     /// Starts the process again with the same arguments, as `--watch` does on a change. Emits the
     /// `--watch-kill-signal` JS handlers first, like node. On Windows, this needs the watcher-manager
     /// parent (`bun_sys::windows::become_watcher_manager`). Returns only when the restart failed and
-    /// `may_return` is true; the error is printed.
-    pub fn restart_process(&self, may_return: bool) {
+    /// `on_failure` is `Return`; the error is printed.
+    pub fn restart_process(&self, on_failure: bun_core::OnReloadFailure) {
         crate::posix_signal_handle::emit_watch_kill_signal_before_reload(self.global());
         let should_clear_terminal = !self
             .env_loader()
@@ -4102,7 +4100,7 @@ impl VirtualMachine {
         crate::node_compile_cache::persist_now();
         bun_core::Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(should_clear_terminal, may_return);
+            bun_core::reload_process(should_clear_terminal, on_failure);
         });
         crate::posix_signal_handle::did_not_restart();
     }
@@ -4112,8 +4110,8 @@ impl VirtualMachine {
         if self.hot_reload.get() == HotReload::Watch {
             // Watch reload replaces the process: never defer on a pending
             // entry promise (node restarts regardless of child state).
-            self.restart_process(false);
-            unreachable!("reload_process returns only when may_return is true");
+            self.restart_process(bun_core::OnReloadFailure::Exit);
+            unreachable!("reload_process returns only with OnReloadFailure::Return");
         }
 
         if let Some(p) = self.pending_internal_promise() {
@@ -4257,7 +4255,7 @@ impl VirtualMachine {
             smol: opts.smol,
             mini_mode: opts.smol,
             eval_mode: false,
-            is_main_thread: opts.is_main_thread,
+            thread: VmThread::Main,
             argv: opts.argv,
             ..Default::default()
         };
@@ -4269,12 +4267,28 @@ impl VirtualMachine {
         Ok(vm)
     }
 
-    /// Note: takes `&WebWorker` (not `&mut`) — the worker thread may only
-    /// hold a shared reference to its `WebWorker` (the parent / main thread
-    /// concurrently observes it; see `web_worker.rs` worker-thread `&self`
-    /// note). All accesses on `worker` here are read-only.
-    pub(crate) fn init_worker(
-        worker: &crate::web_worker::WebWorker,
+    /// Makes the VM of this thread, lends it to `run` with its API lock held, and ends it.
+    /// Returns its exit code.
+    pub(crate) fn run_worker(
+        worker: &std::sync::Arc<crate::web_worker::WebWorker>,
+        mut env_loader: bun_dotenv::Loader,
+        mut opts: Options,
+        run: impl FnOnce(&VirtualMachine),
+    ) -> crate::CrateResult<u8> {
+        opts.env_loader = Some(NonNull::from(&mut env_loader));
+        let log = bun_ast::Log::default();
+        // SAFETY: `exit_and_free` frees the VM and every value that borrows `vm.log` before `log` is dropped.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&log) };
+        let vm = Self::init_worker(worker, log, opts)?;
+        // The lock is destroyed with the `JSC::VM`.
+        let _lock = core::mem::ManuallyDrop::new(vm.jsc_vm().get_api_lock());
+        run(vm);
+        // SAFETY: this thread's VM. Other threads only ever held its handle.
+        Ok(unsafe { Self::exit_and_free(Self::get_mut_ptr()) })
+    }
+
+    fn init_worker(
+        worker: &std::sync::Arc<crate::web_worker::WebWorker>,
         log: &'static bun_ast::Log,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
@@ -4285,21 +4299,18 @@ impl VirtualMachine {
             env_loader: opts.env_loader,
             smol: opts.smol,
             eval_mode: opts.eval,
-            is_main_thread: false,
-            // The global is created with the worker's messaging proxy, context id
-            // and `mini` so the C++ ZigGlobalObject is born with its options wired.
-            worker_ptr: worker.messaging_proxy(),
-            context_id: Some(worker.execution_context_id() as i32),
-            mini_mode: worker.mini(),
+            thread: VmThread::Worker {
+                kind: worker.options.kind,
+                context_id: worker.execution_context_id() as i32,
+            },
+            mini_mode: worker.options.mini,
             ..Default::default()
         };
         // Route through
         // [`init`] (which already wires console / event-loop / global / jsc_vm
         // / RuntimeHooks) and then patch the worker-specific fields.
         let vm = Self::init(log, init_opts)?;
-        vm.worker.set(Some(
-            std::ptr::from_ref::<crate::web_worker::WebWorker>(worker).cast(),
-        ));
+        let _ = vm.worker.set(std::sync::Arc::clone(worker));
         if worker.arm_test_gate() {
             vm.handle.arm_test_gate();
         }
@@ -4325,7 +4336,7 @@ impl VirtualMachine {
             smol: opts.smol,
             mini_mode: opts.smol,
             eval_mode: false,
-            is_main_thread: opts.is_main_thread,
+            thread: VmThread::Auxiliary,
             argv: opts.argv,
             ..Default::default()
         };
@@ -4343,7 +4354,6 @@ impl VirtualMachine {
             .internal_loop_data
             .jsc_vm
             .set(vm.jsc_vm.get().cast());
-        vm.event_loop().ensure_waker();
         if opts.smol {
             // SAFETY: process-global written once at startup.
             IS_SMOL_MODE.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -4410,7 +4420,7 @@ impl VirtualMachine {
         ret: &mut ResolveFunctionResult<'r>,
         specifier: &'r [u8],
         source: &[u8],
-        is_esm: bool,
+        system: ModuleSystem,
         is_a_file_path: bool,
         global_cache: bun_resolver::GlobalCache,
     ) -> crate::CrateResult<()> {
@@ -4481,7 +4491,7 @@ impl VirtualMachine {
             && self.commonjs_custom_extensions.get().len() == 0
             && bun_paths::is_absolute(source_to_use);
         let shared =
-            is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, is_esm));
+            is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, system));
         if let Some(path) = shared.as_ref().and_then(SharedResolution::get) {
             (ret.path, ret.query_string) = (path, query_string);
             return Ok(());
@@ -4494,10 +4504,9 @@ impl VirtualMachine {
         let bust_dir_cache =
             |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
         let result: bun_resolver::Result = loop {
-            let import_kind = if is_esm {
-                bun_ast::ImportKind::Stmt
-            } else {
-                bun_ast::ImportKind::Require
+            let import_kind = match system {
+                ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
+                ModuleSystem::CommonJs => bun_ast::ImportKind::Require,
             };
             match self.transpiler.with_mut(|t| {
                 t.resolver.resolve_and_auto_install(
@@ -4771,7 +4780,7 @@ impl VirtualMachine {
                 ModuleLoader::alias_cfg(),
             ) {
                 return Ok(Ok(
-                    if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
+                    if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
                         specifier.clone()
                     } else {
                         bun_core::String::static_(hardcoded.path.as_bytes())
@@ -4789,7 +4798,7 @@ impl VirtualMachine {
             ModuleLoader::alias_cfg(),
         ) {
             return Ok(Ok(
-                if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
+                if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
                     specifier.clone()
                 } else {
                     bun_core::String::static_(hardcoded.path.as_bytes())
@@ -4822,7 +4831,11 @@ impl VirtualMachine {
             &mut result,
             specifier_utf8.slice(),
             normalize_source(source_utf8.slice()),
-            mode.is_esm(),
+            if mode.is_esm() {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
             IS_A_FILE_PATH,
             global_cache,
         );
@@ -4976,8 +4989,6 @@ impl VirtualMachine {
         if self.test_isolation_state.shares_global.get() {
             Bun__Process__resetArgv(self.global());
         }
-
-        self.event_loop().ensure_waker();
 
         let _ = self.ensure_debugger(true);
 
@@ -5286,6 +5297,8 @@ impl VirtualMachine {
             return;
         }
 
+        crate::node_module_module::forget_require_extensions(self);
+
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);
@@ -5494,8 +5507,7 @@ impl VirtualMachine {
                     let _ = Self::print_stack_trace(writer, &zig_exception.stack, allow_ansi_color);
                 }
                 if let Some(list) = exception_list {
-                    let origin = self.is_from_devserver.then_some(&self.origin);
-                    zig_exception.add_to_error_list(list, self.top_level_dir(), origin);
+                    zig_exception.add_to_error_list(list, self.top_level_dir());
                 }
             }
         }
@@ -5590,13 +5602,7 @@ impl VirtualMachine {
         if stack.is_empty() {
             return Ok(());
         }
-        let vm = VirtualMachine::get();
-        let origin = if vm.is_from_devserver {
-            Some(&vm.origin)
-        } else {
-            None
-        };
-        let dir = vm.top_level_dir();
+        let dir = VirtualMachine::get().top_level_dir();
 
         for frame in stack {
             let file_slice = frame.source_url.to_utf8();
@@ -5630,12 +5636,12 @@ impl VirtualMachine {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d> (<r>{}<d>)<r>\n",
                     frame.name_formatter(allow_ansi_colors),
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if !frame.position.is_invalid() {
                 pretty_write!(
                     "<r>      <d>at <r>{}\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if has_name {
                 pretty_write!(
@@ -5645,7 +5651,7 @@ impl VirtualMachine {
             } else {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d>\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             }
         }
@@ -5740,8 +5746,7 @@ impl VirtualMachine {
             }
         }
         if let Some(list) = exception_list {
-            let origin = self.is_from_devserver.then_some(&self.origin);
-            exception.add_to_error_list(list, self.top_level_dir(), origin);
+            exception.add_to_error_list(list, self.top_level_dir());
         }
         arena_reset
     }
@@ -6263,16 +6268,14 @@ impl VirtualMachine {
         let name = &exception.name;
         let message = &exception.message;
 
-        let is_error_instance = error_instance != JSValue::ZERO
-            && error_instance.is_cell()
-            && error_instance.js_type() == JSType::ErrorInstance;
+        let error_obj = error_instance
+            .get_object()
+            .filter(|_| error_instance.is_error());
         let global_ref = self.global();
         // Holds the owning `bun_core::String` so the latin1 view below stays
         // live for this fn.
         let code_string: Option<bun_core::String>;
-        let code: Option<&[u8]> = if is_error_instance {
-            // SAFETY: `is_error_instance` ⇒ `get_object()` is `Some`.
-            let obj = unsafe { error_instance.get_object().unwrap_unchecked() };
+        let code: Option<&[u8]> = if let Some(obj) = error_obj {
             if let Some(code_value) = obj.get_code_property_vm_inquiry(global_ref) {
                 // Not `is_string()`: converting a String object runs its `toString` /
                 // `Symbol.toPrimitive`. The property loop below prints one.
@@ -6419,10 +6422,8 @@ impl VirtualMachine {
 
         let mut errors_to_append: Vec<crate::ProtectedJSValue> = Vec::new();
 
-        if is_error_instance {
+        if let Some(error_obj) = error_obj {
             let mut saw_cause = false;
-            // SAFETY: `is_error_instance` ⇒ object.
-            let error_obj = unsafe { error_instance.get_object().unwrap_unchecked() };
             let iterator = crate::JSPropertyIterator::init(
                 global_ref,
                 error_obj,
@@ -6803,13 +6804,6 @@ impl VirtualMachine {
         }
 
         if top_frame.is_some() {
-            // SAFETY: per-thread VM.
-            let vm = VirtualMachine::get();
-            let origin = if vm.is_from_devserver {
-                Some(&vm.origin)
-            } else {
-                None
-            };
             for frame in frames {
                 let source_url = frame.source_url.to_utf8();
                 let file: &[u8] =
@@ -6826,7 +6820,7 @@ impl VirtualMachine {
                     let _ = write!(
                         loc_str,
                         "{}",
-                        frame.source_url_formatter(file, origin, LineColumn::Include, false)
+                        frame.source_url_formatter(file, LineColumn::Include, false)
                     );
                     (name_str, loc_str)
                 };
@@ -7158,7 +7152,8 @@ impl Drop for ContextScope<'_> {
         self.vm.entered_context.set(self.previous_entered);
         if !self.previous.is_empty() {
             // SAFETY: the realm entered above; it is reachable from this frame until here.
-            Bun__ModuleGraph__leaveContext(unsafe { &*self.entered }, self.previous);
+            let realm = JsHeap::from_global(unsafe { &*self.entered });
+            cpp_DomContext::leave_module_graph(realm, JsLocal::new(realm, self.previous));
         }
     }
 }

@@ -1,5 +1,6 @@
 use super::{EntryPointPaths, FolderPaths, FollowedName, LoadedProject};
 use crate::diagnostics::ProgramView;
+use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
@@ -309,8 +310,12 @@ pub(super) fn collect_names_followed(
         let found = || Some(sources.public_path(load.leads_to).to_vec());
         names.push(FollowedName {
             folder_and_name_as_written: [&folder[..], b"//", &load.name[..]].concat(),
-            public_path_for_require: load.is_require.then(found).flatten(),
-            public_path_for_import: (!load.is_require).then(found).flatten(),
+            public_path_for_require: (load.kind == ModuleRequestKind::Require)
+                .then(found)
+                .flatten(),
+            public_path_for_import: (load.kind == ModuleRequestKind::Import)
+                .then(found)
+                .flatten(),
         });
     }
     names.shared_sort_unstable();

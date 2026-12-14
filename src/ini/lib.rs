@@ -148,7 +148,7 @@ mod draft {
     pub struct Parser<'a> {
         pub(crate) source: &'a Source<'a>,
         pub(crate) src: &'a [u8],
-        pub out: Expr,
+        pub out: StoreRef<E::Object>,
         pub(crate) env: &'a DotEnvLoader,
     }
 
@@ -183,7 +183,7 @@ mod draft {
         pub fn init(source: &'a Source<'a>, env: &'a DotEnvLoader) -> Parser<'a> {
             Parser {
                 src: source.contents.as_ref(),
-                out: Expr::init(E::Object::default(), Loc::EMPTY),
+                out: bun_ast::expr::Store::append(E::Object::default()),
                 source,
                 env,
             }
@@ -199,9 +199,8 @@ mod draft {
             // `StoreRef` is the arena-backed handle `ExprData` already stores;
             // it is `Copy`, so keeping the root and the current-section head as
             // separate values is a split borrow, not an alias.
-            let root: StoreRef<E::Object> =
-                self.out.data.e_object().expect("Parser.out is E.Object");
-            let mut head: StoreRef<E::Object> = root;
+            let root = self.out;
+            let mut head = root;
 
             let ropealloc = bump;
 
@@ -382,12 +381,9 @@ mod draft {
                 // array by accidentally forgetting the brackets
                 let mut was_already_array = false;
                 if let Some(mut val) = E::Object::get(&head, key) {
-                    if matches!(val.data, ExprData::EArray(_)) {
+                    if let Some(array) = val.data.e_array_mut() {
                         was_already_array = true;
-                        val.data
-                            .e_array_mut()
-                            .expect("infallible: variant checked")
-                            .push(bump, value)?;
+                        array.push(bump, value)?;
                         head.put(bump, key, val)?;
                     }
                 }
@@ -1246,7 +1242,7 @@ mod draft {
             return value.into();
         }
         let mut decoded = vec![0u8; bun_base64::decode_lenient_len(value.len())];
-        let count = bun_base64::decode_lenient(&mut decoded[..], value, false);
+        let count = bun_base64::decode_lenient(&mut decoded[..], value, Alphabet::Standard);
         decoded.truncate(count);
         decoded.into_boxed_slice()
     }
@@ -1376,7 +1372,7 @@ mod draft {
         // They are allocated in the Parser's arena, which of course gets
         // deinitialized at the end of the scope.
         // We need to dupe all strings
-        let out = &parser.out;
+        let out: &E::Object = &parser.out;
         // Relative paths in a `.npmrc` are resolved against the directory that contains it.
         let dir = bun_paths::dirname_or_root(source.path.text);
         let resolve_path =
@@ -1513,12 +1509,7 @@ mod draft {
 
         let mut registry_map = install.scoped.take().unwrap_or_default();
 
-        let out_obj = parser
-            .out
-            .data
-            .e_object()
-            .expect("ini parser always yields object");
-        for prop in out_obj.properties.slice() {
+        for prop in out.properties.slice() {
             let (Some(keyexpr), Some(value)) = (&prop.key, &prop.value) else {
                 continue;
             };
@@ -1599,9 +1590,10 @@ mod draft {
         Ok(())
     }
 
+    use bun_base64::Alphabet;
     use bun_install_types::NodeLinker::{
         Behavior as PnpmBehavior, FromExprError, Matcher as PnpmMatcherEntry, PnpmMatcher,
-        create_matcher,
+        Polarity, create_matcher,
     };
 
     /// `PnpmMatcher.fromExpr` operating on `bun_ast::Expr`. The matcher construction is delegated
@@ -1634,8 +1626,8 @@ mod draft {
                 return Err(FromExprError::UnexpectedExpr);
             };
             let matcher = create_matcher(pattern);
-            has_include = has_include || !matcher.is_exclude;
-            has_exclude = has_exclude || matcher.is_exclude;
+            has_include = has_include || matcher.polarity == Polarity::Include;
+            has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
             matchers.push(matcher);
         }
 

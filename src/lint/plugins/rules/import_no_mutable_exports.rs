@@ -37,7 +37,7 @@ impl Rule for NoMutableExports {
                     && !export.has_from()
                 {
                     // For oxlint the name in `export { type a }` and `export type { a }` refers to a type.
-                    let is_oxlint = cx.file().language().is_oxlint;
+                    let is_oxlint = cx.file().language().is_oxlint();
                     for specifier in export.items() {
                         if !(is_oxlint && (export.is_type_only() || specifier.is_type_only())) {
                             check_declarations_in_scope(stmt, specifier.local().name(), cx);

@@ -12,13 +12,14 @@ const deeds = {
   "adds a listener of readable": (req, log) => { req.on("readable", () => log.push("readable")); },
   "throws": () => { throw new Error("made up"); },
 };
+const unanswered = { write: "adds a listener of readable", end: "throws" };
 process.on("uncaughtException", error => console.log("   uncaught: " + error.message));
 
 for (const method of ["write", "end"]) {
   for (const where of ["on the prototype", "on the decoder"]) {
     for (const name in deeds) {
       const log = [];
-      let laid;
+      let laid, expectNoAnswer;
       const isLaid = new Promise(done => (laid = done));
       const server = http.createServer((req, res) => {
         req.setEncoding("utf8");
@@ -31,7 +32,7 @@ for (const method of ["write", "end"]) {
           const original = method === "write" ? write : end;
           const holder = where === "on the prototype" ? StringDecoder.prototype : req._readableState.decoder;
           holder[method] = function (...rest) {
-            if (calls++ === 0) { log.push(method); deeds[name](req, log, onData); }
+            if (calls++ === 0) { log.push(method); if (name === unanswered[method]) expectNoAnswer(); deeds[name](req, log, onData); }
             return original.apply(this, rest);
           };
           laid();
@@ -39,9 +40,9 @@ for (const method of ["write", "end"]) {
       });
       await new Promise(done => server.listen(0, "127.0.0.1", done));
       await new Promise(finish => {
-        let isDone = false;
+        let isDone = false, limit;
         const done = () => { if (!isDone) { isDone = true; clearTimeout(limit); finish(); } };
-        const limit = setTimeout(() => { log.push("no answer"); client.destroy(); done(); }, 500);
+        expectNoAnswer = () => { limit = setTimeout(() => { log.push("no answer"); client.destroy(); done(); }, 500); };
         const client = http.request({ host: "127.0.0.1", port: server.address().port, method: "POST", headers: { "content-length": 5 } }, answer => {
           answer.resume();
           answer.on("end", () => setTimeout(done, 80));

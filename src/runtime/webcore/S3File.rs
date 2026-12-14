@@ -118,12 +118,7 @@ pub(crate) fn parse_s3_path_or_blob(
         bun_jsc::call_frame::ArgumentsSlice::init(global.bun_vm(), core::slice::from_ref(&path));
     let path_or_blob = PathOrBlob::from_js_no_copy(global, &mut args)?;
     if let PathOrBlob::Blob(blob) = &path_or_blob {
-        if blob.store.get().is_none()
-            || !matches!(
-                blob.store.get().as_ref().unwrap().data,
-                blob::store::Data::S3(_)
-            )
-        {
+        if !blob.is_s3() {
             return Err(global.throw_invalid_arguments(format_args!("{error_message}")));
         }
     }
@@ -243,7 +238,7 @@ fn finish_s3_blob(
     s3.storage_class = aws_options.storage_class;
     s3.request_payer = aws_options.request_payer;
 
-    let blob = Blob::init_with_store(store.into(), global);
+    let blob = Blob::init_with_store(store.into());
     if let Some(opts) = options {
         if opts.is_object() {
             if let Some(file_type) = opts.get_truthy(global, "type")? {
@@ -451,11 +446,7 @@ pub(crate) fn get_presign_url_from(
         Ok(r) => r,
         Err(sign_err) => return Err(s3::throw_sign_error(sign_err.into(), global)),
     };
-    // `Blob.global_this` is the JSGlobalObject the blob was created with; live for VM lifetime.
-    bun_string_jsc::create_utf8_for_js(
-        &this.global_this().expect("Blob.global_this set"),
-        &result.url,
-    )
+    bun_string_jsc::create_utf8_for_js(global, &result.url)
 }
 
 fn get_bucket_name(this: &Blob) -> Option<&[u8]> {

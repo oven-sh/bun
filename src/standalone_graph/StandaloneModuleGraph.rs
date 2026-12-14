@@ -9,13 +9,17 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use bun_ast::Loader;
+use bun_bundler::bytecode_order::Goal;
 use bun_bundler::options::{self, OutputFile};
 use bun_collections::StringArrayHashMap;
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_core::unfinished_file::UnfinishedFile;
 use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
+#[cfg(windows)]
+use bun_exe_format::pe_unwind::PayloadRow;
 use bun_exe_format::{macho as bun_macho, pe as bun_pe};
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
 pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
@@ -28,9 +32,9 @@ use bun_sourcemap as SourceMap;
 use bun_sourcemap::SerializedSourceMap::SerializedSourceMap;
 use bun_sys::{self as Syscall, E, Fd, Stat, UnlinkOnDrop};
 
-use crate::compiled_program::{self, CompiledProgramInput, ImagePlace, Payload};
+use crate::compiled_program::{self, CompiledProgramInput, ImagePlace, Payload, SourcePathKind};
 use crate::executable_file::{
-    ElfWriteError, ImageRange, MappedFile, Original, PayloadParts, TemplateBytes,
+    ElfWriteError, ImageRange, MappedFile, Original, PayloadParts, TemplateBytes, find_code_range,
     with_executable_image, write_elf,
 };
 use crate::executable_request::{
@@ -267,8 +271,12 @@ impl StandaloneModuleGraph {
         })
     }
 
-    /// `(entry, is_dir)`; `entry` is the basename, or the `name`-relative path when `recursive`.
-    pub fn readdir(&self, name: &[u8], recursive: bool) -> Option<Vec<(Box<[u8]>, bool)>> {
+    /// `(entry, kind)`; `entry` is the basename, or the `name`-relative path when `recursive`.
+    pub fn readdir(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Option<Vec<(Box<[u8]>, SourcePathKind)>> {
         let mut buf = path::Path::new();
         let found = self.directory_key(name, &mut buf)?;
         let mut listed = self.list_folder(found, recursive);
@@ -276,7 +284,7 @@ impl StandaloneModuleGraph {
         let (shared, folders) = others.unwrap_or_default();
         for folder in &folders {
             let more = self.list_folder(folder, recursive);
-            let is_new = |entry: &(Box<[u8]>, bool)| {
+            let is_new = |entry: &(Box<[u8]>, SourcePathKind)| {
                 let below = |folder: &[u8]| [folder, b"/", &entry.0[..]].concat();
                 !listed.iter().any(|it| it.0 == entry.0)
                     && self.is_named_at_root(&below(&shared), &below(folder))
@@ -291,8 +299,8 @@ impl StandaloneModuleGraph {
         }
         if !is_bun_standalone_file_path(name) {
             let name = path::without_trailing_sep(name);
-            listed.retain(|(below, is_folder)| {
-                self.holds_at_source_path(&[name, b"/", below].concat(), *is_folder)
+            listed.retain(|(below, kind)| {
+                self.holds_at_source_path(&[name, b"/", below].concat(), *kind)
             });
         }
         Some(listed)
@@ -303,23 +311,27 @@ impl StandaloneModuleGraph {
         keep_key_of_directory_with_code_alone(path::without_trailing_sep(path))
     }
 
-    pub(crate) fn list_folder(&self, name: &[u8], recursive: bool) -> Vec<(Box<[u8]>, bool)> {
+    pub(crate) fn list_folder(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Vec<(Box<[u8]>, SourcePathKind)> {
         let mut prefix: Vec<u8> = Vec::with_capacity(name.len() + 1);
         prefix.extend_from_slice(name);
         prefix.push(b'/');
 
-        let mut seen: StringArrayHashMap<bool> = StringArrayHashMap::new();
-        let mut push = |key: &[u8], is_dir: bool| {
+        let mut seen: StringArrayHashMap<SourcePathKind> = StringArrayHashMap::new();
+        let mut push = |key: &[u8], kind: SourcePathKind| {
             if key.len() <= prefix.len() || !key.starts_with(&prefix) {
                 return;
             }
             let rel = &key[prefix.len()..];
             if recursive {
-                let _ = seen.put(rel, is_dir);
+                let _ = seen.put(rel, kind);
             } else if let Some(sep) = strings::index_of_char(rel, b'/') {
-                let _ = seen.put(&rel[..sep as usize], true);
+                let _ = seen.put(&rel[..sep as usize], SourcePathKind::Directory);
             } else {
-                let _ = seen.put(rel, is_dir);
+                let _ = seen.put(rel, kind);
             }
         };
         // An entry point that was compiled ahead of time is listed below, under the name of its source, and so is an embedded copy of that source, which has a later record with the same module.
@@ -353,7 +365,7 @@ impl StandaloneModuleGraph {
                     && compiled_program::find_written_file(key).is_none()
             };
             if !is_listed_below(index, key) && !is_removed() && !self.has_file_vanished(key) {
-                push(key, false);
+                push(key, SourcePathKind::File);
             }
         }
         for key in self.dirs.keys() {
@@ -361,7 +373,7 @@ impl StandaloneModuleGraph {
                 && !compiled_program::is_removed_by_program(key)
                 && !self.has_folder_vanished(key)
             {
-                push(key, true);
+                push(key, SourcePathKind::Directory);
             }
         }
         let mut push_with_folders = |key: &[u8]| {
@@ -371,10 +383,10 @@ impl StandaloneModuleGraph {
                 && let Some(length) = strings::index_of_char(&key[end..], b'/')
             {
                 end += length as usize;
-                push(&key[..end], true);
+                push(&key[..end], SourcePathKind::Directory);
                 end += 1;
             }
-            push(key, false);
+            push(key, SourcePathKind::File);
         };
         compiled_program::for_each_written_file(name, &mut push_with_folders);
         if let Some(program) = &self.compiled_program {
@@ -383,21 +395,21 @@ impl StandaloneModuleGraph {
                 source_path.clear();
                 source_path.extend_from_slice(entry_point.source_path);
                 path::to_portable_in_place::<u8>(&mut source_path);
-                push(&source_path, false);
+                push(&source_path, SourcePathKind::File);
             }
             program.for_each_module_below(name, &mut |path| {
                 let mut end = prefix.len();
                 while recursive && let Some(length) = strings::index_of_char(&path[end..], b'/') {
                     end += length as usize;
-                    push(&path[..end], true);
+                    push(&path[..end], SourcePathKind::Directory);
                     end += 1;
                 }
-                push(path, false);
+                push(path, SourcePathKind::File);
                 true
             });
         }
 
-        let mut out: Vec<(Box<[u8]>, bool)> = Vec::with_capacity(seen.count());
+        let mut out: Vec<(Box<[u8]>, SourcePathKind)> = Vec::with_capacity(seen.count());
         for (k, v) in seen.iter() {
             out.push((Box::<[u8]>::from(&k[..]), *v));
         }
@@ -455,8 +467,7 @@ pub(crate) fn normalize_windows_key(key: &mut [u8]) -> usize {
 // SAFETY: the graph is the process-global INSTANCE singleton (set once at
 // startup, never freed) shared by the main VM, Workers and resolver threads.
 // The raw pointers in `File` point into the immortal section; `cached_blob`
-// and `wtf_string` are `OnceLock`s holding VM-independent state only (null
-// `global_this`, shared string impls); `sourcemap` is mutated only under
+// and `wtf_string` are `OnceLock`s of VM-independent state (shared string impls); `sourcemap` is mutated only under
 // its lock.
 unsafe impl Send for StandaloneModuleGraph {}
 // SAFETY: see `Send` impl.
@@ -467,7 +478,7 @@ pub struct BytecodeModule {
     pub source: BunString,
     /// The path the bytecode is keyed on.
     pub origin_path: &'static [u8],
-    pub is_esm: bool,
+    pub goal: Goal,
     /// The payload the module's cache entry is in, and where in it.
     pub bytecode: *mut [u8],
     pub bytecode_entry_offset: u32,
@@ -511,7 +522,7 @@ impl StandaloneModuleGraph {
             .filter(|f| f.loader.is_javascript_like() || !f.bytecode.is_empty())
             .map(|f| {
                 (if f.bytecode.is_empty() {
-                    f.contents.len()
+                    f.contents().len()
                 } else if self.linked_bytecode_payload.is_some() {
                     0 // every file has the same payload: counted once below
                 } else {
@@ -551,7 +562,10 @@ impl StandaloneModuleGraph {
             each(BytecodeModule {
                 source: file.to_wtf_string(),
                 origin_path: file.bytecode_origin_path,
-                is_esm: file.module_format != ModuleFormat::Cjs,
+                goal: match file.module_format {
+                    ModuleFormat::Cjs => Goal::Script,
+                    ModuleFormat::None | ModuleFormat::Esm => Goal::Module,
+                },
                 bytecode: file.bytecode,
                 bytecode_entry_offset: file.bytecode_entry_offset,
             });
@@ -675,7 +689,11 @@ mod macho {
         };
         let slide = bun_sys::c::_dyld_get_image_vmaddr_slide(0) as usize;
         let segment_start = (segment.vmaddr as usize).wrapping_add(slide);
-        let segment_end = segment_start.saturating_add(segment.filesize as usize);
+        // A payload with compiled code goes on in segments of its own, in memory as in the file.
+        let last = getsegbyname(c"__BUN_DATA".into()).unwrap_or(segment);
+        let segment_end = (last.vmaddr as usize)
+            .wrapping_add(slide)
+            .saturating_add(last.filesize as usize);
         if lo < segment_start || hi > segment_end {
             return;
         }
@@ -954,14 +972,12 @@ mod elf {
 pub struct File {
     pub name: &'static [u8],
     pub loader: Loader,
-    pub contents: &'static ZStr,
+    body: Body,
     sourcemap: bun_threading::Guarded<LazySourceMap>,
     /// VM-independent `webcore::Blob` template (store, content type, shared name); see
     /// `standalone_graph_jsc::file_blob`.
     pub cached_blob: std::sync::OnceLock<NonNull<Blob>>,
-    pub encoding: Encoding,
     wtf_string: std::sync::OnceLock<BunString>,
-    utf8: std::sync::OnceLock<Box<[u8]>>,
     // BACKREF into the embedded section; JSC mutates the bytecode buffer in place.
     // Built with a payload order file, this is the one payload all files share, and the file's own cache entry
     // starts `bytecode_entry_offset` into it.
@@ -979,7 +995,50 @@ pub struct File {
     pub prelinked_index: u32,
 }
 
+/// Two variants: the tag fits in the niche of the reference, a third would grow every `File`.
+enum Body {
+    Bytes {
+        contents: &'static ZStr,
+        encoding: ByteEncoding,
+    },
+    Utf16 {
+        contents: &'static ZStr,
+        utf8: std::sync::OnceLock<Box<[u8]>>,
+    },
+}
+
+enum ByteEncoding {
+    Binary,
+    Latin1,
+}
+
+impl Body {
+    fn new(contents: &'static ZStr, encoding: Encoding) -> Self {
+        let encoding = match encoding {
+            Encoding::Binary => ByteEncoding::Binary,
+            Encoding::Latin1 => ByteEncoding::Latin1,
+            Encoding::Utf16 => {
+                let utf8 = std::sync::OnceLock::new();
+                return Body::Utf16 { contents, utf8 };
+            }
+        };
+        Body::Bytes { contents, encoding }
+    }
+}
+
+/// `to_bytes` writes UTF-16 at an even offset of a page-aligned section.
+fn utf16_units(contents: &'static ZStr) -> &'static [u16] {
+    bun_core::cast_slice(contents.as_bytes())
+}
+
 impl File {
+    /// The bytes in the section.
+    pub fn contents(&self) -> &'static [u8] {
+        match self.body {
+            Body::Bytes { contents, .. } | Body::Utf16 { contents, .. } => contents.as_bytes(),
+        }
+    }
+
     /// A text import stored as a string body by `encode_text_module`.
     pub fn is_text_module(&self) -> bool {
         self.loader == Loader::Text
@@ -991,21 +1050,14 @@ impl File {
             && (self.side == FileSide::Client || !self.loader.is_javascript_like())
     }
 
-    /// An `Encoding::Utf16` body as code units.
-    fn utf16_units(&self) -> &'static [u16] {
-        debug_assert!(self.encoding == Encoding::Utf16);
-        // `to_bytes` writes UTF-16 at an even offset of a page-aligned section.
-        bun_core::cast_slice(self.contents.as_bytes())
-    }
-
     /// `contents` as the file's bytes: the section itself, or a UTF-8 transcode of a UTF-16 body made once.
     pub fn utf8_contents(&self) -> &[u8] {
-        if self.encoding != Encoding::Utf16 {
-            return self.contents.as_bytes();
+        match &self.body {
+            Body::Bytes { contents, .. } => contents.as_bytes(),
+            Body::Utf16 { contents, utf8 } => utf8.get_or_init(|| {
+                bun_core::strings::to_utf8_alloc_with_type(utf16_units(contents)).into_boxed_slice()
+            }),
         }
-        self.utf8.get_or_init(|| {
-            bun_core::strings::to_utf8_alloc_with_type(self.utf16_units()).into_boxed_slice()
-        })
     }
 
     pub fn stat(&self) -> Stat {
@@ -1032,23 +1084,31 @@ impl File {
     /// One shared impl per process (see `BunString::make_thread_shareable`); Latin-1/UTF-16
     /// are zero-copy externals over the immortal section.
     pub fn to_wtf_string(&self) -> BunString {
-        if self.contents.is_empty() {
+        if self.contents().is_empty() {
             return BunString::EMPTY;
         }
         self.wtf_string
             .get_or_init(|| {
-                let mut s = match self.encoding {
-                    Encoding::Binary => BunString::clone_utf8(self.contents.as_bytes()),
-                    Encoding::Latin1 if self.source_hash != 0 => {
-                        // Already thread-shareable: hash known, never atomized.
-                        return BunString::create_static_external_latin1_with_hash(
-                            self.contents.as_bytes(),
-                            self.source_hash,
-                        );
+                let mut s = match self.body {
+                    Body::Bytes {
+                        contents,
+                        encoding: ByteEncoding::Binary,
+                    } => BunString::clone_utf8(contents.as_bytes()),
+                    Body::Bytes {
+                        contents,
+                        encoding: ByteEncoding::Latin1,
+                    } => {
+                        if self.source_hash != 0 {
+                            // Already thread-shareable: hash known, never atomized.
+                            return BunString::create_static_external_latin1_with_hash(
+                                contents.as_bytes(),
+                                self.source_hash,
+                            );
+                        }
+                        BunString::create_static_external(contents.as_bytes())
                     }
-                    Encoding::Latin1 => BunString::create_static_external(self.contents.as_bytes()),
-                    Encoding::Utf16 => {
-                        let units = self.utf16_units();
+                    Body::Utf16 { contents, .. } => {
+                        let units = utf16_units(contents);
                         if self.source_hash != 0 {
                             return BunString::create_static_external_utf16_with_hash(
                                 units,
@@ -1093,10 +1153,10 @@ impl File {
                 let mut stored =
                     SourceMap::ParsedSourceMap::from_internal(parts.mapping_blob.into());
 
-                // PERF: `external_source_names` is `Vec<Box<[u8]>>` so we
+                // PERF: `external_source_names` owns its names so we
                 // copy the section bytes. Could switch
                 // the field to `Vec<&'static [u8]>` for the standalone path.
-                let file_names: Vec<Box<[u8]>> = (parts.file_names.iter())
+                let file_names: Box<[Box<[u8]>]> = (parts.file_names.iter())
                     .map(|name| Box::from(serialized.get(name.get()).unwrap_or_default()))
                     .collect();
                 let decompressed_contents_slice: Vec<std::sync::OnceLock<Vec<u8>>> =
@@ -1479,7 +1539,7 @@ impl StandaloneModuleGraph {
                 File {
                     name: name.as_bytes(),
                     loader: module.loader,
-                    contents,
+                    body: Body::new(contents, module.encoding),
                     sourcemap: bun_threading::Guarded::new(if module.sourcemap.length > 0 {
                         LazySourceMap::Serialized(SerializedSourceMap {
                             bytes: sourcemap_bytes,
@@ -1515,15 +1575,12 @@ impl StandaloneModuleGraph {
                     } else {
                         b""
                     },
-                    source_hash: source_hashes.map_or(0, |h| {
-                        u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().expect("4 bytes"))
-                    }),
+                    source_hash: source_hashes
+                        .map_or(0, |h| u32::from_le_bytes(bytes_at(h, i * 4))),
                     module_format: module.module_format,
                     side: module.side,
                     cached_blob: std::sync::OnceLock::new(),
-                    encoding: module.encoding,
                     wtf_string: std::sync::OnceLock::new(),
-                    utf8: std::sync::OnceLock::new(),
                     prelinked_index: file_prelinked_index[i],
                 },
             );
@@ -2058,7 +2115,7 @@ pub(crate) fn to_bytes(
     if linked_payload.is_some() {
         // `u32 count`, then `{ u32 id, StringPointer bytes }` each.
         for record in builtin_bytecode_table[4..].as_chunks_mut::<12>().0 {
-            let entry_offset = u32::from_le_bytes(record[4..8].try_into().expect("4 bytes"));
+            let entry_offset = u32::from_le_bytes(bytes_at(record, 4));
             record[4..8].copy_from_slice(&(linked_payload_ptr.offset + entry_offset).to_le_bytes());
             record[8..12]
                 .copy_from_slice(&(linked_payload_ptr.length - entry_offset).to_le_bytes());
@@ -2345,10 +2402,65 @@ impl CompileResult {
     }
 }
 
-/// The copy of the executable that `inject` wrote the module graph into, under the name that the caller renames.
-pub(crate) struct Injected<'a> {
-    pub file: ExecutableFile,
-    pub temp_path: UnlinkOnDrop<&'a ZStr>,
+/// The executable while it's written.
+pub(crate) struct TemporaryExecutable {
+    file: ExecutableFile,
+    path: UnlinkOnDrop<path::Path>,
+    /// Cloned from the template, so it starts with the template's bytes.
+    is_clone: bool,
+    _unfinished: UnfinishedFile,
+}
+
+impl TemporaryExecutable {
+    fn create(template: &ZStr, dir: Fd, path: path::Path) -> bun_sys::Result<Self> {
+        use bun_sys::O;
+        #[cfg(windows)]
+        let unfinished = UnfinishedFile::new(&bun_sys::win32_path(&path, bun_sys::Tag::open)?);
+        #[cfg(not(windows))]
+        let unfinished = UnfinishedFile::new(dir, &path);
+
+        let (file, is_clone) = match Self::clone_template(template, dir, &path) {
+            Some(file) => (file, true),
+            None => {
+                let flags = O::CLOEXEC | O::RDWR | O::CREAT | O::EXCL;
+                // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
+                let create = || ExecutableFile::openat(dir, &path, flags, 0o600);
+                let is_transient = |err: &bun_sys::Error| {
+                    matches!(err.get_errno(), E::EPERM | E::EAGAIN | E::EBUSY)
+                };
+                let mut file = create();
+                for _ in 0..2 {
+                    if file.as_ref().is_err_and(is_transient) {
+                        file = create();
+                    }
+                }
+                (file?, false)
+            }
+        };
+        Ok(Self {
+            file,
+            path: UnlinkOnDrop::new(dir, path),
+            is_clone,
+            _unfinished: unfinished,
+        })
+    }
+
+    /// Not every file system can.
+    #[cfg(target_os = "macos")]
+    fn clone_template(template: &ZStr, dir: Fd, path: &ZStr) -> Option<ExecutableFile> {
+        Syscall::clonefileat(Fd::cwd(), template, dir, path).ok()?;
+        let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
+        let file = ExecutableFile::openat(dir, path, flags, 0);
+        if file.is_err() {
+            let _ = Syscall::unlinkat(dir, path);
+        }
+        file.ok()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn clone_template(_template: &ZStr, _dir: Fd, _path: &ZStr) -> Option<ExecutableFile> {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -2356,158 +2468,66 @@ type ExecutableFile = bun_sys::close_on_fork::File;
 #[cfg(windows)]
 type ExecutableFile = bun_sys::File;
 
-pub(crate) fn inject<'a>(
+pub(crate) fn inject(
     payload: &mut PayloadParts<'_>,
     self_exe: &ZStr,
     inject_options: &InjectOptions,
     target: &CompileTarget,
-    dir: Fd,
-    temp_path: &'a ZStr,
+    temporary: &TemporaryExecutable,
     additions: &mut InjectionAdditions<'_>,
-) -> Option<Injected<'a>> {
+) -> Option<()> {
     additions.name_executable(payload);
     additions.log_part("behind the engine: name of the executable");
 
-    let (cloned_executable_fd, copy) = 'brk: {
-        #[cfg(windows)]
-        {
-            // copy self and then open it for writing
-
-            use bun_sys::windows::{self as w, Win32ErrorExt as _};
-            let out: &bun_core::WStr = &path::OSPath::from(temp_path);
-            let exe = path::OSPath::from(self_exe);
-            if let Err(err) = w::CopyFileW(&exe, out, false) {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
-                    err.to_e()
-                );
-                return None;
-            }
-            let temp_path = UnlinkOnDrop::new(dir, temp_path);
-            let file = match Syscall::open_file_at_windows(
-                Fd::invalid(),
-                out,
-                Syscall::NtCreateFileOptions {
-                    access_mask: w::SYNCHRONIZE | w::GENERIC_WRITE | w::GENERIC_READ | w::DELETE,
-                    disposition: w::FILE_OPEN,
-                    options: w::FILE_SYNCHRONOUS_IO_NONALERT | w::FILE_OPEN_REPARSE_POINT,
-                    ..Default::default()
-                },
-            ) {
-                Ok(fd) => ExecutableFile::from_fd(fd),
-                Err(e) => {
+    let cloned_executable_fd = temporary.file.fd();
+    if !temporary.is_clone {
+        let mut retries = 0..2;
+        let template = loop {
+            match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
+                Ok(res) => break Syscall::CloseOnDrop::new(res),
+                Err(err)
+                    if matches!(
+                        err.get_errno(),
+                        bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY
+                    ) && retries.next().is_some() => {}
+                Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> failed to open temporary file to copy bun into\n{}",
-                        e
+                        "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
+                        err
                     );
                     return None;
                 }
-            };
-
-            break 'brk (file.fd(), Injected { file, temp_path });
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            // if we're on a mac, use clonefile() if we can
-            // failure is okay, clonefile is just a fast path.
-            if let Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, temp_path) {
-                let temp_path = UnlinkOnDrop::new(dir, temp_path);
-                let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
-                if let Ok(file) = ExecutableFile::openat(dir, &temp_path, flags, 0) {
-                    break 'brk (file.fd(), Injected { file, temp_path });
-                }
             }
-        }
-
-        // otherwise, just copy the file
-
-        #[cfg(not(windows))]
-        let file = 'brk2: {
-            for retry in 0..3 {
-                match ExecutableFile::openat(
-                    dir,
-                    temp_path,
-                    bun_sys::O::CLOEXEC | bun_sys::O::RDWR | bun_sys::O::CREAT | bun_sys::O::EXCL,
-                    // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
-                    0o600,
-                ) {
-                    Ok(res) => break 'brk2 res,
-                    Err(err) => {
-                        if retry < 2 {
-                            match err.get_errno() {
-                                // try again
-                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-                        bun_core::pretty_errorln!(
-                            "<r><red>error<r><d>:<r> failed to open temporary file to copy bun into\n{}",
-                            err
-                        );
-                        return None;
-                    }
-                }
-            }
-            unreachable!()
-        };
-        #[cfg(not(windows))]
-        let temp_path = UnlinkOnDrop::new(dir, temp_path);
-        #[cfg(not(windows))]
-        let (fd, copy) = (file.fd(), Injected { file, temp_path });
-        #[cfg(not(windows))]
-        let template = 'brk2: {
-            for retry in 0..3 {
-                match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
-                    Ok(res) => break 'brk2 Syscall::CloseOnDrop::new(res),
-                    Err(err) => {
-                        if retry < 2 {
-                            match err.get_errno() {
-                                // try again
-                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        bun_core::pretty_errorln!(
-                            "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
-                            err
-                        );
-                        return None;
-                    }
-                }
-            }
-            unreachable!()
         };
 
-        #[cfg(not(windows))]
-        {
-            // A trimmed executable is written whole, from the template's bytes: an ELF one where it has compiled code.
-            let is_written_whole = additions.trims()
-                && match target.os {
-                    CompileTargetOs::Linux | CompileTargetOs::Freebsd => additions.has_code,
-                    CompileTargetOs::Mac => true,
-                    _ => false,
-                };
-            if !is_written_whole && let Err(e) = bun_sys::copy_file(template.fd(), fd) {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
-                    e
-                );
-                return None;
+        // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.
+        let is_written_whole = match target.os {
+            CompileTargetOs::Windows => true,
+            CompileTargetOs::Linux | CompileTargetOs::Freebsd => {
+                additions.trims() && additions.has_code
             }
-
-            break 'brk (fd, copy);
+            CompileTargetOs::Mac => additions.trims(),
+            _ => false,
+        };
+        if !is_written_whole && let Err(e) = bun_sys::copy_file(template.fd(), cloned_executable_fd)
+        {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
+                e
+            );
+            return None;
         }
-    };
+        // Windows reads it back from where the last write ended.
+        if let Err(err) = Syscall::set_file_offset(cloned_executable_fd, 0) {
+            bun_core::pretty_errorln!("Error seeking to start of temporary file: {}", err);
+            return None;
+        }
+    }
     additions.log_part("behind the engine: copy of the template");
 
     match target.os {
         CompileTargetOs::Mac => {
+            let code = find_code_range(payload);
             let bytes = payload.joined();
             let symbols_size = additions.symbols.map_or(0, |symbols| symbols.table.len());
             let mapped = MappedFile::open_with_room(self_exe, |template_size| {
@@ -2534,7 +2554,7 @@ pub(crate) fn inject<'a>(
                 }
             };
             additions.add_macho_symbols(&mut macho_file);
-            if let Err(e) = macho_file.write_section(bytes, additions.has_code) {
+            if let Err(e) = macho_file.write_section(bytes, code) {
                 bun_core::pretty_errorln!("Error writing standalone module graph: {}", e);
                 return None;
             }
@@ -2563,11 +2583,12 @@ pub(crate) fn inject<'a>(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Some(copy);
+            return Some(());
         }
         CompileTargetOs::Windows => {
+            let code = find_code_range(payload);
             let bytes = payload.joined();
-            let mut input_bytes = match bun_sys::File::borrow(&cloned_executable_fd).read_to_end() {
+            let mut input_bytes = match bun_sys::File::read_from(Fd::cwd(), self_exe) {
                 Ok(b) => b,
                 Err(err) => {
                     bun_core::pretty_errorln!("Error reading standalone module graph: {}", err);
@@ -2591,7 +2612,7 @@ pub(crate) fn inject<'a>(
                 }
             }
             // Always strip authenticode when adding .bun section for --compile
-            if let Err(e) = pe_file.add_bun_section(bytes, additions.has_code) {
+            if let Err(e) = pe_file.add_bun_section(bytes, code) {
                 bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
                 return None;
             }
@@ -2620,7 +2641,7 @@ pub(crate) fn inject<'a>(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Some(copy);
+            return Some(());
         }
         CompileTargetOs::Linux | CompileTargetOs::Freebsd => {
             // ELF section approach: find .bun section and expand it
@@ -2717,7 +2738,7 @@ pub(crate) fn inject<'a>(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Some(copy);
+            return Some(());
         }
         _ => {
             if additions.needs_executable_format() {
@@ -2745,17 +2766,13 @@ pub(crate) fn inject<'a>(
             }
             #[cfg(not(windows))]
             {
-                let seek_position: u64 = u64::try_from('brk: {
-                    let fstat = match Syscall::fstat(cloned_executable_fd) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            bun_core::pretty_errorln!("{}", err);
-                            return None;
-                        }
-                    };
-                    break 'brk fstat.st_size.max(0);
-                })
-                .unwrap();
+                let seek_position: u64 = match Syscall::get_file_size(cloned_executable_fd) {
+                    Ok(size) => size,
+                    Err(err) => {
+                        bun_core::pretty_errorln!("{}", err);
+                        return None;
+                    }
+                };
 
                 total_byte_count = seek_position as usize + bytes.len() + 8;
 
@@ -2798,7 +2815,7 @@ pub(crate) fn inject<'a>(
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
 
-            return Some(copy);
+            return Some(());
         }
     }
 }
@@ -2839,10 +2856,7 @@ pub(crate) fn download_to_path(
             // `refresher.end()` below is sufficient: no fallible call sits between
             // `refresher.start` and it, so every exit path (including the
             // error returns after it) ends the node exactly once.
-            // Note: reshaped for borrowck — `get_http_proxy_for` borrows
-            // `env` for the proxy URL lifetime; read the bool first.
             let reject_unauthorized = env.get_tls_reject_unauthorized();
-            let http_proxy: Option<bun_url::URL<'_>> = env.get_http_proxy_for(&url);
             refresher.start(b"Downloading", 0);
 
             let mut async_http = bun_http::AsyncHTTP::init_sync(
@@ -2851,7 +2865,6 @@ pub(crate) fn download_to_path(
                 Default::default(),
                 b"",
                 b"",
-                http_proxy,
                 bun_http::ProxySettings::from_env(env),
                 bun_http::FetchRedirect::Follow,
             );
@@ -3084,6 +3097,28 @@ fn place_of_image(
     }
 }
 
+/// Resources that have grown move the sections behind them.
+#[cfg(windows)]
+fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
+    let read = || {
+        let bytes = bun_sys::File::read_from(Fd::cwd(), executable.as_bytes()).ok()?;
+        bun_pe::PEFile::init(&bytes).ok()
+    };
+    let Some(mut file) = read() else {
+        return false;
+    };
+    match file.write_payload_row(row) {
+        Ok(true) => {}
+        unchanged => return unchanged.is_ok(),
+    }
+    bun_sys::File::openat(Fd::cwd(), executable.as_bytes(), bun_sys::O::WRONLY, 0).is_ok_and(
+        |output| {
+            let mut writer = bun_sys::FileWriter(output.fd());
+            file.write(&mut writer).is_ok()
+        },
+    )
+}
+
 /// In `root_dir`, or absolute where that's the working directory, which may change while the executable is written.
 fn output_path(root_dir: Fd, outfile: &[u8]) -> bun_sys::Result<path::Path> {
     // Off Windows the caller has opened its folder as `root_dir`.
@@ -3166,7 +3201,6 @@ pub fn to_executable(
             )));
         }
     };
-    // Beside the output file, so that a rename puts it in place.
     let mut temp_name_buf = bun_paths::path_buffer_pool::get();
     let temp_name = match bun_fs::FileSystem::tmpname(
         b"bun-build",
@@ -3186,29 +3220,39 @@ pub fn to_executable(
             )));
         }
     };
+    // Beside the output file, so that a rename puts it in place.
     let temp_path = path::Path::from_parts(&[output_path.dirname().unwrap_or(b""), temp_name]);
-    #[cfg(windows)]
-    let temp_w = bun_sys::win32_path(&temp_path, bun_sys::Tag::rename)?;
-    #[cfg(windows)]
-    let _unfinished = UnfinishedFile::new(&temp_w);
-    #[cfg(not(windows))]
-    let _unfinished = UnfinishedFile::new(root_dir, &temp_path);
-    let Some(injected) = inject(
+    let temporary = match TemporaryExecutable::create(&self_exe, root_dir, temp_path) {
+        Ok(temporary) => temporary,
+        Err(err) => {
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let directory = match output_path.dirname() {
+                Some(directory) => directory,
+                None => bun_sys::get_fd_path(root_dir, &mut buf).map_or(&b"."[..], |path| path),
+            };
+            return Ok(CompileResult::fail_fmt(format_args!(
+                "failed to create a temporary file in {}: {}",
+                bstr::BStr::new(directory),
+                bstr::BStr::new(err.name())
+            )));
+        }
+    };
+    let injected = inject(
         &mut payload,
         &self_exe,
         windows_options,
         target,
-        root_dir,
-        &temp_path,
+        &temporary,
         &mut injection,
-    ) else {
+    );
+    if injected.is_none() {
         // inject() has already printed the specific error.
         return Ok(CompileResult::fail_fmt(format_args!(
             "failed to write compiled executable {}",
             bstr::BStr::new(outfile)
         )));
-    };
-    let fd = injected.file.fd();
+    }
+    let fd = temporary.file.fd();
     additions.details = injection.into_details(fd);
     debug_assert!(fd.kind() == bun_sys::FdKind::System);
 
@@ -3220,10 +3264,11 @@ pub fn to_executable(
 
     #[cfg(windows)]
     {
+        let temp_w = bun_sys::win32_path(&temporary.path, bun_sys::Tag::rename)?;
         let dest_w = bun_sys::win32_path(&output_path, bun_sys::Tag::rename)?;
 
         // Close the file handle before moving (Windows requires this)
-        drop(injected.file);
+        drop(temporary.file);
 
         use bun_sys::windows::{self, Win32ErrorExt as _};
         if let Err(err) = windows::MoveFileExW(
@@ -3244,7 +3289,7 @@ pub fn to_executable(
                 err
             )));
         }
-        injected.temp_path.keep();
+        temporary.path.keep();
 
         // Set Windows icon and/or metadata using unified function
         if windows_options.icon.is_some()
@@ -3255,6 +3300,16 @@ pub fn to_executable(
             || windows_options.copyright.is_some()
         {
             // The file has been moved to dest_path
+            let unwind_row = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
+                Ok(bytes) => PayloadRow::find(&bytes),
+                Err(err) => {
+                    return Ok(CompileResult::fail_fmt(format_args!(
+                        "failed to read {}: {}",
+                        bstr::BStr::new(output_path.as_bytes()),
+                        bstr::BStr::new(err.name())
+                    )));
+                }
+            };
             if let Err(e) = windows::rescle::set_windows_metadata(
                 &dest_w,
                 windows_options.icon.as_deref(),
@@ -3269,13 +3324,19 @@ pub fn to_executable(
                     e
                 )));
             }
+            if unwind_row.is_some_and(|row| !write_unwind_row(&output_path, &row)) {
+                return Ok(CompileResult::fail_fmt(format_args!(
+                    "Failed to update the unwind information of {}",
+                    bstr::BStr::new(output_path.as_bytes())
+                )));
+            }
         }
         return Ok(CompileResult::Success);
     }
 
     #[cfg(not(windows))]
     {
-        let rename = || Syscall::renameat(root_dir, &temp_path, root_dir, &output_path);
+        let rename = || Syscall::renameat(root_dir, &temporary.path, root_dir, &output_path);
         let renamed = rename().or_else(|err| {
             if err.get_errno() != E::EISDIR {
                 return Err(err);
@@ -3293,13 +3354,13 @@ pub fn to_executable(
             } else {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "failed to rename {} to {}: {}",
-                    bstr::BStr::new(temp_path.as_bytes()),
+                    bstr::BStr::new(temporary.path.as_bytes()),
                     bstr::BStr::new(outfile),
                     bstr::BStr::new(e.name())
                 )));
             }
         }
-        injected.temp_path.keep();
+        temporary.path.keep();
 
         Ok(CompileResult::Success)
     }
@@ -3426,7 +3487,7 @@ impl StandaloneModuleGraph {
             address_span(
                 startup
                     .iter()
-                    .map(|f| (f.contents.as_bytes().as_ptr(), f.contents.len())),
+                    .map(|f| (f.contents().as_ptr(), f.contents().len())),
             )
         };
         let Some((lo, hi)) = span else {
@@ -3510,7 +3571,7 @@ impl StandaloneModuleGraph {
             self.files
                 .values()
                 .iter()
-                .map(|f| (f.contents.as_bytes().as_ptr(), f.contents.len())),
+                .map(|f| (f.contents().as_ptr(), f.contents().len())),
         )?;
         let page = bun_alloc::page_size();
         let start = (lo + page - 1) & !(page - 1);

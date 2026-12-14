@@ -8,7 +8,7 @@ use crate::class::{self, SLABS};
 use crate::options::Opt;
 use crate::shard::{Block, Shard};
 use crate::thread::Thread;
-use crate::{bits, huge, os, profile, stats};
+use crate::{bits, domain, huge, os, profile, stats};
 
 /// The mean number of bytes between samples. 0 if nothing is sampled.
 pub(crate) static RATE: AtomicUsize = AtomicUsize::new(0);
@@ -41,6 +41,7 @@ pub(crate) fn allocate(
     shard: &'static Shard,
     size: usize,
     align: usize,
+    zero: bool,
 ) -> Option<Block> {
     let class = class::of(size, align);
     let bit = 1 << class;
@@ -50,11 +51,11 @@ pub(crate) fn allocate(
     };
     shard.sample_due.set(shard.sample_due.get() & !bit);
     if unsampled == 0
-        && let Some(block) = allocate_sampled(shard, size, align)
+        && let Some(block) = allocate_sampled(shard, size, align, zero)
     {
         return Some(block);
     }
-    let block = shard.allocate(size, align)?;
+    let block = shard.allocate(size, align, zero)?;
     if class < SLABS.len() && unsampled <= shard.cursor(class).remaining() {
         shard.cursor(class).limit(unsampled.saturating_sub(1));
         (shard.sample_due).set(shard.sample_due.get() | if unsampled > 0 { bit } else { 0 });
@@ -62,12 +63,20 @@ pub(crate) fn allocate(
     Some(block)
 }
 
-fn allocate_sampled(shard: &'static Shard, size: usize, align: usize) -> Option<Block> {
+fn allocate_sampled(shard: &'static Shard, size: usize, align: usize, zero: bool) -> Option<Block> {
+    // It would be a block of another size than those that its address is for.
+    if shard.heap().typed.get().is_some() {
+        return None;
+    }
     if profile::is_on() {
-        return huge::allocate(shard, size, align, true);
+        return huge::allocate(shard, size, align, zero, true);
+    }
+    // A guarded block is in no arena.
+    if domain::ENABLED {
+        return None;
     }
     let sizes = Opt::GuardedMin.amount()..=Opt::GuardedMax.amount();
-    if !sizes.contains(&size) || align > os::page_size() || shard.heap().arena.get().is_some() {
+    if !sizes.contains(&size) || align > os::page_size() || shard.heap().is_confined() {
         return None;
     }
     stats::GUARDED_BLOCKS.fetch_add(1, Relaxed);

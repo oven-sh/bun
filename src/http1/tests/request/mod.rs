@@ -462,8 +462,8 @@ fn lookups() {
         for name in [&b"y"[..], b"hosst", b"ba", b"cookie", b""] {
             assert_eq!(request.field(name), None);
         }
-        assert_eq!(request.field_at(4).unwrap().name, b"ab");
-        assert!(request.field_at(5).is_none());
+        assert_eq!(request.fields().nth(4).unwrap().name, b"ab");
+        assert!(request.fields().nth(5).is_none());
 
         request.clear_field(b"host");
         request.clear_field(b"cookie");

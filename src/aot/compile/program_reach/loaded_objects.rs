@@ -3,8 +3,8 @@ use core::cell::OnceCell;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit, Decl, FnOwner,
-    FunctionFlags, Parent, PatParent, SymbolId, has_mapped_arguments,
+    Binding, BindingInitializer, BindingKind, BindingStability, Decl, FnOwner, FunctionFlags,
+    InitialState, Parent, PatParent, SymbolId,
 };
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
@@ -58,13 +58,19 @@ enum Reader {
 }
 
 #[derive(Copy, Clone)]
+enum ReadOf {
+    Member,
+    Variable,
+    /// An object whose members the build knows.
+    KnownObject(Option<Interest>),
+}
+
+#[derive(Copy, Clone)]
 pub(super) struct NameRead {
     name: Atom,
     reader: Option<Reader>,
     is_called: bool,
-    is_variable: bool,
-    /// Of an object whose members the build knows.
-    known: Option<Option<Interest>>,
+    of: ReadOf,
 }
 
 /// What the search asks of a file, found when it is asked for the first time.
@@ -150,12 +156,18 @@ impl FileScan<'_, '_> {
         let mut pending = vec![(module, names.to_vec())];
         while let Some((module, names)) = pending.pop() {
             for read in names {
-                if let Some(known) = read.known {
-                    if let Some(interest) = known {
-                        self.add_interest(at, interest);
+                let interest = match (read.is_called, read.of) {
+                    (false, ReadOf::Member) => Interest::Export(module, read.name),
+                    (true, ReadOf::Member) => Interest::CalledExport(module, read.name),
+                    (false, ReadOf::Variable) => Interest::BoundExport(module, read.name),
+                    (true, ReadOf::Variable) => Interest::CalledBoundExport(module, read.name),
+                    (_, ReadOf::KnownObject(known)) => {
+                        if let Some(interest) = known {
+                            self.add_interest(at, interest);
+                        }
+                        continue;
                     }
-                    continue;
-                }
+                };
                 if let Some((shown, reader)) = self.find_namespace_read(module, read)
                     && let Some(names) = self.find_names_read_by(reader)
                 {
@@ -165,12 +177,6 @@ impl FileScan<'_, '_> {
                     }
                     continue;
                 }
-                let interest = match (read.is_called, read.is_variable) {
-                    (false, false) => Interest::Export(module, read.name),
-                    (true, false) => Interest::CalledExport(module, read.name),
-                    (false, true) => Interest::BoundExport(module, read.name),
-                    (true, true) => Interest::CalledBoundExport(module, read.name),
-                };
                 self.add_interest(at, interest);
             }
         }
@@ -186,13 +192,7 @@ impl FileScan<'_, '_> {
                 && !decisions.is_dead_expr(member)
                 && self.is_called(member)
             {
-                let is_handed_on = self.modules_handed_on.contains(&module);
-                let called = Interest::CalledOffLoaded {
-                    function,
-                    module,
-                    is_handed_on,
-                };
-                self.add_interest(member, called);
+                self.add_interest(member, Interest::CalledOffNamespace(function, module));
             }
         }
     }
@@ -209,8 +209,7 @@ impl FileScan<'_, '_> {
             name,
             reader: Some(Reader::Expression(member)),
             is_called: false,
-            is_variable: false,
-            known: None,
+            of: ReadOf::Member,
         };
         let is_namespace = self.find_namespace_read(module, read).is_some();
         if is_namespace {
@@ -519,6 +518,17 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         )
     }
 
+    /// `promise.then(callback); var callback = ..`
+    fn may_be_undefined(&self, name: ExprId) -> bool {
+        let (hir, bound) = (self.scan.hir, self.scan.bound);
+        let name = hir.skip_type_assertions(name);
+        matches!(hir[name].kind, ExprKind::Ident(_))
+            && match bound.binding(name) {
+                Binding::Symbol(symbol) => bound.initial_state(symbol) == InitialState::Undefined,
+                _ => true,
+            }
+    }
+
     /// Resolving a promise with an object calls the object's `then`.
     fn resolve_promise_with(&mut self, holds: Holds) {
         if holds == Holds::Object {
@@ -526,8 +536,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                 name: known::then,
                 reader: None,
                 is_called: true,
-                is_variable: false,
-                known: None,
+                of: ReadOf::Member,
             });
         }
     }
@@ -567,7 +576,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                         matches!(hir[property].kind, PropKind::Init | PropKind::Shorthand);
                     match hir.runtime_property_key(property) {
                         PropKey::Name(name) if is_name => {
-                            self.read_name_by_pattern(name, None, false)
+                            self.read_name_by_pattern(name, None, ReadOf::Member)
                         }
                         _ => return None,
                     }
@@ -594,13 +603,12 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         }
     }
 
-    fn read_name_by_pattern(&mut self, name: Atom, reader: Option<PatId>, is_variable: bool) {
+    fn read_name_by_pattern(&mut self, name: Atom, reader: Option<PatId>, of: ReadOf) {
         self.names.push(NameRead {
             name,
             reader: reader.map(Reader::Pattern),
             is_called: false,
-            is_variable,
-            known: None,
+            of,
         });
     }
 
@@ -618,15 +626,14 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         match holds {
             Holds::Object if is_only_read(scan.hir, scan.bound, member) => {
                 let binding = scan.input.graph.member_binding(scan.file, member);
-                let is_variable = matches!(binding, Some(ImportBinding::Variable(_)));
                 self.names.push(NameRead {
                     name,
                     reader: Some(Reader::Expression(member)),
                     is_called: scan.is_called(member),
-                    is_variable,
-                    known: match is_variable {
-                        true => scan.interest_in_known_object(member),
-                        false => None,
+                    of: match binding {
+                        Some(ImportBinding::Variable(_)) => (scan.interest_in_known_object(member))
+                            .map_or(ReadOf::Variable, ReadOf::KnownObject),
+                        _ => ReadOf::Member,
                     },
                 });
                 Some(())
@@ -645,7 +652,8 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         place: usize,
     ) -> Option<()> {
         let (hir, bound) = (self.scan.hir, self.scan.bound);
-        if !is_only_read(hir, bound, member) {
+        // A call hands the list on as its `this`.
+        if !is_only_read(hir, bound, member) || self.scan.is_called(member) {
             return None;
         }
         match hir[member].kind {
@@ -690,6 +698,9 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                 let mut arguments = hir.ids::<ExprId>(hir[call].args);
                 match arguments.next() {
                     Some(first) if !self.is_null_or_undefined(first) => {
+                        if self.may_be_undefined(first) {
+                            self.pending.push((written, holds));
+                        }
                         self.follow_into_function(first, 0, holds.awaited())
                     }
                     _ => {
@@ -726,7 +737,9 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             | FunctionFlags::MENTIONS_OWN_NAME;
         let is_in_sight = match function.kind {
             FnKind::Arrow => true,
-            FnKind::Decl | FnKind::Expr => !bound.function_flags(id).intersects(ways_to_arguments),
+            FnKind::Decl | FnKind::Expr => {
+                !bound.function_flags(id).intersects(ways_to_arguments) && function.is_strict()
+            }
             _ => false,
         };
         if !is_in_sight || matches!(function.body, FnBody::None) {
@@ -797,16 +810,15 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             }
             PatKind::Object(properties) if holds == Holds::Object => {
                 let graph = self.scan.input.graph;
-                let is_variable = graph.module_of_pattern(self.scan.file, pattern).is_some();
+                let of = match graph.module_of_pattern(self.scan.file, pattern) {
+                    Some(_) => ReadOf::Variable,
+                    None => ReadOf::Member,
+                };
                 for property in properties.iter() {
                     let value = hir[property].value;
-                    if hir[property].is_rest {
-                        self.follow_into_pattern(value, Holds::Object)?;
-                        continue;
-                    }
                     match hir.runtime_binding_key(property) {
-                        PropKey::Name(name) => {
-                            self.read_name_by_pattern(name, Some(value), is_variable);
+                        PropKey::Name(name) if !hir[property].is_rest => {
+                            self.read_name_by_pattern(name, Some(value), of);
                         }
                         _ => return None,
                     }
@@ -868,7 +880,50 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         }
     }
 
-    /// `None` if `value` may be an object that is no promise.
+    fn is_then_catch_or_finally(&self, method: Atom) -> bool {
+        matches!(
+            find_method_of_promise(&self.scan.input.files.atoms, method),
+            Some(
+                BuiltinId::PromisePrototypeThen
+                    | BuiltinId::PromisePrototypeCatch
+                    | BuiltinId::PromisePrototypeFinally
+            )
+        )
+    }
+
+    /// `None` if the promise in the variable may have got a `then` of its own.
+    fn prove_has_no_own_then(&self, promise: SymbolId) -> Option<()> {
+        let scan = self.scan;
+        if !scan.is_followed_variable(promise) {
+            return None;
+        }
+        for &reference in scan.references_to(promise) {
+            scan.bound.static_binding(reference)?;
+            let (reference, Parent::Expr(user)) = scan.find_parent(reference) else {
+                return None;
+            };
+            let user = user.some()?;
+            match scan.hir[user].kind {
+                ExprKind::Await(_) => {}
+                ExprKind::Dot { .. } | ExprKind::Index { .. } => {
+                    let Some((object, MemberKey::Name(name))) = scan.hir.member_key(user) else {
+                        return None;
+                    };
+                    if object != reference {
+                        return None;
+                    }
+                    self.find_call_of(user)?;
+                    if !self.is_then_catch_or_finally(name) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// `None` if `value` may be an object that is no promise, or one with a `then` of its own.
     fn prove_promise(&self, value: ExprId) -> Option<()> {
         let hir = self.scan.hir;
         let mut pending: SmallVec<[ExprId; 4]> = smallvec![value];
@@ -879,10 +934,18 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             let value = hir.skip_type_assertions(value);
             match hir[value].kind {
                 ExprKind::ImportCall { .. } => {}
-                ExprKind::Ident(_) => match self.find_initializer_of_stable(value)? {
-                    BindingInitializer::Expression(initializer) => pending.push(initializer),
-                    _ => return None,
-                },
+                ExprKind::Ident(_) => {
+                    let BindingInitializer::Expression(initializer) =
+                        self.find_initializer_of_stable(value)?
+                    else {
+                        return None;
+                    };
+                    let Binding::Symbol(promise) = self.scan.bound.binding(value) else {
+                        return None;
+                    };
+                    self.prove_has_no_own_then(promise)?;
+                    pending.push(initializer);
+                }
                 ExprKind::Cond { branches, .. } => {
                     let branches = hir.branches(branches);
                     pending.extend([branches.yes, branches.no]);
@@ -895,11 +958,31 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                 }
                 ExprKind::Call(call) => {
                     let callee = hir.skip_type_assertions(hir[call].callee);
-                    if self.find_function_of_promise(callee).is_some() {
+                    if let Some(function) = self.find_function_of_promise(callee) {
+                        // It gives a promise back that it is given.
+                        let given = match (function, hir.ids::<ExprId>(hir[call].args).next()) {
+                            (BuiltinId::PromiseResolve, given) => given,
+                            (BuiltinId::PromiseTry, Some(callback)) => {
+                                let callback = hir.skip_type_assertions(callback);
+                                let callback = self.find_called_function(callback)?;
+                                match hir[callback].flags.contains(Flags::ASYNC) {
+                                    true => None,
+                                    false => Some(self.find_only_result(callback)?),
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(given) = given
+                            && !matches!(self.fold(given), FoldedValue::Constant(_))
+                        {
+                            pending.push(given);
+                        }
                         continue;
                     }
                     if let Some((promise, MemberKey::Name(name))) = hir.member_key(callee) {
-                        find_method_of_promise(&self.scan.input.files.atoms, name)?;
+                        if !self.is_then_catch_or_finally(name) {
+                            return None;
+                        }
                         pending.push(promise);
                     } else {
                         let function = self.find_called_function(callee)?;
@@ -958,6 +1041,10 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         if flags.contains(Flags::GENERATOR) {
             return None;
         }
+        // Whom such a function calls may ask for its caller.
+        if !hir[function].is_strict() {
+            return None;
+        }
         let result = match flags.contains(Flags::ASYNC) {
             true => {
                 self.resolve_promise_with(holds);
@@ -966,13 +1053,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             false => holds,
         };
         let name = match bound.fns[function.idx()].owner {
-            FnOwner::Stmt(_) => {
-                let has_callee = has_mapped_arguments(hir, CodeUnit::Function(function));
-                if has_callee && bound.finds_itself(hir, function) {
-                    return None;
-                }
-                bound.declared_symbol(Decl::Fn(function)).some()?
-            }
+            FnOwner::Stmt(_) => bound.declared_symbol(Decl::Fn(function)).some()?,
             FnOwner::Expr(written) => {
                 if bound.finds_itself(hir, function) {
                     return None;

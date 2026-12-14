@@ -1,0 +1,16 @@
+[package]
+name = "mordant_world"
+version = "0.1.0"
+description = "The whole workspace as typed control flow, and the lints that read it"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+toml = "0.8"

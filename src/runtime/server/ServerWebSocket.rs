@@ -348,7 +348,7 @@ impl ServerWebSocket {
             return Ok(JSValue::js_number(0.0));
         };
         Ok(send_status_to_js(
-            ws.send(bytes.slice(), payload.opcode(), compress, true),
+            ws.send(bytes.slice(), payload.opcode(), compress),
             bytes.len(),
             fn_name,
         ))
@@ -371,7 +371,7 @@ impl ServerWebSocket {
             return Ok(JSValue::js_number(0.0));
         };
         Ok(send_status_to_js(
-            ws.send(bytes.slice(), opcode, compress, fin),
+            ws.send_frame(bytes.slice(), opcode, compress, fin),
             bytes.len(),
             "send",
         ))
@@ -399,7 +399,7 @@ impl ServerWebSocket {
             return Ok(JSValue::js_number(0.0));
         };
         Ok(send_status_to_js(
-            ws.send(bytes.slice(), opcode, false, true),
+            ws.send(bytes.slice(), opcode, false),
             bytes.len(),
             fn_name,
         ))
@@ -733,7 +733,7 @@ impl ServerWebSocket {
                     return Err(bun_jsc::JsError::OutOfMemory);
                 }
                 bytes.extend_from_slice(data);
-                Ok(Blob::init(bytes, global_this).into_js(global_this))
+                Ok(Blob::init(bytes).into_js(global_this))
             }
         }
     }
@@ -804,6 +804,11 @@ impl ServerWebSocket {
         // the termination from its handler still pending: it belongs to that
         // frame, so this dispatch neither enters JS over it nor claims it.
         if handler.global_object().has_exception() {
+            if let Some(sig) = &signal
+                && handler.global_object().has_pending_termination_exception()
+            {
+                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+            }
             return Ok(());
         }
 
@@ -820,6 +825,9 @@ impl ServerWebSocket {
                 if !sig.aborted() {
                     sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
                 }
+            }
+            if global_object.has_exception() {
+                return Ok(());
             }
 
             let message_js = match bun_string_jsc::create_utf8_for_js(global_object, message) {
@@ -1147,20 +1155,12 @@ impl ServerWebSocket {
         // `format_ip`'s strip logic sees the expected `addr:port` / `[addr]:port`
         // shape — passing a bare `IpAddr` would corrupt IPv6 (no brackets/port,
         // so the rfind(':') strip eats the last hextet).
-        let address: std::net::SocketAddr = match address_bytes.len() {
-            4 => std::net::SocketAddrV4::new(
-                std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&address_bytes[0..4]).unwrap()),
-                0,
-            )
-            .into(),
-            16 => std::net::SocketAddrV6::new(
-                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&address_bytes[0..16]).unwrap()),
-                0,
-                0,
-                0,
-            )
-            .into(),
-            _ => return Ok(JSValue::UNDEFINED),
+        let address: std::net::SocketAddr = if let Some(&v4) = address_bytes.as_array::<4>() {
+            std::net::SocketAddrV4::new(v4.into(), 0).into()
+        } else if let Some(&v6) = address_bytes.as_array::<16>() {
+            std::net::SocketAddrV6::new(v6.into(), 0, 0, 0).into()
+        } else {
+            return Ok(JSValue::UNDEFINED);
         };
         let text = bun_core::fmt::format_ip(&address, &mut text_buf).expect("unreachable");
         bun_string_jsc::create_utf8_for_js(cx.global(), text)

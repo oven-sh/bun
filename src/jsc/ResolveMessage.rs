@@ -221,13 +221,7 @@ impl ResolveMessage {
         // Keep `String(err)` consistent with `err.message`/`err.stack`, which
         // route through `node_message()` for the reshaped module-not-found
         // cases.
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "ResolveMessage: {}",
-            bstr::BStr::new(&self.get_message())
-        )
-        .expect("infallible: in-memory write");
+        let text = format!("ResolveMessage: {}", bstr::BStr::new(&self.get_message())).into_bytes();
         bun_string_jsc::owned_utf8_into_js(global, text)
     }
 

@@ -1,6 +1,6 @@
 //! The order in which ESLint visits the nodes that selectors match.
 
-use super::EsNode;
+use super::{EsNode, Phase};
 use crate::estree::VNode;
 use smallvec::SmallVec;
 use std::cmp::{Ordering, Reverse};
@@ -55,14 +55,14 @@ fn relation<'a>(a: VNode<'a>, b: VNode<'a>) -> Relation {
 /// sorted if each listener reported the node it's called with.
 ///
 /// An element of `matches` is a node and the index of the selector it matches, in a list sorted by
-/// [`Selector::compare`]. `is_exit` returns [`Selector::is_exit`] for the selector at an index.
+/// [`Selector::compare`]. `phase` returns [`Selector::phase`] for the selector at an index.
 ///
 /// Reports are sorted by start position anyway. This adds the order of reports for the same range:
 /// the source `a` is a `Program`, an `ExpressionStatement` and an `Identifier`.
 ///
 /// [`Selector::compare`]: super::Selector::compare
-/// [`Selector::is_exit`]: super::Selector::is_exit
-pub fn sort_as_called(matches: &mut [(EsNode<'_>, usize)], is_exit: impl Fn(usize) -> bool) {
+/// [`Selector::phase`]: super::Selector::phase
+pub fn sort_as_called(matches: &mut [(EsNode<'_>, usize)], phase: impl Fn(usize) -> Phase) {
     crate::utils::sort::sort_by_cached_key(matches, |it| {
         let span = it.0.span();
         (span.start, Reverse(span.end))
@@ -72,15 +72,13 @@ pub fn sort_as_called(matches: &mut [(EsNode<'_>, usize)], is_exit: impl Fn(usiz
         .filter(|it| it.len() > 1)
     {
         crate::utils::sort::sort_by(same, |a, b| {
-            match (relation(a.0.node, b.0.node), is_exit(a.1), is_exit(b.1)) {
-                (Relation::Same, a_is_exit, b_is_exit) => {
-                    a_is_exit.cmp(&b_is_exit).then(a.1.cmp(&b.1))
-                }
-                (Relation::Above, false, _)
-                | (Relation::Below, _, true)
+            match (relation(a.0.node, b.0.node), phase(a.1), phase(b.1)) {
+                (Relation::Same, a_phase, b_phase) => a_phase.cmp(&b_phase).then(a.1.cmp(&b.1)),
+                (Relation::Above, Phase::Enter, _)
+                | (Relation::Below, _, Phase::Exit)
                 | (Relation::Before, ..) => Ordering::Less,
-                (Relation::Above, true, _)
-                | (Relation::Below, _, false)
+                (Relation::Above, Phase::Exit, _)
+                | (Relation::Below, _, Phase::Enter)
                 | (Relation::After, ..) => Ordering::Greater,
             }
         });

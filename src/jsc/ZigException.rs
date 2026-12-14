@@ -3,7 +3,6 @@ use core::ptr;
 
 use crate::exception_list;
 use bun_core::{String, StringOrView};
-use bun_url::URL as ZigURL;
 
 use crate::{JSErrorCode, JSGlobalObject, JSRuntimeType, JSValue, ZigStackFrame, ZigStackTrace};
 
@@ -55,7 +54,6 @@ impl ZigException<'_> {
         &mut self,
         error_list: &mut Vec<exception_list::JsException>,
         root_path: &[u8],
-        origin: Option<&ZigURL>,
     ) {
         let name = self.name.to_utf8();
         let message = self.message.to_utf8();
@@ -69,7 +67,7 @@ impl ZigException<'_> {
             message: Box::from(message.slice()),
             runtime_type: self.runtime_type,
             code: self.r#type,
-            stack: self.stack.snapshot(root_path, origin),
+            stack: self.stack.snapshot(root_path),
         });
     }
 }

@@ -1,6 +1,7 @@
 use crate::lockfile::package::PackageColumns as _;
 use bun_collections::HashMap;
 use bun_core::Output;
+use bun_install_types::resolver_hooks::Requirement;
 
 use crate::DependencyID;
 use crate::NetworkTask;
@@ -14,7 +15,8 @@ use super::PackageManager;
 use super::enqueue;
 use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
-use crate::resolution::Tag as ResolutionTag;
+use crate::package_manifest_map::Freshness;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
 pub(crate) enum StartManifestTaskError {
@@ -41,11 +43,10 @@ impl From<StartManifestTaskError> for crate::Error {
     }
 }
 
-/// `is_required`: a failed fetch is logged as an error rather than a warning.
 fn start_manifest_task(
     manager: &mut PackageManager,
     pkg_name: &[u8],
-    is_required: bool,
+    requirement: Requirement,
     needs_extended_manifest: bool,
 ) -> Result<(), StartManifestTaskError> {
     // best-effort metadata backfill: nothing to do without the network
@@ -53,7 +54,7 @@ fn start_manifest_task(
         return Ok(());
     }
     let task_id = Task::Id::for_manifest(pkg_name);
-    if manager.has_created_network_task(task_id, is_required) {
+    if manager.has_created_network_task(task_id, requirement) {
         return Ok(());
     }
     if manager.options.log_level.show_progress() {
@@ -66,7 +67,7 @@ fn start_manifest_task(
         pkg_name,
         manager.scope_for_package_name(pkg_name),
         None,
-        !is_required,
+        requirement,
         needs_extended_manifest,
     )?;
 
@@ -100,16 +101,14 @@ pub fn populate_manifest_cache(
     // not resized by anything below, so derive the slices through a raw
     // provenance root and reborrow `manager` per-call.
     let cache_ctx = manager.manifest_disk_cache_ctx();
-    let manager_ptr: *mut PackageManager = manager;
+    let manager = core::ptr::NonNull::from(manager);
+    let manager_ptr: *mut PackageManager = manager.as_ptr();
     // BACKREF wrapper over the same provenance root for the read-only
     // `options` projections in the loop body — collapses four per-site raw
     // `(*manager_ptr).options` derefs into safe `Deref` through
     // `ParentRef::get()`. Mutation (`manifests`, whole-`&mut PackageManager`)
-    // still goes through `manager_ptr` directly. Safe `From<NonNull>`
-    // construction — `manager_ptr` was just derived from `&mut *manager`.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        core::ptr::NonNull::new(manager_ptr).expect("derived from &mut, non-null"),
-    );
+    // still goes through `manager_ptr` directly.
+    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(manager);
     // SAFETY: `manager_ptr` is the live exclusive borrow's address; we only
     // take *shared* projections of `lockfile` here, and the loop body never
     // mutates `lockfile.buffers` / `lockfile.packages`.
@@ -139,10 +138,9 @@ pub fn populate_manifest_cache(
                     continue;
                 }
 
-                let res = &pkg_resolutions[pkg_id as usize];
-                if res.tag != ResolutionTag::Npm {
+                let ResolutionKind::Npm(npm) = pkg_resolutions[pkg_id as usize].kind() else {
                     continue;
-                }
+                };
 
                 let pkg_name = pkg_names[pkg_id as usize];
                 let pkg_name_slice = pkg_name.slice(string_buf);
@@ -157,20 +155,18 @@ pub fn populate_manifest_cache(
                 // holds only `&mut manifests`.
                 let scope =
                     bun_ptr::BackRef::new(mgr_ref.options.scope_for_package_name(pkg_name_slice));
-                let mut expired = false;
                 // SAFETY: `manifests` is disjoint from `options`/`lockfile`;
                 // `manager_ptr` is the SRW root.
                 let cached = unsafe { &mut (*manager_ptr).manifests }.by_name_allow_expired(
                     cache_ctx,
                     scope.get(),
                     pkg_name_slice,
-                    Some(&mut expired),
                     needs_extended_manifest,
                 );
                 // A published version's metadata never changes, so an expired manifest is still
                 // good enough if it lists the resolved version.
-                let has_version = cached.is_some_and(|manifest| {
-                    !expired || manifest.find_by_version(res.npm().version).is_some()
+                let has_version = cached.is_some_and(|(manifest, freshness)| {
+                    freshness == Freshness::Fresh || manifest.find_by_version(npm.version).is_some()
                 });
                 if !has_version {
                     start_manifest_task(
@@ -181,7 +177,7 @@ pub fn populate_manifest_cache(
                         // slice (`pkg_name_slice`) stays valid.
                         unsafe { &mut *manager_ptr },
                         pkg_name_slice,
-                        false,
+                        Requirement::Optional,
                         needs_extended_manifest,
                     )?;
                 }
@@ -235,7 +231,7 @@ pub fn populate_manifest_cache(
                             // `package_name` stays valid.
                             unsafe { &mut *manager_ptr },
                             package_name,
-                            dep.behavior.is_required(),
+                            dep.behavior.requirement(),
                             needs_extended_manifest,
                         )?;
 
@@ -268,7 +264,7 @@ pub fn populate_manifest_cache(
                         // SAFETY: SRW root; `start_manifest_task` never mutates `lockfile`, so `package_name` stays valid.
                         unsafe { &mut *manager_ptr },
                         package_name,
-                        false,
+                        Requirement::Optional,
                         needs_extended_manifest,
                     )?;
                     // SAFETY: SRW root; network-queue flush does not mutate `lockfile`.

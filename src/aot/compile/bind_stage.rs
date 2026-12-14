@@ -43,7 +43,7 @@ use bun_sema::check::aot::{BuiltinTypeSymbols, FunctionRef};
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{ExprId, ExprKind, Flags, MemberKey, NodeData, PatKind, StmtId, StmtKind};
-use bun_sema::import_sites::ImportSiteKind;
+use bun_sema::import_sites::{DiskUse, ImportSiteKind, PathAccess};
 use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files, Sym};
 use bun_sema::resolve::{CodeImportKind, parent_directory};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -83,7 +83,7 @@ fn finish_modules(graph: &mut ModuleGraph, reached: &ReachedModules, left_out_fi
     };
     let keeps = |referrer: ModuleRef, request: &ModuleRequest| {
         let is_needed = matches!(
-            (referrer, request.target, request.kind),
+            (referrer, request.target, request.kind()),
             (ModuleRef::File(importer), ModuleRef::File(target), ModuleRequestKind::Import)
                 if needed.contains(&(importer, target))
         );
@@ -450,8 +450,7 @@ impl NamedFiles {
 struct FileRead {
     operand: ExprId,
     path: Vec<u8>,
-    /// The call only asks about the file.
-    is_query: bool,
+    access: PathAccess,
     is_listing: bool,
     is_ruled_out: bool,
 }
@@ -510,7 +509,10 @@ fn list_file_reads(
     let analysis = files.analysis(file);
     let folder = parent_directory(files.module(file).file_name());
     let is_listing = |operand: ExprId| analysis.path_listings.binary_search(&operand).is_ok();
-    let is_query = |operand: ExprId| analysis.path_queries.binary_search(&operand).is_ok();
+    let access_of = |operand: ExprId| match analysis.path_queries.binary_search(&operand) {
+        Ok(_) => PathAccess::Query,
+        Err(_) => PathAccess::Contents,
+    };
     let read_by_functions_called = analysis.own_url_arguments.iter().flat_map(move |handed| {
         let function = match graph.import_binding(file, handed.function) {
             ImportBinding::Variable(function) => function,
@@ -524,31 +526,31 @@ fn list_file_reads(
             .filter(move |it| {
                 (it.function, it.place, it.property) == (function.id, handed.place, handed.property)
             })
-            .map(|it| (handed.argument, it.path, it.is_query))
+            .map(|it| (handed.argument, it.path, it.access))
     });
     let read = analysis.module_relative_reads.iter();
-    let read = read.map(move |&(operand, path)| (operand, path, is_query(operand)));
+    let read = read.map(move |&(operand, path)| (operand, path, access_of(operand)));
     let is_read_by_function_called =
         move |callee| may_read_where_called(files, graph, file, callee);
     let given = analysis.named_paths.iter();
     let given = given.filter(move |it| it.callee.is_some_and(is_read_by_function_called));
-    let given = given.map(|it| (it.operand, it.path, false));
+    let given = given.map(|it| (it.operand, it.path, PathAccess::Contents));
     let read = read.chain(given).chain(read_by_functions_called);
-    let create = |folder: &[u8], (operand, path, is_query): (ExprId, Atom, bool)| FileRead {
+    let create = |folder: &[u8], (operand, path, access): (ExprId, Atom, PathAccess)| FileRead {
         operand,
         path: from_argument(folder, files.atoms.bytes(path)),
-        is_query,
+        access,
         is_listing: is_listing(operand),
         is_ruled_out: false,
     };
     let mut reads: Vec<FileRead> = read.map(|it| create(folder, it)).collect();
     reads.extend(analysis.reads_ruled_out.iter().map(|it| FileRead {
         is_ruled_out: true,
-        ..create(folder, (it.0, it.1, is_query(it.0)))
+        ..create(folder, (it.0, it.1, access_of(it.0)))
     }));
     for folder in folders_entered {
         let below = analysis.reads_below_working_folder.iter();
-        reads.extend(below.map(|it| create(folder, (it.0, it.1, is_query(it.0)))));
+        reads.extend(below.map(|it| create(folder, (it.0, it.1, access_of(it.0)))));
     }
     reads
 }
@@ -706,6 +708,7 @@ fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
         || !analysis.patterns_ruled_out.is_empty()
         || !analysis.reads_below_working_folder.is_empty()
         || !analysis.named_paths.is_empty()
+        || !analysis.kept_paths.is_empty()
 }
 
 fn warn_about_unembedded_reads(
@@ -736,7 +739,7 @@ fn warn_about_unembedded_reads(
         let mut asked_about: FxHashSet<Vec<u8>> = FxHashSet::default();
         for read in list_reads(file) {
             let path = read.path;
-            if read.is_query {
+            if read.access == PathAccess::Query {
                 asked_about.insert(path);
                 continue;
             }
@@ -756,7 +759,7 @@ fn warn_about_unembedded_reads(
             }
         }
         let analysis = files.analysis(file);
-        let started = (analysis.named_paths.iter()).filter(|it| it.is_needed_on_disk);
+        let started = (analysis.named_paths.iter()).filter(|it| it.needed_on_disk.is_some());
         let started: FxHashSet<Atom> = started.map(|it| it.path).collect();
         for named in analysis.named_paths {
             let path = from_argument(folder, files.atoms.bytes(named.path));
@@ -807,7 +810,8 @@ fn warn_about_unembedded_reads(
         let mut read_by = None;
         let is_of_package = !provider.is_own_module_of_project(path_of(file));
         for read in &reads {
-            let (operand, path, is_query) = (read.operand, &read.path, read.is_query);
+            let (operand, path) = (read.operand, &read.path);
+            let is_query = read.access == PathAccess::Query;
             let code = files.by_path.get(path).filter(|it| !sources.is_data(*it));
             let is_code = code.is_some();
             let is_text = !(is_code && (is_query || read.is_listing));
@@ -944,8 +948,79 @@ fn warn_about_unembedded_reads(
             }
         }
     }
+    warn_about_kept_paths(
+        diagnostics,
+        view,
+        graph,
+        left_out,
+        project_root,
+        provider,
+        &files_that_name_paths,
+        &folders_entered,
+    );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
+    }
+}
+
+/// Files that the project names for later, where some function of the program reads a path that isn't known:
+/// `const file = path.join(import.meta.dirname, "a.txt"); read(isShort ? file : other)`.
+#[allow(clippy::too_many_arguments)] // what its caller has
+fn warn_about_kept_paths(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    graph: &ModuleGraph,
+    left_out: &LeftOutCode,
+    project_root: &[u8],
+    provider: &dyn SourceProvider,
+    files_that_name_paths: &[FileId],
+    folders_entered: &[Vec<u8>],
+) {
+    let files = view.files();
+    let mut kept: Vec<(FileId, ExprId, Vec<u8>)> = Vec::new();
+    for &file in files_that_name_paths {
+        let analysis = files.analysis(file);
+        let module = files.module(file).file_name();
+        for &(operand, path) in analysis.kept_paths {
+            let path = from_argument(parent_directory(module), files.atoms.bytes(path));
+            if files.by_path.get(&path).is_none()
+                && provider.is_own_module_of_project(to_native(module))
+                && provider.is_embeddable_only_by_asset(to_native(module), to_native(&path))
+                && !is_in_left_out_code(files, left_out, file, operand)
+            {
+                kept.push((file, operand, path));
+            }
+        }
+    }
+    let reads_unknown_path = |file: FileId| {
+        let analysis = files.analysis(file);
+        !analysis.unknown_path_reads.is_empty() || !analysis.reading_functions.is_empty()
+    };
+    if kept.is_empty()
+        || !files
+            .compiled_files()
+            .iter()
+            .any(|&it| reads_unknown_path(it))
+    {
+        return;
+    }
+    let mut known: FxHashSet<Vec<u8>> = collect_paths_created(files).into_iter().collect();
+    for &file in files_that_name_paths {
+        let reads = list_file_reads(files, graph, folders_entered, file);
+        known.extend(reads.into_iter().map(|it| it.path));
+        let folder = parent_directory(files.module(file).file_name());
+        let passed = files.analysis(file).named_paths.iter();
+        let passed = passed.filter(|it| it.needed_on_disk.is_some() || it.is_passed_to_package);
+        known.extend(passed.map(|it| from_argument(folder, files.atoms.bytes(it.path))));
+    }
+    for (file, operand, path) in kept {
+        if !known.insert(path.clone()) {
+            continue;
+        }
+        let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
+        let name = compute_display_path(project_root, to_native(&path));
+        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &[&name]);
+        diagnostics.add(Some(view), warning);
     }
 }
 
@@ -1014,7 +1089,7 @@ fn find_folders_listed_in_part(
     let named = analysis
         .named_paths
         .iter()
-        .filter(|it| !it.is_needed_on_disk);
+        .filter(|it| it.needed_on_disk.is_none());
     let named = named.map(|it| {
         let path = from_argument(folder, files.atoms.bytes(it.path));
         (it.operand, it.callee, path)
@@ -1129,7 +1204,7 @@ fn find_searches_missing_manifests(
         let may_search = named.is_passed_to_package || named.callee.is_none_or(is_name_of_file);
         let is_next_step =
             named.callee.is_none() && is_assigned_to_variable(files, file, named.operand);
-        if named.is_needed_on_disk || !may_search || is_next_step {
+        if named.needed_on_disk.is_some() || !may_search || is_next_step {
             continue;
         }
         let path = from_argument(folder, files.atoms.bytes(named.path));
@@ -1224,21 +1299,22 @@ fn find_excluded_named_paths(
                 from.next().is_some_and(|it| it.starts_with(&first_below))
             })
         };
-        let is_read_below = !named.is_needed_on_disk
+        let is_read_below = named.needed_on_disk.is_none()
             && !named.is_passed_to_package
             && is_of_project
             && named
                 .callee
                 .is_some_and(|it| may_read_where_called(files, graph, file, it))
             && names_folder_alone();
-        let code = match (named.is_needed_on_disk, named.is_passed_to_package) {
-            (true, _) => Code::PathNeededOnDisk,
-            (false, true) if is_of_project => Code::NamedPathNotEmbedded,
+        let code = match (named.needed_on_disk, named.is_passed_to_package) {
+            (Some(_), _) => Code::PathNeededOnDisk,
+            (None, true) if is_of_project => Code::NamedPathNotEmbedded,
             _ if is_read_below => Code::NamedPathNotEmbedded,
             _ => continue,
         };
         let is_code = (files.by_path.get(path)).is_some_and(|found| !sources.is_data(found));
-        let is_around_module = is_at_or_below(module, path) && !named.becomes_working_folder;
+        let is_around_module =
+            is_at_or_below(module, path) && named.needed_on_disk != Some(DiskUse::WorkingFolder);
         if is_around_module || is_code || !seen.insert(path) {
             continue;
         }
@@ -1362,7 +1438,7 @@ impl BoundGraph {
 
 impl Build<'_> {
     fn runner_starts_entry_points(&self) -> bool {
-        self.options.load.runs_tests
+        self.options.load.runs_tests()
     }
 
     pub(crate) fn bind_modules(
@@ -1498,7 +1574,7 @@ impl Build<'_> {
         loaded: &LoadedBuild<'_, '_>,
         graph: &ModuleGraph,
     ) -> Vec<(FileId, Vec<u8>)> {
-        let has_no_bundle = self.options.load.runs_tests || self.options.aot.runs_in_place;
+        let has_no_bundle = self.options.load.runs_tests() || self.options.aot.runs_in_place;
         if has_no_bundle || !graph.errors().is_empty() {
             return Vec::new();
         }
@@ -1594,7 +1670,7 @@ impl Build<'_> {
         steps.end_with(|| format!("{project_name}: known helpers"));
         let run_of_library = crate::test_runs::RunContents::default();
         let plugin_answers_for_names_left_to_host = project == ProjectId::Application
-            && !self.options.load.runs_tests
+            && !self.options.load.runs_tests()
             && !self.options.load.externals.is_empty()
             && crate::load::contents::load_names::names_plugin(view.files());
         let files_are_named_out_of_sight =
@@ -1618,8 +1694,9 @@ impl Build<'_> {
                 || (project == ProjectId::Application
                     && (contents.run.loader_functions_answer_requires
                         || self.options.aot.admits_inspector)),
-            any_module_loads_again: self.options.load.runs_tests && contents.any_module_loads_again,
-            runs_tests: self.options.load.runs_tests,
+            any_module_loads_again: self.options.load.runs_tests()
+                && contents.any_module_loads_again,
+            runs_tests: self.options.load.runs_tests(),
             runner_starts_entry_points: project == ProjectId::Application
                 && self.runner_starts_entry_points(),
             written_entry_point_count,
@@ -1631,7 +1708,7 @@ impl Build<'_> {
                 && self.options.aot.runs_in_several_realms,
             files_are_named_out_of_sight: files_are_named_out_of_sight
                 && !self.stays_in_compiled_files,
-            helpers_of_tests_name_files: self.options.load.runs_tests
+            helpers_of_tests_name_files: self.options.load.runs_tests()
                 && !self.stays_in_compiled_files,
             run: match project {
                 ProjectId::Application => &contents.run,
@@ -1644,7 +1721,7 @@ impl Build<'_> {
             && crate::load::contents::load_names::mentions_plugin(view.files())
         {
             self.started_workers.names_plugin = true;
-            if self.options.load.runs_tests {
+            if self.options.load.runs_tests() {
                 graph.set_lists_names_of_statements();
             }
         }
@@ -1659,7 +1736,7 @@ impl Build<'_> {
         }
         steps.end_with(|| format!("{project_name}: bind modules"));
         self.diagnostics.add_module_failures(view, &graph);
-        let runs_tests = self.options.load.runs_tests;
+        let runs_tests = self.options.load.runs_tests();
         if runs_tests {
             known_helpers.leave_replaceable_variables(&graph);
         }
@@ -1676,7 +1753,7 @@ impl Build<'_> {
         steps.end_with(|| format!("{project_name}: failures of modules, errors of folding"));
         let left_out = match project {
             ProjectId::Application if graph.errors().is_empty() => {
-                let files_are_named_out_of_sight = !self.options.load.runs_tests
+                let files_are_named_out_of_sight = !self.options.load.runs_tests()
                     && !graph.importers_of_uncompiled_code().is_empty()
                     && (self.options.aot.runs_in_place || files_are_named_out_of_sight);
                 let entry_points = view.files().entry_points().iter().copied();
@@ -1735,15 +1812,15 @@ impl Build<'_> {
                     counts_executions: self.options.aot.counts_executions,
                     any_file_is_named_at_run_time: files_are_named_out_of_sight
                         || self.options.aot.admits_inspector
-                        || (!self.stays_in_compiled_files && self.options.load.runs_tests),
+                        || (!self.stays_in_compiled_files && self.options.load.runs_tests()),
                     files_are_named_out_of_sight,
                     admits_inspector: self.options.aot.admits_inspector,
                     isolates_code_from_disk: self.options.aot.isolates_code_from_disk,
                     mocks_any_module: contents.mocks_any_module || contents.stores_loader_functions,
-                    calls_pass_namespaces: self.options.load.runs_tests
+                    calls_pass_namespaces: self.options.load.runs_tests()
                         || self.options.aot.runs_in_place
                         || contents.mocks_any_module,
-                    makes_executable: !self.options.load.runs_tests
+                    makes_executable: !self.options.load.runs_tests()
                         && !self.options.aot.runs_in_place,
                     files_started_by_runner: &files_started_by_runner,
                     files_with_kept_imports: &files_with_kept_imports,
@@ -1799,7 +1876,7 @@ impl Build<'_> {
                     graph.set_functions_given_namespaces(functions.clone());
                 }
                 steps.end_with(|| format!("{project_name}: finish modules"));
-                if !self.options.load.runs_tests {
+                if !self.options.load.runs_tests() {
                     for &replaced in &reached.replaced_loader_hooks {
                         let ReplacedLoaderHook {
                             file,
@@ -1813,7 +1890,7 @@ impl Build<'_> {
                         self.diagnostics.add(Some(view), warning);
                     }
                 }
-                if !self.options.load.runs_tests && !self.options.aot.runs_in_place {
+                if !self.options.load.runs_tests() && !self.options.aot.runs_in_place {
                     for &(file, entry) in &reached.deletions_from_module_cache {
                         if key_names_no_file_of_program(view.files(), file, entry) {
                             continue;
@@ -1843,7 +1920,7 @@ impl Build<'_> {
                         known_helpers: None,
                         may_replace_evaluators: may_replace_evaluators(
                             view.files(),
-                            loaded.can_load_code_at_run_time,
+                            loaded.can_load_code_at_run_time(),
                         ),
                     };
                     for &(file, place) in &reached.places_that_hand_module_cache_on {
@@ -1897,7 +1974,7 @@ impl Build<'_> {
                         keep_paths_of_code_that_file_system_sees(view, &left_out, self.provider);
                     }
                     keep_where_parsers_refused_data(view, &left_out, self.provider);
-                    if !self.options.load.runs_tests {
+                    if !self.options.load.runs_tests() {
                         self.describe_guesses(view, &graph, &left_out, contents);
                         warn_about_unembedded_reads(
                             &mut self.diagnostics,

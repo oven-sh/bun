@@ -75,7 +75,7 @@ function removeFoldersOf(list: string, temporary: string): boolean {
     try {
       rmSync(join(temporary, name), { recursive: true, force: true });
     } catch {
-      // It belongs to another user, or a directory in it has lost its permissions.
+      // Another process is removing the same, or the folder cannot be read or belongs to another user.
       isNoneLeft = false;
     }
   }
@@ -92,7 +92,7 @@ function removeFoldersOfDeadProcesses(lists: string, namespace: string) {
       // The list is all that names the folders: it stays for the next process while one of them is left.
       if (removeFoldersOf(list, dirname(lists))) rmSync(list, { force: true });
     } catch {
-      // Another process is removing the same, or the list belongs to another user.
+      // Another process has removed the list, or it belongs to another user.
     }
   }
 }

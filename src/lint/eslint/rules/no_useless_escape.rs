@@ -42,21 +42,24 @@ enum Quoted {
     Template,
 }
 
+/// Where the backslash is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Place {
+    Quoted(Quoted),
+    Regex,
+    /// An operand of `&&` or `--` in a regular expression.
+    SetOperand,
+}
+
 /// `backslash` is the backslash's offset. `character` is the character it escapes.
-fn report<'a>(
-    backslash: u32,
-    character: &'a [u8],
-    is_directive: bool,
-    suggests_escaping_backslash: bool,
-    cx: &Cx<'a, NoUselessEscape>,
-) {
+fn report<'a>(backslash: u32, character: &'a [u8], place: Place, cx: &Cx<'a, NoUselessEscape>) {
     let range = Span::new(backslash, backslash + 1);
-    let remove = match is_directive {
-        true => REMOVE_ESCAPE_DO_NOT_KEEP_SEMANTICS,
-        false => REMOVE_ESCAPE,
+    let remove = match place {
+        Place::Quoted(Quoted::Directive) => REMOVE_ESCAPE_DO_NOT_KEEP_SEMANTICS,
+        Place::Quoted(Quoted::String | Quoted::Template) | Place::Regex | Place::SetOperand => REMOVE_ESCAPE,
     };
     // ESLint's suggestion is a fix in oxlint, which also includes the character in the reported span.
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         // Escaped the way Rust escapes a `char`.
         let shown_character: &[u8] = if character == b"'" { b"\\'" } else { character };
         // The fix covers the character too, so with two adjacent escapes one pass only applies the first fix.
@@ -66,15 +69,17 @@ fn report<'a>(
     }
     let report = cx.report(range, UNNECESSARY_ESCAPE).data("character", character).hint_with(|| {
         let character = bstr::BStr::new(character);
-        Some(match suggests_escaping_backslash {
-            true => format!(
+        Some(match place {
+            Place::Quoted(_) | Place::Regex => format!(
                 "\"\\{character}\" is the same as \"{character}\". Remove the backslash, or write \\\\ for a real one."
             ),
-            false => format!("\"\\{character}\" is the same as \"{character}\" here. Remove the backslash."),
+            Place::SetOperand => {
+                format!("\"\\{character}\" is the same as \"{character}\" here. Remove the backslash.")
+            }
         })
     });
     let report = report.suggest(remove, |fixer| fixer.remove(range));
-    if suggests_escaping_backslash {
+    if place != Place::SetOperand {
         report.suggest(ESCAPE_BACKSLASH, |fixer| fixer.insert_before(range, "\\"));
     }
 }
@@ -112,8 +117,8 @@ fn validate_string(span: Span, quoted: Quoted, cx: &Cx<'_, NoUselessEscape>) {
             b'"' | b'\'' => quoted != Quoted::Template && raw.first() == Some(&escaped),
             _ => matches!(character, b"\xE2\x80\xA8" | b"\xE2\x80\xA9"),
         };
-        if !is_valid && !(cx.language().is_oxlint && oxlint_skips(raw, index, quoted)) {
-            report(span.start + index as u32, character, quoted == Quoted::Directive, true, cx);
+        if !is_valid && !(cx.language().is_oxlint() && oxlint_skips(raw, index, quoted)) {
+            report(span.start + index as u32, character, Place::Quoted(quoted), cx);
         }
     }
 }
@@ -210,7 +215,7 @@ impl NoUselessEscape {
             return;
         };
         for character in ast.root().descendants() {
-            let Some((escaped, is_in_set_operation)) = self.useless_escape(character, mode.unicode_sets) else {
+            let Some((escaped, place)) = self.useless_escape(character, mode.unicode_sets) else {
                 continue;
             };
             let start = character.start() as usize;
@@ -220,16 +225,14 @@ impl NoUselessEscape {
             report(
                 e.span().start + 1 + character.start(),
                 if is_whole { text } else { "\u{FFFD}".as_bytes() },
-                false,
-                !is_in_set_operation,
+                place,
                 cx,
             );
         }
     }
 
-    /// If `node` is a character with an unnecessary `\`, returns the character's length, and true if it's an operand of
-    /// `&&` or `--`.
-    fn useless_escape(&self, node: regex::Node<'_>, unicode_sets: bool) -> Option<(usize, bool)> {
+    /// If `node` is a character with an unnecessary `\`, returns the character's length, and where it is.
+    fn useless_escape(&self, node: regex::Node<'_>, unicode_sets: bool) -> Option<(usize, Place)> {
         let value = node.character()?;
         let escaped = node.raw().strip_prefix(b"\\")?;
         let escapes_itself = match char::from_u32(value) {
@@ -254,7 +257,7 @@ impl NoUselessEscape {
             return None;
         }
         let Some(class) = class else {
-            return Some((escaped.len(), false));
+            return Some((escaped.len(), Place::Regex));
         };
         let is_first = class.start() + 1 == node.start();
         if byte == b'^' && is_first {
@@ -262,7 +265,7 @@ impl NoUselessEscape {
         }
         if !unicode_sets {
             let is_last = node.end() + 1 == class.end();
-            return (byte != b'-' || is_first || is_last).then_some((escaped.len(), false));
+            return (byte != b'-' || is_first || is_last).then_some((escaped.len(), Place::Regex));
         }
         if strings::contains_char(REGEX_CLASS_SET_RESERVED_DOUBLE_PUNCTUATOR, byte) {
             let pattern = node.ast().source();
@@ -285,7 +288,7 @@ impl NoUselessEscape {
         let is_in_set_operation = node.parent().is_some_and(|it| {
             matches!(it.ty(), NodeType::ClassIntersection | NodeType::ClassSubtraction)
         });
-        Some((escaped.len(), is_in_set_operation))
+        Some((escaped.len(), if is_in_set_operation { Place::SetOperand } else { Place::Regex }))
     }
 }
 
@@ -323,9 +326,9 @@ impl Rule for NoUselessEscape {
             return on;
         }
         // oxlint skips template literal types with substitutions.
-        let on = match file.language().is_oxlint {
-            true => on.types(&[TypeTag::StringLit]),
-            false => on.types(&[TypeTag::StringLit, TypeTag::Template]),
+        let on = match file.language().tool() {
+            Tool::Oxlint => on.types(&[TypeTag::StringLit]),
+            Tool::Eslint => on.types(&[TypeTag::StringLit, TypeTag::Template]),
         };
         on.props().members().pats(&[PatTag::Object])
     }

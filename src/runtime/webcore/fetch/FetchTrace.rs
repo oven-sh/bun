@@ -1,5 +1,6 @@
 //! Publishes a `fetch()` to the `undici:*` channels of `node:diagnostics_channel`. See `internal/undici_channels.ts`.
 
+use core::cell::{Cell, OnceCell};
 use core::net::SocketAddr;
 use std::borrow::Cow;
 
@@ -12,10 +13,10 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 
-/// Keep in sync with DiagnosticsHook.h
+/// Keep in sync with internal/undici_channels.ts
 #[repr(i32)]
 #[derive(Clone, Copy)]
-enum RequestEvent {
+pub(crate) enum RequestEvent {
     WantedChunks,
     Create,
     Connecting,
@@ -36,8 +37,11 @@ pub(crate) struct FetchTrace {
     stores: Weak<()>,
     /// `stores`, or a `WeakMap` whose keys keep them alive.
     root_of_stores: JsCell<StrongOptional>,
-    error: StrongOptional,
-    has_failed: bool,
+    failure: OnceCell<TracedFailure>,
+}
+
+struct TracedFailure {
+    error: Cell<StrongOptional>,
     is_abort: bool,
 }
 
@@ -50,12 +54,7 @@ pub(crate) fn hook(global: &JSGlobalObject) -> Option<JSValue> {
 
 impl FetchTrace {
     /// Runs no subscriber.
-    pub(crate) fn new<T>(
-        global: &JSGlobalObject,
-        hook: JSValue,
-        on_event: fn(*mut T),
-        context: *mut T,
-    ) -> JsResult<Box<Self>> {
+    pub(crate) fn new(global: &JSGlobalObject, hook: JSValue) -> JsResult<Box<Self>> {
         let publish = hook.call_for_running_script(global, JSValue::UNDEFINED, &[])?;
         let wanted = publish
             .call_for_running_script(
@@ -65,13 +64,11 @@ impl FetchTrace {
             )?
             .to_int32();
         Ok(Box::new(Self {
-            events: RequestTrace::new(on_event, context, wanted & 1 != 0, wanted & 2 != 0),
+            events: RequestTrace::new(wanted & 1 != 0, wanted & 2 != 0),
             publish: Strong::create(publish, global),
             stores: Weak::default(),
             root_of_stores: JsCell::new(StrongOptional::empty()),
-            error: StrongOptional::empty(),
-            has_failed: false,
-            is_abort: false,
+            failure: OnceCell::new(),
         }))
     }
 
@@ -106,24 +103,20 @@ impl FetchTrace {
     }
 
     /// The first one counts.
-    pub(crate) fn remember_error(
-        &mut self,
-        global: &JSGlobalObject,
-        error: JSValue,
-        is_abort: bool,
-    ) {
-        if !core::mem::replace(&mut self.has_failed, true) {
-            self.error.set(global, error);
-            self.is_abort = is_abort;
-        }
+    pub(crate) fn remember_error(&self, global: &JSGlobalObject, error: JSValue, is_abort: bool) {
+        self.failure.get_or_init(|| TracedFailure {
+            error: Cell::new(StrongOptional::create(error, global)),
+            is_abort,
+        });
     }
 
     pub(crate) fn has_failed(&self) -> bool {
-        self.has_failed
+        self.failure.get().is_some()
     }
 
-    pub(crate) fn take_error(&mut self) -> Option<(JSValue, bool)> {
-        Some((self.error.try_swap()?, self.is_abort))
+    pub(crate) fn take_error(&self) -> Option<(JSValue, bool)> {
+        let failure = self.failure.get()?;
+        Some((failure.error.take().get()?, failure.is_abort))
     }
 }
 

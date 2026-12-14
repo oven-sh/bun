@@ -1,10 +1,12 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, with_exposed_provenance_mut as at};
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
 
+use super::patience::{self, Patience};
 use super::{ProcessInfo, Purged};
 use crate::options::Opt;
+use crate::stats;
 use crate::thread::Thread;
 
 type Handle = isize;
@@ -32,6 +34,17 @@ struct MemoryCounters {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct MemoryStatus {
+    length: u32,
+    load: u32,
+    physical: [u64; 2],
+    commit_limit: u64,
+    commit_left: u64,
+    address_space: [u64; 3],
+}
+
+#[repr(C)]
 struct OnePrivilege {
     count: u32,
     id: [u32; 2],
@@ -43,10 +56,10 @@ unsafe extern "system" {
     fn VirtualAlloc(start: *mut c_void, size: usize, kind: u32, protection: u32) -> *mut c_void;
     fn VirtualFree(start: *mut c_void, size: usize, kind: u32) -> i32;
     safe fn VirtualUnlock(start: *mut c_void, size: usize) -> i32;
+    safe fn GlobalMemoryStatusEx(status: &mut MemoryStatus) -> i32;
     safe fn GetCurrentThreadId() -> u32;
     safe fn GetLastError() -> u32;
     safe fn SetLastError(error: u32);
-    safe fn Sleep(milliseconds: u32);
     safe fn QueryPerformanceCounter(count: &mut u64) -> i32;
     safe fn QueryPerformanceFrequency(per_second: &mut u64) -> i32;
     safe fn CreateThread(
@@ -88,6 +101,7 @@ unsafe extern "system" {
         system: &mut u64,
         user: &mut u64,
     ) -> i32;
+    fn K32QueryWorkingSetEx(process: Handle, page: &mut [usize; 2], size: u32) -> i32;
     fn K32GetProcessMemoryInfo(process: Handle, counters: &mut MemoryCounters, size: u32) -> i32;
 }
 
@@ -192,30 +206,48 @@ pub(crate) fn has_overcommit() -> bool {
     false
 }
 
-/// `kind` must not discard anything.
+/// In milliseconds.
+fn longest_wait(size: usize) -> u64 {
+    match size <= 4 << 30 {
+        true => Opt::RetryOnOom.amount().min(2000) as u64,
+        false => 0,
+    }
+}
+
+/// Repeats `attempt`, which just failed to allocate `size` bytes that the caller cannot do without. It must hold no lock.
+pub(crate) fn outlast_refusal<T>(size: usize, attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    static WITHOUT_RECORD: AtomicU64 = AtomicU64::new(0);
+    let waits_from = Thread::current().map_or(&WITHOUT_RECORD, |it| &it.waits_from);
+    patience::outlast(longest_wait(size), waits_from, attempt)
+}
+
 fn allocate(start: usize, size: usize, kind: u32) -> Option<usize> {
+    allocate_or_wait(start, size, kind, true)
+}
+
+/// `kind` must not discard anything.
+fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Option<usize> {
+    static PATIENCE: Patience = Patience::new();
     /// ERROR_NOT_ENOUGH_MEMORY, ERROR_COMMITMENT_MINIMUM, ERROR_PAGEFILE_QUOTA and ERROR_COMMITMENT_LIMIT.
     const fn is_out_of_memory(error: u32) -> bool {
         matches!(error, 8 | 635 | 1454 | 1455)
     }
     let _error = keep_last_error();
-    // Windows refuses to commit while it grows the page file: https://github.com/microsoft/mimalloc/issues/894
-    let mut patience = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
-        MEM_COMMIT if size <= 4 << 30 => Opt::RetryOnOom.amount().min(2000) as u32,
+    let milliseconds = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
+        MEM_COMMIT if may_wait => longest_wait(size),
         _ => 0,
     };
-    loop {
-        // SAFETY: reserving and committing change no memory that is in use.
-        let result = unsafe { VirtualAlloc(at(start), size, kind, PAGE_READWRITE) };
-        if !result.is_null() {
-            return Some(result.expose_provenance());
-        }
-        if patience == 0 || !is_out_of_memory(GetLastError()) {
-            return None;
-        }
-        Sleep(patience.min(50));
-        patience = patience.saturating_sub(50);
-    }
+    let more = if kind & MEM_COMMIT == 0 { 0 } else { size };
+    PATIENCE.retry(
+        stats::COMMITTED.current().saturating_add(more),
+        milliseconds,
+        || {
+            // SAFETY: reserving and committing change no memory that is in use.
+            let result = unsafe { VirtualAlloc(at(start), size, kind, PAGE_READWRITE) };
+            let address = (!result.is_null()).then(|| result.expose_provenance());
+            (address.is_some() || !is_out_of_memory(GetLastError())).then_some(address)
+        },
+    )?
 }
 
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
@@ -270,8 +302,8 @@ pub(crate) unsafe fn release(start: usize, _size: usize) {
     unsafe { VirtualFree(at(start), 0, MEM_RELEASE) };
 }
 
-pub(crate) unsafe fn commit(start: usize, size: usize) -> bool {
-    allocate(start, size, MEM_COMMIT).is_some()
+pub(crate) unsafe fn commit(start: usize, size: usize, may_wait: bool) -> bool {
+    allocate_or_wait(start, size, MEM_COMMIT, may_wait).is_some()
 }
 
 pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
@@ -280,11 +312,35 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
     unsafe { VirtualFree(at(start), size, MEM_DECOMMIT) != 0 }
 }
 
-pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {}
-
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 
 pub(crate) fn populate(_start: usize, _size: usize) {}
+
+/// A bit for each of `count` units whose first page is resident. Only a hint.
+pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+    let _error = keep_last_error();
+    let is_resident = |index: &usize| {
+        let mut page = [start + index * unit, 0];
+        let size = size_of_val(&page) as u32;
+        // SAFETY: that is the size of `page`.
+        unsafe { K32QueryWorkingSetEx(CURRENT_PROCESS, &mut page, size) == 0 || page[1] & 1 != 0 }
+    };
+    (0..count).filter(is_resident).map(|index| 1 << index).sum()
+}
+
+pub(crate) unsafe fn absent_tail(_start: usize, _count: usize, _unit: usize) -> usize {
+    0
+}
+
+/// Without a larger page file. Where that cannot grow, a commit blocks for a second or two before it is refused.
+pub(crate) fn may_have_room_to_commit(size: usize) -> bool {
+    let _error = keep_last_error();
+    let mut status = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        ..MemoryStatus::default()
+    };
+    GlobalMemoryStatusEx(&mut status) == 0 || status.commit_left >= size as u64
+}
 
 /// The range stays accessible.
 pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {

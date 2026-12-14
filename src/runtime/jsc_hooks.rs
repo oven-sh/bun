@@ -19,21 +19,24 @@ use core::ptr;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
+use bun_jsc::debugger::Debugger;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
-use bun_jsc::resolved_source::Bytecode;
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
     AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
-    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
+    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine, VmThread,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
     ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSModuleLoader, JSValue, JsCell,
-    JsResult, ResolvedSource, StringJsc as _,
+    JsResult, ResolvedSource, StringJsc as _, VmHandle,
 };
 
 use bun_ast::ImportKind;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
+use bun_bundler::Transpiler;
 use bun_bundler::options::{self, ModuleType};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
@@ -155,7 +158,7 @@ pub(crate) fn timer_all_of(vm: &VirtualMachine) -> &timer::All {
 
 /// [`timer_all`] for hooks that also run without a `RuntimeState`.
 #[inline]
-fn try_timer_all() -> Option<&'static timer::All> {
+pub(crate) fn try_timer_all() -> Option<&'static timer::All> {
     try_runtime_state().map(|state| &state.timer)
 }
 
@@ -205,22 +208,6 @@ pub(crate) fn take_lint_vm() -> Option<Box<crate::cli::lint_js::LintVm>> {
     unsafe { (*state).lint.take() }
 }
 
-/// Recover the [`RuntimeState`] owned by a specific `vm` (not the calling
-/// thread's). `WTFTimer` may be entered off the VM's JS thread (the locked
-/// `All.wtf_timers` heap exists for exactly that), so it goes through `vm.runtime_state`
-/// rather than the thread-local cache.
-///
-/// # Safety
-/// `vm` must point at a live `VirtualMachine` whose `runtime_state` was set by
-/// `init_runtime_state`.
-#[inline]
-pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut RuntimeState {
-    // One field is read: this may run off the VM's JS thread.
-    // SAFETY: per fn contract — `vm` is live and `runtime_state` was set by
-    // `init_runtime_state` to a `*mut RuntimeState`.
-    unsafe { (*vm).runtime_state.get().cast::<RuntimeState>() }
-}
-
 /// `RareData.defaultClientSslCtx()` — lazy
 /// default-trust-store client `SSL_CTX*`, shared by every `tls: true` outbound
 /// connection that didn't supply explicit options.
@@ -229,7 +216,7 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// (`RareData.default_client_ssl_ctx`) is in `bun_jsc` but population requires
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
-pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
+pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -240,7 +227,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
         // weak cache so a `tls.connect()` with default options later resolves
         // to the same CTX rather than building a second one with the same
         // digest. The +1 ref returned here is held, so the entry never tombstones.
-        let config = vm.tls_config(Default::default(), false);
+        let config = vm.tls_config(Default::default(), TlsRole::Client);
         let opts = config.as_usockets();
         match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
             Some(ctx) => slot.set(Some(ctx)),
@@ -250,14 +237,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
             )),
         }
     }
-    slot.get().as_ref().unwrap().as_ptr().cast()
-}
-
-/// The `RuntimeHooks` slot, which the WebSocket client alone calls.
-#[inline(never)]
-fn default_client_ssl_ctx_for_websocket(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
-    bun_removable_features::removable_definition!(WebSocket, default_client_ssl_ctx_for_websocket);
-    default_client_ssl_ctx(vm)
+    slot.get().clone().unwrap()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot
@@ -281,7 +261,27 @@ fn ssl_ctx_cache_get_or_create(
 
 /// Timer state + body hive-allocator + debugger configuration — everything
 /// VM init does that names a `bun_runtime` type.
-fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeState {
+fn init_runtime_state(
+    handle: VmHandle,
+    transpiler: &mut Transpiler<'static>,
+    opts: &InitOptions,
+) -> (OpaqueRuntimeState, Option<&'static Debugger>) {
+    // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
+    let reads_tsconfig = opts.graph.is_none_or(|graph| {
+        graph
+            .compiled_program
+            .as_ref()
+            .is_some_and(|program| program.allows_code_from_disk)
+    });
+    if reads_tsconfig {
+        transpiler.configure_from_tsconfig();
+    }
+
+    let debugger = match opts.thread {
+        VmThread::Worker { .. } => None,
+        VmThread::Main | VmThread::Auxiliary => configure_debugger(transpiler, &opts.debugger),
+    };
+
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
         timer: timer::All::init(),
         sql_rare: Default::default(),
@@ -318,55 +318,28 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         browsers: Default::default(),
         spare_codec_memory: JsCell::default(),
         lint: core::cell::OnceCell::new(),
-        uv_loop: crate::napi::uv::UvLoop::new(vm.handle()),
+        uv_loop: crate::napi::uv::UvLoop::new(handle),
     }));
     RUNTIME_STATE.set(state);
-
-    vm.transpiler.with_mut(|t| {
-        // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
-        let reads_tsconfig = opts.graph.is_none_or(|graph| {
-            graph
-                .compiled_program
-                .as_ref()
-                .is_some_and(|program| program.allows_code_from_disk)
-        });
-        if reads_tsconfig {
-            t.configure_from_tsconfig();
-        }
-    });
-
-    // Note: the main-thread `ParentDeathWatchdog.installOnEventLoop` call
-    // does NOT live in this hook — `init_runtime_state` fires BEFORE
-    // `ensure_waker()` sets `vm.event_loop_handle`, so on macOS the kqueue
-    // registration would `.expect("uws event_loop_handle is null")`-panic.
-    // The call is inlined in `VirtualMachine::init` itself, immediately after
-    // the `internal_loop_data.jsc_vm` write; `bun_jsc` already depends on
-    // `bun_io` so no layering
-    // break.
-
-    // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_ptr` to keep `vm.debugger == None` for
-    // workers.
-    if opts.worker_ptr.is_null() {
-        configure_debugger(vm, &opts.debugger);
-    }
-
-    state.cast()
+    (state.cast(), debugger)
 }
 
 /// Translate the CLI flag /
-/// `BUN_INSPECT*` env vars into `vm.debugger = Some(Debugger { .. })` so
+/// `BUN_INSPECT*` env vars into the initial value of `vm.debugger` so
 /// `ensure_debugger` (below) actually starts the inspector.
-fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context::Debugger) {
+fn configure_debugger(
+    transpiler: &mut Transpiler<'static>,
+    cli_flag: &bun_options_types::context::Debugger,
+) -> Option<&'static Debugger> {
     use bun_core::env_var;
-    use bun_jsc::debugger::{Debugger, Mode, Wait};
+    use bun_jsc::debugger::{Mode, Wait};
     use bun_options_types::context::Debugger as CliDebugger;
 
     if env_var::HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET
         .get()
         .is_some()
     {
-        return;
+        return None;
     }
 
     let unix: &'static [u8] = env_var::BUN_INSPECT.get().unwrap_or(b"");
@@ -421,9 +394,8 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
                 ..Default::default()
             })
         }
-    };
+    }?;
 
-    let Some(debugger) = debugger else { return };
     let flag = match cli_flag {
         CliDebugger::Enable(enable) if enable.set_breakpoint_on_first_line => Some("--inspect-brk"),
         CliDebugger::Enable(enable) if enable.wait_for_connection => Some("--inspect-wait"),
@@ -435,7 +407,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         if let Some(flag) = flag {
             crate::cli::startup_options::exit_for_unadmitted_debugger(flag);
         }
-        return;
+        return None;
     }
     let asked_by = flag.unwrap_or("BUN_INSPECT");
     if bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
@@ -445,7 +417,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
                 asked_by
             );
         }
-        return;
+        return None;
     }
     // The debugger evaluates what its client sends, whatever the engine's eval setting.
     if bun_core::code_generation_from_strings() == bun_core::CodeGenerationFromStrings::Strict {
@@ -455,14 +427,14 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         // extension does by default), so it does not say that anybody asked to debug this one.
         if debugger.mode == Mode::Connect {
             if is_trimmed {
-                return;
+                return None;
             }
             bun_core::warn!(
                 "BUN_INSPECT_CONNECT_TO is ignored with {}: the inspector evaluates code from strings",
                 STRICT
             );
             bun_core::Output::flush();
-            return;
+            return None;
         }
         if is_trimmed {
             bun_core::Output::err_generic(
@@ -479,21 +451,18 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         );
         bun_core::Global::exit(1);
     }
-    let mode = debugger.mode;
-    vm.debugger.set(Some(Box::leak(Box::new(debugger))));
 
     // The inspector is always enabled at this point, so disable the cache
     // unconditionally.
     bun_jsc::runtime_transpiler_cache::IS_DISABLED
         .store(true, core::sync::atomic::Ordering::Relaxed);
-    if mode != Mode::Connect {
-        vm.transpiler.with_mut(|t| {
-            t.options.minify_identifiers = false;
-            t.options.minify_syntax = false;
-            t.options.minify_whitespace = false;
-            t.options.debugger = true;
-        });
+    if debugger.mode != Mode::Connect {
+        transpiler.options.minify_identifiers = false;
+        transpiler.options.minify_syntax = false;
+        transpiler.options.minify_whitespace = false;
+        transpiler.options.debugger = true;
     }
+    Some(Box::leak(Box::new(debugger)))
 }
 
 /// Reclaim the per-VM [`RuntimeState`] boxed in [`init_runtime_state`]. Called
@@ -503,17 +472,15 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
 ///
 /// # Safety
 /// `state` must be the exact pointer returned by [`init_runtime_state`] for
-/// this thread (or null), and must not be used again after this call.
+/// this thread, and must not be used again after this call.
 unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     RUNTIME_STATE.set(ptr::null_mut());
-    if !state.is_null() {
-        // SAFETY: per fn contract — `state` is the unique `heap::alloc` result
-        // from `init_runtime_state`; the TLS was just cleared so no other live
-        // alias exists on this thread.
-        let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
-        debug_assert!(state.cron_jobs.get().is_empty());
-        drop(state);
-    }
+    // SAFETY: per fn contract — `state` is the unique `heap::alloc` result
+    // from `init_runtime_state`; the TLS was just cleared so no other live
+    // alias exists on this thread.
+    let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
+    debug_assert!(state.cron_jobs.get().is_empty());
+    drop(state);
     // Free the thread-local AST stores allocated by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
     // thread strands a `Box<Store>` plus its lazily-allocated block chain when
@@ -747,12 +714,12 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // `()`, so log via `Output::err` (same shape as the `Transpiler::init`
     // error path above) and return without blocking.
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    if let Err(e) = bun_jsc::debugger::Debugger::create(vm, unsafe { &*vm.global.get() }) {
+    if let Err(e) = Debugger::create(vm, unsafe { &*vm.global.get() }) {
         bun_core::Output::err("Debugger", "{}", format_args!("create failed: {e:?}"));
         return;
     }
     if block_until_connected {
-        bun_jsc::debugger::Debugger::wait_for_debugger_if_necessary(vm);
+        Debugger::wait_for_debugger_if_necessary(vm);
     }
 }
 
@@ -764,7 +731,7 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 fn auto_tick(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
+    let loop_ = el.uws_loop();
 
     // ── tick_immediate_tasks ────────────────────────────────────────────
     // After this call `immediate_tasks` reflects next-tick immediates, so
@@ -873,7 +840,7 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 fn auto_tick_active(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
+    let loop_ = el.uws_loop();
 
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
@@ -1023,7 +990,7 @@ fn has_blob_url(blob_id: &[u8]) -> bool {
 
 fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>> {
     let registry = crate::webcore::object_url_registry::ObjectURLRegistry::singleton();
-    let blob = registry.resolve_and_dupe(blob_id, vm.global())?;
+    let blob = registry.resolve_and_dupe(blob_id)?;
     let loader = blob.get_loader(vm).filter(|_| !blob.needs_to_read_file());
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
@@ -1065,11 +1032,8 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
     // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
-    // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
-    unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
-            .take_if(|holder| holder.is_ready());
-    }
+    crate::node::node_cluster_binding::CHILD_SINGLETON
+        .with_mut(|singleton| singleton.take_if(|holder| holder.is_ready()));
 }
 
 mod without_on_load_plugins {
@@ -1116,7 +1080,6 @@ mod without_on_load_plugins {
     fn get_loader_and_virtual_source<'a>(
         specifier_str: &'a [u8],
         jsc_vm: &'a VirtualMachine,
-        global_object: &JSGlobalObject,
         virtual_source_to_use: &'a mut Option<bun_ast::Source<'a>>,
         source_blob: &'a mut Option<Blob>,
     ) -> bun_jsc::CrateResult<LoaderResult<'a>> {
@@ -1144,8 +1107,8 @@ mod without_on_load_plugins {
 
         let is_blob = is_blob_url(specifier);
         if is_blob {
-            if let Some(blob) = ObjectURLRegistry::singleton()
-                .resolve_and_dupe(&specifier[b"blob:".len()..], global_object)
+            if let Some(blob) =
+                ObjectURLRegistry::singleton().resolve_and_dupe(&specifier[b"blob:".len()..])
             {
                 let blob: &'a Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
@@ -1224,7 +1187,6 @@ mod without_on_load_plugins {
         let lr = get_loader_and_virtual_source(
             specifier_clone.slice(),
             jsc_vm,
-            global_object,
             &mut virtual_source_to_use,
             &mut source_blob,
         )?;
@@ -1275,7 +1237,6 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_min_delay_ms,
     abort_signal_timeout_clock,
     timers_left,
-    default_client_ssl_ctx: default_client_ssl_ctx_for_websocket,
     ssl_ctx_cache_get_or_create,
     has_blob_url,
     name_text_of_blob_url,
@@ -1301,7 +1262,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 /// Scan a Worker's `execArgv` for the flags that mean something there. Like the
 /// CLI parser, the scan stops at the first positional.
 fn parse_worker_exec_argv_flags(
-    exec_argv: &[Option<&bun_core::WTFStringImplStruct>],
+    exec_argv: &[bun_core::SharedString],
 ) -> Option<WorkerExecArgvFlags> {
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
@@ -1309,12 +1270,12 @@ fn parse_worker_exec_argv_flags(
         invalid: None,
     };
     if crate::cli::startup_options::may_refuse_options() {
-        let words = exec_argv.iter().flatten().map(|arg| arg.to_owned_slice_z());
+        let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
         let words: Vec<_> = words.collect();
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         crate::cli::startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv.iter().flatten() {
+    for arg in exec_argv {
         let owned = arg.to_owned_slice_z();
         let bytes = owned.as_bytes();
         if bytes.first() != Some(&b'-') {
@@ -1533,6 +1494,7 @@ fn console_on_before_print() {
 }
 
 use bun_io::AsFmt;
+use bun_uws::TlsRole;
 
 /// `ConsoleObject.Formatter.printAs(.Private, …)` runtime-type chain — see
 /// [`RuntimeHooks::console_print_runtime_object`]. Returns `true` when `value`
@@ -1613,7 +1575,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast(&value).is_some() {
+    if value.is::<bun_jsc::webcore::Headers>() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1636,6 +1598,24 @@ fn console_print_runtime_object_inner<const C: bool>(
             return Ok(true);
         }
         // Spec falls through (no `return`) when `toJSON` is absent.
+    }
+    if value.is::<crate::webcore::DOMFormData>() {
+        use bun_jsc::console_object::formatter::{TagPayload, TagResult};
+        let (tag, printed, cell) = match value.get(global, "toJSON")? {
+            Some(to_json) => {
+                let json = to_json.call(global, value, &[])?;
+                (TagPayload::Object, json, bun_jsc::JSType::Object)
+            }
+            None => (
+                TagPayload::Undefined,
+                JSValue::UNDEFINED,
+                bun_jsc::JSType::Cell,
+            ),
+        };
+        let prev_quote_keys = core::mem::replace(&mut formatter.quote_keys, true);
+        let result = formatter.format::<C>(TagResult { tag, cell }, writer_, printed, global);
+        formatter.quote_keys = prev_quote_keys;
+        return result.map(|()| true);
     }
     if let Some((id, repeats)) = timeout_id_and_repeats(value) {
         formatter.add_for_new_line("Timeout(# ) ".len() + bun_core::fmt::digit_count(id));
@@ -1753,7 +1733,11 @@ fn note_compile_cache_parse_failure(
     if bun_jsc::node_compile_cache::is_enabled() && loader.is_java_script_like() && path.is_file() {
         bun_jsc::node_compile_cache::note_parse_failure(
             path.text,
-            !matches!(module_type, ModuleType::Esm),
+            if matches!(module_type, ModuleType::Esm) {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
         );
     }
 }
@@ -2051,8 +2035,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
-                    inject_jest_globals: options.rewrite_jest_for_tests,
-                    is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
+                    test_role: if !options.rewrite_jest_for_tests {
+                        TestRunRole::None
+                    } else if is_main || is_preload {
+                        TestRunRole::EntryPoint
+                    } else {
+                        TestRunRole::Import
+                    },
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
@@ -2325,7 +2314,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     } else {
                         None
                     };
-                    let is_commonjs_module = entry.metadata.module_type == CacheModuleType::Cjs;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
                     // output would hash differently than the print path — skip.
@@ -2336,7 +2329,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     {
                         bun_jsc::node_compile_cache::fetch(
                             source.path.text,
-                            is_commonjs_module,
+                            system,
                             entry.output_code.byte_slice(),
                         )
                     } else {
@@ -2347,7 +2340,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // CJS but lives inside a `"type":"module"` package, emit
                     // `package_json_type_module` so the C++ loader applies the
                     // correct evaluation context on cache hits.
-                    let tag = if is_commonjs_module && source.path.is_file() {
+                    let tag = if system == ModuleSystem::CommonJs && source.path.is_file() {
                         let dir_info = jsc_vm.log.redirect_to(args.log, || {
                             // SAFETY: JS thread;
                             // `read_dir_info` is re-entrant on the JS
@@ -2374,7 +2367,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     return Ok(ResolvedSource {
                         source_code,
                         source_url: input_specifier.create_if_different(path.text),
-                        is_commonjs_module,
+                        is_commonjs_module: system == ModuleSystem::CommonJs,
                         module_info,
                         tag,
                         bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
@@ -2393,17 +2386,17 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 )?;
 
                 let printed_ast = bun_jsc::resolved_source::PrintedAst::new(&parse_result.ast);
-                let is_commonjs_module = printed_ast.is_commonjs_module;
+                let system = printed_ast.system;
                 // Collect the ESM record while printing, for the isolation
                 // source-provider cache (same shape as `RuntimeTranspilerStore`).
                 let mut module_info: Option<
                     Box<bun_bundler::analyze_transpiled_module::ModuleInfo>,
                 > = if jsc_vm.use_isolation_source_provider_cache()
-                    && !is_commonjs_module
+                    && system == ModuleSystem::Esm
                     && loader.is_java_script_like()
                 {
                     Some(bun_bundler::analyze_transpiled_module::ModuleInfo::create(
-                        loader.is_type_script(),
+                        loader,
                     ))
                 } else {
                     None
@@ -2457,7 +2450,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         && path.is_file()
                         && loader.is_java_script_like()
                     {
-                        bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                        bun_jsc::node_compile_cache::fetch(path.text, system, written)
                     } else {
                         None
                     };
@@ -2513,7 +2506,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && path.is_file()
                     && loader.is_java_script_like()
                 {
-                    bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                    bun_jsc::node_compile_cache::fetch(path.text, system, written)
                 } else {
                     None
                 };
@@ -2775,7 +2768,7 @@ fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
 struct CssModuleHost<'a>(&'a VirtualMachine);
 
 impl bun_bundler::css_module_graph::Host for CssModuleHost<'_> {
-    fn transpiler(&mut self) -> &mut bun_bundler::Transpiler<'static> {
+    fn transpiler(&mut self) -> &mut Transpiler<'static> {
         // SAFETY: loading a CSS module runs no script, and `&mut self` bounds the borrow.
         unsafe { self.0.transpiler.get_mut() }
     }
@@ -3271,7 +3264,7 @@ fn get_loader_and_virtual_source<'a>(
     let is_blob = crate::webcore::object_url_registry::is_blob_url(specifier);
     if is_blob {
         match crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
-            .resolve_and_dupe(&specifier[b"blob:".len()..], jsc_vm.global())
+            .resolve_and_dupe(&specifier[b"blob:".len()..])
         {
             Some(blob) => {
                 // The caller's slot keeps the blob alive for `'a`.
@@ -3831,6 +3824,8 @@ fn transpile_file<const DATA_ONLY: bool>(
 
             let aot_package_config = (jsc_vm.transpiler)
                 .with_mut(|t| t.find_aot_package_config(lr.path.text, concurrent_loader));
+            let extra_cjs_extensions =
+                (jsc_vm.transpiler.get().resolver.opts.extra_cjs_extensions).clone();
             return jsc_vm.transpiler_store.transpile(
                 jsc_vm,
                 global,
@@ -3840,6 +3835,7 @@ fn transpile_file<const DATA_ONLY: bool>(
                 concurrent_loader,
                 lr.package_json,
                 aot_package_config,
+                extra_cjs_extensions,
                 module_loader,
             );
         }
@@ -4174,7 +4170,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents.as_bytes();
+    let file_contents: &[u8] = file.contents();
 
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
@@ -4271,11 +4267,11 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents.as_bytes());
+    let mut hash = bun_wyhash::hash(addon.contents());
     for (path, contents) in &files {
         hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
     }
-    files.push((addon.name, addon.contents.as_bytes()));
+    files.push((addon.name, addon.contents()));
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");

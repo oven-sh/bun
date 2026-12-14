@@ -61,6 +61,12 @@ enum PlaceOfKeys {
     Object(ExprId),
 }
 
+#[derive(Copy, Clone)]
+enum FunctionOrClass {
+    Function(FnId),
+    Class(ClassId),
+}
+
 #[derive(Default)]
 struct WalkOverKeys {
     pending: SmallVec<[PlaceOfKeys; 4]>,
@@ -1182,6 +1188,59 @@ impl Resolver<'_, '_> {
         })
     }
 
+    pub(super) fn names_no_builtin_member(&self, holder: Option<BuiltinId>, key: ExprId) -> bool {
+        let input = self.input;
+        let is_cast = input.hir.skip_type_assertions(key) != key;
+        if is_cast || input.runs_tests || input.dialect != SourceDialect::Program {
+            return false;
+        }
+        let value = self.find_key_initializer(key);
+        let is_global_object =
+            holder.is_some_and(|it| table::has_flag(it, BuiltinFlags::IS_GLOBAL_OBJECT));
+        if is_global_object && self.find_symbol_function(value).is_some() {
+            return true;
+        }
+        [key, value].into_iter().any(|key| {
+            self.find_written_keys(key).is_some_and(|keys| {
+                let is_listed = |key: &WrittenKey| match *key {
+                    WrittenKey::Text(text) => input.names.get(text).is_some(),
+                    WrittenKey::Symbol(_) => true,
+                };
+                !keys.is_empty() && !keys.iter().any(is_listed)
+            })
+        })
+    }
+
+    fn find_symbol_function(&self, value: ExprId) -> Option<BuiltinId> {
+        let hir = self.input.hir;
+        let ExprKind::Call(call) = hir[value].kind else {
+            return None;
+        };
+        let function = self.value_of(hir.skip_type_assertions(hir[call].callee))?;
+        let function = table::canonical_id(function.path.id);
+        matches!(function, BuiltinId::Symbol | BuiltinId::SymbolFor).then_some(function)
+    }
+
+    fn find_key_initializer(&self, key: ExprId) -> ExprId {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let (ExprKind::Ident(_), Binding::Symbol(variable)) = (hir[key].kind, bound.binding(key))
+        else {
+            return key;
+        };
+        match bound.binding_initializer(hir, variable) {
+            BindingInitializer::Expression(initializer)
+                if self.is_stable(variable)
+                    && bound.dynamic_lookup_scope(NodeData::Expr(key)).is_none() =>
+            {
+                match hir[initializer].kind {
+                    ExprKind::AsConst(value) => value,
+                    _ => initializer,
+                }
+            }
+            _ => key,
+        }
+    }
+
     fn find_written_keys(&self, key: ExprId) -> Option<WrittenKeys> {
         let mut walk = WalkOverKeys::default();
         walk.pending.push(PlaceOfKeys::Key(key));
@@ -1272,29 +1331,29 @@ impl Resolver<'_, '_> {
         true
     }
 
-    fn find_declaration_behind(&self, name: ExprId) -> (Option<FnId>, Option<ClassId>) {
+    fn find_declaration_behind(&self, name: ExprId) -> Option<FunctionOrClass> {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let name = hir.skip_type_assertions(name);
         let (ExprKind::Ident(_), Binding::Symbol(symbol)) = (hir[name].kind, bound.binding(name))
         else {
-            return (None, None);
+            return None;
         };
         match *bound.symbol(symbol).decls {
-            [Decl::Fn(function)] => return (Some(function), None),
-            [Decl::Class(class)] => return (None, Some(class)),
+            [Decl::Fn(function)] => return Some(FunctionOrClass::Function(function)),
+            [Decl::Class(class)] => return Some(FunctionOrClass::Class(class)),
             _ => {}
         }
         if !self.is_stable(symbol) {
-            return (None, None);
+            return None;
         }
         let BindingInitializer::Expression(initializer) = bound.binding_initializer(hir, symbol)
         else {
-            return (None, None);
+            return None;
         };
         match hir[hir.skip_type_assertions(initializer)].kind {
-            ExprKind::Fn(function) => (Some(function), None),
-            ExprKind::Class(class) => (None, Some(class)),
-            _ => (None, None),
+            ExprKind::Fn(function) => Some(FunctionOrClass::Function(function)),
+            ExprKind::Class(class) => Some(FunctionOrClass::Class(class)),
+            _ => None,
         }
     }
 
@@ -1357,14 +1416,18 @@ impl Resolver<'_, '_> {
                 }
                 Some(_) => false,
                 None => {
-                    if let (Some(function), _) = self.find_declaration_behind(hir[call].callee) {
+                    if let Some(FunctionOrClass::Function(function)) =
+                        self.find_declaration_behind(hir[call].callee)
+                    {
                         self.push_values_returned_by(function, &mut walk.pending);
                     }
                     false
                 }
             },
             ExprKind::New(call) => {
-                if let (_, Some(class)) = self.find_declaration_behind(hir[call].callee) {
+                if let Some(FunctionOrClass::Class(class)) =
+                    self.find_declaration_behind(hir[call].callee)
+                {
                     let members = hir[class].members.iter().map(|it| hir[it]);
                     walk.keys.extend(members.filter_map(|it| match it.key {
                         PropKey::Name(name)

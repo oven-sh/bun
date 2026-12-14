@@ -59,6 +59,40 @@ test("a program that ends with an exception removes the folders it has made", as
   expect(existsSync(folder)).toBe(false);
 });
 
+test.skipIf(isWindows || !!without("non-root user"))(
+  "a folder of a dead process that cannot be removed does not keep the next one",
+  async () => {
+    using dir = tempDir("folders-of-the-dead", { "first/unreadable/file": "", "second/file": "", "third/file": "" });
+    const own = async (names: string[], end: string) => {
+      await using child = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `import { ownTemporaryFolder } from ${JSON.stringify(join(import.meta.dir, "temporary-folders.ts"))};
+           for (const folder of ${JSON.stringify(names.map(name => join(dir, name)))}) ownTemporaryFolder(folder);
+           ${end}`,
+        ],
+        env: bunEnv,
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+      return await child.exited;
+    };
+    const lists = join(dir, "bun-test-temporary-folders");
+
+    expect(await own(["first", "second"], `process.kill(process.pid, "SIGKILL");`)).toBe(137);
+    const [list] = readdirSync(lists);
+    utimesSync(join(lists, list), 0, 0);
+    chmodSync(join(dir, "first/unreadable"), 0o200);
+    try {
+      expect(await own(["third"], "")).toBe(0);
+    } finally {
+      chmodSync(join(dir, "first/unreadable"), 0o700);
+    }
+    expect(readdirSync(String(dir)).sort()).toEqual(["bun-test-temporary-folders", "first", "third"]);
+    expect(readdirSync(lists)).toContain(list);
+  },
+);
+
 // Each test below has a temporary directory of its own, and so lists of its own. A process in it runs the text it is given
 // behind these lines. `own(name)` makes a folder with a file in it and prints the folder. None of them runs on Windows: a
 // machine of CI is made for one job there, and a process that was just killed may still hold its folder.
@@ -283,47 +317,9 @@ test.concurrent.skipIf(isWindows)(
   },
 );
 
-// The next three tests are not concurrent: for a child that is not root, unprivilegedSpawnOptions() opens the directories above
+// The next two tests are not concurrent: for a child that is not root, unprivilegedSpawnOptions() opens the directories above
 // the temporary directory of the test, and closes them when the test ends. Root may read every directory, so there the
 // processes of these tests are not root.
-
-// test/js/node/watch/fs.watch.test.ts left such a directory, and the runner listed the folder of that file before the folders
-// of the files that were under way when its job was canceled.
-test.skipIf(isWindows)(
-  "a folder that cannot be removed keeps its list, and the folders listed after it go",
-  async () => {
-    using dir = tempDir("temporary-folders-one-is-left", {});
-    const temporary = String(dir);
-    using unprivileged = unprivilegedSpawnOptions(temporary);
-
-    const [first, second] = await foldersOfKilledProcess(
-      temporary,
-      `const first = own("first");
-       mkdirSync(join(first, "permission-dir"));
-       chmodSync(join(first, "permission-dir"), 0o200);
-       own("second")`,
-      2,
-      unprivileged,
-    );
-    const permissions = join(first, "permission-dir");
-    using _ = { [Symbol.dispose]: () => void (existsSync(first) && chmodSync(permissions, 0o700)) };
-    setListsBackBy20Minutes(temporary);
-    await firstFolderOfAnotherProcess(temporary, unprivileged);
-    expect({
-      first: existsSync(first),
-      second: existsSync(second),
-      lists: readdirSync(listsIn(temporary)).length,
-    }).toEqual({
-      first: true,
-      second: false,
-      lists: 1,
-    });
-
-    chmodSync(permissions, 0o700);
-    await firstFolderOfAnotherProcess(temporary, unprivileged);
-    expect({ first: existsSync(first), lists: readdirSync(listsIn(temporary)) }).toEqual({ first: false, lists: [] });
-  },
-);
 
 test.skipIf(isWindows)(
   "a program that removes its own folders at its exit says which are gone and which are left",

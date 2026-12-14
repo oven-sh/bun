@@ -1,5 +1,7 @@
 use core::cell::Cell;
 
+use bun_core::LosslessFrom;
+
 use super::any_mysql_error::Error as AnyMySQLError;
 use super::encode_int::decode_length_int;
 use crate::shared::stack_reader::{ShortRead, StackReader};
@@ -74,7 +76,7 @@ impl<'a> PacketReader<'a> {
     pub fn encode_len_string(self) -> Result<&'a [u8], AnyMySQLError> {
         if let Some(result) = decode_length_int(self.peek()) {
             self.skip(result.bytes_read);
-            return self.read(usize::try_from(result.value).expect("int cast"));
+            return self.read(usize::lossless_from(result.value));
         }
         Err(AnyMySQLError::InvalidEncodedLength)
     }

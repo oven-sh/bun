@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bea980338f82c46913cd1df0a047fed24d2bc89714e4e6e3a2428280bbc8f752.
+// Written against that file with the SHA-256 e57b42e0de285f07927c8be3f83debdb6bd4dda212bb5091bd8a42cae37a238c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -87,6 +87,7 @@ const http = require("internal/http");
 const netSymbols = require("internal/net/symbols");
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
+const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const kRealListen: typeof netSymbols.kRealListen = netSymbols.kRealListen;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
 const readInProgress = netSymbols.readInProgress;
@@ -674,6 +675,7 @@ declare global {
       serverName?: string;
       requestCert?: boolean;
       rejectUnauthorized?: boolean;
+      [kPsk]?: PskOptions;
       [option: string]: unknown;
     }
 
@@ -1296,12 +1298,14 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
   let ipv6Only = false;
   let exclusive = false;
   const tlsServer = this[tlsSymbol];
+  const listenerTLS = tlsServer?.[buntls](null)[0];
   // tls.Server's context for its own listener always has the server's verify mode. socket.authorized reads requestCert.
   let tls: $Node.HttpServerTLSOptions | null = tlsServer && {
     __proto__: null,
-    secureContext: tlsServer[buntls](null)[0].secureContext,
+    secureContext: listenerTLS.secureContext,
     requestCert: tlsServer._requestCert === true,
     serverName: tlsServer.servername,
+    [kPsk]: listenerTLS[kPsk],
   };
 
   // This logic must align with:
@@ -1352,7 +1356,11 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
 
     const otherTLS = options.tls;
     if ($isObject(otherTLS)) {
-      tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined });
+      // A listener made from it takes no PSK.
+      if (tls?.[kPsk]) {
+        throw $ERR_INCOMPATIBLE_OPTION_PAIR('Option "tls" cannot be used in combination with option "pskCallback"');
+      }
+      tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined, [kPsk]: undefined });
     }
 
     // Bun defaults to port 3000.
@@ -2153,12 +2161,14 @@ function applyServerCustomOptions(server: $Node.HttpServer) {
     onServerClientError.bind(server, server[kListenerGeneration]!),
   );
   setServerMaxHeadersCount(handle, nativeMaxHeadersCount(server.maxHeadersCount));
-  const SocketClass = server[kListenerGeneration]!.tls ? TLSSocket : NetSocket;
+  const { tls } = server[kListenerGeneration]!;
+  const SocketClass = tls ? TLSSocket : NetSocket;
   const { 0: handlers, 1: data } = require("node:net").Server.prototype[kForeignListener].$call(
     server,
     SocketClass,
     attachConnection,
     attachSecureConnection,
+    tls?.[kPsk],
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
@@ -2177,7 +2187,7 @@ function applyServerCustomOptions(server: $Node.HttpServer) {
 // 'connection', 'secureConnection', 'keylog' and the TLS callbacks are the server's: they run in the context of listen().
 function withServerEventsIn(frame: Frame, handlers: Record<string, ((...args: unknown[]) => unknown) | undefined>) {
   const table = { ...handlers };
-  for (const name of ["open", "handshake", "keylog", "serverName", "alpnCallback"]) {
+  for (const name of ["open", "handshake", "keylog", "serverName", "alpnCallback", "pskCallback"]) {
     const handler = handlers[name];
     if (handler) table[name] = (...args: unknown[]) => AsyncContextFrame.run(frame, handler, undefined, ...args);
   }
@@ -4438,6 +4448,7 @@ function renderHeaderInto(
   } else if (key === "keep-alive") bit = HeaderBits.keep_alive;
   else if (key === "transfer-encoding") bit = HeaderBits.transfer_encoding;
   else if (key === "content-length") bit = HeaderBits.content_length;
+  else if (key === "trailer") bit = HeaderBits.trailer;
   pushRenderedHeader(flat, res, key, name, value);
   return bit;
 }
@@ -4450,7 +4461,12 @@ function transferEncodingAmong(res: $Node.ServerResponse, entries: unknown[] | n
 }
 
 // `isItself`: `res` is the response of `exchange`, and no proxy or heir of it.
-function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | undefined, isItself: boolean): unknown[] {
+function renderNativeHeaders(
+  res: $Node.ServerResponse,
+  exchange: Exchange | undefined,
+  isItself: boolean,
+  fromEnd: boolean,
+): unknown[] {
   let autoHeaders = 0;
   let keepAliveSecs = 0;
   let bits = isItself ? exchange!.headerBits : HeaderBits.spilled;
@@ -4513,7 +4529,11 @@ function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | und
     } else if (!chunkedByDefault) {
       closeDelimited = true;
       res._last = true;
-    } else if (res._removedTE) {
+    } else if (
+      res._removedTE &&
+      // Node's _storeHeader sends the length that end() knows before it looks at _removedTE.
+      (!fromEnd || res._removedContLen || res[kFramingFrozenChunked] || (bits & HeaderBits.trailer) !== 0)
+    ) {
       closeDelimited = true;
       res._last = true;
     } else if (
@@ -5656,7 +5676,7 @@ ServerResponse.prototype.end = function (
   let isQueued = false;
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
-    const renderedHeaders = renderNativeHeaders(this, exchange, true) as string[];
+    const renderedHeaders = renderNativeHeaders(this, exchange, true, true) as string[];
     const statusCode =
       (exchange.flags & ExchangeFlags.may_have_taken_head) !== 0 ||
       !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(this, ServerResponse))
@@ -6134,7 +6154,7 @@ function writeToHandle(
 ): number {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
   const isOfExchange = exchange !== undefined && exchange.response === res;
-  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange) as string[];
+  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange, false) as string[];
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
   const autoHeaders = renderedAutoHeaders;
@@ -6584,7 +6604,12 @@ function writeHeadToHandle(
   exchange: Exchange | undefined,
   handle: $Node.NodeHTTPResponse,
 ): void {
-  const renderedHeaders = renderNativeHeaders(res, exchange, exchange !== undefined && exchange.response === res);
+  const renderedHeaders = renderNativeHeaders(
+    res,
+    exchange,
+    exchange !== undefined && exchange.response === res,
+    false,
+  );
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
   handle.writeHead(statusCode, statusMessage, renderedHeaders as string[], renderedAutoHeaders, renderedKeepAliveSecs);
@@ -6663,6 +6688,7 @@ function endInFullBehindHead(
       res,
       exchange,
       exchange !== undefined && exchange.response === res,
+      true,
     ) as string[];
     // It throws before it sends anything.
     let contentLength = handle.writeHeadAndEnd(

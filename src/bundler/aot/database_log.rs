@@ -6,18 +6,24 @@ mod tests;
 const HEADER_LENGTH: usize = 32;
 const FRAME_HEADER_LENGTH: usize = 24;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByteOrder {
+    LittleEndian,
+    BigEndian,
+}
+
 struct Checksum {
     sums: (u32, u32),
-    is_big_endian: bool,
+    byte_order: ByteOrder,
 }
 
 impl Checksum {
     fn add(&mut self, bytes: &[u8]) {
         let (words, _) = bytes.as_chunks::<4>();
         let (pairs, _) = words.as_chunks::<2>();
-        let read = |word: [u8; 4]| match self.is_big_endian {
-            true => u32::from_be_bytes(word),
-            false => u32::from_le_bytes(word),
+        let read = |word: [u8; 4]| match self.byte_order {
+            ByteOrder::BigEndian => u32::from_be_bytes(word),
+            ByteOrder::LittleEndian => u32::from_le_bytes(word),
         };
         let (mut first, mut second) = self.sums;
         for &[even, odd] in pairs {
@@ -61,7 +67,11 @@ fn apply_log(database: &[u8], log: &[u8]) -> Option<Vec<u8>> {
     let salts = log.get(16..24)?;
     let mut checksum = Checksum {
         sums: (0, 0),
-        is_big_endian: magic & 1 != 0,
+        byte_order: if magic & 1 != 0 {
+            ByteOrder::BigEndian
+        } else {
+            ByteOrder::LittleEndian
+        },
     };
     checksum.add(&log[..24]);
     if !checksum.is_at(log, 24) {

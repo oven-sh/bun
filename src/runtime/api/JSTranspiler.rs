@@ -10,7 +10,6 @@ use crate::Error;
 use crate::generated_bindgen::transpiler::{
     TranspilerExternal, TranspilerMinify, TranspilerOptions, TranspilerSourcemap,
 };
-use crate::node::types::Buffer;
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
 use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
@@ -57,7 +56,6 @@ pub(crate) struct JSTranspiler {
 
 fn default_transform_options() -> api::TransformOptions {
     api::TransformOptions {
-        disable_hmr: true,
         target: Some(api::Target::Browser),
         ..Default::default()
     }
@@ -122,12 +120,10 @@ fn code_from_js(
     let StringOrBuffer::Buffer(buffer) = &parsed else {
         return Ok(parsed);
     };
-    if !buffer.buffer.can_change_under_borrow()
-        && buffer.buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN
-    {
+    if !buffer.can_change_under_borrow() && buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN {
         return Ok(parsed);
     }
-    match buffer.buffer.try_copy_bytes() {
+    match buffer.try_copy_bytes() {
         Some(copy) => Ok(StringOrBuffer::owned(copy)),
         None => Err(global.throw_out_of_memory()),
     }
@@ -715,8 +711,7 @@ impl TransformTask {
                 .unwrap_or(true),
             macro_last_argument: None,
             opened_file: None,
-            inject_jest_globals: false,
-            is_test_entry_point: false,
+            test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
             dont_bundle_twice: false,
@@ -1041,8 +1036,7 @@ impl JSTranspiler {
                 .and_then(|ts| ts.use_define_for_class_fields)
                 .unwrap_or(true),
             opened_file: None,
-            inject_jest_globals: false,
-            is_test_entry_point: false,
+            test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
             dont_bundle_twice: false,
@@ -1118,7 +1112,7 @@ impl JSTranspiler {
         jsc::mark_binding();
         let code = match code_arg {
             StringOrJsBytes::Bytes(buffer) => {
-                let bytes = Buffer::from_array_buffer(global, buffer.to_js())
+                let bytes = jsc::ArrayBuffer::from_typed_array(global, buffer.to_js())
                     .slice()
                     .to_vec();
                 global.vm().report_extra_memory(bytes.len());
@@ -1196,7 +1190,7 @@ impl JSTranspiler {
         let log = bun_ast::Log::init();
         log.level.set(self.config.log.level.get());
 
-        let last_argument = macro_context.as_ref().map(jsc::SerializedScriptValue::data);
+        let last_argument = macro_context.as_deref();
         let Some(parse_result) =
             self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
         else {
@@ -1231,16 +1225,9 @@ impl JSTranspiler {
 }
 
 #[inline(never)]
-fn clone_for_macros(
-    global: &JSGlobalObject,
-    value: JSValue,
-) -> JsResult<jsc::SerializedScriptValue> {
+fn clone_for_macros(global: &JSGlobalObject, value: JSValue) -> JsResult<Box<[u8]>> {
     // All of the value is in the bytes, Blobs included.
-    let flags = jsc::SerializedFlags {
-        for_cross_process_transfer: false,
-        for_storage: true,
-    };
-    value.serialize(global, flags)
+    (value.serialize(global, jsc::SerializeFor::Storage)).map(Vec::into_boxed_slice)
 }
 
 fn named_exports_to_js(

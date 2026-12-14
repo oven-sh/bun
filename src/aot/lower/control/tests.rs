@@ -2,9 +2,9 @@ use bun_sema::hir::StmtId;
 use smallvec::SmallVec;
 
 use super::{BreakTargetKind, Cleanup, ControlEntry, ControlState, ReturnRule, get_return_rule};
-use crate::ir::generated::{BlockRole, FunctionFlags, FunctionKind};
+use crate::ir::generated::{FunctionFlags, FunctionKind};
 use crate::ir::testing::function_with_parameters;
-use crate::ir::{BlockId, BuilderScratch, FunctionBuilder, Handler, Id};
+use crate::ir::{BlockId, BuilderScratch, FunctionBuilder, Handler, HandlerRole, Id};
 
 fn create_stack(entries: Vec<ControlEntry>) -> ControlState {
     ControlState { entries }
@@ -28,7 +28,7 @@ fn continue_target(statement: u32) -> ControlEntry {
 fn create_handler() -> Handler {
     let function = function_with_parameters(FunctionFlags::default(), &[]);
     let mut builder = FunctionBuilder::new(function, BuilderScratch::default());
-    builder.create_handler(BlockRole::CatchHandler, None, None)
+    builder.create_handler(HandlerRole::Catch, None)
 }
 
 fn handler() -> ControlEntry {

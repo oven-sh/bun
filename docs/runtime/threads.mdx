@@ -517,6 +517,8 @@ That still holds after the thread has ended. If one of its callbacks is needed t
 
 A thread closes its connections when it ends. A `node:net` socket or a download that is waiting for a slow reader doesn't keep its thread alive, and neither does a promise that another thread will settle. So if the reader waits for only such a promise, the thread ends and the read fails, with `ECONNRESET` or an `AbortError`. Wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()` instead, which keep the thread alive. An idle socket that is unref'd emits `"close"` without `"end"`, so a `for await` over it throws.
 
+A timer that a `"close"` listener starts while its thread is ending never fires. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done.
+
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.

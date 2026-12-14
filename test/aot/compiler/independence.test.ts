@@ -421,13 +421,16 @@ describe.concurrent("a function compiles to the same code however large the prog
   inEachDress("among all the others and on a thread that has seen nothing else", async dress => {
     const { feature } = filesOf(dress);
     const inside = await compiled(dress, "inside");
-    const units = [...inside.units].flatMap(([key, unit]) => (fileOf(key) === feature ? [unit.name] : []));
+    const named = [...inside.units].flatMap(([key, unit]) => (fileOf(key) === feature ? [unit.name] : []));
+    // The command answers once for a name, and two entries of the method table can have one.
+    const units = [...new Set(named)];
     expect(units).not.toEqual([]);
     const { lines, stderr, exitCode } = await runOn("same-bytes-alone", inside.file, ...units);
-    // A folded unit has no code of its own to compare. Nor has an entry of the method table under a name that no call goes through the table for:
-    // the plan lists it from the calls as they are written, `testaot bytes` compiles what the plan lists, and a build compiles what some code mentions.
+    // An entry of the method table belongs to a function and to a kind of call, and its name says only the function: the plan can hold several under
+    // `f12:TableEntry`. The command may take the name for another entry than the one that `bytes` printed. One that no call goes through has no code in
+    // the whole program, and the entry that has code is not compared then. Every other name is the unit that `bytes` printed, and that has code there.
     const notTheSame = lines.filter(
-      line => !/^f\d+:\S+ (same: |has the code of f\d+:\S+$|has no code in the whole program$)/.test(line),
+      line => !/^f\d+:(?:\S+ same: |TableEntry has no code in the whole program$)/.test(line),
     );
     expect({ notTheSame, stderr, exitCode }).toEqual({ notTheSame: [], stderr: expect.any(String), exitCode: 0 });
     // One line for each unit: a run that ends early says nothing of the units behind.

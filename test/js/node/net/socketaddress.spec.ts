@@ -1,8 +1,9 @@
 /**
  * @see https://nodejs.org/api/net.html#class-netsocketaddress
  */
-import { expectRssDeltaBelow, rss } from "harness";
+import { bunRun, expectRssDeltaBelow, rss } from "harness";
 import { SocketAddress, SocketAddressInitOptions } from "node:net";
+import { totalmem } from "node:os";
 
 let v4: SocketAddress;
 let v6: SocketAddress;
@@ -282,6 +283,16 @@ describe("SocketAddress.parse", () => {
   ])("parse('%s') == undefined", invalidInput => {
     expect(SocketAddress.parse(invalidInput)).toBeUndefined();
   });
+
+  // The child fills 2 GiB.
+  it.skipIf(totalmem() < 10 * 1024 ** 3)(
+    "returns undefined for a string of the maximum length",
+    async () => {
+      const script = `console.log(require("node:net").SocketAddress.parse("a".repeat(2 ** 31 - 1)))`;
+      expect(await bunRun(["-e", script])).toSpawn("undefined");
+    },
+    30_000,
+  );
 }); // </SocketAddress.parse>
 
 describe("SocketAddress.prototype.address", () => {

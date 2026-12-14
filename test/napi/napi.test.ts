@@ -15,6 +15,7 @@ import {
   tempDir,
   withoutAsanQuarantine,
 } from "harness";
+import { totalmem } from "os";
 import { dirname, join } from "path";
 
 // The napi-app addons don't link against bun, so existing binaries stay valid
@@ -440,6 +441,11 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     it("reads from an odd address", async () => {
       const output = await checkSameOutput("test_napi_create_string_utf16_unaligned", []);
       expect(output.split(/\r?\n/)).toEqual(["odd", "odd address"]);
+    });
+
+    it("fails for a length that no string can have", async () => {
+      const output = await checkSameOutput("test_napi_create_string_utf16_too_long", []);
+      expect(output).toBe("napi_create_string_utf16(INT_MAX): status=9 pending=0");
     });
   });
 
@@ -2276,6 +2282,16 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 // Kept outside describe.concurrent("napi") so RSS measurement isn't skewed by
 // the other tests' subprocesses and doesn't add load to the --compile tests.
 describe.skipIf(!canBuildNodeAddons())("napi_create_string_latin1", () => {
+  // The addon fills 2 GiB. Node aborts on this input.
+  it.skipIf(totalmem() < 10 * 1024 ** 3)(
+    "fails for a C string that is longer than a string can be",
+    async () => {
+      const output = await runOn(bunExe(), "test_napi_create_string_latin1_too_long", []);
+      expect(output).toMatch(/^napi_create_string_latin1\(NAPI_AUTO_LENGTH\): status=9 pending=0\r?$/m);
+    },
+    30_000,
+  );
+
   it("does not leak the WTFStringImpl", async () => {
     const fixture = /* js */ `
       const nativeTests = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/napitests.node"))});

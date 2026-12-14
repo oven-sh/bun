@@ -55,6 +55,8 @@ const cases = [
   "a getter takes a Lock",
   "a Thread has the rest of its turn to handle what another has rejected",
   "a rejection is reported while the other Threads are blocked",
+  "a rejection is reported when its maker has ended and later Threads are blocked",
+  "a blocked Thread has the rest of its turn to handle what the main thread has rejected",
   "a Thread with an event loop is the holder of its asyncHold()",
 ];
 

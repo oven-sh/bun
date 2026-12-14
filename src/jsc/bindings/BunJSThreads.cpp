@@ -330,7 +330,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         return JSNativeStdFunction::create(vm, realmToResumeIn(vm), 0, emptyString(), [](JSGlobalObject* realm, CallFrame*) {
             Bun__JSThreads__becomeHeir();
-            Bindgen::becomeOwner(realm->vm());
+            Bindgen::becomeOwnerThatTakesTasks(realm->vm());
             return encodedJSUndefined();
         });
     }

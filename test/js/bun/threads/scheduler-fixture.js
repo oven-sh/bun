@@ -664,6 +664,41 @@ const cases = {
     await together(reject, ...Array(12).fill(block));
   },
 
+  async "a rejection is reported when its maker has ended and later Threads are blocked"() {
+    for (const count of [1, 12]) {
+      const { reject } = new Thread(() => Promise.withResolvers()).join();
+      const [haveStarted, isReported] = [barrier(count + 1), barrier(count + 1)];
+      process.once("unhandledRejection", isReported);
+      const threads = many(count, () => (haveStarted(), isReported()));
+      haveStarted();
+      reject();
+      await Promise.all(threads.map(thread => thread.asyncJoin()));
+    }
+  },
+
+  async "a blocked Thread has the rest of its turn to handle what the main thread has rejected"() {
+    const inChild = block => new Thread(async () => block(await 0)).join();
+    for (const [endTurn, call] of [
+      [() => Bun.sleep(1), block => block()],
+      [() => new Lock().asyncHold(() => {}), inChild],
+      [null, block => block()],
+    ]) {
+      const [isMade, isRejected, state] = [barrier(2), barrier(2), { reject: null }];
+      const thread = new Thread(async () => {
+        const promise = new Promise((_, reject) => (state.reject = reject));
+        if (endTurn) await endTurn();
+        call(() => (isMade(), isRejected()));
+        return promise.catch(reason => reason);
+      });
+      isMade();
+      state.reject("handled");
+      // Time for a report that must not come.
+      await Bun.sleep(20);
+      isRejected();
+      assert.strictEqual(await thread.asyncJoin(), "handled");
+    }
+  },
+
   "a Thread does not end before what it has started"() {
     const word = new Int32Array(new SharedArrayBuffer(4));
     const code = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);

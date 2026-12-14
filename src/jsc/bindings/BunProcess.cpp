@@ -847,12 +847,29 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     return JSValue::encode(resultValue);
 }
 
+#if !OS(WINDOWS)
+// To read the mask is to set it, and other threads create files meanwhile. So a read sets the last one seen, at first a strict one.
+static NEVER_INLINE mode_t umaskWithThreads(std::optional<mode_t> newMask)
+{
+    static Lock lock;
+    static mode_t lastMask = 077;
+    Locker locker { lock };
+    lastMask = newMask.value_or(lastMask);
+    mode_t oldMask = umask(lastMask);
+    if (!newMask && oldMask != lastMask)
+        umask(lastMask = oldMask);
+    return oldMask;
+}
+#endif
+
 JSC_DEFINE_HOST_FUNCTION(Process_functionUmask, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     if (callFrame->argumentCount() == 0 || callFrame->argument(0).isUndefined()) {
 #if OS(WINDOWS)
         mode_t currentMask = Bun__getUmask();
 #else
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return JSValue::encode(jsNumber(umaskWithThreads(std::nullopt)));
         mode_t currentMask = umask(0);
         umask(currentMask);
 #endif
@@ -877,6 +894,10 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionUmask, (JSGlobalObject * globalObject, 
         newUmask = JSC::toUInt32(value.asNumber());
     }
 
+#if !OS(WINDOWS)
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return JSValue::encode(jsNumber(umaskWithThreads(newUmask)));
+#endif
     return JSC::JSValue::encode(JSC::jsNumber(umask(newUmask)));
 }
 

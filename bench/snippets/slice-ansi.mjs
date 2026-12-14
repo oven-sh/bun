@@ -201,6 +201,26 @@ summary(() => {
   maybeBench("ink-clip (80-col viewport) — Bun.sliceAnsi ", () => bunSlice(logLine, 0, 80));
 });
 
+// The same clip of a very long line (a minified file, one huge log line). The
+// slice is 80 columns whatever the length of the line, and so should the cost be.
+const longLine = `${bold("[2024-01-15 12:34:56]")} ${red("ERROR")} ${"x=f(a,b);".repeat(120_000)}`;
+const longLineCjk = red("日本語のテキストです。".repeat(100_000));
+
+summary(() => {
+  bench("ink-clip of a 1M-char line — npm slice-ansi", () => npmSliceAnsi(longLine, 0, 80));
+  maybeBench("ink-clip of a 1M-char line — Bun.sliceAnsi ", () => bunSlice(longLine, 0, 80));
+});
+
+summary(() => {
+  bench("ink-clip of a 1M-char CJK line — npm slice-ansi", () => npmSliceAnsi(longLineCjk, 0, 80));
+  maybeBench("ink-clip of a 1M-char CJK line — Bun.sliceAnsi ", () => bunSlice(longLineCjk, 0, 80));
+});
+
+summary(() => {
+  bench("truncate-end of a 1M-char line — npm cli-truncate", () => npmCliTruncate(longLine, 80));
+  maybeBench("truncate-end of a 1M-char line — Bun.sliceAnsi   ", () => bunTruncEnd(longLine, 80, "…"));
+});
+
 // ============================================================================
 // Correctness spot-check (fail fast if results diverge on simple cases)
 // ============================================================================

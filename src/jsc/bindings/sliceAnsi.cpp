@@ -155,13 +155,14 @@ struct SgrStyleState {
         entries.append(Entry { slot, endCodeStr, openCodeStr });
     }
 
-    void emitOpenCodes(StringBuilder& result) const
+    // Moves the open codes out: only the start of the slice reads them.
+    void takeOpenCodes(Vector<String, 8>& codes)
     {
-        for (const auto& e : entries)
-            result.append(e.openCode);
+        for (auto& e : entries)
+            codes.append(WTF::move(e.openCode));
     }
 
-    void emitCloseCodes(StringBuilder& result) const
+    void forEachCloseCode(const auto& visit) const
     {
         // Reverse order (matching upstream undoAnsiCodes). A close shared by
         // several slots (22 = bold + dim) is emitted once.
@@ -175,7 +176,7 @@ struct SgrStyleState {
                 }
             }
             if (!alreadyEmitted)
-                result.append(end);
+                visit(end);
         }
     }
 
@@ -844,6 +845,30 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
     return totalW;
 }
 
+// A piece that is not as wide as the result. Out of line: inlined for each piece, these copies are most of the caller.
+template<typename ResultChar>
+static NEVER_INLINE void convertPiece(std::span<ResultChar> destination, StringView piece)
+{
+    piece.getCharacters(destination);
+}
+
+// The pieces `forEachPiece` visits, `length` units in all, in one allocation. std::nullopt: out of memory.
+template<typename ResultChar>
+static std::optional<WTF::String> joinPieces(size_t length, const auto& forEachPiece)
+{
+    std::span<ResultChar> buffer;
+    WTF::String result = String::tryCreateUninitialized(length, buffer);
+    if (result.isNull()) [[unlikely]]
+        return std::nullopt;
+    forEachPiece([&](StringView piece) {
+        auto destination = consumeSpan(buffer, piece.length());
+        if (piece.is8Bit() != (sizeof(ResultChar) == 1)) [[unlikely]]
+            return convertPiece(destination, piece);
+        memcpySpan(destination, piece.span<ResultChar>());
+    });
+    return result;
+}
+
 // ============================================================================
 // Single-pass streaming emit with inline grapheme clustering.
 // ============================================================================
@@ -857,6 +882,9 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
 // chars, because "is the next visible char a continuation?" decides whether
 // that ANSI is inside a cluster (emit unfiltered) or past-end (filter to
 // close-only). The input decides how many spans the buffer holds (typically 0-1): std::nullopt means it cannot grow.
+//
+// The walk does not build the result: what it keeps of the input is one
+// span, `body`. The result is allocated once, at its own length, after the walk.
 //
 // `end == SIZE_MAX` means unbounded (endD was +Inf) — we emit to EOF.
 template<typename Char>
@@ -872,15 +900,22 @@ static std::optional<WTF::String> emitSliceStreaming(
     const Char* const dataEnd = data + input.size();
     const bool endUnbounded = (end == SIZE_MAX);
 
-    // Only the input and the ellipsis can put a 16-bit character into the result.
-    const bool canUpconvert = sizeof(Char) == 2 || !ellipsis.is8Bit();
-    StringBuilder result { OverflowPolicy::RecordOverflow };
-    result.reserveCapacity(canUpconvert ? cappedStringBuilderReserve(input.size()) : static_cast<unsigned>(input.size()));
-
     SgrStyleState activeStyles;
     bool activeHyperlink = false;
     String activeHyperlinkClosePrefix, activeHyperlinkTerminator;
     std::span<const Char> activeHyperlinkCode;
+
+    // The kept part of the input. Each kept character or escape sequence
+    // starts where the one before it ended, so two pointers hold all of it.
+    const Char* bodyBegin = nullptr;
+    const Char* bodyEnd = nullptr;
+    auto extendBody = [&](const Char* from, const Char* to) {
+        ASSERT_UNUSED(from, from == bodyEnd);
+        bodyEnd = to;
+    };
+    // What was open at `bodyBegin`: the result reopens it in front of `body`.
+    Vector<String, 8> reopenedStyles;
+    std::span<const Char> reopenedHyperlink;
 
     // Column where the NEXT new cluster starts. Correct at all breaks.
     size_t position = 0;
@@ -905,8 +940,11 @@ static std::optional<WTF::String> emitSliceStreaming(
     // Captured hyperlink parse state per pending Hyperlink entry (indexed separately).
     Vector<std::tuple<std::span<const Char>, String, String>, 2> pendingHl; // code, closePrefix, terminator
 
+    // Unfiltered, the sequences join `body`. Close-only, the ones that pass
+    // stay in `pending`: the walk ends there and they follow `body`.
     auto flushPending = [&](bool filterCloseOnly) {
         size_t hlIdx = 0;
+        size_t kept = 0;
         for (auto& pa : pending) {
             bool emit = false;
             switch (pa.type) {
@@ -949,10 +987,14 @@ static std::optional<WTF::String> emitSliceStreaming(
             default:
                 break;
             }
-            if (emit)
-                result.append(std::span { pa.start, static_cast<size_t>(pa.end - pa.start) });
+            if (!emit)
+                continue;
+            if (filterCloseOnly)
+                pending[kept++] = pa;
+            else
+                extendBody(pa.start, pa.end);
         }
-        pending.clear();
+        pending.shrink(kept);
         pendingHl.clear();
     };
 
@@ -985,20 +1027,20 @@ static std::optional<WTF::String> emitSliceStreaming(
             return ellipsis.toString(); // degenerate: range too small
     }
     // Speculative zone: when cutEnd is unknown and we've budgeted for an
-    // ellipsis, content in cols [end, end+ellipsisEndBudget) is written to
-    // `result` as normal (keeping ANSI interleaved in order) and its start
-    // is marked. If a cut is later detected → shrink result back to the
-    // mark, restore the style/hyperlink snapshot, emit the ellipsis. If EOF
+    // ellipsis, content in cols [end, end+ellipsisEndBudget) joins `body`
+    // as normal (keeping ANSI interleaved in order) and its start is
+    // marked. If a cut is later detected → end `body` at the mark,
+    // restore the style/hyperlink snapshot, emit the ellipsis. If EOF
     // is reached first (no cut) → keep the zone, cancel the ellipsis.
     bool inSpecZone = false;
-    unsigned specZoneMark = 0;
+    const Char* specZoneMark = nullptr;
     SgrStyleState specStyles;
     bool specHyperlink = false;
     String specHyperlinkClosePrefix, specHyperlinkTerminator;
     auto enterSpecZone = [&]() {
         if (inSpecZone) return;
         inSpecZone = true;
-        specZoneMark = result.length();
+        specZoneMark = bodyEnd;
         specStyles = activeStyles;
         specHyperlink = activeHyperlink;
         specHyperlinkClosePrefix = activeHyperlinkClosePrefix;
@@ -1016,7 +1058,7 @@ static std::optional<WTF::String> emitSliceStreaming(
         // is a combining mark).
         size_t ffEnd = asciiPrefix > 0 ? asciiPrefix - 1 : 0;
         size_t ffTo = std::min(start, ffEnd);
-        // We CAN'T jump past `start` cleanly (need emitOpens on the transition),
+        // We CAN'T jump past `start` cleanly (need beginSlice on the transition),
         // so fast-forward to min(start, ffEnd) and let the loop handle the rest.
         position = ffTo;
         // No gs/prevVisCp update needed: ffTo < ffEnd means all chars up to ffTo
@@ -1027,6 +1069,14 @@ static std::optional<WTF::String> emitSliceStreaming(
     const Char* p = data + position;
     bool sawCutEnd = false; // visible content exists at/past specEnd
     bool pastSpecEnd = false; // scanning a zero-width tail at position == specEnd
+
+    // The first kept cluster starts at `p`.
+    auto beginSlice = [&]() {
+        include = true;
+        bodyBegin = bodyEnd = p;
+        activeStyles.takeOpenCodes(reopenedStyles);
+        if (activeHyperlink) reopenedHyperlink = activeHyperlinkCode;
+    };
 
     // Visible-codepoint processing, extracted so it can be called from both
     // the SIMD-skipped tight loop and the false-positive fallback. Returns
@@ -1066,17 +1116,13 @@ static std::optional<WTF::String> emitSliceStreaming(
                 return true;
             }
 
-            if (!include && position >= start) {
-                include = true;
-                activeStyles.emitOpenCodes(result);
-                if (needStartEllipsis) result.append(ellipsis);
-                if (activeHyperlink) result.append(activeHyperlinkCode);
-            }
+            if (!include && position >= start)
+                beginSlice();
             if (include) {
                 flushPending(/*filterCloseOnly=*/false);
                 if (!endUnbounded && position >= end && ellipsisEndBudget > 0)
                     enterSpecZone();
-                result.append(std::span { p, charLen });
+                extendBody(p, p + charLen);
             } else {
                 pending.clear();
                 pendingHl.clear();
@@ -1086,7 +1132,7 @@ static std::optional<WTF::String> emitSliceStreaming(
             // JOIN: continuation, position unchanged. Pending is inside cluster.
             if (include && !pastSpecEnd) {
                 flushPending(/*filterCloseOnly=*/false);
-                result.append(std::span { p, charLen });
+                extendBody(p, p + charLen);
             } else if (!include) {
                 pending.clear();
                 pendingHl.clear();
@@ -1174,12 +1220,8 @@ static std::optional<WTF::String> emitSliceStreaming(
                     position += skipN;
                     bulkN -= skipN;
                 }
-                if (bulkN > 0 && !include && position >= start) {
-                    include = true;
-                    activeStyles.emitOpenCodes(result);
-                    if (needStartEllipsis) result.append(ellipsis);
-                    if (activeHyperlink) result.append(activeHyperlinkCode);
-                }
+                if (bulkN > 0 && !include && position >= start)
+                    beginSlice();
                 if (bulkN > 0 && include) {
                     flushPending(/*filterCloseOnly=*/false);
                     // How many can we emit before specEnd?
@@ -1189,13 +1231,13 @@ static std::optional<WTF::String> emitSliceStreaming(
                         // Split at spec zone boundary [end, specEnd).
                         if (ellipsisEndBudget > 0) {
                             size_t toMain = position < end ? std::min(end - position, emitN) : 0;
-                            if (toMain > 0) result.append(std::span { p, toMain });
+                            extendBody(p, p + toMain);
                             if (emitN > toMain) {
                                 enterSpecZone();
-                                result.append(std::span { p + toMain, emitN - toMain });
+                                extendBody(p + toMain, p + emitN);
                             }
                         } else {
-                            result.append(std::span { p, emitN });
+                            extendBody(p, p + emitN);
                         }
                         p += emitN;
                         position += emitN;
@@ -1312,9 +1354,10 @@ walkDone:;
         if (sawCutEnd) {
             // Cut confirmed: discard spec-zone content and restore the style
             // state from the zone boundary, so the ellipsis and close codes
-            // below reflect only what remains in result.
+            // below reflect only what remains in `body`.
             if (inSpecZone) {
-                result.shrink(specZoneMark);
+                bodyEnd = specZoneMark;
+                pending.clear();
                 activeStyles = std::move(specStyles);
                 activeHyperlink = specHyperlink;
                 activeHyperlinkClosePrefix = std::move(specHyperlinkClosePrefix);
@@ -1322,7 +1365,7 @@ walkDone:;
                 discardedZone = true;
             }
         } else {
-            // No cut: spec-zone content is already in result. Cancel ellipsis.
+            // No cut: spec-zone content is already in `body`. Cancel ellipsis.
             needEndEllipsis = false;
         }
     }
@@ -1330,19 +1373,40 @@ walkDone:;
     // Trailing ANSI: close-only when the last column reached the user's
     // end bound (specEnd), unfiltered when the whole string fit inside.
     // Pending that follows discarded spec-zone content goes with it;
-    // emitCloseCodes re-closes so the ellipsis inherits the active style.
+    // the close codes re-close so the ellipsis inherits the active style.
     if (reachedEOF && !discardedZone)
         flushPending(/*filterCloseOnly=*/!endUnbounded && position >= specEnd);
 
-    if (activeHyperlink) {
-        result.append(activeHyperlinkClosePrefix);
-        result.append(activeHyperlinkTerminator);
-    }
-    if (needEndEllipsis) result.append(ellipsis);
-    activeStyles.emitCloseCodes(result);
-    if (result.hasOverflowed() || exceedsStringLimit(result.length())) [[unlikely]]
+    // The pieces are visited twice, for the length and for the copy: the close codes are decided once.
+    Vector<const String*, 8> closeCodes;
+    activeStyles.forEachCloseCode([&](const String& closeCode) { closeCodes.append(&closeCode); });
+    auto forEachPiece = [&](const auto& visit) {
+        for (const auto& openCode : reopenedStyles)
+            visit(openCode);
+        if (needStartEllipsis) visit(ellipsis);
+        if (!reopenedHyperlink.empty()) visit(reopenedHyperlink);
+        visit(std::span { bodyBegin, bodyEnd });
+        for (const auto& pa : pending)
+            visit(std::span { pa.start, pa.end });
+        if (activeHyperlink) {
+            visit(activeHyperlinkClosePrefix);
+            visit(activeHyperlinkTerminator);
+        }
+        if (needEndEllipsis) visit(ellipsis);
+        for (const String* closeCode : closeCodes)
+            visit(*closeCode);
+    };
+    size_t length = 0;
+    forEachPiece([&](StringView piece) { length += piece.length(); });
+    if (exceedsStringLimit(length)) [[unlikely]]
         return std::nullopt;
-    return result.toString();
+
+    // Only the input and the ellipsis can put a 16-bit character into the result.
+    if constexpr (sizeof(Char) == 1) {
+        if (!(needStartEllipsis || needEndEllipsis) || ellipsis.is8Bit())
+            return joinPieces<Latin1Character>(length, forEachPiece);
+    }
+    return joinPieces<char16_t>(length, forEachPiece);
 }
 
 // std::nullopt: out of memory. A null String: the caller reuses the input string.

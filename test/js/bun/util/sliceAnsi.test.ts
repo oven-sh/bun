@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 
 // Constants matching the upstream slice-ansi test suite
 const ESCAPE = "\u001B";
@@ -1722,6 +1722,108 @@ describe("Bun.sliceAnsi", () => {
       },
       stderr: "",
       exitCode: 0,
+    });
+  });
+
+  // ======================================================================
+  // The allocation for the result
+  // ======================================================================
+
+  describe("the allocation for the result", () => {
+    // The child refuses each allocation above 4 MiB. Debug WTF does that with BUN_JSC_maxSingleAllocationSize.
+    // ASAN does it with max_allocation_size_mb, once Malloc=1 makes WTF allocate from the system allocator.
+    test.skipIf(!isDebug && !isASAN)("has the length of the slice, not of the line", async () => {
+      const MiB = 1024 * 1024;
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const red = "\\x1b[31m";
+          const a = count => Buffer.alloc(count, "a").toString();
+          const line = red + a(${1.5 * MiB}); // 1.5 MiB, 8-bit
+          const wide = line + "安"; // 3 MiB, 16-bit
+          // Cut at the start with "…", the slice of an 8-bit line is 16-bit and 9 characters longer than the run of "a".
+          const under = red + a(${2 * MiB - 1024} - 9); // the slice is 1 KiB short of 2 MiB of characters: 2 KiB under the cap
+          const over = red + a(${2 * MiB + 1024} - 9); // 2 KiB over the cap
+          for (const input of [line, wide, under, over]) Bun.stringWidth(input); // makes each rope one string before anything is refused
+          const cases = {
+            clip: [wide, 0, 80],
+            clipOf8Bit: [line, 0, 80],
+            clipWithEllipsis: [line, 0, 80, "…"],
+            wideClipWithEllipsis: [wide, 0, 80, "…"],
+            clipWithEllipsisOption: [wide, 0, 80, { ellipsis: "..." }],
+            window: [wide, 1000, 1080],
+            windowWithEllipsis: [line, 1000, 1080, "…"],
+            tail: [wide, -80],
+            tailWithEllipsis: [line, -80, undefined, "…"],
+            insideTheTail: [wide, -80, -40],
+            restOfLine: [wide, 1],
+            underTheCap: [under, 1, undefined, "…"],
+            overTheCap: [over, 1, undefined, "…"],
+          };
+          const results = {};
+          for (const [name, args] of Object.entries(cases)) {
+            try {
+              const slice = Bun.sliceAnsi(...args);
+              results[name] = slice.length > 100 ? slice.length : slice;
+            } catch (e) {
+              results[name] = e.name + ": " + e.message;
+            }
+          }
+          console.log(JSON.stringify(results));`,
+        ],
+        env: {
+          ...bunEnv,
+          BUN_JSC_maxSingleAllocationSize: String(4 * MiB),
+          Malloc: "1",
+          ASAN_OPTIONS: [
+            bunEnv.ASAN_OPTIONS,
+            "allocator_may_return_null=1",
+            "max_allocation_size_mb=4",
+            "detect_leaks=0",
+          ]
+            .filter(Boolean)
+            .join(":"),
+        },
+        stdout: "pipe",
+        // ASAN writes a warning for the allocation it refuses.
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const red = "\x1b[31m";
+      const off = "\x1b[39m";
+      const a = (count: number) => Buffer.alloc(count, "a").toString();
+      expect({ stdout: stdout ? JSON.parse(stdout) : stderr, exitCode }).toEqual({
+        stdout: {
+          clip: red + a(80) + off,
+          clipOf8Bit: red + a(80) + off,
+          clipWithEllipsis: red + a(79) + "…" + off,
+          wideClipWithEllipsis: red + a(79) + "…" + off,
+          clipWithEllipsisOption: red + a(77) + "..." + off,
+          window: red + a(80) + off,
+          windowWithEllipsis: red + "…" + a(78) + "…" + off,
+          tail: red + a(78) + "安" + off,
+          tailWithEllipsis: red + "…" + a(79) + off,
+          insideTheTail: red + a(40) + off,
+          // 3 MiB: all of the line but its first column.
+          restOfLine: 1.5 * MiB + 10,
+          underTheCap: 2 * MiB - 1024,
+          overTheCap: "RangeError: Out of memory",
+        },
+        exitCode: 0,
+      });
+    });
+
+    // The sequence that closes the hyperlink comes from a string of its own, which is 16-bit for these two terminators.
+    test.each([
+      ["BEL", "\x07"],
+      ["C1 ST", "\x9c"],
+    ])("is 8-bit for an 8-bit line cut inside a hyperlink that ends with %s", (_name, terminator) => {
+      const line = `\x1b]8;;https://bun.sh${terminator}Bun is a fast JavaScript runtime\x1b]8;;${terminator}`;
+      expect(line).toBeLatin1String();
+      const slice = Bun.sliceAnsi(line, 0, 11);
+      expect(slice).toBe(`\x1b]8;;https://bun.sh${terminator}Bun is a fa\x1b]8;;${terminator}`);
+      expect(slice).toBeLatin1String();
     });
   });
 });

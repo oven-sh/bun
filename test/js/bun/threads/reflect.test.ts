@@ -57,7 +57,11 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
   test.concurrent.each([
     "eval declares a function while a script declares a let",
     "eval declares a function while it is deleted",
-    "Atomics refuse the globalThis of a contextified object",
+    "threads of a context count with Atomics on its globalThis",
+    "Atomics on a globalThis and on its contextified object lose no update",
+    "Atomics change a var of a context in one step",
+    "a globalThis and its contextified object have the same waiters",
+    "Atomics on a globalThis get past no trap, accessor or restriction",
     "no prototype cycle goes through a globalThis",
     "a context and its object agree after a deletion",
     "a context does not delete from an object of another thread",

@@ -317,7 +317,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let shape = self.find_shape_of_helper_called(site.callee).or_else(|| {
             let helpers = self.inputs.known_helpers;
             let files = self.queries.files();
-            let known = helpers.certain_callee_of_any_file(files, self.file, site.callee)?;
+            let known = helpers.known_callee_in_any_file(files, self.file, site.callee)?;
             Some(known.shape)
         })?;
         let (lists_lacking, has_setters) = match shape {

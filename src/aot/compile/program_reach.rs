@@ -723,7 +723,7 @@ impl<'a, 's> FileScan<'a, 's> {
             return None;
         }
         let helpers = self.input.known_helpers;
-        let known = helpers.certain_callee_of_any_file(self.input.files, self.file, call.callee)?;
+        let known = helpers.known_callee_in_any_file(self.input.files, self.file, call.callee)?;
         let object = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 0));
         let getters = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 1));
         let (ExprKind::Ident(_), ExprKind::Object(_), Binding::Symbol(namespace)) =

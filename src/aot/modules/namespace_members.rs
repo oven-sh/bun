@@ -267,7 +267,7 @@ impl FileBinder<'_, '_> {
             return None;
         }
         let helpers = context.known_helpers;
-        let known = helpers.certain_callee_of_any_file(context.files, self.file, call.callee)?;
+        let known = helpers.known_callee_in_any_file(context.files, self.file, call.callee)?;
         let may_be_redefined = match known.shape {
             HelperShape::ExportDefinesGetters => false,
             HelperShape::ExportDefinesGettersAndBoundSetters => true,

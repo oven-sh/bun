@@ -15,6 +15,10 @@ use crate::ir::generated::LimitId;
 use crate::lower::member::PropertyName;
 use crate::lower::{CheckerTypeId, FileLowering, FunctionLowering, captures};
 
+/// A literal that begins with a spread of unknown names and writes this many names itself has a layout of its own:
+/// its own names are read faster, and the spread's other names are copied more slowly.
+const MIN_NAMES_FOR_OWN_LAYOUT: usize = 5;
+
 #[derive(Copy, Clone)]
 struct Dictionary {
     ty: CheckerTypeId,
@@ -159,6 +163,13 @@ impl FileLowering<'_, '_, '_, '_> {
             return false;
         };
         if first.kind != PropKind::Spread {
+            return false;
+        }
+        let named = properties.iter().filter(|&property| {
+            matches!(hir[property].kind, PropKind::Init | PropKind::Shorthand)
+                && matches!(hir.runtime_property_key(property), PropKey::Name(_))
+        });
+        if named.count() >= MIN_NAMES_FOR_OWN_LAYOUT {
             return false;
         }
         if self.adds_names_to_literal_expected_of_parameter(literal) {

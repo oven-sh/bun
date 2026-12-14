@@ -320,7 +320,7 @@ test.concurrent(
 );
 
 test.concurrent(
-  "an argument that keeps its constructor runs no untracked code",
+  "an array that keeps its constructor runs untracked code only by way of its prototype",
   async () => {
     using dir = await dirForExecutable("threads-compiled-races", {
       "races.js": `${onFourThreads}
@@ -343,7 +343,7 @@ test.concurrent(
       join(String(dir), "races"),
     );
     expect(stdout + stderr).toContain("aot: sharing: ");
-    expect(stdout + stderr).not.toContain("a thread may run untracked code");
+    expect((stdout + stderr).match(/(?<=a thread may run untracked code.*races\.js:)\d+/g)).toEqual(["5", "6", "7"]);
     expect(exitCode).toBe(0);
   },
   120_000,
@@ -957,7 +957,7 @@ describe.concurrent("what Link assumes of races", () => {
   const rules = {
     "a name that for-in gave is still there": {
       declare: `
-        const source = JSON.parse('{"constructor":1}');
+        const source = Object.fromEntries([[" constructor".trim(), 1]]);
         function valueIn(object) { for (const name in object) return object[name]; }`,
       alone: `console.log(valueIn(source) === 1);`,
       statistic: "RegExpsCompiled", // Those of the library, which is compiled in once the built-ins have escaped.
@@ -1089,6 +1089,14 @@ describe.concurrent("what Link assumes of races", () => {
     );
     expect(count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
     expect(links).toBe(1);
+  }, 120_000);
+
+  test("it does not if that may be an array, to whose prototype untracked code may have added", async () => {
+    const { links, count } = await build(
+      `${forIn.declare} const parsed = JSON.parse('{"constructor":1}'), thread = new Thread(valueIn, parsed); console.log(valueIn(parsed) === thread.join());`,
+    );
+    expect(count("ImageFunctionsEmitted")).toBeGreaterThan(manyFunctions);
+    expect(links).toBe(2);
   }, 120_000);
 
   test("a loop that only Link takes to be reached stays small", async () => {

@@ -31,6 +31,8 @@ type Row = {
   prelude?: string;
   // Runs in the parent once the worker says it is set up (for producers on the parent's side).
   parent?: string;
+  // Runs in the worker after that, and returns once the teardown can no longer call the post off.
+  untilPosted?: string;
   // Runs in the parent when the worker has exited (release what the prelude holds).
   onExit?: string;
   env?: Record<string, string>;
@@ -196,14 +198,19 @@ const ROWS: Row[] = [
   // ── bundle thread ────────────────────────────────────────────────────────
   {
     name: "Bun.build",
-    worker: `Bun.build({ entrypoints: [require("node:path").join(workerData.dir, "entry.ts")] });`,
+    worker: `Bun.build({ entrypoints: [workerData.dir + "/entry.ts"], outdir: workerData.dir + "/out" });`,
+    // The teardown takes back a build that has not started.
+    untilPosted: `while (!require("node:fs").existsSync(workerData.dir + "/out/entry.js")) Bun.sleepSync(1);`,
     ticket: "bundle_thread.rs",
     files: { "entry.ts": `export default 1;\n` },
   },
   // ── weak posters (no ticket): delivered while draining, or refused ───────
   {
     name: "child exit reported by the waiter thread",
-    worker: `require("node:child_process").execFile(process.execPath, ["-e", "0"], () => {});`,
+    worker: `const child = require("node:child_process").execFile(process.execPath, ["-e", "0"], () => {});`,
+    untilPosted: `try { while (process.kill(child.pid, 0)) Bun.sleepSync(1); } catch {}`,
+    // Nothing else waits for that thread. It reports this exit after the other.
+    onExit: `require("node:child_process").execFile(process.execPath, ["-e", "0"], () => {});`,
     weak: "ProcessWaiterThreadTask",
     // The waiter thread is a POSIX fallback path, opted into here the way the runtime's own tests do.
     env: { BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" },
@@ -212,15 +219,22 @@ const ROWS: Row[] = [
   },
   {
     name: "BroadcastChannel message from another thread",
+    // The oldest channel gets a message first, and the gate does not hold what is for the parent.
+    prelude: `data.posted = new Int32Array(new SharedArrayBuffer(4));
+      const oldest = new BroadcastChannel("wlc");
+      oldest.onmessage = () => { oldest.close(); Atomics.store(data.posted, 0, 1); Atomics.notify(data.posted, 0); };`,
     worker: `const bc = new BroadcastChannel("wlc"); bc.onmessage = () => {};`,
-    // An open channel keeps the parent's loop alive (as in Node); close it once posted.
-    parent: `const pc = new BroadcastChannel("wlc"); pc.postMessage("late"); pc.close();`,
+    // An open channel keeps its loop alive (as in Node); close it once posted.
+    parent: `new Worker('const pc = new BroadcastChannel("wlc"); pc.postMessage("late"); pc.close();', options);`,
+    untilPosted: `Atomics.wait(workerData.posted, 0, 0);`,
     weak: "BroadcastMessage",
   },
   {
     name: "MessagePort message from another thread",
     worker: `workerData.port.on("message", () => {});`,
     parent: `port1.postMessage("late");`,
+    // The message is in the port ahead of the news of it, which is what the gate holds.
+    untilPosted: `while (!require("node:worker_threads").receiveMessageOnPort(workerData.port)) Bun.sleepSync(1);`,
     weak: "MessagePipe",
   },
 ];
@@ -229,21 +243,24 @@ const ROWS: Row[] = [
 // "armed" and exits by itself two turns later; the parent never posts anything
 // the worker waits for (with the gate armed, a parent→worker post is itself a
 // cross-thread post that waits for the worker's teardown). Rows with a parent
-// side post in response to "armed".
+// side post in response to "armed". A parent that pipes the worker's output
+// posts to ask for it, so this one does not.
 function host(row: Row, dir: string) {
   const worker = `
     const { parentPort, workerData } = require("node:worker_threads");
     parentPort.on("message", () => {});
     ${row.worker}
     parentPort.postMessage("armed");
+    ${row.untilPosted ?? ""}
     setImmediate(() => setImmediate(() => process.exit(0)));
   `;
   return `
     const { Worker, MessageChannel } = require("node:worker_threads");
     const { port1, port2 } = new MessageChannel();
     const data = { port: port2, dir: ${JSON.stringify(dir)} };
+    const options = { eval: true, stdout: true, stderr: true };
     ${row.prelude ?? ""}
-    const w = new Worker(${JSON.stringify(worker)}, { eval: true, workerData: data, transferList: [port2] });
+    const w = new Worker(${JSON.stringify(worker)}, { ...options, workerData: data, transferList: [port2] });
     w.on("error", e => { console.error("worker error:", e && e.message); process.exitCode = 1; });
     w.once("message", () => { ${row.parent ?? ""} });
     w.on("exit", code => { port1.close(); ${row.onExit ?? ""} if (code !== 0) { console.error("worker exit code", code); process.exitCode = 1; } });
@@ -259,6 +276,8 @@ describe.skipIf(!isDebug && !isASAN)("work that comes back after its worker bega
         env: { ...bunEnv, ...row.env, BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE: "1" },
         stdout: "pipe",
         stderr: "pipe",
+        // If the post never comes, what the host printed is still shown.
+        timeout: 60_000,
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       const lines = stderr.split("\n").filter(l => l.startsWith("[vm] "));
@@ -445,7 +464,7 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
         const { Worker } = require("node:worker_threads");
         const w = new Worker(
           'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});',
-          { eval: true, workerData: ${JSON.stringify(fifo)} },
+          { eval: true, stdout: true, stderr: true, workerData: ${JSON.stringify(fifo)} },
         );
         w.on("error", e => { console.error("worker error:", e); process.exitCode = 1; });
         Bun.stdin.text().then(() => {

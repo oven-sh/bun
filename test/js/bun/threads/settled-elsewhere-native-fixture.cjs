@@ -313,6 +313,14 @@ both("vm.Module: importModuleDynamically()", async ({ later, check }) => {
   await check(module.evaluate());
 });
 
+rows["import(): a joined Thread has a task from another one"] = async elsewhere => {
+  using dir = scratch();
+  fs.writeFileSync(
+    dir.file("a.mjs"),
+    `await new WritableStream({ abort: () => (${elsewhere})() }).abort(); export default 1;`,
+  );
+  assert.strictEqual(await new Thread(importDefault, dir.file("a.mjs")).join(), 1);
+};
 both("tracePromise(): callback", async ({ later, rejects }) => {
   const channel = require("node:diagnostics_channel").tracingChannel(unique());
   const { promise, resolve } = Promise.withResolvers();

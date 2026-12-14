@@ -830,7 +830,7 @@ fn run_event_loop(vm: &VirtualMachine) {
 fn wait_for_imports(vm: &VirtualMachine, count: u32) {
     let find_deadlock = || Bun__JSThreads__findDeadlockOfImports(vm.jsc_vm(), count);
     match crate::call_check_slow(vm.global(), find_deadlock) {
-        Ok(true) if !vm.has_work_left_besides(count) => {
+        Ok(true) if !seats::has_news() && !vm.has_work_left_besides(count) => {
             Bun__JSThreads__giveUpLatestImport(vm.jsc_vm());
         }
         Ok(_) => {}

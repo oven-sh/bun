@@ -29,6 +29,16 @@ export default b.declarations(
   extendAll(["NodeVm"], "node:vm"),
 
   extendAll(["DataFileLoaders"], "node:module._load"),
+  extendAll(
+    ["FileResolution"],
+    "node:module._resolveFilename",
+    "%ImportMeta%.resolve",
+    "%ImportMeta%.resolveSync",
+    "%ModuleRequire%.resolve",
+    "%ModuleRequirePrototype%.resolve",
+    "Bun.resolve",
+    "Bun.resolveSync",
+  ),
 
   extendAll(
     ["NodeZlib"],

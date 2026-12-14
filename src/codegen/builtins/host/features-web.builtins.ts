@@ -28,7 +28,15 @@ const fetchFeatures = [
   "LibdeflateCompressor",
 ];
 const webSocketFeatures = ["WebSocket", "HttpClient", "Events", "Bodies", ...secureConnectionFeatures, "Buffer"];
-const workerFeatures = ["WorkerConstructor", "Worker", "MessageChannel", "StructuredClone", "Events", "Buffer"];
+const workerFeatures = [
+  "WorkerConstructor",
+  "Worker",
+  "MessageChannel",
+  "StructuredClone",
+  "Events",
+  "Buffer",
+  "FileResolution",
+];
 const codecStreamFeatures = ["CompressionStreams", "WebStreams"];
 const serverFeatures = ["Bodies", "Headers", "Url", ...abortSignalFeatures, "WebStreams"];
 

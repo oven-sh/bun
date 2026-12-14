@@ -62,26 +62,26 @@ function eachRow(rows: Row[]) {
 describe.concurrent("one reason to keep more", () => {
   eachRow([
     ["hello world", "main.mjs", helloWorld, 5, ""],
-    ["eval", "main.mjs", `console.log(eval(${fromOutside}));`, languageAnd(43), "dynamic-import eval"],
+    ["eval", "main.mjs", `console.log(eval(${fromOutside}));`, languageAnd(44), "dynamic-import eval"],
     [
       "new Function",
       "main.mjs",
       `console.log(new Function(${fromOutside})());`,
-      languageAnd(42),
+      languageAnd(43),
       "dynamic-import eval",
     ],
     [
       "import() of a computed path",
       "main.mjs",
       `console.log(typeof (await import(${fromOutside})));`,
-      languageAnd(102),
+      languageAnd(103),
       "dynamic-import",
     ],
     [
       "require() of a computed path",
       "main.cjs",
       `console.log(typeof require(${fromOutside}));`,
-      languageAnd(112),
+      languageAnd(113),
       "dynamic-import",
     ],
     [
@@ -95,11 +95,11 @@ describe.concurrent("one reason to keep more", () => {
       "node:vm",
       "main.mjs",
       `import vm from "node:vm";\nconsole.log(vm.runInNewContext(${fromOutside}));`,
-      languageAnd(104),
+      languageAnd(105),
       "dynamic-import runtime-code",
     ],
     ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, allBut(56), everyBlocker],
-    ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, languageAnd(100), "native-code"],
+    ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, languageAnd(101), "native-code"],
   ]);
 });
 
@@ -158,7 +158,7 @@ describe.concurrent("an alias of the global object that a closure captures", () 
       "is read under a string from outside",
       "main.mjs",
       outer("key => typeof g[key]") + `console.log(outer()(${fromOutside}));`,
-      languageAnd(121),
+      languageAnd(122),
       "dynamic-import eval native-code",
     ],
   ]);
@@ -185,7 +185,7 @@ describe.concurrent("a key that may be a string keeps what the object leads to",
       "a symbol made on every call",
       "main.mjs",
       `function mark() {\n  const key = Symbol("made up");\n  return globalThis[key];\n}\nconsole.log(mark());`,
-      languageAnd(119),
+      languageAnd(120),
       "dynamic-import eval native-code",
     ],
   ]);

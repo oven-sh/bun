@@ -5587,9 +5587,7 @@ impl<'a> Resolver<'a> {
             // Start watching it automatically,
             if let Some(watcher) = this.watcher.as_ref() {
                 if let Some(dir) = dir_entry.get().dir() {
-                    bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
-                        watcher.on_maybe_watch_directory(dir)
-                    });
+                    watch_directory(watcher, dir);
                 }
             }
         }
@@ -6246,4 +6244,12 @@ pub(crate) fn rewritten_file_extensions(
         b".cjs" => &[b".cts"],
         _ => &[],
     }
+}
+
+// Only the code of these features sets `Resolver::watcher`.
+#[inline(never)]
+fn watch_directory(watcher: &bun_watcher::Watcher, directory: &'static [u8]) {
+    bun_removable_features::removable_definition!(HotReload, watch_directory);
+    bun_removable_features::removable_definition!(Bundler, watch_directory);
+    watcher.on_maybe_watch_directory(directory);
 }

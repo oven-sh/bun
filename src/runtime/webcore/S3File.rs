@@ -166,7 +166,6 @@ fn construct_s3_file_internal_store(
         global
             .bun_vm()
             .transpiler
-            .get()
             .env_mut()
             .get_s3_credentials(),
     );

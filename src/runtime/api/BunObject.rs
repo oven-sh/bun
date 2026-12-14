@@ -633,7 +633,7 @@ pub(crate) fn open_in_editor<'a>(
 
     EDITOR_CONTEXT.with(|cell| {
         let edit = &mut *cell.borrow_mut();
-        let env = vm.transpiler.get().env_mut();
+        let env = vm.transpiler.env_mut();
         let mut editor_choice: Option<Editor> = None;
 
         if let Some(name) = editor_name {
@@ -912,6 +912,31 @@ pub(crate) fn bun_resolve_sync_with_paths(
         return JSValue::ZERO;
     };
 
+    if bun_removable_features::is_removed(bun_removable_features::Feature::FileResolution) {
+        let removed = bun_removable_features::Feature::FileResolution;
+        let _ = crate::removed_feature::throw_for_removed_feature(global, removed);
+        return JSValue::ZERO;
+    }
+    bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        resolve_with_paths,
+        global,
+        &specifier_str,
+        &source_str,
+        paths,
+        ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
+    )
+}
+
+#[inline(never)]
+fn resolve_with_paths(
+    global: &JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    paths: &[BunString],
+    mode: ResolveMode,
+) -> JSValue {
     let transpiler = &global.bun_vm().transpiler;
     debug_assert!(transpiler.get().resolver.custom_dir_paths.is_none());
     // SAFETY: `paths` borrows C++-owned BunStrings valid for the duration of
@@ -923,13 +948,7 @@ pub(crate) fn bun_resolve_sync_with_paths(
     }
 
     jsc::to_js_host_call(global, || {
-        do_resolve_with_args::<true>(
-            global,
-            &specifier_str,
-            &source_str,
-            ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
-        )?
-        .into_js(global)
+        do_resolve_with_args::<true>(global, specifier, source, mode)?.into_js(global)
     })
 }
 
@@ -1285,10 +1304,9 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
     // T2 POD mirror; lift it into the refcounted `bun_s3_signing::S3Credentials`
     // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
-    // SAFETY: `transpiler.env` is the VM's dotenv loader, which outlives the call.
-    let env_creds = crate::webcore::fetch::s3_credentials_from_env(unsafe {
-        (*vm.transpiler.get().env).get_s3_credentials()
-    });
+    let env_creds = crate::webcore::fetch::s3_credentials_from_env(
+        vm.transpiler.env_mut().get_s3_credentials(),
+    );
     let aws_options = match crate::webcore::s3::credentials_jsc::get_credentials_with_options(
         &env_creds,
         Default::default(),
@@ -1491,7 +1509,7 @@ pub(crate) mod environment_variables {
         // bytes stay alive; if not, they're freed now.
         *slot.ptr = None;
 
-        let env_map = &mut vm.transpiler.get().env_mut().map;
+        let env_map = &mut vm.transpiler.env_mut().map;
 
         // `delete process.env.X`
         if value.tag() == bun_core::Tag::Dead {

@@ -40,9 +40,17 @@ const TEST_RUNNER_RETAINED_BY_NAME: Feature = Feature::Test;
 const LOADS_FILES_FROM_DISK: Feature = Feature::DataFileLoaders;
 
 // What is made with the first is guarded by the second as well, where the trim table has no edge that says so.
-pub const NEEDED_ALONG_WITH: [(Feature, Feature); 5] = [
+pub const NEEDED_ALONG_WITH: [(Feature, Feature); 11] = [
     // The engine parses the JSON files itself.
     (LOADS_FILES_FROM_DISK, Feature::JsonParse),
+    // What names a module at run time may name one that has to be looked for.
+    (LOADS_FILES_FROM_DISK, Feature::FileResolution),
+    (Feature::RuntimeTranspiler, Feature::FileResolution),
+    (Feature::Interpreter, Feature::FileResolution),
+    (Feature::Plugin, Feature::FileResolution),
+    (Feature::Test, Feature::FileResolution),
+    // A module that was missing when the program was built is looked for when it runs, and the resolver makes the error.
+    (Feature::ModuleFailureOperations, Feature::FileResolution),
     // These hand out a Date.
     (Feature::Cookie, Feature::Date),
     (Feature::Cron, Feature::Date),
@@ -526,7 +534,7 @@ mod tests {
 
     #[test]
     fn close_terminates_on_cycle() {
-        let [first, second] = [Feature::ALL[0], Feature::ALL[1]];
+        let [first, second] = [Feature::RegExp, Feature::DataView];
         let mut retained = RetainedFeatures {
             set: FeatureSet::EMPTY,
             reasons: Vec::new(),
@@ -627,7 +635,10 @@ mod tests {
         }
         let kept_of_host = FeatureSet::from_features(&ALWAYS_ENTERED);
         for &feature in Feature::ALL {
-            if !feature.is_engine() && !kept_of_host.contains(feature) {
+            let is_needed = NEEDED_ALONG_WITH
+                .iter()
+                .any(|&(_, needed)| needed == feature);
+            if !feature.is_engine() && !kept_of_host.contains(feature) && !is_needed {
                 assert!(decision.unused.contains(feature), "{feature:?}");
             }
         }

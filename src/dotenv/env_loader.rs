@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
 use bun_core::{self, Output};
-use bun_core::{CStringList, strings, zstr};
+use bun_core::{CStringList, ZStr, strings, zstr};
 use bun_paths::{self, Path};
 use bun_sys;
 use bun_url::{HttpScheme, URL};
@@ -645,28 +645,48 @@ impl Loader {
         Ok(())
     }
 
-    /// Does what `Transpiler::run_env_loader` does when there is no `.env` file to load, or returns false.
-    pub fn load_without_files(&mut self, skips_default_files: bool) -> bool {
-        self.load_process().is_ok()
-            && self.get(b"BUN_DISABLE_TRANSPILER") != Some(b"1".as_slice())
-            && (skips_default_files || !Self::has_default_file())
+    /// Loads the files that `Transpiler::run_env_loader` loads after `load_process`, without listing the working directory.
+    /// Returns whether there are any.
+    pub fn load_from_cwd(
+        &mut self,
+        env_files: &[Box<[u8]>],
+        skips_default_files: bool,
+    ) -> crate::Result<bool> {
+        let exists = |name: &&ZStr| bun_sys::exists_at(bun_sys::Fd::cwd(), name);
+        let mut found = DirEntryKeys(Vec::new());
+        // No file is loaded from a directory that can't be listed.
+        if !skips_default_files
+            && Self::DEFAULT_FILES.iter().any(exists)
+            && bun_sys::Dir::open(b".").is_ok()
+        {
+            let names = Self::DEFAULT_FILES.iter().filter(|name| exists(name));
+            found.0.extend(names.map(|name| Box::from(name.as_bytes())));
+        }
+        if found.0.is_empty() && env_files.is_empty() {
+            return Ok(false);
+        }
+        let suffix = if self.is_test() {
+            DotEnvFileSuffix::Test
+        } else if self.is_production() {
+            DotEnvFileSuffix::Production
+        } else {
+            DotEnvFileSuffix::Development
+        };
+        let env_files: Vec<&[u8]> = env_files.iter().map(|file| &**file).collect();
+        self.load(&found, &env_files, suffix, skips_default_files)?;
+        Ok(true)
     }
 
-    /// Whether [`Loader::load`] could find one of its default files in the working directory.
-    fn has_default_file() -> bool {
-        [
-            zstr!(".env"),
-            zstr!(".env.local"),
-            zstr!(".env.development"),
-            zstr!(".env.development.local"),
-            zstr!(".env.production"),
-            zstr!(".env.production.local"),
-            zstr!(".env.test"),
-            zstr!(".env.test.local"),
-        ]
-        .into_iter()
-        .any(|name| bun_sys::exists_at(bun_sys::Fd::cwd(), name))
-    }
+    const DEFAULT_FILES: [&ZStr; 8] = [
+        zstr!(".env"),
+        zstr!(".env.local"),
+        zstr!(".env.development"),
+        zstr!(".env.development.local"),
+        zstr!(".env.production"),
+        zstr!(".env.production.local"),
+        zstr!(".env.test"),
+        zstr!(".env.test.local"),
+    ];
 
     fn loaded_count(&self) -> usize {
         self.default_files_loaded.len() + self.custom_files_loaded.count()

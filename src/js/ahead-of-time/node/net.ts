@@ -1267,6 +1267,15 @@ function deferEndForOnreadTail(self: $Node.Socket) {
 
 // EOF, or the read error the handle closed with: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L207-L234
 function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
+  if (USES_THREADS) {
+    if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self)) {
+      // An idle socket closes quietly. node:http reports that itself, and would take an 'error' for the end of a body.
+      const isReaderBehind = self[kPausedUnref] && self.readableFlowing !== null && !self._httpMessage;
+      if (self.destroyed || !isReaderBehind) return void self.destroy();
+      self.once("error", noop);
+      return void self.destroy(new ConnResetException("The thread of this socket has ended"));
+    }
+  }
   if (self.destroyed || (err && endsWithoutError(self))) return;
   // A reset after both directions finished. Node stops reading at EOF, so it never sees one.
   const teardownNoise = self[kended] && self.writableFinished;

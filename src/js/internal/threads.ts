@@ -2,6 +2,8 @@
 
 /** False on the thread that made the realm, which may be a Worker's. */
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
+/** While it closes what did not keep it alive. */
+const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
 const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsTakeOwnership", 1);
@@ -335,6 +337,19 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
   prototype.listen = listen;
 }
 
+const socketsCutOff = new SafeWeakMap<object, true>();
+
+/** Whether the reads of a socket are over because its thread is ending, and not because its peer has finished. */
+function cutsOff(socket: object): boolean {
+  if (!isThreadEnding()) return false;
+  WeakMapPrototypeSet.$call(socketsCutOff, socket, true);
+  return true;
+}
+
+function wasCutOff(socket: unknown): boolean {
+  return WeakMapPrototypeGet.$call(socketsCutOff, socket as object) === true;
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -378,6 +393,8 @@ export default {
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
   guardListen,
+  cutsOff,
+  wasCutOff,
   checkNotSpawned,
   captureCallSites,
 };

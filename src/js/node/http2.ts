@@ -5134,6 +5134,13 @@ function settleUnreadClosedStreams(
   }
 }
 function streamCancel(stream: Http2Stream) {
+  if (USES_THREADS) {
+    // close() would end the readable side as if it were whole.
+    if (!stream.closed && require("internal/threads").wasCutOff(stream[bunHTTP2Session]?.[bunHTTP2Socket])) {
+      stream.once("error", () => {});
+      return void stream.destroy(streamErrorFromCode(NGHTTP2_CANCEL));
+    }
+  }
   stream.close(NGHTTP2_CANCEL);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {

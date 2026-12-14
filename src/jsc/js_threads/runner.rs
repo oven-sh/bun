@@ -809,6 +809,11 @@ fn close_what_is_left(vm: &VirtualMachine) {
     }
 }
 
+// HOST_EXPORT(Bun__JSThreads__isEnding, c)
+pub fn is_ending(vm: &VirtualMachine) -> bool {
+    vm.is_ending_js_thread.get()
+}
+
 /// False if a task has come whose sender did not see that.
 fn try_become_idle(vm: &VirtualMachine) -> bool {
     vm.is_idle_js_thread.store(true, Ordering::Release);

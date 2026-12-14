@@ -214,6 +214,33 @@ describe.concurrent("start-up", () => {
     },
   );
 
+  test.each([
+    ["script", `script`, `import "./s.mjs"; await import("./main.mjs");`],
+    ["preload", `import.meta.path, { preload: [script] }`, `await import("./s.mjs");`],
+    ["evaluated preload", `import.meta.path, { preload: [script] }`, `eval("new Thread(() => {}).join()");`],
+  ])("can begin after a thread of the %s of a Worker that is started out of sight", async (_, operands, script) => {
+    const result = await analyze({
+      "main.mjs": `if (process.argv[9]) await import(process.argv[9]);
+        const script = Bun.fileURLToPath(import.meta.resolve("./w.mjs"));
+        if (Bun.isMainThread) new Function("a", "b", "new Worker(a, b)")(${operands}); else console.log(new Thread(() => true).join());`,
+      "w.mjs": script,
+      "s.mjs": `new Thread(() => {}).join();`,
+    });
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("begins before the threads if a module that is found by name starts none", async () => {
+    const result = await analyze({
+      "main.mjs": `const index = new Map();
+        const read = () => index.get(0);
+        index.set(0, true);
+        if (process.argv[9]) import(process.argv[9] + import.meta.resolve("./w.mjs"));
+        process.on("start", () => console.log(new Thread(read).join())).emit("start");`,
+      "w.mjs": `export {};`,
+    });
+    expect(result).toMatchObject({ needless: [], run: passed });
+  });
+
   const throws = `const list = [];
     const add = () => list.push(1); // shared
     if (process.argv.length > 9) throw { add };`;
@@ -242,4 +269,17 @@ describe.concurrent("start-up", () => {
     const result = await analyze({ "main.mjs": `${head}\n${own}`, "s.mjs": first });
     expect(result).toMatchObject({ needless: [], run: passed });
   });
+});
+
+const getter = `get value() { console.log(new Thread(() => true).join()); }`;
+test.concurrent.each([
+  [`import "./c.cjs";`, "its own", getter],
+  [`export * from "./c.cjs";`, "its own", getter],
+  [`import "./c.cjs";`, "uncovered", `get first() { delete this.value; }, value: 1, __proto__: { ${getter} }`],
+])("%s runs a getter of the file that is %s", async (head, _, members) => {
+  const result = await analyze({
+    "main.mjs": `${head} new Thread(() => {}).join();`,
+    "c.cjs": `module.exports = { ${members} };`,
+  });
+  expect(result).toMatchObject({ run: passed });
 });

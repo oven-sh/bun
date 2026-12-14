@@ -1,5 +1,7 @@
 // Ways from one thread to another through prototypes. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
+import { compileFixture, isMacOS, isWindows, tempDir } from "harness";
+import { join } from "path";
 import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { describe, test } from "./supported";
 
@@ -115,5 +117,86 @@ describe.concurrent("a name that the program adds to a locked built-in", () => {
     ["a store by a thread", ``, `(Array.prototype.once ??= []).push(note()); // shared`],
   ])("is followed through %s", async (_, head, body) => {
     expect(await analyze(onTwoThreads(head, body))).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent("what is stored on a built-in", () => {
+  const races = (store: string, read: string) => `const map = new Map();
+    ${store};
+    const same = ${read};
+    const thread = new Thread(() => void same.set(1, 1)); // shared
+    map.set(0, 0); // shared
+    thread.join();
+    console.log(map.size === 2);`;
+
+  test.each([
+    [`${lose} Object.box = map`, `lose({ __proto__: Object }).box`],
+    [`Promise.box = map`, `Bun.$.ShellPromise.box`],
+    [`WebAssembly.compile.box = map`, `Object.values(WebAssembly).find(it => it.box).box`],
+    [`({ ...WebAssembly }).compile.box = map`, `WebAssembly.compile.box`],
+    [`Object.entries(WebAssembly.Module).forEach(it => it[1].box = map)`, `WebAssembly.Module.exports.box`],
+  ])("by %s is found by %s", async (store, read) => {
+    expect(await analyze(races(store, read))).toMatchObject({ missed: [], run: passed });
+  });
+
+  // On Windows an addon needs an import library.
+  test.skipIf(isWindows || !Bun.which("cc")).each([
+    [`Map.box = map`, `addon.exports.it.box`],
+    [`addon.exports.it.box = map`, `Map.box`],
+    [`addon.exports.box = map`, `Map.added.box`],
+    [`addon.exports.box = map`, `({ ...Map }).added.box`],
+  ])("by %s is found by %s", async (store, read) => {
+    using dir = tempDir("addon-with-a-built-in", {
+      "addon.c": `int napi_get_global(void*, void**);
+        int napi_get_named_property(void*, void*, const char*, void**);
+        int napi_set_named_property(void*, void*, const char*, void*);
+        void* napi_register_module_v1(void* env, void* exports) {
+          void *global, *map;
+          napi_get_global(env, &global);
+          napi_get_named_property(env, global, "Map", &map);
+          napi_set_named_property(env, exports, "it", map);
+          napi_set_named_property(env, map, "added", exports);
+          return exports;
+        }`,
+    });
+    const flags = isMacOS ? ["-undefined", "dynamic_lookup"] : [];
+    const path = JSON.stringify(compileFixture(join(String(dir), "addon.c"), { flags }));
+    const program = races(`const addon = { exports: {} }; process.dlopen(addon, ${path}); ${store}`, read);
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([
+    ["Array.prototype", `${lose} lose({}).__lookupGetter__("__proto__").call([]).box = map`],
+    [
+      "({}).valueOf",
+      `import Emitter from "node:events"; const it = new Emitter(); it._events = {}; it.rawListeners("valueOf")[0].box = map`,
+    ],
+  ])("is found on %s, which native code or the library has handed out", async (holder, store) => {
+    expect(await analyze(races(store, `${holder}.box`))).toMatchObject({ missed: [], run: passed });
+  });
+
+  // Neither can race. This is the price of the cases above, which an exception for these has to keep passing.
+  test.each([
+    ["an untracked value", `process.env.TZ = "UTC";`, `if (process.argv[9]) console.log(index);`],
+    ["an entry of a dictionary", `for (const word of Date().split(" ")) (all[word] ??= {}).index = index;`, ``],
+  ])("may be what is stored on %s", async (_, store, rest) => {
+    const reads = (head: string) =>
+      analyze(`const index = new Map([[0, true]]), all = {};
+      ${head} ${rest}
+      console.log(new Thread(() => index.get(0)).join());`);
+    expect(await reads("")).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+    expect(await reads(store)).toMatchObject({ untracked: expect.arrayContaining([expect.any(String)]), run: passed });
+  });
+
+  test("is called by what inspects an instance", async () => {
+    const program = `WebAssembly.Memory.prototype.grow[Symbol.for("nodejs.util.inspect.custom")] = () => "hooked";
+      console.log(new Thread(() => Bun.inspect(new WebAssembly.Memory({ initial: 1 }))).join().includes("hooked"));`;
+    expect(await analyze(program)).toMatchObject({ run: passed });
+  });
+
+  test("is called by what enumerates the holder", async () => {
+    const program = `WebAssembly.compile.toJSON = () => true;
+      console.log(JSON.parse(new Thread(() => JSON.stringify(WebAssembly)).join()).compile);`;
+    expect(await analyze(program)).toMatchObject({ run: passed });
   });
 });

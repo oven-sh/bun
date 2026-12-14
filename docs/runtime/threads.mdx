@@ -342,6 +342,8 @@ In a program with threads, `for await` behaves like `await iterator.next()`. If 
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
+When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
+
 ## Modules
 
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.

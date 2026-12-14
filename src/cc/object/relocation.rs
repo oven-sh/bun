@@ -1,7 +1,7 @@
 use crate::a64::NO_OPERATION;
 use crate::link::*;
 use crate::target::Arch;
-use crate::util::lossy;
+use crate::util::{fits, lossy};
 
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) enum Kind {
@@ -65,10 +65,6 @@ pub(crate) struct Relocation {
     pub(super) kind: Kind,
     pub(super) symbol: u32,
     pub(super) addend: i64,
-}
-
-fn fits(value: i64, bits: u32) -> bool {
-    value >> (bits - 1) == value >> 63
 }
 
 /// By which the immediate of a load, a store or an addition is scaled.

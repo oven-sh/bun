@@ -27,42 +27,26 @@ unsafe extern "C" {
     ) -> usize;
 }
 
-#[inline(always)]
-pub fn index_of_char(haystack: &[u8], needle: u8) -> Option<usize> {
-    if scalar_only(haystack.len()) {
-        return crate::index_of_char(haystack, needle);
-    }
-    // SAFETY: a readable range.
-    let result = unsafe { highway_narrow_index_of_char(haystack.as_ptr(), haystack.len(), needle) };
-    let found = found_at(result, haystack.len());
-    debug_assert_eq!(found, crate::index_of_char(haystack, needle));
-    found
+macro_rules! searches_with_byte {
+    ($($name:ident by $kernel:ident)*) => {$(
+        #[inline(always)]
+        pub fn $name(haystack: &[u8], byte: u8) -> Option<usize> {
+            if scalar_only(haystack.len()) {
+                return crate::$name(haystack, byte);
+            }
+            // SAFETY: a readable range.
+            let result = unsafe { $kernel(haystack.as_ptr(), haystack.len(), byte) };
+            let found = found_at(result, haystack.len());
+            debug_assert_eq!(found, crate::$name(haystack, byte));
+            found
+        }
+    )*};
 }
 
-#[inline(always)]
-pub fn last_index_of_char(haystack: &[u8], needle: u8) -> Option<usize> {
-    if scalar_only(haystack.len()) {
-        return crate::last_index_of_char(haystack, needle);
-    }
-    // SAFETY: a readable range.
-    let result =
-        unsafe { highway_narrow_last_index_of_char(haystack.as_ptr(), haystack.len(), needle) };
-    let found = found_at(result, haystack.len());
-    debug_assert_eq!(found, crate::last_index_of_char(haystack, needle));
-    found
-}
-
-#[inline(always)]
-pub fn index_of_not_char(haystack: &[u8], value: u8) -> Option<usize> {
-    if scalar_only(haystack.len()) {
-        return crate::index_of_not_char(haystack, value);
-    }
-    // SAFETY: a readable range.
-    let result =
-        unsafe { highway_narrow_index_of_not_char(haystack.as_ptr(), haystack.len(), value) };
-    let found = found_at(result, haystack.len());
-    debug_assert_eq!(found, crate::index_of_not_char(haystack, value));
-    found
+searches_with_byte! {
+    index_of_char by highway_narrow_index_of_char
+    last_index_of_char by highway_narrow_last_index_of_char
+    index_of_not_char by highway_narrow_index_of_not_char
 }
 
 #[inline(always)]

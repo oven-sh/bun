@@ -2628,7 +2628,8 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       static void *add(void *what) { each += (long)what; printf("%d %ld %d|", &each == where(), *where(), first[1]++); return 0; }
       int main(void) { pthread_t thread; add((void *)1); pthread_create(&thread, 0, add, (void *)2); pthread_join(thread, 0); add((void *)4); }`;
     using dir = tempDir("c-thread-local", {
-      "shared.c": `__thread int first[2] = { 1, 2 }; __thread long each = 40; int plain; long *where(void) { return &each; }`,
+      // With few bytes, glibc may give each thread its copies from the start.
+      "shared.c": `__thread int first[4096] = { 1, 2 }; __thread long each = 40; int plain; long *where(void) { return &each; }`,
       "main.c": source,
       "large.c": source + Buffer.alloc(1 << 20, "\n"),
       "wrong.c": `${head}extern __thread int plain; int main(void) { return plain; }`,

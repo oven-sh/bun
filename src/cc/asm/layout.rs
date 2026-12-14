@@ -2,14 +2,11 @@
 use super::expr::{Part, Value};
 use super::*;
 use crate::object::{Assembled, OwnSection, OwnSymbol, Pending, Place as PlaceInObject};
+use crate::util::fits;
 use bun_sort::SortByNumber;
 
 const MOST_LOOKS_AT_GAPS: usize = 100_000_000;
 const ROUNDS_TO_SHRINK: usize = 20;
-
-fn fits(number: i64, bits: u32) -> bool {
-    number >> (bits - 1) == number >> 63
-}
 
 fn leb128(mut number: i64, is_signed: bool) -> Vec<u8> {
     let mut all = Vec::new();

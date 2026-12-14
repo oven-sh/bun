@@ -129,6 +129,11 @@ pub(crate) const fn index_of(names: &[&str], name: &str) -> usize {
     i
 }
 
+/// With its sign.
+pub(crate) fn fits(number: i64, bits: u32) -> bool {
+    number >> (bits - 1) == number >> 63
+}
+
 #[cold]
 pub(crate) fn lossy(s: &[u8]) -> String {
     bstr::BStr::new(s).to_string()

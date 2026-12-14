@@ -248,6 +248,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::(requireCommonJS|claimPath))WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function WithThreads (^|\s)JSC::tryConstructGenericTypedArrayViewFromArrayWithThreads<
+  cxx-function WithThreads ^([^<]*\s)?JSC::(recountElements|tryCollectElements|listAgain)WithThreads\(
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads|tryMoveImportJobToMainThread)\(
   cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(

@@ -3709,10 +3709,9 @@ impl Formatter<'_> {
         let start = out.len();
         if value.is_empty_or_undefined_or_null() {
             out.extend_from_slice(if value.is_null() { b"null" } else { b"undefined" });
-        } else if value.is_boolean() {
-            out.extend_from_slice(if value.to_boolean() { b"true" } else { b"false" });
-        } else if value.is_number() {
-            let number = value.as_number();
+        } else if let Some(boolean) = value.get_boolean() {
+            out.extend_from_slice(if boolean { b"true" } else { b"false" });
+        } else if let Some(number) = value.get_number() {
             if number == 0.0 && number.is_sign_negative() {
                 out.push(b'-');
             }
@@ -4010,7 +4009,7 @@ impl Formatter<'_> {
         let function = member(global, collection, method)?;
         let max_width = self.max_width;
         let rest = if has_size && self.snapshot_format == SnapshotFormat::Vitest {
-            Some(member(global, collection, "size")?).filter(|size| size.is_number()).map(|size| size.as_number() - f64::from(max_width))
+            member(global, collection, "size")?.get_number().map(|size| size - f64::from(max_width))
         } else {
             None
         };
@@ -4095,7 +4094,7 @@ impl Formatter<'_> {
         let calls = member(global, member(global, mock_function, "mock")?, "calls")?;
         let length = member(global, calls, "length")?;
         // Vitest: `length !== 0`. Jest: `length > 0`.
-        let has_calls = if is_vitest { !length.is_number() || length.as_number() != 0.0 } else { to_number(global, length)? > 0.0 };
+        let has_calls = if is_vitest { length.get_number() != Some(0.0) } else { to_number(global, length)? > 0.0 };
         if !has_calls {
             return Ok(());
         }

@@ -256,3 +256,164 @@ describe.concurrent("what can reach any object", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+describe.concurrent("a member that is replaced out of sight", () => {
+  const head = `const event = new Event("any"); dispatchEvent(event);
+    const root = event.target, get = (object, key) => root.Atomics.load(object, key), list = [];`;
+
+  test.each([
+    ["Thread.current", `get(root, "Thread"), "current"`, `Thread.current`],
+    ["Date.prototype.toLocaleString", `get(root.Date, "prototype"), "toLocaleString"`, `Date.prototype.toLocaleString`],
+  ])("cannot be %s, which the analysis has followed", async (name, place, use) => {
+    const result = await analyze(`${head}
+      const found = new Thread(() => ${use}).join();
+      try { get(root.Object, "defineProperty")(${place}, { value: list }); }
+      catch (error) { console.log(found !== list && error.message.startsWith("Cannot assign to ${name} ")); }`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("cannot be a method of a timer that the analysis has followed", async () => {
+    const result = await analyze(`${head}
+      const hasRef = new Thread(() => setTimeout(() => {}).hasRef()).join();
+      const prototype = get(root.Object, "getPrototypeOf")(get(root, "setTimeout")(() => {}));
+      try { get(root.Object, "defineProperty")(prototype, "hasRef", { value: list }); }
+      catch (error) { console.log(hasRef && /^Cannot assign to .*hasRef /.test(error.message)); }`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test.each([
+    [`delete Object.getPrototypeOf(new Set()).union`, `new Set().union`],
+    [`delete [[Math]].flat()[0].random`, `Math.random`],
+    [`delete [[Math]].flat()[0][["ran", "dom"].join("")]`, `Math.random`],
+    [`delete Object.getPrototypeOf(new CustomEvent("any", { detail: new Set() }).detail).union`, `new Set().union`],
+    [`Reflect.deleteProperty(new WeakRef(Math).deref(), "random")`, `Math.random`],
+  ])("can be deleted by %s", async (deletion, member) => {
+    const result = await analyze(`console.log(${deletion} && new Thread(() => ${member} === undefined).join());`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("can be the console's, through its module", async () => {
+    const result = await analyze(`import same from "node:console"; import { mock } from "node:test";
+      const logger = process.argv[3] ? { warn() {} } : console;
+      mock.method(same, "warn", value => console.log(value));
+      logger.warn(new Thread(() => true).join());`);
+    expect(result).toMatchObject({ run: passed });
+  });
+
+  test("is untracked code if the program lets go of its holder", async () => {
+    const result = await analyze(`${head}
+      root.Atomics.store(new Map([[0, Date]]).get(0), "parse", value => value);
+      const same = Date.parse(list);
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([
+    [`new Lock().hold(() => 1)`, `class Latch extends Lock {} new Latch();`],
+    [`Math.random()`, `Math.max.apply(Math, [1, Date.now()]);`],
+    [`Date.now()`, `new Set([Date]);`],
+    [`Thread.current.id`, `for (const key of "A,B".split(",")) delete process.env[key];`],
+    [`Thread.current.id`, `const table = { a() {}, b() {} }; for (const name of "a,b".split(",")) table[name](name);`],
+    [
+      `new Bag()`,
+      `class Bag {} for (const [key, value] of Object.entries({ MODE: "fast" })) process.env[key] = value;`,
+    ],
+  ])("is not expected in %s after %s", async (value, before) => {
+    const result = await analyze(`${before}
+      const list = new Thread(() => [${value}]).join();
+      list.push(1);
+      console.log(list.length === 2);`);
+    expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+});
+
+describe.concurrent.each([
+  `({}).__lookupGetter__("__proto__")`,
+  `({}).__lookupSetter__("__proto__")`,
+  `Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").get`,
+])("%s", accessor => {
+  test.each([`[0]`, `.box`])("has the same %s on a thread", async key => {
+    const result = await analyze(`const list = []; ${accessor}${key} = list;
+      const thread = new Thread(() => void (${accessor}${key}[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([`[0]`, `.box`])("has the same %s wherever it is found", async key => {
+    const result = await analyze(`const list = []; ${accessor}${key} = list;
+      const same = ${accessor}${key};
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent.each([`Date`, `({}).__lookupGetter__("__proto__")`])("what is stored on %s", builtin => {
+  test.each([
+    ["toISOString", `Date.prototype.toJSON.call(holder)`],
+    ["dotAll", `Reflect.get(RegExp.prototype, "flags", holder)`],
+    ["message", `Error.prototype.toString.call(holder)`],
+  ])("as %s runs in %s", async (name, use) => {
+    const result = await analyze(`const list = [], holder = ${builtin};
+      function get() { list[1] = 1; return Boolean; } // shared
+      Object.defineProperty(holder, "${name}", { get });
+      const thread = new Thread(() => void ${use});
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent("a name that the prototype of a function or a number lacks", () => {
+  test.each([`Bag.LIMIT`, `Bag.make()`, `Math.random().toFixed(2)`])("costs nothing in %s", async value => {
+    const result = await analyze(`class Bag { static LIMIT = 10; static make() { return new Bag(); } }
+      const list = new Thread(() => [${value}]).join();
+      list.push(1);
+      console.log(list.length === 2);`);
+    expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+
+  describe.each([`function () {}`, `async () => {}`, `function* () {}`, `async function* () {}`, `1`, `true`, `1n`])(
+    "of %s",
+    value => {
+      const head = `const list = [], heir = Object(${value});`;
+
+      test("is followed if the program stores it", async () => {
+        const result = await analyze(`${head} Object.getPrototypeOf(heir).data = list;
+        const same = Reflect.get(heir, "data");
+        const thread = new Thread(() => void (same[1] = 1)); // shared
+        list[0] = 0; // shared
+        thread.join();
+        console.log(list.length === 2);`);
+        expect(result).toMatchObject({ missed: [], run: passed });
+      });
+
+      test("is refused if the library stores it out of sight", async () => {
+        const result = await analyze(`import { _extend } from "node:util"; ${lose} ${head}
+        new Thread(() => Reflect.get(heir, "data")).join();
+        try { _extend(lose({}).__lookupGetter__("__proto__").call(${value}), { data: list }); }
+        catch (error) { console.log(/^Cannot assign to .*data because built-in objects are read-only/.test(error.message)); }`);
+        expect(result).toMatchObject({ run: passed });
+      });
+    },
+  );
+
+  test.each(["d\\u00e9", "d\\ud800"])("is untracked code if it is not ASCII: %s", async name => {
+    const result = await analyze(`import { _extend } from "node:util"; ${lose} const list = [];
+      _extend(lose({}).__lookupGetter__("__proto__").call(1), { "${name}": list });
+      const same = Object(1)["${name}"];
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+});

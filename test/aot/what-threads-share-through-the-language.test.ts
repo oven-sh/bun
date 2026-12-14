@@ -588,3 +588,24 @@ test.concurrent.each([`reverse.call("")`, `concat.call(1n)[0]`, `map.call("a", (
     expect(result).toMatchObject({ missed: [], run: passed });
   },
 );
+
+test.concurrent.each([
+  ["RegExp", `const made = [].slice.call(source); made.length = list; same = made.length;`],
+  ["ArrayBuffer", `const made = [].slice.call(source); made[0] = list; same = [0].flatMap(() => made)[0][0];`],
+  ["Uint8Array", `[].map.call(source, value => value);`],
+  ["Iterator", `Iterator[Symbol.species] = function () { return list; }; same = [].slice.call(source);`],
+  [
+    "Error",
+    `const view = Object.assign(new Uint8Array(1), { list }); Error[Symbol.species] = function () { return view; };
+    same = view.slice.call(Object.setPrototypeOf(new Uint8Array(1), Error.prototype)).list;`,
+  ],
+])("an array that inherits from %s.prototype has that species", async (name, body) => {
+  const result = await analyze(`const list = []; let same;
+    const source = Object.setPrototypeOf([{ valueOf() { same = list; } }], ${name}.prototype);
+    ${body}
+    const thread = new Thread(it => void (it[1] = 1), same); // shared
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});

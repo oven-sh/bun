@@ -15,17 +15,31 @@ describe("hosted-git-info boundary conditions", () => {
         }),
       });
 
+      const asked = new Set<string>();
+      using proxy = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data(socket, request) {
+            asked.add(request.toString().split("\r\n")[0]);
+            socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+          },
+        },
+      });
+
       await using proc = Bun.spawn({
         cmd: [bunExe(), "install"],
         cwd: String(dir),
-        env: bunEnv,
+        env: { ...bunEnv, https_proxy: `http://127.0.0.1:${proxy.port}`, no_proxy: "", NO_PROXY: "" },
         stderr: "pipe",
-        stdout: "pipe",
+        stdout: "ignore",
       });
 
-      const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-      expect(stderr).not.toContain("panic");
+      expect(stderr).toContain(`error: dependency@${dependency} failed to resolve`);
+      expect([...asked]).toEqual(["CONNECT github.com:443 HTTP/1.1"]);
+      expect(exitCode).toBe(1);
     },
   );
 

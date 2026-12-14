@@ -527,12 +527,8 @@ pub(crate) struct Node {
     pub(crate) mixin: bool,
     pub(crate) function: bool,
     pub(crate) variable: bool,
-    /// Variable whose params start with a colon: how many leading bytes of the params aren't part of `value`.
-    pub(crate) value_skips: u32,
     /// `raws.identifier`
     pub(crate) identifier: Range,
-    /// True if `raws.ownSemicolon` is set.
-    own_semicolon: bool,
 }
 
 pub(crate) struct Tree {
@@ -563,6 +559,8 @@ struct Parser<'a> {
     last_node: NodeId,
     spaces: Range,
     semicolon: bool,
+    /// The last rule whose `raws.ownSemicolon` was set. The earlier ones can't be before a `;` any more.
+    rule_with_own_semicolon: Option<NodeId>,
     /// The next word isn't a custom property's name, even if it starts with `--`.
     is_custom_property_set: bool,
     /// Reused buffer for a statement's tokens.
@@ -585,6 +583,11 @@ fn is_placeholder(name: &[u8]) -> bool {
     name.strip_prefix(b"prettier-placeholder-")
         .and_then(|it| it.strip_suffix(b"-id"))
         .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+}
+
+/// `/^:(\s+)?/`: the start of a Less variable's params that isn't part of its `value`.
+pub(crate) fn leading_colon_len(params: &[u8]) -> Option<usize> {
+    Some(1 + text::leading_white_space_len(params.strip_prefix(b":")?))
 }
 
 /// `raw` in `postcss`. Returns the text of `tokens` without the comments that have a space next to them, or `None` if
@@ -773,11 +776,10 @@ impl<'a> Parser<'a> {
         if prev == 0 {
             return;
         }
-        let spaces = self.spaces;
-        let prev = self.node(prev);
-        if prev.kind == Kind::Rule && !prev.own_semicolon {
-            prev.end = Some(token.start + (spaces.end - spaces.start));
-            prev.own_semicolon = true;
+        let node = &mut self.nodes[prev as usize];
+        if node.kind == Kind::Rule && self.rule_with_own_semicolon != Some(prev) {
+            node.end = Some(token.start + (self.spaces.end - self.spaces.start));
+            self.rule_with_own_semicolon = Some(prev);
             self.spaces = Range::default();
         }
     }
@@ -1396,14 +1398,12 @@ impl<'a> Parser<'a> {
         );
         node.after_name = self.texts.join(last_colon, node.after_name);
         node.variable = true;
-        // `/^:(\s+)?/`
         let params = node
             .clean_params
             .as_deref()
             .unwrap_or_else(|| self.texts.of(node.params));
-        if let Some(rest) = params.strip_prefix(b":") {
-            node.value_skips = 1 + text::leading_white_space_len(rest) as u32;
-            let skipped = Range::new(node.params.start, node.params.start + node.value_skips);
+        if let Some(len) = leading_colon_len(params) {
+            let skipped = Range::new(node.params.start, node.params.start + len as u32);
             node.after_name = self.texts.join(node.after_name, skipped);
         }
         Ok(())
@@ -1669,6 +1669,7 @@ fn parse_from(
         last_node: 0,
         spaces: Range::default(),
         semicolon: false,
+        rule_with_own_semicolon: None,
         is_custom_property_set,
         token_buffer: Vec::new(),
         placeholder,

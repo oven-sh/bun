@@ -588,11 +588,8 @@ impl PEFile {
         // 3. A template that is itself a compiled executable gives up its payload
         self.remove_bun_section()?;
 
-        // Check for overflow before adding 8
-        if data_to_embed.len() > (u32::MAX - 8) as usize {
-            return Err(Error::Overflow);
-        }
-        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
+        // 8 for LE length prefix
+        let payload_len = u32::try_from(data_to_embed.len() + 8).map_err(|_| Error::Overflow)?;
 
         // 4. Choose the sections and make room for their headers
         let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];

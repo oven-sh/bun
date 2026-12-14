@@ -800,7 +800,11 @@ it("process.execPath", () => {
 
 it("process.uptime()", () => {
   expect(process.uptime()).toBeGreaterThan(0);
-  expect(Math.floor(process.uptime())).toBe(Math.floor(performance.now() / 1000));
+  const before = performance.now() / 1000;
+  const uptime = process.uptime();
+  const after = performance.now() / 1000;
+  expect(uptime).toBeGreaterThanOrEqual(before);
+  expect(uptime).toBeLessThanOrEqual(after);
 });
 
 it("process.umask()", () => {
@@ -3125,11 +3129,23 @@ describe.concurrent("process.exit()", () => {
   });
 });
 
-it("process.memoryUsage.arrayBuffers", () => {
-  const initial = process.memoryUsage().arrayBuffers;
-  const array = new ArrayBuffer(1024 * 1024 * 16);
-  array.buffer;
-  expect(process.memoryUsage().arrayBuffers).toBeGreaterThanOrEqual(initial + 16 * 1024 * 1024);
+it("process.memoryUsage.arrayBuffers", async () => {
+  // In a process of its own, where no buffer of another test is collected between the readings.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const initial = process.memoryUsage().arrayBuffers;
+      globalThis.array = new ArrayBuffer(1024 * 1024 * 16);
+      console.log(process.memoryUsage().arrayBuffers - initial);`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(Number(stdout)).toBeGreaterThanOrEqual(16 * 1024 * 1024);
+  expect(exitCode).toBe(0);
 });
 
 it("should handle user assigned `default` properties", async () => {

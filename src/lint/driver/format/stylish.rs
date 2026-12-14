@@ -137,18 +137,23 @@ pub(super) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+#[inline(never)]
 pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let color = meta.color;
+    let with_messages = || results.iter().filter(|it| !it.messages.is_empty());
     let mut counts = Counts::default();
+    with_messages().for_each(|it| counts.add(it.counts));
+    let total = counts.errors + counts.warnings;
+    if total == 0 {
+        return;
+    }
     let mut has_errors = false;
     let mut padded = 0usize;
-    let start = out.len();
     if color {
         out.extend_from_slice(RESET.open);
     }
     out.push(b'\n');
-    for result in results.iter().filter(|it| !it.messages.is_empty()) {
-        counts.add(result.counts);
+    for result in with_messages() {
         styled(out, color, &UNDERLINE, &result.path);
         out.push(b'\n');
         let rows: Vec<Row> = (result.messages.iter())
@@ -186,6 +191,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
         let is_padded = padded as u64 <= bun_lint::fix::MAX_STRING_LENGTH;
         let mut text = Vec::new();
         for (i, row) in rows.iter().enumerate() {
+            meta.make_room(out);
             has_errors |= row.level == Level::Error;
             text.clear();
             text.extend_from_slice(b"  ");
@@ -227,11 +233,6 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             }
         }
         out.extend_from_slice(b"\n\n");
-    }
-    let total = counts.errors + counts.warnings;
-    if total == 0 {
-        out.truncate(start);
-        return;
     }
     let summary = if has_errors { &RED } else { &YELLOW };
     let mut line = |text: &[u8]| {
@@ -306,6 +307,7 @@ fn write_file_as_oxlint(
     out.push(b'\n');
     let width = rows.iter().map(|it| it.position.len()).max().unwrap_or(0);
     for row in rows {
+        meta.make_room(out);
         row.position.resize(width, b' ');
         out.extend_from_slice(b"  ");
         styled_until_reset(out, color, &DIM, &row.position);

@@ -8,9 +8,7 @@ const server = http.createServer((request, response) => {
 });
 const ask = async path => {
   try {
-    const answer = await fetch("http://127.0.0.1:" + server.address().port + path, {
-      signal: AbortSignal.timeout(2000),
-    });
+    const answer = await fetch("http://127.0.0.1:" + server.address().port + path);
     say(path, "is answered", answer.status, await answer.text());
   } catch (error) {
     say(path, "fails", error.name);

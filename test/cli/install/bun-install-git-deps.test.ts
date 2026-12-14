@@ -4289,7 +4289,9 @@ for (const linker of ["hoisted", "isolated"] as const) {
       );
     }
     // It's a separate file, so editing one doesn't edit the other.
-    expect(lstatSync(join(checkout, "to-a-file.js")).ino).not.toBe(lstatSync(join(checkout, "index.js")).ino);
+    // A number rounds the ids of NTFS from 2 ** 53 on.
+    const inode = (name: string) => lstatSync(join(checkout, name), { bigint: true }).ino;
+    expect(inode("to-a-file.js")).not.toBe(inode("index.js"));
     // nothing that git or the install needed on the way is left beside the bare clone and the checkout
     expect(readdirSync(cache).filter(entry => !entry.endsWith(".git") && !entry.startsWith("@G@"))).toEqual([]);
     expect(exitCode).toBe(0);

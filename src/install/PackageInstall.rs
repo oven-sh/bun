@@ -2,6 +2,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use bun_collections::{ArrayHashMap, DynamicBitSet};
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
 #[cfg(windows)]
@@ -415,7 +416,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
             let name = entry.name.slice_u8();
-            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind) {
+            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind()) {
                 EntryKind::File if cfg!(windows) => {
                     sys::fstatat(dir, entry.name.as_zstr()).ok()?.st_ino
                 }
@@ -559,7 +560,7 @@ fn lay_links_below(
         }
         rel.truncate(dir_len);
         rel.extend_from_slice(name);
-        match crate::prune::entry_kind(src, name, entry.kind) {
+        match crate::prune::entry_kind(src, name, entry.kind()) {
             EntryKind::Directory => {
                 if let (Ok(src), Ok(dest)) = (
                     src.open_at_with(name, flags),
@@ -1033,27 +1034,25 @@ impl<'a> PackageInstall<'a> {
         skips_verify: bool,
         root_node_modules_dir: &Dir,
     ) -> bool {
-        let verified = match resolution.tag {
-            resolution::Tag::Git | resolution::Tag::Github => {
+        let verified = match resolution.kind() {
+            resolution::Kind::Git(repo) | resolution::Kind::Github(repo) => {
                 let lockfile = self.lockfile;
-                let resolved = resolution
-                    .repository()
-                    .resolved
-                    .slice(&lockfile.buffers.string_bytes);
+                let resolved = repo.resolved.slice(&lockfile.buffers.string_bytes);
                 self.verify_bun_tag(
                     &|tag| strings::eql_long(resolved, tag),
                     root_node_modules_dir,
                 )
             }
-            resolution::Tag::LocalTarball | resolution::Tag::RemoteTarball => self.verify_bun_tag(
-                &|tag| tarball_tag_matches(tag, integrity, skips_verify),
-                root_node_modules_dir,
-            ),
-            resolution::Tag::Root => self.verify_directory_exists(root_node_modules_dir),
-            resolution::Tag::Symlink | resolution::Tag::Workspace => {
+            resolution::Kind::LocalTarball(_) | resolution::Kind::RemoteTarball(_) => self
+                .verify_bun_tag(
+                    &|tag| tarball_tag_matches(tag, integrity, skips_verify),
+                    root_node_modules_dir,
+                ),
+            resolution::Kind::Root => self.verify_directory_exists(root_node_modules_dir),
+            resolution::Kind::Symlink(_) | resolution::Kind::Workspace(_) => {
                 self.verify_link(root_node_modules_dir)
             }
-            resolution::Tag::Folder => {
+            resolution::Kind::Folder(_) => {
                 let tree_id = self.node_modules.tree_id;
                 if self.lockfile.is_workspace_tree_id(tree_id)
                     || self.lockfile.is_folder_tree_id(tree_id)
@@ -1436,13 +1435,10 @@ impl PackageFiles<'_> {
 
         #[cold]
         fn copy_failed(err: crate::Error, path: &OSPathSlice, file: &mut Vec<u8>) -> crate::Error {
-            use std::io::Write;
-            write!(
-                file,
+            file.push_fmt(format_args!(
                 "{}",
                 bun_core::fmt::fmt_os_path(path, Default::default())
-            )
-            .expect("infallible: in-memory write");
+            ));
             err
         }
         let mut failed_file = Vec::new();

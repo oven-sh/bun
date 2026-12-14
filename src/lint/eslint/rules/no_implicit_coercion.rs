@@ -161,15 +161,6 @@ fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, recommendation: &[u8]) -> Fix {
     }
 }
 
-/// Returns the type that `node` converts its operand to, for oxlint's message.
-fn type_of_coercion(node: Expr) -> &'static str {
-    match (node.unary_op(), node.binary_op()) {
-        (Some(UnOp::Not | UnOp::BitNot), _) => "boolean",
-        (Some(_), _) | (_, Some(BinOp::Mul | BinOp::Sub)) => "number",
-        _ => "string",
-    }
-}
-
 fn report<'a>(node: Expr<'a>, recommendation: &[u8], remedy: Remedy, cx: &Cx<'a, NoImplicitCoercion>) {
     // `"BinaryExpression:exit"`
     let mut report = cx
@@ -177,12 +168,12 @@ fn report<'a>(node: Expr<'a>, recommendation: &[u8], remedy: Remedy, cx: &Cx<'a,
         .when(if node.tag() == ExprTag::Binary { When::Leaving } else { When::Entering })
         .data("recommendation", recommendation.to_vec());
     if cx.language().is_oxlint() {
-        let kind = type_of_coercion(node);
-        report = report.data("type", kind).help(match kind {
-            "boolean" => "Use `Boolean(value)` instead",
-            "number" => "Use `Number(value)` instead",
-            _ => "Use `String(value)` instead",
-        });
+        let (converted_to, help) = match (node.unary_op(), node.binary_op()) {
+            (Some(UnOp::Not | UnOp::BitNot), _) => ("boolean", "Use `Boolean(value)` instead"),
+            (Some(_), _) | (_, Some(BinOp::Mul | BinOp::Sub)) => ("number", "Use `Number(value)` instead"),
+            _ => ("string", "Use `String(value)` instead"),
+        };
+        report = report.data("type", converted_to).help(help);
     }
     // ESLint's suggestion is a fix in oxlint, and was one in ESLint 8.
     let remedy = match remedy {

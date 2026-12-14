@@ -1,6 +1,6 @@
 // The same `match` over one enum written out arm for arm in two functions is
 // a method the enum lacks; matches that differ anywhere are different code.
-
+#![allow(reimplemented_helper)]
 use std::fmt;
 
 pub enum Step {

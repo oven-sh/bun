@@ -1467,7 +1467,7 @@ test("a FileHandle in transferList but not in workerData is detached without lea
   fs.writeFileSync(script, `import { parentPort } from "worker_threads"; parentPort.postMessage("ok");`);
   const fh = await fs.promises.open(file, "r");
   const fd = fh.fd;
-  const ino = fs.fstatSync(fd).ino;
+  const { ino } = fs.fstatSync(fd, { bigint: true });
   const worker = new Worker(script, { workerData: {}, transferList: [fh as any] } as any);
   const [message] = await once(worker, "message");
   expect(message).toBe("ok");
@@ -1479,7 +1479,7 @@ test("a FileHandle in transferList but not in workerData is detached without lea
   // or a descriptor that no longer refers to our file.
   let closedOrRecycled = false;
   try {
-    closedOrRecycled = fs.fstatSync(fd).ino !== ino;
+    closedOrRecycled = fs.fstatSync(fd, { bigint: true }).ino !== ino;
   } catch (e: any) {
     closedOrRecycled = e.code === "EBADF";
   }

@@ -1,8 +1,9 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { dirname } from "path";
 
-// These tests install npm packages, so they need a longer timeout
-setDefaultTimeout(30_000);
+// The copy that jsdom depends on. `node-fetch` is built in.
+const formData = require.resolve("form-data", { paths: [dirname(require.resolve("jsdom/package.json"))] });
 
 // Test for GitHub issue #26225
 // Multipart uploads using form-data + node-fetch@2 + fs.createReadStream() are truncated
@@ -31,17 +32,10 @@ test("node-fetch with form-data and fs.createReadStream works correctly", async 
   });
 
   using dir = tempDir("test-26225", {
-    "package.json": JSON.stringify({
-      name: "test-26225",
-      dependencies: {
-        "form-data": "^4.0.0",
-        "node-fetch": "^2.7.0",
-      },
-    }),
     "client.js": `
 const fs = require('fs');
 const path = require('path');
-const FormData = require('form-data');
+const FormData = require(${JSON.stringify(formData)});
 const fetch = require('node-fetch');
 
 const tmpFile = path.join(__dirname, 'test.txt');
@@ -65,17 +59,6 @@ fetch('http://localhost:${server.port}', {
   });
 `,
   });
-
-  // Install dependencies
-  const installProc = Bun.spawn({
-    cmd: [bunExe(), "install"],
-    cwd: String(dir),
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const installExitCode = await installProc.exited;
-  expect(installExitCode).toBe(0);
 
   // Run the client
   const proc = Bun.spawn({
@@ -121,12 +104,6 @@ test("node-fetch with async iterable body still works", async () => {
   });
 
   using dir = tempDir("test-26225-async", {
-    "package.json": JSON.stringify({
-      name: "test-26225-async",
-      dependencies: {
-        "node-fetch": "^2.7.0",
-      },
-    }),
     "client.js": `
 const fetch = require('node-fetch');
 
@@ -148,17 +125,6 @@ fetch('http://localhost:${server.port}', {
   });
 `,
   });
-
-  // Install dependencies
-  const installProc = Bun.spawn({
-    cmd: [bunExe(), "install"],
-    cwd: String(dir),
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const installExitCode = await installProc.exited;
-  expect(installExitCode).toBe(0);
 
   // Run the client
   const proc = Bun.spawn({
@@ -216,17 +182,10 @@ test("node-fetch with form-data and large file stream", async () => {
   });
 
   using dir = tempDir("test-26225-large", {
-    "package.json": JSON.stringify({
-      name: "test-26225-large",
-      dependencies: {
-        "form-data": "^4.0.0",
-        "node-fetch": "^2.7.0",
-      },
-    }),
     "client.js": `
 const fs = require('fs');
 const path = require('path');
-const FormData = require('form-data');
+const FormData = require(${JSON.stringify(formData)});
 const fetch = require('node-fetch');
 
 const fileSize = ${fileSize};
@@ -251,17 +210,6 @@ fetch('http://localhost:${server.port}', {
   });
 `,
   });
-
-  // Install dependencies
-  const installProc = Bun.spawn({
-    cmd: [bunExe(), "install"],
-    cwd: String(dir),
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const installExitCode = await installProc.exited;
-  expect(installExitCode).toBe(0);
 
   // Run the client
   const proc = Bun.spawn({

@@ -28,6 +28,7 @@ use bun_jsc::{
 };
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::{Path, portable};
+use bun_ptr::RefPtr;
 use bun_sys::{E, Fd, File, Mode, O, S, Stat};
 use bun_zip::{CodePage, Compression, DosTime, EntryKind, Problem, Source as _};
 use bun_zlib::deflate::Container;
@@ -111,19 +112,31 @@ pub(crate) struct Archive {
 }
 
 /// The range of its store that `blob` covers, without its name and type. Free to cross threads.
-fn contents_of(blob: &Blob, global: &JSGlobalObject) -> Option<Blob> {
-    let contents = Blob::init_with_store(blob.store()?.clone(), global);
+fn contents_of(blob: &Blob) -> Option<Blob> {
+    let contents = Blob::init_with_store(blob.store()?.clone());
     contents.offset.set(blob.offset.get());
     contents.size.set(blob.size.get());
     Some(contents)
 }
 
-struct BlobBytes(Blob);
+struct StoreRange {
+    store: RefPtr<Store>,
+    offset: u64,
+    size: u64,
+}
 
-impl AsRef<[u8]> for BlobBytes {
+impl AsRef<[u8]> for StoreRange {
     fn as_ref(&self) -> &[u8] {
-        self.0.shared_view()
+        self.store.view(self.offset, self.size)
     }
+}
+
+fn store_range(blob: &Blob) -> Option<StoreRange> {
+    Some(StoreRange {
+        store: blob.store()?.clone(),
+        offset: blob.offset.get(),
+        size: blob.size.get(),
+    })
 }
 
 fn file_range(blob: &Blob) -> Option<FileRange> {
@@ -668,9 +681,9 @@ impl Contents {
 
         // For Blob, ref the existing store (zero-copy)
         if let Some(blob) = data.as_class_ref::<Blob>()
-            && let Some(data) = contents_of(&blob, global)
+            && let Some(data) = contents_of(&blob)
                 // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
-                .or_else(|| expects_format.then(|| blob_of(Vec::new(), global)))
+                .or_else(|| expects_format.then(|| blob_of(Vec::new())))
         {
             let gzip = options.gzip_around(global, known, None)?;
             return Ok(Self::packed(data, known, gzip, options.reading.clone()));
@@ -679,7 +692,7 @@ impl Contents {
         // For ArrayBuffer/TypedArray, copy the data
         if let Some(array_buffer) = data.as_array_buffer(global) {
             let gzip = options.gzip_around(global, known, None)?;
-            let data = blob_of(try_to_vec(array_buffer.slice())?, global);
+            let data = blob_of(try_to_vec(array_buffer.slice())?);
             return Ok(Self::packed(data, known, gzip, options.reading.clone()));
         }
 
@@ -811,12 +824,12 @@ impl Contents {
                 // What it has against the name should come up before anything is overwritten.
                 (Tarball::new().add(&name, b"-", None, now)).map_err(refused)?;
             }
-            let shared = blob.as_ref().and_then(|blob| contents_of(blob, global));
+            let shared = blob.as_ref().and_then(|blob| store_range(blob));
             files.push(NewFile {
                 name: name.into(),
                 origin: match (on_disk, shared, data) {
                     (Some(range), ..) => Origin::File(range),
-                    (None, Some(shared), _) => Origin::Memory(Arc::new(BlobBytes(shared))),
+                    (None, Some(shared), _) => Origin::Memory(Arc::new(shared)),
                     (None, None, Utf8Bytes::Owned(text)) => Origin::Memory(Arc::new(text)),
                     (None, None, data) => Origin::Memory(Arc::new(try_to_vec(&data)?)),
                 },
@@ -852,7 +865,7 @@ impl Contents {
 
         Ok(match (tarball, recipe) {
             (Some(tarball), Recipe::Tar { gzip }) => Self::packed(
-                blob_of(tarball.writer.finish(true).map_err(fail)?, global),
+                blob_of(tarball.writer.finish(true).map_err(fail)?),
                 Known::Certain(Format::Tar),
                 gzip,
                 Reading::default(),
@@ -914,8 +927,8 @@ impl Contents {
 }
 
 /// `Blob::init` makes no store for no bytes.
-fn blob_of(data: Vec<u8>, global: &JSGlobalObject) -> Blob {
-    Blob::init_with_store(Store::init(data), global)
+fn blob_of(data: Vec<u8>) -> Blob {
+    Blob::init_with_store(Store::init(data))
 }
 
 struct Span {
@@ -1333,7 +1346,11 @@ impl Opened {
             Some(range) if !range.is_stream().map_err(Failure::Read)? => {
                 range.open().map(|(input, stat)| (input, Some(stat)))?
             }
-            None if !data.is_s3() => (Input::Memory(Arc::new(BlobBytes(data.dupe()))), None),
+            None if !data.is_s3()
+                && let Some(range) = store_range(data) =>
+            {
+                (Input::Memory(Arc::new(range)), None)
+            }
             _ => return Ok(None),
         };
         Ok(Some(Self { input, stat, known }))
@@ -1910,7 +1927,7 @@ impl Task {
             Outcome::Bytes(bytes) if matches!(self.operation, Operation::Bytes) => {
                 return JSValue::create_buffer(global, bytes);
             }
-            Outcome::Bytes(bytes) => blob_of(bytes, global),
+            Outcome::Bytes(bytes) => blob_of(bytes),
             Outcome::Ready => self.ready_blob().to_blob(),
         };
         let Operation::WriteToBlob {
@@ -2003,7 +2020,7 @@ impl ReadBytesHandler for WaitingForBytes {
         match result {
             ReadBytesResult::Ok(bytes) => {
                 if let Contents::Packed { data, .. } = &mut self.task.contents {
-                    *data = Located::new(blob_of(bytes, global));
+                    *data = Located::new(blob_of(bytes));
                 }
                 let cx = global.js_thread(global.bun_vm().context_of(self.context));
                 bun_jsc::Job::<Task>::schedule(&cx, self.task, self.js);
@@ -2022,7 +2039,7 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
     let map = JSMap::create(global);
     let map_ref = JSMap::from_js(&map).expect("a Map was just made");
     for entry in files {
-        let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
+        let blob = Blob::create_with_bytes_and_allocator(entry.data, false);
         blob.interface.set(BlobInterface::File);
         blob.name.set(bun_core::String::clone_utf8(&entry.path));
         blob.last_modified.set(match entry.modified {

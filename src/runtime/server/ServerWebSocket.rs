@@ -733,7 +733,7 @@ impl ServerWebSocket {
                     return Err(bun_jsc::JsError::OutOfMemory);
                 }
                 bytes.extend_from_slice(data);
-                Ok(Blob::init(bytes, global_this).into_js(global_this))
+                Ok(Blob::init(bytes).into_js(global_this))
             }
         }
     }

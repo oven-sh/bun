@@ -284,22 +284,22 @@ fn hint<'a>(range: Span, file: &'a File<'a>) -> Option<String> {
         cause = list.before(cause.span().start)?;
     }
     let line = file.line_of(cause.span().start);
-    let (jump, construct) = match cause.tag() {
-        StmtTag::Return => ("return", ""),
-        StmtTag::Throw => ("throw", ""),
-        StmtTag::Break => ("break", ""),
-        StmtTag::Continue => ("continue", ""),
-        StmtTag::While | StmtTag::DoWhile | StmtTag::For => {
-            return Some(format!("The loop on line {line} only exits by return or throw."));
-        }
-        StmtTag::If => ("", "if"),
-        StmtTag::Switch => ("", "switch"),
-        StmtTag::Try => ("", "try"),
-        _ => ("", "statement"),
+    let nothing_after = |jump: &str| format!("Nothing runs after the {jump} on line {line}.");
+    let every_path_through = |construct: &str| {
+        format!("Every path through the {construct} on line {line} ends in return, throw, break or continue.")
     };
-    Some(match construct {
-        "" => format!("Nothing runs after the {jump} on line {line}."),
-        _ => format!("Every path through the {construct} on line {line} ends in return, throw, break or continue."),
+    Some(match cause.tag() {
+        StmtTag::Return => nothing_after("return"),
+        StmtTag::Throw => nothing_after("throw"),
+        StmtTag::Break => nothing_after("break"),
+        StmtTag::Continue => nothing_after("continue"),
+        StmtTag::While | StmtTag::DoWhile | StmtTag::For => {
+            format!("The loop on line {line} only exits by return or throw.")
+        }
+        StmtTag::If => every_path_through("if"),
+        StmtTag::Switch => every_path_through("switch"),
+        StmtTag::Try => every_path_through("try"),
+        _ => every_path_through("statement"),
     })
 }
 

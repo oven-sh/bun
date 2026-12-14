@@ -7,7 +7,7 @@ use bun_semver as semver;
 use crate::dependency;
 use crate::lockfile::{DependencyIDSlice, DependencySlice};
 use crate::npm;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::Kind as ResolutionKind;
 use crate::{
     DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution, invalid_package_id,
 };
@@ -23,9 +23,9 @@ impl PackageManager {
         name_hash: PackageNameHash,
         resolution: &Resolution,
     ) -> Option<semver::version::Formatter<'_, u64>> {
-        match resolution.tag {
-            ResolutionTag::Npm => {
-                let npm_version = resolution.npm().version;
+        match resolution.kind() {
+            ResolutionKind::Npm(npm) => {
+                let npm_version = npm.version;
                 if npm_version.tag.has_pre() {
                     // TODO:
                     return None;

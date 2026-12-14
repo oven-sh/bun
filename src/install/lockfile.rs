@@ -32,7 +32,7 @@ use crate::package_manager::WorkspaceFilter;
 use crate::package_manager_real::{
     Options as PackageManagerOptions, options::LogLevel, populate_manifest_cache,
 };
-use crate::resolution_real::{self as resolution, Resolution, TaggedValue};
+use crate::resolution_real::{self as resolution, Kind as ResolutionKind, Resolution, TaggedValue};
 use crate::string_builder;
 use crate::update_request::UpdateRequest;
 use crate::{
@@ -716,14 +716,10 @@ impl Lockfile {
         for is_member in [true, false] {
             for id in 0..packages_len {
                 let resolution = self.packages.items_resolution()[id];
-                let (stored, tagged): (_, fn(_) -> _) = match (resolution.tag, is_member) {
-                    (ResolutionTag::Workspace, true) => {
-                        (*resolution.workspace(), TaggedValue::Workspace)
-                    }
-                    (ResolutionTag::Folder, false) => (*resolution.folder(), TaggedValue::Folder),
-                    (ResolutionTag::Symlink, false) => {
-                        (*resolution.symlink(), TaggedValue::Symlink)
-                    }
+                let (stored, tagged): (_, fn(_) -> _) = match (resolution.kind(), is_member) {
+                    (ResolutionKind::Workspace(&path), true) => (path, TaggedValue::Workspace),
+                    (ResolutionKind::Folder(&path), false) => (path, TaggedValue::Folder),
+                    (ResolutionKind::Symlink(&path), false) => (path, TaggedValue::Symlink),
                     _ => continue,
                 };
                 if !strings::contains_char(self.str(&stored), b'\\') {
@@ -788,10 +784,9 @@ impl Lockfile {
         for (pkg_resolution, pkg_dependencies) in
             (pkgs.items_resolution().iter()).zip(pkgs.items_dependencies())
         {
-            let pkg_dir: SemverString = match pkg_resolution.tag {
-                ResolutionTag::Root => SemverString::default(),
-                ResolutionTag::Workspace => *pkg_resolution.workspace(),
-                ResolutionTag::Folder => *pkg_resolution.folder(),
+            let pkg_dir: SemverString = match pkg_resolution.kind() {
+                ResolutionKind::Root => SemverString::default(),
+                ResolutionKind::Workspace(&dir) | ResolutionKind::Folder(&dir) => dir,
                 _ => continue,
             };
             for dep in pkg_dependencies.mut_(self.buffers.dependencies.as_mut_slice()) {
@@ -875,9 +870,9 @@ impl Lockfile {
     /// compare.
     pub(crate) fn package_version(&self, id: PackageID) -> Option<Semver::Version> {
         let resolution = &self.packages.items_resolution()[id as usize];
-        match resolution.tag {
-            ResolutionTag::Npm => Some(resolution.npm().version),
-            ResolutionTag::Workspace => self
+        match resolution.kind() {
+            ResolutionKind::Npm(npm) => Some(npm.version),
+            ResolutionKind::Workspace(_) => self
                 .workspace_versions
                 .get(&self.packages.items_name_hash()[id as usize])
                 .copied(),
@@ -1020,8 +1015,10 @@ impl Lockfile {
     /// may own that folder, so nothing is ever deleted from its `node_modules`.
     pub(crate) fn is_member_outside(&self, pkg_id: PackageID) -> bool {
         let res = &self.packages.items_resolution()[pkg_id as usize];
-        res.tag == ResolutionTag::Workspace
-            && self.is_member_path_outside(res.workspace().slice(&self.buffers.string_bytes))
+        let ResolutionKind::Workspace(path) = res.kind() else {
+            return false;
+        };
+        self.is_member_path_outside(path.slice(&self.buffers.string_bytes))
     }
 
     pub(crate) fn is_member_path_outside(&self, path: &[u8]) -> bool {
@@ -1210,7 +1207,7 @@ impl Lockfile {
         (self.packages.items_resolution().iter())
             .zip(self.packages.items_dependencies())
             .find(|(resolution, _)| {
-                resolution.tag == ResolutionTag::Folder && resolution.folder().slice(buf) == path
+                matches!(resolution.kind(), ResolutionKind::Folder(dir) if dir.slice(buf) == path)
             })
             .map_or(&[][..], |(_, rows)| {
                 rows.get(self.buffers.dependencies.as_slice())
@@ -1834,9 +1831,10 @@ impl Lockfile {
             let pkg_res = pkg_resolutions[i];
             let pkg_bin = &mut pkg_bins[i];
 
-            if pkg_res.tag != ResolutionTag::Npm
-                || only.is_some_and(|only| !only.contains(&(i as PackageID)))
-            {
+            let ResolutionKind::Npm(npm) = pkg_res.kind() else {
+                continue;
+            };
+            if only.is_some_and(|only| !only.contains(&(i as PackageID))) {
                 continue;
             }
             let pkg_name_str = pkg_name.slice(self.buffers.string_bytes.as_slice());
@@ -1851,7 +1849,7 @@ impl Lockfile {
                 continue;
             };
 
-            let npm_ver = pkg_res.npm().version;
+            let npm_ver = npm.version;
             let Some(pkg) = manifest.find_by_version(npm_ver) else {
                 continue;
             };
@@ -1859,7 +1857,7 @@ impl Lockfile {
             // The manifest's metadata is only used if the locked tarball is the one that it
             // describes.
             let buf = self.buffers.string_bytes.as_slice();
-            let url = pkg_res.npm().url.slice(buf);
+            let url = npm.url.slice(buf);
             let locked_integrity = pkg_metas[i].integrity;
             let is_from_registry = url.is_empty()
                 || bun_lock::url_is_under_registry(
@@ -1967,8 +1965,8 @@ impl<'a> Printer<'a> {
             let _ = sys::chdir(&Path::from(bun_paths::dirname_or_root(&lockfile_path)));
         }
 
-        // An entry point (`bun bun.lockb`): the resolver FS singleton may not exist yet.
-        let _ = FileSystem::init(None)?;
+        // An entry point (`bun bun.lockb`): the resolver FS singleton may not be initialized yet.
+        FileSystem::init(None)?;
 
         let mut lockfile = Box::<Lockfile>::default();
 
@@ -2097,8 +2095,7 @@ impl Lockfile {
     pub fn npm_integrity(&self, name: &[u8], version: Semver::Version) -> Option<crate::Integrity> {
         let resolutions = self.packages.items_resolution();
         let id = (0..resolutions.len()).find(|&id| {
-            resolutions[id].tag == ResolutionTag::Npm
-                && resolutions[id].npm().version.eql(version)
+            matches!(resolutions[id].kind(), ResolutionKind::Npm(npm) if npm.version.eql(version))
                 && self.str(&self.packages.items_name()[id]) == name
         })?;
         Some(self.packages.items_meta()[id].integrity)
@@ -2305,9 +2302,9 @@ impl Lockfile {
             if res.tag == ResolutionTag::Root && dep.version.tag() == dependency::Tag::Workspace {
                 dep.version.value = dependency::Value::Workspace(SemverString::from(b"."));
             }
-            if res.tag != ResolutionTag::Workspace {
+            let ResolutionKind::Workspace(&path) = res.kind() else {
                 continue;
-            }
+            };
             // This peer was tagged as a workspace link when the lockfile was loaded. A published
             // version that its range accepts may have been added since, so the range is parsed
             // again.
@@ -2369,7 +2366,7 @@ impl Lockfile {
             if !linked {
                 continue;
             }
-            dep.version.value = dependency::Value::Workspace(*res.workspace());
+            dep.version.value = dependency::Value::Workspace(path);
         }
     }
 
@@ -2426,9 +2423,9 @@ impl Lockfile {
                 return false;
             }
         }
-        let Some(id) = (self.packages.items_resolution().iter()).position(|res| {
-            res.tag == ResolutionTag::Workspace && res.workspace().slice(buf) == path
-        }) else {
+        let Some(id) = (self.packages.items_resolution().iter()).position(
+            |res| matches!(res.kind(), ResolutionKind::Workspace(dir) if dir.slice(buf) == path),
+        ) else {
             return false;
         };
         let bound = &mut self.buffers.resolutions[dep_id as usize];
@@ -2595,11 +2592,10 @@ impl Lockfile {
         // queue order, so which versions one finds here does not depend on which manifest arrived
         // first.
         let try_satisfies_dedupe = |id: PackageID| -> bool {
-            let existing = &resolutions[id as usize];
-            if existing.tag != ResolutionTag::Npm
-                || !npm_version
-                    .is_some_and(|range| range.satisfies(existing.npm().version, buf, buf))
-            {
+            let ResolutionKind::Npm(existing) = resolutions[id as usize].kind() else {
+                return false;
+            };
+            if !npm_version.is_some_and(|range| range.satisfies(existing.version, buf, buf)) {
                 return false;
             }
             // A range only moves down from the major version it would pick itself onto a version
@@ -2608,8 +2604,10 @@ impl Lockfile {
                 || self
                     .exact_pinned
                     .is_set_allow_out_of_bound(id as usize, false)
-                || resolution.tag != ResolutionTag::Npm
-                || existing.npm().version.major >= resolution.npm().version.major
+                || match resolution.kind() {
+                    ResolutionKind::Npm(npm) => existing.version.major >= npm.version.major,
+                    _ => true,
+                }
         };
         let skipped = |id: PackageID| -> bool {
             skip_only_bundled
@@ -3472,12 +3470,12 @@ impl Lockfile {
         let npm_group = &version.try_npm()?.version;
         let buf = self.buffers.string_bytes.as_slice();
         let resolutions = self.packages.items_resolution();
-        // Root, workspace and folder packages are in the same name index, and `npm()` is only valid
-        // for npm packages.
+        // Root, workspace and folder packages are in the same name index.
         candidates.iter().copied().find(|&id| {
-            let resolution = &resolutions[id as usize];
-            resolution.tag == ResolutionTag::Npm
-                && npm_group.satisfies(resolution.npm().version, dependency_buf, buf)
+            let ResolutionKind::Npm(npm) = resolutions[id as usize].kind() else {
+                return false;
+            };
+            npm_group.satisfies(npm.version, dependency_buf, buf)
         })
     }
 }
@@ -3674,12 +3672,14 @@ impl Lockfile {
         // resolved package's real name, not the dependency alias, so an
         // `npm:`-aliased package can't inherit trust from a default-trusted
         // name.
-        if resolution.tag != ResolutionTag::Npm || !default_trusted_dependencies::has(pkg_name) {
+        let ResolutionKind::Npm(npm) = resolution.kind() else {
+            return false;
+        };
+        if !default_trusted_dependencies::has(pkg_name) {
             return false;
         }
 
         let buf = self.buffers.string_bytes.as_slice();
-        let npm = resolution.npm();
         let url = npm.url.slice(buf);
         if url.is_empty() {
             return true;

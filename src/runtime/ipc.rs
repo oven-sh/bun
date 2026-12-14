@@ -935,7 +935,7 @@ pub(crate) struct SendQueue {
 
 #[derive(Copy, Clone)]
 pub(crate) enum SendQueueOwner {
-    Subprocess(core::ptr::NonNull<crate::api::bun::subprocess::Subprocess<'static>>),
+    Subprocess(core::ptr::NonNull<crate::api::bun::subprocess::Subprocess>),
     Instance,
 }
 

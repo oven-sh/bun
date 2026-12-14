@@ -540,8 +540,7 @@ impl ByteStream {
         }
         self.has_received_last_chunk.set(true);
         self.on_cancel();
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     #[inline]

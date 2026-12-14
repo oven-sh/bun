@@ -17,11 +17,12 @@ function named(arguments, h = () => arguments) { var arguments = 3; return [argu
 function simple(a) { var arguments; return arguments.length; }
 function rest(...a) { var arguments; return arguments.length; }
 function declared(h = () => arguments) { function arguments() {} return [typeof arguments, typeof h()]; }
-console.log(stored(), unstored(), storedLater(), inClosure(undefined, 1), inBlock(), named(1), simple(1, 2), rest(1, 2, 3), declared());
+const answers = [stored(), unstored(), storedLater(), inClosure(undefined, 1), inBlock(), named(1), simple(1, 2), rest(1, 2, 3), declared()];
+console.log(answers.map(answer => JSON.stringify(answer)).join(" "));
 console.log({ method(h = () => arguments) { var arguments = 4; return [arguments, typeof h()]; } }.method());
 for (const value of (function* (h = () => arguments) { var arguments = 5; yield arguments; yield typeof h(); })()) console.log(value);
 `,
-    `[ "object", 0 ] true [ true, false, "object" ] [ true, "set", 2 ] [ 2, "object" ] [ 3, 1 ] 2 3 [ "function", "object" ]
+    `["object",0] true [true,false,"object"] [true,"set",2] [2,"object"] [3,1] 2 3 ["function","object"]
 [ 4, "object" ]
 5
 object

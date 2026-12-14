@@ -213,6 +213,13 @@ const cases = {
       o => Object.entries(o).map(entry => entry[1]),
       o => Object.values({ ...o }),
       o => Object.values(Object.assign({}, o)),
+      o => Object.values(Object.assign(new Instance(), o)),
+      o => {
+        let calls = 0;
+        const copy = Object.assign(Object.defineProperty({}, 1, { set: () => calls++ }), o);
+        same(calls, 1);
+        return Object.values(copy);
+      },
     ];
     const [early, late] = [0, 98];
     for (const box of [n => n, n => n + 0.5, n => "" + n]) {

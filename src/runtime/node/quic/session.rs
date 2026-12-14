@@ -362,7 +362,7 @@ pub(crate) struct QuicSession {
     close_reported: Cell<bool>,
     destroyed: Cell<bool>,
     application_options_js: StrongOptional,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     global: Cell<*const JSGlobalObject>,
 }
 
@@ -416,7 +416,7 @@ impl QuicSession {
             close_reported: Cell::new(false),
             destroyed: Cell::new(false),
             application_options_js: StrongOptional::empty(),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             global: Cell::new(core::ptr::from_ref(global)),
         }
     }
@@ -574,7 +574,7 @@ impl QuicSession {
         }
     }
     pub(super) fn handle(&self) -> JSValue {
-        self.this_value.get().get()
+        self.this_value.get_or_undefined()
     }
     pub(super) fn apply_options(&self, global: &JSGlobalObject, options: JSValue) -> JsResult<()> {
         if !options.is_object() {
@@ -1601,7 +1601,7 @@ impl QuicSession {
         }
         self.endpoint_js.clear();
         self.application_options_js.clear();
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
     }
 
     pub(crate) fn get_remote_address(&self, cx: &mut JsScope<'_>) -> JSValue {

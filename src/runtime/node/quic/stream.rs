@@ -151,7 +151,7 @@ pub(crate) struct QuicStream {
     session: Cell<*mut QuicSession>,
     pub(super) key: Key,
     session_js: StrongOptional,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     state: Cell<*mut StreamState>,
     stats: Cell<*mut u64>,
     pub(super) outbound: JsCell<Outbound>,
@@ -201,7 +201,7 @@ impl QuicStream {
             session: Cell::new(core::ptr::from_ref(session).cast_mut()),
             key,
             session_js: StrongOptional::create(session_handle, global),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             outbound: JsCell::new(Outbound::default()),
@@ -433,7 +433,7 @@ impl QuicStream {
     }
 
     pub(super) fn handle(&self) -> JSValue {
-        self.this_value.get().get()
+        self.this_value.get_or_undefined()
     }
     pub(super) fn pre_reset_code(&self) -> Option<u64> {
         self.with_state(|s| (s.reset != 0).then_some(s.reset_code))
@@ -450,7 +450,7 @@ impl QuicStream {
         self.was_pending.get()
     }
     pub(super) fn release_close_root(&self) {
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
     }
 
     pub(super) fn mark_wrote_to_lsquic(&self) {
@@ -827,7 +827,7 @@ impl QuicStream {
         }
         self.wakeup.set(None);
         self.session_js.clear();
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
     }
 
     /// Replaces `on_stream_close` after `QuicEndpoint::detach_for_finalize`.

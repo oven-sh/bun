@@ -1981,6 +1981,7 @@
     "aot/an-import-by-name-waits-for-a-pending-factory.test.ts",
     "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts",
     "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts",
+    "aot/the-transpiler-is-made-when-a-program-first-needs-it.test.ts",
     "aot/files-that-import-many-files-start-them-by-their-requests.test.ts",
     "aot/objects-of-one-literal-have-room-for-their-own-names.test.ts",
     "aot/type-errors-behind-computed-imports.test.ts",

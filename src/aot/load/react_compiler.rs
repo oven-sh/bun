@@ -1,7 +1,7 @@
 pub(super) mod module_items;
 mod names_bound_again;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod write_bindings;
 mod write_expressions;
 mod write_statements;
@@ -9,7 +9,7 @@ mod writer;
 
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
-use bun_ast::{Loader, Loc};
+use bun_ast::{Kind, Loader, Loc, Log, Source};
 use bun_js_parser::Define;
 use bun_react_compiler::diagnostics::CompilerError;
 use bun_react_compiler::environment::is_hook_name;
@@ -26,7 +26,7 @@ use self::names_bound_again::find_name_bound_elsewhere;
 use self::writer::{TreeWriter, UnsupportedNode};
 use crate::diagnostics::LoadMessages;
 use crate::load::is_in_node_modules;
-use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
+use crate::load::source_provider::{ComponentFile, Failed, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
 use crate::options::PathFilter;
 
@@ -155,14 +155,20 @@ impl<'a> ReactCompiler<'a> {
             settings: request.settings,
             is_entry_point: request.import_meta_main != Some(false),
         };
-        let is_parsed = self.provider.compile_components(&file, &mut output);
-        match output.failure {
-            Some(Failure::Compiler(text)) => self.report_compiler_error(&text, request.path),
-            Some(Failure::Writer(name)) => self.report_unsupported_node(name, request.path),
-            None if is_parsed => {
+        let mut log = Log::init();
+        let parsed = self
+            .provider
+            .compile_components(&file, &mut output, &mut log);
+        match (output.failure, parsed) {
+            (Some(Failure::Compiler(text)), _) => self.report_compiler_error(&text, request.path),
+            (Some(Failure::Writer(name)), _) => self.report_unsupported_node(name, request.path),
+            (None, Ok(())) => {
                 return Some(output.writer?.into_file(arena, request.module_format));
             }
-            None => {}
+            (None, Err(Failed)) => {
+                let left_undone = "The React Compiler skips this file";
+                warn_of_refused_parse(self.messages, request, &log, left_undone);
+            }
         }
         None
     }
@@ -191,6 +197,35 @@ impl<'a> ReactCompiler<'a> {
             );
         });
     }
+}
+
+/// Bun's bundler refuses a file that the build has parsed, and `said` holds its errors. Warns at the first of them of
+/// what the build leaves undone. Of a file with syntax errors of the build's own parser, only those are reported.
+pub(crate) fn warn_of_refused_parse(
+    messages: &LoadMessages,
+    request: &EarlyTransformRequest<'_, '_>,
+    said: &Log,
+    left_undone: &str,
+) {
+    let tree = &*request.hir;
+    if tree.syntax_errors().next().is_some() {
+        return;
+    }
+    let source = Source::init_path_string(to_native(request.path), &tree.text);
+    said.msgs.with_taken(|msgs| {
+        let Some(first) = msgs.iter().find(|it| it.kind == Kind::Err) else {
+            return;
+        };
+        let start = (first.data.location.as_ref()).map_or(0, |it| it.offset as i32);
+        let reason = BStr::new(&first.data.text);
+        messages.with_log(|log| {
+            log.add_warning_fmt(
+                Some(&source),
+                Loc { start },
+                format_args!("{left_undone}, because Bun's bundler rejects it: {reason}"),
+            );
+        });
+    });
 }
 
 fn writes_hook_name(define: &Define) -> bool {

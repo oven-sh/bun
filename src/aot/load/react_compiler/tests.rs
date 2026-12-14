@@ -4,6 +4,7 @@ mod unchanged;
 
 use std::borrow::Cow;
 
+use bun_js_parser::ExpandedImportMetaGlob;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{BindOptions, Bound, Parent, RuntimeBindOptions};
 use bun_sema::file_analysis::{FileAnalysis, FileInputs, analyze_file};
@@ -12,7 +13,7 @@ use bun_sema::hir::{
     BinOp, CallId, ExprId, ExprKind, File, FnBody, FnId, PatId, PatKind, StmtId, StmtKind, VarDecl,
     VarKind,
 };
-use bun_sema::hir_from_data::HostValue;
+use bun_sema::hir_from_data::{DataModule, HostValue};
 use bun_sema::import_sites::{AutomaticJsx, JsxMode};
 use bun_sema::module_format::{DeclaredModuleType, ModuleFormat};
 use bun_sema::program::{FileId, Files};
@@ -24,7 +25,11 @@ use super::*;
 use crate::compile::LoadedProject;
 use crate::compile::testing::{default_settings, with_loaded_build_and_react_compiler};
 use crate::load::ProjectId;
-use crate::load::source_provider::WithoutServices;
+use crate::load::host::tests::take_messages;
+use crate::load::source_provider::{
+    DataFailure, DeferredLoad, LoadRequest, Loaded, Resolution, ResolveRequest, SourceFile,
+    WithoutServices,
+};
 use crate::load::sources::parsed_source;
 
 const MAIN_PATH: &[u8] = b"/project/main.tsx";
@@ -40,6 +45,75 @@ const UNTYPED_HELLO: &str = "export function Hello({ name }) {\n\
                              return <div>Hello {name}</div>;\n\
                              }\n";
 const RULE: &str = "export function Rule() { return <hr />; }\n";
+
+pub(crate) const REFUSAL: &str = "Expected \";\" but found \"list\"";
+
+/// Its parser refuses every file and hands out nothing, as the bundler's parser does for a file that has syntax which
+/// only the parser of the build accepts.
+pub(crate) struct RefusesEveryFile;
+
+impl RefusesEveryFile {
+    fn refuse(file: &ComponentFile<'_>, log: &mut Log) -> Result<(), Failed> {
+        let source = Source::init_path_string(file.module.path, file.contents);
+        log.add_error_fmt(Some(&source), Loc { start: 7 }, format_args!("{REFUSAL}"));
+        Err(Failed)
+    }
+}
+
+impl SourceProvider for RefusesEveryFile {
+    fn fold_options<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+    ) -> FoldOptions<'s> {
+        WithoutServices.fold_options(arena, atoms, log)
+    }
+
+    fn resolve(&self, request: &ResolveRequest<'_>, log: &mut Log) -> Result<Resolution, Failed> {
+        WithoutServices.resolve(request, log)
+    }
+
+    fn load(&self, request: &LoadRequest<'_>, log: &mut Log) -> Result<Loaded, Failed> {
+        WithoutServices.load(request, log)
+    }
+
+    fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad> {
+        WithoutServices.finish_deferred_loads(log)
+    }
+
+    fn parse_data<'s>(
+        &self,
+        file: &SourceFile<'_>,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+    ) -> Result<DataModule<'s>, DataFailure> {
+        WithoutServices.parse_data(file, arena, atoms, log)
+    }
+
+    fn compile_components(
+        &self,
+        file: &ComponentFile<'_>,
+        _observer: &mut dyn Observer,
+        log: &mut Log,
+    ) -> Result<(), Failed> {
+        RefusesEveryFile::refuse(file, log)
+    }
+
+    fn expand_globs(
+        &self,
+        file: &ComponentFile<'_>,
+        _expanded: &mut Vec<ExpandedImportMetaGlob>,
+        log: &mut Log,
+    ) -> Result<(), Failed> {
+        RefusesEveryFile::refuse(file, log)
+    }
+
+    fn check_embedded_files(&self, log: &mut Log) -> Result<(), Failed> {
+        WithoutServices.check_embedded_files(log)
+    }
+}
 
 fn settings_with_jsx(jsx: JsxSettings) -> TranspileSettings {
     TranspileSettings {
@@ -396,6 +470,16 @@ impl<'s> Workbench<'s> {
     }
 
     fn transform(&mut self, mode: ReactCompilerMode) -> (TreeChange, ParsedSource) {
+        let (change, source, _) = self.transform_with(&WithoutServices, mode);
+        (change, source)
+    }
+
+    /// Also returns what the load says of the file.
+    fn transform_with(
+        &mut self,
+        provider: &dyn SourceProvider,
+        mode: ReactCompilerMode,
+    ) -> (TreeChange, ParsedSource, Vec<Vec<u8>>) {
         let messages = LoadMessages::default();
         let mut source = ParsedSource::new(SourceKind::Program, Loader::Tsx);
         let mut request = EarlyTransformRequest {
@@ -406,9 +490,9 @@ impl<'s> Workbench<'s> {
             settings: &self.settings,
             import_meta_main: None,
         };
-        let compiler = ReactCompiler::new(mode, &WithoutServices, &messages);
+        let compiler = ReactCompiler::new(mode, provider, &messages);
         let change = compiler.transform(self.arena, &self.atoms, &mut request, &mut source);
-        (change, source)
+        (change, source, take_messages(&messages))
     }
 }
 

@@ -47,7 +47,7 @@ extern SSL_CTX *us_ssl_ctx_build_raw(
 extern int us_x509_verify_cert(X509_STORE_CTX *ctx, int purpose);
 extern struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(SSL *ssl);
 /* src/boringssl/lib.rs: the name check of every other TLS client. */
-extern bool Bun__X509__checkServerIdentity(X509 *leaf, const char *host, size_t host_len);
+extern bool Bun__X509__checkServerIdentity(X509 *leaf, const char *host);
 
 extern size_t BUN_DEFAULT_MAX_HTTP_HEADER_SIZE;
 
@@ -1505,7 +1505,7 @@ static enum ssl_verify_result_t us_quic_client_verify(SSL *ssl, uint8_t *out_ale
     if (X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(vctx.get()), SSL_get0_param(ssl)) != 1) return ssl_verify_invalid;
     if (us_x509_verify_cert(vctx.get(), X509_PURPOSE_SSL_SERVER) != 1) return ssl_verify_invalid;
     const char *hostname = qs->hostname.get();
-    return hostname && Bun__X509__checkServerIdentity(leaf, hostname, strlen(hostname)) ? ssl_verify_ok : ssl_verify_invalid;
+    return hostname && Bun__X509__checkServerIdentity(leaf, hostname) ? ssl_verify_ok : ssl_verify_invalid;
 }
 
 void us_quic_prepare_client_ssl_ctx(SSL_CTX *ssl) {

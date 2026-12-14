@@ -3,7 +3,7 @@
 // The top-level functions assume the arguments are already validated
 
 use bun_core::strings;
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_int, c_uint};
 #[cfg(not(windows))]
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8315,17 +8315,13 @@ fn map_rm_errno_narrow(e: E) -> E {
     }
 }
 
-/// # Safety
-/// `path` must point to a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__mkdirp(
+pub(crate) extern "C" fn Bun__mkdirp(
     global_this: &JSGlobalObject,
-    path: *const c_char,
+    path: bun_core::CStrRef<'_>,
 ) -> bool {
-    // SAFETY: caller passes a NUL-terminated C string
-    let path_bytes = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
     let args = args::Mkdir {
-        path: PathLike::borrowed(path_bytes),
+        path: PathLike::borrowed(path.to_cstr().to_bytes()),
         recursive: true,
         ..Default::default()
     };

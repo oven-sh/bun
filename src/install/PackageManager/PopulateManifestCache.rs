@@ -16,7 +16,7 @@ use super::enqueue;
 use super::run_tasks::{self, Caller};
 use crate::package_manager_task as Task;
 use crate::package_manifest_map::Freshness;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
 pub(crate) enum StartManifestTaskError {
@@ -101,16 +101,14 @@ pub fn populate_manifest_cache(
     // not resized by anything below, so derive the slices through a raw
     // provenance root and reborrow `manager` per-call.
     let cache_ctx = manager.manifest_disk_cache_ctx();
-    let manager_ptr: *mut PackageManager = manager;
+    let manager = core::ptr::NonNull::from(manager);
+    let manager_ptr: *mut PackageManager = manager.as_ptr();
     // BACKREF wrapper over the same provenance root for the read-only
     // `options` projections in the loop body — collapses four per-site raw
     // `(*manager_ptr).options` derefs into safe `Deref` through
     // `ParentRef::get()`. Mutation (`manifests`, whole-`&mut PackageManager`)
-    // still goes through `manager_ptr` directly. Safe `From<NonNull>`
-    // construction — `manager_ptr` was just derived from `&mut *manager`.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        core::ptr::NonNull::new(manager_ptr).expect("derived from &mut, non-null"),
-    );
+    // still goes through `manager_ptr` directly.
+    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(manager);
     // SAFETY: `manager_ptr` is the live exclusive borrow's address; we only
     // take *shared* projections of `lockfile` here, and the loop body never
     // mutates `lockfile.buffers` / `lockfile.packages`.
@@ -140,10 +138,9 @@ pub fn populate_manifest_cache(
                     continue;
                 }
 
-                let res = &pkg_resolutions[pkg_id as usize];
-                if res.tag != ResolutionTag::Npm {
+                let ResolutionKind::Npm(npm) = pkg_resolutions[pkg_id as usize].kind() else {
                     continue;
-                }
+                };
 
                 let pkg_name = pkg_names[pkg_id as usize];
                 let pkg_name_slice = pkg_name.slice(string_buf);
@@ -169,8 +166,7 @@ pub fn populate_manifest_cache(
                 // A published version's metadata never changes, so an expired manifest is still
                 // good enough if it lists the resolved version.
                 let has_version = cached.is_some_and(|(manifest, freshness)| {
-                    freshness == Freshness::Fresh
-                        || manifest.find_by_version(res.npm().version).is_some()
+                    freshness == Freshness::Fresh || manifest.find_by_version(npm.version).is_some()
                 });
                 if !has_version {
                     start_manifest_task(

@@ -81,31 +81,9 @@ impl<'a> CondExpr<'a> {
         use ast::CondExprOp as Op;
         let parent = interp.as_condexpr(this).base.parent;
         match op {
-            Op::DashC | Op::DashD | Op::DashF => {
-                // Empty expansion or empty path → exit 1 (bash always
-                // gives 1; Windows `stat("")` can succeed and return cwd's
-                // stat, so the empty-path check must be explicit).
-                let path_empty = {
-                    let me = interp.as_condexpr(this);
-                    me.args.is_empty() || me.args[0].is_empty()
-                };
-                if path_empty {
-                    return interp.child_done(parent, this, 1);
-                }
-                // Post a
-                // `ShellCondExprStatTask` to the thread pool; the result comes
-                // back on the main thread via `on_stat_task_done`.
-                let (cwd_fd, mut path) = {
-                    let me = interp.as_condexpr(this);
-                    let cwd_fd = interp.envs[me.base.shell].cwd_fd.fd();
-                    (cwd_fd, me.args[0].clone())
-                };
-                if path.last() != Some(&0) {
-                    path.push(0);
-                }
-                interp.as_condexpr_mut(this).state = CondExprState::WaitingStat;
-                Self::do_stat(interp, this, cwd_fd, path)
-            }
+            Op::DashC => Self::do_stat(interp, this, bun_sys::S::ISCHR),
+            Op::DashD => Self::do_stat(interp, this, bun_sys::S::ISDIR),
+            Op::DashF => Self::do_stat(interp, this, bun_sys::S::ISREG),
             Op::DashZ => {
                 let exit = {
                     let me = interp.as_condexpr(this);
@@ -190,13 +168,12 @@ impl<'a> CondExpr<'a> {
         this: NodeId,
         stat: &bun_sys::Result<bun_sys::Stat>,
         path: &[u8],
+        is_wanted: fn(bun_sys::Mode) -> bool,
     ) -> Yield {
-        // Evaluate `op` against the stat result.
         debug_assert!(matches!(
             interp.as_condexpr(this).state,
             CondExprState::WaitingStat
         ));
-        let op = interp.as_condexpr(this).node.op;
         let cwd = interp.envs[interp.as_condexpr(this).base.shell].cwd();
         let operand = path.strip_suffix(b"\0").unwrap_or(path);
         let embedded = match stat {
@@ -204,19 +181,8 @@ impl<'a> CondExpr<'a> {
             Ok(_) => None,
         };
         let exit = match stat.as_ref().ok().or(embedded.as_ref()) {
-            None => 1,
-            Some(st) => {
-                let mode = st.st_mode as _;
-                let ok = match op {
-                    ast::CondExprOp::DashF => bun_sys::S::ISREG(mode),
-                    ast::CondExprOp::DashD => bun_sys::S::ISDIR(mode),
-                    ast::CondExprOp::DashC => bun_sys::S::ISCHR(mode),
-                    _ => {
-                        unreachable!("CondExprOp does not need stat(); this indicates a bug in Bun")
-                    }
-                };
-                if ok { 0 } else { 1 }
-            }
+            Some(st) if is_wanted(st.st_mode as _) => 0,
+            _ => 1,
         };
         let parent = interp.as_condexpr(this).base.parent;
         interp.child_done(parent, this, exit)
@@ -256,15 +222,32 @@ impl<'a> CondExpr<'a> {
         Yield::Next(this)
     }
 
-    /// `path` is NUL-terminated by the caller.
-    fn do_stat(interp: &Interpreter, this: NodeId, cwd_fd: bun_sys::Fd, path: Vec<u8>) -> Yield {
-        debug_assert!(path.last() == Some(&0));
+    /// The result comes back on the main thread, in `on_stat_task_done`.
+    fn do_stat(
+        interp: &mut Interpreter,
+        this: NodeId,
+        is_wanted: fn(bun_sys::Mode) -> bool,
+    ) -> Yield {
+        let me = interp.as_condexpr(this);
+        // Empty expansion or empty path → exit 1 (bash always
+        // gives 1; Windows `stat("")` can succeed and return cwd's
+        // stat, so the empty-path check must be explicit).
+        let Some(path) = me.args.first().filter(|path| !path.is_empty()) else {
+            let parent = me.base.parent;
+            return interp.child_done(parent, this, 1);
+        };
+        let (cwd_fd, mut path) = (interp.envs[me.base.shell].cwd_fd.fd(), path.clone());
+        if path.last() != Some(&0) {
+            path.push(0);
+        }
+        interp.as_condexpr_mut(this).state = CondExprState::WaitingStat;
         let task = ShellCondExprStatTask {
             cond: this,
             // Overwritten by `run_from_thread_pool`.
             stat: Err(Default::default()),
             path,
             cwd_fd,
+            is_wanted,
         };
         PoolTask::schedule(interp, task);
         Yield::suspended()
@@ -310,6 +293,6 @@ impl ShellWork for ShellCondExprStatTask {
     }
 
     fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
-        CondExpr::on_stat_task_done(interp, self.cond, &self.stat, &self.path)
+        CondExpr::on_stat_task_done(interp, self.cond, &self.stat, &self.path, self.is_wanted)
     }
 }

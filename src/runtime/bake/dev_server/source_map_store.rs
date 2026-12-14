@@ -236,10 +236,10 @@ impl Entry {
         for (i, file) in map_files.iter().enumerate() {
             match file {
                 packed_map::Shared::Some(source_map) => {
-                    let source_index = i + 1;
+                    let source_index = i32::try_from(i + 1).expect("int cast");
                     let content: &packed_map::PackedMap = source_map.as_ref();
                     let start_state = SourceMapState {
-                        source_index: i32::try_from(source_index).expect("int cast"),
+                        source_index,
                         generated_line: i32::try_from(lines_between).expect("int cast"),
                         generated_column: 0,
                         original_line: 0,
@@ -255,7 +255,7 @@ impl Entry {
                     )?;
 
                     prev_end_state = SourceMapState {
-                        source_index: i32::try_from(source_index).expect("int cast"),
+                        source_index,
                         generated_line: 0,
                         generated_column: 0,
                         original_line: content.end_state.original_line,

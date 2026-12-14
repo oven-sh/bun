@@ -482,56 +482,42 @@ fn expand_nested<'a>(
     out_key_counter: &mut usize,
     start: u32,
 ) -> Result<(), ExpandError> {
-    if let ast::GroupAtoms::Single(_) = root.atoms {
-        if start > 0 {
+    let many: &[ast::Atom<'a>] = match &root.atoms {
+        ast::GroupAtoms::Single(_) if start > 0 => {
             if let Some((bubble_up, next)) = root.bubble_up.get() {
                 return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
             }
             return Ok(());
         }
-
-        match &root.atoms {
-            ast::GroupAtoms::Single(ast::Atom::Text(txt)) => {
-                out[out_key].extend_from_slice(txt);
-                if let Some((bubble_up, next)) = root.bubble_up.get() {
-                    return expand_nested(
-                        bubble_up,
-                        out,
-                        out_key,
-                        out_key_counter,
-                        u32::from(next),
-                    );
-                }
-                return Ok(());
+        ast::GroupAtoms::Single(ast::Atom::Text(txt)) => {
+            out[out_key].extend_from_slice(txt);
+            if let Some((bubble_up, next)) = root.bubble_up.get() {
+                return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
             }
-            ast::GroupAtoms::Single(ast::Atom::Expansion(expansion)) => {
-                let length = out[out_key].len();
-                for (j, group) in expansion.variants.iter().enumerate() {
-                    group.bubble_up.set(Some((root, 1)));
-                    let new_key = if j == 0 {
-                        out_key
-                    } else {
-                        let new_key = *out_key_counter;
-                        // new_key > out_key always (counter is bumped past out_key before
-                        // any recursion into it), and the j==0 recursion only appends to
-                        // out[out_key], so its [..length] prefix is stable.
-                        let (lo, hi) = out.split_at_mut(new_key);
-                        hi[0].extend_from_slice(&lo[out_key][..length]);
-                        *out_key_counter += 1;
-                        new_key
-                    };
-
-                    expand_nested(group, out, new_key, out_key_counter, 0)?;
-                }
-                return Ok(());
-            }
-            ast::GroupAtoms::Many(_) => unreachable!(),
+            return Ok(());
         }
-    }
+        ast::GroupAtoms::Single(ast::Atom::Expansion(expansion)) => {
+            let length = out[out_key].len();
+            for (j, group) in expansion.variants.iter().enumerate() {
+                group.bubble_up.set(Some((root, 1)));
+                let new_key = if j == 0 {
+                    out_key
+                } else {
+                    let new_key = *out_key_counter;
+                    // new_key > out_key always (counter is bumped past out_key before
+                    // any recursion into it), and the j==0 recursion only appends to
+                    // out[out_key], so its [..length] prefix is stable.
+                    let (lo, hi) = out.split_at_mut(new_key);
+                    hi[0].extend_from_slice(&lo[out_key][..length]);
+                    *out_key_counter += 1;
+                    new_key
+                };
 
-    let many: &[ast::Atom<'a>] = match &root.atoms {
-        ast::GroupAtoms::Many(m) => m,
-        _ => unreachable!(),
+                expand_nested(group, out, new_key, out_key_counter, 0)?;
+            }
+            return Ok(());
+        }
+        ast::GroupAtoms::Many(many) => many,
     };
     let many_len = many.len();
 

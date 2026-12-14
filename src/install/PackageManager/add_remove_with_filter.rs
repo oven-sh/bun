@@ -3,7 +3,7 @@ use bstr::BStr;
 use crate::bun_fs::FileSystem;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile_real::package::workspace_map::{MissingWorkspace, WorkspaceMap};
-use crate::{Error, ResolutionTag};
+use crate::{Error, ResolutionKind};
 use bun_collections::{StringArrayHashMap, index_sort};
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, strings};
@@ -50,15 +50,15 @@ impl WorkspaceTarget {
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
         let res = lockfile.packages.items_resolution()[pkg_id as usize];
-        match res.tag {
-            ResolutionTag::Root => Some(WorkspaceTarget::root()),
-            ResolutionTag::Workspace => {
+        match res.kind() {
+            ResolutionKind::Root => Some(WorkspaceTarget::root()),
+            ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
                 Some(WorkspaceTarget {
                     name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
                     name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
                     package_json_path: crate::lockfile::join_top_level_dir(&[
-                        res.workspace().slice(buf),
+                        workspace.slice(buf),
                         b"package.json",
                     ])?
                     .as_bytes()

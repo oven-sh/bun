@@ -34,7 +34,7 @@
 #![cfg(windows)]
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use bun_core::{CStrRef, WStrRef};
+use bun_core::{CStrRef, LosslessFrom, WStrRef, bytes_at};
 use bun_sys::windows::kernel32::Null;
 use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_uint, c_void};
@@ -133,7 +133,7 @@ pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<codecs::Decoded, B
     if out_len > u32::MAX as u64 {
         return Err(TooManyPixels);
     }
-    let mut out = vec![0u8; usize::try_from(out_len).expect("int cast")];
+    let mut out = vec![0u8; usize::lossless_from(out_len)];
     // SAFETY: `conv` has the `w` by `h` pixels of `frame`, 4 bytes each.
     if unsafe { conv.copy_pixels(u32::try_from(stride).expect("int cast"), &mut out) } < 0 {
         return Err(DecodeFailed);
@@ -272,7 +272,7 @@ pub(crate) fn encode(
     }
     // SAFETY: the stream's memory, which outlives the lock.
     let locked = unsafe { LockedGlobal::new(hg) }.ok_or(EncodeFailed)?;
-    let len = usize::try_from(pos).expect("int cast");
+    let len = usize::lossless_from(pos);
     // SAFETY: the stream wrote `pos` bytes.
     let slice = unsafe { bun_core::ffi::slice(locked.bytes, len) };
     Ok(slice.to_vec())
@@ -896,13 +896,8 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         // u32 bfOffBits. bfOffBits = 14 + biSize + colour-table; for the
         // 24/32-bit DIBs clipboards emit there's no colour table, but a
         // 40-byte header with BI_BITFIELDS appends 12 bytes of masks.
-        let ih_size: u64 =
-            u32::from_le_bytes(buf[14..18].try_into().expect("infallible: size matches")) as u64;
-        let compression = u32::from_le_bytes(
-            buf[14 + 16..14 + 16 + 4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let ih_size: u64 = u32::from_le_bytes(bytes_at(&buf, 14)) as u64;
+        let compression = u32::from_le_bytes(bytes_at(&buf, 14 + 16));
         let masks: u64 = if ih_size == 40 && compression == 3 {
             12
         } else {

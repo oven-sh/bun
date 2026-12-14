@@ -310,6 +310,8 @@ test("the metafile lists the strings that are in the machine code alone", async 
   const words = [...labels, ...compared, ...prefixes, ...parts, bytes, folded.join("")];
   expect(words.filter(word => !stored.has(word) && !inlinedStrings.includes(word))).toEqual([]);
   expect(inlined.filter(word => !inlinedStrings.includes(word))).toEqual([]);
+  // Every executable stores the characters of ASCII, but for the one that ends each string of --aot-stored-strings.
+  expect({ q: stored.has("q"), zero: stored.has("\0") }).toEqual({ q: true, zero: false });
   expect(stored.has(unreached) || inlinedStrings.includes(unreached)).toBeFalse();
 }, 240_000);
 

@@ -763,13 +763,13 @@ static void applyTZFromString(JSGlobalObject* globalObject, const String& value)
 }
 extern "C" void Bun__VM__restoreTestTimeZone(void* bunVM);
 
-// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set.
+// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set. The VM of a Thread does not know it.
 static void applyTZDeleted(JSGlobalObject* globalObject)
 {
     if (!isBunTest)
         applyTZFromString(globalObject, String());
     else if (shouldApplyTZSideEffect(globalObject))
-        Bun__VM__restoreTestTimeZone(bunVM(globalObject));
+        Bun__VM__restoreTestTimeZone(WebCore::clientData(globalObject->vm().rootVM())->bunVM);
 }
 static void applyTLSRejectFromString(JSGlobalObject*, const String& value)
 {

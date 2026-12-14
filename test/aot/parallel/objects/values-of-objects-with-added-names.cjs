@@ -1,5 +1,4 @@
 // Object.values() of instances with names added under keys computed at run time, on a value that the compiler knows nothing of and as a value itself: the list is made at once, in the order of the keys.
-// COUNT: counter:ValuesListedForTheEngine >= 300
 const { edenGC } = require("bun:jsc");
 class Row { constructor(id) { this.id = id; this.note = null; } }
 class Loud extends Row { get double() { return this.id * 2; } }

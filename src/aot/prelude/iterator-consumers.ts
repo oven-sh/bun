@@ -176,10 +176,10 @@ export function appendGenerator(target: unknown[], items: Generator<unknown>): v
 
 $visibility = "Private";
 export function splitIterable(taken: unknown[], rest: unknown[], items: Iterable<unknown>, count: number): void {
-  let left = count;
+  let index = 0;
   for (const value of items) {
-    if (left > 0) {
-      left--;
+    if (index !== count) {
+      index++;
       $arrayPush(taken, value);
     } else $arrayPush(rest, value);
   }

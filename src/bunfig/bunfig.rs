@@ -298,11 +298,12 @@ impl Parser<'_, '_> {
         thresholds: &mut CoverageThresholds,
         level: ThresholdTable,
     ) -> crate::Result<()> {
-        if let Some(threshold) = expr.as_number() {
-            thresholds.functions = Some(threshold);
-            thresholds.lines = Some(threshold);
-            thresholds.statements = Some(threshold);
-            thresholds.branches = Some(threshold);
+        if expr.data.tag() == ExprTag::ENumber {
+            let threshold = Some(self.coverage_threshold(expr)?);
+            thresholds.functions = threshold;
+            thresholds.lines = threshold;
+            thresholds.statements = threshold;
+            thresholds.branches = threshold;
             return Ok(());
         }
         self.expect(expr, ExprTag::EObject)?;
@@ -338,15 +339,33 @@ impl Parser<'_, '_> {
                     thresholds.per_file = value.as_bool().expect("infallible: type checked");
                     continue;
                 }
-                key => {
-                    (self.ctx.test_options.coverage.unknown_thresholds).push(key.into());
-                    continue;
+                name => {
+                    return self.add_error_format(
+                        key.loc,
+                        format_args!(
+                            "Invalid coverage threshold key {}, must be \"lines\", \"functions\", \"statements\", \"branches\" or \"perFile\". A glob pattern takes a table of them.",
+                            bun_core::fmt::quote(name),
+                        ),
+                    );
                 }
             };
-            self.expect(value, ExprTag::ENumber)?;
-            *threshold = value.as_number();
+            *threshold = Some(self.coverage_threshold(value)?);
         }
         Ok(())
+    }
+
+    fn coverage_threshold(&self, expr: &Expr) -> crate::Result<f64> {
+        self.expect(expr, ExprTag::ENumber)?;
+        let threshold = expr.as_number().expect("infallible: type checked");
+        if !threshold.is_finite() || threshold > 1.0 {
+            self.add_error_format(
+                expr.loc,
+                format_args!(
+                    "Invalid coverage threshold {threshold}, must be a finite number up to 1, such as 0.9 for 90%"
+                ),
+            )?;
+        }
+        Ok(threshold)
     }
 
     /// In a string or an array of strings.

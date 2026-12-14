@@ -2487,8 +2487,6 @@ describe.concurrent("coverageThreshold", () => {
     `error: The number of uncovered ${what} is ${is}, which is above the threshold of ${threshold}`;
   const unchecked = (pattern: string) =>
     `warn: No file in the coverage report matches "${pattern}", so its thresholds are not checked`;
-  const range = "note: A threshold is a number from 0 to 1, such as 0.9 for 90%";
-  const keys = `note: The keys are "lines", "functions", "statements", "branches" and "perFile". A glob pattern takes a table of them.`;
   const totals = { functions: "75.00", lines: "80.00", statements: "88.88", branches: "50.00" };
   const allBelow = (threshold: number) => Object.entries(totals).map(([what, is]) => below(what, is, threshold));
 
@@ -2497,6 +2495,7 @@ describe.concurrent("coverageThreshold", () => {
     ["0.51", [below("branches", "50.00", 51)]],
     ["0.76", [below("functions", "75.00", 76), below("branches", "50.00", 76)]],
     ["0.9", allBelow(90)],
+    ["1", allBelow(100)],
     ["-1", []],
     ["-0.5", Object.keys(totals).map(what => above(what, 1, 0.5))],
     ["{ lines = 0.8 }", []],
@@ -2512,18 +2511,13 @@ describe.concurrent("coverageThreshold", () => {
       "{ functions = 0.75, branches = 1, perFile = true }",
       [below(`branches in "large.ts"`, "50.00", 100), below(`functions in "small.ts"`, "0.00", 75)],
     ],
-    ["80", [...allBelow(8000), range]],
-    ["{ lines = nan }", [below("lines", "80.00", NaN), range]],
     ["{ lines = 0 }", []],
     ["{ lines = -1 }", []],
     ["{ lines = -0.5 }", [above("lines", 1, 0.5)]],
     ["{ branches = -0.5, perFile = true }", [above(`branches in "large.ts"`, 1, 0.5)]],
-    [
-      "{ line = 1, function = 1 }",
-      [`warn: Ignoring "line" in "coverageThreshold"`, `warn: Ignoring "function" in "coverageThreshold"`, keys],
-    ],
     // https://github.com/oven-sh/bun/issues/5099
     [`{ "l*" = { lines = 1 } }`, []],
+    [`{ "s*" = { branches = 1 } }`, []],
     [`{ "s*" = { lines = 1 } }`, [below(`lines in "s*"`, "0.00", 100)]],
     [`{ "./small.ts" = { lines = -0.5 } }`, [above(`lines in "./small.ts"`, 1, 0.5)]],
     [`{ "." = { lines = 0.8 } }`, []],
@@ -2534,25 +2528,20 @@ describe.concurrent("coverageThreshold", () => {
       `{ "s*" = { lines = 1 }, "l*" = { branches = 1 } }`,
       [below(`lines in "s*"`, "0.00", 100), below(`branches in "l*"`, "50.00", 100)],
     ],
-    [`{ "l*" = { lines = 80 } }`, [below(`lines in "l*"`, "100.00", 8000), range]],
     [`{ "!small.ts" = { lines = 1 } }`, []],
     [`{ "!**/small.ts" = { lines = 1 } }`, []],
     [`{ "!(small).ts" = { lines = 1 } }`, []],
     [`{ "!l*" = { lines = 1 } }`, [below(`lines in "!l*"`, "0.00", 100)]],
     [`{ "!." = { lines = 1 } }`, [unchecked("!.")]],
     [`{ "unloaded.ts" = { lines = 1 } }`, [unchecked("unloaded.ts")]],
-    [`{ "unloaded.ts" = { lines = 80 } }`, [unchecked("unloaded.ts"), range]],
     [`{ "scr/**" = { lines = 1 } }`, [`error: No file matches "scr/**" in "coverageThreshold"`]],
     [`{ functions = { lines = 1 } }`, [unchecked("functions")]],
     [
       `{ functions = { lines = 1 }, global = { functions = 0.76 } }`,
       [below("functions", "75.00", 76), unchecked("functions")],
     ],
-    [`{ "s*" = 1 }`, [`warn: Ignoring "s*" in "coverageThreshold"`, keys]],
-    [`{ "l*" = { "s*" = { lines = 1 } } }`, [`warn: Ignoring "s*" in "coverageThreshold"`, keys]],
     ["{ global = { lines = 0.9 } }", [below("lines", "80.00", 90)]],
     ["{ functions = 0.76, global = { lines = 0.9 } }", [below("functions", "75.00", 76), below("lines", "80.00", 90)]],
-    ["{ global = { lines = 0, global = { lines = 0.9 } } }", [`warn: Ignoring "global" in "coverageThreshold"`, keys]],
   ])("%s", async (threshold, messages) => {
     using dir = tempDir("cov-threshold", {
       "bunfig.toml": bunfig(`coverageThreshold = ${threshold}`),
@@ -2570,24 +2559,60 @@ describe.concurrent("coverageThreshold", () => {
   });
 
   test.each([
-    ["--coverage", ["", "a.", "(p", "wa", "no", "--", "Fi", "--", "Al", " l", "--", "er", "", " 1"]],
-    ["--dots", [".", "wa", "no", "--", "Fi", "--", "Al", " l", "--", "er", "", "1 "]],
+    ["--coverage", ["", "a.", "(p", "wa", "--", "Fi", "--", "Al", " l", "--", "er", "", " 1"]],
+    ["--dots", [".", "wa", "--", "Fi", "--", "Al", " l", "--", "er", "", "1 "]],
   ])("has its messages around the table with %s", async (flag, starts) => {
     using dir = tempDir("cov-threshold", {
-      "bunfig.toml": bunfig("coverageThreshold = { line = 1, lines = 1 }"),
+      "bunfig.toml": bunfig("coverageThreshold = { lines = 1 }", `coverageInclude = ["lib.ts", "none.ts"]`),
       "lib.ts": `never();`,
       "a.test.ts": `test("a", () => {});`,
     });
-    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=lib.ts", flag]);
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage", flag]);
     expect(stderr.split("\n", starts.length).map(line => line.slice(0, 2))).toEqual(starts);
     expect(exitCode).toBe(1);
+  });
+
+  const range = (is: string) =>
+    `error: Invalid coverage threshold ${is}, must be a finite number up to 1, such as 0.9 for 90%`;
+  const keys = (is: string) =>
+    `error: Invalid coverage threshold key "${is}", must be "lines", "functions", "statements", "branches" or "perFile". A glob pattern takes a table of them.`;
+  test.each([
+    ["«80", range("80")],
+    ["«1.0000001", range("1.0000001")],
+    ["«inf", range("inf")],
+    ["«-inf", range("-inf")],
+    ["«nan", range("NaN")],
+    ...Object.keys(totals).map(key => [`{ ${key} = «80 }`, range("80")]),
+    [`{ "l*" = { lines = «80 } }`, range("80")],
+    ["{ global = { lines = «80 } }", range("80")],
+    // https://github.com/oven-sh/bun/issues/7367
+    ["{ «line = 0.9, function = 0.9 }", keys("line")],
+    ["{ lines = 0.9, «function = 0.9 }", keys("function")],
+    [`{ «"l*" = 1 }`, keys("l*")],
+    ["{ «global = 1 }", keys("global")],
+    [`{ "l*" = { «line = 1 } }`, keys("line")],
+    [`{ "l*" = { «"s*" = { lines = 1 } } }`, keys("s*")],
+    ["{ global = { lines = 0, «global = { lines = 0.9 } } }", keys("global")],
+  ])("of %s is refused before a test runs", async (threshold, message) => {
+    const option = `coverageThreshold = ${threshold}`;
+    using dir = tempDir("cov-threshold", {
+      "bunfig.toml": `[test]\n${option.replace("«", "")}\n`,
+      "a.test.ts": `console.log("ran");`,
+    });
+    const [covered, plain, script] = await Promise.all(
+      [["test", "--coverage"], ["test"], ["a.test.ts"]].map(args => bun(String(dir), args)),
+    );
+    expect(messagesOf(covered.stderr)).toEqual([message]);
+    expect(covered.stderr).toContain(`bunfig.toml:2:${option.indexOf("«") + 1}\n`);
+    expect(covered).toMatchObject({ stdout: "", exitCode: 1 });
+    expect(plain).toEqual(covered);
+    expect(script).toEqual({ stdout: "ran\n", stderr: "", exitCode: 0 });
   });
 
   const noFile = `warn: No file is in the coverage report, so "coverageThreshold" is not checked`;
   test.each<[string, string[]]>([
     ["1", [noFile]],
     ["-1", [noFile]],
-    ["80", [noFile, range]],
     [`{ "lib.ts" = { lines = 1 } }`, [noFile]],
     ["0", []],
   ])("of %s is said not to be checked if no file is reported", async (threshold, messages) => {

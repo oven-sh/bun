@@ -1,7 +1,7 @@
 use bun_ast::Loader;
 use bun_core::fmt::quote;
 use bun_core::strings::visible::width::exclude_ansi_colors::utf8 as width_of;
-use bun_core::{Output, err_generic, note, strings, warn};
+use bun_core::{Output, err_generic, strings, warn};
 use bun_options_types::code_coverage_options::{Reporters, Thresholds};
 use bun_paths::Path;
 use bun_removable_features::removable_definition;
@@ -194,10 +194,10 @@ fn check_summary(thresholds: &Thresholds, summary: &Summary, files: Option<&[u8]
 
 fn check_rows<'a>(
     thresholds: &Thresholds,
-    rows: impl ExactSizeIterator<Item = &'a Row>,
+    rows: impl Iterator<Item = &'a Row>,
     pattern: Option<&[u8]>,
 ) -> bool {
-    if thresholds.per_file || rows.len() == 0 {
+    if thresholds.per_file {
         let are_low = rows.filter(|it| !check_summary(thresholds, &it.summary, Some(&it.name)));
         return are_low.count() == 0;
     }
@@ -306,14 +306,6 @@ impl Collector {
 
     /// False if a report could not be written or a threshold is not met.
     pub fn write_reports(&self) -> bool {
-        for key in &self.options.unknown_thresholds {
-            warn!("Ignoring {} in \"coverageThreshold\"", quote(key));
-        }
-        if !self.options.unknown_thresholds.is_empty() {
-            note!(
-                "The keys are \"lines\", \"functions\", \"statements\", \"branches\" and \"perFile\". A glob pattern takes a table of them."
-            );
-        }
         let (files, reporters) = (self.files(), self.options.reporters);
         let mut jobs: Vec<Job<'_>> = (files.by_path())
             .map(|it| Job::new(&it[0].text.path, it))
@@ -418,13 +410,11 @@ impl Collector {
         for (name, error) in failures {
             Output::err(error, "Failed to write {}", (name,));
         }
-        let checked = || {
-            (groups.iter().map(|it| it.thresholds).chain([thresholds]))
-                .flat_map(|it| format::metrics(&all, it))
-                .filter_map(|it| it.2)
-        };
+        let mut checked = (groups.iter().map(|it| it.thresholds).chain([thresholds]))
+            .flat_map(|it| format::metrics(&all, it))
+            .filter_map(|it| it.2);
         warn_about_not_measured(&not_measured);
-        if rows.is_empty() && !leaves_out_unchanged && checked().any(|it| it != 0.0) {
+        if rows.is_empty() && !leaves_out_unchanged && checked.any(|it| it != 0.0) {
             if self.options.include_patterns.is_empty() && not_measured.is_empty() {
                 warn!("No file is in the coverage report, so \"coverageThreshold\" is not checked");
             } else {
@@ -459,9 +449,6 @@ impl Collector {
                     pattern,
                 ),
             }
-        }
-        if !checked().all(|it| it <= 1.0) {
-            note!("A threshold is a number from 0 to 1, such as 0.9 for 90%");
         }
         Output::flush();
         is_ok

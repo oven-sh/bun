@@ -82,6 +82,11 @@ A line counts if a statement begins on it.
 | `a &&= b`, `a \|\|= b`, `a ??= b`    | `b` is evaluated                   |
 | `catch {}` with an empty body        | It is entered                      |
 
+As in Istanbul, the report doesn't show these gaps:
+
+- `a && b` is covered once `b` is evaluated, even if `a` is never falsy. The same goes for `||`, `??`, their assignments and defaults.
+- `a?.b(c())` has no branches. It is covered even if `a` is always `null` and `c()` never runs.
+
 ### Differences from Istanbul
 
 Bun reports what [Istanbul](https://istanbul.js.org) reports, which is what Jest, Vitest and `nyc` go by. It also reports code that Istanbul doesn't look at:
@@ -132,7 +137,7 @@ coverageThreshold = 0.9
 coverageThreshold = { lines = 0.9, functions = 0.9, statements = 0.9, branches = 0.8 }
 ```
 
-Bun checks only the keys you set. Thresholds apply to the files that are [measured](#files-that-are-not-measured). They are not met if none is, or if `coverageInclude` leaves no file to report.
+Bun checks only the keys you set. A misspelt metric or a number above 1 stops `bun test` before it runs a test, with or without coverage. Thresholds apply to the files that are [measured](#files-that-are-not-measured). They are not met if none is, or if `coverageInclude` leaves no file to report.
 
 A negative number is the most that may be left uncovered:
 

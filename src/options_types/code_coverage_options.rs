@@ -21,7 +21,6 @@ pub struct CodeCoverageOptions {
     pub reports_directory: Box<[u8]>,
     pub thresholds: Thresholds,
     pub thresholds_by_pattern: Vec<(Box<[u8]>, Thresholds)>,
-    pub unknown_thresholds: Vec<Box<[u8]>>,
     pub ignore_sourcemap: bool,
     pub enabled: bool,
     /// The files to report, loaded or not. Empty: those that are loaded.
@@ -41,7 +40,6 @@ impl Default for CodeCoverageOptions {
             reports_directory: Box::from(b"coverage" as &[u8]),
             thresholds: Thresholds::default(),
             thresholds_by_pattern: Vec::new(),
-            unknown_thresholds: Vec::new(),
             ignore_sourcemap: false,
             enabled: false,
             include_patterns: Vec::new(),

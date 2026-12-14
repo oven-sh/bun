@@ -83,9 +83,8 @@ impl Total {
 
     pub(crate) fn misses(self, threshold: f64) -> bool {
         match self.total {
-            _ if threshold.is_nan() => true,
             total if threshold < 0.0 => (total - self.covered) as f64 > -threshold,
-            0 => 1.0 < threshold,
+            0 => false,
             total => (self.covered as f64 / total as f64) < threshold,
         }
     }

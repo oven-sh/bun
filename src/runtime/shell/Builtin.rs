@@ -486,6 +486,9 @@ impl Builtin {
                     "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
                 )));
             }
+            if redirect.stdin() {
+                body.throw_if_unread_by_shell(global)?;
+            }
             let blob = body.use_();
             if redirect.stdin() {
                 set_stdin(BuiltinInput::Blob(Box::new(blob)));

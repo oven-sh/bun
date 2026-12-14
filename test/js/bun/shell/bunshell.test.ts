@@ -551,6 +551,73 @@ describe("bunshell", () => {
     expect(await $`cat < ${await new Response(stream).blob()}`.text()).toBe("hello from a stream\n");
   });
 
+  describe.each([
+    ["a builtin", "cat"],
+    ["an external command", `${BUN} -e "process.stdin.pipe(process.stdout)"`],
+  ])("redirect stdin of %s from a Response", (_, command) => {
+    const cat = { raw: command };
+    const buffered = "Buffer it first, e.g. `< ${await response.blob()}`";
+
+    test("whose body has not arrived", async () => {
+      const gate = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        async fetch() {
+          return new Response(async function* () {
+            yield "first ";
+            await gate.promise;
+            yield "second";
+          });
+        },
+      });
+      const response = await fetch(server.url);
+      const error = await $`${cat} < ${response}`
+        .env(bunEnv)
+        .quiet()
+        .then(
+          () => undefined,
+          e => e,
+        );
+      gate.resolve();
+      expect(error?.message).toEndWith(buffered);
+      // The body is still there to read.
+      expect(await $`${cat} < ${await response.blob()}`.env(bunEnv).text()).toBe("first second");
+    });
+
+    test("over a stream, only if the command runs", async () => {
+      const response = new Response(new ReadableStream({ pull() {} }));
+      expect(await $`echo start; false && ${cat} < ${response}; echo end`.env(bunEnv).nothrow().text()).toBe(
+        "start\nend\n",
+      );
+      const error = await $`${cat} < ${response}`
+        .env(bunEnv)
+        .quiet()
+        .then(
+          () => undefined,
+          e => e,
+        );
+      expect(error?.message).toEndWith(buffered);
+    });
+
+    test("whose body failed", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({ pull: () => new Promise(() => {}) })),
+      });
+      const controller = new AbortController();
+      const response = await fetch(server.url, { signal: controller.signal });
+      controller.abort(new RangeError("the body failed"));
+      const error = await $`${cat} < ${response}`
+        .env(bunEnv)
+        .quiet()
+        .then(
+          () => undefined,
+          e => e,
+        );
+      expect(error).toBe(controller.signal.reason);
+    });
+  });
+
   // TODO This sometimes fails
   test("redirect stderr", async () => {
     const buffer = Buffer.alloc(128, 0);

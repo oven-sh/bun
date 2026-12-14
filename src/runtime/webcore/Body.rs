@@ -997,6 +997,18 @@ impl Value {
         Ok(())
     }
 
+    /// Throws unless the bytes are at hand: a shell command takes the body without waiting, and would read nothing.
+    pub(crate) fn throw_if_unread_by_shell(&mut self, global: &JSGlobalObject) -> JsResult<()> {
+        self.to_blob_if_possible();
+        match self {
+            Value::Locked(_) => Err(global.throw(format_args!(
+                "Cannot redirect stdin from a Response whose body has not arrived. Buffer it first, e.g. `< ${{await response.blob()}}`"
+            ))),
+            Value::Error(err) => Err(global.throw_value(err.to_js(global))),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn use_(&mut self) -> Blob {
         self.to_blob_if_possible();
 

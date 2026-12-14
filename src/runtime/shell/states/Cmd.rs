@@ -661,6 +661,7 @@ impl<'a> Cmd<'a> {
         } else if let Some(req) = jsval.as_class_ref::<crate::webcore::Response>() {
             req.get_body_value().to_blob_if_possible();
             if flags.stdin() {
+                req.get_body_value().throw_if_unread_by_shell(global)?;
                 let b = req.get_body_value().use_as_any_blob();
                 stdio[STDIN_NO].extract_blob(global, b, STDIN_NO as i32)?;
             }

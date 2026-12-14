@@ -25,6 +25,8 @@ static IS_FROM_DESCRIPTOR: AtomicBool = AtomicBool::new(false);
 static GRAPH_DESCRIPTOR: OnceLock<Fd> = OnceLock::new();
 static IS_CHECKED: AtomicBool = AtomicBool::new(false);
 static FILES_OF_CHECK: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+/// `Compilation::importers`
+static IMPORTERS: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
 static CLEARS_TERMINAL: AtomicBool = AtomicBool::new(false);
 static RUNNING_TEST_FILE: Guarded<Vec<u8>> = Guarded::new(Vec::new());
 static REFUSED_CHANGES: Guarded<Vec<Vec<u8>>> = Guarded::new(Vec::new());
@@ -222,8 +224,9 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         Some(_) => &[],
         None => &outcome.names_added_to_builtins,
     };
-    let check_result = (watched.is_some() || !names_added.is_empty())
-        .then(|| write_check_result(watched, names_added));
+    let importers = &outcome.importers[..];
+    let check_result = (watched.is_some() || !names_added.is_empty() || !importers.is_empty())
+        .then(|| write_check_result(watched, importers, names_added));
     let handover = match program {
         Some(_) => Handover {
             flag: HandoverFlag::Graph,
@@ -505,7 +508,11 @@ fn exit_or_wait_for_change(watched: Option<&'static WatchedFiles>) -> ! {
 
 /// The files that the build has read, each with a zero byte behind it, and one more zero byte. Then the names: the holder and the
 /// length of the name, four bytes each, and the name, which may hold any byte.
-fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u8>)]) -> Vec<u8> {
+fn write_check_result(
+    watched: Option<&WatchedFiles>,
+    importers: &[(Vec<u8>, Vec<u8>)],
+    names_added: &[(u32, Vec<u8>)],
+) -> Vec<u8> {
     let mut paths = watched.map_or_else(Vec::new, |watched| {
         core::mem::take(&mut *watched.paths.lock())
     });
@@ -514,6 +521,14 @@ fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u
     let mut result = Vec::new();
     for path in paths {
         result.extend_from_slice(&path);
+        result.push(0);
+    }
+    result.push(0);
+    for path in importers
+        .iter()
+        .flat_map(|(file, importer)| [file, importer])
+    {
+        result.extend_from_slice(path);
         result.push(0);
     }
     result.push(0);
@@ -1225,19 +1240,29 @@ fn take_number(bytes: &mut &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(*number))
 }
 
-/// `result`: `write_check_result`, or nothing.
-fn remember_check_result(result: &[u8]) {
-    let mut rest = result;
-    let mut files: Vec<Box<[u8]>> = Vec::new();
-    while let Some(end) = bun_core::strings::index_of_char_usize(rest, 0) {
-        let path = &rest[..end];
-        rest = &rest[end + 1..];
+fn take_paths<'a>(bytes: &mut &'a [u8]) -> Vec<&'a [u8]> {
+    let mut paths = Vec::new();
+    while let Some(end) = bun_core::strings::index_of_char_usize(bytes, 0) {
+        let all: &'a [u8] = *bytes;
+        let path = &all[..end];
+        *bytes = &all[end + 1..];
         if path.is_empty() {
             break;
         }
-        files.push(Box::from(path));
+        paths.push(path);
     }
+    paths
+}
+
+/// `result`: `write_check_result`, or nothing.
+fn remember_check_result(result: &[u8]) {
+    let mut rest = result;
+    let files = take_paths(&mut rest).into_iter().map(Box::from).collect();
     let _ = FILES_OF_CHECK.set(files);
+    let importers = take_paths(&mut rest);
+    let (pairs, _) = importers.as_chunks::<2>();
+    let pairs = (pairs.iter()).map(|[file, importer]| (file.to_vec(), importer.to_vec()));
+    let _ = IMPORTERS.set(pairs.collect());
     while let (Some(holder), Some(length)) = (take_number(&mut rest), take_number(&mut rest)) {
         let Some((name, behind)) = rest.split_at_checked(length as usize) else {
             break;
@@ -1460,7 +1485,7 @@ pub(crate) fn write_note_on_refusal(writer: &mut impl bun_io::Write) {
     );
 }
 
-/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with the file on disk that makes it the product's.
+/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with a file that makes it the product's.
 pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let top = bun_resolver::fs::FileSystem::get().top_level_dir();
     let top = bun_paths::without_trailing_sep(top);
@@ -1473,17 +1498,12 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
         .collect();
     askers.shared_sort();
     askers.dedup();
-    if askers.is_empty() {
-        return Vec::new();
-    }
-    let files = (askers.iter()).map(|asker| bun_paths::Path::from_parts(&[top, asker]).to_vec());
-    let files: Vec<Vec<u8>> = files.collect();
-    let is_compiled = |path: &[u8]| bun_jsc::compiled_program::is_compiled_module(path);
-    let importers = bun_aot::builtins::find_importers_outside_run(top, &files, &is_compiled);
-    (askers.into_iter().zip(importers))
-        .filter_map(|(asker, importer)| {
-            let importer = importer?;
-            let importer = bun_paths::to_portable(bun_paths::strip_prefix(&importer, top)?);
+    let importers = IMPORTERS.get().map_or(&[][..], Vec::as_slice);
+    (askers.into_iter())
+        .filter_map(|asker| {
+            let path = bun_paths::Path::from_parts(&[top, asker]);
+            let (_, importer) = (importers.iter()).find(|(file, _)| **file == *path.as_bytes())?;
+            let importer = bun_paths::to_portable(bun_paths::strip_prefix(importer, top)?);
             Some((asker.to_vec(), importer.into_owned()))
         })
         .collect()

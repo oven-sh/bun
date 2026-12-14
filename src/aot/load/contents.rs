@@ -615,9 +615,9 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
     let whose_files = is_test_run.then(|| find_whose_files(&run_input));
     let look_input = LookInput {
         files,
-        run: whose_files.as_ref().map(|(whose, alone)| FilesOfRun {
-            whose,
-            rejects_uncompiled_code: alone,
+        run: whose_files.as_ref().map(|found| FilesOfRun {
+            whose: &found.whose,
+            rejects_uncompiled_code: &found.rejects_uncompiled_code,
         }),
     };
     let runs = files.compiled_files().chunks(FILES_LOOKED_AT_IN_A_RUN);

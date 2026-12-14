@@ -1,6 +1,5 @@
 use bun_sort::SortByNumber;
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::mem::{replace, take};
 
 use bun_ast::import_record::is_test_module;
@@ -541,12 +540,9 @@ fn find_last_word(file: &[u8]) -> &[u8] {
 struct LastWords<'a> {
     numbers: FxHashMap<&'a [u8], u32>,
     longest: usize,
-    /// The words of the files that are asked about have the numbers below this.
-    number_asked: u32,
 }
 
-/// The words that `text` writes. `None` where one of them is of a file that is asked about: the look ends there.
-fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWritten> {
+fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> WordsWritten {
     const LONGEST_EXTENSION: usize = 4;
     let mut written: Vec<u32> = Vec::new();
     let mut levels_of_index_files: Vec<u32> = Vec::new();
@@ -576,20 +572,17 @@ fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWr
         let shorter = (shorter.len() < part.len()).then_some(shorter);
         for spelled in [Some(part), shorter].into_iter().flatten() {
             if let Some(&number) = words.numbers.get(spelled) {
-                if number < words.number_asked {
-                    return None;
-                }
                 written.push(number);
             }
         }
     }
     written.sort_numbers();
     written.dedup();
-    Some(WordsWritten {
+    WordsWritten {
         numbers: written,
         levels_of_index_files,
         size_of_text: text.len(),
-    })
+    }
 }
 
 #[derive(Default)]
@@ -599,11 +592,6 @@ struct WordsWritten {
     size_of_text: usize,
 }
 
-enum FirstReading {
-    Words(WordsWritten),
-    WritesWordAskedAbout(Vec<u8>),
-}
-
 type ImportersBySpelling = FxHashMap<Vec<u8>, Vec<(usize, bool)>>;
 
 fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written: Written) {
@@ -611,22 +599,6 @@ fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written:
         let importers = importers.entry(path).or_default();
         importers.push((file, takes_for_itself));
     }
-}
-
-fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
-    let mut found = Vec::new();
-    let search = SearchForImporters::All;
-    find_importers_outside_run_in_rounds(disk, search, asked, &[], &mut |_, importers| {
-        found = importers;
-        Vec::new()
-    });
-    found
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum SearchForImporters {
-    All,
-    UntilOneIsFound,
 }
 
 const BYTES_PARSED_IN_A_ROUND: usize = 1 << 20;
@@ -771,7 +743,6 @@ impl Importers {
 
 fn find_importers_outside_run_in_rounds(
     disk: &CodeOnDisk<'_>,
-    search: SearchForImporters,
     asked_first: &[Vec<u8>],
     may_be_asked: &[Vec<u8>],
     choose_next: &mut dyn FnMut(&[Vec<u8>], Vec<Option<Vec<u8>>>) -> Vec<Vec<u8>>,
@@ -781,72 +752,46 @@ fn find_importers_outside_run_in_rounds(
     let mut words = LastWords {
         numbers: FxHashMap::default(),
         longest: 0,
-        number_asked: 0,
     };
     let files = asked_first.iter().chain(&unread).chain(may_be_asked);
-    for (place, file) in files.enumerate() {
+    for file in files {
         let (number, word) = (words.numbers.len() as u32, find_last_word(file));
         words.numbers.entry(word).or_insert(number);
         words.longest = words.longest.max(word.len());
-        if place < asked_first.len() && search == SearchForImporters::All {
-            words.number_asked = words.numbers.len() as u32;
-        }
     }
     let numbers = &words.numbers;
-    let read_first = |path: &Vec<u8>| -> FirstReading {
-        let Some(text) = read_file(in_memory_files, path) else {
-            return FirstReading::Words(WordsWritten::default());
-        };
-        match find_last_words_written(&text, &words) {
-            Some(written) => FirstReading::Words(written),
-            None => FirstReading::WritesWordAskedAbout(text),
-        }
+    let read_words = |path: &Vec<u8>| -> WordsWritten {
+        let text = read_file(in_memory_files, path);
+        text.map_or_else(WordsWritten::default, |text| {
+            find_last_words_written(&text, &words)
+        })
     };
-    let first_readings = map_each(unread.iter().collect(), disk.in_parallel, &read_first);
+    let words_of_files = map_each(unread.iter().collect(), disk.in_parallel, &read_words);
     let mut writers: Vec<Vec<u32>> = vec![Vec::new(); numbers.len()];
     let mut writers_of_index_files: FxHashMap<Vec<u8>, Vec<u32>> = FxHashMap::default();
     let mut is_parsed = vec![false; unread.len()];
     let mut size_of_text = vec![0; unread.len()];
     let mut takes_from_test_runner = vec![false; unread.len()];
     let mut importers_by_spelling: ImportersBySpelling = FxHashMap::default();
-    let mut texts_to_parse: Vec<(u32, Vec<u8>)> = Vec::new();
-    for (file, reading) in first_readings.into_iter().enumerate() {
-        match reading {
-            FirstReading::Words(written) => {
-                size_of_text[file] = written.size_of_text;
-                for word in written.numbers {
-                    writers[word as usize].push(file as u32);
-                }
-                for levels in written.levels_of_index_files {
-                    let mut folders = ancestors(parent_directory(&unread[file]));
-                    if let Some(folder) = folders.nth(levels as usize) {
-                        let writers = writers_of_index_files.entry(inside(folder, b"index"));
-                        writers.or_default().push(file as u32);
-                    }
-                }
+    for (file, written) in words_of_files.into_iter().enumerate() {
+        size_of_text[file] = written.size_of_text;
+        for word in written.numbers {
+            writers[word as usize].push(file as u32);
+        }
+        for levels in written.levels_of_index_files {
+            let mut folders = ancestors(parent_directory(&unread[file]));
+            if let Some(folder) = folders.nth(levels as usize) {
+                let writers = writers_of_index_files.entry(inside(folder, b"index"));
+                writers.or_default().push(file as u32);
             }
-            FirstReading::WritesWordAskedAbout(text) => texts_to_parse.push((file as u32, text)),
         }
     }
     let mut counts = CodeOutsideRun {
         files: unread.len(),
-        parsed_at_first: texts_to_parse.len(),
         ..CodeOutsideRun::default()
     };
-    texts_to_parse.shared_sort_unstable_by_key(|(file, text)| (Reverse(text.len()), *file));
     let sessions_of_atoms: Vec<Session> = (0..disk.thread_count).map(|_| Session::new()).collect();
     let atoms = InternerPerThread::new_in(&sessions_of_atoms);
-    let parse_text = |(file, text): (u32, Vec<u8>)| {
-        let written = read_what_file_writes(&unread[file as usize], &text, atoms.own());
-        (file, written)
-    };
-    let mut parsed_at_first = map_each(texts_to_parse, disk.in_parallel, &parse_text);
-    parsed_at_first.shared_sort_unstable_by_key(|(file, _)| *file);
-    for (file, written) in parsed_at_first {
-        is_parsed[file as usize] = true;
-        takes_from_test_runner[file as usize] = written.takes_from_test_runner;
-        note_paths_written(&mut importers_by_spelling, file as usize, written);
-    }
     let mut is_importer = vec![false; unread.len()];
     let mut asked_count = 0;
     let mut asked = asked_first.to_vec();
@@ -858,49 +803,43 @@ fn find_importers_outside_run_in_rounds(
         let mut left_at_last_look = asked.len();
         let mut work_since_last_look = 0;
         loop {
-            if search == SearchForImporters::UntilOneIsFound
-                && graph.asked_and_not_taken < left_at_last_look
-                && work_since_last_look >= sought.len()
+            if graph.asked_and_not_taken < left_at_last_look && work_since_last_look >= sought.len()
             {
                 graph.remove_dead_ends();
                 left_at_last_look = graph.asked_and_not_taken;
                 work_since_last_look = 0;
             }
-            let is_settled =
-                search == SearchForImporters::UntilOneIsFound && graph.asked_and_not_taken == 0;
-            if graph.unexplored.is_empty() || unread.is_empty() || is_settled {
+            if graph.unexplored.is_empty() || unread.is_empty() || graph.asked_and_not_taken == 0 {
                 break;
             }
             let mut round = take(&mut graph.unexplored);
-            if search == SearchForImporters::UntilOneIsFound {
-                let size_of = |file: &u32| match is_parsed[*file as usize] {
-                    true => 0,
-                    false => size_of_text[*file as usize],
-                };
-                let count_bytes = |place: usize| -> usize {
-                    let file = &sought[place];
-                    let number = numbers.get(find_last_word(file));
-                    let of_word = number.map_or(&[][..], |&number| &writers[number as usize]);
-                    let of_folder = writers_of_index_files.get(without_extension(file));
-                    let of_folder = of_folder.map_or(&[][..], Vec::as_slice);
-                    of_word.iter().chain(of_folder).map(size_of).sum()
-                };
-                let mut by_size: Vec<(usize, usize)> = round
-                    .iter()
-                    .map(|&place| (count_bytes(place), place))
-                    .collect();
-                by_size.shared_sort_unstable();
-                let mut total = 0;
-                let first = by_size.into_iter().take_while(|&(bytes, _)| {
-                    let fits = total == 0 || total + bytes <= BYTES_PARSED_IN_A_ROUND;
-                    total += bytes;
-                    fits
-                });
-                let chosen: FxHashSet<usize> = first.map(|(_, place)| place).collect();
-                let left = round.iter().filter(|&place| !chosen.contains(place));
-                graph.unexplored.extend(left);
-                round.retain(|place| chosen.contains(place));
-            }
+            let size_of = |file: &u32| match is_parsed[*file as usize] {
+                true => 0,
+                false => size_of_text[*file as usize],
+            };
+            let count_bytes = |place: usize| -> usize {
+                let file = &sought[place];
+                let number = numbers.get(find_last_word(file));
+                let of_word = number.map_or(&[][..], |&number| &writers[number as usize]);
+                let of_folder = writers_of_index_files.get(without_extension(file));
+                let of_folder = of_folder.map_or(&[][..], Vec::as_slice);
+                of_word.iter().chain(of_folder).map(size_of).sum()
+            };
+            let mut by_size: Vec<(usize, usize)> = round
+                .iter()
+                .map(|&place| (count_bytes(place), place))
+                .collect();
+            by_size.shared_sort_unstable();
+            let mut total = 0;
+            let first = by_size.into_iter().take_while(|&(bytes, _)| {
+                let fits = total == 0 || total + bytes <= BYTES_PARSED_IN_A_ROUND;
+                total += bytes;
+                fits
+            });
+            let chosen: FxHashSet<usize> = first.map(|(_, place)| place).collect();
+            let left = round.iter().filter(|&place| !chosen.contains(place));
+            graph.unexplored.extend(left);
+            round.retain(|place| chosen.contains(place));
             let mut to_parse: Vec<u32> = Vec::new();
             for &place in &round {
                 graph.is_explored[place] = true;
@@ -914,7 +853,7 @@ fn find_importers_outside_run_in_rounds(
             }
             to_parse.sort_numbers();
             to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
-            counts.parsed_later += to_parse.len();
+            counts.parsed += to_parse.len();
             let bytes_to_parse = to_parse.iter().map(|&file| size_of_text[file as usize]);
             work_since_last_look += round.len() + bytes_to_parse.sum::<usize>();
             let parse = |file: u32| -> Option<Written> {
@@ -979,28 +918,6 @@ fn find_importers_outside_run_in_rounds(
     counts.import_what_is_sought = is_importer.iter().filter(|it| **it).count();
     counts.take_from_test_runner = takes_from_test_runner.iter().filter(|it| **it).count();
     say_code_outside_run(asked_count, &counts);
-}
-
-#[cfg(not(test))]
-pub(crate) fn find_importers_on_disk(
-    root: &[u8],
-    files: &[Vec<u8>],
-    is_compiled: &(dyn Fn(&[u8]) -> bool + Sync),
-) -> Vec<Option<Vec<u8>>> {
-    let no_ways = FxHashSet::default();
-    let disk = CodeOnDisk {
-        root: &from_native(root),
-        ways_into_project: &no_ways,
-        in_memory_files: &[],
-        is_compiled: &|path| is_compiled(to_native(path)),
-        in_parallel: &crate::ir::parallel::run_serially,
-        thread_count: 1,
-    };
-    let asked: Vec<Vec<u8>> = files.iter().map(|file| from_native(file)).collect();
-    let importers = find_importers_outside_run(&disk, &asked).into_iter();
-    importers
-        .map(|importer| Some(to_native(&importer?).to_vec()))
-        .collect()
 }
 
 struct FilesByImports<'a, 's> {
@@ -1203,11 +1120,22 @@ fn asks_for_what_tests_are_given(files: &Files<'_>, file: FileId) -> bool {
         || !builtins.opened_holders().is_empty()
 }
 
-pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec<bool>) {
+pub(crate) struct WhoseFiles {
+    pub whose: Vec<WhoseFile>,
+    pub rejects_uncompiled_code: Vec<bool>,
+    /// Files of the product that load what they are told, each with a file that imports it.
+    pub importers: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> WhoseFiles {
     let (files, options) = (input.files, input.options);
     let count = files.modules.len();
     if !options.aot.only_tests_load_code_from_disk {
-        return (vec![WhoseFile::OfTests; count], vec![false; count]);
+        return WhoseFiles {
+            whose: vec![WhoseFile::OfTests; count],
+            rejects_uncompiled_code: vec![false; count],
+            importers: Vec::new(),
+        };
     }
     let compiled = || files.compiled_files().iter().copied();
     let listed = find_files_listed_by_runner(input);
@@ -1247,7 +1175,9 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
                 && !by_imports.is_of_tests[index]
         })
         .collect();
+    let mut importers = Vec::new();
     if !asked_of.is_empty() {
+        let mut importers_on_disk: FxHashMap<FileId, Vec<u8>> = FxHashMap::default();
         let name_of = |file: FileId| files.module(file).file_name();
         let mut asked: Vec<Vec<u8>> = asked_of.iter().map(|&it| name_of(it).to_vec()).collect();
         asked.shared_sort_unstable();
@@ -1277,7 +1207,11 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
             names.dedup();
             names
         };
-        let first = list_names(by_imports.choose_files_to_ask_about(&is_unanswered, 1, 0));
+        let mut loaders = asked_of.clone();
+        loaders.retain(|&file| loads_what_it_is_told(files, file));
+        let mut first = by_imports.choose_files_to_ask_about(&is_unanswered, 1, 0);
+        first.extend_from_slice(&loaders);
+        let first = list_names(first);
         let mut is_any_taken = false;
         let mut choose_next = |asked: &[Vec<u8>], importers: Vec<Option<Vec<u8>>>| {
             for &file in &asked_of {
@@ -1285,7 +1219,8 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
                     continue;
                 };
                 is_unanswered[file.idx()] = false;
-                if importers[position].is_some() {
+                if let Some(importer) = &importers[position] {
+                    importers_on_disk.insert(file, importer.clone());
                     is_of_product_for_sure[file.idx()] = true;
                     is_any_taken = true;
                 }
@@ -1306,8 +1241,11 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
                 files_beyond_first_groups,
             ))
         };
-        let search = SearchForImporters::UntilOneIsFound;
-        find_importers_outside_run_in_rounds(&disk, search, &first, &asked, &mut choose_next);
+        find_importers_outside_run_in_rounds(&disk, &first, &asked, &mut choose_next);
+        for file in loaders {
+            let importer = importers_on_disk.remove(&file);
+            importers.extend(importer.map(|importer| (name_of(file).to_vec(), importer)));
+        }
         if is_any_taken {
             helpers = by_imports.find_files_that_tests_alone_come_to(&is_of_product_for_sure);
         }
@@ -1376,16 +1314,19 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> (Vec<WhoseFile>, Vec
         count_of(WhoseFile::OfProduct),
         count_of(WhoseFile::OfNeither),
     );
-    (whose, rejects_uncompiled_code)
+    WhoseFiles {
+        whose,
+        rejects_uncompiled_code,
+        importers,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeOnDisk, FindSites, LastWords, SearchForImporters, SitesOfFile,
-        find_importers_outside_run, find_importers_outside_run_in_rounds, find_last_words_written,
-        find_sites_by_analysis, find_sites_of_file, list_spellings, read_what_file_writes,
-        read_what_file_writes_by, without_extension,
+        CodeOnDisk, FindSites, LastWords, SitesOfFile, find_importers_outside_run_in_rounds,
+        find_last_words_written, find_sites_by_analysis, find_sites_of_file, list_spellings,
+        read_what_file_writes, read_what_file_writes_by, without_extension,
     };
     use crate::ir::parallel::run_serially;
     use bun_sema::atom::{Atom, Interner};
@@ -1434,8 +1375,12 @@ mod tests {
             .iter()
             .map(|name| format!("/made-up/support/{name}.ts").into_bytes())
             .collect();
-        let importers = find_importers_outside_run(&disk, &asked);
-        let importers: Vec<Option<&str>> = importers
+        let mut at_once = Vec::new();
+        find_importers_outside_run_in_rounds(&disk, &asked, &[], &mut |_, importers| {
+            at_once = importers;
+            Vec::new()
+        });
+        let importers: Vec<Option<&str>> = at_once
             .iter()
             .map(|it| it.as_deref().map(|path| std::str::from_utf8(path).unwrap()))
             .collect();
@@ -1449,18 +1394,14 @@ mod tests {
                 None,
             ]
         );
-        let at_once = find_importers_outside_run(&disk, &asked);
-        for search in [SearchForImporters::All, SearchForImporters::UntilOneIsFound] {
-            let mut in_rounds = Vec::new();
-            let mut choose_next = |_: &[Vec<u8>], found: Vec<Option<Vec<u8>>>| {
-                in_rounds.extend(found.into_iter().map(|it| it.is_some()));
-                asked.get(in_rounds.len()).cloned().into_iter().collect()
-            };
-            let first = &asked[..1];
-            find_importers_outside_run_in_rounds(&disk, search, first, &asked, &mut choose_next);
-            let is_found: Vec<bool> = at_once.iter().map(Option::is_some).collect();
-            assert_eq!(in_rounds, is_found);
-        }
+        let mut in_rounds = Vec::new();
+        let mut choose_next = |_: &[Vec<u8>], found: Vec<Option<Vec<u8>>>| {
+            in_rounds.extend(found.into_iter().map(|it| it.is_some()));
+            asked.get(in_rounds.len()).cloned().into_iter().collect()
+        };
+        find_importers_outside_run_in_rounds(&disk, &asked[..1], &asked, &mut choose_next);
+        let is_found: Vec<bool> = at_once.iter().map(Option::is_some).collect();
+        assert_eq!(in_rounds, is_found);
     }
 
     #[test]
@@ -1492,15 +1433,13 @@ mod tests {
             b"/made-up/support/left.ts".to_vec(),
             b"/made-up/support/right.ts".to_vec(),
         ];
-        for search in [SearchForImporters::All, SearchForImporters::UntilOneIsFound] {
-            let mut is_found = Vec::new();
-            let mut note = |_: &[Vec<u8>], found: Vec<Option<Vec<u8>>>| {
-                is_found.extend(found.iter().map(Option::is_some));
-                Vec::new()
-            };
-            find_importers_outside_run_in_rounds(&disk, search, &asked, &[], &mut note);
-            assert_eq!(is_found, [true, true]);
-        }
+        let mut is_found = Vec::new();
+        let mut note = |_: &[Vec<u8>], found: Vec<Option<Vec<u8>>>| {
+            is_found.extend(found.iter().map(Option::is_some));
+            Vec::new()
+        };
+        find_importers_outside_run_in_rounds(&disk, &asked, &[], &mut note);
+        assert_eq!(is_found, [true, true]);
     }
 
     #[test]
@@ -1753,17 +1692,13 @@ mod tests {
         let mut words = LastWords {
             numbers,
             longest: 5,
-            number_asked: 0,
         };
-        let find = |words: &LastWords<'_>| Some(find_last_words_written(text, words)?.numbers);
-        assert_eq!(find(&words), Some(vec![0, 1]));
-        words.number_asked = 1;
-        assert_eq!(find(&words), None);
+        let find = |words: &LastWords<'_>| find_last_words_written(text, words).numbers;
+        assert_eq!(find(&words), [0, 1]);
         words.numbers.insert(b"threethree", 3);
-        words.number_asked = 0;
-        assert_eq!(find(&words), Some(vec![0, 1]));
+        assert_eq!(find(&words), [0, 1]);
         words.longest = 10;
-        assert_eq!(find(&words), Some(vec![0, 1, 3]));
+        assert_eq!(find(&words), [0, 1, 3]);
     }
 
     #[test]
@@ -1771,7 +1706,6 @@ mod tests {
         let words = LastWords {
             numbers: FxHashMap::default(),
             longest: 0,
-            number_asked: 0,
         };
         for (text, levels) in [
             (&b"import \"./index\";"[..], &[0][..]),
@@ -1787,7 +1721,7 @@ mod tests {
             (b"import \"../lib/index\";", &[]),
             (b"import \"index\"; list.index; \"./indexes\"", &[]),
         ] {
-            let written = find_last_words_written(text, &words).unwrap();
+            let written = find_last_words_written(text, &words);
             assert_eq!(
                 written.levels_of_index_files,
                 levels,

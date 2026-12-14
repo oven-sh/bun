@@ -943,6 +943,7 @@ impl<'a> Build<'a> {
             in_parallel: &in_parallel,
         });
         steps.end("contents of the program");
+        (self.importers).extend_from_slice(&contents.run.importers);
         self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {
             true => Vec::new(),
             false => {

@@ -106,6 +106,8 @@ pub struct Compilation {
     pub(crate) holds_source_paths: bool,
     #[cfg(not(test))]
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    #[cfg(not(test))]
+    pub(crate) importers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
@@ -180,6 +182,7 @@ pub(crate) struct Build<'a> {
     /// Those of them that failed to load, and what failed. Sorted.
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
     pub(crate) started_workers: StartedWorkers,
+    importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
@@ -451,6 +454,8 @@ pub fn compile(
     let is_internal_error = build.diagnostics.has_internal_errors();
     #[cfg(not(test))]
     let started_workers = core::mem::take(&mut build.started_workers);
+    #[cfg(not(test))]
+    let importers = core::mem::take(&mut build.importers);
     build.clock.add_to(&mut build.statistics);
     build.diagnostics.has_run_to_end = !has_errors;
     build.diagnostics.write_to(log);
@@ -467,6 +472,8 @@ pub fn compile(
         holds_source_paths,
         #[cfg(not(test))]
         names_added_to_builtins,
+        #[cfg(not(test))]
+        importers,
     };
     match has_errors {
         false => Ok(compilation),
@@ -532,6 +539,7 @@ impl<'a> Build<'a> {
             files_of_guesses: Vec::new(),
             refused_guessed_files: Vec::new(),
             started_workers: StartedWorkers::default(),
+            importers: Vec::new(),
             stays_in_compiled_files: false,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,

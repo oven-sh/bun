@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 80829753bc34ed7a58aeb02e877dfc85e8cfc4d08330524c31bdbf044ce622bb.
+// Written against that file with the SHA-256 671dff2dce8ab62341cfd9d70f9c79ba48f7e56177a7275e54f35731679bf940.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html

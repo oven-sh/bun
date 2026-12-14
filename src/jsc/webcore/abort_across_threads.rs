@@ -12,7 +12,6 @@ use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope, StrongWrapper};
-use crate::js_ref::JsCellRefExt as _;
 use crate::js_threads::{Locker, Owner, job, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{

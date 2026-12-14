@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 34d4126b488417932f3cd8b6471a37fa649745e7a1e74dd2d1696482cd3691c7.
+// Written against that file with the SHA-256 9ee6636e03bcde52f2bc8e937526fd7cd501a34a335030523ac8b207050f0b66.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*

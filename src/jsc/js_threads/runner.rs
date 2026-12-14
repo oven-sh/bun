@@ -649,6 +649,12 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
         ^ vm.root_context.address_of_newest_handle() as u64
 }
 
+/// Its microtasks have run.
+// HOST_EXPORT(Bun__JSThreads__didEndJob, c)
+pub fn did_end_job() {
+    super::job::did_end();
+}
+
 // HOST_EXPORT(Bun__JSThreads__performCheckpoint, c)
 pub fn perform_checkpoint(vm: &VirtualMachine) {
     let global = vm.global();

@@ -1,5 +1,6 @@
 // Run with --useJSThreads, or compiled: `natives-fixture.js <name of a case>`.
 import assert from "node:assert";
+import { EventEmitter, addAbortListener, once } from "node:events";
 import { SourceMap } from "node:module";
 import { BlockList, SocketAddress } from "node:net";
 import { createHistogram } from "node:perf_hooks";
@@ -20,7 +21,7 @@ function together(fn) {
       onThread(() => {
         Atomics.add(gate, "arrived", 1);
         Atomics.notify(gate, "arrived");
-        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS; ) Atomics.wait(gate, "arrived", seen);
+        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS;) Atomics.wait(gate, "arrived", seen);
         return fn(thread);
       }),
     ),
@@ -440,6 +441,165 @@ const cases = {
     );
     const expected = (await heard).map(event => event.target.reason);
     for (const ofThread of reasons) same(ofThread, expected);
+  },
+
+  async "what is given a signal that another thread has aborted does not begin"() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("response") });
+    const copy = signal => {
+      const stream = new ReadableStream({ pull: controller => (controller.enqueue("chunk"), controller.close()) });
+      return stream.pipeTo(new WritableStream(), { signal });
+    };
+    const follow = async controller => {
+      const { signal } = controller;
+      // This thread follows the signal from here on.
+      await copy(signal);
+      const request = new Request(server.url, { signal });
+      new Thread(() => controller.abort("reason")).join();
+      // No task has run here since.
+      const target = new EventTarget();
+      target.addEventListener("event", assert.fail, { signal });
+      target.dispatchEvent(new Event("event"));
+      const through = new Response("text").body.pipeThrough(new TransformStream(), { signal });
+      assert.strictEqual(AbortSignal.any([signal]).aborted, true);
+      const results = await Promise.allSettled([copy(signal), through.getReader().read(), fetch(request)]);
+      assert.deepStrictEqual(results, Array(3).fill({ status: "rejected", reason: "reason" }));
+    };
+    await follow(new AbortController());
+    await onThread(() => follow(new AbortController()));
+    const ofMainThread = new AbortController();
+    await onThread(() => follow(ofMainThread));
+    await follow(await onThread(() => new AbortController()));
+  },
+
+  async "a thread hears of an abort that came between its check and its first listener"() {
+    const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
+    const listen = signal => new Promise(resolve => signal.addEventListener("abort", resolve));
+    const waits = {
+      addEventListener: signal => signal.aborted || listen(signal),
+      onabort: signal => signal.aborted || new Promise(resolve => (signal.onabort = resolve)),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(() => {}),
+      sleep: signal => sleep(1e9, null, { signal }).catch(() => {}),
+      addAbortListener: signal => new Promise(resolve => addAbortListener(signal, resolve)),
+      "a microtask in between": async signal => signal.aborted || (await null, listen(signal)),
+    };
+    const isLost = Symbol();
+    const unlessLost = promise => Promise.race([promise, sleep(2000, isLost, { ref: false })]);
+    const check = async create => {
+      for (const [name, wait] of Object.entries(waits)) {
+        const controller = create();
+        Object.defineProperty(controller.signal, "aborted", {
+          get() {
+            const aborted = get.call(this);
+            if (!aborted) new Thread(() => controller.abort()).join();
+            return aborted;
+          },
+        });
+        same([name, (await unlessLost(wait(controller.signal))) === isLost], [name, false]);
+      }
+      for (const ask of [signal => signal.reason, signal => signal.throwIfAborted()]) {
+        const controller = create();
+        same(ask(controller.signal), undefined);
+        new Thread(() => controller.abort()).join();
+        same([String(ask), (await unlessLost(listen(controller.signal))) === isLost], [String(ask), false]);
+      }
+    };
+    const createElsewhere = () => new Thread(() => new AbortController()).join();
+    const ofMainThread = Array.from({ length: Object.keys(waits).length + 2 }, () => new AbortController());
+    await onThread(() => check(() => ofMainThread.pop()));
+    await check(createElsewhere);
+    await check(() => new AbortController());
+
+    // An event of `control` comes after one of `signal` would.
+    const isHeard = async (signal, control = new AbortController()) => {
+      let heard = false;
+      signal.addEventListener("abort", () => (heard = true));
+      const last = listen(control.signal);
+      new Thread(() => control.abort()).join();
+      await last;
+      return heard;
+    };
+
+    // A signal that is made after the abort is aborted from the start, with the reason of the first.
+    for (const controller of [new AbortController(), createElsewhere()]) {
+      new Thread(() => controller.abort("first")).join();
+      const any = AbortSignal.any([controller.signal, AbortSignal.abort("second")]);
+      same([any.aborted, any.reason, await isHeard(AbortSignal.any([controller.signal]))], [true, "first", false]);
+    }
+
+    const told = createElsewhere();
+    same(told.signal.aborted, false);
+    new Thread(() => told.abort("reason")).join();
+    const ofAny = AbortSignal.any([AbortSignal.any([told.signal])]);
+    same([ofAny.aborted, ofAny.reason, await isHeard(ofAny)], [true, "reason", false]);
+
+    // Microtasks that run in the middle of a task do not end it.
+    const asked = createElsewhere();
+    same(asked.signal.aborted, false);
+    require("bun:jsc").drainMicrotasks();
+    new Thread(() => asked.abort()).join();
+    assert.notStrictEqual(await unlessLost(listen(asked.signal)), isLost);
+
+    // It remembers many at once.
+    const many = Array.from({ length: 500 }, createElsewhere);
+    same(
+      many.some(controller => controller.signal.aborted),
+      false,
+    );
+    new Thread(() => many.forEach(controller => controller.abort())).join();
+    assert.notStrictEqual(await unlessLost(Promise.all(many.map(controller => listen(controller.signal)))), isLost);
+
+    // One that could know of the abort gets no event, as without threads.
+    const unheard = {
+      "never asked": ({ abort }) => abort(),
+      "was told true": ({ signal, abort }) => (same(signal.aborted, false), abort(), same(signal.aborted, true)),
+      "has read the reason": ({ signal, abort }) => (
+        same(signal.aborted, false),
+        abort(),
+        same(signal.reason, "reason")
+      ),
+      "was told false in an earlier task": async ({ signal, abort }) => {
+        signal.throwIfAborted();
+        abort();
+        await new Promise(resolve => setTimeout(resolve));
+      },
+      "has it from a WeakRef, and another thread was told false": ({ signal, abort }) => {
+        new Thread(() => same(signal.aborted, false)).join();
+        abort();
+        same(new WeakRef(signal).deref(), signal);
+      },
+    };
+    const checkUnheard = async create => {
+      for (const [name, use] of Object.entries(unheard)) {
+        const controller = create();
+        const { signal } = controller;
+        await use({ signal, abort: () => new Thread(() => controller.abort("reason")).join() });
+        same([name, await isHeard(signal)], [name, false]);
+      }
+    };
+    ofMainThread.push(...Array.from({ length: Object.keys(unheard).length }, () => new AbortController()));
+    await onThread(() => checkUnheard(() => ofMainThread.pop()));
+
+    // A wait in between does not end the task, whatever other Threads do meanwhile, and neither do other signals.
+    const controller = new AbortController();
+    const outcome = await onThread(async () => {
+      same(controller.signal.aborted, false);
+      const others = Array.from({ length: 100 }, () => new Thread(() => new AbortController()).join());
+      same(
+        others.some(other => other.signal.aborted),
+        false,
+      );
+      const state = { isDone: 0 };
+      new Thread(async () => {
+        for (let i = 0; i < 20; i++) await null;
+        same(Array.from({ length: 2000 }, () => controller.signal.aborted).includes(true), false);
+        controller.abort();
+        Atomics.store(state, "isDone", 1);
+        Atomics.notify(state, "isDone");
+      });
+      while (!Atomics.load(state, "isDone")) Atomics.wait(state, "isDone", 0);
+      return unlessLost(listen(controller.signal));
+    });
+    assert.notStrictEqual(outcome, isLost);
   },
 
   async "a signal stops what another thread does"() {

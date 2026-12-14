@@ -86,7 +86,7 @@ samples, and mappings outside the arenas. An allocation that does not fit in its
 A domain's arenas are _sparse_. Nothing of them is mapped at first. `Arena::map` maps 256 KiB at a time, and a purge
 unmaps what is free, so that a limit on address space (`RLIMIT_AS`) counts only what is in use. The system then may put
 another mapping there: `MAP_FIXED_NOREPLACE` fails, and those slices are not used again. A quarter of
-`vm.max_map_count` is the most stretches that unmapping may leave.
+`vm.max_map_count` is the most stretches that unmapping may make. From there on it only shortens or removes them.
 
 Under a limit the allocator stops before the system would, and leaves the rest to stacks and files. Who plans by what a
 limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_domain_room`.

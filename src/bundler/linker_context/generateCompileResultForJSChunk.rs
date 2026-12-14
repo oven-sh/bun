@@ -4,6 +4,7 @@ use bun_ast::Scope;
 use bun_js_printer as js_printer;
 
 use crate::analyze_transpiled_module::ModuleInfo;
+use crate::bun_renamer::ChunkRenamer;
 use crate::linker_context_mod::LinkerContext;
 use crate::options::OutputFormat;
 use crate::thread_pool::Worker;
@@ -15,6 +16,7 @@ pub(crate) fn generate_compile_result_for_js_chunk(
     worker: &mut Worker,
     c: &LinkerContext,
     chunk: &Chunk,
+    chunk_renamer: &ChunkRenamer,
     part_range: PartRange,
 ) -> CompileResult {
     let _trace = bun_core::perf::trace("Bundler.generateCodeForFileInChunkJS");
@@ -77,7 +79,7 @@ pub(crate) fn generate_compile_result_for_js_chunk(
     let result = generate_code_for_file_in_chunk_js(
         c,
         &mut buffer_writer,
-        c.renamer_for_chunk(chunk),
+        c.renamer(chunk_renamer),
         chunk,
         part_range,
         to_common_js_ref,

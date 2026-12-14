@@ -875,15 +875,12 @@ describe("automatic crash reporter", () => {
 test.if(isWindows)(
   "Windows: crash report upload runs the system PowerShell, not a powershell.exe in the working directory",
   async () => {
-    let sent = false;
-    const acked = Promise.withResolvers<void>();
+    const acked = Promise.withResolvers<string>();
 
     using server = Bun.serve({
       port: 0,
       fetch(request) {
-        expect(request.url).toEndWith("/ack");
-        sent = true;
-        acked.resolve();
+        acked.resolve(request.url);
         return new Response("OK");
       },
     });
@@ -910,11 +907,8 @@ test.if(isWindows)(
       });
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-      /// Wait two seconds for a slow http request, or continue immediately once the request is heard.
-      await Promise.race([acked.promise, Bun.sleep(2000)]);
-
       expect(stderr).toContain(server.url.toString());
-      expect(sent).toBe(true);
+      expect(await acked.promise).toEndWith("/ack");
       expect(exitCode).not.toBe(0);
     } finally {
       try {

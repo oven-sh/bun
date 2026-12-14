@@ -97,15 +97,16 @@ impl RemovableRules {
 pub(crate) fn remove_duplicate_css_rules(
     worker: &mut Worker,
     c: &LinkerContext,
-    chunk: &mut Chunk,
+    chunk: &Chunk,
+    results: &mut [CompileResult],
 ) {
     let Content::Css(css) = &chunk.content else {
         return;
     };
     let order = &css.imports_in_chunk_in_order;
-    find_duplicates(order, &mut chunk.compile_results_for_chunk);
+    find_duplicates(order, results);
 
-    for (i, result) in chunk.compile_results_for_chunk.iter_mut().enumerate() {
+    for (i, result) in results.iter_mut().enumerate() {
         let CompileResult::Css {
             result:
                 Ok(PrintedCss {

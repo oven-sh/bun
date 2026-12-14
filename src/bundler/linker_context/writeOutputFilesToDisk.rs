@@ -10,7 +10,9 @@ use bun_wyhash::hash;
 
 use crate::Chunk;
 use crate::LinkerContext;
-use crate::chunk::{Content, Flags as ChunkFlags, ReferencePathStyle, SourceMapShiftTracking};
+use crate::chunk::{
+    ChunkOutput, Content, Flags as ChunkFlags, ReferencePathStyle, SourceMapShiftTracking,
+};
 use crate::linker_context::output_file_list_builder::OutputFileList;
 use crate::linker_context_mod::debug;
 use crate::options::{self, Loader, OutputFile};
@@ -28,6 +30,7 @@ pub(crate) fn write_output_files_to_disk(
     log: &bun_ast::Log,
     root_path: &[u8],
     chunks: &mut [Chunk],
+    outputs: &mut [ChunkOutput],
     output_files: &mut OutputFileList,
     standalone_chunk_contents: Option<&[Option<Box<[u8]>>]>,
     standalone_sourcemaps: &mut [Option<Box<[u8]>>],
@@ -62,14 +65,7 @@ pub(crate) fn write_output_files_to_disk(
         }
     };
 
-    // `code()`/`code_standalone()` take both `chunk` (an element of `chunks`)
-    // and `chunks` as
-    // `&Chunk` / `&[Chunk]` (read-only), so iterate by index and reborrow
-    // shared; the only per-chunk mutation is the `intermediate_output`
-    // take/restore done via `chunks[i]`.
-    let chunks_len = chunks.len();
-
-    for chunk_index_in_chunks_list in 0..chunks_len {
+    for (chunk_index_in_chunks_list, output) in outputs.iter_mut().enumerate() {
         let chunk: &Chunk = &chunks[chunk_index_in_chunks_list];
         // In standalone mode, only write HTML chunks to disk.
         // Insert placeholder output files for non-HTML chunks to keep indices aligned.
@@ -197,16 +193,10 @@ pub(crate) fn write_output_files_to_disk(
         let mut display_size: usize = 0;
         let resolver_opts = &c.resolver.opts;
         let public_path: &[u8] = &c.options_for_chunk(chunk).public_path;
-
-        // Take `intermediate_output` by value so its `&mut self` is
-        // disjoint from the `&chunks[i]` / `&[Chunk]` reads below.
-        let mut intermediate_output =
-            core::mem::take(&mut chunks[chunk_index_in_chunks_list].intermediate_output);
-        let chunk: &Chunk = &chunks[chunk_index_in_chunks_list];
         let parse_graph = c.parse_graph();
 
         let mut code_result = if let Some(scc) = standalone_chunk_contents {
-            match intermediate_output.code_standalone(
+            match output.code_standalone(
                 None,
                 c.bundle,
                 &c.graph,
@@ -224,7 +214,7 @@ pub(crate) fn write_output_files_to_disk(
                 )),
             }
         } else {
-            match intermediate_output.code(
+            match output.code(
                 None,
                 c.bundle,
                 &c.graph,
@@ -241,10 +231,7 @@ pub(crate) fn write_output_files_to_disk(
                 )),
             }
         };
-        // Tail of the loop body needs `&mut chunk` (`output_source_map.finalize()`);
-        // no `&[Chunk]` is needed past this point so an exclusive reborrow is fine.
         let chunk: &mut Chunk = &mut chunks[chunk_index_in_chunks_list];
-        chunk.intermediate_output = intermediate_output;
 
         let mut source_map_output_file: Option<OutputFile> = None;
 
@@ -259,10 +246,10 @@ pub(crate) fn write_output_files_to_disk(
         let link = SidecarLink::new(public_path, &chunk.final_rel_path);
         // Closing a file that was truncated starts to flush it, which the next truncation can wait for.
         let _source_map_file;
-        if let Some(output_source_map) = chunk.finish_code(c, &mut code_result, &link)? {
+        if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link)? {
             let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
-            let pieces = chunk.source_map_with_contents(c, &output_source_map);
+            let pieces = output.source_map_with_contents(c, &output_source_map);
             match output_file::write_pieces(root_dir.fd, &source_map_final_rel_path, &pieces) {
                 Err(e) => {
                     log.add_sys_error(

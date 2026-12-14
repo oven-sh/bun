@@ -366,9 +366,9 @@ pub(crate) fn link_source_map(
     option.has_external_files().then_some(source_map)
 }
 
-impl crate::Chunk<'_> {
-    pub(crate) fn debug_id(&self) -> Option<u64> {
-        (FeatureFlags::SOURCE_MAP_DEBUG_ID && self.content.is_javascript())
+impl crate::chunk::ChunkOutput<'_, '_> {
+    pub(crate) fn debug_id(&self, chunk: &crate::Chunk) -> Option<u64> {
+        (FeatureFlags::SOURCE_MAP_DEBUG_ID && chunk.content.is_javascript())
             .then_some(self.isolated_hash)
     }
 
@@ -378,7 +378,7 @@ impl crate::Chunk<'_> {
         c: &'j crate::LinkerContext,
         source_map: &'j [u8],
     ) -> StringJoiner<'j> {
-        let pieces = &self.output_source_map;
+        let pieces = &self.source_map;
         let (before, after) = source_map.split_at(pieces.contents_offset);
         let mut j = StringJoiner::default();
         j.push(before);
@@ -394,6 +394,7 @@ impl crate::Chunk<'_> {
     pub(crate) fn finish_code(
         &mut self,
         c: &crate::LinkerContext,
+        chunk: &crate::Chunk,
         code: &mut crate::chunk::CodeResult,
         link: &SidecarLink,
     ) -> crate::Result<Option<Box<[u8]>>> {
@@ -404,15 +405,15 @@ impl crate::Chunk<'_> {
             &self.external_legal_comments,
             link,
         );
-        let source_map = match self.content.sourcemap(&c.options) {
+        let source_map = match chunk.content.sourcemap(&c.options) {
             SourceMapOption::None => None,
             option => link_source_map(
                 &mut comments,
-                self.output_source_map.finalize(&code.shifts)?,
+                self.source_map.finalize(&code.shifts)?,
                 option,
                 link,
-                self.debug_id(),
-                match self.content.is_javascript() {
+                self.debug_id(chunk),
+                match chunk.content.is_javascript() {
                     true => CommentSyntax::Js,
                     false => CommentSyntax::Css,
                 },

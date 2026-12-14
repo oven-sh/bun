@@ -2,8 +2,9 @@ use crate::LinkerContext;
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::bundle_v2::bake_types::{HmrRuntimeSide, get_hmr_runtime};
 use crate::bundled_ast::Flags as AstFlags;
+use crate::chunk::ChunkOutput;
 use crate::legal_comments::LegalCommentList;
-use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
+use crate::linker_context_mod::LinkerOptionsMode;
 use crate::mal_prelude::*;
 use crate::options;
 use crate::options_impl::TargetExt as _;
@@ -25,10 +26,7 @@ use bun_sourcemap as SourceMap;
 
 use crate::IndexInt;
 
-/// Move the printed code out of a `PrintResult` so the joiner takes ownership
-/// of the slice — `PrintResultSuccess.code` is a `Box<[u8]>` that would
-/// otherwise drop at end of `post_process_js_chunk` and leave the deferred
-/// `IntermediateOutput::Joiner` path holding freed memory.
+/// Moves the printed code out of a `PrintResult`, for the joiner to own.
 fn print_result_take_code(r: &mut PrintResult) -> Box<[u8]> {
     match r {
         PrintResult::Result(ok) => core::mem::take(&mut ok.code),
@@ -40,6 +38,7 @@ fn print_result_take_code(r: &mut PrintResult) -> Box<[u8]> {
 /// split bundle: the chunk graph `__preload` walks (see runtime.js).
 fn module_preload_registration(
     c: &LinkerContext,
+    renamer: js_printer::renamer::Renamer,
     chunk: &Chunk,
     chunk_index: usize,
     chunks: &[Chunk],
@@ -70,7 +69,7 @@ fn module_preload_registration(
     write!(
         &mut code,
         "{}(import.meta.url,[",
-        bstr::BStr::new(c.renamer_for_chunk(chunk).name_for_symbol(chunks_ref))
+        bstr::BStr::new(renamer.name_for_symbol(chunks_ref))
     )
     .unwrap();
     for (i, &chunk_index) in reached.iter().enumerate() {
@@ -260,15 +259,17 @@ fn cjs_export_names_annotation(
 }
 
 /// This runs after we've already populated the compile results
-pub(crate) fn post_process_js_chunk(
-    ctx: GenerateChunkCtx,
-    worker: &mut ThreadPool::Worker,
-    chunk: &mut Chunk,
+pub(crate) fn post_process_js_chunk<'r, 'a>(
+    c: &LinkerContext<'r, 'a>,
+    worker: &ThreadPool::Worker,
+    chunks: &[Chunk<'a>],
+    chunk: &Chunk<'a>,
     chunk_index: usize,
+    output: &mut ChunkOutput<'r, 'a>,
 ) -> Result<(), crate::Error> {
     let _trace = perf::trace("Bundler.postProcessJSChunk");
 
-    let c = ctx.c;
+    let renamer = c.renamer(&output.renamer);
     debug_assert!(matches!(
         chunk.content,
         crate::chunk::Content::Javascript(_)
@@ -311,7 +312,6 @@ pub(crate) fn post_process_js_chunk(
     // the cross-chunk prefix imports below, then the per-part-range results
     // (printed in parallel into their own ModuleInfo) are appended, then the
     // cross-chunk suffix and entry point tail exports are printed into it.
-    // Stored on chunk.content.javascript.module_info — owned `Box<ModuleInfo>`.
     let mut module_info: Option<Box<ModuleInfo>> = c.options.generates_module_info().then(|| {
         let loader =
             c.parse_graph().input_files.items_loader()[chunk.entry_point.source_index() as usize];
@@ -369,10 +369,8 @@ pub(crate) fn post_process_js_chunk(
         for import_record in chunk.cross_chunk_imports.slice() {
             cross_chunk_import_records.push(ImportRecord {
                 kind: import_record.import_kind,
-                // `ctx.chunks` is a `BackRef<[Chunk]>` (safe `Deref`); chunk_index is
-                // in-bounds (produced by the linker for this chunks slice).
                 path: bun_paths::fs::Path::init(
-                    ctx.chunks[import_record.chunk_index as usize].unique_key,
+                    chunks[import_record.chunk_index as usize].unique_key,
                 ),
                 range: bun_ast::Range::NONE,
                 // Remaining fields (`ImportRecord` has no `Default` impl):
@@ -391,21 +389,12 @@ pub(crate) fn post_process_js_chunk(
         let source = c.get_source(chunk.entry_point.source_index());
         let target = c.resolver.opts.target;
 
-        let prefix_stmts = bun_ast::StoreSlice::new_mut(
-            chunk
-                .content
-                .javascript_mut()
-                .cross_chunk_prefix_stmts
-                .slice_mut(),
-        );
-        let suffix_stmts = bun_ast::StoreSlice::new_mut(if exports_join_entry_tail {
-            &mut []
+        let js = chunk.content.javascript();
+        let prefix_stmts = bun_ast::StoreSlice::new(&js.cross_chunk_prefix_stmts);
+        let suffix_stmts = bun_ast::StoreSlice::new(if exports_join_entry_tail {
+            &[]
         } else {
-            chunk
-                .content
-                .javascript_mut()
-                .cross_chunk_suffix_stmts
-                .slice_mut()
+            &js.cross_chunk_suffix_stmts
         });
 
         cross_chunk_prefix = js_printer::print(
@@ -422,11 +411,11 @@ pub(crate) fn post_process_js_chunk(
                 stmts: prefix_stmts,
                 ..Default::default()
             }],
-            c.renamer_for_chunk(chunk),
+            renamer,
         );
         if let Some(mi) = module_info.as_deref_mut() {
             // One result per entry of `parts_in_chunk_in_order`, in that order.
-            for compile_result in chunk.compile_results_for_chunk.iter() {
+            for compile_result in output.compile_results {
                 if let CompileResult::Javascript {
                     module_info: Some(part_module_info),
                     ..
@@ -450,7 +439,7 @@ pub(crate) fn post_process_js_chunk(
                 stmts: suffix_stmts,
                 ..Default::default()
             }],
-            c.renamer_for_chunk(chunk),
+            renamer,
         );
     }
 
@@ -495,7 +484,7 @@ pub(crate) fn post_process_js_chunk(
                 chunk.entry_point.source_index(),
                 worker_arena,
                 &arena,
-                c.renamer_for_chunk(chunk),
+                renamer,
                 module_info.as_deref_mut(),
                 cross_chunk_exports,
             );
@@ -508,13 +497,11 @@ pub(crate) fn post_process_js_chunk(
         };
     };
 
-    // Store unserialized ModuleInfo on the chunk. Serialization is deferred to
+    // Store unserialized ModuleInfo on the output. Serialization is deferred to
     // generateChunksInParallel after final chunk paths are computed, so that
     // cross-chunk import specifiers (which use unique_key placeholders during
     // printing) can be resolved to actual paths.
-    if let Some(mi) = module_info {
-        chunk.content.javascript_mut().module_info = Some(mi);
-    }
+    output.module_info = module_info;
 
     let mut j = StringJoiner::default();
     j.watcher = Watcher {
@@ -534,34 +521,18 @@ pub(crate) fn post_process_js_chunk(
     // Concatenate the generated JavaScript chunks together
 
     let mut newline_before_comment = false;
-    let mut is_executable = false;
 
-    // Extract hashbang and banner for entry points
-    let (hashbang, banner): (&[u8], &[u8]) = if chunk.is_entry_point() {
-        'brk: {
-            let source_hashbang =
-                c.graph.ast.items_hashbang()[chunk.entry_point.source_index() as usize];
-
-            // If source file has a hashbang, use it
-            if !source_hashbang.is_empty() {
-                break 'brk (source_hashbang.slice(), c.options.banner);
-            }
-
-            // Otherwise check if banner starts with hashbang
-            if !c.options.banner.is_empty() && c.options.banner.starts_with(b"#!") {
-                let newline_pos = strings::index_of_char(c.options.banner, b'\n')
-                    .map(|n| n as usize)
-                    .unwrap_or(c.options.banner.len());
-                let banner_hashbang = &c.options.banner[..newline_pos];
-
-                break 'brk (
-                    banner_hashbang,
-                    strings::trim_left(&c.options.banner[newline_pos..], b"\r\n"),
-                );
-            }
-
-            // No hashbang anywhere
-            break 'brk (b"", c.options.banner);
+    let is_executable = chunk.flags.contains(crate::chunk::Flags::IS_EXECUTABLE);
+    let (hashbang, banner): (&[u8], &[u8]) = if is_executable {
+        let source_hashbang =
+            c.graph.ast.items_hashbang()[chunk.entry_point.source_index() as usize];
+        if !source_hashbang.is_empty() {
+            (source_hashbang.slice(), c.options.banner)
+        } else {
+            // The hashbang is the first line of the banner.
+            let (banner_hashbang, rest) = strings::split_once_char(c.options.banner, b'\n')
+                .unwrap_or((c.options.banner, b""));
+            (banner_hashbang, strings::trim_left(rest, b"\r\n"))
         }
     } else {
         (b"", c.options.banner)
@@ -575,7 +546,6 @@ pub(crate) fn post_process_js_chunk(
         line_offset.advance(hashbang);
         line_offset.advance(b"\n");
         newline_before_comment = true;
-        is_executable = true;
     }
 
     // Add @bun comments and CJS wrapper start for each chunk when targeting Bun.
@@ -641,10 +611,11 @@ pub(crate) fn post_process_js_chunk(
         }
     }
 
-    let mut preload_registration = module_preload_registration(c, chunk, chunk_index, &ctx.chunks)?;
+    let mut preload_registration =
+        module_preload_registration(c, renamer, chunk, chunk_index, chunks)?;
 
     // For Kit, hoist runtime.js outside of the IIFE
-    let compile_results = &chunk.compile_results_for_chunk;
+    let compile_results = output.compile_results;
     // Right after the runtime (which declares `__chunks`) if it is in this chunk, else first.
     let preload_registration_index = compile_results
         .iter()
@@ -685,9 +656,6 @@ pub(crate) fn post_process_js_chunk(
     }
 
     {
-        // `cross_chunk_prefix` is a local that drops at fn exit, but the joiner
-        // may be stashed on `chunk.intermediate_output` and consumed later
-        // (`IntermediateOutput::Joiner` path). Move the Box into the joiner.
         let code = print_result_take_code(&mut cross_chunk_prefix);
         if !code.is_empty() {
             newline_before_comment = true;
@@ -853,9 +821,6 @@ pub(crate) fn post_process_js_chunk(
         legal_comment_list.extract(c.options.legal_comments, chunk.closing_tag_for_content());
 
     {
-        // `entry_point_tail` is a local `CompileResult` whose `code`
-        // is a `Box<[u8]>`. Move it into the joiner so the deferred-joiner
-        // path doesn't read freed memory after this fn returns.
         let tail_code = entry_point_tail.into_code();
         if !tail_code.is_empty() {
             // Stick the entry point tail at the end of the file. Deliberately don't
@@ -867,7 +832,6 @@ pub(crate) fn post_process_js_chunk(
 
     // Put the cross-chunk suffix inside the IIFE
     {
-        // See cross_chunk_prefix above — move ownership into joiner.
         let code = print_result_take_code(&mut cross_chunk_suffix);
         if !code.is_empty() {
             if newline_before_comment {
@@ -922,7 +886,7 @@ pub(crate) fn post_process_js_chunk(
 
     j.ensure_newline_at_end();
     j.push_owned(legal_comments.end_of_file);
-    chunk.external_legal_comments = legal_comments.external;
+    output.external_legal_comments = legal_comments.external;
 
     if !c.options.footer.is_empty() {
         if newline_before_comment {
@@ -935,34 +899,22 @@ pub(crate) fn post_process_js_chunk(
         line_offset.advance(b"\n");
     }
 
-    // SAFETY: every borrowed node in `j` points into `chunk.compile_results_for_chunk`
-    // (slots pre-sized in generateChunksInParallel, filled in place by the print
-    // workers before post-processing, never reassigned afterwards), `c.options`
-    // banner/footer (the bundle's options), graph/parse-graph data (hashbangs, source paths,
-    // HMR runtime), or `'static` literals; `watcher.input` is `chunk.unique_key`
-    // (bundle arena). All of these outlive the joiner stored in
-    // `chunk.intermediate_output`, which is only read while the chunk and the
-    // linker graph are alive.
-    let mut j = unsafe { j.detach_lifetime() };
-    chunk.intermediate_output = c
-        .break_output_into_pieces(worker_arena, &mut j, ctx.chunks.len() as u32)
+    output.intermediate_output = c
+        .break_output_into_pieces(j, chunks.len() as u32)
         .unwrap_or_else(|_| panic!("Unhandled out of memory error in breakOutputIntoPieces()"));
 
     // TODO: meta contents
 
-    chunk.isolated_hash = c.generate_isolated_hash(chunk);
-    chunk
-        .flags
-        .set(crate::chunk::Flags::IS_EXECUTABLE, is_executable);
+    output.isolated_hash = c.generate_isolated_hash(chunk, output);
 
     if c.options.source_maps != options::SourceMapOption::None {
-        chunk.output_source_map =
-            c.generate_source_map_for_chunk(chunk, &compile_results_for_source_map)?;
+        output.source_map =
+            c.generate_source_map_for_chunk(chunk, output, &compile_results_for_source_map)?;
     }
 
     // Free the renamer now that printing is done; nothing reads it after
     // post-processing.
-    chunk.renamer = Default::default();
+    output.renamer = Default::default();
 
     Ok(())
 }

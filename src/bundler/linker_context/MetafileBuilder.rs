@@ -45,11 +45,11 @@ use bun_ast::ImportKind;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 
 use crate::chunk::{
-    Content as ChunkContent, IntermediateOutput, QueryKind, ReferencePathStyle,
+    ChunkOutput, Content as ChunkContent, IntermediateOutput, QueryKind, ReferencePathStyle,
     SourceMapShiftTracking,
 };
 use crate::options::{Loader, OutputFile};
-use crate::{AdditionalFile, Chunk, Index, LinkerContext};
+use crate::{AdditionalFile, Chunk, CompileResult, Index, LinkerContext};
 
 #[inline]
 fn fmt_size(bytes: u64) -> bfmt::SizeFormatter {
@@ -245,8 +245,11 @@ fn accurate_final_byte_count<'c>(
     }
     let mut j = StringJoiner::default();
     j.push_cloned(code);
-    let mut output = c.break_output_into_pieces(c.arena(), &mut j, chunks.len() as u32)?;
-    if let IntermediateOutput::Pieces(pieces) = &output {
+    let mut output = ChunkOutput {
+        intermediate_output: c.break_output_into_pieces(j, chunks.len() as u32)?,
+        ..Default::default()
+    };
+    if let IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
         let queries = pieces.slice().iter().map(|piece| piece.query);
         assets.extend(
             queries
@@ -272,6 +275,7 @@ fn accurate_final_byte_count<'c>(
 fn output_for_chunk<'c>(
     c: &'c LinkerContext,
     chunk: &'c Chunk,
+    compile_results: &[CompileResult],
     chunks: &'c [Chunk],
 ) -> crate::Result<Output<'c>> {
     let mut assets = Vec::new();
@@ -279,7 +283,7 @@ fn output_for_chunk<'c>(
     for &source_index in chunk.files_with_parts_in_chunk.keys() {
         bytes_in_output.put(source_index, 0)?;
     }
-    for result in chunk.compile_results_for_chunk.iter() {
+    for result in compile_results {
         let bytes = accurate_final_byte_count(c, chunk, chunks, result.code(), &mut assets)?;
         if !matches!(chunk.content, ChunkContent::Html) {
             let before = bytes_in_output.get(&result.source_index()).copied();
@@ -566,11 +570,11 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     j.push_static(b"\n  },\n  \"outputs\": {");
 
     let mut outputs = Vec::new();
-    for chunk in chunks
-        .iter()
-        .filter(|chunk| !chunk.final_rel_path.is_empty())
+    for (chunk, results) in c
+        .printed_chunks(chunks)
+        .filter(|(chunk, _)| !chunk.final_rel_path.is_empty())
     {
-        output_for_chunk(c, chunk, chunks)?.write(&mut outputs, output_dir.as_ref())?;
+        output_for_chunk(c, chunk, results, chunks)?.write(&mut outputs, output_dir.as_ref())?;
     }
     if assets_are_outputs(c) {
         // Files with the same name and contents have one output.

@@ -223,7 +223,7 @@ fn init_core_services() -> CoreServices {
 pub(crate) struct FSEventsLoop {
     signal_source: AtomicPtr<c_void>,
     loop_: AtomicPtr<c_void>,
-    mutex: Guarded<FSEventsLoopState>,
+    state: Guarded<FSEventsLoopState>,
     sem: Semaphore,
     tasks: UnboundedQueue<Box<ConcurrentTask>>,
     thread: Guarded<Option<std::thread::JoinHandle<()>>>,
@@ -346,7 +346,7 @@ impl FSEventsLoop {
             sem: Semaphore::default(),
             tasks: UnboundedQueue::default(),
             thread: Guarded::new(None),
-            mutex: Guarded::new(FSEventsLoopState {
+            state: Guarded::new(FSEventsLoopState {
                 has_scheduled_watchers: false,
                 streams: Vec::new(),
             }),
@@ -503,7 +503,7 @@ impl FSEventsLoop {
     // Runs on CF Thread
     fn schedule(&self) {
         // Not held while the streams are rebuilt, which is slow: `reschedule` takes it on the JS thread.
-        let mut state = self.mutex.lock();
+        let mut state = self.state.lock();
         state.has_scheduled_watchers = false;
         let previous = core::mem::take(&mut state.streams);
         drop(state);
@@ -511,7 +511,7 @@ impl FSEventsLoop {
 
         let count = PathWatcherManager::lock().stream_count();
         let streams = (0..count).filter_map(|i| self.start_stream(i)).collect();
-        self.mutex.lock().streams = streams;
+        self.state.lock().streams = streams;
     }
 
     fn start_stream(&self, index: usize) -> Option<StartedStream> {
@@ -611,7 +611,7 @@ impl FSEventsLoop {
     }
 
     fn reschedule(&'static self) {
-        let mut state = self.mutex.lock();
+        let mut state = self.state.lock();
         if !state.has_scheduled_watchers {
             state.has_scheduled_watchers = true;
         } else {
@@ -635,7 +635,7 @@ impl FSEventsLoop {
         self.enqueue_task_concurrent(Task::new(self, FSEventsLoop::stop));
         let _ = thread.join();
         // From here on `reschedule` returns before it signals `signal_source` and `loop_`, released below.
-        self.mutex.lock().has_scheduled_watchers = true;
+        self.state.lock().has_scheduled_watchers = true;
 
         let cf = CoreFoundation::get();
         let loop_ = self.loop_.swap(ptr::null_mut(), Ordering::Relaxed);

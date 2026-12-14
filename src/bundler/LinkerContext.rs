@@ -6,7 +6,7 @@ use crate::Error as BunError;
 use bun_alloc::{AllocError, Arena as Bump};
 use bun_ast::{Data, Loc, Log, Range, Source};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, MultiArrayList, VecExt, index_sort};
-use bun_core::{self as bun, FeatureFlags, Output};
+use bun_core::{self as bun, FeatureFlags};
 use bun_core::{string_joiner::StringJoiner, strings};
 use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMapPieces};
 // Note: alias the *module* (not the `ThreadPool` struct) so
@@ -34,6 +34,8 @@ use bun_ast::SideEffects;
 use bun_resolver::Resolver;
 
 use crate::Graph::{CssAsts, Graph};
+use crate::bun_renamer::ChunkRenamer;
+use crate::chunk::ChunkOutput;
 use crate::linker_graph::{is_external_dynamic_import, top_level_symbol_to_parts};
 use crate::options::{BundleOptions, CompileMode, Format, Loader, SourceMapOption, Target};
 use crate::source_map::{CompileResultsForSourceMap, DataForSourceMap, SourceMapOptions};
@@ -67,9 +69,6 @@ pub use crate::linker_context::metafile_builder as MetafileBuilder;
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
 pub(crate) use crate::linker_context::generate_chunks_in_parallel::generate_chunks_in_parallel;
-pub(crate) use crate::linker_context::post_process_css_chunk::post_process_css_chunk;
-pub(crate) use crate::linker_context::post_process_html_chunk::post_process_html_chunk;
-pub(crate) use crate::linker_context::post_process_js_chunk::post_process_js_chunk;
 pub(crate) use crate::linker_context::rename_symbols_in_chunk::rename_symbols_in_chunk;
 
 pub(crate) struct LinkerContext<'l, 'a> {
@@ -110,6 +109,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) cross_chunk_names: bun_js_printer::renamer::CrossChunkNames<'a>,
     /// `renamer_rows`, for every chunk's `NumberRenamer`. `None`: a file is in several chunks.
     pub(crate) renamer_rows: Option<&'a [u32]>,
+    /// What `generate_chunks_in_parallel` printed, in chunk order. Empty without `options.metafile`.
+    pub(crate) compile_results: Vec<crate::CompileResult>,
 
     /// User entry points (by source index) that reach a split browser `import()`: their chunk registers the chunk graph.
     pub(crate) preload_entries: AutoBitSet,
@@ -295,9 +296,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 }
 
-// Local re-exports for the tree-shaking impl below. `EntryPoint::Kind`
-// and `SideEffects` live in sibling modules. Re-export so `EntryPoint::Kind` here is the
-// *same type* `items_entry_point_kind()` returns.
 #[allow(non_snake_case)]
 pub mod EntryPoint {
     pub(crate) use crate::entry_point::Kind;
@@ -387,6 +385,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             mangled_props: Default::default(),
             cross_chunk_names: Default::default(),
             renamer_rows: None,
+            compile_results: Vec::new(),
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
@@ -873,37 +872,27 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     // CONCURRENCY: `each_ptr` callback — runs on worker threads, one task per
-    // `chunk_index`. Writes: `chunk.intermediate_output`, `chunk.isolated_hash`,
-    // `chunk.output_source_map` (per-chunk, disjoint by `&mut Chunk`). Reads
-    // `ctx.chunks` shared.
-    pub(crate) fn generate_chunk(ctx: &GenerateChunkCtx, chunk: &mut Chunk, chunk_index: usize) {
-        let mut worker = crate::thread_pool::Worker::get(ctx.c.bundle);
-        // Note: dispatch on a discriminant copy so `chunk` isn't borrowed
-        // across the post-process call (which takes `&mut Chunk`).
-        let result = match chunk.content {
-            crate::chunk::Content::Javascript(_) => {
-                post_process_js_chunk(*ctx, &mut worker, chunk, chunk_index)
-            }
-            crate::chunk::Content::Css(_) => post_process_css_chunk(*ctx, &mut worker, chunk),
-            crate::chunk::Content::Html => post_process_html_chunk(*ctx, &mut worker, chunk),
-        };
-        if let Err(err) = result {
-            Output::panic(format_args!("TODO: handle error: {}", err.name()));
-        }
-    }
-
-    // CONCURRENCY: `each_ptr` callback — runs on worker threads, one task per
-    // `chunk_index`. Writes only to `chunk`.
-    pub(crate) fn generate_js_renamer(&self, chunk: &mut Chunk<'a>) {
+    // `chunk_index`. Writes only to `output`.
+    pub(crate) fn generate_js_renamer(&self, chunk: &Chunk, output: &mut ChunkOutput<'_, 'a>) {
         let _worker = crate::thread_pool::Worker::get(self.bundle);
         if let crate::chunk::Content::Javascript(_) = chunk.content {
-            chunk.renamer = rename_symbols_in_chunk(self, chunk).expect("TODO: handle error");
+            output.renamer =
+                rename_symbols_in_chunk(self, chunk, output).expect("TODO: handle error");
         }
     }
 
-    pub(crate) fn renamer_for_chunk<'r>(&'r self, chunk: &'r Chunk) -> renamer::Renamer<'r> {
-        use crate::bun_renamer::ChunkRenamer;
-        match &chunk.renamer {
+    /// Each chunk with its share of `compile_results`.
+    pub(crate) fn printed_chunks<'c, 'k>(
+        &'c self,
+        chunks: &'c [Chunk<'k>],
+    ) -> impl Iterator<Item = (&'c Chunk<'k>, &'c [crate::CompileResult])> {
+        let mut rest = &self.compile_results[..];
+        (chunks.iter())
+            .map_while(move |it| Some((it, rest.split_off(..it.content.compile_result_count())?)))
+    }
+
+    pub(crate) fn renamer<'r>(&'r self, chunk_renamer: &'r ChunkRenamer) -> renamer::Renamer<'r> {
+        match chunk_renamer {
             ChunkRenamer::None => unreachable!("ChunkRenamer not initialized"),
             ChunkRenamer::Number(r) => r.as_renamer(&self.graph.symbols, &self.cross_chunk_names),
             ChunkRenamer::Minify(r) => r.as_renamer(&self.graph.symbols),
@@ -911,9 +900,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     /// Second half of the minifying renamer under code splitting: names every
-    /// slot `assign_cross_chunk_names` did not pin. Writes `chunk.renamer` only.
-    pub(crate) fn finish_js_renamer(chunk: &mut Chunk) {
-        if let crate::bun_renamer::ChunkRenamer::Minify(r) = &mut chunk.renamer {
+    /// slot `assign_cross_chunk_names` did not pin.
+    pub(crate) fn finish_js_renamer(chunk_renamer: &mut ChunkRenamer) {
+        if let ChunkRenamer::Minify(r) = chunk_renamer {
             // Only allocation can fail here.
             bun_core::handle_oom(r.finish());
         }
@@ -945,6 +934,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     pub(crate) fn generate_source_map_for_chunk(
         &self,
         chunk: &Chunk,
+        output: &ChunkOutput,
         results: &CompileResultsForSourceMap<'_>,
     ) -> Result<SourceMapPieces, BunError> {
         // An output that is not written anywhere has `sources` relative to the working directory.
@@ -953,7 +943,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             chunk_abs_dir.set(dir);
             // The final hash is not known yet, but any hash gives as many directories.
             let mut template = chunk.template.clone();
-            template.placeholder.hash = Some(template.content_hash(chunk.isolated_hash));
+            template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
             let mut rel_path = Vec::new();
             let _ = template.print(&mut rel_path, true);
             chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
@@ -967,9 +957,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     && chunk.content.sourcemap(&self.options).has_external_files(),
                 chunk_abs_dir: &chunk_abs_dir,
                 sources_are_urls: self.options.full_source_maps,
-                debug_id: chunk.debug_id(),
+                debug_id: output.debug_id(chunk),
                 can_have_shifts: matches!(
-                    chunk.intermediate_output,
+                    output.intermediate_output,
                     crate::chunk::IntermediateOutput::Pieces(_)
                 ),
             },
@@ -1388,21 +1378,8 @@ pub(crate) struct ChunkMeta {
 
 pub(crate) type ChunkMetaMap = ArrayHashMap<Ref, ()>;
 
-/// The same context is observed from every worker thread. Each task only writes to its own `Chunk`.
-#[derive(Clone, Copy)]
-pub(crate) struct GenerateChunkCtx<'c, 'a> {
-    pub(crate) c: &'c LinkerContext<'c, 'a>,
-    /// Backref to the full `chunks: &mut [Chunk]` slice owned by
-    /// `generate_chunks_in_parallel`. The slice outlives every
-    /// `GenerateChunkCtx` (`each_ptr` joins the tasks), so [`bun_ptr::BackRef`]'s
-    /// owner-outlives-holder invariant holds and per-task reads go through
-    /// safe `Deref`. Read-only: each task writes only through its own
-    /// `&mut Chunk`.
-    pub(crate) chunks: bun_ptr::BackRef<[Chunk<'a>]>,
-}
-
 impl<'a> LinkerContext<'_, 'a> {
-    pub(crate) fn generate_isolated_hash(&self, chunk: &Chunk) -> u64 {
+    pub(crate) fn generate_isolated_hash(&self, chunk: &Chunk, output: &ChunkOutput) -> u64 {
         let _trace = bun::perf::trace("Bundler.generateIsolatedHash");
 
         let mut hasher = ContentHasher::default();
@@ -1452,10 +1429,10 @@ impl<'a> LinkerContext<'_, 'a> {
         // Include the generated output content in the hash. This excludes the
         // randomly-generated import paths (the unique keys) and only includes the
         // data in the spans between them.
-        match &chunk.intermediate_output {
+        match &output.intermediate_output {
             crate::chunk::IntermediateOutput::Pieces(pieces) => {
                 for piece in pieces.slice() {
-                    hasher.write(piece.data());
+                    hasher.write(pieces.data(piece));
                 }
             }
             crate::chunk::IntermediateOutput::Joiner(joiner) => {
@@ -1482,12 +1459,12 @@ impl<'a> LinkerContext<'_, 'a> {
         // However, I think this shouldn't cause issues because a) the unique key
         // values are all always the same length so the offsets are deterministic
         // and b) the final paths will be folded into the final hash later.
-        hasher.write(&chunk.output_source_map.prefix);
-        hasher.write(&chunk.output_source_map.mappings);
-        hasher.write(&chunk.output_source_map.suffix);
+        hasher.write(&output.source_map.prefix);
+        hasher.write(&output.source_map.mappings);
+        hasher.write(&output.source_map.suffix);
 
-        if !chunk.external_legal_comments.is_empty() {
-            hasher.write(&chunk.external_legal_comments);
+        if !output.external_legal_comments.is_empty() {
+            hasher.write(&output.external_legal_comments);
         }
 
         hasher.digest()
@@ -2046,11 +2023,12 @@ impl<'a> LinkerContext<'_, 'a> {
     pub(crate) fn final_chunk_hashes(
         &self,
         chunks: &[Chunk],
+        outputs: &[ChunkOutput],
     ) -> Result<Vec<bun_core::fmt::ContentHash>, AllocError> {
         let n = chunks.len();
         let mut own: Vec<u64> = Vec::with_capacity(n);
         let mut edges: Vec<Vec<u32>> = Vec::with_capacity(n);
-        for chunk in chunks {
+        for (chunk, output) in chunks.iter().zip(outputs) {
             let mut hash = ContentHasher::default();
             let mut out: Vec<u32> = chunk
                 .cross_chunk_imports
@@ -2058,7 +2036,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 .iter()
                 .map(|import| import.chunk_index)
                 .collect();
-            if let crate::chunk::IntermediateOutput::Pieces(pieces) = &chunk.intermediate_output {
+            if let crate::chunk::IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
                 for piece in pieces.slice() {
                     match piece.query.kind() {
                         crate::chunk::QueryKind::Asset => {
@@ -2091,7 +2069,7 @@ impl<'a> LinkerContext<'_, 'a> {
                     }
                 }
             }
-            hash.write(&chunk.isolated_hash.to_ne_bytes());
+            hash.write(&output.isolated_hash.to_ne_bytes());
             own.push(hash.digest());
             edges.push(out);
         }
@@ -4540,12 +4518,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Ok((r#ref, part_index))
     }
 
-    pub(crate) fn break_output_into_pieces(
+    pub(crate) fn break_output_into_pieces<'r>(
         &self,
-        _alloc: *const Bump,
-        j: &mut StringJoiner<'static>,
+        mut j: StringJoiner<'r>,
         count: u32,
-    ) -> Result<crate::chunk::IntermediateOutput, BunError> {
+    ) -> Result<crate::chunk::IntermediateOutput<'r>, BunError> {
         let _trace = bun::perf::trace("Bundler.breakOutputIntoPieces");
 
         type OutputPiece = crate::chunk::OutputPiece;
@@ -4556,14 +4533,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             // 2. require()
             // 3. require.resolve()
             // 4. externals
-            return Ok(crate::chunk::IntermediateOutput::Joiner(core::mem::take(j)));
+            return Ok(crate::chunk::IntermediateOutput::Joiner(j));
         }
 
         let mut pieces: Vec<OutputPiece> = Vec::new();
-        // Note: `StringJoiner::done()`
-        // returns a `Box<[u8]>`; we must keep it alive alongside the pieces
-        // (each `OutputPiece` stores a raw `*const u8` into it). It is moved
-        // into the returned `OutputPieces` below.
         let complete_output: Box<[u8]> = j.done()?;
         let mut output: &[u8] = &complete_output;
 
@@ -4634,14 +4607,18 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 _ => unreachable!(),
             }
 
-            pieces.push(OutputPiece::init(
-                &output[0..boundary],
-                crate::chunk::Query::new(u32::try_from(index).expect("int cast"), kind),
-            ));
+            let offset = complete_output.len() - output.len();
+            pieces.push(OutputPiece {
+                range: offset..offset + boundary,
+                query: crate::chunk::Query::new(u32::try_from(index).expect("int cast"), kind),
+            });
             output = &output[boundary + prefix.len() + 9..];
         }
 
-        pieces.push(OutputPiece::init(output, crate::chunk::Query::NONE));
+        pieces.push(OutputPiece {
+            range: complete_output.len() - output.len()..complete_output.len(),
+            query: crate::chunk::Query::NONE,
+        });
 
         Ok(crate::chunk::IntermediateOutput::Pieces(
             crate::chunk::OutputPieces::new(pieces, complete_output),

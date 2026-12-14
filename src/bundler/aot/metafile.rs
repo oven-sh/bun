@@ -154,12 +154,12 @@ pub(super) fn list_inputs_of_pages(
 
     let mut files: Vec<(u32, u64)> = Vec::new();
     let mut places: FxHashMap<u32, u32> = FxHashMap::default();
-    for chunk in chunks {
+    for (chunk, compile_results) in linker.printed_chunks(chunks) {
         let in_chunk = &chunk.files_with_parts_in_chunk;
         if in_chunk.keys().contains(&entry_point.get()) {
             continue;
         }
-        let printed = (chunk.compile_results_for_chunk.iter())
+        let printed = (compile_results.iter())
             .filter(|result| {
                 !matches!(result, crate::CompileResult::Html { .. })
                     && in_chunk.contains(&result.source_index())

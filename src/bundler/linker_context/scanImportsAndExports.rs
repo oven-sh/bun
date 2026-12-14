@@ -641,7 +641,7 @@ pub(crate) fn scan_imports_and_exports(
         // `do_step5` only touches distinct SoA rows per `source_index` (the
         // columns are pre-sized and never reallocate during this step).
         // The tasks share one `&LinkerContext`; the callee uses it
-        // for reads and writes per-row cells via raw `split_raw()` pointers.
+        // for reads and writes per-row cells via `items_raw()` pointers.
         {
             let ctx: &LinkerContext<'_, '_> = this;
             let mut files = reachable.clone();

@@ -11,7 +11,7 @@ use crate::bun_renamer as renamer;
 use crate::bun_renamer::{
     ChunkRenamer, MinifyRenamer, NestedRenamer, NumberRenamer, ScopeUses, StableSymbolCount,
 };
-use crate::chunk::Content;
+use crate::chunk::{ChunkOutput, Content};
 use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 
 /// TODO: investigate if we need to parallelize this function
@@ -20,7 +20,8 @@ use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 // callback) — runs on worker threads, one task per chunk.
 pub(crate) fn rename_symbols_in_chunk<'a>(
     c: &LinkerContext<'_, 'a>,
-    chunk: &mut Chunk,
+    chunk: &Chunk,
+    output: &mut ChunkOutput,
 ) -> Result<ChunkRenamer<'a>, crate::Error> {
     let _trace = bun_core::perf::trace("Bundler.renameSymbolsInChunk");
 
@@ -363,7 +364,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         r.add_top_level_symbol(symbols, copy);
     }
 
-    chunk.nested_scopes_to_rename = nested_scopes;
+    output.nested_scopes_to_rename = nested_scopes;
     Ok(ChunkRenamer::Number(r))
 }
 
@@ -391,9 +392,10 @@ pub(crate) fn renamer_rows<'a>(c: &LinkerContext<'_, 'a>, chunks: &[Chunk]) -> O
 }
 
 /// What each chunk's renamer holds, on `BUN_DEBUG_ChunkRenamer=1`.
-pub(crate) fn log_renamer_tables(chunks: &[Chunk]) {
-    for chunk in chunks {
-        if let (Content::Javascript(js), ChunkRenamer::Number(r)) = (&chunk.content, &chunk.renamer)
+pub(crate) fn log_renamer_tables(chunks: &[Chunk], outputs: &[ChunkOutput]) {
+    for (chunk, output) in chunks.iter().zip(outputs) {
+        if let (Content::Javascript(js), ChunkRenamer::Number(r)) =
+            (&chunk.content, &output.renamer)
         {
             let (rows, name_slots) = r.table_size();
             bun_core::scoped_log!(
@@ -410,15 +412,15 @@ pub(crate) fn log_renamer_tables(chunks: &[Chunk]) {
 /// One `NestedRenamer` task: the nested scopes of one file of one chunk.
 pub(crate) struct NestedRenameTask {
     pub chunk_index: u32,
-    /// Range into `chunk.nested_scopes_to_rename`.
+    /// Range into `ChunkOutput::nested_scopes_to_rename`.
     pub scopes: core::ops::Range<u32>,
     pub names: Option<renamer::NestedNames>,
 }
 
-pub(crate) fn nested_rename_tasks(chunks: &[Chunk]) -> Vec<NestedRenameTask> {
+pub(crate) fn nested_rename_tasks(outputs: &[ChunkOutput]) -> Vec<NestedRenameTask> {
     let mut tasks = Vec::new();
-    for (chunk_index, chunk) in chunks.iter().enumerate() {
-        let scopes = &chunk.nested_scopes_to_rename;
+    for (chunk_index, output) in outputs.iter().enumerate() {
+        let scopes = &output.nested_scopes_to_rename;
         let mut start = 0;
         for group in scopes.chunk_by(|a, b| a.0 == b.0) {
             let end = start + group.len();
@@ -438,17 +440,17 @@ pub(crate) fn nested_rename_tasks(chunks: &[Chunk]) -> Vec<NestedRenameTask> {
 // every task has finished) and `graph.{ast,symbols,parts_live}`; writes only
 // `task.names`.
 pub(crate) fn run_nested_rename_task(
-    &(c, chunks): &(&LinkerContext, &[Chunk]),
+    &(c, outputs): &(&LinkerContext, &[ChunkOutput]),
     task: &mut NestedRenameTask,
     _task_index: usize,
 ) {
     let (chunk_index, scope_range) = (task.chunk_index, task.scopes.clone());
-    let chunk = &chunks[chunk_index as usize];
-    let ChunkRenamer::Number(root) = &chunk.renamer else {
+    let output = &outputs[chunk_index as usize];
+    let ChunkRenamer::Number(root) = &output.renamer else {
         unreachable!()
     };
     let scopes =
-        &chunk.nested_scopes_to_rename[scope_range.start as usize..scope_range.end as usize];
+        &output.nested_scopes_to_rename[scope_range.start as usize..scope_range.end as usize];
     let source_index = scopes[0].0;
     let uses = ScopeUses::new(
         source_index,

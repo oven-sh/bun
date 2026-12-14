@@ -56,7 +56,7 @@ pub(crate) struct FileSink {
     pipe: JsCell<streams::PipeCell>,
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
-    /// A `write()` or `end()` found the other end closed.
+    /// A `write()` or `end()` from JS found the other end closed. Not `end`: it closes for another error.
     reader_gone: Cell<bool>,
     stream_js_error: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.

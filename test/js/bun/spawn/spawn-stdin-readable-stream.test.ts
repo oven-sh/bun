@@ -446,19 +446,27 @@ describe("spawn stdin ReadableStream", () => {
         bunExe(),
         "-e",
         `
-        // No script runs between the start of the child and the write, so spawn() gets more to do until the child is first.
-        for (let empty = 64, childWasFirst = 0; childWasFirst < 2; empty *= 2) {
-          const stdin = new ReadableStream({
+        let inSpawn = false;
+        const stdin = new ReadableStream(
+          {
             start(controller) {
-              for (let i = 0; i < empty; i++) controller.enqueue("");
               controller.enqueue(Buffer.alloc(${size}, "x"));
+            },
+            // spawn() takes what is queued, which calls this, and writes it afterwards.
+            pull(controller) {
+              if (!inSpawn) return;
+              while (!fs.existsSync("closed"));
+              console.log("closed");
               controller.close();
             },
-          });
-          const child = Bun.spawn({ cmd: ["sh", "-c", "exec 0<&-; : > closed-" + empty], stdin });
-          if (fs.existsSync("closed-" + empty)) childWasFirst++;
-          await child.exited;
-        }
+          },
+          { highWaterMark: 2 },
+        );
+        await new Promise(setImmediate);
+        inSpawn = true;
+        const child = Bun.spawn({ cmd: ["sh", "-c", "exec 0<&-; : > closed"], stdin });
+        inSpawn = false;
+        await child.exited;
         console.log("done");
         `,
       ],
@@ -469,7 +477,7 @@ describe("spawn stdin ReadableStream", () => {
     });
 
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "closed\ndone\n", stderr: "", exitCode: 0 });
   });
 
   // When the child dies mid-write the sink's close path must tear down the

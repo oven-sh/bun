@@ -2,8 +2,6 @@
 
 use bun_sort::SharedSort;
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::ptr::NonNull;
 
 use bun_alloc::Arena;
 use bun_ast::expr::Data as ExprData;
@@ -42,43 +40,19 @@ pub struct InvalidImportMetaGlob {
     pub message: Vec<u8>,
 }
 
-thread_local! {
-    static RECORDED: Cell<Option<NonNull<Vec<ExpandedImportMetaGlob>>>> = const { Cell::new(None) };
-    static LEFT_AS_WRITTEN: Cell<bool> = const { Cell::new(false) };
-}
-
-/// No parser on this thread expands a call until `parse` returns.
-pub fn leave_import_meta_globs_as_written<R>(parse: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LEFT_AS_WRITTEN.set(self.0);
-        }
-    }
-    let _restore = Restore(LEFT_AS_WRITTEN.replace(true));
-    parse()
-}
-
-/// Appends every call that a parser on this thread expands to `expanded` until `parse` returns.
-pub fn record_import_meta_globs<R>(
-    expanded: &mut Vec<ExpandedImportMetaGlob>,
-    parse: impl FnOnce() -> R,
-) -> R {
-    struct Restore(Option<NonNull<Vec<ExpandedImportMetaGlob>>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            RECORDED.set(self.0);
-        }
-    }
-    let _restore = Restore(RECORDED.replace(Some(NonNull::from(expanded))));
-    parse()
+pub enum ImportMetaGlobMode<'a> {
+    LeaveAsWritten,
+    Expand,
+    ExpandAndRecord(&'a mut Vec<ExpandedImportMetaGlob>),
 }
 
 #[cold]
-fn record(loc: Loc, only_keys: bool, expansion: &Result<Expansion<'_>, Invalid<'_>>) {
-    let Some(mut recorded) = RECORDED.get() else {
-        return;
-    };
+fn record(
+    recorded: &mut Vec<ExpandedImportMetaGlob>,
+    loc: Loc,
+    only_keys: bool,
+    expansion: &Result<Expansion<'_>, Invalid<'_>>,
+) {
     let result = match expansion {
         Ok(expansion) => Ok(ImportMetaGlobFiles {
             only_keys,
@@ -94,8 +68,7 @@ fn record(loc: Loc, only_keys: bool, expansion: &Result<Expansion<'_>, Invalid<'
             message: invalid.message.to_vec(),
         }),
     };
-    // SAFETY: `record_import_meta_globs` borrows the list until it clears `RECORDED`, and nothing else reads it meanwhile.
-    unsafe { recorded.as_mut() }.push(ExpandedImportMetaGlob {
+    recorded.push(ExpandedImportMetaGlob {
         start: loc.start,
         result,
     });
@@ -997,13 +970,14 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     /// Must run before `call` is visited, because afterwards `import.meta["glob"]()` looks the same.
     pub(crate) fn is_import_meta_glob_call(&self, call: &E::Call) -> bool {
-        self.options.expand_import_meta_glob
-            && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
+        !matches!(
+            self.options.import_meta_glob,
+            ImportMetaGlobMode::LeaveAsWritten
+        ) && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
             && !self.is_revisit_for_substitution
             && !self.is_control_flow_dead
             && call.optional_chain.is_none()
             && is_import_meta_glob(call.target)
-            && !LEFT_AS_WRITTEN.get()
     }
 
     /// Must run before `call` is visited, since `bun run` and `bun build` fold and inline different things into literals.
@@ -1063,7 +1037,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
             Err(invalid) => Err(*invalid),
         };
-        record(loc, only_keys, &expansion);
+        if let ImportMetaGlobMode::ExpandAndRecord(recorded) = &mut self.options.import_meta_glob {
+            record(recorded, loc, only_keys, &expansion);
+        }
         let expansion = match expansion {
             Ok(expansion) => expansion,
             Err(invalid) => {

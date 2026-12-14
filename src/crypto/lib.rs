@@ -1,4 +1,4 @@
-//! What `node:crypto` and the Web Crypto API compute, without JavaScript. Parts derive from Node.js and WebKit (LICENSE.md).
+//! What `node:crypto` and the Web Crypto API compute, without JavaScript.
 #![feature(core_io_borrowed_buf)]
 #![forbid(unsafe_code)]
 // Keys and certificates come from anywhere and a panic aborts the process.

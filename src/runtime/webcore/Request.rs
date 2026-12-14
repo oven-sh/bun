@@ -750,7 +750,7 @@ fn is_signal_of_none(object: JSValue, signal: &AbortSignal) -> bool {
         return false;
     }
     let made = js::signal_get_cached(object).and_then(AbortSignal::ref_from_js);
-    made.is_some_and(|it| core::ptr::eq(&*it, signal))
+    made.as_deref().is_some_and(|it| core::ptr::eq(it, signal))
 }
 
 /// Returns a copy of the body, or `None` if there is none left to copy.

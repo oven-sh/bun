@@ -32,6 +32,8 @@ To enable coverage reporting by default, add this to your `bunfig.toml`:
 coverage = true
 ```
 
+Pass `--no-coverage` to turn it off for one run.
+
 ### Report Files That No Test Loads
 
 By default, the report lists the files in the working directory that your tests load. To list a fixed set of files, set `coverageInclude`. A file that matches and is never loaded counts as not covered. Bun reads it without running it.
@@ -119,7 +121,7 @@ error: Coverage of branches is 75.00%, which is below the threshold of 80%
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
-# To require 90% line-level and function-level coverage
+# To require 90% of lines, functions, statements and branches
 coverageThreshold = 0.9
 ```
 
@@ -341,7 +343,8 @@ plugin({
   setup(build) {
     build.onLoad({ filter: /\.svelte$/ }, async ({ path }) => {
       const { js } = compile(await Bun.file(path).text(), { filename: path });
-      return { contents: `${js.code}\n//# sourceMappingURL=${js.map.toUrl()}`, loader: "js" };
+      const map = Buffer.from(js.map.toString()).toString("base64");
+      return { contents: `${js.code}\n//# sourceMappingURL=data:application/json;base64,${map}`, loader: "js" };
     });
   },
 });
@@ -350,6 +353,8 @@ plugin({
 - The positions are as good as the source map. What it doesn't map to the file is not in the report. Code that the plugin adds is, if it is mapped.
 - The source map has to be about the file as it is on disk. `sourcesContent` has to have its text or, without that, `sources` its name.
 - [Comments](#excluding-code-from-coverage) that leave out lines or the file are read from the file. If Bun can't parse it, any such text after `/*`, `//`, `#` or `<!--` is a comment. The others have to be in the code that `onLoad` returns.
+
+`bun-plugin-svelte` does this for `.svelte` and `.svelte.js` files, but not for `.svelte.ts` files. Unless you set `forceSide: "client"`, it compiles for the server. What Svelte leaves out there, like `$effect` and inline event handlers, is not in the report.
 
 ### Transpiled Code
 

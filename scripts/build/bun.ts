@@ -242,7 +242,6 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // headers a compile read. cppAll (not all): what the C++ side reads.
   const headersReady = resolve(cfg.buildDir, "obj", ".headers-ready");
   n.phony(headersReady, [...codegen.cppAll, ...depHeaders]);
-  n.phony("cpp-headers", [headersReady]);
 
   // ─── Step 4: PCH ───
   const pchOut = pch(n, cfg, "src/jsc/bindings/root-pch.h", {

@@ -15,6 +15,8 @@ const files = {
   "no-ending": "no ending\n",
   "worker.js": `postMessage("worker");\n`,
   "square.js": `exports.square = n => n * n;\n`,
+  "body.js": "return 7;\n",
+  "torn.js": "function (\n",
   "cube.js": `exports.cube = n => n * exports.square(n);\n`,
 };
 
@@ -76,6 +78,13 @@ var require_made = __commonJS(function (exports) {
 var made = require_made();
 console.log(made.square(7), made.cube(3), made.FILES.length);\n`,
     prints: () => "49 27 2\n",
+  },
+  "a text that is no program": {
+    main: "main.cjs",
+    text: at =>
+      `${prelude}read(require.resolve(${at("body.js")}));\nread(require.resolve(${at("torn.js")}));\nconsole.log(new Function(fs.readFileSync(require.resolve(${at("body.js")}), "utf8"))());\n`,
+    prints: at =>
+      `${JSON.parse(at("body.js"))} ${files["body.js"].trim()}\n${JSON.parse(at("torn.js"))} ${files["torn.js"].trim()}\n7\n`,
   },
   "what it answers is loaded": {
     main: "main.cjs",

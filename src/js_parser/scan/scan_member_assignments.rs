@@ -5,9 +5,7 @@ use bun_alloc::Arena as Bump;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::ast_result::TopLevelSymbolToParts;
 use bun_ast::g::PropertyKind;
-use bun_ast::{
-    self as js_ast, E, Expr, ExprData, Flags, G, Ref, S, Stmt, StmtData, StmtOrExpr, StoreRef,
-};
+use bun_ast::{self as js_ast, E, Expr, ExprData, G, Ref, S, Stmt, StmtData, StmtOrExpr, StoreRef};
 use bun_collections::{HashMap, VecExt as _};
 
 use crate::p::P;
@@ -206,15 +204,6 @@ fn object_literal_owns_path(object: Expr, keys: &[&[u8]], arena: &Bump) -> bool 
         let is_last = i + 1 == keys.len();
         let mut next: Option<Expr> = None;
         for property in literal.properties.slice() {
-            if property.kind == PropertyKind::Spread
-                || property.flags.contains(Flags::Property::IsSpread)
-            {
-                // A spread copies data properties, never accessors.
-                if is_last {
-                    continue;
-                }
-                return false;
-            }
             let Some(property_key) = property.key else {
                 return false;
             };
@@ -595,9 +584,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `X.a.b = v` with a side-effect-free `v`, rooted at a binding that can own it.
     fn member_assignment(&mut self, bin: &E::Binary, part_index: u32) -> Option<Candidate<'a>> {
         let root = chain_root(bin.left)?;
-        if root.must_keep_due_to_with_stmt() {
-            return None;
-        }
         let owner = js_ast::symbol::follow_symbols(&self.symbols, root.ref_);
         if owner == self.exports_ref
             || owner == self.module_ref

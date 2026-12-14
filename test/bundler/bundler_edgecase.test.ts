@@ -2692,9 +2692,9 @@ describe("bundler", () => {
   itBundled("edgecase/MemberAssignmentNotOwnedKept", {
     files: {
       "/entry.js": `
-        import { other, shared, proto } from './lib';
+        import { other, shared, proto, redeclared } from './lib';
         import { imported } from './imported';
-        console.log(other.y, globalThis.counter, globalThis.fromGlobal, imported.y, shared.b, proto.x);
+        console.log(other.y, globalThis.counter, globalThis.fromGlobal, imported.y, shared.b, proto.x, redeclared.y);
       `,
       "/lib.js": `
         import { imported } from './imported';
@@ -2723,6 +2723,11 @@ describe("bundler", () => {
         export const proto = {};
         F.prototype = proto;
         F.prototype.x = 'proto';
+
+        export const redeclared = {};
+        var Holder = {};
+        if (globalThis.fromGlobal) { var Holder = redeclared; }
+        Holder.y = 'redeclared';
       `,
       "/imported.js": `
         export const imported = {};
@@ -2732,7 +2737,7 @@ describe("bundler", () => {
       api.expectFile("/out.js").toContain("Counter.n += 1");
     },
     run: {
-      stdout: "reassigned 1 global imported aliased proto",
+      stdout: "reassigned 1 global imported aliased proto redeclared",
     },
   });
   itBundled("edgecase/MemberAssignmentSplitting", {

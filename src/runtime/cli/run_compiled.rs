@@ -25,6 +25,7 @@ static IS_FROM_DESCRIPTOR: AtomicBool = AtomicBool::new(false);
 static GRAPH_DESCRIPTOR: OnceLock<Fd> = OnceLock::new();
 static IS_CHECKED: AtomicBool = AtomicBool::new(false);
 static FILES_OF_CHECK: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+static TEST_FILES_FOUND_BEFORE_BUILD: OnceLock<FoundTestFiles> = OnceLock::new();
 /// `Compilation::importers`
 static IMPORTERS: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
 static CLEARS_TERMINAL: AtomicBool = AtomicBool::new(false);
@@ -137,9 +138,25 @@ pub(crate) fn files_in_memory() -> Option<&'static FileMap> {
     *STAND_IN.lock()
 }
 
+/// What `bun test` found, before `--changed` and `--shard` choose from it.
+#[derive(Default)]
+pub(crate) struct FoundTestFiles {
+    pub(crate) paths: Vec<Box<[u8]>>,
+    pub(crate) search_count: usize,
+}
+
+pub(crate) fn test_files_found_before_build() -> Option<&'static FoundTestFiles> {
+    TEST_FILES_FOUND_BEFORE_BUILD.get()
+}
+
 #[cold]
 #[inline(never)]
-pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_count: usize) -> ! {
+pub(crate) fn start(
+    ctx: Context<'_>,
+    entry_points: Vec<Box<[u8]>>,
+    test_file_count: usize,
+    found_test_files: &FoundTestFiles,
+) -> ! {
     let typed: Vec<&'static [u8]> = bun_core::argv()
         .into_iter()
         .skip(1 + bun_core::bun_options_argc())
@@ -225,8 +242,12 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         None => &outcome.names_added_to_builtins,
     };
     let importers = &outcome.importers[..];
-    let check_result = (watched.is_some() || !names_added.is_empty() || !importers.is_empty())
-        .then(|| write_check_result(watched, importers, names_added));
+    let has_result = watched.is_some()
+        || !names_added.is_empty()
+        || !importers.is_empty()
+        || !found_test_files.paths.is_empty();
+    let check_result =
+        has_result.then(|| write_check_result(watched, importers, found_test_files, names_added));
     let handover = match program {
         Some(_) => Handover {
             flag: HandoverFlag::Graph,
@@ -511,6 +532,7 @@ fn exit_or_wait_for_change(watched: Option<&'static WatchedFiles>) -> ! {
 fn write_check_result(
     watched: Option<&WatchedFiles>,
     importers: &[(Vec<u8>, Vec<u8>)],
+    found_test_files: &FoundTestFiles,
     names_added: &[(u32, Vec<u8>)],
 ) -> Vec<u8> {
     let mut paths = watched.map_or_else(Vec::new, |watched| {
@@ -528,6 +550,12 @@ fn write_check_result(
         .iter()
         .flat_map(|(file, importer)| [file, importer])
     {
+        result.extend_from_slice(path);
+        result.push(0);
+    }
+    result.push(0);
+    result.extend_from_slice(&(found_test_files.search_count as u32).to_ne_bytes());
+    for path in &found_test_files.paths {
         result.extend_from_slice(path);
         result.push(0);
     }
@@ -1263,6 +1291,15 @@ fn remember_check_result(result: &[u8]) {
     let (pairs, _) = importers.as_chunks::<2>();
     let pairs = (pairs.iter()).map(|[file, importer]| (file.to_vec(), importer.to_vec()));
     let _ = IMPORTERS.set(pairs.collect());
+    if let Some(search_count) = take_number(&mut rest) {
+        let paths: Vec<Box<[u8]>> = take_paths(&mut rest).into_iter().map(Box::from).collect();
+        if !paths.is_empty() {
+            let _ = TEST_FILES_FOUND_BEFORE_BUILD.set(FoundTestFiles {
+                paths,
+                search_count: search_count as usize,
+            });
+        }
+    }
     while let (Some(holder), Some(length)) = (take_number(&mut rest), take_number(&mut rest)) {
         let Some((name, behind)) = rest.split_at_checked(length as usize) else {
             break;

@@ -2871,7 +2871,13 @@ impl TestCommand {
 
         let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len()).expect("oom");
         scanner.path_ignore_patterns = &path_ignore_patterns;
-        if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg)) {
+        if let Some(found) = run_compiled::test_files_found_before_build() {
+            scanner.search_count = found.search_count;
+            scanner.test_files = (found.paths.iter())
+                .map(|path| Interned::from_static(path))
+                .collect();
+        } else if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg))
+        {
             // One of the files is a filepath. Instead of treating the
             // arguments as filters, treat them as filepaths
             let file_or_dirnames = &ctx.positionals[1..];
@@ -2963,6 +2969,13 @@ impl TestCommand {
         let all_test_files_count = all_test_files.len();
         let search_count = scanner.search_count;
         drop(scanner);
+        let found_test_files = run_compiled::is_requested(ctx).then(|| {
+            let paths = all_test_files.iter().map(|path| Box::from(&**path));
+            run_compiled::FoundTestFiles {
+                paths: paths.collect(),
+                search_count,
+            }
+        });
 
         // When --changed or --shard filters the discovered test files
         // down to zero, the "No tests found!" error path is suppressed
@@ -3101,7 +3114,9 @@ impl TestCommand {
             }
         }
 
-        if run_compiled::is_requested(ctx) && !test_files.is_empty() {
+        if let Some(found_test_files) = found_test_files
+            && !test_files.is_empty()
+        {
             let mut entry_points: Vec<Box<[u8]>> =
                 test_files.iter().map(|path| Box::from(&**path)).collect();
             let file_count = entry_points.len();
@@ -3119,7 +3134,7 @@ impl TestCommand {
                 aot.replaced_by_tests.preloads =
                     preloads.iter().map(|path| path.to_vec()).collect();
             }
-            run_compiled::start(ctx, entry_points, file_count);
+            run_compiled::start(ctx, entry_points, file_count, &found_test_files);
         }
 
         // After the file watcher is enabled: see `watching`.

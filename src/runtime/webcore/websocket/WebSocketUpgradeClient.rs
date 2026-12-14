@@ -232,8 +232,6 @@ where
     ) -> Result<RefPtr<Self>, BunString> {
         let vm = VirtualMachineRef::get();
 
-        debug_assert!(vm.event_loop_handle.get().is_some());
-
         let mut span = traced::begin(vm.global(), Instrument::WebSocket, &mut request.headers);
         span.describe(|r| {
             let authority = HostFormatter {

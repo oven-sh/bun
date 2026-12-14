@@ -5,11 +5,11 @@ import { connect, type AddressInfo } from "node:net";
 const { expect } = createTest(import.meta.path);
 
 const { promise, resolve, reject } = Promise.withResolvers();
+const headersArrived = Promise.withResolvers<void>();
 await using server = http.createServer(async (req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain", "Transfer-Encoding": "chunked" });
   res.flushHeaders();
-  // make sure headers are flushed
-  await Bun.sleep(10);
+  await headersArrived.promise;
   // send some chunks at once
   res.write("chunk 1");
   res.write("chunk 2");
@@ -39,6 +39,7 @@ let received_headers = false;
 socket.on("data", data => {
   if (!received_headers) {
     received_headers = true;
+    headersArrived.resolve();
     const headers = data.toString("utf-8").split("\r\n");
     expect(headers[0]).toBe("HTTP/1.1 200 OK");
     expect(headers[1]).toBe("Content-Type: text/plain");

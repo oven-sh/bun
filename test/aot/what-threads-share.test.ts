@@ -170,6 +170,13 @@ describe.concurrent("nothing else is shared", () => {
         import data from "./data.json";
         console.log(new Thread(() => nameOf(squares[data.list[0].at])).join() === "nine");`,
     },
+    "a failure that only the main thread joins": `
+      try {
+        new Thread(() => { throw new Error(); }).join();
+      } catch (error) {
+        error.added = 1;
+        console.log(error.added === 1);
+      }`,
     "what is loaded before the first thread": `
       const index = new Map();
       async function main() {
@@ -444,6 +451,11 @@ inBothModes("the engine itself uses", flags => {
     const thread = new Thread(() => void ${adopt});
     value.added = 1; // shared
     console.log(!thread.join());`;
+  const throwing = (value: string, alias = "value") => `${lose}
+    const value = ${value}, alias = ${alias};
+    const thread = new Thread(() => { throw value; });
+    alias.added = 1; // shared
+    try { thread.join(); } catch (thrown) { console.log(thrown === value); }`;
   const programs: Record<string, Program> = {
     "a promise that a thread returns": returning(`new Promise(() => {})`),
     "a promise of the host that a thread returns": returning(`Bun.sleep(1)`),
@@ -451,6 +463,15 @@ inBothModes("the engine itself uses", flags => {
     "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
     "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
     "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
+    "an object that a thread throws": throwing(`{}`),
+    "an error that a thread throws": throwing(`new Error()`),
+    "an untracked object that a thread throws": throwing(`lose({})`),
+    "an object that a thread throws and untracked code has": throwing(`{}`, `lose(value)`),
+    "a failure that join() throws on a thread": `
+      const failed = new Thread(() => { throw {}; });
+      const joiner = new Thread(() => { try { failed.join(); } catch {} });
+      try { failed.join(); } catch (thrown) { thrown.added = 1; } // shared
+      console.log(!joiner.join());`,
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });

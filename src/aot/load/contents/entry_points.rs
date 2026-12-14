@@ -108,6 +108,7 @@ pub(crate) struct FinderInput<'a, 'h> {
 enum ReadAs {
     EntryPoint,
     PathFromOwnFolder,
+    PathWithoutExtension,
     Url,
     Import,
     Require,
@@ -410,6 +411,21 @@ fn spell_names(
         .collect()
 }
 
+fn join_to_folders_of_templates(
+    code: &dyn CodeView<'_>,
+    file: FileId,
+    names: &[NameKnownInPart],
+) -> Vec<NameKnownInPart> {
+    let source = parsed_source_in(code, file);
+    let folders = source.map_or(&[][..], |it| &it.contents.folders_of_templates[..]);
+    let joined = folders.iter().flat_map(|&folder| {
+        let folder = code.atoms().bytes(folder);
+        let names = names.iter();
+        names.map(move |(text, end)| ([folder, &text[..]].concat(), end.clone()))
+    });
+    joined.collect()
+}
+
 fn find_loaded_file(code: &dyn CodeView<'_>, importer: FileId, site: u32) -> Option<FileId> {
     match *code.answers(importer)?.0.get(site as usize)? {
         CodeAnswer::File(file) => Some(file),
@@ -504,7 +520,10 @@ pub(crate) fn find_named_workers(files: &Files<'_>) -> Vec<(FileId, ExprId)> {
 impl Mention {
     fn of_start(code: &dyn CodeView<'_>, file: FileId, start: &WorkerStart) -> Option<Mention> {
         let ask = |read_as: ReadAs| {
-            let names = spell_names(code, file, &start.name);
+            let mut names = spell_names(code, file, &start.name);
+            if start.form == WorkerNameForm::WithoutExtension {
+                names.extend(join_to_folders_of_templates(code, file, &names));
+            }
             (!names.is_empty()).then(|| {
                 Named::ByName(Question {
                     file_name: code.file_name(file).to_vec(),
@@ -522,6 +541,7 @@ impl Mention {
         let named = match start.form {
             WorkerNameForm::AsWritten => ask(ReadAs::EntryPoint),
             WorkerNameForm::FromOwnFolder => ask(ReadAs::PathFromOwnFolder),
+            WorkerNameForm::WithoutExtension => ask(ReadAs::PathWithoutExtension),
             WorkerNameForm::OwnFile => Some(Named::File {
                 path: code.file_name(file).to_vec(),
                 path_of_copy: None,
@@ -633,6 +653,19 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
     fn package_around<'p>(&self, path: &'p [u8]) -> Option<&'p [u8]> {
         let host = self.input.host;
         ancestors(parent_directory(path)).find(|it| host.is_file(&inside(it, b"package.json")))
+    }
+
+    fn belongs_to_package(&self, path: &[u8], package: &[u8]) -> bool {
+        let host = self.input.host;
+        let written = (path.to_vec(), package.to_vec());
+        let real = (host.realpath(path), host.realpath(package));
+        [written, real].iter().all(|(path, package)| {
+            let package = self.key_of(without_trailing_slashes(package));
+            let is_below = (self.key_of(path).strip_prefix(&package[..]))
+                .is_some_and(|below| below.starts_with(b"/") && !is_in_node_modules(below));
+            let around = self.package_around(path);
+            is_below && around.is_none_or(|it| self.key_of(without_trailing_slashes(it)) == package)
+        })
     }
 
     fn is_published_by_own_package(&self, path: &[u8], written_in: &[u8]) -> bool {
@@ -1361,12 +1394,47 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         Some([start, &kept.join(&b"/"[..])].concat())
     }
 
+    fn find_scripts_named(&self, file_name: &[u8], text: &[u8]) -> Vec<NamedFile> {
+        const EXTENSIONS: [&[u8]; 8] = [
+            b".ts", b".tsx", b".mts", b".cts", b".js", b".jsx", b".mjs", b".cjs",
+        ];
+        const ENDS_OF_TEST_FILES: [&[u8]; 4] = [b".test", b"_test", b".spec", b"_spec"];
+        if ENDS_OF_TEST_FILES.iter().any(|end| text.ends_with(end)) {
+            return Vec::new();
+        }
+        let host = self.input.host;
+        let own_folder = host.directory_of(file_name);
+        let root = &self.code_from_root.working_directory[..];
+        let package = self.package_around(file_name).unwrap_or(root);
+        let package = without_trailing_slashes(package);
+        let from_package = !is_relative_path(text) && own_folder[..] != *package;
+        let folders = std::iter::once(&own_folder[..]).chain(from_package.then_some(package));
+        let scripts = folders.filter_map(|folder| {
+            let path = from_argument(folder, text);
+            let extension = (EXTENSIONS.iter())
+                .find(|extension| host.is_file(&[&path[..], extension].concat()))?;
+            let path = [&path[..], extension].concat();
+            let belongs = self.belongs_to_package(&path, package) && self.lies_in_root(&path);
+            belongs.then(|| NamedFile {
+                written_down_as: self.join_as_executable_does(folder, &[text, extension].concat()),
+                path,
+            })
+        });
+        scripts.collect()
+    }
+
     fn answer(&self, finders: &FileFinders<'_>, question: &Question) -> Vec<NamedFile> {
         let from_here = || finders.from_working_directory();
         let found = match (question.read_as, &question.names[..]) {
             (ReadAs::EntryPoint, names) => {
                 let file_name = &question.file_name;
                 return self.find_files_written_as_entry_points(finders, file_name, names);
+            }
+            (ReadAs::PathWithoutExtension, names) => {
+                let texts = names.iter().filter(|name| name.1.is_none());
+                return texts
+                    .flat_map(|(text, _)| self.find_scripts_named(&question.file_name, text))
+                    .collect();
             }
             (ReadAs::Import, [(text, None)]) => from_here().find_import(&question.file_name, text),
             (ReadAs::Require, [(text, None)]) => {

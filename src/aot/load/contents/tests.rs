@@ -1568,6 +1568,69 @@ fn file_whose_path_is_written_elsewhere_counts_where_a_start_is_out_of_sight() {
 }
 
 #[test]
+fn path_without_extension_counts_where_a_start_is_out_of_sight() {
+    let table = r#"const entry = (path: string) => new URL(`../${path}.ts`, import.meta.url);
+export const entries: Record<string, URL> = {
+  joined: entry("state/w.worker"),
+  own: entry("jobs/own"),
+  ofPackage: entry("tools/packed"),
+  above: entry("lib/above"),
+  missing: entry("state/missing"),
+  test: entry("state/w.test"),
+  outside: entry("../../outside/w"),
+  installed: entry("node_modules/dep/w"),
+  installedAlone: entry("node_modules/alone/w"),
+  inner: entry("inner/in/w"),
+  type: entry("text/html"),
+};
+"#;
+    let main = r#"import { start } from "./pool.ts";
+import { entries } from "./app/src/infra/table.ts";
+start(entries[process.argv[2]]);
+"#;
+    let starts: [(&str, &[&str]); 2] = [
+        (
+            "new Worker(entry)",
+            &[
+                "app/src/infra/jobs/own.ts MayStartWorker",
+                "app/src/state/w.worker.ts MayStartWorker",
+                "app/tools/packed.ts MayStartWorker",
+            ],
+        ),
+        (
+            r#"new Worker(new URL("./other.ts", import.meta.url))"#,
+            &["other.ts StartsWorker"],
+        ),
+    ];
+    for (start, expected) in starts {
+        let pool = format!("export const start = (entry: URL) => {start};\n");
+        let files = [
+            ("main.ts", main),
+            ("pool.ts", &pool),
+            ("other.ts", WORKER),
+            ("outside/w.ts", WORKER),
+            ("app/package.json", r#"{ "name": "app" }"#),
+            ("app/inner/package.json", r#"{ "name": "inner" }"#),
+            ("app/inner/in/w.ts", WORKER),
+            ("lib/above.ts", WORKER),
+            ("app/node_modules/alone/w.js", WORKER),
+            ("app/node_modules/dep/package.json", r#"{ "name": "dep" }"#),
+            ("app/node_modules/dep/w.js", WORKER),
+            ("app/src/infra/table.ts", table),
+            ("app/src/infra/jobs/own.ts", WORKER),
+            ("app/src/state/w.test.ts", WORKER),
+            ("app/src/state/w.worker.ts", WORKER),
+            ("app/tools/packed.ts", WORKER),
+        ];
+        load(&executable(&files), |loaded| {
+            let mut found = describe_found(&loaded.contents.found_entry_points);
+            found.sort();
+            assert_eq!(found, expected, "{start}");
+        });
+    }
+}
+
+#[test]
 fn test_run_guesses_no_file_that_the_package_publishes() {
     let package = r#"{ "name": "project", "type": "module", "main": "dist/index.js", "exports": { ".": { "import": "./dist/index.js" }, "./sdk": ["./dist/sdk.js"] } }"#;
     let pool = "export const start = (entry: string | URL) => new Worker(entry);\n";

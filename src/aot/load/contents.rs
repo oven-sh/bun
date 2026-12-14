@@ -72,6 +72,7 @@ pub(crate) struct FileContents {
     pub names: NamedLoads,
     pub worker_starts: Vec<WorkerStart>,
     pub urls_with_code: Vec<Atom>,
+    pub folders_of_templates: Vec<Atom>,
     pub texts_behind_object_urls: Vec<(Atom, Option<Atom>)>,
     pub code_by_levels_above_root: Vec<(usize, Atom, Option<Option<Atom>>)>,
     pub worker_constructor: WorkerConstructorUse,

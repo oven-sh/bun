@@ -222,6 +222,7 @@ const ITERATION_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersOpenIterator,
     BuiltinId::CompilerHelpersOpenWrappedIterator,
     BuiltinId::CompilerHelpersStepIterator,
+    BuiltinId::CompilerHelpersStepIteratorForPattern,
     BuiltinId::CompilerHelpersWayToStepIterator,
     BuiltinId::CompilerHelpersStepIteratorInWay,
     BuiltinId::CompilerHelpersCloseIterator,

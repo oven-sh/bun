@@ -193,6 +193,7 @@ declare function $isMap(value: unknown): boolean;
 declare function $getSetIteratorInternalField(iterator: unknown, field: number): unknown;
 declare function $stepArrayIterator(iterator: unknown): unknown;
 declare function $stepMapIterator(iterator: unknown): unknown;
+declare function $nextPairOfMap(iterator: unknown): unknown;
 declare function $stepSetIterator(iterator: unknown): unknown;
 declare function $stepGenerator(generator: unknown, mode: number, value: unknown, check: number): unknown;
 declare function $resumeGenerator(generator: unknown, mode: number, value: unknown): any;
@@ -322,6 +323,13 @@ export function stepIterator(iterator: unknown, next: unknown): unknown {
   else if (next === $regExpStringIteratorProtoNext && $isRegExpStringIterator(iterator)) return stepMatches(iterator);
   const result = $iteratorGenericNext(next, iterator);
   return result.done ? $collectionIteratorClosedMark() : result.value;
+}
+
+// As stepIterator(), for a loop whose pattern takes what is handed out apart at once. The entries of a Map all come in one array.
+$visibility = "Private";
+export function stepIteratorForPattern(iterator: unknown, next: unknown): unknown {
+  if ($isMapIterator(iterator) && next === $mapIteratorProtoNext) return $nextPairOfMap(iterator);
+  return stepIterator(iterator, next);
 }
 
 // WHICH WAY AN ITERATOR IS STEPPED IS SETTLED WHERE THE LOOP OPENS IT: `next` is read once, there, and the kind of a cell never changes. So a loop asks once and hands the answer to each step.

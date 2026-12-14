@@ -19,10 +19,6 @@ fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
     unsafe { core::mem::transmute::<usize, jsc::JSTypedArrayBytesDeallocator>(addr) }
 }
 
-/// Frees nothing. `JSBuffer__bufferFromPointerAndLengthAndDeinit` asserts a non-null
-/// deallocator for `len > 0`, so a borrowed view supplies this instead of `None`.
-extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
-
 // ── Put helpers from ZigGeneratedCode.cpp; each installs a host fn over its `*__slowpath` export ──
 unsafe extern "C" {
     safe fn FFI__ptr__put(global: &JSGlobalObject, object: &JSObject);
@@ -80,7 +76,8 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         ("closeCallback", ffi::Bun__FFI__closeCallback),
         ("cfunction", ffi::Bun__FFI__cfunction),
     ];
-    let object = JSValue::create_empty_object(global_object, fields.len() + 3);
+    let cell = JSObject::create_empty(global_object, fields.len() + 3);
+    let object = cell.to_js();
 
     for &(name, func) in &fields {
         object.put(
@@ -96,10 +93,7 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         Bun__FFI__CStringConstructor(global_object),
     );
 
-    FFI__ptr__put(
-        global_object,
-        object.get_object().expect("infallible: just created"),
-    );
+    FFI__ptr__put(global_object, cell);
     object.put(global_object, b"read", reader::to_js(global_object));
 
     object
@@ -124,12 +118,11 @@ pub(crate) mod reader {
     ];
 
     pub(crate) fn to_js(global_this: &JSGlobalObject) -> JSValue {
-        let obj = JSValue::create_empty_object(global_this, PUT_FNS.len());
-        let object = obj.get_object().expect("infallible: just created");
+        let object = JSObject::create_empty(global_this, PUT_FNS.len());
         for put in PUT_FNS {
             put(global_this, object);
         }
-        obj
+        object.to_js()
     }
 
     // ── slow-path (type-checked) readers ──────────────────────────────────────
@@ -148,8 +141,8 @@ pub(crate) mod reader {
         };
         let mut addr = base;
         if let Some(off_value) = arguments.get(1) {
-            if off_value.is_number() {
-                if !off_value.as_number().is_finite() {
+            if let Some(number) = off_value.get_number() {
+                if !number.is_finite() {
                     return Err(global_object.throw_invalid_arguments(format_args!(
                         "byteOffset must be a finite number"
                     )));
@@ -396,7 +389,7 @@ fn get_ptr_slice(
         }
         value.to_uint64_no_truncate() as usize
     } else {
-        if !value.is_number() || value.as_number() < 0.0 || value.as_number() > usize::MAX as f64 {
+        if (value.get_number()).is_none_or(|it| it < 0.0 || it > usize::MAX as f64) {
             return Err(global_this.throw_invalid_arguments(format_args!("ptr must be a number.")));
         }
         value.as_ptr_address()
@@ -410,7 +403,7 @@ fn get_ptr_slice(
     let mut addr: usize = num;
 
     if let Some(byte_off) = byte_offset {
-        if byte_off.is_number() {
+        if let Some(number) = byte_off.get_number() {
             let off = byte_off.to_int64();
             if off < 0 {
                 addr =
@@ -425,7 +418,7 @@ fn get_ptr_slice(
                 )));
             }
 
-            if !byte_off.as_number().is_finite() {
+            if !number.is_finite() {
                 return Err(global_this
                     .throw_invalid_arguments(format_args!("ptr must be a finite number.")));
             }
@@ -451,20 +444,18 @@ fn get_ptr_slice(
             }
 
             // NaN and every value in (-1, 1) truncate to 0 and fail this check too.
-            let length_i = value_length.to_int64();
-            if length_i <= 0 {
+            let Ok(length @ 1..) = usize::try_from(value_length.to_int64()) else {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "length must be > 0. This usually means a bug in your code."
                 )));
-            }
+            };
 
-            if length_i > i64::try_from(MAX_ADDRESSABLE_MEMORY).expect("int cast") {
+            if length > MAX_ADDRESSABLE_MEMORY {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "length exceeds max addressable memory. This usually means a bug in your code."
                 )));
             }
 
-            let length = usize::try_from(length_i).expect("int cast");
             return Ok((addr as *mut u8, length));
         }
     }
@@ -564,7 +555,7 @@ pub(crate) fn to_buffer<'a>(
     deallocator: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
     unsafe extern "C" {
-        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
+        fn JSBuffer__bufferFromPointerInPlace(
             global: *const JSGlobalObject,
             ptr: *mut u8,
             len: usize,
@@ -609,15 +600,13 @@ pub(crate) fn to_buffer<'a>(
         }
     }
 
-    // No finalizer means borrow: the noop deallocator keeps GC from freeing
-    // caller-owned storage (oven-sh/bun#35405).
-    let callback = callback.or(Some(noop_bytes_deallocator));
+    // No finalizer means borrow: GC never frees caller-owned storage (oven-sh/bun#35405).
     // SAFETY: ptr/len came from get_ptr_slice; the `bun:ffi` user asserts that this
     // caller-owned FFI memory stays valid for the Buffer's lifetime. `callback`
-    // controls disposal (a no-op when the storage stays caller-owned).
+    // controls disposal (`None` when the storage stays caller-owned).
     // The user also asserts that their callback is sound to invoke once with `ctx`.
     jsc::call_zero_is_throw(global_this, || unsafe {
-        JSBuffer__bufferFromPointerAndLengthAndDeinit(
+        JSBuffer__bufferFromPointerInPlace(
             global_this,
             ptr,
             len,

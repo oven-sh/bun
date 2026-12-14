@@ -42,8 +42,18 @@ pub(super) struct AcceptedHandshake {
     local: Option<SocketAddr>,
 }
 
+/// What the socket was doing when it failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Direction {
+    Read,
+    Write,
+}
+
 pub(super) enum SocketFailure {
-    Io { close_code: i32, is_write: bool },
+    Io {
+        close_code: i32,
+        direction: Direction,
+    },
     Tls(BunString),
 }
 
@@ -119,11 +129,7 @@ pub(super) fn publish_request<'a>(
         .filter(|it| !it.value().is_empty() && request.headers.get(it.name()).is_none());
     let heap = &cx.heap;
     let fields = create_strings(heap, request.headers.iter().chain(defaults))?;
-    let scheme: &[u8] = if request.is_secure {
-        b"https://"
-    } else {
-        b"http://"
-    };
+    let scheme = request.scheme.url_prefix();
     let origin = match url.host().is_empty() {
         true => [scheme, &request.host].concat(),
         false => [scheme, &url.hostname().to_utf8()].concat(),
@@ -377,11 +383,11 @@ impl WebSocket {
     }
 
     /// It runs no script.
-    pub(super) fn did_close_with_error(&self, close_code: i32, is_write: bool) {
+    pub(super) fn did_close_with_error(&self, close_code: i32, direction: Direction) {
         if self.hook().is_some() {
             let failure = SocketFailure::Io {
                 close_code,
-                is_write,
+                direction,
             };
             self.queue(Step::PublishSocketFailure(failure));
         }
@@ -408,10 +414,13 @@ impl WebSocket {
         match failure {
             SocketFailure::Io {
                 close_code,
-                is_write,
+                direction,
             } => {
                 let error = Bun__socketReadErrorFromCloseCode(cx.global(), close_code);
-                let syscall: &[u8] = if is_write { b"write" } else { b"read" };
+                let syscall: &[u8] = match direction {
+                    Direction::Write => b"write",
+                    Direction::Read => b"read",
+                };
                 let arguments = [
                     JsLocal::int32(SocketEvent::SocketError as i32),
                     socket,

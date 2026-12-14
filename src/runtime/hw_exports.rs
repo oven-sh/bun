@@ -96,21 +96,15 @@ pub(crate) fn set_override_module_run_main_promise(
 pub(crate) fn set_entry_point_eval_result_esm(this: &VirtualMachine, result: JSValue) {
     // allow esm evaluate to set value multiple times
     if !this.entry_point_result.cjs_set_value.get() {
-        let global = this.global();
-        this.entry_point_result
-            .value
-            .with_mut(|strong| strong.set(global, result));
+        this.entry_point_result.value.set(this.global(), result);
     }
 }
 
 /// Exported as `Bun__VM__setEntryPointEvalResultCJS`.
 // HOST_EXPORT(Bun__VM__setEntryPointEvalResultCJS, c)
 pub(crate) fn set_entry_point_eval_result_cjs(this: &VirtualMachine, value: JSValue) {
-    if !this.entry_point_result.value.get().has() {
-        let global = this.global();
-        this.entry_point_result
-            .value
-            .with_mut(|strong| strong.set(global, value));
+    if !this.entry_point_result.value.has() {
+        this.entry_point_result.value.set(this.global(), value);
         this.entry_point_result.cjs_set_value.set(true);
     }
 }
@@ -171,6 +165,7 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 mod sql_hooks {
     use super::*;
     use bun_sql_jsc::jsc::SqlRuntimeHooks;
+    use bun_uws::TlsRole;
 
     fn ssl_config_from_js(
         global: &JSGlobalObject,
@@ -178,7 +173,7 @@ mod sql_hooks {
     ) -> Option<Box<crate::socket::SSLConfig>> {
         use crate::socket::ssl_config::ParsedTls;
         let vm = global.bun_vm_ref();
-        match ParsedTls::from_js(vm, global, value, false) {
+        match ParsedTls::from_js(vm, global, value, TlsRole::Client) {
             // `sslmode` already asked for TLS, so `tls: {}` is `tls: true`.
             Ok(parsed) => Some(Box::new(parsed.or_defaults(vm))),
             Err(bun_jsc::JsError::OutOfMemory) => {
@@ -210,16 +205,8 @@ pub(crate) fn on_resolve_entry_point_result(cx: &mut JsScope<'_>, result: JsLoca
     bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
 }
 
-pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, result: JsLocal<'_>) {
-    let global = cx.global();
-    let result = result.to_js();
-    bun_jsc::ConsoleObject::message_with_type_and_level(
-        bun_jsc::ConsoleObject::MessageType::Log,
-        bun_jsc::ConsoleObject::MessageLevel::Log,
-        global,
-        &[result],
-    );
-    bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
+pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, reason: JsLocal<'_>) {
+    on_resolve_entry_point_result(cx, reason);
 }
 
 // `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure` — exported from

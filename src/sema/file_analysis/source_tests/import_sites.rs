@@ -1259,7 +1259,7 @@ fn first_argument_of_last_call(hir: &File<'_>) -> ExprId {
     });
     let args = match hir[calls[calls.len() - 1]].kind {
         ExprKind::Call(call) => hir[call].args,
-        ExprKind::ImportCall { args } => args,
+        ExprKind::ImportCall { args, .. } => args,
         kind => panic!("{kind:?} is no call"),
     };
     hir.id_at(args, 0)
@@ -4625,7 +4625,7 @@ fn finds_paths_passed_to_packages() {
 
 #[test]
 fn finds_paths_needed_on_disk() {
-    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.is_needed_on_disk);
+    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.needed_on_disk.is_some());
 }
 
 #[test]

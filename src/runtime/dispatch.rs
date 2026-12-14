@@ -146,6 +146,7 @@ use crate::node::node_fs_watcher::FSWatchTask;
 use crate::dns_jsc::Resolver as DNSResolver;
 use crate::server::{FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask};
 
+use crate::cli::content_mapper_process::Child as ContentMapperChild;
 use crate::cli::test::parallel::worker::Worker as TestParallelWorker;
 use crate::cli::{filter_run, multi_run};
 use bun_install::git_runner::GitSubprocess;
@@ -307,7 +308,7 @@ pub(crate) fn run_task(
             task,
             [Shell],
             |copy: crate::node::fs::ShellAsyncCpTask| -> JsResult<()> {
-                copy.report_to_shell();
+                copy.run_from_main_thread();
                 Ok(())
             }
         )?,
@@ -961,10 +962,22 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             SecurityScanSubprocess<'_>,
             |this, _, event| this.on_writer_io(event)
         ),
+        PollTag::ContentMapperReader => io_arm!(
+            [Check],
+            <*mut _>::as_ref_unchecked,
+            ContentMapperChild,
+            |this, _, event| this.on_io(event)
+        ),
+        PollTag::ContentMapperWriter => io_arm!(
+            [Check],
+            <*mut _>::as_ref_unchecked,
+            ContentMapperChild,
+            |this, _, event| this.on_writer_io(event)
+        ),
         PollTag::SubprocessStdinWriter => io_arm!(
             [Spawn],
             <*mut _>::as_ref_unchecked,
-            Subprocess<'_>,
+            Subprocess,
             |this, _, event| this.on_stdin_io(event)
         ),
 
@@ -985,12 +998,14 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             GitSubprocess,
             |this, kind, event| this.on_io(kind, event)
         ),
-        PollTag::SubprocessPipeReader => {
-            in_features!([Spawn], (owner: Owner = owner, event: IoEvent = event) {
-                // SAFETY: the contract of `__bun_run_io`.
-                unsafe { SubprocessPipeReader::on_io(owner.ptr().cast(), event) };
-            })
-        }
+        PollTag::SubprocessPipeReader => io_arm!(
+            [Spawn],
+            <*mut _>::as_ref_unchecked,
+            SubprocessPipeReader,
+            |this, _, event| if let Some((this, result)) = this.on_io(event) {
+                this.on_read_result(result);
+            }
+        ),
         PollTag::LifecycleScript => {
             in_features!([Install], (owner: Owner = owner, event: IoEvent = event) {
                 // SAFETY: the contract of `__bun_run_io`.
@@ -1267,7 +1282,7 @@ pub(crate) unsafe fn fire_timer(
             }
         ),
         EventLoopTimerTag::SubprocessTimeout => {
-            feature_timer_arm!([Spawn], Subprocess<'_>, event_loop_timer, |c, _now, _vm| {
+            feature_timer_arm!([Spawn], Subprocess, event_loop_timer, |c, _now, _vm| {
                 (*c).timeout_callback()
             })
         }

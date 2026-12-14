@@ -17,7 +17,7 @@ use crate::link::LinkedFunctions;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceFile, SourceProvider, WithoutServices,
+    SourceFile, SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::load::{ProjectId, host_platform};
 use crate::report::ModuleOrigin;
@@ -703,7 +703,7 @@ impl SourceProvider for CollidingPluginModule {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(b"export {};"),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 
@@ -894,7 +894,7 @@ impl SourceProvider for AssetPlugin {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(b"export default 1;"),
             loader: self.answers_with,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 
@@ -1270,7 +1270,7 @@ fn file_that_exports_the_object_of_a_module_under_a_name_is_evaluated() {
 fn import_of_uncompiled_code_lets_code_load_at_run_time() {
     let can_load_code = |source: &str| {
         with_loaded_build(&[("a.js", source)], &default_settings(), |_, loaded| {
-            loaded.can_load_code_at_run_time
+            loaded.can_load_code_at_run_time()
         })
     };
     assert!(can_load_code("import \"https://example.com/a.js\";\n"));

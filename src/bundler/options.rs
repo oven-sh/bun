@@ -1148,12 +1148,16 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    pub values: &'i [(&'a [u8], Vec<u8>)],
+    /// The `Bun.build` that this is for, which its VM may cancel during the check.
+    pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
     /// `output_dir`
     pub outdir: &'a [u8],
     /// `None`: nothing is bundled.
     pub root_dir: Option<&'a [u8]>,
-    /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
-    pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
+    /// Of a module specifier. `None`: only types are imported, and no option names it.
+    pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
 }
@@ -1277,14 +1281,6 @@ pub struct BundleOptions<'a> {
 
     pub global_cache: GlobalCache,
     pub install_preference: OfflineMode,
-    /// Stored as a raw
-    /// `NonNull` (not `Option<&'a _>`) because every CLI caller borrows the
-    /// process-lifetime `ctx.install: Box<BunInstall>` whose lifetime is
-    /// unrelated to `'a`; a typed reference forced an `unsafe { &*(p as *const _) }`
-    /// lifetime-extension cast at every call site (PORTING.md §Forbidden).
-    /// The sole consumer (`PackageManager::init_with_runtime` via the resolver's
-    /// `BundleOptions.install`) only reads through it.
-    pub install: Option<core::ptr::NonNull<api::BunInstall>>,
 
     pub inlining: bool,
     pub inline_entrypoint_import_meta_main: bool,
@@ -1519,7 +1515,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: self.disable_transpilation,
             global_cache: self.global_cache,
             install_preference: self.install_preference,
-            install: self.install,
             inlining: self.inlining,
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
@@ -1752,7 +1747,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: false,
             global_cache: GlobalCache::disable,
             install_preference: OfflineMode::Online,
-            install: None,
             inlining: false,
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,

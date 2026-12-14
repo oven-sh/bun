@@ -69,7 +69,8 @@ impl Rule for JsxWrapMultilines {
             return;
         };
         let (file, span) = (cx.file(), node.span());
-        let report = |message| cx.report(node, message).listened_on(node.parent()).on_exit(context == Context::Arrow);
+        let when = if context == Context::Arrow { When::Leaving } else { When::Entering };
+        let report = |message| cx.report(node, message).listened_on(node.parent()).when(when);
         match self.get_option(context) {
             Wrap::Ignore => {}
             Wrap::Parens => {

@@ -69,8 +69,7 @@ impl FdPipe {
     /// Returns true if `on_poll` will report that the descriptor takes bytes again.
     #[cfg(not(windows))]
     fn wait_until_writable(&self) -> bool {
-        use bun_io::posix_event_loop::Flags;
-        use bun_io::{Owner, PollTag};
+        use bun_io::{Owner, PollKind, PollTag};
         // kqueue doesn't reliably report a FIFO's readiness on macOS, and the write could wait forever.
         if !cfg!(target_os = "linux") {
             return false;
@@ -82,7 +81,7 @@ impl FdPipe {
                 // SAFETY: `owner` points to the heap allocation that holds this poll.
                 unsafe { bun_io::OwnedFilePoll::new(bun_io::js_vm_ctx(), self.fd, owner) }
             })
-            .register(Flags::Writable, true)
+            .register(PollKind::Writable, true)
             .is_ok()
         })
     }

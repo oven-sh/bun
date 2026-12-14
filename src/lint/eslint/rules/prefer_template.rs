@@ -91,7 +91,7 @@ fn ends_with_template_curly(e: Expr<'_>) -> bool {
 /// returns the index of the element to check.
 fn has_curly_at<'a>(e: Expr<'a>, quasi: fn(Template<'a>) -> usize) -> bool {
     match e.kind() {
-        ExprKind::Template(template) if e.file().language().is_oxlint => {
+        ExprKind::Template(template) if e.file().language().is_oxlint() => {
             !template.exprs().is_empty() && template.raw(quasi(template)).is_empty()
         }
         _ => !ast_utils::is_string_literal(e),
@@ -262,9 +262,9 @@ impl<'a> TemplateWriter<'a> {
             Join::Sum
         };
         // For oxlint an operand includes its parentheses.
-        let (before, after) = match self.file.language().is_oxlint {
-            true => (left.outer_span(), right.outer_span()),
-            false => (left.span(), right.span()),
+        let (before, after) = match self.file.language().tool() {
+            Tool::Oxlint => (left.outer_span(), right.outer_span()),
+            Tool::Eslint => (left.span(), right.span()),
         };
         let concatenation = Concatenation {
             right,
@@ -359,14 +359,14 @@ impl Rule for PreferTemplate {
         }
         // oxlint doesn't report a concatenation nested anywhere in another one: `a + f("b" + c)`
         let is_concatenation = |_, it: Node<'a>| it.as_expr().and_then(as_concatenation).map(|_| ());
-        if cx.language().is_oxlint && cx.state.find(e.into(), is_concatenation).is_some() {
+        if cx.language().is_oxlint() && cx.state.find(e.into(), is_concatenation).is_some() {
             return;
         }
         cx.report(e, UNEXPECTED_STRING_CONCATENATION).fix(|fixer| {
             if has_octal_or_non_octal_decimal_escape_sequence(e) {
                 return None;
             }
-            let needs_semicolon = !fixer.file().language().is_oxlint
+            let needs_semicolon = !fixer.file().language().is_oxlint()
                 && ast_utils::is_start_of_expression_statement(e)
                 && ast_utils::needs_preceding_semicolon(e);
             let mut writer = TemplateWriter::new(fixer.file(), e);

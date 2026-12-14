@@ -4,8 +4,8 @@ use crate::lexer as js_lexer;
 use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
 use crate::parser::{
-    PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
-    StrictModeFeature, statement_cares_about_scope,
+    Form, HookCalls, PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects,
+    StmtsKind, StrictModeFeature, statement_cares_about_scope,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::ast_result::CommonJSExportValue;
@@ -173,30 +173,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let items_len = items.len();
         let mut end: usize = 0;
         let mut any_replaced = false;
-        if p.options.features.replace_exports.count() > 0 {
+        if let Some(replace_exports) = p.options.replace_exports {
             for i in 0..items_len {
                 let name = p.load_name_from_ref(items[i].name.ref_);
                 let symbol = p.find_symbol(items[i].alias_loc, name)?;
                 let ref_ = symbol.r#ref;
 
-                // reshaped for borrowck — get_ptr borrows options; clone the
-                // small enum payload so `inject_replacement_export(&mut self, ...)` can run.
-                //
                 // By the local name too: the declaration of an export that is deleted goes, and
                 // with it the other names under which a clause exports it.
                 let alias = items[i].alias.slice();
-                let replace_exports = &p.options.features.replace_exports;
                 if let Some(entry) = replace_exports
-                    .get_ptr(alias)
+                    .get(alias)
                     .filter(|entry| alias == name || !entry.is_replace())
-                    .or_else(|| replace_exports.get_ptr(name))
-                    .cloned()
+                    .or_else(|| replace_exports.get(name))
                 {
                     if !entry.is_replace() {
                         p.ignore_usage(ref_);
                         p.record_usage_by_deleted_export(ref_);
                     }
-                    let _ = p.inject_replacement_export(stmts, ref_, stmt.loc, &entry);
+                    let _ = p.inject_replacement_export(stmts, ref_, stmt.loc, entry);
                     any_replaced = true;
                     continue;
                 }
@@ -329,7 +324,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let items = data.items.slice_mut();
         let mut all_deleted = !items.is_empty();
 
-        if p.options.features.replace_exports.count() > 0 {
+        if let Some(replace_exports) = p.options.replace_exports {
             let mut j: usize = 0;
             // This is a re-export and the symbols created here are used to reference
             for i in 0..items.len() {
@@ -337,9 +332,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // alias is arena-owned (`ArenaStr`), valid for 'a.
                 let alias = items[i].alias.slice();
-                if let Some(entry) = p.options.features.replace_exports.get_ptr(alias).cloned() {
+                if let Some(entry) = replace_exports.get(alias) {
                     all_deleted &= !entry.is_replace();
-                    Self::replace_reexport(p, stmts, alias, &entry);
+                    Self::replace_reexport(p, stmts, alias, entry);
                     continue;
                 }
                 all_deleted = false;
@@ -395,23 +390,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "export * as ns from 'path'"
         if let Some(alias) = &data.alias {
-            if p.options.features.replace_exports.count() > 0 {
-                let alias_name = alias.original_name.slice();
-                if let Some(entry) = p
-                    .options
-                    .features
-                    .replace_exports
-                    .get_ptr(alias_name)
-                    .cloned()
-                {
-                    Self::replace_reexport(p, stmts, alias_name, &entry);
-                    if !entry.is_replace() {
-                        p.import_records.items_mut()[data.import_record_index as usize]
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
-                    }
-                    return Ok(());
+            let alias_name = alias.original_name.slice();
+            if let Some(entry) = p.export_replacement(alias_name) {
+                Self::replace_reexport(p, stmts, alias_name, entry);
+                if !entry.is_replace() {
+                    p.import_records.items_mut()[data.import_record_index as usize]
+                        .flags
+                        .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
                 }
+                return Ok(());
             }
         }
 
@@ -437,17 +424,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
         }
 
-        let mut mark_for_replace: bool = false;
-
         let orig_dead = p.is_control_flow_dead;
         let orig_in_deleted = p.in_deleted_export;
-        if p.options.features.replace_exports.count() > 0 {
-            if let Some(entry) = p.options.features.replace_exports.get_ptr(b"default") {
-                p.is_control_flow_dead =
-                    p.options.features.dead_code_elimination && !entry.is_replace();
-                p.in_deleted_export = p.is_control_flow_dead;
-                mark_for_replace = true;
-            }
+        let replacement = p.export_replacement(b"default");
+        if let Some(entry) = replacement {
+            p.is_control_flow_dead =
+                p.options.features.dead_code_elimination && !entry.is_replace();
+            p.in_deleted_export = p.is_control_flow_dead;
         }
 
         macro_rules! restore_dead {
@@ -460,22 +443,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The value removed by a `replace_exports` entry is dead code, but the export the entry injects isn't.
         macro_rules! inject_for_dead_value {
             () => {
-                if mark_for_replace && !orig_dead {
-                    if let Some(entry) = p
-                        .options
-                        .features
-                        .replace_exports
-                        .get_ptr(b"default")
-                        .cloned()
-                        && !entry.is_replace()
-                    {
-                        let _ = p.inject_replacement_export(
-                            stmts,
-                            Ref::NONE,
-                            bun_ast::Loc::EMPTY,
-                            &entry,
-                        );
-                    }
+                if let Some(entry) = replacement
+                    && !orig_dead
+                    && !entry.is_replace()
+                {
+                    let _ =
+                        p.inject_replacement_export(stmts, Ref::NONE, bun_ast::Loc::EMPTY, entry);
                 }
             };
         }
@@ -635,23 +608,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ));
                 }
 
-                if mark_for_replace {
-                    let entry = p
-                        .options
-                        .features
-                        .replace_exports
-                        .get_ptr(b"default")
-                        .cloned()
-                        .unwrap();
-                    if let crate::parser::Runtime::ReplaceableExport::Replace(replace_expr) = entry
-                    {
+                if let Some(entry) = replacement {
+                    if let ReplaceableExport::Replace(replace_expr) = *entry {
                         *expr = replace_expr;
                     } else {
                         let _ = p.inject_replacement_export(
                             stmts,
                             Ref::NONE,
                             bun_ast::Loc::EMPTY,
-                            &entry,
+                            entry,
                         );
                         restore_dead!();
                         record_on_exit!();
@@ -676,10 +641,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             js_ast::ClauseItem::DEFAULT_ALIAS
                         };
 
-                        let mut react_hook_data: Option<crate::parser::HookContext> = None;
-                        let prev = p.react_refresh.hook_ctx_storage;
-                        p.react_refresh.hook_ctx_storage =
-                            Some(core::ptr::NonNull::from(&mut react_hook_data));
+                        let prev_hook_calls =
+                            p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
                         if p.react_compiler.is_some() {
                             p.react_compiler_candidate_name = func
@@ -689,12 +652,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .map(|n| n.ref_);
                         }
                         let open_parens_loc = func.func.open_parens_loc;
-                        func.func =
-                            p.visit_func(core::mem::take(&mut func.func), open_parens_loc, false);
+                        func.func = p.visit_func(
+                            core::mem::take(&mut func.func),
+                            open_parens_loc,
+                            Form::Declaration,
+                        );
                         p.react_compiler_candidate_name = None;
+                        let hook_calls = p.react_refresh.replace_hook_calls(prev_hook_calls);
 
                         if p.is_control_flow_dead {
-                            p.react_refresh.hook_ctx_storage = prev;
                             restore_dead!();
                             inject_for_dead_value!();
                             record_on_exit!();
@@ -710,7 +676,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // react_fast_refresh temp-var emission that follows.
                         let func_name = func.func.name;
 
-                        if let Some(hook) = react_hook_data.as_mut() {
+                        if let HookCalls::Seen(hook) = hook_calls {
                             let signature_cb = hook.signature_cb;
                             stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
 
@@ -721,31 +687,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 stmt.loc,
                             );
                             data.value = js_ast::StmtOrExpr::Expr(
-                                p.get_react_refresh_hook_signal_init(hook, func_expr),
+                                p.get_react_refresh_hook_signal_init(&hook, func_expr),
                             );
                         }
 
-                        if mark_for_replace {
-                            let entry = p
-                                .options
-                                .features
-                                .replace_exports
-                                .get_ptr(b"default")
-                                .cloned()
-                                .unwrap();
-                            if let crate::parser::Runtime::ReplaceableExport::Replace(
-                                replace_expr,
-                            ) = entry
-                            {
+                        if let Some(entry) = replacement {
+                            if let ReplaceableExport::Replace(replace_expr) = *entry {
                                 data.value = js_ast::StmtOrExpr::Expr(replace_expr);
                             } else {
                                 let _ = p.inject_replacement_export(
                                     stmts,
                                     Ref::NONE,
                                     bun_ast::Loc::EMPTY,
-                                    &entry,
+                                    entry,
                                 );
-                                p.react_refresh.hook_ctx_storage = prev;
                                 restore_dead!();
                                 record_on_exit!();
                                 return Ok(());
@@ -854,15 +809,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             stmts.push(*stmt);
                         }
 
-                        p.react_refresh.hook_ctx_storage = prev;
                         restore_dead!();
                         record_on_exit!();
                         return Ok(());
                     }
                     StmtData::SClass(mut class_ref) => {
                         let class: &mut S::Class = &mut *class_ref;
-                        let _ =
-                            p.visit_class(s2_loc, &mut class.class, data.default_name.ref_, false);
+                        let _ = p.visit_class(
+                            s2_loc,
+                            &mut class.class,
+                            data.default_name.ref_,
+                            Form::Declaration,
+                        );
 
                         if p.is_control_flow_dead {
                             restore_dead!();
@@ -871,25 +829,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             return Ok(());
                         }
 
-                        if mark_for_replace {
-                            let entry = p
-                                .options
-                                .features
-                                .replace_exports
-                                .get_ptr(b"default")
-                                .cloned()
-                                .unwrap();
-                            if let crate::parser::Runtime::ReplaceableExport::Replace(
-                                replace_expr,
-                            ) = entry
-                            {
+                        if let Some(entry) = replacement {
+                            if let ReplaceableExport::Replace(replace_expr) = *entry {
                                 data.value = js_ast::StmtOrExpr::Expr(replace_expr);
                             } else {
                                 let _ = p.inject_replacement_export(
                                     stmts,
                                     Ref::NONE,
                                     bun_ast::Loc::EMPTY,
-                                    &entry,
+                                    entry,
                                 );
                                 restore_dead!();
                                 record_on_exit!();
@@ -976,7 +924,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // We just want to be sure to not increment the usage counts for anything in the function
         let mark_as_dead = p.options.features.dead_code_elimination
             && data.func.flags.contains(flags::Function::IsExport)
-            && p.options.features.replace_exports.count() > 0
+            && p.options.replace_exports.is_some()
             && p.enclosing_namespace_arg_ref.is_none()
             && p.is_export_to_eliminate(data.func.name.expect("infallible: name checked").ref_);
         let original_is_dead = p.is_control_flow_dead;
@@ -987,21 +935,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.in_deleted_export = true;
         }
 
-        // Unconditionally point p.react_refresh.hook_ctx_storage at this stack-local
-        // before visit_func and restore it afterwards. Field is `Option<NonNull<_>>`
-        // (Copy), so save/set/restore are trivial; no `'a` constraint to fight.
-        let mut react_hook_data: Option<crate::parser::HookContext> = None;
-        let prev_hook_storage = p.react_refresh.hook_ctx_storage;
-        p.react_refresh.hook_ctx_storage = Some(core::ptr::NonNull::from(&mut react_hook_data));
+        let prev_hook_calls = p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
         if p.react_compiler.is_some() {
             p.react_compiler_candidate_name = data.func.name.map(|n| n.ref_);
         }
         let open_parens_loc = data.func.open_parens_loc;
         let this_expr_count_before = p.this_expr_count;
-        data.func = p.visit_func(core::mem::take(&mut data.func), open_parens_loc, false);
+        data.func = p.visit_func(
+            core::mem::take(&mut data.func),
+            open_parens_loc,
+            Form::Declaration,
+        );
         p.in_deleted_export = original_in_deleted;
         p.react_compiler_candidate_name = None;
+        let hook_calls = p.react_refresh.replace_hook_calls(prev_hook_calls);
 
         let name_ref = data.func.name.expect("infallible: name checked").ref_;
         debug_assert!(name_ref.is_symbol());
@@ -1038,11 +986,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ));
         } else if !mark_as_dead {
             if remove_overwritten {
-                // restore on early return.
-                p.react_refresh.hook_ctx_storage = prev_hook_storage;
-                if mark_as_dead {
-                    p.is_control_flow_dead = original_is_dead;
-                }
                 return Ok(());
             }
 
@@ -1077,29 +1020,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(*stmt);
             }
         } else if mark_as_dead {
-            if let Some(replacement) = p
-                .options
-                .features
-                .replace_exports
-                .get_ptr(original_name)
-                .cloned()
-            {
+            if let Some(replacement) = p.export_replacement(original_name) {
                 let _ = p.inject_replacement_export(
                     stmts,
                     name_ref,
                     data.func.name.expect("infallible: name checked").loc,
-                    &replacement,
+                    replacement,
                 );
             }
         }
 
-        let mut rr: Result<(), Error> = Ok(());
         if p.options.features.react_fast_refresh {
-            if let Some(hook) = react_hook_data.as_mut() {
+            if let HookCalls::Seen(hook) = hook_calls {
                 let signature_cb = hook.signature_cb;
                 stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
                 let init = p.get_react_refresh_hook_signal_init(
-                    hook,
+                    &hook,
                     Expr::init_identifier(name_ref, bun_ast::Loc::EMPTY),
                 );
                 stmts.push(p.s(
@@ -1112,22 +1048,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if p.is_in_module_scope() {
-                // Restore hook_ctx_storage/is_control_flow_dead before propagating Err so the
-                // stack-local `react_hook_data` ptr is never left in p.react_refresh on the OOM path.
-                rr = p.handle_react_refresh_register(
+                p.handle_react_refresh_register(
                     stmts,
                     original_name,
                     name_ref,
                     ReactRefreshExportKind::Named,
-                );
+                )?;
             }
         }
 
-        p.react_refresh.hook_ctx_storage = prev_hook_storage;
         if mark_as_dead {
             p.is_control_flow_dead = original_is_dead;
         }
-        rr
+        Ok(())
     }
 
     fn s_class(
@@ -1138,7 +1071,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         let mark_as_dead = p.options.features.dead_code_elimination
             && data.is_export
-            && p.options.features.replace_exports.count() > 0
+            && p.options.replace_exports.is_some()
             && p.enclosing_namespace_arg_ref.is_none()
             && p.is_export_to_eliminate(
                 data.class
@@ -1154,7 +1087,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.in_deleted_export = true;
         }
 
-        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, false);
+        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, Form::Declaration);
         p.in_deleted_export = original_in_deleted;
 
         // Remove the export flag inside a namespace
@@ -1176,12 +1109,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .expect("infallible: name checked")
                 .ref_;
             let name = p.load_name_from_ref(ref_);
-            if let Some(replacement) = p.options.features.replace_exports.get_ptr(name).cloned() {
+            if let Some(replacement) = p.export_replacement(name) {
                 if p.inject_replacement_export(
                     stmts,
                     ref_,
                     data.class.class_name.expect("infallible: name checked").loc,
-                    &replacement,
+                    replacement,
                 ) {
                     p.is_control_flow_dead = original_is_dead;
                 }
@@ -1231,22 +1164,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
 
         // visit_decls returns the surviving decl count; truncate `data.decls.len` to it.
-        let new_len = if !(data.is_export && p.options.features.replace_exports.entries.len() > 0) {
+        let new_len = if !(data.is_export && p.options.replace_exports.is_some()) {
             p.visit_decls::<false>(data.decls.slice_mut(), data.kind, data.is_export)
         } else {
             if p.enclosing_namespace_arg_ref.is_none() {
                 for decl in data.decls.slice() {
                     if let js_ast::binding::Data::BIdentifier(id) = decl.binding.data
-                        && let Some(entry) = p
-                            .options
-                            .features
-                            .replace_exports
-                            .get_ptr(p.load_name_from_ref(id.r#ref))
+                        && let Some(entry) = p.export_replacement(p.load_name_from_ref(id.r#ref))
                         && entry.injects_default()
                     {
-                        let entry = entry.clone();
                         let _ =
-                            p.inject_replacement_export(stmts, Ref::NONE, decl.binding.loc, &entry);
+                            p.inject_replacement_export(stmts, Ref::NONE, decl.binding.loc, entry);
                     }
                 }
             }
@@ -1374,11 +1302,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         if let Some(label) = &mut data.label {
             let name = p.load_name_from_ref(label.ref_);
-            let res = p.find_label_symbol(label.loc, name);
-            if res.found {
-                label.ref_ = res.r#ref;
-            } else {
-                data.label = None;
+            match p.find_label_symbol(label.loc, name) {
+                Some(found) => label.ref_ = found.r#ref,
+                None => data.label = None,
             }
         } else if !p.fn_or_arrow_data_visit.is_inside_loop
             && !p.fn_or_arrow_data_visit.is_inside_switch
@@ -1400,9 +1326,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         if let Some(label) = &mut data.label {
             let name = p.load_name_from_ref(label.ref_);
-            let res = p.find_label_symbol(label.loc, name);
-            label.ref_ = res.r#ref;
-            if res.found && !res.is_loop {
+            let found = p.find_label_symbol(label.loc, name);
+            label.ref_ = found.map_or(Ref::NONE, |it| it.r#ref);
+            if found.is_some_and(|it| !it.is_loop) {
                 let r = js_lexer::range_of_identifier(p.source, stmt.loc);
                 p.log().add_range_error_fmt(
                     Some(p.source),
@@ -2364,8 +2290,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // ts_namespace is set for the enum scope (push_scope_for_visit_pass populated it
         // during the parse pass); exported_members is an arena-backed `StoreRef`.
-        let mut exported_members: js_ast::StoreRef<js_ast::TSNamespaceMemberMap> =
-            p.current_scope.ts_namespace.unwrap().exported_members;
+        let ts_namespace = p.current_scope.ts_namespace.as_ref().unwrap();
+        let mut exported_members = ts_namespace.exported_members;
 
         // We normally don't fold numeric constants because they might increase code
         // size, but it's important to fold numeric constants inside enums since

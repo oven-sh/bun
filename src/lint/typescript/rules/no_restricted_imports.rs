@@ -65,7 +65,7 @@ impl Rule for NoRestrictedImports {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().stmts(&STATEMENTS);
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             on = on.exprs(&[ExprTag::ImportCall]);
         }
         on
@@ -84,7 +84,7 @@ impl Rule for NoRestrictedImports {
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         // In oxlint `allowTypeImports` only applies to the restriction that sets it, as in ESLint's rule.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.base.check(cx, statement, Dialect::TypeScript);
             return;
         }

@@ -64,9 +64,8 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
             continue;
         }
 
-        let mut params = strings::split(entry, b";");
-        // `splitScalar.first()` == first split segment; always present.
-        let alternative = strings::trim(params.next().unwrap(), b" \t");
+        let (alternative, params) = strings::split_once_char(entry, b';').unwrap_or((entry, b""));
+        let alternative = strings::trim(alternative, b" \t");
 
         let Some(eq) = strings::index_of_char(alternative, b'=') else {
             continue;
@@ -102,7 +101,7 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
             port,
             ..Entry::default()
         };
-        for raw_param in params {
+        for raw_param in strings::split(params, b";") {
             let param = strings::trim(raw_param, b" \t");
             let Some(peq) = strings::index_of_char(param, b'=') else {
                 continue;

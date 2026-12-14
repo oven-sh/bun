@@ -137,43 +137,38 @@ pub(crate) type Result<T> = core::result::Result<T, Failure>;
 #[derive(Clone, Copy)]
 pub(crate) struct Purpose {
     pub(crate) context: Context,
-    pub(crate) is_for_storage: bool,
-    pub(crate) crosses_processes: bool,
+    /// `None` if the copy stays in this process's memory.
+    pub(crate) destination: Option<SerializeFor>,
 }
 
 impl Purpose {
     pub(crate) const COPY: Self = Self {
         context: Context::Default,
-        is_for_storage: false,
-        crosses_processes: false,
+        destination: None,
     };
     pub(crate) const POST_MESSAGE: Self = Self {
         context: Context::WorkerPostMessage,
         ..Self::COPY
     };
     const STORAGE: Self = Self {
-        is_for_storage: true,
-        ..Self::COPY
-    };
-    const ANOTHER_PROCESS: Self = Self {
-        crosses_processes: true,
+        destination: Some(SerializeFor::Storage),
         ..Self::COPY
     };
 
     fn has_blobs(self) -> bool {
-        !self.crosses_processes
+        self.destination != Some(SerializeFor::AnotherProcess)
     }
 
     fn leaves_memory(self) -> bool {
-        self.is_for_storage || self.crosses_processes
+        self.destination.is_some()
     }
 }
 
 impl From<SerializeFor> for Purpose {
     fn from(destination: SerializeFor) -> Self {
-        match destination {
-            SerializeFor::Storage => Self::STORAGE,
-            SerializeFor::AnotherProcess => Self::ANOTHER_PROCESS,
+        Self {
+            destination: Some(destination),
+            ..Self::COPY
         }
     }
 }
@@ -328,8 +323,11 @@ pub(crate) fn structured_clone_advanced<'a>(
 ) -> bindgen::Result<'a, JsLocal<'a>> {
     let purpose = Purpose {
         context,
-        is_for_storage,
-        crosses_processes,
+        destination: match (crosses_processes, is_for_storage) {
+            (true, _) => Some(SerializeFor::AnotherProcess),
+            (false, true) => Some(SerializeFor::Storage),
+            (false, false) => None,
+        },
     };
     MarkedList::scope(|list| {
         transfer_list::read_sequence(cx, transferred.as_value(), list)?;

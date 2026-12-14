@@ -1,9 +1,7 @@
 // `#[thread_local]` for the per-node-allocation hot-path TLS
-// (`DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::{INSTANCE,
-// MEMORY_ALLOCATOR}`, `store_ast_alloc_heap::ARENA`): bare
+// (`NODE_ARENA`, `DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::INSTANCE`): bare
 // `__thread` slot, vs the `thread_local!`
-// macro's `LocalKey` wrapper. All are `Cell<*mut _>` (no
-// destructor, const init).
+// macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
@@ -165,7 +163,7 @@ pub enum RefTag {
 /// User bits are *not* part of the ref's identity: `eq`/`hash`/`eql`/`as_u64`
 /// all mask them off, so `id.ref_` (which may carry flags) compares/hashes
 /// identically to the symbol-table key it indexes. `pack()` always writes 0
-/// into the user-bit lane, so for every `Ref` constructed via `new`/`init`
+/// into the user-bit lane, so for every `Ref` constructed via `new`
 /// the masking is a no-op and hashing is bit-identical to the pre-shrink
 /// layout — preserving output sha-identity.
 ///
@@ -207,9 +205,6 @@ impl Ref {
         self.0
     }
 
-    /// General constructor exposing all three packed fields. Prefer `init` for
-    /// the common source-contents/allocated-name case; this exists for callers
-    /// that need to set `tag` explicitly (e.g. `RefTag::Symbol`).
     #[inline]
     pub const fn new(inner_index: RefInt, source_index: RefInt, tag: RefTag) -> Ref {
         Self::pack(inner_index, tag, source_index)
@@ -269,17 +264,8 @@ impl Ref {
         i == Self::INNER_MASK as u32 // maxInt(u31)
     }
 
-    pub fn init(inner_index: u32, source_index: u32, is_source_contents_slice: bool) -> Ref {
-        let tag = if is_source_contents_slice {
-            RefTag::SourceContentsSlice
-        } else {
-            RefTag::AllocatedName
-        };
-        Self::pack(inner_index, tag, source_index)
-    }
-
     /// Identity bits (user/flag lane masked off). For all refs constructed via
-    /// `new`/`init`/`pack` this equals the raw `self.0` (user bits are 0 there),
+    /// `new`/`pack` this equals the raw `self.0` (user bits are 0 there),
     /// so wyhash output is unchanged vs the pre-shrink layout.
     #[inline]
     pub(crate) const fn as_u64(self) -> u64 {
@@ -612,16 +598,6 @@ impl Location {
         Ok(())
     }
 
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.file.len();
-        cost += self.namespace.len();
-        if let Some(text) = &self.line_text {
-            cost += text.len();
-        }
-        cost
-    }
-
     pub fn init_or_null(_source: Option<&Source>, r: Range) -> Option<Location> {
         Self::init_or_null_impl(_source, r, None)
     }
@@ -719,15 +695,6 @@ impl Default for Data {
 }
 
 impl Data {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.text.len();
-        if let Some(loc) = &self.location {
-            cost += loc.memory_cost();
-        }
-        cost
-    }
-
     pub(crate) fn write_format<const ENABLE_ANSI_COLORS: bool>(
         &self,
         to: &mut impl fmt::Write,
@@ -970,15 +937,6 @@ impl Default for Msg {
 }
 
 impl Msg {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.data.memory_cost();
-        for note in self.notes.iter() {
-            cost += note.memory_cost();
-        }
-        cost
-    }
-
     // `to_js`/`from_js` live as extension-trait methods in `bun_logger_jsc`.
 
     pub fn write_format<const ENABLE_ANSI_COLORS: bool>(
@@ -1322,10 +1280,6 @@ impl Log {
             text: text.into_text(),
             location,
         }
-    }
-
-    pub fn memory_cost(&self) -> usize {
-        (self.msgs).with_taken(|msgs| msgs.iter().map(Msg::memory_cost).sum())
     }
 
     #[inline]
@@ -3045,7 +2999,7 @@ impl Drop for StoreResetGuard {
 /// no-op once the slab (or an `ASTMemoryAllocator` override) is installed,
 /// so no `Once` guard is needed (and a process-global `Once` would be wrong
 /// anyway: the backing `INSTANCE` is `#[thread_local]`).
-#[inline]
+#[inline(never)]
 pub fn initialize_store() {
     expr::data::Store::create();
     stmt::data::Store::create();

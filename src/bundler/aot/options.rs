@@ -4,7 +4,7 @@ use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::engine::{ExecutableIdentity, TargetImageForm};
 use bun_aot::options::{
-    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions,
+    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions, TestRunOptions,
 };
 use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
@@ -73,6 +73,7 @@ pub(crate) fn options_from_bundler<'r>(
             has_no_bundle: input.aot.runs_tests || input.aot.runs_in_place,
             is_told_to_minify_syntax: input.bundle_options.minify_syntax
                 && !input.bundle_options.is_library,
+            keeps_names: input.bundle_options.keep_names,
         },
         lists_modules: input.bundle_options.metafile,
         minifies_identifiers: input.bundle_options.minify_identifiers
@@ -105,7 +106,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         origin: _, output_dir: _, preserve_extensions: _,
         entry_points: _, import_path_format: _, defines_loaded: _, mark_builtins_as_external: _,
         polyfill_node_globals: _, load_tsconfig_json: _, load_package_json: _, conditions: _,
-        extra_cjs_extensions: _, global_cache: _, install_preference: _, install: _,
+        extra_cjs_extensions: _, global_cache: _, install_preference: _,
         inline_entrypoint_import_meta_main: _, type_check: _,
         deprecated_namespace_object_setters: _, bytecode_depth: _, optimize_bytecode: _,
         bytecode_order: _, compile_target_builtins: _, metafile: _, metafile_json_path: _,
@@ -286,10 +287,11 @@ fn load_options(input: &OptionsInput<'_, '_, '_>) -> LoadOptions {
         in_memory_file_keys: in_memory_file_keys(input),
         entry_texts: Vec::new(),
         omits_builtin_modules: input.aot.omits_builtin_modules,
-        runs_tests: input.aot.runs_tests,
-        has_globals_of_vitest: input.aot.has_globals_of_vitest,
-        // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
-        entry_point_imports_vitest: input.aot.runs_tests,
+        test_run: input.aot.runs_tests.then_some(TestRunOptions {
+            has_globals_of_vitest: input.aot.has_globals_of_vitest,
+            // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
+            entry_point_imports_vitest: true,
+        }),
         replaced_builtins: sorted_unique(input.aot.replaced_by_tests.builtins.iter().copied()),
         test_files: follow_links(input, input.aot.replaced_by_tests.test_files.clone()),
         paths_of_preloads: paths_of_preloads(input),
@@ -693,11 +695,11 @@ fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>
     let Ok(Ok(mut walker)) = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
-        false,
-        false,
-        true,
-        false,
-        true,
+        walk::Options {
+            follow_symlinks: true,
+            only_files: true,
+            ..Default::default()
+        },
         None,
     ) else {
         return None;

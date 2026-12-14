@@ -69,6 +69,7 @@ struct Http3ResponseData {
     uint64_t declaredContentLength = NO_CONTENT_LENGTH;
     uint64_t receivedBodyBytes = 0;
     uint8_t state = 0;
+    bool statusWithoutBody = false;
 
     void appendHeader(const char *name, unsigned nlen, const char *value, unsigned vlen) {
         size_t off = hdrBuf.size();
@@ -97,6 +98,7 @@ struct Http3ResponseData {
         headersDeferred = false;
         offset = 0;
         state = HTTP_RESPONSE_PENDING;
+        statusWithoutBody = false;
     }
 };
 

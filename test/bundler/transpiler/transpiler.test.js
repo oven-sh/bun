@@ -1537,6 +1537,21 @@ function foo() {}
       err("export default function foo<out T>() {}", 'The modifier "out" is not valid here');
       err("export default function <in T>() {}", 'The modifier "in" is not valid here');
       err("export default function <out T>() {}", 'The modifier "out" is not valid here');
+      // "out" is a name unless another name follows. "a << out" is first read as the type arguments "<<out>() => T>".
+      exp("x = a << out", "x = a << out;\n");
+      exp("x = (a << out) + 1", "x = (a << out) + 1;\n");
+      exp("x = a << out as number", "x = a << out;\n");
+      exp("x = a << out in b", "x = a << out in b;\n");
+      exp("x = a << out\nconst y = 1", "x = a << out;\nconst y = 1;\n");
+      err("x = a << out T", 'Expected ";" but found "T"');
+      exp("foo<<out>(x: out) => out>(y)", "foo(y);\n");
+      exp("function foo<out>(x: out) {}", "function foo(x) {}");
+      exp("function foo<T, out extends T = T>(x: out) {}", "function foo(x) {}");
+      exp("x = <out,>(x: out) => x", "x = (x) => x;\n");
+      exp("let x: <out>(x: out) => void", "let x;\n");
+      exp("let x: { y<out>(): out }", "let x;\n");
+      exp("class Foo { foo<out>(x: out) {} }", "class Foo {\n  foo(x) {}\n}");
+      err("function foo<out const T>() {}", 'The modifier "out" is not valid here');
       err("let foo: Foo<in T>", "Unexpected in");
       err("let foo: Foo<out T>", 'Expected ">" but found "T"');
       err("declare function foo<in T>()", 'The modifier "in" is not valid here');

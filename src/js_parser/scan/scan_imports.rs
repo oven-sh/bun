@@ -2,8 +2,7 @@
 use crate::lower::lower_esm_exports_hmr::ConvertESMExportsForHmr;
 use crate::p::P;
 use crate::parser::{ImportItemForNamespaceMap, Ref};
-use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol};
-use bun_ast::{ImportRecord, import_record};
+use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol, import_record};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_crash_handler::handle_oom::handle_oom;
@@ -46,24 +45,11 @@ impl<'a> ImportScanner<'a> {
                     let st: &mut S::Import = &mut *import_ptr;
 
                     let import_record_index = st.import_record_index;
-                    // We can't keep a long-lived `&mut ImportRecord` for the whole arm
-                    // alongside other `p.*` borrows. We take a raw pointer once and unsafe-deref
-                    // at each use site (no operation below grows `p.import_records`, so
-                    // the pointer stays valid for this iteration).
-                    let record: *mut ImportRecord =
-                        &raw mut p.import_records.items_mut()[import_record_index as usize];
-                    macro_rules! record {
-                        () => {
-                            // SAFETY: `record` points into `p.import_records`' backing storage;
-                            // nothing in this match arm reallocates that list.
-                            unsafe { &mut *record }
-                        };
-                    }
-
-                    if record!().path.namespace == crate::Macro::NAMESPACE {
+                    let record = &mut p.import_records.items_mut()[import_record_index as usize];
+                    if record.path.namespace == crate::Macro::NAMESPACE {
                         // `Path::isMacro()` inlined (no Rust method yet).
-                        record!().flags.insert(import_record::Flags::IS_UNUSED);
-                        record!().path.is_disabled = true;
+                        record.flags.insert(import_record::Flags::IS_UNUSED);
+                        record.path.is_disabled = true;
                         continue;
                     }
 
@@ -130,7 +116,7 @@ impl<'a> ImportScanner<'a> {
                     // goes when its only uses were in them. An import that nothing used stays, for
                     // its side effects.
                     let only_deleted_exports_uses =
-                        keep_unused_imports && p.options.features.replace_exports.count() > 0;
+                        keep_unused_imports && p.options.replace_exports.is_some();
                     macro_rules! removable {
                         ($ref_:expr) => {{
                             let index = $ref_.inner_index();
@@ -258,8 +244,7 @@ impl<'a> ImportScanner<'a> {
                         // so maybe if it errors, it shows a suggestion "retry without trimming unused imports"
                         // Exports deleted on request (`replace_exports`) take the imports that only
                         // they used with them.
-                        let unused_after_deleted_exports = p.options.features.replace_exports.count()
-                            > 0
+                        let unused_after_deleted_exports = p.options.replace_exports.is_some()
                             && found_imports
                             && st.star_name_loc.is_empty()
                             // SAFETY: arena-owned slice; see above.
@@ -281,12 +266,12 @@ impl<'a> ImportScanner<'a> {
                         {
                             // internal imports are presumed to be always used
                             // require statements cannot be stripped
-                            if !record!().flags.contains(import_record::Flags::IS_INTERNAL)
-                                && !record!()
+                            if !record.flags.contains(import_record::Flags::IS_INTERNAL)
+                                && !record
                                     .flags
                                     .contains(import_record::Flags::WAS_ORIGINALLY_REQUIRE)
                             {
-                                record!().flags.insert(import_record::Flags::IS_UNUSED);
+                                record.flags.insert(import_record::Flags::IS_UNUSED);
                                 continue;
                             }
                         }
@@ -348,14 +333,15 @@ impl<'a> ImportScanner<'a> {
                         }
                     }
 
-                    if record!().kind == js_ast::ImportKind::Dynamic {
+                    let record = &mut p.import_records.items_mut()[import_record_index as usize];
+                    if record.kind == js_ast::ImportKind::Dynamic {
                         stmts[stmts_end] = p.lower_import_to_dynamic(st, stmt.loc);
                         stmts_end += 1;
                         continue;
                     }
 
                     if st.default_name.is_some() {
-                        record!()
+                        record
                             .flags
                             .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                     }
@@ -441,7 +427,7 @@ impl<'a> ImportScanner<'a> {
                         ));
 
                         if let Some(loc) = st.star_name_loc.to_nullable() {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
                             p.named_imports.put_assume_capacity(
@@ -459,7 +445,7 @@ impl<'a> ImportScanner<'a> {
                         }
 
                         if let Some(default) = st.default_name {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                             p.named_imports.put_assume_capacity(
@@ -503,7 +489,7 @@ impl<'a> ImportScanner<'a> {
                         for item in st_items.iter() {
                             // SAFETY: `item.alias` is an arena-owned slice valid for 'p.
                             if strings::eql_comptime(item.alias.slice(), b"default") {
-                                record!()
+                                record
                                     .flags
                                     .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                             }
@@ -527,7 +513,7 @@ impl<'a> ImportScanner<'a> {
                             // Make sure the printer prints this as a property access
                             let symbol: &mut Symbol =
                                 &mut p.symbols[name_ref.inner_index() as usize];
-                            if record!()
+                            if record
                                 .flags
                                 .contains(import_record::Flags::CONTAINS_IMPORT_STAR)
                                 || !st.star_name_loc.is_empty()
@@ -548,7 +534,7 @@ impl<'a> ImportScanner<'a> {
                             }
                         }
 
-                        if record!()
+                        if record
                             .flags
                             .contains(import_record::Flags::WAS_ORIGINALLY_REQUIRE)
                         {
@@ -566,12 +552,12 @@ impl<'a> ImportScanner<'a> {
                         .push(st.import_record_index);
 
                     if !st.star_name_loc.is_empty() {
-                        record!()
+                        record
                             .flags
                             .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
                     }
                     if st.default_name.is_some() {
-                        record!()
+                        record
                             .flags
                             .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                     }
@@ -580,12 +566,12 @@ impl<'a> ImportScanner<'a> {
                         // SAFETY: arena-owned slice valid for 'p.
                         let alias = item.alias.slice();
                         if strings::eql_comptime(alias, b"default") {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                         }
                         if strings::eql_comptime(alias, b"__esModule") {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_ES_MODULE_ALIAS);
                         }

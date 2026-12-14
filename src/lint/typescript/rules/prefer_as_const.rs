@@ -27,7 +27,7 @@ fn oxlint_is_same_literal<'a>(value: Expr<'a>, ty: TypeNode<'a>) -> bool {
 
 /// True if `value` is a literal and `ty` is that literal's type, written the same way.
 fn is_same_literal<'a>(value: Expr<'a>, ty: TypeNode<'a>) -> bool {
-    if value.file().language().is_oxlint {
+    if value.file().language().is_oxlint() {
         return oxlint_is_same_literal(value, ty);
     }
     matches!(
@@ -52,9 +52,9 @@ fn check_annotation<'a>(value: impl FnOnce() -> Option<Expr<'a>>, ty: Option<Typ
             ]
         };
         // typescript-eslint's suggestion is a fix in oxlint.
-        match cx.language().is_oxlint {
-            true => cx.report(ty, VARIABLE_CONST_ASSERTION).fix(fix),
-            false => cx.report(ty, VARIABLE_CONST_ASSERTION).suggest(VARIABLE_SUGGEST, fix),
+        match cx.language().tool() {
+            Tool::Oxlint => cx.report(ty, VARIABLE_CONST_ASSERTION).fix(fix),
+            Tool::Eslint => cx.report(ty, VARIABLE_CONST_ASSERTION).suggest(VARIABLE_SUGGEST, fix),
         };
     }
 }
@@ -75,7 +75,7 @@ impl Rule for PreferAsConst {
         if let ExprKind::As { expr, ty } = e.kind()
             && is_same_literal(expr, ty)
             // oxlint ignores `<"a">"a"`.
-            && !(cx.language().is_oxlint && e.is_angle_bracket_assertion())
+            && !(cx.language().is_oxlint() && e.is_angle_bracket_assertion())
         {
             cx.report(ty, PREFER_CONST_ASSERTION).fix(|fixer| fixer.replace(ty, "const"));
         }

@@ -67,7 +67,7 @@ impl JsString {
     #[inline]
     pub fn as_bytes(&self) -> Option<&[u8]> {
         let s = self.0.get();
-        (!s.is_utf16).then(|| s.slice8())
+        (!s.is_utf16()).then(|| s.slice8())
     }
 
     #[inline]
@@ -104,7 +104,7 @@ impl fmt::Display for JsString {
     /// rendered as lowercase `\udXXX` escapes (matches `JSON.stringify`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.0.get();
-        if !s.is_utf16 {
+        if !s.is_utf16() {
             return BStr::new(s.slice8()).fmt(f);
         }
         for r in char::decode_utf16(s.slice16().iter().copied()) {

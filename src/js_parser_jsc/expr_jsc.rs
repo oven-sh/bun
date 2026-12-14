@@ -72,7 +72,7 @@ fn data_to_js_with_check(
         ExprData::EObjectJSON(e) => object_json_to_js(e, global),
         ExprData::EArrayJSON(e) => array_json_to_js(e, global),
         ExprData::EString(e) => {
-            if let Some(kind) = e.toml_datetime {
+            if let Some(kind) = e.toml_datetime() {
                 return toml_datetime_to_js(global, e.slice8(), kind).map_err(js_err);
             }
             string_to_js(e, global)
@@ -133,27 +133,13 @@ fn object_to_js(
     let _guard = obj.protected();
     let props: &[G::Property] = this.properties.slice();
     for prop in props {
-        if prop.kind != G::PropertyKind::Normal
-            || prop.class_static_block.is_some()
-            || prop.key.is_none()
-            || prop.value.is_none()
-        {
+        let (G::PropertyKind::Normal, None, Some(key), Some(value)) =
+            (prop.kind, &prop.class_static_block, &prop.key, &prop.value)
+        else {
             return Err(ToJSError::CannotConvertArgumentTypeToJS);
-        }
-        let key = data_to_js_with_check(
-            &prop.key.as_ref().expect("infallible: prop has key").data,
-            global,
-            stack_check,
-        )?;
-        let value = data_to_js_with_check(
-            &prop
-                .value
-                .as_ref()
-                .expect("infallible: prop has value")
-                .data,
-            global,
-            stack_check,
-        )?;
+        };
+        let key = data_to_js_with_check(&key.data, global, stack_check)?;
+        let value = data_to_js_with_check(&value.data, global, stack_check)?;
         JSValue::put_to_property_key(obj, global, key, value).map_err(js_err)?;
     }
 
@@ -230,15 +216,11 @@ fn utf8_bytes_to_js(bytes: &[u8], global: &JSGlobalObject) -> Result<JSValue, To
     if bytes.is_empty() {
         return Ok(JSValue::js_empty_string(global));
     }
-    if let Some(utf16) = strings::wtf8_to_utf16_alloc(bytes) {
-        let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-        chars.copy_from_slice(&utf16);
-        out.into_js(global).map_err(js_err)
-    } else {
-        let (out, chars) = BunString::create_uninitialized_latin1(bytes.len());
-        chars.copy_from_slice(bytes);
-        out.into_js(global).map_err(js_err)
-    }
+    let out = match strings::wtf8_to_utf16_alloc(bytes) {
+        Some(utf16) => BunString::clone_utf16(&utf16),
+        None => BunString::clone_latin1(bytes),
+    };
+    out.into_js(global).map_err(js_err)
 }
 
 /// `E.String` → JS string conversion.
@@ -274,10 +256,9 @@ macro_rules! impl_string_to_js {
             if s.is_utf8() {
                 utf8_bytes_to_js(s.slice8(), global)
             } else {
-                let utf16 = s.slice16();
-                let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-                chars.copy_from_slice(utf16);
-                out.into_js(global).map_err(js_err)
+                BunString::clone_utf16(s.slice16())
+                    .into_js(global)
+                    .map_err(js_err)
             }
         }
     };

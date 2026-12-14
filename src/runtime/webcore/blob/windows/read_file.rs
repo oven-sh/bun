@@ -5,7 +5,7 @@ use bun_jsc::job::{CancelTokens, OwnedJob, Running};
 use bun_jsc::{JSTimeType, Job, JsResult, JsThread};
 use bun_ptr::RefPtr;
 use bun_sys::windows::named_pipe;
-use bun_sys::{self as sys, E, Stat, Tag};
+use bun_sys::{self as sys, Stat};
 
 use super::blocking::{BlockingIo, run_and_finish};
 use super::job_file::{JobFile, Target, strip_error_context};
@@ -23,10 +23,14 @@ pub(crate) struct ReadFile {
     target: Target,
     offset: SizeType,
     max_length: SizeType,
-    result: sys::Result<Vec<u8>>,
-    is_directory: bool,
+    result: Result<Vec<u8>, Failure>,
     /// Copied to the store in `then`.
     last_modified: Option<JSTimeType>,
+}
+
+enum Failure {
+    Directory,
+    System(sys::Error),
 }
 
 impl OwnedJob for ReadFile {
@@ -46,7 +50,7 @@ impl OwnedJob for ReadFile {
                 } else {
                     this.read_regular_file(&file, stat.st_size)
                 };
-                result.map_err(|err| strip_error_context(&err))
+                result.map_err(|err| Failure::System(strip_error_context(&err)))
             });
         });
     }
@@ -61,8 +65,8 @@ impl OwnedJob for ReadFile {
         }
         let result = match this.result {
             Ok(bytes) => Ok(bytes.into()),
-            Err(_) if this.is_directory => Err(directory_error(pathlike(&this.store))),
-            Err(err) => Err(match pathlike(&this.store) {
+            Err(Failure::Directory) => Err(directory_error(pathlike(&this.store))),
+            Err(Failure::System(err)) => Err(match pathlike(&this.store) {
                 PathOrFileDescriptor::Path(path) => error_for_caller([Some(path), None], err),
                 PathOrFileDescriptor::Fd(_) => err,
             }
@@ -85,20 +89,18 @@ impl ReadFile {
             offset: blob.offset.get(),
             max_length: blob.size.get(),
             result: Ok(Vec::new()),
-            is_directory: false,
             last_modified: None,
         };
         read.target.mark_busy();
         Job::<Self>::schedule(cx, read, PendingReadFileCompletion::new(completion));
     }
 
-    fn open(&mut self) -> sys::Result<(JobFile, Stat)> {
-        let file = JobFile::open_source(&self.target)?;
-        let stat = file.stat().map_err(|err| strip_error_context(&err))?;
+    fn open(&mut self) -> Result<(JobFile, Stat), Failure> {
+        let file = JobFile::open_source(&self.target).map_err(Failure::System)?;
+        let stat = (file.stat()).map_err(|err| Failure::System(strip_error_context(&err)))?;
         self.last_modified = Some(stat_to_js_mtime(&stat));
-        self.is_directory = sys::S::ISDIR(stat.st_mode as _);
-        if self.is_directory {
-            return Err(sys::Error::from_code(E::EISDIR, Tag::read));
+        if sys::S::ISDIR(stat.st_mode as _) {
+            return Err(Failure::Directory);
         }
         Ok((file, stat))
     }

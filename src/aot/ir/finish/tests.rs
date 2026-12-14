@@ -1,6 +1,6 @@
 use crate::ir::body::{BlockView, Body, ValueView};
 use crate::ir::builder::{
-    BuilderScratch, Edge, FunctionBuilder, MAX_SPARE_BLOCKS, MAX_SPARE_VALUES,
+    BuilderScratch, Edge, FunctionBuilder, HandlerRole, MAX_SPARE_BLOCKS, MAX_SPARE_VALUES,
 };
 use crate::ir::generated::{
     BlockRole, FunctionFlags, Opcode, STANDS_IN_TAIL_POSITION, TemplateString, TerminatorKind,
@@ -286,7 +286,7 @@ fn switch_round_trip() {
 fn throw_round_trip() {
     let body = build(&[TypeTable::ANYTHING], |builder| {
         let thrown = builder.parameter(0);
-        let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+        let handler = builder.create_handler(HandlerRole::Catch, None);
         let covered = builder.create_block(Some(handler));
         builder.jump(Edge::to(covered));
         builder.seal(covered);
@@ -472,7 +472,7 @@ fn use_of_dropped_value_is_out_of_range() {
 fn handler_is_a_successor() {
     let body = build(&[TypeTable::BOOLEAN], |builder| {
         let condition = builder.parameter(0);
-        let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+        let handler = builder.create_handler(HandlerRole::Catch, None);
         let [branching, returning] = [(); 2].map(|()| builder.create_block(Some(handler)));
         let uncovered = builder.create_block(None);
         builder.jump(Edge::to(branching));
@@ -498,7 +498,7 @@ fn handler_is_a_successor() {
 #[test]
 fn landing_block_follows_covered_blocks() {
     let body = build(&[], |builder| {
-        let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+        let handler = builder.create_handler(HandlerRole::Catch, None);
         let [first, second] = [(); 2].map(|()| builder.create_block(Some(handler)));
         let after = builder.create_block(None);
         for (constant, block) in (1..).zip([first, second]) {
@@ -612,7 +612,7 @@ fn block_with_a_declared_parameter_is_not_joined() {
 #[test]
 fn block_under_another_handler_is_not_joined() {
     let body = build(&[], |builder| {
-        let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+        let handler = builder.create_handler(HandlerRole::Catch, None);
         let first = builder.create_block(None);
         let covered = builder.create_block(Some(handler));
         for block in [first, covered] {
@@ -749,7 +749,7 @@ fn two_arms_of_one_test_that_meet_at_once_stay() {
 fn block_that_jumps_into_region_of_handler_stays() {
     let body = build(&[TypeTable::BOOLEAN], |builder| {
         let condition = builder.parameter(0);
-        let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+        let handler = builder.create_handler(HandlerRole::Catch, None);
         let [out, front] = create_blocks(builder);
         let covered = builder.create_block(Some(handler));
         builder.branch(condition, Edge::to(front), Edge::to(out));
@@ -797,7 +797,7 @@ fn block_in_front_of_loop_stays() {
 #[test]
 fn unreached_blocks_have_no_number() {
     let body = build(&[], |builder| {
-        let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+        let handler = builder.create_handler(HandlerRole::Catch, None);
         let dead = builder.create_block(Some(handler));
         let next = builder.create_block(None);
         builder.jump(Edge::to(next));
@@ -932,8 +932,7 @@ fn subject_is_renumbered() {
         emit_dropped_values(builder);
         let iterator = builder.undefined();
         assert_eq!(iterator, value(1 + DROPPED_VALUE_COUNT));
-        let role = BlockRole::IterationCleanup;
-        let cleanup = builder.create_handler(role, Some(iterator), None);
+        let cleanup = builder.create_handler(HandlerRole::IterationCleanup(iterator), None);
         let covered = builder.create_block(Some(cleanup));
         builder.jump(Edge::to(covered));
         builder.seal(covered);
@@ -952,7 +951,7 @@ fn fill_function_with_every_kind_of_word(builder: &mut FunctionBuilder) {
     emit_dropped_values(builder);
     let variable = builder.create_variable(None);
     builder.write_variable(variable, subject);
-    let cleanup = builder.create_handler(BlockRole::CleanupHandler, Some(subject), None);
+    let cleanup = builder.create_handler(HandlerRole::DisposalCleanup(subject), None);
     let covered = builder.create_block(Some(cleanup));
     let [case, otherwise] = create_blocks(builder);
     let narrowed = builder.add_edge_result(case);

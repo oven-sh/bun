@@ -130,10 +130,10 @@ fn is_implicitly_narrowed_literal_declaration(assertion: Assertion) -> bool {
             member.kind() == MemberKind::Property
                 && member.flags().contains(Flags::READONLY)
                 && !member.is_signature()
-                && match assertion.node.file().language().is_oxlint {
+                && match assertion.node.file().language().tool() {
                     // A `PropertyDeclaration`, even with `accessor` or `abstract`, is its initializer's parent.
-                    true => member.init() == Some(assertion.node),
-                    false => {
+                    Tool::Oxlint => member.init() == Some(assertion.node),
+                    Tool::Eslint => {
                         !member.flags().intersects(Flags::ACCESSOR | Flags::ABSTRACT)
                             && !member.decorators().any(|decorator| decorator == assertion.node)
                     }
@@ -176,15 +176,15 @@ fn is_type_unchanged<'a>(
     if uncast == cast {
         return true;
     }
-    let is_oxlint = expression.file().language().is_oxlint;
+    let tool = expression.file().language().tool();
     // tsgolint's `utils.IsTypeFlagSet` checks the type's own flags. typescript-eslint's `isTypeFlagSet` also checks a
     // union's constituents.
-    let has_flags = |ty: Type<'a>, flags: TypeFlags| match is_oxlint {
-        true => ty.has_flags(flags),
-        false => is_type_flag_set(ty, flags),
+    let has_flags = |ty: Type<'a>, flags: TypeFlags| match tool {
+        Tool::Oxlint => ty.has_flags(flags),
+        Tool::Eslint => is_type_flag_set(ty, flags),
     };
     // Extra checks in tsgolint 7.0. A numeric enum and `number` are assignable to each other but aren't the same.
-    if is_oxlint
+    if tool == Tool::Oxlint
         && (tsgolint_has_enum_type(uncast)
             || tsgolint_has_enum_type(cast)
             || is_type_parameter(uncast) && tsgolint_is_receiver_of_write_access(expression))
@@ -229,10 +229,10 @@ fn is_type_unchanged<'a>(
                 .iter()
                 .find(|part| *part != uncast)
                 .is_some_and(|other_part| is_empty_object_type(other_part) && !contains_type_variable(other_part))
-            && uncast.get_base_constraint_of_type().is_some_and(|constraint| match is_oxlint {
+            && uncast.get_base_constraint_of_type().is_some_and(|constraint| match tool {
                 // The checker's `isNullableType` goes by type facts, so `any`, `unknown` and `void` aren't nullable.
-                true => !is_type_flag_set(constraint, TypeFlags::NULL | TypeFlags::UNDEFINED),
-                false => !is_nullable_type(constraint),
+                Tool::Oxlint => !is_type_flag_set(constraint, TypeFlags::NULL | TypeFlags::UNDEFINED),
+                Tool::Eslint => !is_nullable_type(constraint),
             });
     }
     // The properties come last, because each one is looked up in every constituent of a union.
@@ -290,7 +290,7 @@ fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mu
             return Some(true);
         }
     }
-    let is_oxlint = ty.file().language().is_oxlint;
+    let is_oxlint = ty.file().language().is_oxlint();
     for signature in ty.get_call_signatures() {
         // A signature's instantiation inside that signature's own parameters or return type. tsgolint assumes that the
         // type is infinite and may contain what we're looking for. All instantiations share one declaration.
@@ -420,7 +420,7 @@ fn is_double_assertion_unnecessary<'a>(
     }
     let contextual_type = contextual_type?;
     // tsgolint keeps a double assertion between two type parameters if the first isn't constrained to the second.
-    if cast_type.file().language().is_oxlint
+    if cast_type.file().language().is_oxlint()
         && original_type != cast_type
         && is_type_parameter(original_type)
         && is_type_parameter(cast_type)
@@ -561,15 +561,15 @@ fn is_property_in_problematic_context(assertion: Assertion) -> bool {
     let object_parent = object_expr.parent();
     // tsgolint 7.0 also skips one that gets its context from another assertion: `{ a: "b" as C } as D`.
     let is_assertion = |node: Node| matches!(node, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst));
-    let is_oxlint = node.file().language().is_oxlint;
+    let tool = node.file().language().tool();
     // Between the call and the `satisfies` ESLint has a `ChainExpression` around `f?.({})`, tsgolint a
     // `ParenthesizedExpression` around `(f({}))`.
-    let is_child_of_satisfies = |call: Expr| match is_oxlint {
-        true => !call.is_parenthesized() && is_satisfies(call.parent()),
-        false => !call.is_chain_root() && is_satisfies(call.parent()),
+    let is_child_of_satisfies = |call: Expr| match tool {
+        Tool::Oxlint => !call.is_parenthesized() && is_satisfies(call.parent()),
+        Tool::Eslint => !call.is_chain_root() && is_satisfies(call.parent()),
     };
     is_satisfies(object_parent)
-        || is_oxlint && is_assertion(object_parent)
+        || tool == Tool::Oxlint && is_assertion(object_parent)
         || matches!(object_parent, Node::Expr(call) if call.tag() == ExprTag::Call && is_child_of_satisfies(call))
 }
 
@@ -601,7 +601,7 @@ fn is_in_generic_context(node: Expr) -> bool {
             // For tsgolint a method isn't a function expression, so it keeps looking further out.
             Node::Func(func)
                 if !matches!(func.kind(), FnKind::Arrow | FnKind::Expr | FnKind::Decl)
-                    && node.file().language().is_oxlint => {}
+                    && node.file().language().is_oxlint() => {}
             Node::Func(func) if func.has_body() && func.kind() != FnKind::StaticBlock => {
                 if seen_function || !matches!(func.body(), FnBody::Expr(_)) {
                     return false;
@@ -846,7 +846,7 @@ fn should_skip_contextual_type_fallback<'a>(
     (uncast_type, cast_type): (Type<'a>, Type<'a>),
 ) -> bool {
     let Assertion { node, expression, .. } = assertion;
-    if node.file().language().is_oxlint && tsgolint_is_in_narrowing_assignment(node, uncast_type, cast_type) {
+    if node.file().language().is_oxlint() && tsgolint_is_in_narrowing_assignment(node, uncast_type, cast_type) {
         return true;
     }
     if cast_is_any {
@@ -859,7 +859,7 @@ fn should_skip_contextual_type_fallback<'a>(
         );
         return is_in_logical_expression
             || is_in_generic_context(node)
-            || node.file().language().is_oxlint && is_property_in_problematic_context(assertion);
+            || node.file().language().is_oxlint() && is_property_in_problematic_context(assertion);
     }
     // A template with expressions can be widened to `string` even if the contextual type still accepts it.
     if is_template_literal_with_expressions(expression)
@@ -870,7 +870,7 @@ fn should_skip_contextual_type_fallback<'a>(
         || is_assignment_in_non_statement_context(node)
         || is_right_hand_side_of_logical_assignment(node)
         || is_argument_to_overloaded_function(assertion)
-        || node.file().language().is_oxlint && tsgolint_is_property_in_inferred_callback_return(node)
+        || node.file().language().is_oxlint() && tsgolint_is_property_in_inferred_callback_return(node)
     {
         return true;
     }
@@ -880,19 +880,19 @@ fn should_skip_contextual_type_fallback<'a>(
 }
 
 fn get_uncast_type(expression: Expr<'_>) -> Type<'_> {
-    let is_oxlint = expression.file().language().is_oxlint;
+    let tool = expression.file().language().tool();
     // For an IIFE, the function's return type. ESLint has a `ChainExpression` around an optional call, tsgolint
     // doesn't.
     if let ExprKind::Call(call) = expression.kind()
-        && (is_oxlint || !expression.is_chain_root())
+        && (tool == Tool::Oxlint || !expression.is_chain_root())
         && let Some(callee) = call.callee().as_fn()
         && let Some(signature) = call.callee().ty().get_call_signatures().first()
     {
         let return_type = signature.get_return_type();
         // tsgolint's `utils.IsTypeFlagSet` checks the type's own flags, so a union with `undefined` is left as is.
-        let is_undefined = match is_oxlint {
-            true => return_type.has_flags(TypeFlags::UNDEFINED),
-            false => is_type_flag_set(return_type, TypeFlags::UNDEFINED),
+        let is_undefined = match tool {
+            Tool::Oxlint => return_type.has_flags(TypeFlags::UNDEFINED),
+            Tool::Eslint => is_type_flag_set(return_type, TypeFlags::UNDEFINED),
         };
         // The type inferred for `() => {}` should be `void`.
         if callee.return_type().is_none() && is_undefined {
@@ -901,7 +901,7 @@ fn get_uncast_type(expression: Expr<'_>) -> Type<'_> {
         return return_type;
     }
     // tsgolint 7.0: a call's type arguments aren't inferred from the asserted type.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         let (mut call, mut awaits) = (expression, 0);
         while let ExprKind::Await(argument) = call.kind() {
             (call, awaits) = (argument, awaits + 1);
@@ -938,7 +938,7 @@ impl<'a> Visitor<'a> for InferringCallFinder {
         if self.hidden == 0
             && !self.is_found
             && let Node::Expr(e) = node
-            && infers_type_arguments(e) == Some(true)
+            && type_arguments_of(e) == TypeArguments::Inferred
         {
             // If its type is the same without a contextual type, the assertion doesn't affect it.
             self.is_found = e.context_free_type_of_freshly_resolved_call() != e.ty();
@@ -950,23 +950,35 @@ impl<'a> Visitor<'a> for InferringCallFinder {
     }
 }
 
-/// True if the call, `new` or tagged template `node` has its type arguments inferred. `None` if it's none of these, or
-/// if the signature it resolves to has no declaration.
-fn infers_type_arguments(node: Expr) -> Option<bool> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TypeArguments {
+    Inferred,
+    /// They're written out, or there are no type parameters.
+    NotInferred,
+    /// It isn't a call, a `new` or a tagged template, or the signature it resolves to has no declaration.
+    Unknown,
+}
+
+fn type_arguments_of(node: Expr) -> TypeArguments {
     let (ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call)) = node.kind() else {
-        return None;
+        return TypeArguments::Unknown;
     };
     if !call.type_args().is_empty() {
-        return Some(false);
+        return TypeArguments::NotInferred;
     }
-    let declaration = node.resolved_signature()?.declaration()?;
+    let Some(declaration) = node.resolved_signature().and_then(|it| it.declaration()) else {
+        return TypeArguments::Unknown;
+    };
     // A constructor signature's type parameters are the class's.
     let generic = match declaration.kind() {
         SyntaxKind::Constructor => declaration.parent(),
         _ => Some(declaration),
     };
     let mut parts = generic.into_iter().flat_map(TsNode::children);
-    Some(parts.any(|it| it.kind() == SyntaxKind::TypeParameter))
+    match parts.any(|it| it.kind() == SyntaxKind::TypeParameter) {
+        true => TypeArguments::Inferred,
+        false => TypeArguments::NotInferred,
+    }
 }
 
 /// `Array.from(a.querySelectorAll("b")) as C[]`: the asserted type also becomes the inner call's contextual type,
@@ -980,12 +992,12 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
         return false;
     };
     // Without type parameters to infer, an argument's contextual type doesn't depend on the assertion.
-    let infers = infers_type_arguments(call);
-    if infers == Some(false) {
+    let type_arguments = type_arguments_of(call);
+    if type_arguments == TypeArguments::NotInferred {
         return false;
     }
     // Arguments can be matched to parameters if nothing is spread.
-    let is_by_index = infers.is_some()
+    let is_by_index = type_arguments == TypeArguments::Inferred
         && !matches!(call.kind(), ExprKind::TaggedTemplate(_))
         && !it.args().iter().any(|argument| argument.tag() == ExprTag::Spread);
     let mut calls = InferringCallFinder::default();
@@ -1059,11 +1071,11 @@ impl NoUnnecessaryTypeAssertion {
         if cast_type.is_unresolved() || uncast_type.is_unresolved() {
             return;
         }
-        if cx.language().is_oxlint && asserted_type_reaches_call_in_arguments(expression) {
+        if cx.language().is_oxlint() && asserted_type_reaches_call_in_arguments(expression) {
             return;
         }
         // If an identifier with a conditional type has its constraint as its type, tsgolint uses the declared type.
-        if cx.language().is_oxlint
+        if cx.language().is_oxlint()
             && uncast_type == cast_type
             && expression.tag() == ExprTag::Ident
             && let Some(symbol_type) = expression.ts_symbol().map(|symbol| symbol.get_type())
@@ -1078,7 +1090,7 @@ impl NoUnnecessaryTypeAssertion {
         if would_same_type_be_inferred
             && is_type_unchanged(type_annotation, expression, uncast_type, cast_type)
         {
-            if !cx.language().is_oxlint && is_generic_call_with_inferred_type_arguments(expression) {
+            if !cx.language().is_oxlint() && is_generic_call_with_inferred_type_arguments(expression) {
                 cx.report(node, CONTEXTUALLY_INFERRED_TYPE_ARGUMENTS);
             } else {
                 cx.report(node, UNNECESSARY_ASSERTION).fix(|fixer| fix_assertion(fixer, assertion));
@@ -1089,7 +1101,7 @@ impl NoUnnecessaryTypeAssertion {
         let cast_is_any = is_type_flag_set(cast_type, TypeFlags::ANY) && !has_parent_to_skip(node);
         let types = (uncast_type, cast_type);
         let skips_contextual_type = should_skip_contextual_type_fallback(assertion, cast_is_any, types)
-            || cx.language().is_oxlint
+            || cx.language().is_oxlint()
                 && !cast_is_any
                 && tsgolint_is_nested_in_array_literal_argument_to_generic_call(node);
         let contextual_type = match skips_contextual_type {

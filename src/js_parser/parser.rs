@@ -11,6 +11,13 @@ use bun_wyhash::Wyhash;
 
 pub use bun_paths::fs;
 
+/// How a function or class is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Declaration,
+    Expression,
+}
+
 /// `bun_options_types` is missing several items P.rs/Parser.rs reference
 /// (`JSX`, `ServerComponents`, `ModuleType`, etc.); provide a local
 /// `options` mod that re-exports the real crate plus stand-ins.
@@ -189,9 +196,7 @@ pub mod Runtime {
         pub allow_runtime: bool,
         pub inlining: bool,
 
-        pub inject_jest_globals: bool,
-        /// True for a `bun test` test file or preload, but not for the modules they import.
-        pub is_test_entry_point: bool,
+        pub test_role: TestRunRole,
         /// Inject the globals from "vitest" instead of "bun:test".
         pub vitest_globals: bool,
         /// Bitset indexed like `Jest::GLOBALS`, set for the ones a script put on `globalThis` itself.
@@ -216,8 +221,6 @@ pub mod Runtime {
 
         /// Allow runtime usage of require(), converting `require` into `__require`
         pub auto_polyfill_require: bool,
-
-        pub replace_exports: ReplaceableExportMap,
 
         /// Scan for '// @bun' at the top of this file, halting a parse if it is
         /// seen. This is used in `bun run` after a `bun build --target=bun`,
@@ -294,8 +297,7 @@ pub mod Runtime {
                 auto_import_jsx: false,
                 allow_runtime: true,
                 inlining: false,
-                inject_jest_globals: false,
-                is_test_entry_point: false,
+                test_role: TestRunRole::None,
                 vitest_globals: false,
                 own_test_globals: 0,
                 no_macros: false,
@@ -309,7 +311,6 @@ pub mod Runtime {
                 set_breakpoint_on_first_line: false,
                 trim_unused_imports: false,
                 auto_polyfill_require: false,
-                replace_exports: ReplaceableExportMap::default(),
                 dont_bundle_twice: false,
                 code_coverage: false,
                 unwrap_commonjs_packages: &[],
@@ -377,7 +378,7 @@ pub mod Runtime {
                 self.lower_using,
                 self.repl_mode,
                 self.ascii_only,
-                // `hash_test_features_for_runtime_transpiler` hashes `inject_jest_globals` and `vitest_globals`.
+                // `hash_test_features_for_runtime_transpiler` hashes `test_role.injects_globals()` and `vitest_globals`.
             ];
 
             // `[bool; N]` is N bytes of 0x00/0x01.
@@ -385,7 +386,7 @@ pub mod Runtime {
             hasher.update(&[self.react_compiler as u8]);
 
             // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
-            if self.is_test_entry_point {
+            if self.test_role == TestRunRole::EntryPoint {
                 hasher.update(&[b'e', u8::from(self.vitest_globals)]);
             }
 
@@ -414,7 +415,7 @@ pub mod Runtime {
         /// Only part of the cache key for a file with `P::uses_test_api`.
         pub(crate) fn hash_test_features_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
             hasher.update(&[
-                u8::from(self.inject_jest_globals),
+                u8::from(self.test_role.injects_globals()),
                 u8::from(self.vitest_globals),
             ]);
             hasher.update(&self.own_test_globals.to_le_bytes());
@@ -431,7 +432,7 @@ pub mod Runtime {
     // here so `parser::Runtime::{Imports, ReplaceableExport, ...}` and
     // `bun_ast::runtime::{...}` are the same nominal types.
     pub(crate) use bun_ast::runtime::{
-        Imports, ReactCompilerMode, ReplaceableExport, ReplaceableExportMap, ServerComponentsMode,
+        Imports, ReactCompilerMode, ReplaceableExport, ServerComponentsMode, TestRunRole,
     };
 }
 pub type RuntimeFeatures = Runtime::Features;
@@ -443,7 +444,6 @@ pub use crate::p::P;
 // (js_printer depends on js_parser). Downstream callers import bun_js_printer directly.
 
 pub use bun_ast as js_ast;
-use js_ast::G;
 pub use js_ast::{
     B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
     StmtNodeIndex, StmtNodeList, Symbol,
@@ -701,11 +701,20 @@ pub struct VisitDeclOpts {
     pub(crate) could_be_macro: bool,
 }
 
+/// What takes the value of an `import()` or `require()` call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Consumer {
+    Await,
+    /// A `.then()` / `.catch()` chain that has a handler for errors.
+    CatchChain,
+    /// `const a = require("a")`
+    Declaration,
+    Other,
+}
+
 #[derive(Clone, Copy)]
 pub struct TransposeState {
-    pub(crate) is_await_target: bool,
-    pub(crate) is_then_catch_target: bool,
-    pub(crate) is_require_immediately_assigned_to_decl: bool,
+    pub(crate) consumer: Consumer,
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
@@ -714,9 +723,7 @@ pub struct TransposeState {
 impl Default for TransposeState {
     fn default() -> Self {
         Self {
-            is_await_target: false,
-            is_then_catch_target: false,
-            is_require_immediately_assigned_to_decl: false,
+            consumer: Consumer::Other,
             loc: bun_ast::Loc::EMPTY,
             import_loader: None,
             import_options: Expr::EMPTY,
@@ -841,25 +848,6 @@ impl<'a> JSXTag<'a> {
     }
 }
 
-pub struct ExprOrLetStmt {
-    pub(crate) stmt_or_expr: js_ast::StmtOrExpr,
-    // `decls` borrows the heap buffer that was just moved into `S::Local`.
-    // The buffer pointer is stable across
-    // the move, but borrowck can't see that — store as `RawSlice` to record the
-    // outlives-holder invariant without a per-site unsafe cast. Read by the
-    // for-loop parser so for-in/for-of heads can validate "let"/"using" decls.
-    pub(crate) decls: bun_collections::RawSlice<G::Decl>,
-}
-
-impl Default for ExprOrLetStmt {
-    fn default() -> Self {
-        Self {
-            stmt_or_expr: js_ast::StmtOrExpr::default(),
-            decls: bun_collections::RawSlice::EMPTY,
-        }
-    }
-}
-
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AsyncPrefixExpression {
@@ -881,11 +869,9 @@ impl AsyncPrefixExpression {
     /// branch with no hashing.
     #[inline]
     pub(crate) fn find(ident: &[u8]) -> AsyncPrefixExpression {
-        if ident.len() != 5 {
+        let Ok(arr) = <&[u8; 5]>::try_from(ident) else {
             return AsyncPrefixExpression::None;
-        }
-        // `try_into().unwrap()` folds away — len just checked.
-        let arr: &[u8; 5] = ident.try_into().unwrap();
+        };
         match arr {
             b"async" => AsyncPrefixExpression::IsAsync,
             b"await" => AsyncPrefixExpression::IsAwait,
@@ -1265,17 +1251,41 @@ pub(crate) struct ImportClause<'a> {
     pub(crate) had_type_only_imports: bool,
 }
 
+/// Where a list of type arguments is, which decides how its `>` is read.
+#[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(crate) enum TypeArgumentsIn {
+    Type,
+    JsxElement,
+    /// TypeScript's `parseTypeArgumentsInExpression`.
+    Expression,
+}
+
+/// What a property belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// An object literal.
+    Object,
+    Class {
+        side: ClassSide,
+        is_ts_abstract: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassSide {
+    Instance,
+    Static,
+}
+
 pub struct PropertyOpts {
     pub(crate) declare_range: bun_ast::Range,
     pub(crate) is_async: bool,
     pub(crate) is_generator: bool,
+    pub(crate) placement: Placement,
 
     // Class-related options
-    pub(crate) is_static: bool,
-    pub(crate) is_class: bool,
     pub(crate) class_has_extends: bool,
     pub(crate) allow_ts_decorators: bool,
-    pub(crate) is_ts_abstract: bool,
     pub(crate) ts_decorators: js_ast::StoreSlice<Expr>,
     pub(crate) has_argument_decorators: bool,
     pub(crate) has_class_decorators: bool,
@@ -1287,15 +1297,31 @@ impl Default for PropertyOpts {
             declare_range: bun_ast::Range::NONE,
             is_async: false,
             is_generator: false,
-            is_static: false,
-            is_class: false,
+            placement: Placement::Object,
             class_has_extends: false,
             allow_ts_decorators: false,
-            is_ts_abstract: false,
             ts_decorators: js_ast::StoreSlice::EMPTY,
             has_argument_decorators: false,
             has_class_decorators: false,
         }
+    }
+}
+
+impl PropertyOpts {
+    #[inline]
+    pub(crate) fn is_class(&self) -> bool {
+        self.placement != Placement::Object
+    }
+
+    #[inline]
+    pub(crate) fn is_static(&self) -> bool {
+        matches!(
+            self.placement,
+            Placement::Class {
+                side: ClassSide::Static,
+                ..
+            }
+        )
     }
 }
 
@@ -1341,10 +1367,9 @@ impl<'a> ScanPassResult<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct FindLabelSymbolResult {
+pub struct FoundLabel {
     pub(crate) r#ref: Ref,
     pub(crate) is_loop: bool,
-    pub(crate) found: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1411,15 +1436,24 @@ impl StatementScope {
     }
 }
 
+/// What comes before a statement.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Export {
+    #[default]
+    None,
+    /// `export`
+    Named,
+    /// `export default`
+    Default,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct ParseStatementOptions<'a> {
     pub(crate) ts_decorators: Option<DeferredTsDecorators<'a>>,
     pub(crate) lexical_decl: LexicalDecl,
     pub(crate) scope: StatementScope,
-    pub(crate) is_export: bool,
+    pub(crate) export: Export,
     pub(crate) is_using_statement: bool,
-    /// For "export default" pseudo-statements,
-    pub(crate) is_name_optional: bool,
     pub(crate) is_typescript_declare: bool,
     pub(crate) is_for_loop_init: bool,
     /// The statement list is a module, function or namespace body, so it can start with a
@@ -1435,6 +1469,17 @@ impl<'a> ParseStatementOptions<'a> {
             return false;
         };
         !decs.values.is_empty()
+    }
+
+    /// The statement exports the names it declares.
+    #[inline]
+    pub(crate) fn is_export(&self) -> bool {
+        self.export == Export::Named
+    }
+
+    #[inline]
+    pub(crate) fn is_name_optional(&self) -> bool {
+        self.export == Export::Default
     }
 
     #[inline]
@@ -1614,8 +1659,8 @@ impl Default for DeferredArrowArgErrors {
 
 pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1635,8 +1680,8 @@ pub fn new_lazy_export_ast<'bump>(
 
 pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1651,8 +1696,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
         runtime_api_call,
         symbols,
     );
-    let result = match result {
-        Ok(r) => r,
+    let mut ast = match result {
+        Ok(ast) => ast,
         Err(err) => {
             if temp_log.errors.get() == 0 {
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
@@ -1663,14 +1708,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
     };
 
     temp_log.append_to(log_to_copy_into);
-    match result {
-        crate::Result::Ast(mut ast) => {
-            ast.has_lazy_export = true;
-            Ok(Some(*ast))
-        }
-        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("lazy_export_ast returns Result::Ast"),
-    }
+    ast.has_lazy_export = true;
+    Ok(Some(*ast))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1726,7 +1765,7 @@ pub enum WrapMode {
 /// from including the link to the refresh runtime, our notation of $RefreshReg$ is just
 /// pointing at `Refresh.register`, which means when we call it, the second argument has
 /// to be a string containing the filepath, not just the component name.
-pub struct ReactRefresh<'a> {
+pub struct ReactRefresh {
     /// Set if this JSX/TSX file uses the refresh runtime. If so,
     /// we must insert an import statement to it.
     pub(crate) register_used: bool,
@@ -1750,36 +1789,27 @@ pub struct ReactRefresh<'a> {
     /// `.s_local`, as we must hash the variable destructure if the
     /// hook's result is assigned directly to a local.
     // ARENA: identity-compared against Store-allocated AST node.
-    pub(crate) last_hook_seen: Option<*const E::Call>,
+    pub(crate) last_hook_seen: Option<js_ast::StoreRef<E::Call>>,
 
-    /// Every function sets up stack memory to hold data related to it's
-    /// hook tracking. This is a pointer to that ?HookContext, where an
-    /// inner null means there are no hook calls.
+    /// The hook calls of the function being visited.
     ///
-    /// The inner value is initialized when the first hook .e_call is
+    /// The context is initialized when the first hook .e_call is
     /// visited, where the '_s' symbol is reserved. Additional hook calls
     /// append to the `hasher` and `user_hooks` as needed.
     ///
-    /// When a function is done visiting, the stack location is checked,
+    /// When a function is done visiting, the context is checked,
     /// and then it will insert `var _s = ...`, add the `_s()` call at
     /// the start of the function, and then add the call to `_s(func, ...)`.
-    ///
-    /// A raw nullable pointer to stack storage on the visiting fn frame,
-    /// modeled as `Option<NonNull<_>>`
-    /// (Copy) so the save/set/restore dance in visitStmt/visitExpr can take a
-    /// stack-local address without the `'a` borrow the visitor cannot satisfy.
-    pub(crate) hook_ctx_storage: Option<core::ptr::NonNull<Option<HookContext>>>,
+    pub(crate) hook_calls: HookCalls,
 
     /// This is the most recently generated `_s` call. This is used to compare
     /// against seen calls to plain identifiers when in "export default" and in
     /// "const Component =" to know if an expression had been wrapped in a hook
     /// signature function.
     pub(crate) latest_signature_ref: Ref,
-
-    _phantom: core::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> Default for ReactRefresh<'a> {
+impl Default for ReactRefresh {
     fn default() -> Self {
         Self {
             register_used: false,
@@ -1788,11 +1818,17 @@ impl<'a> Default for ReactRefresh<'a> {
             create_signature_ref: Ref::NONE,
             force_reset: false,
             last_hook_seen: None,
-            hook_ctx_storage: None,
+            hook_calls: HookCalls::Ignored,
             latest_signature_ref: Ref::NONE,
-            _phantom: core::marker::PhantomData,
         }
     }
+}
+
+pub(crate) enum HookCalls {
+    /// Outside a function, or in a method, which takes no signature.
+    Ignored,
+    NoneSeen,
+    Seen(Box<HookContext>),
 }
 
 pub struct HookContext {
@@ -1801,23 +1837,9 @@ pub struct HookContext {
     pub(crate) user_hooks: ArrayHashMap<Ref, Expr>,
 }
 
-impl ReactRefresh<'_> {
-    /// Reborrow the stack-allocated `Option<HookContext>` that
-    /// `hook_ctx_storage` points at. The returned
-    /// borrow is detached from `self` because the storage lives on a *caller*
-    /// stack frame (set/restored around each visit), disjoint from the parser
-    /// struct. Centralises the one `unsafe` so call sites in `p.rs` /
-    /// `visit/mod.rs` stay safe; callers must not hold two results live at
-    /// once.
-    #[inline]
-    pub(crate) fn hook_ctx_mut<'s>(&self) -> Option<&'s mut Option<HookContext>> {
-        // SAFETY: `hook_ctx_storage` is `Some` only while a `visit_*` frame
-        // higher on the stack has installed `&mut react_hook_data` (a stack
-        // local) and will restore the previous value before returning, so the
-        // pointee is live and at a stable address for any `'s` not outlasting
-        // that frame. The storage is disjoint from `*self`, so `&mut self`
-        // calls between accessor uses do not invalidate the returned borrow.
-        self.hook_ctx_storage.map(|p| unsafe { &mut *p.as_ptr() })
+impl ReactRefresh {
+    pub(crate) fn replace_hook_calls(&mut self, hook_calls: HookCalls) -> HookCalls {
+        core::mem::replace(&mut self.hook_calls, hook_calls)
     }
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L42

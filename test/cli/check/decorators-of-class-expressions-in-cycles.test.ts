@@ -22,12 +22,11 @@ const d = (declaration: string) => `import { v } from "./a";\nexport function d$
 
 // What TypeScript reports for each.
 const programs: Record<string, [files: Record<string, string>, expected: string[]]> = {
+  // No error in TypeScript 7.1. 7.0.2 reports TS7022 for `v` and TS2502 for `a`: the type of `a` resolves the decorator
+  // again inside itself, where 7.0.2 compares `T` with its constraint. 7.1 doesn't.
   "the constraint of a type parameter": [
     { "a.ts": decorated, "c.ts": d("<T extends new (a: (typeof v)[]) => {}>(c: T): void {}") },
-    [
-      `a.ts(2,14): ${implicit("v")}`,
-      "c.ts(2,34): error TS2502: 'a' is referenced directly or indirectly in its own type annotation.",
-    ],
+    [],
   ],
   "the type of a parameter": [
     { "a.ts": decorated, "c.ts": d("(c: new (a: typeof v) => {}): void {}") },
@@ -70,6 +69,34 @@ const programs: Record<string, [files: Record<string, string>, expected: string[
       "a.ts": `export const v = @d class { q!: typeof v; static p = 1 };\nexport const w = new (@d class N {})();\nexport function d(c: { a: (typeof w)[] }, x?: typeof v) { (x: any) => w; }\n`,
     },
     [`a.ts(1,19): ${unresolved}`, `a.ts(2,24): ${unresolved}`],
+  ],
+  // The call is resolved again inside its own resolution. The decorator that it returns is resolved for the first time
+  // there, so TypeScript compares `T` with its constraint, which leads back to `v`.
+  "the constraint of a decorator that a call returns": [
+    {
+      "a.ts": `import { d } from "./c";\nexport const v = @d({ y: 1 }) class { z = 1 };\n`,
+      "c.ts": d(
+        "<A extends { y?: typeof v }>(x: A): <T extends new () => { z: typeof v }>(c: T) => void { return () => {}; }",
+      ),
+    },
+    [
+      `a.ts(2,14): ${implicit("v")}`,
+      "c.ts(2,31): error TS2502: 'y' is referenced directly or indirectly in its own type annotation.",
+      "c.ts(2,77): error TS2502: 'z' is referenced directly or indirectly in its own type annotation.",
+    ],
+  ],
+  // The resolution inside the decorator's own doesn't compare `T` with its constraint and succeeds. The outer one
+  // fails, and TypeScript keeps its signature, which returns the constraint.
+  "a constraint that the class doesn't satisfy": [
+    {
+      "a.ts": `import { d } from "./c";\nexport const v = @d class { static p = 1; static q = v.p };\n`,
+      "c.ts": d("<T extends { q: string }>(c: T): T { return c; }"),
+    },
+    [
+      `a.ts(2,19): ${unresolved}`,
+      "a.ts(2,19): error TS1270: Decorator function return type '{ q: string; }' is not assignable to type 'void | typeof v'.",
+      "a.ts(2,54): error TS2448: Block-scoped variable 'v' used before its declaration.",
+    ],
   ],
 };
 

@@ -46,6 +46,7 @@ use bun_paths as path;
 use bun_sys::Fd;
 use bun_sys::{self as sys, E, Tag};
 use bun_threading::{Guarded, Mutex};
+use bun_watcher::WatchItemKind;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_watcher::inotify_watcher::EventIterator as InotifyEventIterator;
 use bun_wyhash::hash;
@@ -169,7 +170,7 @@ pub(crate) struct PathWatcher {
     pub(super) path: ZBox,
     pub(super) recursive: bool,
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    is_file: bool,
+    kind: WatchItemKind,
     #[cfg(target_os = "macos")]
     pub(super) is_fifo: bool,
 
@@ -226,12 +227,12 @@ impl PathWatcher {
     /// `rel_path` is borrowed — each event gets its own copy.
     /// `&self`: per-handler state is `Cell`-based, so the emit paths never
     /// need an exclusive `PathWatcher` borrow.
-    pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
+    pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
         let timestamp = bun_core::time::milli_timestamp();
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
             if ev.should_emit(h, timestamp, event_type) {
-                FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), is_file);
+                FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
             }
         }
     }
@@ -241,9 +242,9 @@ impl PathWatcher {
     /// millisecond as its `IN_DELETE_SELF`, with the same path and type, so
     /// `should_emit` would fold the two into one; node (libuv) delivers both.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
+    fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), is_file);
+            FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
         }
     }
 
@@ -253,20 +254,19 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_overflow(&self) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_path_update(Some(ctx), Event::NoFilename(WatchEventKind::Change), false);
+            FSWatcher::on_pathless_event(ctx, Event::NoFilename(WatchEventKind::Change));
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn emit_error(&self, err: &sys::Error, close: bool) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_path_update(
-                Some(ctx),
+            FSWatcher::on_pathless_event(
+                ctx,
                 Event::Error {
                     err: err.clone(),
                     close,
                 },
-                false,
             );
         }
     }
@@ -274,7 +274,7 @@ impl PathWatcher {
     /// Signals end-of-batch so `FSWatcher` can flush its queued events to the JS thread.
     pub(super) fn flush(&self) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_update_end(Some(ctx));
+            FSWatcher::on_update_end(ctx);
         }
     }
 
@@ -328,7 +328,7 @@ pub(crate) fn watch(
     // of lstat + open + (stat) in the old code. `O.PATH` is 0 on macOS (degrades to
     // O_RDONLY, which is what F_GETPATH needs anyway).
     let mut resolve_buf = path::path_buffer_pool::get();
-    let mut is_file = false;
+    let mut kind = WatchItemKind::Directory;
     let probe = match sys::open(path, sys::O::PATH | sys::O::DIRECTORY | sys::O::CLOEXEC, 0) {
         Ok(fd) => Some(sys::CloseOnDrop::new(fd)),
         Err(e) if e.get_errno() != E::ENOTDIR => return Err(e.without_path()),
@@ -336,7 +336,7 @@ pub(crate) fn watch(
         #[cfg(target_os = "macos")]
         Err(_) if sys::stat(path).is_ok_and(|st| bun_core::S::ISFIFO(st.st_mode as _)) => None,
         Err(_) => {
-            is_file = true;
+            kind = WatchItemKind::File;
             match sys::open(path, sys::O::PATH | sys::O::CLOEXEC, 0) {
                 Ok(fd) => Some(sys::CloseOnDrop::new(fd)),
                 Err(e2) => return Err(e2.without_path()),
@@ -371,13 +371,13 @@ pub(crate) fn watch(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let root_wd = manager
         .platform
-        .mark(resolved, is_file)
+        .mark(resolved, kind)
         .map_err(|err| err.without_path())?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let existing =
         manager
             .platform
-            .root_owner(root_wd, &manager.watchers, resolved, recursive, is_file);
+            .root_owner(root_wd, &manager.watchers, resolved, recursive, kind);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let existing = manager.by_path.get(key).copied();
 
@@ -388,14 +388,14 @@ pub(crate) fn watch(
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
-    let _ = is_file;
+    let _ = kind;
     let mut handlers = ArrayHashMap::default();
     handle_oom(handlers.put(ctx, ChangeEvent::default()));
     let id = manager.watchers.insert(PathWatcher {
         path: resolved.to_zbox(),
         recursive,
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-        is_file,
+        kind,
         #[cfg(target_os = "macos")]
         is_fifo: probe.is_none(),
         handlers,
@@ -437,7 +437,7 @@ struct WalkScratch {
     abs: path::Path,
     /// Same path, relative to the watch root.
     rel: path::Path,
-    /// Unvisited entries as `[is_file][name][0]` records, innermost directory last.
+    /// Unvisited entries as `[1 if a file, else 0][name][0]` records, innermost directory last.
     pending: Vec<u8>,
     /// Directories with records in `pending`, outermost first.
     levels: Vec<WalkLevel>,
@@ -481,7 +481,7 @@ impl WalkScratch {
     fn read_dir<const DIRS_ONLY: bool>(
         &mut self,
         dir: &sys::Dir,
-        cb: &mut impl FnMut(&ZStr, &[u8], bool),
+        cb: &mut impl FnMut(&ZStr, &[u8], WatchItemKind),
     ) {
         let abs_len = self.abs.len();
         let rel_len = self.rel.len();
@@ -489,21 +489,24 @@ impl WalkScratch {
         let mut it = sys::dir_iterator::iterate(dir.fd());
         let mut found_dir = false;
         while let Ok(Some(entry)) = it.next() {
-            let is_file = entry.kind != sys::EntryKind::Directory;
-            if DIRS_ONLY && is_file {
+            let kind = match entry.kind() {
+                sys::EntryKind::Directory => WatchItemKind::Directory,
+                _ => WatchItemKind::File,
+            };
+            if DIRS_ONLY && kind == WatchItemKind::File {
                 continue;
             }
             // The iterator caches the UTF-8 transcode and exposes it as `slice_u8()`.
             let name = entry.name.slice_u8();
-            if is_file && !found_dir {
+            if kind == WatchItemKind::File && !found_dir {
                 // No subdirectory precedes this file, so it's next in walk order.
                 let abs = Self::set_entry(&mut self.abs, &mut self.rel, abs_len, rel_len, name);
-                cb(abs, &self.rel, true);
+                cb(abs, &self.rel, kind);
                 continue;
             }
             // Copy the name because this entry is visited after the directory is closed.
             found_dir = true;
-            self.pending.push(u8::from(is_file));
+            self.pending.push(u8::from(kind == WatchItemKind::File));
             self.pending.extend_from_slice(name);
             self.pending.push(0);
         }
@@ -518,7 +521,7 @@ impl WalkScratch {
     }
 }
 
-/// Shared directory walk for Linux and Kqueue. Calls `cb` with (abs, rel, is_file) for
+/// Shared directory walk for Linux and Kqueue. Calls `cb` with (abs, rel, kind) for
 /// every entry below `abs_dir`, visiting a directory before its contents. When `DIRS_ONLY`,
 /// non-directory entries are skipped entirely (inotify delivers file events on the
 /// parent dir's wd so we only need a watch per directory; kqueue needs an fd per file
@@ -529,7 +532,7 @@ impl WalkScratch {
 fn walk_subtree<const DIRS_ONLY: bool>(
     abs_dir: &ZStr,
     rel_dir: &[u8],
-    cb: &mut impl FnMut(&ZStr, &[u8], bool),
+    cb: &mut impl FnMut(&ZStr, &[u8], WatchItemKind),
 ) {
     let mut scratch = WalkScratch {
         abs: path::Path::from(abs_dir),
@@ -546,7 +549,10 @@ fn walk_subtree<const DIRS_ONLY: bool>(
             continue;
         }
         let record = &scratch.pending[level.next..];
-        let is_file = record[0] != 0;
+        let kind = match record[0] {
+            0 => WatchItemKind::Directory,
+            _ => WatchItemKind::File,
+        };
         let name = &record[1..];
         let name = &name[..strings::index_of_char_usize(name, 0).unwrap_or(name.len())];
         level.next += 1 + name.len() + 1;
@@ -557,8 +563,10 @@ fn walk_subtree<const DIRS_ONLY: bool>(
             level.rel_len,
             name,
         );
-        cb(abs, &scratch.rel, is_file);
-        if !is_file && let Ok(dir) = WalkScratch::open_dir(abs) {
+        cb(abs, &scratch.rel, kind);
+        if kind == WatchItemKind::Directory
+            && let Ok(dir) = WalkScratch::open_dir(abs)
+        {
             // `cb` already watches this directory, so entries created during the read still get events.
             scratch.read_dir::<DIRS_ONLY>(&dir, cb);
         }
@@ -651,13 +659,13 @@ impl Linux {
         watchers: &Watchers,
         realpath: &ZStr,
         recursive: bool,
-        is_file: bool,
+        kind: WatchItemKind,
     ) -> Option<WatcherId> {
         let owner = self.wd_map.get(&wd)?.iter().find(|o| {
             let watcher = &watchers[o.watcher];
             o.subpath.as_bytes().is_empty()
                 && watcher.recursive == recursive
-                && watcher.is_file == is_file
+                && watcher.kind == kind
                 && strings::eql(watcher.path.as_bytes(), realpath.as_bytes())
         })?;
         Some(owner.watcher)
@@ -666,7 +674,7 @@ impl Linux {
     fn add_watch(&mut self, id: WatcherId, watcher: &mut PathWatcher, root_wd: i32) {
         let wds = &mut watcher.descriptors;
         self.own(id, wds, root_wd, b"");
-        if watcher.recursive && !watcher.is_file {
+        if watcher.recursive && watcher.kind == WatchItemKind::Directory {
             if let Some(err) = self.walk_and_add(id, wds, &watcher.path) {
                 // Partial coverage: emit 'error' but keep the watcher, like node.
                 watcher.emit_error(&err, false);
@@ -676,11 +684,10 @@ impl Linux {
     }
 
     /// `inotify_add_watch`. The caller gives the wd an owner before it releases the manager's lock.
-    fn mark(&self, abs_path: &ZStr, is_file: bool) -> sys::Result<i32> {
-        let mask: u32 = if is_file {
-            inotify_masks::WATCH_FILE_MASK
-        } else {
-            inotify_masks::WATCH_DIR_MASK
+    fn mark(&self, abs_path: &ZStr, kind: WatchItemKind) -> sys::Result<i32> {
+        let mask: u32 = match kind {
+            WatchItemKind::File => inotify_masks::WATCH_FILE_MASK,
+            WatchItemKind::Directory => inotify_masks::WATCH_DIR_MASK,
         };
         let rc = sys::linux::inotify_add_watch(self.file.fd().native(), abs_path, mask);
         if rc < 0 {
@@ -703,7 +710,7 @@ impl Linux {
         abs_path: &ZStr,
         subpath: &[u8],
     ) -> sys::Result<()> {
-        match self.mark(abs_path, false) {
+        match self.mark(abs_path, WatchItemKind::Directory) {
             Ok(wd) => self.own(id, wds, wd, subpath),
             // ENOENT/ENOTDIR during a recursive walk just means we raced; skip.
             Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) => {}
@@ -754,7 +761,7 @@ impl Linux {
         root: &ZStr,
     ) -> Option<sys::Error> {
         let mut first_err: Option<sys::Error> = None;
-        walk_subtree::<true>(root, b"", &mut |abs, rel, _is_file| {
+        walk_subtree::<true>(root, b"", &mut |abs, rel, _kind| {
             if let Err(e) = self.add_one(id, wds, abs, rel) {
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -851,11 +858,13 @@ impl Linux {
                     if let Some(owners) = wd_map.get_mut(&wd) {
                         for o in owners.drain(..) {
                             let w = &mut watchers[o.watcher];
-                            if o.subpath.as_bytes().is_empty() && (w.is_file || !w.recursive) {
+                            if o.subpath.as_bytes().is_empty()
+                                && (w.kind == WatchItemKind::File || !w.recursive)
+                            {
                                 w.emit_unsuppressed(
                                     WatchEventKind::Rename,
                                     path::basename(w.path.as_bytes()),
-                                    w.is_file,
+                                    w.kind,
                                 );
                                 let _ = handle_oom(touched.get_or_put(o.watcher));
                             }
@@ -910,7 +919,7 @@ impl Linux {
                     let watcher_path = watcher.path.as_bytes();
 
                     // Build the path relative to this owner's root.
-                    let rel: &[u8] = if watcher.is_file {
+                    let rel: &[u8] = if watcher.kind == WatchItemKind::File {
                         path::basename(watcher_path)
                     } else if owner_subpath.is_empty() {
                         if name.is_empty() && !watcher.recursive {
@@ -931,13 +940,14 @@ impl Linux {
                         &rel_path
                     };
 
-                    watcher.emit(
-                        event_type,
-                        rel,
-                        !is_dir_child
-                            && !((ev.mask & (IN::DELETE_SELF | IN::MOVE_SELF) != 0)
-                                && !watcher.is_file),
-                    );
+                    let kind = if is_dir_child {
+                        WatchItemKind::Directory
+                    } else if ev.mask & (IN::DELETE_SELF | IN::MOVE_SELF) != 0 {
+                        watcher.kind
+                    } else {
+                        WatchItemKind::File
+                    };
+                    watcher.emit(event_type, rel, kind);
                     let _ = handle_oom(touched.get_or_put(id));
 
                     // Recursive: a new directory appeared under this owner's tree —
@@ -968,8 +978,8 @@ impl Linux {
                         walk_subtree::<false>(
                             child_abs,
                             &rel_owned,
-                            &mut |abs, entry_rel, entry_is_file| {
-                                if !entry_is_file {
+                            &mut |abs, entry_rel, entry_kind| {
+                                if entry_kind == WatchItemKind::Directory {
                                     let wds = &mut watcher.descriptors;
                                     if let Err(e) = plat.add_one(id, wds, abs, entry_rel) {
                                         if add_err.is_none() {
@@ -977,7 +987,7 @@ impl Linux {
                                         }
                                     }
                                 }
-                                watcher.emit(WatchEventKind::Rename, entry_rel, entry_is_file);
+                                watcher.emit(WatchEventKind::Rename, entry_rel, entry_kind);
                             },
                         );
                         if let Some(err) = add_err {
@@ -1062,7 +1072,7 @@ struct KqEntry {
     /// Relative to watcher.path; empty for the root. Owned.
     subpath: ZBox,
     generation: usize,
-    is_file: bool,
+    kind: WatchItemKind,
 }
 
 #[cfg(target_os = "freebsd")]
@@ -1086,12 +1096,12 @@ impl Kqueue {
 
     fn add_watch(&mut self, id: WatcherId, watcher: &mut PathWatcher) -> sys::Result<()> {
         let fds = &mut watcher.descriptors;
-        self.add_one(id, fds, &watcher.path, b"", watcher.is_file)?;
-        if watcher.recursive && !watcher.is_file {
+        self.add_one(id, fds, &watcher.path, b"", watcher.kind)?;
+        if watcher.recursive && watcher.kind == WatchItemKind::Directory {
             // kqueue needs an open fd per *file* as well as per directory.
             let mut first_err: Option<sys::Error> = None;
-            walk_subtree::<false>(&watcher.path, b"", &mut |abs, rel, is_file| {
-                if let Err(e) = self.add_one(id, fds, abs, rel, is_file) {
+            walk_subtree::<false>(&watcher.path, b"", &mut |abs, rel, kind| {
+                if let Err(e) = self.add_one(id, fds, abs, rel, kind) {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -1112,16 +1122,11 @@ impl Kqueue {
         fds: &mut Vec<i32>,
         abs_path: &ZStr,
         subpath: &[u8],
-        is_file: bool,
+        kind: WatchItemKind,
     ) -> sys::Result<()> {
         use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE};
-        // O_EVTONLY: we only need the fd for kevent registration, never for I/O.
-        // (No-op on FreeBSD where EVTONLY is 0; semantic here for kqueue-on-macOS.)
-        let file = match sys::File::open(
-            abs_path,
-            sys::O::EVTONLY | sys::O::RDONLY | sys::O::CLOEXEC,
-            0,
-        ) {
+        // Only for kevent registration, never for I/O.
+        let file = match sys::File::open(abs_path, sys::O::RDONLY | sys::O::CLOEXEC, 0) {
             Err(e) => {
                 if !subpath.is_empty() && matches!(e.get_errno(), E::ENOENT | E::ENOTDIR) {
                     return Ok(());
@@ -1167,7 +1172,7 @@ impl Kqueue {
                 _file: file,
                 subpath: ZBox::from_bytes(subpath),
                 generation,
-                is_file,
+                kind,
             },
         ));
         fds.push(fd.native() as i32);
@@ -1224,13 +1229,13 @@ impl Kqueue {
 
                 // kqueue has no filenames. For a file watch, report the basename; for a
                 // directory, report the subpath (empty for root → caller re-scans).
-                let rel: &[u8] = if entry.is_file && entry.subpath.is_empty() {
+                let rel: &[u8] = if entry.kind == WatchItemKind::File && entry.subpath.is_empty() {
                     path::basename(watcher_path)
                 } else {
                     entry.subpath.as_bytes()
                 };
 
-                watcher.emit(event_type, rel, entry.is_file);
+                watcher.emit(event_type, rel, entry.kind);
                 let _ = handle_oom(touched.get_or_put(entry.watcher));
             }
 

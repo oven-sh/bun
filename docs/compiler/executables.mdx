@@ -1359,12 +1359,12 @@ interface CompileBuildOptions {
   bytecodeOrder?: string | string[] | false | null; // Order file(s) to lay the bytecode out by (requires bytecode: true)
   jitPolicy?: number; // JIT tier-up threshold scale at startup (default: 1 = normal)
   aot?: boolean; // Compile the program to machine code ahead of time (default: false)
-  aotExplain?: AotReport | AotReport[]; // With aot: reports to add to BuildOutput.logs, such as "guards"
+  explain?: AotReport | AotReport[]; // With aot: reports to add to BuildOutput.logs, such as "guards"
   functionSource?: boolean; // With aot: embed function source code for fn.toString() (default: true)
   obfuscate?: boolean; // With aot: strip function names and source locations, and write them to <outfile>.map (default: false)
-  allowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
+  aotAllowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
   inspector?: boolean; // With aot: let a debugger attach to the executable (default: false)
-  aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "ignore-told-ranges" (default: none)
+  aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "bounds-checks" (default: none)
   aotOrder?: string | string[]; // With aot: order file(s) to lay the executable out by, most important first
   aotRecordOrder?: boolean; // With aot: build an executable that writes an order file when it runs (default: false)
   trim?: boolean | TrimOptions; // Remove the Bun and Node.js APIs your code never calls (default: false)

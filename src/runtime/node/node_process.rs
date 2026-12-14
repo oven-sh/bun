@@ -91,7 +91,7 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
                 );
                 bun_jsc::node_compile_cache::persist_now();
                 bun_core::Output::flush();
-                bun_core::reload_process(should_clear_terminal, false);
+                bun_core::reload_process(should_clear_terminal, bun_core::OnReloadFailure::Exit);
             });
         }
         vm.exit_handler.requested.set(true);
@@ -195,6 +195,7 @@ mod _impl {
     use bun_jsc::{
         EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc, SysErrorJsc, WebWorker,
     };
+    use bun_ptr::OptionCellExt as _;
 
     // ───────────────────────────── title ─────────────────────────────
 
@@ -330,13 +331,18 @@ mod _impl {
             let arg: &[u8] = arg;
 
             if arg.len() >= 1 && arg[0] == b'-' {
-                args.push(if arg.starts_with(b"--aot-graph-fd=") {
-                    BunString::static_("--debug-aot")
-                } else if arg.starts_with(b"--aot-checked=") {
-                    BunString::static_("--aot")
-                } else {
-                    BunString::clone_utf8(arg)
-                });
+                // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
+                if arg != b"--runExternalCode"
+                    || crate::cli::check_command::command_runs_external_code()
+                {
+                    args.push(if arg.starts_with(b"--aot-graph-fd=") {
+                        BunString::static_("--debug-aot")
+                    } else if arg.starts_with(b"--aot-checked=") {
+                        BunString::static_("--aot")
+                    } else {
+                        BunString::clone_utf8(arg)
+                    });
+                }
                 prev = Some(arg);
                 continue;
             }
@@ -604,10 +610,9 @@ mod _impl {
         match vm.set_process_cwd(on_disk) {
             bun_sys::Result::Ok(()) => {
                 bun_core::set_working_directory_in_executable(None);
-                if vm.test_isolation_enabled.get() {
-                    vm.test_isolation_state.saved_cwd.with_mut(|saved| {
-                        saved.get_or_insert(prev_cwd);
-                    });
+                let saved_cwd = &vm.test_isolation_state.saved_cwd;
+                if vm.test_isolation_enabled.get() && saved_cwd.is_none() {
+                    saved_cwd.set(Some(prev_cwd));
                 }
                 bun_string_jsc::create_utf8_for_js(
                     global_object,

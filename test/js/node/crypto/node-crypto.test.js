@@ -2592,6 +2592,7 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
   const encryptedPem = `{ format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: big }`;
   it.concurrent.each([
     [`crypto.createHmac("sha256", big)`, "returned"],
+    [`crypto.createHash("sha256", { customization: "\\xe9".repeat(200e6) })`, "Error: Digest method not supported"],
     [`crypto.createSecretKey(big)`, outOfMemory],
     [`crypto.hkdfSync("sha256", "", big, "", 1)`, outOfMemory],
     [`crypto.createCipheriv("rc4", big, null)`, "returned"],

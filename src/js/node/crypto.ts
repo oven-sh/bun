@@ -228,8 +228,12 @@ const maybeEmitDeprecationWarning = getDeprecationWarningEmitter(
 
 /** Type-checks the cSHAKE options, which BoringSSL lacks, and returns whether one is set. */
 function hasCShakeOptions({ functionName, customization }: HashOptions): boolean {
-  if (functionName !== undefined) getArrayBufferOrView(functionName, "options.functionName");
-  if (customization !== undefined) getArrayBufferOrView(customization, "options.customization");
+  if (functionName !== undefined && typeof functionName !== "string") {
+    getArrayBufferOrView(functionName, "options.functionName");
+  }
+  if (customization !== undefined && typeof customization !== "string") {
+    getArrayBufferOrView(customization, "options.customization");
+  }
   return functionName !== undefined || customization !== undefined;
 }
 

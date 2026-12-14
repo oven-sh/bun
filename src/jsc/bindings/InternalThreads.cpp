@@ -124,6 +124,12 @@ JSC_DEFINE_HOST_FUNCTION(jsAsyncContextOfThisThread, (JSGlobalObject * globalObj
     return JSValue::encode(globalObject->asyncContextData());
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsThreadBehindStandIn, (JSGlobalObject*, CallFrame* callFrame))
+{
+    auto* thread = dynamicDowncast<JSThread>(callFrame->argument(0));
+    return JSValue::encode(thread ? thread->threadBehind() : callFrame->argument(0));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsLockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     if (threadsEnabled())

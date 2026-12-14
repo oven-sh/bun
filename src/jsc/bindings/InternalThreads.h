@@ -20,6 +20,7 @@ JSC_DECLARE_HOST_FUNCTION(jsUnrefStreamWhenOpened);
 JSC_DECLARE_HOST_FUNCTION(jsCreateTickQueue);
 JSC_DECLARE_HOST_FUNCTION(jsAsyncContextOfMainThread);
 JSC_DECLARE_HOST_FUNCTION(jsAsyncContextOfThisThread);
+JSC_DECLARE_HOST_FUNCTION(jsThreadBehindStandIn);
 JSC_DECLARE_HOST_FUNCTION(jsLockForBuiltinModule);
 JSC_DECLARE_HOST_FUNCTION(jsUnlockForBuiltinModule);
 

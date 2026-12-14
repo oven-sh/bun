@@ -3573,8 +3573,10 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.usesThreadsPrivateName(), jsBoolean(JSC::threadsEnabled()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-    if (JSC::threadsEnabled())
+    if (JSC::threadsEnabled()) {
         staticGlobals.append(GlobalPropertyInfo(builtinNames.asyncContextOfThisThreadPrivateName(), JSFunction::create(vm, this, 0, String(), Bun::jsAsyncContextOfThisThread, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+        staticGlobals.append(GlobalPropertyInfo(builtinNames.threadBehindStandInPrivateName(), JSFunction::create(vm, this, 1, String(), Bun::jsThreadBehindStandIn, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    }
     addStaticGlobals(staticGlobals.mutableSpan());
 
     // TODO: most/all of these private properties can be made as static globals.

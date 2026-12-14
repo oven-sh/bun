@@ -243,6 +243,13 @@ export default b.declarations(
       reads: ["ExternalState"],
       implementation: b.hostCall,
     },
+    threadBehindStandIn: {
+      args: { value: b.any },
+      returns: b.any,
+      capability: "js",
+      uses: { value: [b.everything] },
+      implementation: b.hostCall,
+    },
     createCommonJSModule: createsModuleObject,
     // Its code says what it does.
     createFIFO: b.otherwiseBy(b.compiled("builtins/Fifo", "createFIFO")),
@@ -337,4 +344,5 @@ export default b.declarations(
     },
   }),
   b.extend("%PrivateGlobals%.asyncContextOfThisThread", { marks: ["NeedsThreads", "MayBeAbsent"] }),
+  b.extend("%PrivateGlobals%.threadBehindStandIn", { marks: ["NeedsThreads", "MayBeAbsent"] }),
 );

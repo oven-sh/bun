@@ -2174,9 +2174,8 @@ mod spawn_process_body {
                 // failed — fall through to the caller's `poll()` loop so
                 // `.buffer` stdio still drains instead of a blind `reapChild()`
                 // that would drop output or deadlock on a full pipe. ESRCH on the
-                // child PROC entry is impossible (our own unreaped child —
-                // `filt_procattach` finds zombies), so any errno here is a real
-                // registration failure. `begin()` has already seeded m_tracked
+                // child PROC entry: it has exited (`filt_procattach` does not
+                // find zombies). `begin()` may have seeded m_tracked
                 // with `child`; prune it so the caller's `reapChild()` doesn't
                 // leave a freed pid for `killTracked()` to SIGSTOP.
                 Bun__noOrphans_onExit(child);

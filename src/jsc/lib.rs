@@ -28,8 +28,7 @@
 #![feature(thread_local)]
 
 extern crate alloc;
-// Allow `::bun_jsc::…` paths emitted by the proc-macros to resolve when used
-// inside this crate.
+// Resolves the `bun_jsc::` paths of `generated_bindgen.rs` inside this crate.
 extern crate self as bun_jsc;
 
 use core::ffi::c_char;
@@ -37,10 +36,10 @@ use core::ffi::c_char;
 pub enum LinkedSignatures {}
 
 // ──────────────────────────────────────────────────────────────────────────
-// Proc-macro re-exports. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
+// Proc-macro re-export. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
 // (Rust forbids `proc-macro = true` crates from exporting non-macro items).
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_jsc_macros::{JsAffine, host_call};
+pub use bun_jsc_macros::host_call;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Submodules. Each `#[path]` points at the actual PascalCase / snake_case
@@ -347,7 +346,7 @@ impl<'a> ConsoleFormatter for self::console_object::Formatter<'a> {
 
 pub use self::counters::Counters;
 pub use self::js_array::JSArray;
-pub use self::js_ref::{HasJsRef, JsCellRefExt, JsRef};
+pub use self::js_ref::{HasJsRef, JsRef};
 pub use self::string_builder::StringBuilder;
 pub use self::uuid::{UUID, UUID5, UUID7};
 
@@ -1006,6 +1005,7 @@ impl<T, const MAPPED: bool> core::ops::Deref for WrapperGuard<'_, T, MAPPED> {
 
 /// `jsc.JSPromise.Strong` — a `Strong.Optional` typed to hold a `JSPromise`.
 pub use self::js_promise::Strong as JSPromiseStrong;
+pub use self::js_promise::StrongCell as JSPromiseStrongCell;
 
 /// `JSPromise.Status` — surfaced at the crate root as
 /// `PromiseStatus` for downstream callers (web_worker.rs / fetch.rs reference

@@ -500,9 +500,6 @@ fn build_with_vm(
     let bundler_framework = framework.as_bundler_view();
 
     let bundled_outputs_list: Vec<OutputFile> = {
-        // Construct the `AnyEventLoop` enum
-        // value (NOT a pointer-cast: the bundler matches on its discriminant).
-        // Lives in this block's stack frame, outliving the bundle call.
         let any_loop = bun_event_loop::AnyEventLoop::js(vm.event_loop_ptr());
 
         // Propagate via `?`. Do NOT
@@ -520,7 +517,7 @@ fn build_with_vm(
                     .map(|plugin| plugin.as_non_null()),
             },
             &options.arena,
-            Some(NonNull::from(&any_loop)),
+            &any_loop,
         )?
     };
     if bundled_outputs_list.is_empty() {

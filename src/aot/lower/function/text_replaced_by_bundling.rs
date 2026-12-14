@@ -19,6 +19,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     decisions: &Decisions<'s>,
     atoms: &Interner<'s>,
     values_first_in_text: Vec<(ExprId, u8)>,
+    may_hide_undefined: bool,
 ) -> Vec<ReplacedText> {
     let mut finder = Finder {
         hir,
@@ -30,6 +31,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
         opened: FxHashSet::default(),
         defined_at_heads: FxHashSet::default(),
         values_first_in_text,
+        may_hide_undefined,
     };
     finder.add_branches_of_statements();
     let folded = finder.find_operators_printed_as_one_operand();
@@ -58,6 +60,7 @@ struct Finder<'a, 's> {
     opened: FxHashSet<ExprId>,
     defined_at_heads: FxHashSet<ExprId>,
     values_first_in_text: Vec<(ExprId, u8)>,
+    may_hide_undefined: bool,
 }
 
 impl Finder<'_, '_> {
@@ -306,6 +309,7 @@ impl Finder<'_, '_> {
         let defined = decided.filter(|entry| match entry.1 {
             Decision::Data(_) | Decision::Constant(Constant::String(_)) => true,
             Decision::Constant(Constant::Number(number)) => number < 0.0,
+            Decision::Constant(Constant::Undefined) => self.may_hide_undefined,
             _ => false,
         });
         let values: Vec<ExprId> = self.values_first_in_text.iter().map(|it| it.0).collect();
@@ -720,6 +724,9 @@ impl Finder<'_, '_> {
 
     fn print_data(&self, data: DataValue<'_>, printed: &mut Vec<u8>) -> Option<()> {
         match data {
+            DataValue::Undefined if self.may_hide_undefined => {
+                printed.extend_from_slice(b"(void 0)");
+            }
             DataValue::Undefined => printed.extend_from_slice(b"undefined"),
             DataValue::Null => printed.extend_from_slice(b"null"),
             DataValue::Boolean(value) => printed.extend_from_slice(value.to_string().as_bytes()),

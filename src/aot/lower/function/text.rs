@@ -1,5 +1,5 @@
 use bun_core::strings;
-use bun_sema::atom::number_to_string;
+use bun_sema::atom::{known, number_to_string};
 use bun_sema::bind::Parent;
 use bun_sema::check::spans::skip_trivia_back;
 use bun_sema::erasure::{
@@ -220,6 +220,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 decisions,
                 atoms,
                 values_first_in_text,
+                self.may_hide_constant(known::undefined),
             ));
         }
         remove_parts_inside(&mut replaced, left_out);

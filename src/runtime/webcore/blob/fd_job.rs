@@ -1,7 +1,7 @@
 //! A read or write on the work pool that leaves it while its descriptor is not ready.
 
 use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
-use bun_jsc::job::{JsAffine, OwnedJob, Running, Suspended};
+use bun_jsc::job::{OwnedJob, Running, Suspended};
 use bun_jsc::{Job, JsResult, JsThread, SystemError};
 use bun_sys::{E, Fd, File, O};
 
@@ -20,7 +20,7 @@ pub(crate) enum Step {
 
 pub(crate) trait FdOp: Send + Sized + 'static {
     const INTEREST: Interest;
-    type Js: JsAffine;
+    type Js;
 
     /// Pool thread, once. Takes the first step too.
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>>;

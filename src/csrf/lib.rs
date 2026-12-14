@@ -2,6 +2,7 @@
 //! It provides protection against Cross-Site Request Forgery attacks
 //! by generating and validating tokens using HMAC signatures
 
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 use bun_boringssl_sys as boring;
 use bun_core::bytes_at;

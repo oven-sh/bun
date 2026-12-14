@@ -1,4 +1,5 @@
 //! Moves archives to and from the disk. The formats themselves are `bun_tar`'s and `bun_zip`'s.
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 // `#[optimize(size)]` is for what is large, and not where the time goes.
 

@@ -41,7 +41,7 @@ import type { Graph } from "./graph.ts";
 import { envify } from "./rust/cargo-env.ts";
 import { emitGeneratedInputsCheck, emitRustPlan, emitRustUnits, registerRustUnitRules } from "./rust/emit.ts";
 import { type PlanInput, planEnv, readPlan } from "./rust/plan.ts";
-import { buildRustGraph, linkedRlibs } from "./rust/units.ts";
+import { asanRustflag, buildRustGraph, linkedRlibs } from "./rust/units.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
 // Target / profile mapping
@@ -281,7 +281,7 @@ export interface CargoInvocation {
   env: Record<string, string>;
   /** The environment every rustc and build script runs under — what cargo's children inherit from it: toolchain forwarding (CARGO_HOME, RUSTUP_*), CC/CXX/AR for cc-rs, BUN_CODEGEN_DIR, cross-compile SDK variables. */
   unitEnv: Record<string, string>;
-  /** The target rustflags (what `CARGO_ENCODED_RUSTFLAGS` joins): appended to every target unit's rustc command. */
+  /** The target rustflags (what `CARGO_ENCODED_RUSTFLAGS` joins): appended to a target unit's rustc command (rust/units.ts `unitRustflags`). */
   rustflags: string[];
   /** `-C linker=` for target units (cargo: `CARGO_TARGET_<TRIPLE>_LINKER`). */
   linker: string;
@@ -425,7 +425,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     // Match the C/C++ side's instrumentation so cross-language stack traces
     // and shadow-memory bookkeeping agree. Nightly-only flag; the pinned
     // toolchain in `rust-toolchain.toml` is nightly.
-    rustflags.push("-Zsanitizer=address");
+    rustflags.push(asanRustflag);
     // The C/C++ side's `-fsanitize-address-use-after-return=never` (flags.ts).
     // rustc builds the ASAN pass in `runtime` mode and has no flag to change
     // that; the pass's own LLVM option overrides the mode.

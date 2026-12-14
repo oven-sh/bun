@@ -137,3 +137,49 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent.each(["from source", "compiled"])(
+  "the callbacks of a Thread that has ended use what it has restricted, %s",
+  async how => {
+    using dir = tempDir("threads-restrict-ended", {
+      "main.js": `
+      const attempt = read => { try { return read(); } catch (error) { return error.name; } };
+      const ofMain = Thread.restrict({ text: "main" });
+      const made = {};
+      const responses = await new Thread(() => {
+        made.early = Thread.restrict({ text: "early" });
+        const list = Thread.restrict(["list"]);
+        async function pull(controller) {
+          made.late = Thread.restrict(made.late ?? { text: "late" });
+          const ofChild = await new Thread(attempt, () => made.early.text).asyncJoin();
+          controller.enqueue([made.early.text, list[0], made.late.text, attempt(() => ofMain.text), ofChild].join());
+          controller.close();
+        }
+        return [0, 1].map(() => new Response(new ReadableStream({ pull }, { highWaterMark: 0 })));
+      }).asyncJoin();
+      for (const response of responses) {
+        console.log(await response.text());
+        console.log(attempt(() => made.early.text), new Thread(attempt, () => made.late.text).join());
+      }`,
+    });
+    async function run(...cmd: string[]) {
+      await using proc = Bun.spawn({
+        cmd,
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1" },
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    let cmd = [bunExe(), "--useJSThreads", "main.js"];
+    if (how === "compiled") {
+      cmd = [join(String(dir), isWindows ? "main.exe" : "main")];
+      expect(await run(bunExe(), "compile", "main.js", "--outfile", cmd[0])).toMatchObject({ exitCode: 0 });
+    }
+    const refused = "ConcurrentAccessError";
+    const lines = `early,list,late,${refused},${refused}\n${refused} ${refused}\n`;
+    expect(await run(...cmd)).toEqual({ stdout: lines + lines, stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

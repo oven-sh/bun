@@ -119,10 +119,10 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
                 if (!isFull()) resume();
               });
             }
-            if (require("internal/threads").refusesThisThread(stream)) {
-              if (!stream.closed) await require("internal/threads").returnToThreadOf(signalOpt);
-              else if (stream.readableEnded && !stream.errored) break;
-            }
+            if (require("internal/threads").cannotIterate(stream))
+              await require("internal/threads").returnToThreadOf(signalOpt);
+            else if (require("internal/threads").refusesThisThread(stream) && stream.readableEnded && !stream.errored)
+              break;
           } else if (!done && (queue.length >= highWaterMark || cnt >= concurrency)) {
             await new Promise(resolve => {
               resume = resolve;
@@ -282,7 +282,11 @@ async function reduce(
         initialValue = value;
         hasInitialValue = true;
       } else {
-        initialValue = await reducer(initialValue, value, { signal });
+        initialValue = await (USES_THREADS
+          ? require("internal/threads").here(reducer(initialValue, value, { signal }), () =>
+              require("internal/threads").cannotIterate(this),
+            )
+          : reducer(initialValue, value, { signal }));
       }
     }
     if (!gotAnyItemFromStream && !hasInitialValue) {

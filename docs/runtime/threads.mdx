@@ -117,6 +117,8 @@ For types, add this line to one file of your project:
 
 Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
 
+An SQL query only starts when its own thread awaits it. To return one, make `fn` async: ``new Thread(async () => sql`SELECT 1`)``. Otherwise the query never runs, and `asyncJoin()` rejects with a `ConcurrentAccessError`. A `Bun.$` command that `fn` returns starts when you call `asyncJoin()`. If you `await` it yourself, you [continue on another thread](#promises). Call methods such as `text()` inside `fn`.
+
 `new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
 ### Errors
@@ -348,6 +350,21 @@ In a program with threads, `for await` behaves like `await iterator.next()`. If 
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
+After `await events.once()`, you continue on the thread that emits the event. All threads share `process.stdout`, so `await once(process.stdout, "drain")` can continue on another thread, where your own streams and sockets throw a `ConcurrentAccessError`.
+
+A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or `onStart()`. If that promise never settles, the thread and the process never end. If the thread that would settle it calls `join()`, the build rejects with the same `Deadlock` error as an `import()` once every thread is blocked.
+
+When Bun waits for one of your promises and then needs an object that is kept to one thread, it returns to that thread, and waits while that thread is blocked. That covers `Readable.from()`, `pipeline()`, `map()`, `reduce()`, `cancel()` of a `ReadableStream`, `fs.promises.writeFile()`, the setup of bundler plugins and `vm.Module.link()`, among others. What your code has made on the other thread, such as a `ZipEntry`, stays kept to that one. If the first thread has ended, another one takes its place. These don't return:
+
+- Your own `for await` loop, and the iterator of a `Readable` whose chunks are promises.
+- A `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`. A generator in it can't go on reading its source on the other thread.
+- `WebAssembly.compileStreaming()` and `instantiateStreaming()` of a promise. The instance belongs to the thread that settles it, and a streamed `Response` of any other thread is refused.
+- The `onLoad()` and `module()` of `Bun.plugin()`, if the load began before the program's first `Thread`. The module then runs on the thread that settles the promise.
+- `captureRejections` of an HTTP/2 session, or of a server that has never called `listen()`.
+- `util.callbackify()`, the hooks and subtests of `node:test`, and the `onResolve()`, `onLoad()` and `onEnd()` of a bundler plugin. Your next callback runs on the other thread, and after `onEnd()` so does the code that awaits `Bun.build()`.
+- `performance.timerify()`, whose entry doesn't reach your observer, and `node:timers/promises` with a promise as its value, which leaves its abort listener behind.
+- `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()` can then hang or throw. What `share()` and `broadcast()` return is kept to its thread, where it also reads its source, so code that has moved gets a `ConcurrentAccessError`, and then so do the other consumers. `shareSync()` has no such check: use it on one thread at a time.
+
 ## Modules
 
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
@@ -567,7 +584,7 @@ Any thread can call `controller.abort()`, and all threads see `signal.aborted` a
 
 Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`.
 
-A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too. But if code in such a context awaits a promise that another thread settles, it continues on that thread, outside of any evaluation and its `timeout`.
+A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. The promises of `read()`, `write()`, `close()`, `abort()` and `cancel()` settle there too, so they wait while that thread is blocked. If it has ended, they settle on the thread that takes its place. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too. But if code in such a context awaits a promise that another thread settles, it continues on that thread, outside of any evaluation and its `timeout`.
 
 Open one SQLite connection for each thread. Another thread that uses the connection or its statements gets a `ConcurrentAccessError`. Bun closes the connection when its thread ends.
 
@@ -604,7 +621,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 - `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`. `on()` and `off()` can run code of yours if the emitter is a `Proxy`, if it or a listener has an accessor for a property that they use, or if the event's name is an object. That code must not wait for another thread, for example with `lock.hold()`: if the other thread adds or removes a listener of any emitter before it goes on, both wait forever. The same goes for a `Proxy` of a `FileHandle`, and for a `diagnostics_channel` channel with such an accessor.
 - `process.stdout` and `process.stderr`. No other thread's output lands inside a write. When a pipe is full, writes are queued in order, and `console.log()` waits for that queue. If another thread emits their `'error'` event, a `Duplex.from()` that wraps them throws a `ConcurrentAccessError` on that thread and isn't destroyed, `finished()` from `node:stream/promises` with `cleanup: true` can throw there and never settle, and `finished()` with a `signal` leaves its abort listener behind.
 - `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread.
-- `FileHandle`. Its streams are closed by their own threads, so `close()` waits while one of those is blocked.
+- `FileHandle`. Its streams are closed by their own threads, so `close()` waits while one of those is blocked. If another thread has an operation pending or a stream open, `close()` settles on the thread that ends the last one, and you [continue there](#promises). To stay on yours, use `await new Thread(() => handle.close()).asyncJoin()`.
 - The channels of `node:diagnostics_channel`.
 
 **One for each thread.** The queue of `process.nextTick()`, the connections of an `http.Agent` (so `maxSockets` counts for each thread), the connections of `Bun.sql`, the watchers of `fs.watchFile()` and the active domain.
@@ -617,8 +634,6 @@ createServer(async (req, res) => {
   res.end(await new Thread(render, body).asyncJoin());
 });
 ```
-
-`Readable.from()`, `pipeline()`, and `map()`, `filter()` and `flatMap()` of a stream return to the stream's thread when another thread settles a promise that they wait for. They wait while that thread is blocked. `reduce()`, an async function given to `Duplex.from()` and your own `for await` loop don't return. Nor does a `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`, so a generator in it can't go on reading its source there.
 
 Don't count on the `ConcurrentAccessError` to protect such an object from another thread:
 

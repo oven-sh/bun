@@ -45,6 +45,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
+    safe fn Bun__JSThreads__stayFor(global: &JSGlobalObject, promise: JSValue) -> JSValue;
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
@@ -298,6 +299,15 @@ impl VirtualMachine {
         if super::enabled() && promise.status() == crate::js_promise::Status::Pending {
             Bun__JSThreads__wakeWhenSettled(self.global(), promise.to_js());
         }
+    }
+
+    /// On a Thread, a promise that follows `promise` and keeps the Thread alive, as an `import()` does.
+    pub fn keep_js_thread_for(&self, promise: JSValue) -> JsResult<JSValue> {
+        if !self.is_js_thread() || promise.as_promise().is_none() {
+            return Ok(promise);
+        }
+        let global = self.global();
+        crate::call_check_slow(global, || Bun__JSThreads__stayFor(global, promise))
     }
 
     /// 0 if it has anything else to wait for. Otherwise it must not sleep in the poll, which may be for good.
@@ -835,7 +845,7 @@ fn run_event_loop(vm: &VirtualMachine) {
 fn wait_for_imports(vm: &VirtualMachine, count: u32) {
     let find_deadlock = || Bun__JSThreads__findDeadlockOfImports(vm.jsc_vm(), count);
     match crate::call_check_slow(vm.global(), find_deadlock) {
-        Ok(true) if !vm.has_work_left_besides(count) => {
+        Ok(true) if !seats::has_news() && !vm.has_work_left_besides(count) => {
             Bun__JSThreads__giveUpLatestImport(vm.jsc_vm());
         }
         Ok(_) => {}

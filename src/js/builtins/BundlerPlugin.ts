@@ -401,11 +401,11 @@ export function runSetupFunction(
     if ($peekPromiseStatus(setupResult) === 1) {
       setupResult = $peekPromiseSettledValue(setupResult);
     } else {
-      return setupResult.$then(() => {
+      return (USES_THREADS ? require("internal/threads").here(setupResult.$then(() => {})) : setupResult).$then(() => {
         let selfPromises;
         if (is_last && (selfPromises = self.promises) !== undefined && selfPromises.length > 0) {
           const awaitAll = Promise.all(selfPromises);
-          return awaitAll.$then(processSetupResult);
+          return (USES_THREADS ? require("internal/threads").here(awaitAll) : awaitAll).$then(processSetupResult);
         }
         return processSetupResult();
       });
@@ -415,7 +415,7 @@ export function runSetupFunction(
   let pendingPromises;
   if (is_last && (pendingPromises = this.promises) !== undefined && pendingPromises.length > 0) {
     const awaitAll = Promise.all(pendingPromises);
-    return awaitAll.$then(processSetupResult);
+    return (USES_THREADS ? require("internal/threads").here(awaitAll) : awaitAll).$then(processSetupResult);
   }
 
   return processSetupResult();

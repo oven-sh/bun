@@ -39,6 +39,8 @@ const {
 const { addAbortListener } = require("internal/abort_listener");
 const shared = require("internal/shared");
 const { resistStopPropagation } = shared;
+const isEventOfOwnStream = USES_THREADS ? require("internal/threads").isEventOfOwnStream : (undefined as never);
+const onThisThread = USES_THREADS ? require("internal/threads").onThisThread : (undefined as never);
 const addUnderLock = USES_THREADS ? require("internal/shared_events").add : (undefined as never);
 const removeUnderLock = USES_THREADS ? require("internal/shared_events").remove : (undefined as never);
 
@@ -344,6 +346,13 @@ function applyHandlers(handlers: $Node.Listener | $Node.Listener[], emitter: $No
 }
 
 function addCatch(emitter: $Node.EventEmitter, promise: Promise<unknown>, type: $Node.EventName, args: unknown[]) {
+  if (USES_THREADS && isEventOfOwnStream(emitter, args[0])) {
+    promise.then(
+      undefined,
+      onThisThread(err => process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args)),
+    );
+    return;
+  }
   promise.then(undefined, function (err) {
     // The callback is called with nextTick to avoid a follow-up rejection from this promise.
     process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);

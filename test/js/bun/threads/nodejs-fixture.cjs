@@ -1263,7 +1263,8 @@ const cases = {
       for (const closesOnMain of [true, false]) {
         const handle = await fs.promises.open("lines.txt", "r+");
         await (closesOnMain ? new Thread(use, handle).asyncJoin() : use(handle));
-        await (closesOnMain ? handle.close() : new Thread(() => handle.close()).asyncJoin());
+        const closing = closesOnMain && handle.close();
+        await new Thread(() => closing || handle.close()).asyncJoin();
         assert.strictEqual(handle.fd, -1);
         await handle.close();
       }
@@ -1273,6 +1274,25 @@ const cases = {
     new Thread(() => handle.close()).join();
     assert.strictEqual(handle.fd, -1);
     await reader.closed;
+  },
+
+  async "close() of a FileHandle settles while its caller is blocked"() {
+    const handle = await require("node:fs/promises").open("pending.txt", "w+");
+    const state = { step: 0 };
+    const reader = new Thread(() => {
+      const read = handle.read(Buffer.alloc(1), 0, 1, 0);
+      Atomics.store(state, "step", 1);
+      Atomics.notify(state, "step");
+      Atomics.wait(state, "step", 1);
+      return read;
+    });
+    Atomics.wait(state, "step", 0);
+    handle.close().then(() => (state.step = 3));
+    await new Promise(setImmediate);
+    Atomics.store(state, "step", 2);
+    Atomics.notify(state, "step");
+    reader.join();
+    assert.deepStrictEqual([state.step, handle.fd], [3, -1]);
   },
 
   async "node:diagnostics_channel"() {
@@ -1321,6 +1341,27 @@ const cases = {
     });
     assert.notStrictEqual(id, 0);
     assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 1 }]);
+  },
+
+  async "a Thread returns a shell command that has not started"() {
+    const fs = require("node:fs");
+    await race(async id => {
+      let command;
+      const thread = new Thread(() => (command = Bun.$`echo once >> ${"out" + id}`));
+      const [first, second] = await Promise.all([thread.asyncJoin(), thread.asyncJoin()]);
+      assert.deepStrictEqual([first.exitCode, second === first, thread.join() === command], [0, true, true]);
+      assert.strictEqual(fs.readFileSync("out" + id, "utf8"), "once\n");
+      await assert.rejects(new Thread(() => Bun.$`exit 3`).asyncJoin(), { exitCode: 3 });
+    });
+    // `then()` reads this before it adds its handlers.
+    const failing = new Thread(() => Bun.$`exit 3`).join();
+    Object.defineProperty(failing, "constructor", { get: () => (Bun.sleepSync(100), Promise) });
+    const handled = failing.catch(error => error.exitCode);
+    assert.strictEqual(await new Thread(() => handled).asyncJoin(), 3);
+    const ofMain = Bun.$`exit 0`;
+    await assert.rejects(new Thread(async () => ofMain).join(), /ParsedShellScript/);
+    // A query is not sent to its thread, which has closed its connections.
+    assert.deepStrictEqual([...(await new Thread(async () => Bun.sql`SELECT 1 AS one`).asyncJoin())], [{ one: 1 }]);
   },
 
   async "an SQL client refuses other threads, and each has its own Bun.sql"() {

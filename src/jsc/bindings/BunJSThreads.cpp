@@ -502,6 +502,11 @@ extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, En
     uncheckedDowncast<JSPromise>(JSValue::decode(promise))->performPromiseThenWithContext(vm, globalObject, wake, wake, jsUndefined(), jsNull());
 }
 
+extern "C" EncodedJSValue Bun__JSThreads__stayFor(JSGlobalObject* globalObject, EncodedJSValue promise)
+{
+    return JSValue::encode(settleOnCurrentThread(globalObject, uncheckedDowncast<JSPromise>(JSValue::decode(promise))));
+}
+
 extern "C" void Bun__JSThreads__abandonLocks()
 {
     ThreadLocks::suspend();

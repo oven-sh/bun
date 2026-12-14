@@ -2006,6 +2006,7 @@ pub(crate) mod js_bundler {
             return start_build(global, config, target, plugins, returned);
         };
 
+        let setup = global.bun_vm().keep_js_thread_for(setup)?;
         let (parked, promise) = returned.unwrap_or_else(|| {
             let promise = jsc::JSPromise::create(global).to_js();
             (ParkedBuild::new(context), promise)

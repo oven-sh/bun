@@ -94,6 +94,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     });
 
     this[_adapter] = adapter;
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
 
     if (typeof strings === "string" && !(flags & SQLQueryFlags.unsafe)) {
       // identifier (cannot be executed in safe mode); the adapter that runs the statement quotes it

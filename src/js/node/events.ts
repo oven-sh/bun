@@ -195,6 +195,15 @@ function applyHandlers(handlers, emitter, args) {
 }
 
 function addCatch(emitter, promise, type, args) {
+  if (USES_THREADS && require("internal/threads").isEventOfOwnStream(emitter, args[0])) {
+    promise.then(
+      undefined,
+      require("internal/threads").onThisThread(err =>
+        process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args),
+      ),
+    );
+    return;
+  }
   promise.then(undefined, function (err) {
     // The callback is called with nextTick to avoid a follow-up rejection from this promise.
     process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);

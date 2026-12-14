@@ -57,6 +57,18 @@ JSC_DEFINE_HOST_FUNCTION(jsMarkAsOfThisThread, (JSGlobalObject * globalObject, C
     return encodedJSUndefined();
 }
 
+extern "C" JSThread* Bun__JSThreads__threadOfOwner(void* bunVM, uint64_t id);
+
+JSC_DEFINE_HOST_FUNCTION(jsIsOfEndedThread, (JSGlobalObject*, CallFrame* callFrame))
+{
+    JSObject* object = callFrame->argument(0).getObject();
+    if (!threadsEnabled() || !object)
+        return JSValue::encode(jsBoolean(false));
+    auto owner = Bindgen::ownerOf(object);
+    JSThread* thread = Bun__JSThreads__threadOfOwner(WebCore::clientData(owner.vm)->bunVM, owner.id);
+    return JSValue::encode(jsBoolean(owner.id && (!thread || thread->id() != owner.id)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();

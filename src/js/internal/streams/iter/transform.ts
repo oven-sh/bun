@@ -444,7 +444,9 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
         let nextResult = iter.next();
 
         while (true) {
-          const { value: chunks, done } = await nextResult;
+          const { value: chunks, done } = await (USES_THREADS
+            ? require("internal/threads").here(nextResult)
+            : nextResult);
           if (done) break;
 
           signal?.throwIfAborted();

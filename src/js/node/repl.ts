@@ -801,7 +801,7 @@ function loadImpl(): Loaded {
 
             (async () => {
               try {
-                const result = ((await promise) as { value?: unknown } | null | undefined)?.value;
+                const result = ((await (USES_THREADS ? require("internal/threads").here(promise) : promise)) as { value?: unknown } | null | undefined)?.value;
                 finishExecution(null, result);
               } catch (err) {
                 // If there's an active domain with error listeners, let it handle the error

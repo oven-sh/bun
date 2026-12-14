@@ -339,7 +339,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         locksBuiltinsWithoutImage = locksBuiltins;
         if (locksBuiltins)
             JSC::AOT::lockBuiltinsWithoutImage();
+#if OS(DARWIN) || defined(BUN_SYSTEM_ICU)
         Bun__ensureICUDefaultLocale();
+#endif
         JSC::Config::enableRestrictedOptions();
         // JSC options come from BUN_JSC_* (applied in the callback below), not JSC_*.
         JSC::Config::disableEnvironmentOptions();

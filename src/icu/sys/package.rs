@@ -28,12 +28,12 @@ unsafe fn bytes_at<const N: usize>(data: *const u8) -> [u8; N] {
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
-/// Returns the item with its header. Returns `None` if it is missing, or if allocation fails.
-pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
+/// Returns the address of an item, and the distance to the next one or -1.
+fn locate(name: &[u8]) -> Option<(*const u8, i32)> {
     let package = &raw const icudt79_dat;
     // SAFETY: the symbol has the layout above. The names are sorted, so each is at least as long as the prefix that the
     // search skips.
-    let (item, mut length) = unsafe {
+    unsafe {
         let toc = package.add(u16::from_ne_bytes(bytes_at(package)).into());
         let word = |index: usize| u32::from_ne_bytes(bytes_at(toc.add(4 * index)));
         let count = word(0) as usize;
@@ -47,8 +47,20 @@ pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
         } else {
             -1
         };
-        (toc.add(start as usize), length)
-    };
+        Some((toc.add(start as usize), length))
+    }
+}
+
+/// Returns whether `--trim` removed the item. Returns `None` if it is missing.
+pub(crate) fn is_removed(name: &[u8]) -> Option<bool> {
+    let (item, _) = locate(name)?;
+    // SAFETY: an item has at least the 16 bytes that `--trim` leaves of it.
+    Some(unsafe { bytes_at::<13>(item) } == *b"BUNICUREMOVED")
+}
+
+/// Returns the item with its header. Returns `None` if it is missing, or if allocation fails.
+pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
+    let (item, mut length) = locate(name)?;
     // SAFETY: `item` is an item of the package. What replaces it has `length` bytes for good.
     unsafe {
         let result = bun_icu_maybe_decompress(item.cast(), &mut length, name.as_ptr(), name.len())

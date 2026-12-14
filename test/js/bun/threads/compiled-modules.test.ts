@@ -1115,8 +1115,7 @@ test.concurrent(
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 1 pass\n 0 fail\n");
-    expect(exitCode).toBe(0);
+    expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(1));
   },
   120_000,
 );

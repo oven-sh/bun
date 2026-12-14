@@ -20,6 +20,7 @@ const cases = [
   "the listener of a Thread that has ended can call its WebAssembly",
   "Threads instantiate WebAssembly asynchronously",
   "a body is read while later Threads serve or compute",
+  "SQLite tells each thread its own changes and rowid",
   "a transaction goes on on its own Thread",
   "the listeners of a Thread's signal run where they were added",
   "the listeners of Threads that have ended can use their objects",
@@ -36,6 +37,7 @@ const cases = [
 ];
 
 const envOfCase: Record<string, object> = {
+  "SQLite tells each thread its own changes and rowid": { BUN_JSC_jsThreadsPreemptAtPolls: "37" },
   "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
   "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
 };

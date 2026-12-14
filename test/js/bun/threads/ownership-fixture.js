@@ -262,6 +262,35 @@ const cases = {
     }
   },
 
+  async "SQLite tells each thread its own changes and rowid"() {
+    const meet = barrier(3);
+    // Each write of a thread changes `count` rows, and the last of them has that id.
+    async function write(count) {
+      const create = "create table t (id integer primary key)";
+      const text = last => `replace into t values ${["(1),", "(2),"].slice(0, count - 1).join("")} (${last})`;
+      using db = new Database(":memory:", { safeIntegers: count === 3 });
+      await using sql = new SQL("sqlite://:memory:");
+      db.run(create);
+      await sql.unsafe(create);
+      const [bound, plain] = [db.prepare(text("?")), db.prepare(text(count))];
+      const rowid = count === 3 ? 3n : count;
+      const isWrong = result => result.changes !== count || result.lastInsertRowid !== rowid;
+      const wrong = { bound: 0, plain: 0, database: 0, sql: 0 };
+      meet();
+      for (let i = 0; i < 2000; i++) {
+        wrong.bound += isWrong(bound.run(count));
+        wrong.plain += isWrong(plain.run());
+        wrong.database += isWrong(db.run(text(count)));
+        if (i % 4) continue;
+        const result = await sql.unsafe(text(count));
+        wrong.sql += result.count !== count || result.lastInsertRowid !== count;
+      }
+      return wrong;
+    }
+    const results = await Promise.all([onThread(() => write(1)), onThread(() => write(2)), write(3)]);
+    assert.deepStrictEqual(results, Array(3).fill({ bound: 0, plain: 0, database: 0, sql: 0 }));
+  },
+
   "a transaction goes on on its own Thread": () =>
     besideAnyThreads(() =>
       withPromisesOfMainThread(async (later, expectOwner) => {

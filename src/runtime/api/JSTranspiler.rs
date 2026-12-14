@@ -10,7 +10,6 @@ use crate::Error;
 use crate::generated_bindgen::transpiler::{
     TranspilerExternal, TranspilerMinify, TranspilerOptions, TranspilerSourcemap,
 };
-use crate::node::types::Buffer;
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
 use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
@@ -121,12 +120,10 @@ fn code_from_js(
     let StringOrBuffer::Buffer(buffer) = &parsed else {
         return Ok(parsed);
     };
-    if !buffer.buffer.can_change_under_borrow()
-        && buffer.buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN
-    {
+    if !buffer.can_change_under_borrow() && buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN {
         return Ok(parsed);
     }
-    match buffer.buffer.try_copy_bytes() {
+    match buffer.try_copy_bytes() {
         Some(copy) => Ok(StringOrBuffer::owned(copy)),
         None => Err(global.throw_out_of_memory()),
     }
@@ -301,8 +298,8 @@ impl Config {
                 if macros.is_undefined_or_null() {
                     break 'macros;
                 }
-                if macros.is_boolean() {
-                    self.no_macros = !macros.as_boolean();
+                if let Some(enabled) = macros.get_boolean() {
+                    self.no_macros = !enabled;
                     break 'macros;
                 }
                 let kind = macros.js_type();
@@ -810,18 +807,16 @@ fn export_replacement_value(
     global: &JSGlobalObject,
     arena: &Arena,
 ) -> JsResult<Option<bun_ast::Expr>> {
-    if value.is_boolean() {
+    if let Some(boolean) = value.get_boolean() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean {
-                value: value.to_boolean(),
-            }),
+            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean { value: boolean }),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
 
-    if value.is_number() {
+    if let Some(number) = value.get_number() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(value.as_number())),
+            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(number)),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
@@ -1115,7 +1110,7 @@ impl JSTranspiler {
         jsc::mark_binding();
         let code = match code_arg {
             StringOrJsBytes::Bytes(buffer) => {
-                let bytes = Buffer::from_array_buffer(global, buffer.to_js())
+                let bytes = jsc::ArrayBuffer::from_typed_array(global, buffer.to_js())
                     .slice()
                     .to_vec();
                 global.vm().report_extra_memory(bytes.len());

@@ -111,13 +111,7 @@ impl PostgresSQLQuery {
         };
 
         let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm
-            .sql_state()
-            .postgresql_context
-            .get()
-            .on_query_reject_fn
-            .get()
-        else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_reject_fn.get() else {
             return;
         };
         let event_loop = vm.event_loop();
@@ -179,13 +173,7 @@ impl PostgresSQLQuery {
         };
 
         let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm
-            .sql_state()
-            .postgresql_context
-            .get()
-            .on_query_resolve_fn
-            .get()
-        else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_resolve_fn.get() else {
             return Ok(());
         };
         let event_loop = vm.event_loop();

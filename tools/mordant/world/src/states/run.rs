@@ -11,6 +11,8 @@ use crate::{FastMap, FastSet};
 
 /// How many states a block is entered in before some are joined.
 const MAX_STATES: usize = 8;
+/// How many states are compared pair by pair. The others wait until these are fewer.
+const MAX_COMPARED: usize = 4 * MAX_STATES;
 /// How often the head of a loop is entered before its states become one.
 const MAX_ROUNDS: u32 = 3;
 /// How often a block is entered before the body counts as too tangled to follow.
@@ -381,6 +383,14 @@ impl Run<'_> {
     }
 
     fn reduce(&mut self, states: &mut Vec<State>, limit: usize) {
+        let mut waiting = std::mem::take(states).into_iter();
+        while waiting.len() > 0 {
+            states.extend(waiting.by_ref().take(MAX_COMPARED - states.len()));
+            self.reduce_pairwise(states, limit);
+        }
+    }
+
+    fn reduce_pairwise(&mut self, states: &mut Vec<State>, limit: usize) {
         loop {
             let (all, is_bool) = (
                 |key| self.all(key),

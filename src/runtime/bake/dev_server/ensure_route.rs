@@ -1,6 +1,7 @@
 //! Making sure a route is bundled before it is served, and queueing requests while it builds.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 
 pub(super) struct RequestEnsureRouteBundledCtx<'a> {
     pub(super) req: &'a Request,
@@ -190,7 +191,7 @@ pub(super) fn ensure_route_is_bundled(
                     route_bundle::State::Bundling;
 
                 dev.start_async_bundle(entry_points, false, Instant::now())
-                    .expect("oom");
+                    .unwrap_or_oom();
                 return Ok(());
             }
             route_bundle::State::DeferredToNextBundle => {
@@ -464,13 +465,13 @@ impl DevServer {
         if let Some(route_index) = matched {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-                    .expect("oom"),
+                    .unwrap_or_oom(),
             );
         }
         if let Some(html) = self.html_router.get(pattern) {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html))
-                    .expect("oom"),
+                    .unwrap_or_oom(),
             );
         }
         None

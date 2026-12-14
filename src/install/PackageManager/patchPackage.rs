@@ -1,7 +1,6 @@
-use std::io::Write as _;
-
 use bun_collections::DynamicBitSet;
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_core::{ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
@@ -18,6 +17,7 @@ use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry 
 use crate::isolated_install::{FileCopier, build_whole_store};
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{self as lockfile, Lockfile, reachable, tree};
+use crate::migration::ManifestSource;
 use crate::package_install::{StagingPath, rename_staging_into_place};
 use crate::package_installer::alias_is_safe_install_target;
 use crate::package_manager_real::PackageManager;
@@ -42,8 +42,10 @@ fn print_resolution_label<'a>(
     string_buf: &[u8],
 ) -> &'a [u8] {
     label.clear();
-    write!(label, "{}", resolution.fmt(string_buf, PathSep::Posix))
-        .expect("formatting into a Vec is infallible");
+    label.push_fmt(format_args!(
+        "{}",
+        resolution.fmt(string_buf, PathSep::Posix)
+    ));
     label
 }
 
@@ -51,13 +53,11 @@ fn print_resolution_label<'a>(
 fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let mut key = Vec::new();
-    write!(
-        key,
+    key.push_fmt(format_args!(
         "{}@{}",
         bstr::BStr::new(pkg.name.slice(string_buf)),
         pkg.resolution.fmt(string_buf, PathSep::Posix)
-    )
-    .expect("formatting into a Vec is infallible");
+    ));
     key
 }
 
@@ -214,11 +214,8 @@ struct Target {
     not_in_workspace_root: bool,
 }
 
-fn resolve_target(
-    manager: &mut PackageManager,
-    lockfile: &Lockfile,
-    command: &'static str,
-) -> Target {
+fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target {
+    let lockfile = &*manager.lockfile;
     let argument: &'static [u8] = manager.options.positionals[1];
     let workspace_name_hash = manager.workspace_name_hash;
     let workspace_package_id = manager.root_package_id.get(lockfile, workspace_name_hash);
@@ -447,10 +444,10 @@ pub fn do_patch_commit(
     manager: &mut PackageManager,
     log_level: LogLevel,
 ) -> Result<Option<PatchCommitResult>, crate::Error> {
-    let mut lockfile: Box<Lockfile> = Box::default();
-    let log = manager.log;
-    let load_result = lockfile.load_from_cwd::<true>(Some(manager), log);
-    let linker = load_result.node_linker(&lockfile, manager.options.node_linker);
+    let cwd = FileSystem::get().top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    let load_result = manager.load_lockfile_from_dir(Fd::cwd(), cwd, manager.log, migrate);
+    let linker = load_result.node_linker(&manager.lockfile, manager.options.node_linker);
     match load_result {
         lockfile::LoadResult::NotFound => {
             Output::err_generic(
@@ -488,11 +485,9 @@ pub fn do_patch_commit(
         lockfile::LoadResult::Ok(_) => {}
     }
 
-    let target = resolve_target(manager, &lockfile, "bun patch --commit");
+    let target = resolve_target(manager, "bun patch --commit");
     let pkg = target.pkg;
 
-    // `compute_cache_dir_and_subpath` resolves `pkg.resolution`'s strings against `manager.lockfile`.
-    manager.lockfile = lockfile;
     download_if_not_cached(manager, &pkg);
     let name = manager.lockfile.str(&pkg.name).to_vec();
     let patch_key = patch_key_of(&manager.lockfile, &pkg);
@@ -788,8 +783,7 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
             if stderr.len() > 256 {
                 let more = stderr.len() - 256;
                 stderr.truncate(256);
-                write!(stderr, "... ({} more bytes)", more)
-                    .expect("formatting into a Vec is infallible");
+                stderr.push_fmt(format_args!("... ({} more bytes)", more));
             }
             bun_core::pretty_error!(
                 "<r><red>error<r>: failed to create the diff: {}<r>\n",
@@ -955,10 +949,7 @@ fn escape_patch_filename(name: &[u8]) -> Vec<u8> {
 /// 3. Overwrite the input package with the one from the cache (cuz it could be hardlinked)
 /// 4. Print to user
 pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
-    // Moved out so that `resolve_target` can borrow it next to `&mut PackageManager`.
-    let lockfile: Box<Lockfile> = core::mem::take(&mut manager.lockfile);
-    let target = resolve_target(manager, &lockfile, "bun patch");
-    manager.lockfile = lockfile;
+    let target = resolve_target(manager, "bun patch");
 
     let pkg = target.pkg;
     let pkg_name = manager.lockfile.str(&pkg.name).to_vec();

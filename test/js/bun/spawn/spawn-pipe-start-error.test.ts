@@ -250,10 +250,12 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
 // pidfd once its exit is reaped, a wrapper that becomes collectable only then)
 // get a bounded window; whatever is still there when it lapses is reported.
 const FIXTURE = /* js */ `
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { heapStats } from "bun:jsc";
 const kind = process.argv[2];
-const openFds = () => readdirSync("/proc/self/fd").length;
+// Not what another thread has open for a moment: libc asks /sys how many processors there are.
+const lasts = fd => { try { return !readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
+const openFds = () => readdirSync("/proc/self/fd").filter(lasts).length;
 // Running or zombie. The kernel lists them per spawning thread, which is this one, unless it was built without
 // CONFIG_PROC_CHILDREN. Then every process is asked for its parent, the field after its parenthesized name and state.
 const children = () => {

@@ -1022,7 +1022,7 @@ pub(crate) fn bss_lazy_bytes(size: usize, align: usize) -> NonNull<u8> {
         // bodies skip writing zero-valued fields.
         mimalloc::patient::mi_zalloc_aligned(size, align).cast::<u8>()
     };
-    NonNull::new(ptr).expect("OOM")
+    NonNull::new(ptr).unwrap_or_else(|| out_of_memory())
 }
 
 /// Size of the shared demand-zero arena backing every `bss_*!` singleton on

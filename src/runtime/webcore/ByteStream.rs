@@ -2,6 +2,7 @@ use core::cell::Cell;
 
 use bun_alloc::AllocError;
 use bun_collections::VecExt;
+use bun_core::LosslessFrom;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
 use bun_jsc::{self as jsc, JSValue, JsCell, JsCellRefExt as _};
@@ -27,7 +28,7 @@ pub struct ByteStream {
     /// The producer's error, stored by [`Self::append`] until a reader takes it.
     pending_error: Cell<Option<streams::StreamError>>,
     pub(crate) done: Cell<bool>,
-    pub(crate) pending_value: JsCell<StrongOptional>, // jsc.Strong.Optional
+    pub(crate) pending_value: StrongOptional,
     pub(crate) high_water_mark: blob::SizeType,
     /// Native sink this stream is piped into; `on_data` dispatches and honors `Writable`.
     pub(crate) sink: Cell<SinkHandle>,
@@ -51,7 +52,7 @@ impl Default for ByteStream {
             pending: streams::Pending::default(),
             pending_error: Cell::new(None),
             done: Cell::new(false),
-            pending_value: JsCell::new(StrongOptional::empty()),
+            pending_value: StrongOptional::empty(),
             high_water_mark: 0,
             sink: Cell::new(SinkHandle::None),
             sink_paused: Cell::new(false),
@@ -310,8 +311,7 @@ impl readable_stream::SourceContext for ByteStream {
         // #define LIBUS_RECV_BUFFER_LENGTH 524288
         // For HTTPS, the size is probably quite a bit lower like 64 KB due to TLS transmission.
         // We add 1 extra page size so that if there's a little bit of excess buffered data, we avoid extra allocations.
-        let page_size: blob::SizeType =
-            blob::SizeType::try_from(bun_sys::page_size()).expect("int cast");
+        let page_size = blob::SizeType::lossless_from(bun_sys::page_size());
         streams::Start::ChunkSize((512 * 1024 + page_size).min(self.high_water_mark.max(page_size)))
     }
 
@@ -438,13 +438,7 @@ impl ByteStream {
     }
 
     fn value(&self) -> JSValue {
-        self.pending_value.with_mut(|pv| {
-            let Some(result) = pv.get() else {
-                return JSValue::ZERO;
-            };
-            pv.clear_without_deallocation();
-            result
-        })
+        self.pending_value.swap()
     }
 
     /// Drop the native sink and end the stream locked to it: errored with the producer's `err`, else closed.
@@ -540,8 +534,7 @@ impl ByteStream {
         }
         self.has_received_last_chunk.set(true);
         self.on_cancel();
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     #[inline]
@@ -714,7 +707,6 @@ impl ByteStream {
             let mut pending_view = self
                 .pending_value
                 .get()
-                .get()
                 .and_then(|view| view.as_array_buffer(global))
                 .unwrap_or_default();
             let pending_buf = pending_view.slice_mut();
@@ -842,7 +834,7 @@ impl ByteStream {
     fn set_value(self: &Source, view: JSValue) {
         bun_jsc::mark_binding!();
         let global = &*self.global_this();
-        self.pending_value.with_mut(|pv| pv.set(global, view));
+        self.pending_value.set(global, view);
     }
 
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
@@ -864,7 +856,7 @@ impl ByteStream {
         let view = self.value();
         self.buffered.clear();
         self.done.set(true);
-        self.pending_value.set(Default::default());
+        self.pending_value.clear();
         // A native sink wired to this stream must fail, not later see an EOF and commit what it
         // has (an S3 upload would complete with a truncated object).
         let sink = self.sink.get();

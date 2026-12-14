@@ -427,13 +427,12 @@ impl UvLoop {
         }
     }
 
-    /// Returns `vm`'s loop. Returns null before `init_runtime_state` and after
+    /// Returns `vm`'s loop. Returns null after
     /// `VirtualMachine::drop`, which clears the field before freeing the state.
     ///
     /// # Safety
     /// `vm` hasn't been freed (the main thread's VM never is). Any thread can call
-    /// this because `runtime_state` doesn't change between those two writes, and an
-    /// addon stops its threads in its cleanup hooks, which run before the second write.
+    /// this because only `drop` writes `runtime_state`, after the cleanup hooks in which an addon stops its threads.
     pub(crate) unsafe fn of_vm(vm: *const VirtualMachine) -> *mut UvLoop {
         // SAFETY: fn contract.
         let state = unsafe { (*vm).runtime_state.get() }.cast::<RuntimeState>();

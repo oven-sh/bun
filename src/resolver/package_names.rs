@@ -263,7 +263,7 @@ impl Resolver<'_> {
                    specifier: &[u8],
                    hides_other_paths: bool| {
             // The resolver keeps what it is asked for.
-            let store = &resolver.fs_ref().dirname_store;
+            let store = &resolver.fs().dirname_store;
             let Ok(specifier) = store.append_parts(&[specifier]) else {
                 return;
             };
@@ -331,11 +331,8 @@ impl Resolver<'_> {
         let Some(directory) = self.read_dir_info_ignore_error(folder) else {
             return Vec::new();
         };
-        let _lock = crate::fs::FileSystem::instance()
-            .fs
-            .entries_mutex
-            .lock_guard();
-        let entries = directory.get_entries_ref_locked(self.generation);
+        let mut entries_map = self.rfs().entries.lock();
+        let entries = directory.get_entries(&mut entries_map, self.generation);
         let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
             entries.data.keys().map(|name| name.to_vec()).collect()
         });
@@ -356,7 +353,7 @@ impl Resolver<'_> {
 
     /// What an earlier build left at `path`, where this build writes its executable, is no file of the program: `app` beside `app.ts`. No name finds it.
     pub fn pass_over_outfile(&mut self, path: &[u8]) {
-        self.outfile_of_build = self.fs_ref().dirname_store.append_slice(path).ok();
+        self.outfile_of_build = self.fs().dirname_store.append_slice(path).ok();
     }
 
     pub fn outfile_of_build(&self) -> Option<&'static [u8]> {
@@ -437,7 +434,7 @@ impl Resolver<'_> {
                     continue;
                 }
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[package]) else {
                     continue;
                 };
@@ -583,7 +580,7 @@ impl Resolver<'_> {
             };
             for &(end, written) in forms {
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[b"./", &name[..], end]) else {
                     continue;
                 };
@@ -631,7 +628,7 @@ impl Resolver<'_> {
                 false => &tsconfig.base_url_for_paths,
             };
             let mut add = |resolver: &Self, key: &[u8], target: &[u8], kind: AliasKind| {
-                let parts = [resolver.fs_ref().top_level_dir(), base_url, target];
+                let parts = [resolver.fs().top_level_dir(), base_url, target];
                 let target = crate::resolve_keeping_sep(&parts);
                 let names_folder = bun_paths::has_trailing_sep(&target);
                 let mut target = to_relative_specifier(place.source_path, &target);
@@ -771,7 +768,7 @@ impl Resolver<'_> {
             }
             for subpath in &subpaths {
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[package, &subpath[..]]) else {
                     continue;
                 };

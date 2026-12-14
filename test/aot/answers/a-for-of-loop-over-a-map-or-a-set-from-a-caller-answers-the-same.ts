@@ -21,31 +21,8 @@ function spread(m: any) { return text([...m]); }
 const all: any = globalThis; all.handed = { pairs, entries, sum, keys, values, defaults, rest, byHand, two, spread };
 const h = all.handed;
 const o = { a: 1 }, f = () => 1, y = Symbol("y");
-const made: [string, () => Map<any, any>][] = [
-  ["none", () => new Map()], ["one", () => new Map([[1, 2]])], ["whole", () => new Map(Array.from({ length: 40 }, (_, i) => [i, i * i]))],
-  ["fractions", () => new Map(Array.from({ length: 20 }, (_, i) => [i + 0.5, i / 3]))], ["texts", () => new Map(Array.from({ length: 20 }, (_, i) => ["k" + i, "v" + i]))],
-  ["wide values", () => new Map([["a", 1.5], ["b", -0], ["c", NaN], ["d", 1e300], ["e", 2147483648]])], ["wide keys", () => new Map<any, any>([[0.5, "a"], [NaN, o], [-0, f], [1e300, undefined]])],
-  ["any", () => new Map<any, any>([[o, f], [f, y], [y, null], [null, undefined], [undefined, true], [false, 10n], [12345678901234567890n, [1, 2]], ["", ""]])],
-];
-for (const [name, make] of made) {
-  for (const way of Object.keys(h)) {
-    if (way === "sum" || way === "byHand" || way === "two") continue;
-    tell(() => name + " " + way + " " + h[way](make()));
-  }
-  for (const i of ["keys", "values", "entries"]) { tell(() => h.byHand((make() as any)[i]())); tell(() => h.two((make() as any)[i]())); tell(() => h.spread((make() as any)[i]())); tell(() => h.entries((make() as any)[i]())); }
-  for (const way of [pairs, entries]) for (const at of [0, 1, 3]) {
-    tell(() => { const m = make(); return way(m, n => { if (n === at) m.delete([...m.keys()][at]); }) + m.size; });
-    tell(() => { const m = make(); return way(m, n => { if (n === at) for (const k of [...m.keys()].slice(0, at + 2)) m.delete(k); }) + m.size; });
-    tell(() => { const m = make(); return way(m, n => { if (n === at) m.clear(); }) + m.size; });
-    tell(() => { const m = make(); return way(m, n => { if (n === at) { m.clear(); m.set("new", 1); m.set(2.5, "x"); } }) + m.size; });
-    tell(() => { const m = make(); return way(m, n => { if (n < at * 9) m.set("more" + n, n / 2); }) + m.size; });
-    tell(() => { const m = make(); return way(m, n => { if (n === at) for (let i = 0; i < 100; i++) m.set(i, i); }) + m.size; });
-  }
-  const s = () => new Set(make().keys());
-  for (const way of ["entries", "keys", "values", "spread"]) tell(() => h[way](s()));
-  tell(() => h.pairs(s().entries())); tell(() => h.byHand(s().values())); tell(() => h.two(s().entries()));
-  for (const at of [0, 1, 3]) { tell(() => { const m = s(); return h.entries(m, (n: number) => { if (n === at) { m.delete([...m][at]); m.add("new"); } }) + m.size; }); tell(() => { const m = s(); return h.entries(m, (n: number) => { if (n === at) m.clear(); }) + m.size; }); }
-}
+const made: [string, () => Map<any, any>][] = [ ["none", () => new Map()], ["one", () => new Map([[1, 2]])], ["whole", () => new Map(Array.from({ length: 40 }, (_, i) => [i, i * i]))], ["fractions", () => new Map(Array.from({ length: 20 }, (_, i) => [i + 0.5, i / 3]))], ["texts", () => new Map(Array.from({ length: 20 }, (_, i) => ["k" + i, "v" + i]))], ["wide values", () => new Map([["a", 1.5], ["b", -0], ["c", NaN], ["d", 1e300], ["e", 2147483648]])], ["wide keys", () => new Map<any, any>([[0.5, "a"], [NaN, o], [-0, f], [1e300, undefined]])], ["any", () => new Map<any, any>([[o, f], [f, y], [y, null], [null, undefined], [undefined, true], [false, 10n], [12345678901234567890n, [1, 2]], ["", ""]])], ];
+for (const [name, make] of made) { for (const way of Object.keys(h)) { if (way === "sum" || way === "byHand" || way === "two") continue; tell(() => name + " " + way + " " + h[way](make())); } for (const i of ["keys", "values", "entries"]) { tell(() => h.byHand((make() as any)[i]())); tell(() => h.two((make() as any)[i]())); tell(() => h.spread((make() as any)[i]())); tell(() => h.entries((make() as any)[i]())); } for (const way of [pairs, entries]) for (const at of [0, 1, 3]) { tell(() => { const m = make(); return way(m, n => { if (n === at) m.delete([...m.keys()][at]); }) + m.size; }); tell(() => { const m = make(); return way(m, n => { if (n === at) for (const k of [...m.keys()].slice(0, at + 2)) m.delete(k); }) + m.size; }); tell(() => { const m = make(); return way(m, n => { if (n === at) m.clear(); }) + m.size; }); tell(() => { const m = make(); return way(m, n => { if (n === at) { m.clear(); m.set("new", 1); m.set(2.5, "x"); } }) + m.size; }); tell(() => { const m = make(); return way(m, n => { if (n < at * 9) m.set("more" + n, n / 2); }) + m.size; }); tell(() => { const m = make(); return way(m, n => { if (n === at) for (let i = 0; i < 100; i++) m.set(i, i); }) + m.size; }); } const s = () => new Set(make().keys()); for (const way of ["entries", "keys", "values", "spread"]) tell(() => h[way](s())); tell(() => h.pairs(s().entries())); tell(() => h.byHand(s().values())); tell(() => h.two(s().entries())); for (const at of [0, 1, 3]) { tell(() => { const m = s(); return h.entries(m, (n: number) => { if (n === at) { m.delete([...m][at]); m.add("new"); } }) + m.size; }); tell(() => { const m = s(); return h.entries(m, (n: number) => { if (n === at) m.clear(); }) + m.size; }); } }
 for (let t = 0; t < 50; t++) { const m = new Map<number, number>(); for (let i = 0; i < t; i++) m.set(i, t * i); for (let i = 0; i < t; i += 3) m.delete(i); if (h.sum(m) !== [...m].reduce((s, [k, v]) => s + k * 3 + v, 0)) say("wrong", t); }
 tell(() => h.sum([[1, 2], [3, 4]])); tell(() => h.sum(new Map([[1, 2], [3, 4]]))); tell(() => h.pairs([[1], [2, 3, 4], "ab"])); tell(() => h.pairs([1])); tell(() => h.pairs(5)); tell(() => h.pairs(null)); tell(() => h.pairs((function* () { yield [1, 2]; yield new Set([3, 4]); })()));
 tell(() => { const i: any = new Map([[1, 2], [3, 4]]).entries(); i.next(); return h.pairs(i); });

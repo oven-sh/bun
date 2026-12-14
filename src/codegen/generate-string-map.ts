@@ -17,10 +17,11 @@
 // (or an array of them). The data lives in TS so it can be commented, share
 // constants, and be re-used by other codegen.
 //
-//   bun src/codegen/generate-string-map.ts <input.ts> <out.rs>
+//   bun src/codegen/generate-string-map.ts --input=<input.ts> --output=<out.rs>
 
 import path from "node:path";
-import { writeIfNotChanged } from "./helpers.ts";
+import { pathToFileURL } from "node:url";
+import { readOptions, writeOutputs } from "./generator.ts";
 
 export interface StringMapSpec<V = unknown> {
   /** Rust ident for the lookup fn: emits `pub fn <name>(key: &[u8]) -> Option<$valueTy>`. */
@@ -284,12 +285,10 @@ export function generateStringMaps(
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
 if (import.meta.main) {
-  const [, , input, output] = process.argv;
-  if (!input || !output) {
-    throw new Error("usage: bun src/codegen/generate-string-map.ts <input.string-map.ts> <out.rs>");
-  }
-  const mod = await import(path.resolve(input));
+  const { input, output } = readOptions({ input: "path", output: "path" });
+  // Node reads an absolute Windows path as a URL with a drive-letter scheme.
+  const mod = await import(pathToFileURL(input).href);
   const specs = mod.default as StringMapSpec<unknown> | StringMapSpec<unknown>[];
   if (!specs) throw new Error(`${input}: missing default export`);
-  writeIfNotChanged(output, generateStringMaps(specs, input));
+  writeOutputs(new Map([[output, generateStringMaps(specs, input)]]));
 }

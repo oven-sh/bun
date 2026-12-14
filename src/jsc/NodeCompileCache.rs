@@ -2,15 +2,17 @@
 //! version-tagged subdir store the post-transpile source + JSC bytecode; the
 //! stored source is byte-compared on load so stale caches recompile normally.
 
+use crate::resolved_source::ModuleSystem;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bstr::ByteSlice;
 use bun_boringssl::c as boring;
 use bun_collections::{HashMap, IdentityContext};
 use bun_core::String as BunString;
+use bun_core::bytes_at;
 use bun_core::{Mutex, ZStr, env_var};
 use bun_options_types::Format;
-use bun_paths::{MAX_PATH_BYTES, PathBuffer, SEP};
+use bun_paths::{MAX_PATH_BYTES, SEP};
 use bun_sys::{self as sys, Fd, O};
 
 pub const STATUS_FAILED: i32 = 0;
@@ -40,14 +42,10 @@ struct CacheState {
     entries: HashMap<u64, Entry, IdentityContext<u64>>,
 }
 
-// SAFETY: `CacheState` is only reached through the global `STATE` mutex; the
-// `sys::Dir` fd is just an integer handle.
-unsafe impl Send for CacheState {}
-
 struct Entry {
     /// `path.text` of the module (absolute file path).
     filename: Box<[u8]>,
-    is_cjs: bool,
+    system: ModuleSystem,
     code_hash: [u8; HASH_SIZE],
     code_size: u32,
     /// Post-transpile text; `None` when the module never transpiled
@@ -64,22 +62,19 @@ struct Entry {
 /// StandaloneModuleGraph.rs "Bytecode alignment" note). Either a heap buffer
 /// or a span inside a whole-file mapping.
 struct AlignedBlob {
-    ptr: core::ptr::NonNull<u8>,
-    len: usize,
     backing: Backing,
+    /// The blob runs from here to the end of `backing`.
+    start: usize,
 }
 
 enum Backing {
-    Heap,
-    /// `PROT_READ`/`MAP_PRIVATE` mapping of the whole cache file; `ptr` points
-    /// at [`blob_file_offset`] inside it, 128-aligned because the mapping base
+    Heap(Vec<u8>),
+    /// `PROT_READ`/`MAP_PRIVATE` mapping of the whole cache file; `start` is
+    /// [`blob_file_offset`] inside it, 128-aligned because the mapping base
     /// is page-aligned. Safe against entry rewrites: writers go through
     /// tmpfile + rename, so a replaced file's old inode stays live under the
     /// mapping.
-    Map {
-        base: core::ptr::NonNull<u8>,
-        map_len: usize,
-    },
+    Map(sys::Mmap),
 }
 
 // SAFETY: the buffer is plain bytes; ownership is unique to the entry map.
@@ -93,43 +88,25 @@ static RETIRED_BLOBS: Mutex<Vec<AlignedBlob>> = Mutex::new(Vec::new());
 const BLOB_ALIGN: usize = 128;
 
 impl AlignedBlob {
-    /// Uninitialized buffer; caller must fill all `len` bytes before reading.
-    fn new_uninit(len: usize) -> Option<Self> {
-        let layout = core::alloc::Layout::from_size_align(len.max(1), BLOB_ALIGN).ok()?;
-        // SAFETY: layout has non-zero size.
-        let raw = unsafe { std::alloc::alloc(layout) };
-        let ptr = core::ptr::NonNull::new(raw)?;
+    fn copy_of(blob: &[u8]) -> Option<Self> {
+        let mut bytes = Vec::<u8>::new();
+        bytes.try_reserve_exact(blob.len() + BLOB_ALIGN - 1).ok()?;
+        let start = bytes.as_ptr().align_offset(BLOB_ALIGN);
+        bytes.resize(start, 0);
+        bytes.extend_from_slice(blob);
         Some(Self {
-            ptr,
-            len,
-            backing: Backing::Heap,
+            backing: Backing::Heap(bytes),
+            start,
         })
     }
 
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `len` bytes for the lifetime of `self`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is valid for `len` bytes for the lifetime of `self`.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for AlignedBlob {
-    fn drop(&mut self) {
-        match self.backing {
-            Backing::Heap => {
-                let layout = core::alloc::Layout::from_size_align(self.len.max(1), BLOB_ALIGN)
-                    .expect("valid");
-                // SAFETY: allocated in `new_uninit` with the identical layout.
-                unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
-            }
-            Backing::Map { base, map_len } => {
-                let _ = sys::munmap(base.as_ptr(), map_len);
-            }
-        }
+        let backing = match &self.backing {
+            Backing::Heap(bytes) => bytes,
+            // SAFETY: see `Backing::Map`.
+            Backing::Map(pages) => unsafe { pages.as_slice() },
+        };
+        &backing[self.start..]
     }
 }
 
@@ -173,15 +150,13 @@ fn errno_tail(e: &sys::Error) -> String {
 
 /// Human-readable module name for logs: plain path for CommonJS, `file://`
 /// URL for ESM — matching Node's output.
-fn display_name(filename: &[u8], is_cjs: bool) -> String {
-    if is_cjs {
+fn display_name(filename: &[u8], system: ModuleSystem) -> String {
+    if system == ModuleSystem::CommonJs {
         filename.as_bstr().to_string()
     } else if cfg!(windows) {
         let mut bytes = Vec::with_capacity(filename.len() + 8);
         bytes.extend_from_slice(b"file:///");
-        // 0x5C never appears inside a multi-byte UTF-8 sequence, so a byte
-        // swap matches the per-char replacement.
-        bytes.extend(filename.iter().map(|&b| if b == b'\\' { b'/' } else { b }));
+        bytes.extend_from_slice(&bun_paths::to_portable(filename));
         bytes.as_bstr().to_string()
     } else {
         let mut bytes = Vec::with_capacity(filename.len() + 7);
@@ -191,8 +166,11 @@ fn display_name(filename: &[u8], is_cjs: bool) -> String {
     }
 }
 
-fn type_name(is_cjs: bool) -> &'static str {
-    if is_cjs { "CommonJS" } else { "ESM" }
+fn type_name(system: ModuleSystem) -> &'static str {
+    match system {
+        ModuleSystem::CommonJs => "CommonJS",
+        ModuleSystem::Esm => "ESM",
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -201,26 +179,25 @@ fn type_name(is_cjs: bool) -> &'static str {
 
 fn sha256(bytes: &[u8]) -> [u8; HASH_SIZE] {
     let mut out = [0u8; HASH_SIZE];
-    // SAFETY: `out` is exactly the 32 bytes SHA256 writes.
-    unsafe { boring::SHA256(bytes.as_ptr(), bytes.len(), out.as_mut_ptr()) };
+    bun_sha_hmac::sha::hashers::SHA256::hash(bytes, &mut out);
     out
 }
 
 /// First 8 digest bytes of `SHA256(type byte || filename)`: the in-memory map
 /// key and the on-disk entry name (16 hex chars).
-fn cache_key(filename: &[u8], is_cjs: bool) -> u64 {
-    let type_byte: [u8; 1] = [is_cjs as u8];
+fn cache_key(filename: &[u8], system: ModuleSystem) -> u64 {
+    let type_byte: [u8; 1] = [(system == ModuleSystem::CommonJs) as u8];
     let mut ctx = core::mem::MaybeUninit::<boring::SHA256_CTX>::uninit();
     let mut out = [0u8; HASH_SIZE];
+    boring::SHA256_Init(&mut ctx);
     // SAFETY: `SHA256_Init` fully initializes the context; updates/final only
     // read the given byte ranges and write the 32-byte digest.
     unsafe {
-        boring::SHA256_Init(ctx.as_mut_ptr());
         boring::SHA256_Update(ctx.as_mut_ptr(), type_byte.as_ptr().cast(), 1);
         boring::SHA256_Update(ctx.as_mut_ptr(), filename.as_ptr().cast(), filename.len());
         boring::SHA256_Final(out.as_mut_ptr(), ctx.as_mut_ptr());
     }
-    u64::from_le_bytes(out[..8].try_into().expect("8 bytes"))
+    u64::from_le_bytes(bytes_at(&out, 0))
 }
 
 /// Digest rendering for NODE_DEBUG_NATIVE=COMPILE_CACHE lines.
@@ -231,20 +208,19 @@ fn hex(digest: &[u8; HASH_SIZE]) -> String {
 /// Portable mode keys on the path relative to the cache dir (Node parity).
 /// Falls back to absolute keys when no relative form exists (e.g. different
 /// Windows drives, where `relative` returns `to` unchanged — Node parity).
-fn key_for(state: &CacheState, filename: &[u8], is_cjs: bool) -> u64 {
+fn key_for(state: &CacheState, filename: &[u8], system: ModuleSystem) -> u64 {
     if state.portable {
-        // Thread-local scratch result: consumed before any other resolve call.
-        let rel = bun_paths::resolve_path::relative(&state.dir, filename);
+        let rel: &[u8] = &bun_paths::Path::relative(&state.dir, filename);
         if !rel.is_empty() && !bun_paths::is_absolute(rel) {
             cclog!(
                 "[compile cache] using relative path {} from {}\n",
                 rel.as_bstr(),
                 state.dir.as_bstr()
             );
-            return cache_key(rel, is_cjs);
+            return cache_key(rel, system);
         }
     }
-    cache_key(filename, is_cjs)
+    cache_key(filename, system)
 }
 
 /// `v<bun version>-<arch>-<revision>-<uid>`, mirroring Node's
@@ -272,10 +248,11 @@ fn version_tag() -> String {
 // Enable / init
 // ──────────────────────────────────────────────────────────────────────────
 
-pub struct EnableResult {
-    pub status: i32,
-    pub directory: Option<Vec<u8>>,
-    pub message: Option<String>,
+pub enum EnableResult {
+    Failed { message: String },
+    Enabled { directory: Vec<u8> },
+    AlreadyEnabled { directory: Option<Vec<u8>> },
+    Disabled,
 }
 
 #[inline]
@@ -338,34 +315,24 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
         let _ = ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-        return EnableResult {
-            status: STATUS_DISABLED,
-            directory: None,
-            message: Some("Disabled by NODE_DISABLE_COMPILE_CACHE".to_string()),
-        };
+        return EnableResult::Disabled;
     }
 
     if is_enabled() {
-        return EnableResult {
-            status: STATUS_ALREADY_ENABLED,
+        return EnableResult::AlreadyEnabled {
             directory: get_dir(),
-            message: None,
         };
     }
 
-    let default_buf: Vec<u8>;
+    let default_buf;
     let dir: &[u8] = match explicit_dir {
         // "" resolves to cwd, like Node's path.resolve("").
         Some(d) => d,
         None => match env_var::NODE_COMPILE_CACHE::get_not_empty() {
             Some(d) => d,
             None => {
-                let tmp = platform_tmp_dir();
-                let mut buf = Vec::with_capacity(tmp.len() + 20);
-                buf.extend_from_slice(tmp);
-                buf.push(SEP);
-                buf.extend_from_slice(b"node-compile-cache");
-                default_buf = buf;
+                default_buf =
+                    bun_paths::Path::from_parts(&[platform_tmp_dir(), b"node-compile-cache"]);
                 &default_buf
             }
         },
@@ -374,7 +341,7 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
 }
 
 /// Node's `os.tmpdir()` order: TEMP -> TMP on Windows, TMPDIR -> TMP ->
-/// TEMP -> /tmp on POSIX; trailing separator stripped.
+/// TEMP -> /tmp on POSIX.
 fn platform_tmp_dir() -> &'static [u8] {
     #[cfg(windows)]
     let candidate = env_var::TEMP::get_not_empty().or_else(env_var::TMP::get_not_empty);
@@ -383,9 +350,6 @@ fn platform_tmp_dir() -> &'static [u8] {
         .or_else(env_var::TMP::get_not_empty)
         .or_else(env_var::TEMP::get_not_empty);
     if let Some(dir) = candidate {
-        if dir.len() > 1 && dir[dir.len() - 1] == SEP {
-            return &dir[..dir.len() - 1];
-        }
         return dir;
     }
     #[cfg(windows)]
@@ -400,45 +364,33 @@ fn platform_tmp_dir() -> &'static [u8] {
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let tag = version_tag();
+    let path_too_long = || EnableResult::Failed {
+        message: "Cannot create cache directory: path too long".to_string(),
+    };
 
     // Resolve `dir` to an absolute path against the process cwd.
-    let mut abs_buf = PathBuffer::uninit();
-    let mut cwd_buf = PathBuffer::uninit();
+    let resolved;
+    let mut cwd_buf = bun_paths::path_buffer_pool::get();
     let abs: &[u8] = if bun_paths::is_absolute(dir) {
         dir
     } else {
         let cwd_len = match sys::getcwd(&mut cwd_buf[..]) {
             Ok(n) => n,
             Err(e) => {
-                return EnableResult {
-                    status: STATUS_FAILED,
-                    directory: None,
-                    message: Some(format!(
-                        "Cannot resolve cache directory: {}",
-                        errno_name(&e)
-                    )),
+                return EnableResult::Failed {
+                    message: format!("Cannot resolve cache directory: {}", errno_name(&e)),
                 };
             }
         };
-        bun_paths::resolve_path::join_abs_string_buf_z::<bun_paths::resolve_path::platform::Auto>(
-            &cwd_buf[..cwd_len],
-            &mut abs_buf[..],
-            &[dir],
-        )
-        .as_bytes()
+        resolved = bun_resolver::resolve_keeping_sep(&[&cwd_buf[..cwd_len], dir]);
+        &resolved
     };
     if abs.len() + 1 + tag.len() + 2 > MAX_PATH_BYTES {
-        return EnableResult {
-            status: STATUS_FAILED,
-            directory: None,
-            message: Some("Cannot create cache directory: path too long".to_string()),
-        };
+        return path_too_long();
     }
 
-    let mut tagged: Vec<u8> = Vec::with_capacity(abs.len() + 1 + tag.len());
-    tagged.extend_from_slice(abs);
-    tagged.push(SEP);
-    tagged.extend_from_slice(tag.as_bytes());
+    let mut tagged = bun_paths::Path::from(abs);
+    tagged.push(tag.as_bytes());
 
     cclog!(
         "[compile cache] resolved path {} + {} -> {}\n",
@@ -464,10 +416,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 tagged.as_bstr(),
                 errname
             );
-            return EnableResult {
-                status: STATUS_FAILED,
-                directory: None,
-                message: Some(format!("Cannot create cache directory: {errname}")),
+            return EnableResult::Failed {
+                message: format!("Cannot create cache directory: {errname}"),
             };
         }
     };
@@ -481,13 +431,10 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 "[compile cache] creating cache directory {}...not owned by the current user or writable by others\n",
                 tagged.as_bstr()
             );
-            return EnableResult {
-                status: STATUS_FAILED,
-                directory: None,
-                message: Some(
+            return EnableResult::Failed {
+                message:
                     "Cannot use cache directory: it must be owned by the current user and not be group- or world-writable"
                         .to_string(),
-                ),
             };
         }
     }
@@ -502,25 +449,20 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         if let Some(existing) = state.as_ref() {
             // Lost an enable race (env init on another thread vs the API):
             // keep the installed cache — replacing it would drop live blobs.
-            return EnableResult {
-                status: STATUS_ALREADY_ENABLED,
+            return EnableResult::AlreadyEnabled {
                 directory: Some(existing.dir.to_vec()),
-                message: None,
             };
         }
-        let mut tagged = tagged;
         if portable {
             // Resolve symlinks (e.g. macOS /var -> /private/var) so relative
             // keys match Bun's realpath'd module paths.
-            let mut z_buf = bun_core::PathBuffer::uninit();
-            let mut real_buf = bun_core::PathBuffer::uninit();
-            let tagged_z = bun_paths::resolve_path::z(&tagged, &mut z_buf);
-            if let Ok(real) = sys::realpath(tagged_z, &mut real_buf) {
-                tagged = real.to_vec();
+            let mut real_buf = bun_paths::path_buffer_pool::get();
+            if let Ok(real) = sys::realpath(&tagged, &mut real_buf) {
+                tagged.set(real);
             }
         }
         *state = Some(CacheState {
-            dir: tagged.into_boxed_slice(),
+            dir: tagged.as_bytes().into(),
             dir_handle,
             portable,
             entries: HashMap::new(),
@@ -528,11 +470,7 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         ENABLED.store(2, Ordering::Relaxed);
     }
 
-    EnableResult {
-        status: STATUS_ENABLED,
-        directory: Some(directory),
-        message: None,
-    }
+    EnableResult::Enabled { directory }
 }
 
 /// The version-tagged cache directory (`module.getCompileCacheDir()`), or
@@ -554,7 +492,7 @@ pub fn get_dir() -> Option<Vec<u8>> {
 /// transpile text). The pointer stays valid for the process (entry map owns it).
 pub fn fetch(
     filename: &[u8],
-    is_cjs: bool,
+    system: ModuleSystem,
     code: &[u8],
 ) -> Option<crate::resolved_source::Bytecode> {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
@@ -567,7 +505,7 @@ pub fn fetch(
 
     let mut guard = STATE.lock();
     let state = guard.as_mut()?;
-    let key = key_for(state, filename, is_cjs);
+    let key = key_for(state, filename, system);
 
     if let Some(entry) = state.entries.get(&key) {
         if entry.code_hash == code_hash && entry.code_size == code_size {
@@ -581,7 +519,7 @@ pub fn fetch(
 
     let mut entry = Entry {
         filename: filename.into(),
-        is_cjs,
+        system,
         code_hash,
         code_size,
         code: None,
@@ -594,8 +532,8 @@ pub fn fetch(
     let result = if entry.blob.is_some() {
         cclog!(
             "[compile cache] code cache for {} {} was accepted, keeping the in-memory entry\n",
-            type_name(is_cjs),
-            display_name(filename, is_cjs)
+            type_name(system),
+            display_name(filename, system)
         );
         entry
             .blob
@@ -604,8 +542,8 @@ pub fn fetch(
     } else {
         cclog!(
             "[compile cache] code cache for {} {} was not initialized, initializing the in-memory entry\n",
-            type_name(is_cjs),
-            display_name(filename, is_cjs)
+            type_name(system),
+            display_name(filename, system)
         );
         entry.code = Some(code.into());
         None
@@ -622,19 +560,19 @@ pub fn fetch(
 /// Parse-failure hook: mirrors Node registering an entry before compilation.
 /// The entry stays "not initialized" so exit-time persist logs the skip line
 /// (and the cache directory exists with zero entries — Node parity).
-pub fn note_parse_failure(filename: &[u8], is_cjs: bool) {
+pub fn note_parse_failure(filename: &[u8], system: ModuleSystem) {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return;
     }
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
-    let key = key_for(state, filename, is_cjs);
+    let key = key_for(state, filename, system);
     if state.entries.contains_key(&key) {
         return;
     }
     let mut entry = Entry {
         filename: filename.into(),
-        is_cjs,
+        system,
         code_hash: [0u8; HASH_SIZE],
         code_size: 0,
         code: None,
@@ -661,24 +599,6 @@ fn blob_file_offset(code_size: u32) -> u64 {
     (HEADER_SIZE as u64 + u64::from(code_size)).next_multiple_of(BLOB_ALIGN as u64)
 }
 
-/// Unmaps on drop unless [`MapGuard::take`]n for a blob that keeps the
-/// mapping alive.
-struct MapGuard(Option<(core::ptr::NonNull<u8>, usize)>);
-
-impl MapGuard {
-    fn take(&mut self) -> Option<(core::ptr::NonNull<u8>, usize)> {
-        self.0.take()
-    }
-}
-
-impl Drop for MapGuard {
-    fn drop(&mut self) {
-        if let Some((base, map_len)) = self.0.take() {
-            let _ = sys::munmap(base.as_ptr(), map_len);
-        }
-    }
-}
-
 fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option<&[u8]>) {
     let basename = cache_basename(key);
     let mut line = String::new();
@@ -687,9 +607,9 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
             "[compile cache] reading cache from {}{}{} for {} {}...",
             state.dir.as_bstr(),
             SEP as char,
-            core::str::from_utf8(&basename).expect("hex"),
-            type_name(entry.is_cjs),
-            display_name(&entry.filename, entry.is_cjs)
+            basename.as_bstr(),
+            type_name(entry.system),
+            display_name(&entry.filename, entry.system)
         );
     }
     // Emits `line` + lazily-built `tail` once the outcome is known.
@@ -730,30 +650,21 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
     let (prot, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
     #[cfg(not(unix))]
     let (prot, flags) = (0i32, 0i32);
-    let mut map_guard = MapGuard(
-        sys::mmap(core::ptr::null_mut(), total, prot, flags, file.fd(), 0)
-            .ok()
-            .and_then(core::ptr::NonNull::new)
-            .map(|base| (base, total)),
-    );
+    let mapped = sys::Mmap::new(total, prot, flags, file.fd(), 0).ok();
     let heap_contents;
-    let bytes: &[u8] = match &map_guard.0 {
-        // SAFETY: the mapping is `total` bytes and outlives this borrow.
-        Some((base, _)) => unsafe { core::slice::from_raw_parts(base.as_ptr(), total) },
+    let bytes: &[u8] = match &mapped {
+        // SAFETY: see `Backing::Map`.
+        Some(mapped) => unsafe { mapped.as_slice() },
         None => {
             let mut contents: Vec<u8> = Vec::new();
             if contents.try_reserve_exact(total).is_err() {
                 finish(line, &|| "allocation failed\n".into());
                 return;
             }
-            // SAFETY: `pread_all` only writes into the spare bytes and returns how many it filled.
-            let read = unsafe {
-                bun_core::vec::fill_spare(&mut contents, 0, |spare| {
-                    let read = file.pread_all(&mut spare[..total], 0).ok();
-                    (read.unwrap_or(0), read)
-                })
-            };
-            if read != Some(total) {
+            let read = bun_core::vec::append_with(&mut contents, total, |spare| {
+                file.pread_all_buf(spare, 0)
+            });
+            if read.ok() != Some(total) {
                 finish(line, &|| "reading header failed\n".into());
                 return;
             }
@@ -762,9 +673,9 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
         }
     };
 
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
-    let code_size = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-    let cache_size = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+    let magic = u32::from_le_bytes(bytes_at(bytes, 0));
+    let code_size = u32::from_le_bytes(bytes_at(bytes, 4));
+    let cache_size = u32::from_le_bytes(bytes_at(bytes, 8));
     let code_hash: &[u8; HASH_SIZE] = bytes[12..12 + HASH_SIZE].try_into().expect("32 bytes");
     let cache_hash: &[u8; HASH_SIZE] = bytes[12 + HASH_SIZE..HEADER_SIZE]
         .try_into()
@@ -854,28 +765,19 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
     // page-aligned (every supported page size is a multiple of 128) and
     // `blob_off` is a multiple of 128 by construction, but a miss here would
     // be a JSC assert or segfault, so verify instead of assuming.
-    let map_is_aligned = map_guard.0.as_ref().is_some_and(|(base, _)| {
-        (base.as_ptr() as usize + blob_off as usize).is_multiple_of(BLOB_ALIGN)
-    });
-    let blob = if map_is_aligned {
-        let (base, map_len) = map_guard.take().expect("checked above");
-        // SAFETY: `blob_off + cache_size == map_len` was just validated.
-        let ptr =
-            unsafe { core::ptr::NonNull::new_unchecked(base.as_ptr().add(blob_off as usize)) };
-        AlignedBlob {
-            ptr,
-            len: cache_size as usize,
-            backing: Backing::Map { base, map_len },
+    let is_aligned = blob_bytes.as_ptr().addr().is_multiple_of(BLOB_ALIGN);
+    let blob = match mapped {
+        Some(pages) if is_aligned => AlignedBlob {
+            backing: Backing::Map(pages),
+            start: blob_off as usize,
+        },
+        _ => {
+            let Some(blob) = AlignedBlob::copy_of(blob_bytes) else {
+                finish(line, &|| "allocation failed\n".into());
+                return;
+            };
+            blob
         }
-    } else {
-        // No mapping, or the blob would be misaligned in it: copy to an
-        // aligned heap buffer instead (map_guard unmaps on return).
-        let Some(mut blob) = AlignedBlob::new_uninit(cache_size as usize) else {
-            finish(line, &|| "allocation failed\n".into());
-            return;
-        };
-        blob.as_mut_slice().copy_from_slice(blob_bytes);
-        blob
     };
     finish(line, &|| format!(" success, size={cache_size}\n"));
     entry.blob = Some(blob);
@@ -902,7 +804,9 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
     let (resp_tx, resp_rx) = mpsc::sync_channel(1);
     {
         let mut guard = WORKER.lock();
-        if guard.is_none() {
+        let tx = if let Some(tx) = &*guard {
+            tx
+        } else {
             let (tx, rx) = mpsc::channel::<GenJob>();
             let spawned = std::thread::Builder::new()
                 .name("BunCompileCache".to_string())
@@ -911,22 +815,24 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
                 .spawn(move || {
                     for job in rx {
                         let url = BunString::clone_utf8(&job.url);
+                        // No bytecode optimizer: it doubles the write that lands after
+                        // `exit` on every cold start. `bun build --bytecode` pays it once.
                         let result = crate::cached_bytecode::__bun_jsc_generate_cached_bytecode(
                             job.format,
                             &job.code,
                             &url,
                             u32::MAX,
+                            false,
                             None,
                         );
                         let _ = job.resp.send(result);
                     }
                 });
             match spawned {
-                Ok(_) => *guard = Some(tx),
+                Ok(_) => guard.insert(tx),
                 Err(_) => return None,
             }
-        }
-        let tx = guard.as_ref().expect("set above");
+        };
         if tx
             .send(GenJob {
                 format,
@@ -944,13 +850,12 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
 
 /// One unit of persist work, snapshotted out of `STATE` so bytecode generation runs with the lock
 /// dropped. `code` is moved out (concurrent `fetch` sees `code: None` and skips). Keys hash
-/// `(is_cjs, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
+/// `(system, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
 struct PersistJob {
     key: u64,
-    format: Format,
     code: Box<[u8]>,
     filename: Box<[u8]>,
-    is_cjs: bool,
+    system: ModuleSystem,
     code_size: u32,
     code_hash: [u8; HASH_SIZE],
 }
@@ -961,9 +866,9 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
     let mut jobs = Vec::new();
     let logging = LOG_ENABLED.load(Ordering::Relaxed);
     for (&key, entry) in state.entries.iter_mut() {
-        let tname = type_name(entry.is_cjs);
+        let tname = type_name(entry.system);
         let name = if logging {
-            display_name(&entry.filename, entry.is_cjs)
+            display_name(&entry.filename, entry.system)
         } else {
             String::new()
         };
@@ -986,14 +891,9 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
         };
         jobs.push(PersistJob {
             key,
-            format: if entry.is_cjs {
-                Format::Cjs
-            } else {
-                Format::Esm
-            },
             code,
             filename: entry.filename.clone(),
-            is_cjs: entry.is_cjs,
+            system: entry.system,
             code_size: entry.code_size,
             code_hash: entry.code_hash,
         });
@@ -1010,9 +910,9 @@ fn write_persist_job_locked(
     blob: &[u8],
 ) -> Result<(), ()> {
     let logging = LOG_ENABLED.load(Ordering::Relaxed);
-    let tname = type_name(job.is_cjs);
+    let tname = type_name(job.system);
     let name = if logging {
-        display_name(&job.filename, job.is_cjs)
+        display_name(&job.filename, job.system)
     } else {
         String::new()
     };
@@ -1021,7 +921,7 @@ fn write_persist_job_locked(
     let cache_hash = sha256(blob);
 
     let basename = cache_basename(job.key);
-    let mut tmpname_buf = PathBuffer::uninit();
+    let mut tmpname_buf = bun_paths::path_buffer_pool::get();
     let tmpname_zstr: &ZStr =
         match bun_resolver::fs::FileSystem::tmpname(&basename, &mut tmpname_buf[..], job.key) {
             Ok(z) => z,
@@ -1031,15 +931,13 @@ fn write_persist_job_locked(
     cclog!("[compile cache] Creating temporary file for cache of {name} ({tname})...");
 
     // 0600 like Node: entries contain the module's post-transpile source.
-    let mut tmpfile =
-        match sys::Tmpfile::create_with_mode(state.dir_handle.fd(), tmpname_zstr, 0o600) {
-            Ok(t) => t,
-            Err(e) => {
-                cclog!("failed. {}\n", errno_name(&e));
-                return Err(());
-            }
-        };
-    let _close = sys::CloseOnDrop::new(tmpfile.fd);
+    let tmpfile = match sys::Tmpfile::create_with_mode(state.dir_handle.fd(), tmpname_zstr, 0o600) {
+        Ok(t) => t,
+        Err(e) => {
+            cclog!("failed. {}\n", errno_name(&e));
+            return Err(());
+        }
+    };
 
     let tmp_display = if logging {
         format!(
@@ -1065,8 +963,7 @@ fn write_persist_job_locked(
     header_bytes[8..12].copy_from_slice(&cache_size.to_le_bytes());
     header_bytes[12..12 + HASH_SIZE].copy_from_slice(&job.code_hash);
     header_bytes[12 + HASH_SIZE..HEADER_SIZE].copy_from_slice(&cache_hash);
-    // ManuallyDrop: the fd is owned by `_close` above.
-    let file = core::mem::ManuallyDrop::new(sys::File::from_fd(tmpfile.fd));
+    let file = &tmpfile.file;
     let write_all = || -> sys::Maybe<()> {
         file.pwrite_all(&header_bytes, 0)?;
         file.pwrite_all(&job.code, HEADER_SIZE as i64)?;
@@ -1076,28 +973,26 @@ fn write_persist_job_locked(
     };
     if let Err(e) = write_all() {
         cclog!("failed: {}\n", errno_name(&e));
-        let _ = sys::unlinkat(state.dir_handle.fd(), tmpname_zstr);
         return Err(());
     }
     cclog!("success\n");
 
     let mut dest_z = [0u8; 17];
     dest_z[..16].copy_from_slice(&basename);
-    let dest_zstr = ZStr::from_buf(&dest_z, 16);
+    let dest_zstr = ZStr::from_slice_with_nul(&dest_z);
     let final_display = if logging {
         format!(
             "{}{}{}",
             state.dir.as_bstr(),
             SEP as char,
-            core::str::from_utf8(&basename).expect("hex")
+            basename.as_bstr()
         )
     } else {
         String::new()
     };
     cclog!("[compile cache] Renaming {tmp_display} to {final_display}...");
-    if let Err(e) = tmpfile.finish(dest_zstr) {
+    if let Err((e, _)) = tmpfile.finish(dest_zstr) {
         cclog!("failed: {}\n", errno_name(&e));
-        let _ = sys::unlinkat(state.dir_handle.fd(), tmpname_zstr);
         return Err(());
     }
     cclog!("success\n");
@@ -1117,12 +1012,12 @@ fn persist_pass() {
     // Phase 2: generate bytecode, unlocked.
     let mut generated: Vec<(PersistJob, Option<Box<[u8]>>)> = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let blob = generate_bytecode(job.format, &job.code, &job.filename);
+        let blob = generate_bytecode(job.system.into(), &job.code, &job.filename);
         if blob.is_none() {
             cclog!(
                 "[compile cache] generating cache for {} {} failed, skipping\n",
-                type_name(job.is_cjs),
-                display_name(&job.filename, job.is_cjs)
+                type_name(job.system),
+                display_name(&job.filename, job.system)
             );
         }
         generated.push((job, blob));
@@ -1208,17 +1103,14 @@ pub fn persist_now() {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-/// # Safety
-/// `dir` is null or a live `BunString`; both out-params are valid for write.
-pub unsafe extern "C" fn Bun__NodeCompileCache__enable(
-    dir: *const BunString,
+pub extern "C" fn Bun__NodeCompileCache__enable(
+    dir: Option<&BunString>,
     // -1 = not specified (fall back to NODE_COMPILE_CACHE_PORTABLE).
     portable: i32,
-    out_directory: *mut BunString,
-    out_message: *mut BunString,
+    out_directory: &mut core::mem::MaybeUninit<BunString>,
+    out_message: &mut core::mem::MaybeUninit<BunString>,
 ) -> i32 {
-    // SAFETY: C++ passes null or a live BunString plus valid out-params.
-    let dir_utf8 = unsafe { dir.as_ref() }.map(|d| d.to_utf8());
+    let dir_utf8 = dir.map(|d| d.to_utf8());
     let dir_slice = dir_utf8.as_ref().map(|d| d.slice());
     let result = enable(
         dir_slice,
@@ -1228,15 +1120,28 @@ pub unsafe extern "C" fn Bun__NodeCompileCache__enable(
             Some(portable != 0)
         },
     );
-    if let Some(directory) = result.directory {
-        // SAFETY: out-param is valid for write per fn contract.
-        unsafe { out_directory.write(BunString::clone_utf8(&directory)) };
+    match result {
+        EnableResult::Failed { message } => {
+            out_message.write(BunString::clone_utf8(message.as_bytes()));
+            STATUS_FAILED
+        }
+        EnableResult::Enabled { directory } => {
+            out_directory.write(BunString::clone_utf8(&directory));
+            STATUS_ENABLED
+        }
+        EnableResult::AlreadyEnabled { directory } => {
+            if let Some(directory) = directory {
+                out_directory.write(BunString::clone_utf8(&directory));
+            }
+            STATUS_ALREADY_ENABLED
+        }
+        EnableResult::Disabled => {
+            out_message.write(BunString::clone_utf8(
+                b"Disabled by NODE_DISABLE_COMPILE_CACHE",
+            ));
+            STATUS_DISABLED
+        }
     }
-    if let Some(message) = result.message {
-        // SAFETY: out-param is valid for write per fn contract.
-        unsafe { out_message.write(BunString::clone_utf8(message.as_bytes())) };
-    }
-    result.status
 }
 
 /// The C++ caller `transferToJS()`s the result.

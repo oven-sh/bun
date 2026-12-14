@@ -54,9 +54,8 @@ fn fmt_size(bytes: u64) -> bfmt::SizeFormatter {
 }
 
 /// Generates the JSON fragment for a single output chunk.
-/// Called during parallel chunk generation in postProcessJSChunk/postProcessCSSChunk.
-/// The result is stored in chunk.metafile_chunk_json and assembled later.
-pub(crate) fn generate_chunk_json(
+/// Runs after the chunk's output is emitted: "bytes" is only known then.
+fn generate_chunk_json(
     c: &LinkerContext,
     chunk: &Chunk,
     chunks: &[Chunk],
@@ -71,9 +70,7 @@ pub(crate) fn generate_chunk_json(
     write_json_string(&mut json, &chunk.final_rel_path)?;
     json.extend_from_slice(b": {");
 
-    // Write bytes
-    let chunk_bytes = chunk.intermediate_output.get_size();
-    write!(json, "\n      \"bytes\": {}", chunk_bytes)?;
+    write!(json, "\n      \"bytes\": {}", chunk.final_output_size)?;
 
     // Write inputs for this output (bytesInOutput is pre-computed during chunk generation)
     json.extend_from_slice(b",\n      \"inputs\": {");
@@ -84,7 +81,7 @@ pub(crate) fn generate_chunk_json(
         let file_source_index = *file_source_index;
         // Counters are `AtomicUsize` because they're populated by the parallel
         // codegen workers; metafile emission runs strictly after the
-        // `group.wait()` join in `generate_chunks_in_parallel`, so a relaxed
+        // `each_iter` join in `generate_chunks_in_parallel`, so a relaxed
         // load observes the final value.
         let bytes_in_output = bytes_in_output.load(core::sync::atomic::Ordering::Relaxed);
         if file_source_index as usize >= sources.len() {
@@ -199,11 +196,11 @@ pub(crate) fn generate_chunk_json(
     Ok(json.into_boxed_slice())
 }
 
-/// Assembles the final metafile JSON from pre-built chunk fragments.
-/// Called after all chunks have been generated in parallel.
+/// Assembles the final metafile JSON.
+/// Called after `generate_chunks_in_parallel` has emitted every chunk's output.
 /// Chunk references (unique_keys) are resolved to their final output paths.
 /// The caller is responsible for freeing the returned slice.
-pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Result<Box<[u8]>> {
+pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box<[u8]>> {
     // Use StringJoiner so we can use breakOutputIntoPieces to resolve chunk references
     let mut j = StringJoiner::default();
     // errdefer j.deinit() — handled by Drop
@@ -237,6 +234,27 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
         }
     }
 
+    // A split `import()` / `require()` record names its target's chunk
+    // (`compute_cross_chunk_dependencies`); "entryPoint" adds the input.
+    let mut entry_of_chunk: StringHashMap<u32> = StringHashMap::default();
+    for chunk in chunks.iter() {
+        if chunk.entry_point.is_entry_point() && !chunk.unique_key.is_empty() {
+            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index())?;
+        }
+    }
+
+    // A file that is bundled for the server and for a page has a source for each, and one entry in "inputs".
+    let mut sources_of_path: StringHashMap<Vec<u32>> = StringHashMap::default();
+    for (i, source) in sources.iter().enumerate() {
+        if i != Index::RUNTIME.get() as usize
+            && seen_sources.is_set(i)
+            && !source.path.text.is_empty()
+        {
+            let same_path = sources_of_path.get_or_put(source.path.pretty)?.value_ptr;
+            same_path.push(i as u32);
+        }
+    }
+
     // Write inputs
     let mut source_index: u32 = 0;
     while (source_index as usize) < sources.len() {
@@ -263,6 +281,10 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
         if path.is_empty() {
             continue;
         }
+        let same_path = sources_of_path.get(path).map_or(&[][..], Vec::as_slice);
+        if same_path.first() != Some(&source_index) {
+            continue;
+        }
 
         if !first_input {
             j.push_static(b",");
@@ -281,26 +303,27 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
         }
         {
             let mut buf: Vec<u8> = Vec::new();
-            write!(buf, ": {{\n      \"bytes\": {}", source.contents.len())?;
+            let bytes = same_path
+                .iter()
+                .map(|&i| sources[i as usize].contents.len());
+            write!(buf, ": {{\n      \"bytes\": {}", bytes.max().unwrap_or(0))?;
             j.push_owned(buf.into_boxed_slice());
         }
 
         // Write imports
         j.push_static(b",\n      \"imports\": [");
-        if (source_index as usize) < import_records_list.len() {
-            let import_records = &import_records_list[source_index as usize];
-            let mut first_import = true;
+        let mut written: Vec<Vec<u8>> = Vec::new();
+        for &same in same_path {
+            let Some(import_records) = import_records_list.get(same as usize) else {
+                continue;
+            };
+            let written_before = written.len();
             for record in import_records.as_slice() {
                 if record.kind == ImportKind::Internal {
                     continue;
                 }
 
-                if !first_import {
-                    j.push_static(b",");
-                }
-                first_import = false;
-
-                j.push_static(b"\n        {\n          \"path\": ");
+                let mut import = b"\n        {\n          \"path\": ".to_vec();
                 // Bundled imports use the target source's pretty path (same string as the
                 // "inputs" key). `record.path.text` is unreliable here: dedup can set
                 // `source_index` without rewriting the path. Externals/chunk refs fall through.
@@ -318,29 +341,24 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
                     }
                     record.path.text
                 };
-                {
-                    let mut buf: Vec<u8> = Vec::new();
-                    write!(
-                        buf,
-                        "{}",
-                        bfmt::format_json_string_utf8(import_path, Default::default())
-                    )?;
-                    j.push_owned(buf.into_boxed_slice());
-                }
-                j.push_static(b",\n          \"kind\": \"");
-                j.push_static(record.kind.label());
-                j.push_static(b"\"");
+                write_json_string(&mut import, import_path)?;
+                import.extend_from_slice(b",\n          \"kind\": \"");
+                import.extend_from_slice(record.kind.label());
+                import.extend_from_slice(b"\"");
 
                 // Add "original" field if different from path
                 if !record.original_path.is_empty() && record.original_path != import_path {
-                    j.push_static(b",\n          \"original\": ");
-                    let mut buf: Vec<u8> = Vec::new();
-                    write!(
-                        buf,
-                        "{}",
-                        bfmt::format_json_string_utf8(record.original_path, Default::default())
-                    )?;
-                    j.push_owned(buf.into_boxed_slice());
+                    import.extend_from_slice(b",\n          \"original\": ");
+                    write_json_string(&mut import, record.original_path)?;
+                }
+
+                if record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK)
+                    && let Some(&entry_point) = entry_of_chunk.get(record.path.text)
+                    && let Some(entry_source) = sources.get(entry_point as usize)
+                    && !entry_source.path.pretty.is_empty()
+                {
+                    import.extend_from_slice(b",\n          \"entryPoint\": ");
+                    write_json_string(&mut import, entry_source.path.pretty)?;
                 }
 
                 // Add "external": true for external imports
@@ -349,7 +367,7 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
                     .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
                     || !record.source_index.is_valid()
                 {
-                    j.push_static(b",\n          \"external\": true");
+                    import.extend_from_slice(b",\n          \"external\": true");
                 }
 
                 // Add "with" for import attributes (json, toml, text loaders)
@@ -364,14 +382,24 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
                         _ => None,
                     };
                     if let Some(wt) = with_type {
-                        j.push_static(b",\n          \"with\": { \"type\": \"");
-                        j.push_static(wt);
-                        j.push_static(b"\" }");
+                        import.extend_from_slice(b",\n          \"with\": { \"type\": \"");
+                        import.extend_from_slice(wt);
+                        import.extend_from_slice(b"\" }");
                     }
                 }
 
-                j.push_static(b"\n        }");
+                import.extend_from_slice(b"\n        }");
+                // The other sources of the path have most imports in common with the first.
+                if !written[..written_before].contains(&import) {
+                    written.push(import);
+                }
             }
+        }
+        for (i, import) in written.into_iter().enumerate() {
+            if i > 0 {
+                j.push_static(b",");
+            }
+            j.push_owned(import.into_boxed_slice());
         }
         j.push_static(b"\n      ]");
 
@@ -406,7 +434,6 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
 
     j.push_static(b"\n  },\n  \"outputs\": {");
 
-    // Write outputs by joining pre-built chunk JSON fragments
     let mut first_output = true;
     for chunk in chunks.iter() {
         if chunk.final_rel_path.is_empty() {
@@ -419,9 +446,7 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
         first_output = false;
 
         j.push_static(b"\n    ");
-        // `push_static` borrows for the
-        // lifetime of the joiner (`chunk.metafile_chunk_json: Box<[u8]>` outlives `j`).
-        j.push_static(&chunk.metafile_chunk_json);
+        j.push_owned(generate_chunk_json(c, chunk, chunks)?);
     }
 
     j.push_static(b"\n  }\n}\n");
@@ -433,11 +458,6 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
 
     // Break output into pieces and resolve chunk references to final paths
     let alloc = c.arena();
-    // SAFETY: every borrowed node in `j` points into `chunk.metafile_chunk_json`,
-    // parse-graph data (import-record kind labels), or `'static` literals, all of
-    // which outlive `intermediate` — it is consumed by `code()` below while `chunks`
-    // and `c` are still alive.
-    let mut j = unsafe { j.detach_lifetime() };
     let mut intermediate = c.break_output_into_pieces(
         alloc,
         &mut j,
@@ -449,13 +469,13 @@ pub(crate) fn generate(c: &mut LinkerContext, chunks: &mut [Chunk]) -> crate::Re
     // `&chunks[0]` directly — overlapping shared borrows are fine.
     let code_result = intermediate.code(
         None,
-        parse_graph,
+        c.bundle,
         &c.graph,
         b"", // no import prefix for metafile
         &chunks[0],
         chunks,
         None, // no display size
-        ReferencePathStyle::ImporterRelative,
+        ReferencePathStyle::Metafile,
         SourceMapShiftTracking::Disabled,
     )?;
 
@@ -742,7 +762,6 @@ impl<'a> JsonParser<'a> {
 struct InputFileInfo<'a> {
     path: &'a [u8],
     bytes_in_output: u64,
-    import_count: u32,
     is_node_modules: bool,
     format: &'a [u8],
 }
@@ -759,6 +778,19 @@ struct ImportedByInfo<'a> {
 
 struct PathOnly<'a> {
     path: &'a [u8],
+}
+
+/// The target of an `inputs[..].imports[..]` edge and whether the edge is external.
+/// A split `import()` / `require()` has the output chunk in "path" and `"external": true`;
+/// its "entryPoint" is the bundled input it loads, so it is reported as that input.
+fn import_target(imp: &JsonObject) -> (Option<&JsonValue>, bool) {
+    match imp.get(b"entryPoint") {
+        Some(entry_point) => (Some(entry_point), false),
+        None => (
+            imp.get(b"path"),
+            matches!(imp.get(b"external"), Some(JsonValue::Bool(true))),
+        ),
+    }
 }
 
 /// Generates a markdown visualization of the module graph from metafile JSON.
@@ -866,7 +898,6 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
         let mut info = InputFileInfo {
             path,
             bytes_in_output: module_bytes,
-            import_count: 0,
             is_node_modules,
             format: b"",
         };
@@ -892,16 +923,14 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
         // Build reverse dependency map
         if let Some(imps) = input_obj.get(b"imports") {
             if let JsonValue::Array(imps_arr) = imps {
-                info.import_count = u32::try_from(imps_arr.len()).expect("int cast");
                 for imp in imps_arr.iter() {
                     if let JsonValue::Object(imp_obj) = imp {
-                        if let Some(ext) = imp_obj.get(b"external") {
-                            if let JsonValue::Bool(true) = ext {
-                                external_count += 1;
-                                continue;
-                            }
+                        let (imp_path, is_external) = import_target(imp_obj);
+                        if is_external {
+                            external_count += 1;
+                            continue;
                         }
-                        if let Some(imp_path) = imp_obj.get(b"path") {
+                        if let Some(imp_path) = imp_path {
                             if let JsonValue::String(target) = imp_path {
                                 // Try to find the matching input key for this import
                                 // The import path may be absolute while input keys are relative
@@ -917,14 +946,8 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                     for (input_key, _) in inputs_obj.iter() {
                                         // Check if target ends with the input key
                                         if target.ends_with(input_key) {
-                                            // Make sure it's a path boundary (preceded by / or \ or start)
-                                            if target.len() == input_key.len()
-                                                || (target.len() > input_key.len()
-                                                    && (target[target.len() - input_key.len() - 1]
-                                                        == b'/'
-                                                        || target
-                                                            [target.len() - input_key.len() - 1]
-                                                            == b'\\'))
+                                            let before = &target[..target.len() - input_key.len()];
+                                            if (before.last()).is_none_or(|&b| bun_paths::is_sep(b))
                                             {
                                                 matched_key = Some(input_key);
                                                 break;
@@ -1353,7 +1376,8 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                     md.extend_from_slice(b"- **Imports**:\n");
                     for imp in imps_arr.iter() {
                         if let JsonValue::Object(imp_obj) = imp {
-                            let Some(path) = imp_obj.get(b"path") else {
+                            let (path, is_external) = import_target(imp_obj);
+                            let Some(path) = path else {
                                 continue;
                             };
                             let Some(kind) = imp_obj.get(b"kind") else {
@@ -1363,15 +1387,6 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                 (path, kind)
                             else {
                                 continue;
-                            };
-
-                            let is_external = 'blk: {
-                                if let Some(ext) = imp_obj.get(b"external") {
-                                    if let JsonValue::Bool(b) = ext {
-                                        break 'blk *b;
-                                    }
-                                }
-                                false
                             };
 
                             let original: Option<&[u8]> = 'blk: {
@@ -1537,16 +1552,9 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
             if let JsonValue::Array(imps_arr) = imps {
                 for imp in imps_arr.iter() {
                     if let JsonValue::Object(imp_obj) = imp {
-                        let is_ext = 'blk: {
-                            if let Some(ext) = imp_obj.get(b"external") {
-                                if let JsonValue::Bool(b) = ext {
-                                    break 'blk *b;
-                                }
-                            }
-                            false
-                        };
+                        let (imp_path, is_ext) = import_target(imp_obj);
 
-                        if let Some(imp_path) = imp_obj.get(b"path") {
+                        if let Some(imp_path) = imp_path {
                             if let JsonValue::String(imp_path_str) = imp_path {
                                 if is_ext {
                                     writeln!(

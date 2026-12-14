@@ -1434,7 +1434,7 @@ describe.concurrent("bundler", () => {
     },
     run: {
       file: "/test.js",
-      stdout: '{"inner":{"b":456},"a":123,"b":456}',
+      stdout: '{"inner":{"b":456},"a":123}',
     },
   });
   itBundled("importstar/ReExportStarEntryPointAndInnerFile", {
@@ -1955,6 +1955,19 @@ describe.concurrent("bundler", () => {
     dce: true,
     run: { stdout: "a ext" },
   });
+  // The enum members fold to the keys "ab" and "x". The first part of each
+  // folded string is "a" and "".
+  itBundled("importstar/MemberOfImportFoldedStringKey", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import * as ns from './lib'
+        enum K { AB = 'a' + 'b', X = '' + 'x' }
+        console.log(ns[K.AB], ns[K.X])
+      `,
+      "/lib.js": `export const a = 'a', ab = 'ab', x = 'x'`,
+    },
+    run: { stdout: "ab x" },
+  });
   for (const deprecatedNamespaceObjectSetters of [true, false]) {
     itBundled(`importstar/NamespaceObjectSetters${deprecatedNamespaceObjectSetters ? "Deprecated" : "Off"}`, {
       files: {
@@ -1997,6 +2010,22 @@ describe.concurrent("bundler", () => {
     run: {
       file: "/test.js",
       stdout: '{"inner":{"a":1,"b":2,"default":"d"},"innerDefault":"d","top":0}',
+    },
+  });
+  itBundled("importstar/NamespaceKeysInCodeUnitOrder", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from './c'
+        globalThis.ns = ns
+        console.log(Object.keys(globalThis.ns).join())
+      `,
+      // U+FF21 comes before U+20BB7 in UTF-8, and after it in UTF-16.
+      "/c.js": /* js */ `
+        export const \uFF21 = 1, \u{20BB7} = 2, z = 3
+      `,
+    },
+    run: {
+      stdout: "z,\u{20BB7},\uFF21",
     },
   });
 });

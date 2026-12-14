@@ -128,25 +128,25 @@ pub enum SystemErrno {
 }
 
 impl SystemErrno {
-    pub const MAX: u16 = 108;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 108;
 }
 
-#[allow(non_upper_case_globals)]
 pub mod uv_e {
     // Native `SystemErrno::$e as i32`; libuv-synthetic fallback for codes
     // Darwin lacks (ECHARSET / ENONET / EREMOTEIO / EUNATCH).
     macro_rules! __v {
         (CHARSET,  $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (NONET,    $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (REMOTEIO, $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (UNATCH,   $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         ($i:tt,    $e:tt, $uv:tt) => {
             super::SystemErrno::$e as i32

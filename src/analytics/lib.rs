@@ -299,6 +299,8 @@ pub mod features {
         58 => (xml_parse, "xml_parse", core = XML_PARSE),
         /// A standalone executable whose embedded bytecode was produced on a different os/arch/libc than the one running it.
         59 => (cross_compiled_bytecode, "cross_compiled_bytecode"),
+        /// A program whose functions were compiled to machine code ahead of time (`--aot`).
+        60 => (aot, "aot"),
     }
 
     // C++ declares these as `extern "C" size_t Bun__...;` and
@@ -450,7 +452,7 @@ pub mod generate_header {
         fn detect_use_msgx_on_macos_15_6_or_later() -> bool {
             let parsed = semver::Version::parse_utf8(for_os().version);
             let version = parsed.version.min();
-            parsed.valid && (version.major, version.minor) >= (15, 6)
+            parsed.is_valid() && (version.major, version.minor) >= (15, 6)
         }
 
         #[unsafe(no_mangle)]

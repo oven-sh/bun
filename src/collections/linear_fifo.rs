@@ -1,15 +1,10 @@
-// FIFO of fixed size `Copy` items, usually byte buffers, raw pointers or small
-// plain structs. The ring never runs item destructors, so `T: Copy` is the
-// contract; owning element types belong in `VecDeque`.
+// FIFO of fixed size items. It never drops them: types with `Drop` belong in `VecDeque`.
 
 use core::marker::PhantomData;
 use core::mem::{self, MaybeUninit};
 use core::ptr;
 
 use bun_alloc::AllocError;
-
-// 4096 is the conservative minimum page size on every platform Bun ships on.
-const PAGE_SIZE_MIN: usize = 4096;
 
 /// Backing-storage abstraction; `DYNAMIC` is true for the `.Dynamic` variant.
 // Trait + assoc-consts encode the structurally different layouts per
@@ -18,8 +13,8 @@ pub trait LinearFifoBuffer<T> {
     const POWERS_OF_TWO: bool;
     const DYNAMIC: bool;
 
-    fn as_slice(&self) -> &[T];
-    fn as_mut_slice(&mut self) -> &mut [T];
+    fn as_slice(&self) -> &[MaybeUninit<T>];
+    fn as_mut_slice(&mut self) -> &mut [MaybeUninit<T>];
     #[inline]
     fn len(&self) -> usize {
         self.as_slice().len()
@@ -34,11 +29,8 @@ pub trait LinearFifoBuffer<T> {
 
 /// Reinterpret `&[MaybeUninit<T>]` as `&[T]`. `MaybeUninit<T>` has identical
 /// layout to `T`; exposing uninitialized bytes as `T` is sound only when any
-/// bit pattern is a valid `T`. NOT every in-tree element type satisfies this:
-/// besides byte buffers and raw pointers, fifos today store `NonNull`-bearing
-/// enums (`bun_test::RefDataValue`) and the `event_loop::Task` enum — see the
+/// bit pattern is a valid `T`. Only the methods for `T: Copy` do that — see the
 /// `StaticBuffer` note below for the pending MaybeUninit accessor rework.
-/// Centralises the four per-buffer-kind casts behind one audited block.
 #[inline(always)]
 fn assume_init_slice<T>(s: &[MaybeUninit<T>]) -> &[T] {
     // SAFETY: see fn doc.
@@ -66,7 +58,7 @@ fn shift_down_one<T: Copy>(slice: &mut [T]) {
 
 #[cfg(debug_assertions)]
 #[inline(always)]
-fn poison<T>(slice: &mut [T], n: usize) {
+fn poison<T>(slice: &mut [MaybeUninit<T>], n: usize) {
     debug_assert!(n <= slice.len());
     // SAFETY: writing 0xAA into the byte representation of `n` slots that are
     // about to be logically discarded; never read as `T` again.
@@ -86,15 +78,10 @@ fn poison<T>(slice: &mut [T], n: usize) {
 // (`assume_init_slice`). The public API
 // (`writable_slice` hands out `&mut [T]` over not-yet-written slots) bakes in
 // the same exposure for every buffer kind. Sound only for `T` whose
-// any-bit-pattern is valid — and in-tree element types ALREADY violate that:
-// `RefDataValue` (NonNull<DescribeScope> payload) and the `Task` enum are
-// stored in fifos today, so materialising `&[T]` over uninitialized slots for
-// those types is latent UB.
+// any-bit-pattern is valid.
 // The fix is reworking the accessors to operate on `&[MaybeUninit<T>]` and
 // only assume-init the logically-written subranges; `writable_slice`-family
 // callers in other crates see the signature change, so that lives in #31835.
-// The `T: Copy` bound below only pins the no-destructor contract; it does not
-// close this gap.
 pub struct StaticBuffer<T, const N: usize>([MaybeUninit<T>; N]);
 
 impl<T, const N: usize> LinearFifoBuffer<T> for StaticBuffer<T, N> {
@@ -102,12 +89,12 @@ impl<T, const N: usize> LinearFifoBuffer<T> for StaticBuffer<T, N> {
     const DYNAMIC: bool = false;
 
     #[inline]
-    fn as_slice(&self) -> &[T] {
-        assume_init_slice(self.0.as_slice())
+    fn as_slice(&self) -> &[MaybeUninit<T>] {
+        &self.0
     }
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        assume_init_slice_mut(self.0.as_mut_slice())
+    fn as_mut_slice(&mut self) -> &mut [MaybeUninit<T>] {
+        &mut self.0
     }
 }
 
@@ -122,12 +109,12 @@ impl<T> LinearFifoBuffer<T> for DynamicBuffer<T> {
     const DYNAMIC: bool = true;
 
     #[inline]
-    fn as_slice(&self) -> &[T] {
-        assume_init_slice(&self.0)
+    fn as_slice(&self) -> &[MaybeUninit<T>] {
+        &self.0
     }
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        assume_init_slice_mut(&mut self.0)
+    fn as_mut_slice(&mut self) -> &mut [MaybeUninit<T>] {
+        &mut self.0
     }
 
     fn alloc_swap(&mut self, new_size: usize) -> Result<Box<[MaybeUninit<T>]>, AllocError> {
@@ -150,9 +137,10 @@ pub struct LinearFifo<T, B: LinearFifoBuffer<T>> {
 // re-exported as `bun_io::Write`), plus `std::io::Read`, `std::io::Write`,
 // and `core::fmt::Write` for std interop.
 
-impl<T: Copy, const N: usize> LinearFifo<T, StaticBuffer<T, N>> {
+impl<T, const N: usize> LinearFifo<T, StaticBuffer<T, N>> {
     /// `init` for `.Static`.
     pub fn init() -> Self {
+        const { assert!(!mem::needs_drop::<T>()) };
         Self {
             buf: StaticBuffer([const { MaybeUninit::uninit() }; N]),
             head: 0,
@@ -162,9 +150,10 @@ impl<T: Copy, const N: usize> LinearFifo<T, StaticBuffer<T, N>> {
     }
 }
 
-impl<T: Copy> LinearFifo<T, DynamicBuffer<T>> {
+impl<T> LinearFifo<T, DynamicBuffer<T>> {
     /// `init` for `.Dynamic`.
     pub fn init() -> Self {
+        const { assert!(!mem::needs_drop::<T>()) };
         Self {
             buf: DynamicBuffer(Box::new([])),
             head: 0,
@@ -175,9 +164,9 @@ impl<T: Copy> LinearFifo<T, DynamicBuffer<T>> {
 }
 
 // `pub fn deinit` → Drop. Dynamic frees `buf` via `Box` drop; Static is a
-// no-op. Items are never dropped, which is why every impl requires `T: Copy`.
+// no-op. Items are never dropped: `init` rejects a `T` that needs it.
 
-impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
+impl<T, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
     #[inline]
     fn buf_len(&self) -> usize {
         self.buf.len()
@@ -214,36 +203,8 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
             unsafe { ptr::copy(buf.add(head), buf, count) };
             self.head = 0;
         } else {
-            // Stable Rust cannot size a stack array by `size_of::<T>()`, so use
-            // a fixed byte scratch (page_size/2 bytes, no heap) and compute the
-            // element count at runtime.
-            //
-            // The scratch is a `[MaybeUninit<u8>; _]` (alignment 1). Reading or
-            // writing through it as `*mut T` would violate
-            // `ptr::copy_nonoverlapping`'s alignment precondition for any
-            // `align_of::<T>() > 1`, so the tmp↔buf transfers are done at byte
-            // granularity instead — `*mut u8` only requires 1-byte alignment,
-            // which both the scratch and `buf` (cast down from `*T`) satisfy.
-            let mut tmp_bytes = [MaybeUninit::<u8>::uninit(); PAGE_SIZE_MIN / 2];
-            let tmp_ptr: *mut u8 = tmp_bytes.as_mut_ptr().cast::<u8>();
-            let t_size = mem::size_of::<T>();
-            let tmp_len = (PAGE_SIZE_MIN / 2) / t_size;
-
-            while self.head != 0 {
-                let n = self.head.min(tmp_len);
-                let m = buf_len - n;
-                let buf = self.buf.as_mut_slice().as_mut_ptr();
-                // SAFETY: `tmp_bytes` is disjoint from `buf`. The tmp↔buf copies move
-                // `n * size_of::<T>()` raw bytes (no `T` typed access through
-                // the 1-aligned scratch). The buf→buf shift overlaps, so use
-                // `ptr::copy` (memmove); it operates on properly-aligned `*T`.
-                unsafe {
-                    ptr::copy_nonoverlapping(buf.cast::<u8>(), tmp_ptr, n * t_size);
-                    ptr::copy(buf.add(n), buf, m);
-                    ptr::copy_nonoverlapping(tmp_ptr, buf.add(m).cast::<u8>(), n * t_size);
-                }
-                self.head -= n;
-            }
+            self.buf.as_mut_slice().rotate_left(self.head);
+            self.head = 0;
         }
         // set unused area to undefined
         #[cfg(debug_assertions)]
@@ -281,7 +242,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
                 // After realign(), head==0 so readableSlice(0) == old[0..count].
                 // SAFETY: old and new are disjoint allocations.
                 unsafe {
-                    ptr::copy_nonoverlapping(old.as_ptr().cast::<T>(), new.as_mut_ptr(), count);
+                    ptr::copy_nonoverlapping(old.as_ptr(), new.as_mut_ptr(), count);
                 }
             }
             // `self.allocator.free(self.buf)` — `old` drops here.
@@ -308,7 +269,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
     }
 
     /// Returns a writable slice from the 'read' end of the fifo
-    fn readable_slice_mut(&mut self, offset: usize) -> &mut [T] {
+    fn readable_slice_mut(&mut self, offset: usize) -> &mut [MaybeUninit<T>] {
         if offset > self.count {
             return &mut [];
         }
@@ -336,15 +297,14 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         let mut start = self.head + offset;
         if start >= buf_len {
             start -= buf_len;
-            &buf[start..start + (self.count - offset)]
+            assume_init_slice(&buf[start..start + (self.count - offset)])
         } else {
             let end = (self.head + self.count).min(buf_len);
-            &buf[start..end]
+            assume_init_slice(&buf[start..end])
         }
     }
 
-    /// Discard first `count` items in the fifo
-    pub fn discard(&mut self, count: usize) {
+    fn advance_head(&mut self, count: usize) {
         debug_assert!(count <= self.count);
 
         #[cfg(debug_assertions)]
@@ -379,10 +339,39 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
             return None;
         }
         // SAFETY: buf[head] is in the readable region (count > 0); we move it
-        // out and immediately discard(1), so the slot is never read again.
-        let c = unsafe { ptr::read(self.buf.as_slice().as_ptr().add(self.head)) };
-        self.discard(1);
+        // out and immediately advance, so the slot is never read again.
+        let c = unsafe { (*self.buf.as_slice().as_ptr().add(self.head)).assume_init_read() };
+        self.advance_head(1);
         Some(c)
+    }
+
+    /// Returns number of items available in fifo
+    #[inline]
+    pub fn writable_length(&self) -> usize {
+        self.buf_len() - self.count
+    }
+
+    /// Write a single item to the fifo
+    pub fn write_item(&mut self, item: T) -> Result<(), AllocError> {
+        self.ensure_unused_capacity(1)?;
+        debug_assert!(self.count < self.buf_len());
+        let mut tail = self.head + self.count;
+        if B::POWERS_OF_TWO {
+            tail &= self.buf_len() - 1;
+        } else {
+            tail %= self.buf_len();
+        }
+        // SAFETY: `tail` is in-bounds (capacity reserved above).
+        unsafe { (*self.buf.as_mut_slice().as_mut_ptr().add(tail)).write(item) };
+        self.count += 1;
+        Ok(())
+    }
+}
+
+impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
+    /// Discard first `count` items in the fifo
+    pub fn discard(&mut self, count: usize) {
+        self.advance_head(count);
     }
 
     /// Read data from the fifo into `dst`, returns number of items copied.
@@ -405,12 +394,6 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         total - dst_left.len()
     }
 
-    /// Returns number of items available in fifo
-    #[inline]
-    pub fn writable_length(&self) -> usize {
-        self.buf_len() - self.count
-    }
-
     /// Returns the first section of writable buffer.
     /// Note that this may be of length 0.
     pub(crate) fn writable_slice(&mut self, offset: usize) -> &mut [T] {
@@ -421,7 +404,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         let head = self.head;
         let count = self.count;
         let writable = buf_len - count;
-        let buf = self.buf.as_mut_slice();
+        let buf = assume_init_slice_mut(self.buf.as_mut_slice());
         let tail = head + offset + count;
         if tail < buf_len {
             &mut buf[tail..]
@@ -474,27 +457,6 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         }
     }
 
-    /// Write a single item to the fifo
-    pub fn write_item(&mut self, item: T) -> Result<(), AllocError> {
-        self.ensure_unused_capacity(1)?;
-        self.write_item_assume_capacity(item);
-        Ok(())
-    }
-
-    pub fn write_item_assume_capacity(&mut self, item: T) {
-        let mut tail = self.head + self.count;
-        if B::POWERS_OF_TWO {
-            tail &= self.buf_len() - 1;
-        } else {
-            tail %= self.buf_len();
-        }
-        // SAFETY: `tail` is in-bounds (capacity reserved by caller). The slot is
-        // logically uninitialized `MaybeUninit<T>` storage; `ptr::write`
-        // initializes it without reading the prior bit-pattern.
-        unsafe { ptr::write(self.buf.as_mut_slice().as_mut_ptr().add(tail), item) };
-        self.update(1);
-    }
-
     /// Appends the data in `src` to the fifo.
     /// Allocates more memory as necessary
     pub fn write(&mut self, src: &[T]) -> Result<(), AllocError> {
@@ -528,12 +490,12 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         let slice_len = {
             let s = self.readable_slice_mut(0);
             let n = s.len().min(src.len());
-            s[..n].copy_from_slice(&src[..n]);
+            s[..n].write_copy_of_slice(&src[..n]);
             s.len()
         };
         if src.len() > slice_len {
             let slice2 = self.readable_slice_mut(slice_len);
-            slice2[..src.len() - slice_len].copy_from_slice(&src[slice_len..]);
+            slice2[..src.len() - slice_len].write_copy_of_slice(&src[slice_len..]);
         }
         Ok(())
     }
@@ -549,7 +511,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         } else {
             index %= self.buf_len();
         }
-        self.buf.as_slice()[index]
+        assume_init_slice(self.buf.as_slice())[index]
     }
 
     /// Returns the item at `offset`.
@@ -563,7 +525,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         } else {
             index %= self.buf_len();
         }
-        &mut self.buf.as_mut_slice()[index]
+        &mut assume_init_slice_mut(self.buf.as_mut_slice())[index]
     }
 
     /// Remove one item at `offset` and MOVE all items after it up one.

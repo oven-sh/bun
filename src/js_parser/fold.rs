@@ -3,7 +3,7 @@ use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
 
 use crate::p::P;
-use crate::parser::{self as js_parser, IdentifierOpts, RelocateVars, RelocateVarsMode};
+use crate::parser::{self as js_parser, RelocateVars, RelocateVarsMode, UsedAs};
 use bun_ast::ast_result::CommonJSNamedExport;
 use bun_ast::{self as js_ast, Binding, E, Expr, Flags, G, LocRef, S};
 
@@ -26,7 +26,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
         // We only support ascii ropes for now
         return Some(s.rope_len);
     }
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         if !s.data.iter().all(|&b| b < 128) {
             return None;
         }
@@ -38,7 +38,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
 
 #[inline]
 fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         s.data == other
     } else {
         let s16 = s.slice16();
@@ -48,7 +48,7 @@ fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
 
 // File-split mixin pattern: a direct `impl P` block.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn maybe_relocate_vars_to_top_level(
         &mut self,
         decls: &[G::Decl],
@@ -56,23 +56,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> RelocateVars {
         let p = self;
         // Only do this when the scope is not already top-level and when we're not inside a function.
-        if p.current_scope == p.module_scope {
+        if p.is_in_module_scope() {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
             };
         }
 
-        // `StoreRef<Scope>` (Copy + safe `Deref`) lets the parent-chain walk
-        // run without raw-pointer `unsafe` and without borrowing `p`.
-        let mut scope = p.current_scope_ref();
-        while !scope.kind_stops_hoisting() {
-            let parent = scope.parent;
-            debug_assert!(parent.is_some());
-            scope = parent.unwrap();
-        }
+        let scope = p.open_scopes().find(|s| s.kind_stops_hoisting()).unwrap();
 
-        if scope != p.module_scope {
+        if scope.loc != js_parser::LOC_MODULE_SCOPE {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
@@ -81,11 +74,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let mut value: Expr = Expr::EMPTY;
         for decl in decls {
-            // Derive `*mut P` from the live `&mut Self` so the trampoline's
-            // `&mut *ctx` reborrows under the active Unique tag (see Binding.rs).
-            let wrapper = p.to_expr_wrapper_hoisted;
-            let ctx = core::ptr::addr_of_mut!(*p).cast::<core::ffi::c_void>();
-            let binding = Binding::to_expr(&decl.binding, ctx, wrapper);
+            let binding =
+                Binding::to_expr(&decl.binding, p.arena, p, Self::wrap_identifier_hoisting);
             if let Some(decl_value) = decl.value {
                 value = Expr::join_with_comma(value, Expr::assign(binding, decl_value));
             } else if mode == RelocateVarsMode::ForInOrForOf {
@@ -112,6 +102,66 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
+    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
+        if !self.options.features.is_library
+            || !self.options.bundle
+            || self.options.output_format != js_parser::options::Format::Cjs
+            || self.is_control_flow_dead
+            || self.is_revisit_for_substitution
+            || self.is_source_runtime()
+        {
+            return;
+        }
+        if !self.import_meta_ref.is_valid() {
+            self.import_meta_ref =
+                self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
+        }
+        self.record_usage(self.import_meta_ref);
+        self.import_metas.push((loc, b""));
+    }
+
+    fn note_property_of_import_meta(&mut self, loc: bun_ast::Loc, name: &'a [u8]) {
+        if matches!(name, b"main" | b"hot") {
+            self.forget_import_meta(loc);
+        } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
+            it.1 = name;
+            if is_inlined_in_commonjs(name) {
+                self.ignore_usage(self.import_meta_ref);
+            }
+        }
+    }
+
+    pub(crate) fn forget_import_meta(&mut self, loc: bun_ast::Loc) {
+        if let Some(index) = self.import_metas.iter().rposition(|it| it.0 == loc) {
+            self.import_metas.remove(index);
+            self.ignore_usage(self.import_meta_ref);
+        }
+    }
+
+    pub(crate) fn warn_about_import_metas(&self) {
+        if !js_ast::Kind::Warn.should_print(self.log().level.get()) {
+            return;
+        }
+        for &(loc, name) in &self.import_metas {
+            let (dot, value) = match name {
+                b"" => ("", "an empty object"),
+                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                _ => (".", "undefined"),
+            };
+            let note = b"Use the \"esm\" output format to keep \"import.meta\"";
+            self.log().add_range_warning_fmt_with_notes(
+                Some(self.source),
+                js_ast::Range { loc, len: 0 },
+                Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
+                format_args!(
+                    "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
+                    bstr::BStr::new(name)
+                ),
+            );
+        }
+    }
+
     // EDot nodes represent a property access. This function may return an
     // expression to replace the property access with. It assumes that the
     // target of the EDot expression has already been visited.
@@ -121,14 +171,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         target: js_ast::Expr,
         name: &'a [u8],
         name_loc: bun_ast::Loc,
-        identifier_opts: IdentifierOpts,
+        used_as: UsedAs,
     ) -> Option<Expr> {
         let p = self;
         let name_static = E::Str::new(name);
 
-        let can_track_dynamic_import_member = identifier_opts.assign_target()
-            == js_ast::AssignTarget::None
-            && !identifier_opts.is_delete_target();
+        let can_track_dynamic_import_member = !used_as.is_assigned_or_deleted();
 
         // Loop + match with mutable scrutinee (a restartable switch).
         let mut sw_data = target.data;
@@ -173,25 +221,34 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
                 js_ast::ExprData::EIdentifier(id) => {
-                    // Dynamic-import / require namespace local: record the alias so
-                    // the importee can drop unreferenced exports and leave the
-                    // access intact. An assign/delete target leaves the use
-                    // counted (namespace escapes).
+                    // A local holding one module's namespace (`const ns = await
+                    // import(…)`) reads its exports as `import * as ns` does:
+                    // `ns.a` becomes an import item of that record, below.
+                    let mut dynamic_record = None;
                     if p.dynamic_import_namespace_locals.contains_key(&id.ref_) {
                         if can_track_dynamic_import_member {
-                            if let Some(map) = p.import_items_for_namespace.get_mut(&id.ref_) {
-                                map.put(
-                                    name,
-                                    LocRef {
-                                        loc: name_loc,
-                                        ref_: bun_ast::Ref::NONE,
-                                    },
-                                )
-                                .expect("oom");
-                                p.note_tracked_namespace_use(id.ref_);
-                            }
+                            dynamic_record = p.dynamic_import_item_record(id.ref_, name);
                         }
-                        break 'sw;
+                        // Otherwise record the alias so the importee can drop
+                        // unreferenced exports, and leave the access intact. An
+                        // assign/delete target leaves the use counted (namespace
+                        // escapes).
+                        if dynamic_record.is_none() {
+                            if can_track_dynamic_import_member {
+                                if let Some(map) = p.import_items_for_namespace.get_mut(&id.ref_) {
+                                    map.put(
+                                        name,
+                                        LocRef {
+                                            loc: name_loc,
+                                            ref_: bun_ast::Ref::NONE,
+                                        },
+                                    )
+                                    .expect("oom");
+                                    p.note_tracked_namespace_use(id.ref_);
+                                }
+                            }
+                            break 'sw;
+                        }
                     }
                     // Rewrite property accesses on explicit namespace imports as an identifier.
                     // This lets us replace them easily in the printer to rebind them to
@@ -215,7 +272,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         loc: name_loc,
                                         ref_: new_ref,
                                     };
-                                    // SAFETY: module_scope is arena-owned and valid for the parser lifetime.
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
 
                                     p.import_items_for_namespace
@@ -232,6 +288,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     // generated.
                                     symbol.import_item_status =
                                         bun_ast::ImportItemStatus::Generated;
+                                    // Not bound to an export, it reads `ns.a`.
+                                    if let Some(import_record_index) = dynamic_record {
+                                        symbol.namespace_alias =
+                                            Some(bun_alloc::ast_box(G::NamespaceAlias {
+                                                namespace_ref: id.ref_,
+                                                alias: js_ast::StoreStr::new(name),
+                                                import_record_index,
+                                                was_originally_property_access: true,
+                                            }));
+                                    }
 
                                     new_ref
                                 }
@@ -245,28 +311,34 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             // imported module end up in the same module group and the namespace
                             // symbol has never been captured, then we don't need to generate
                             // any code for the namespace at all.
-                            p.ignore_usage(id.ref_);
+                            //
+                            // A local holding an `import()` / `require()` namespace is a
+                            // declaration, and an item the linker does not bind prints
+                            // `ns.a`. Its use stays counted, as an accounted-for read, so
+                            // single-use substitution never drops the declaration from
+                            // under it.
+                            if dynamic_record.is_some() {
+                                p.note_tracked_namespace_use(id.ref_);
+                            } else {
+                                p.ignore_usage(id.ref_);
+                            }
 
                             // Track how many times we've referenced this symbol
                             p.record_usage(ref_);
+                            if used_as.is_callee() {
+                                p.symbols[ref_.inner_index() as usize].set_called_as_method(true);
+                            }
 
-                            return Some(
-                                p.handle_identifier(
-                                    name_loc,
-                                    E::Identifier {
-                                        ref_,
-                                        ..Default::default()
-                                    },
-                                    Some(name),
-                                    IdentifierOpts::new()
-                                        .with_assign_target(identifier_opts.assign_target())
-                                        .with_is_call_target(identifier_opts.is_call_target())
-                                        .with_is_delete_target(identifier_opts.is_delete_target())
-                                        // If this expression is used as the target of a call expression, make
-                                        // sure the value of "this" is preserved.
-                                        .with_was_originally_identifier(false),
-                                ),
-                            );
+                            return Some(p.handle_identifier(
+                                name_loc,
+                                E::Identifier {
+                                    ref_,
+                                    ..Default::default()
+                                },
+                                Some(name),
+                                used_as,
+                                false,
+                            ));
                         }
                     }
 
@@ -274,11 +346,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if identifier_opts.is_call_target() && name == b"require" {
+                        if used_as == UsedAs::CallTarget && name == b"require" {
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
-                            if identifier_opts.assign_target() != js_ast::AssignTarget::None {
+                            if used_as.is_assigned() {
                                 p.commonjs_module_exports_assigned_deoptimized = true;
                             }
 
@@ -293,9 +365,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             //  module.exports += { };
                             //  delete module.exports = {};
                             //  module.exports()
-                            if !(identifier_opts.is_call_target()
-                                || identifier_opts.is_delete_target())
-                                && identifier_opts.assign_target() == js_ast::AssignTarget::Replace
+                            if used_as == UsedAs::AssignTarget
                                 && matches!(p.stmt_expr_value, js_ast::ExprData::EBinary(_))
                                 && p.stmt_expr_value
                                     .e_binary()
@@ -309,7 +379,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     .expect("infallible: variant checked");
                                 let deopt =
                                     // if it's not top-level, don't do this
-                                    p.module_scope != p.current_scope
+                                    !p.is_in_module_scope()
                                     // if you do
                                     //
                                     // exports.foo = 123;
@@ -396,39 +466,29 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             // Deoptimizations:
                             //      delete module.exports
                             //      module.exports();
-                            if identifier_opts.is_call_target()
-                                || identifier_opts.is_delete_target()
-                                || identifier_opts.assign_target() != js_ast::AssignTarget::None
-                            {
+                            if used_as == UsedAs::CallTarget || used_as.is_assigned_or_deleted() {
                                 p.deoptimize_common_js_named_exports();
                                 return None;
                             }
 
                             // rewrite `module.exports` to `exports`
+                            p.module_exports_rewrite_count += 1;
                             return Some(Expr {
                                 data: js_ast::ExprData::ESpecial(E::Special::ModuleExports),
                                 loc: name_loc,
                             });
-                        } else if p.options.bundle
-                            && name == b"id"
-                            && identifier_opts.assign_target() == js_ast::AssignTarget::None
-                        {
+                        } else if p.options.bundle && name == b"id" && !used_as.is_assigned() {
                             // inline module.id
                             p.ignore_usage(p.module_ref);
                             return Some(p.new_expr(e_string_init(p.source.path.pretty), name_loc));
-                        } else if p.options.bundle
-                            && name == b"filename"
-                            && identifier_opts.assign_target() == js_ast::AssignTarget::None
+                        } else if p.options.bundle && name == b"filename" && !used_as.is_assigned()
                         {
                             // inline module.filename
                             p.ignore_usage(p.module_ref);
                             return Some(
                                 p.new_expr(e_string_init(p.source.path.name().filename), name_loc),
                             );
-                        } else if p.options.bundle
-                            && name == b"path"
-                            && identifier_opts.assign_target() == js_ast::AssignTarget::None
-                        {
+                        } else if p.options.bundle && name == b"path" && !used_as.is_assigned() {
                             // inline module.path
                             p.ignore_usage(p.module_ref);
                             return Some(p.new_expr(e_string_init(p.source.path.pretty), name_loc));
@@ -438,7 +498,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if p.should_unwrap_common_js_to_esm() {
                         if !p.is_control_flow_dead && id.ref_.eql(p.exports_ref) {
                             if !p.commonjs_named_exports_deoptimized {
-                                if identifier_opts.is_delete_target() {
+                                if used_as == UsedAs::DeleteTarget {
                                     p.deoptimize_common_js_named_exports();
                                     return None;
                                 }
@@ -455,7 +515,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     );
                                     let new_ref =
                                         p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
-                                    // SAFETY: module_scope is arena-owned and valid for 'a.
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
                                     p.commonjs_named_exports
                                         .put(
@@ -466,6 +525,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                                     ref_: new_ref,
                                                 },
                                                 needs_decl: true,
+                                                assign_count: 0,
+                                                decl_value: Default::default(),
                                             },
                                         )
                                         .expect("unreachable");
@@ -475,6 +536,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     }
                                     new_ref
                                 };
+                                p.note_commonjs_export_use(name, ref_, used_as);
 
                                 p.ignore_usage(id.ref_);
                                 p.record_usage(ref_);
@@ -487,7 +549,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                     name_loc,
                                 ));
                             } else if p.options.features.commonjs_at_runtime
-                                && identifier_opts.assign_target() != js_ast::AssignTarget::None
+                                && used_as.is_assigned()
                             {
                                 p.has_commonjs_export_names = true;
                             }
@@ -496,8 +558,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                     // Handle references to namespaces or namespace members
                     if matches!(p.ts_namespace.expr, js_ast::ExprData::EIdentifier(e) if id.ref_.eql(e.ref_))
-                        && identifier_opts.assign_target() == js_ast::AssignTarget::None
-                        && !identifier_opts.is_delete_target()
+                        && !used_as.is_assigned_or_deleted()
                     {
                         return Self::maybe_rewrite_property_access_for_namespace(
                             p, name, &target, loc, name_loc,
@@ -530,9 +591,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             //   1) Objects with a single property
                             //   2) Not a method, not a computed property
                             if obj.properties.len_u32() == 1
-                                && !identifier_opts.is_delete_target()
-                                && identifier_opts.assign_target() == js_ast::AssignTarget::None
-                                && !identifier_opts.is_call_target()
+                                && !used_as.is_assigned_or_deleted()
+                                && used_as != UsedAs::CallTarget
                             {
                                 let prop: &G::Property = &obj.properties.slice()[0];
                                 if let (Some(value), Some(key)) = (prop.value, prop.key) {
@@ -555,6 +615,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
+                    p.note_property_of_import_meta(target.loc, name);
+
                     if name == b"main" {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
@@ -592,7 +654,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             return Some(p.new_expr(e_string_init(p.source.path.text), name_loc));
                         } else if name == b"url" {
                             // Inline import.meta.url as file:// URL
-                            let bunstr = bun_core::String::from_bytes(p.source.path.text);
+                            let bunstr = bun_core::StringView::from_bytes(p.source.path.text);
                             let url = p.arena.alloc_slice_copy(
                                 format!("{}", bun_url::file_url_from_string(&bunstr)).as_bytes(),
                             );
@@ -623,8 +685,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // EDot and EIndex are handled with structurally identical arms.
                 js_ast::ExprData::EDot(data) => {
                     if matches!(p.ts_namespace.expr, js_ast::ExprData::EDot(ns_data) if data.as_ptr() == ns_data.as_ptr())
-                        && identifier_opts.assign_target() == js_ast::AssignTarget::None
-                        && !identifier_opts.is_delete_target()
+                        && !used_as.is_assigned_or_deleted()
                     {
                         return Self::maybe_rewrite_property_access_for_namespace(
                             p, name, &target, loc, name_loc,
@@ -633,8 +694,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
                 js_ast::ExprData::EIndex(data) => {
                     if matches!(p.ts_namespace.expr, js_ast::ExprData::EIndex(ns_data) if data.as_ptr() == ns_data.as_ptr())
-                        && identifier_opts.assign_target() == js_ast::AssignTarget::None
-                        && !identifier_opts.is_delete_target()
+                        && !used_as.is_assigned_or_deleted()
                     {
                         return Self::maybe_rewrite_property_access_for_namespace(
                             p, name, &target, loc, name_loc,
@@ -646,7 +706,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         if p.should_unwrap_common_js_to_esm() {
                             if !p.is_control_flow_dead {
                                 if !p.commonjs_named_exports_deoptimized {
-                                    if identifier_opts.is_delete_target() {
+                                    if used_as == UsedAs::DeleteTarget {
                                         p.deoptimize_common_js_named_exports();
                                         return None;
                                     }
@@ -663,7 +723,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         );
                                         let new_ref =
                                             p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
-                                        // SAFETY: module_scope is arena-owned and valid for 'a.
                                         VecExt::append(
                                             &mut p.module_scope_mut().generated,
                                             new_ref,
@@ -677,6 +736,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                                         ref_: new_ref,
                                                     },
                                                     needs_decl: true,
+                                                    assign_count: 0,
+                                                    decl_value: Default::default(),
                                                 },
                                             )
                                             .expect("unreachable");
@@ -686,6 +747,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         }
                                         new_ref
                                     };
+                                    p.note_commonjs_export_use(name, ref_, used_as);
 
                                     p.record_usage(ref_);
 
@@ -698,7 +760,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         name_loc,
                                     ));
                                 } else if p.options.features.commonjs_at_runtime
-                                    && identifier_opts.assign_target() != js_ast::AssignTarget::None
+                                    && used_as.is_assigned()
                                 {
                                     p.has_commonjs_export_names = true;
                                 }
@@ -909,4 +971,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             b"Unexpected \",\" after rest pattern",
         );
     }
+}
+
+fn is_inlined_in_commonjs(property_of_import_meta: &[u8]) -> bool {
+    matches!(
+        property_of_import_meta,
+        b"dir" | b"dirname" | b"file" | b"path" | b"url"
+    )
 }

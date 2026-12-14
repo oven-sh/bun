@@ -5,11 +5,12 @@
 // chain is trusted but whose hostname does not match, with the server
 // speaking first so SSL_read completes the handshake from the data path
 // (on_handshake fires from us_internal_ssl_on_data), racing AbortSignal
-// timeouts and keepalive pool churn. Run with BUN_CONFIG_HTTP_IDLE_TIMEOUT=1
-// so the idle-timeout failure path (HTTPClient::on_timeout) is reachable.
+// timeouts, keepalive pool churn, and handshakes that stall and are torn down
+// mid-handshake while the HTTP thread is busy with all of the above.
 //
-// Exits non-zero if any fetch produces an unexpected outcome or if the
-// process crashes.
+// Prints one JSON line: the count of every outcome class plus the list of
+// unexpected outcomes. The test asserts the exact shape, so a phase that
+// silently stops running fails it. Exits non-zero on any unexpected outcome.
 import tls from "node:tls";
 import net from "node:net";
 // Harness localhost cert (test/harness.ts `tls`): valid for localhost/127.0.0.1,
@@ -27,9 +28,18 @@ const mismatchedTls = {
   key: "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCtOMsk7M5X9jX7\nJp5DjC/CgPxaDmDmv5Thy/9jwiVsKBQySwVxHot3/O7Y7yerFPHb7hqK6rADyTVP\nH3OIFrmd81craTr02Zby4iDJXZfmG/Iv7aeX0w79Ma56bapiHBXN1Uujt2Beuy6m\nCFfsWpfeMmbhLVu/VfJYWXAEdQDyu4v8vZtJhBiwpike+Pwso+SnD42UESH2Cn/A\nJcGxiUyKs8R2x3od+eN+gE3wFbEbzNru3dbiqtjNNv5ixOoZaFJnj20EyPotp9jG\ncPzUZBZ5YnKeCD3RzR0neWNBIi6zn2JmMX/VOns3GduBB1iWaRgYA3fbqI4kLeqZ\nujf7f0RjAgMBAAECggEAI4q+q+Hm6Md9Bf5DhOqTth4PKU8/9LikjLv1t/tTAGEs\n27Dm+fHhfgoo29weUI0onw645X4IBY7YYFa8ttSq20zduuuJjEnFHirlvUt16mIb\njFgABjfpIGx8N2SfDChlFOnJ7lqm7GkNxkV5/OYNuSqwT02mQJka86PORyvWuPcJ\nX6NmhhEJDCnVTL1D7FaEHrRUCC0n4hDMe0LLRNo7JrGljPIqPvpuQXEP52wdbzMC\nYfXJb7NbsiGOKLfrs9RXnR9ztr04gJ7jD5pMoeubbsM/tivRDm2VOY/U3NK2LN2q\ngFJ4hokBbUtIxU46RCTWSyQRRpNzFIBrL5y3a30DOQKBgQDsd/jvDPg55TzCNxFq\n6gLuoemIu4JIkSG4hSn6dtSpE5myQl9HuKvGlIS/kgB44zly8X8havxDuAinpzJc\n+oCnFWOFqi2IOt+OhiqjgeK2p0nsAxFVgWepdnPpv0LZXTj2SR09ZZ74YTh+ZQV8\nBiSuuEKZ064wwAg6esXVEMpkHwKBgQC7h360xoo/+m/ncANtDuA7zuHtE8fdsUaM\nLJ+zqlBsivsmM7ohqKqreIMKdw9b1aW/WrVmJavj9zX8ht/kt8vAYwmjk3lc7wso\nEa7EKF7Qa/IPhDkxQwnn/XTpzFsitItn1JCnnwoQUWcGtH/Su6b2I6T8+WZ8ia4Z\nXFpjyeV3PQKBgFVm2uPTBk86iGAILWU0kMyIc2RrfBkjOU9/4HJRumo55vdnWyv2\n+Srl9q+NVlhSkCwAJg72qZb3f0C1dM35tr8hTWk31evuf1DlCb81qKCY+GyhiwAb\nlUmxuxk/dzAzp9/i9gl3ixtfWVzktT9epJ7pczxFJBL9N7uPHaXew4m3AoGAUwwT\nKb2O9fxTWFv7uG1REktxNAuBhIUAaA1PAELZcOgvhuB7enJ2eo9ZAOZvD81SpKZo\nFP9z2vXcm6OjPWfDvMRfPWiO44AdIbaK/eWe75AOV57HsTAuD+Xnw64zYfAwmF/D\nW+gLjeRuysJepRVjQDfS1hEguOBEEIkconqDu0UCgYAQpb1SRymW/40bD3cTnF41\nDPH6Veqgdzu/6MOlD3oWTugPisH1aPq4UIsK03h+NJlVemQ92fTW47ZUjBuRZojZ\nrxah/Jl1Ta1Ww1q98fpZ2julkm+zEmErTw6plfveSVMC+jmgRjWXGbXYPxfxcUsb\nQlPkp7bJgio6h32XI0nWzA==\n-----END PRIVATE KEY-----\n",
 };
 
+// Dual-stack, because the fetches below dial `localhost` and race ::1 against
+// 127.0.0.1. A leg with no listener can TCP self-connect: when the kernel
+// hands the connecting socket the ephemeral port equal to its destination
+// port, the SYN meets itself (a simultaneous open) and the connect succeeds
+// with the client as its own peer. The TLS handshake then fails with EPROTO
+// (the "server flight" is the client's own ClientHello). With 16384
+// ephemeral ports on macOS and thousands of ::1 legs per run, that hit about
+// one run in four. With a listener on both addresses the kernel never picks
+// the bound port.
 function listen(server: net.Server): Promise<number> {
   return new Promise(resolve => {
-    server.listen(0, "127.0.0.1", () => resolve((server.address() as net.AddressInfo).port));
+    server.listen(0, () => resolve((server.address() as net.AddressInfo).port));
   });
 }
 
@@ -65,56 +75,69 @@ const goodServer = tls.createServer({ key: validTls.key, cert: validTls.cert }, 
   });
 });
 
-// Accepts TCP, never answers the ClientHello: exercises the idle-timeout
-// (HTTPClient::on_timeout) failure path mid-handshake.
+// Accepts TCP and never answers the ClientHello, so every fetch to it stalls mid-handshake until
+// the fixture aborts it. Closing that socket fires on_handshake, and the client must still
+// deliver exactly one final result. bun-install-stalled-tls.test.ts covers the idle timer.
+const STALLED = 3;
+let stalledClientHellos = 0;
+const { promise: allStalled, resolve: onAllStalled } = Promise.withResolvers<void>();
 const stallServer = net.createServer(socket => {
   socket.on("error", () => {});
-  socket.on("data", () => {});
+  socket.once("data", () => {
+    if (++stalledClientHellos === STALLED) onAllStalled();
+  });
 });
 
 const mismatchPort = await listen(mismatchServer);
 const goodPort = await listen(goodServer);
 const stallPort = await listen(stallServer);
 
-const counts = new Map<string, number>();
-const bump = (k: string) => counts.set(k, (counts.get(k) ?? 0) + 1);
-
+const counts = {
+  // Plain mismatched-cert fetches: every one must reject with the altname error.
+  mismatch: { altname: 0 },
+  // Mismatched-cert fetches racing an AbortSignal: either side may win.
+  racedMismatch: { altname: 0, aborted: 0 },
+  // Valid cert through the keepalive pool: completes, or dies to the churn.
+  keepalive: { ok: 0, churn: 0 },
+  // Handshakes that never complete, torn down by the fixture's abort.
+  stalled: { aborted: 0 },
+};
 const failures: string[] = [];
 
-// Launched up front so the idle-timeout waits overlap the batch loop. The 1s
-// env override is padded for the 4s sweep tick, so on_timeout fires at ~4-8s;
-// the AbortSignal budget must be larger for that path to stay reachable.
+function errorCode(err: any): string {
+  return typeof err?.code === "string" ? err.code : String(err?.name ?? err);
+}
+
+// Started first, so each teardown happens while the HTTP thread is busy with the batches.
+const stallControllers: AbortController[] = [];
 const stallJobs: Promise<void>[] = [];
-for (let i = 0; i < 3; i++) {
+for (let i = 0; i < STALLED; i++) {
+  const controller = new AbortController();
+  stallControllers.push(controller);
   stallJobs.push(
     fetch(`https://localhost:${stallPort}/`, {
       tls: { ca: validTls.cert },
-      signal: AbortSignal.timeout(10_000),
+      signal: controller.signal,
     }).then(
       res => {
         failures.push(`stalled handshake fetch resolved with status ${res.status}`);
       },
       err => {
-        const code = typeof err?.code === "string" ? err.code : err?.name;
-        if (code === "Timeout" || code === "TimeoutError" || code === "ETIMEDOUT" || code === "ECONNRESET") {
-          bump("stalled");
+        if (errorCode(err) === "AbortError") {
+          counts.stalled.aborted++;
         } else {
-          failures.push(`stalled handshake fetch rejected with ${code ?? err}`);
+          failures.push(`stalled handshake fetch rejected with ${errorCode(err)}`);
         }
       },
     ),
   );
 }
 
-// Churn until the stalled handshakes settle (on_timeout at ~4-8s, or the 10s
-// AbortSignal) so their teardown lands while the HTTP thread is busy.
-let stallsSettled = false;
-Promise.all(stallJobs).then(() => {
-  stallsSettled = true;
-});
-
-for (let batch = 0; batch < 8 || !stallsSettled; batch++) {
-  const jobs: Promise<void>[] = [];
+const BATCHES = 16;
+// Abort one stalled handshake at batches 4, 8 and 12, right after that batch's fetches are queued.
+const abortEvery = Math.floor(BATCHES / (STALLED + 1));
+for (let batch = 0; batch < BATCHES; batch++) {
+  const jobs: Promise<unknown>[] = [];
 
   // Plain mismatched-cert fetches: must reject with the altname error.
   for (let i = 0; i < 4; i++) {
@@ -124,10 +147,10 @@ for (let batch = 0; batch < 8 || !stallsSettled; batch++) {
           failures.push(`mismatched cert fetch resolved with status ${res.status}`);
         },
         err => {
-          if (err?.code !== "ERR_TLS_CERT_ALTNAME_INVALID") {
-            failures.push(`mismatched cert fetch rejected with ${err?.code ?? err}`);
+          if (errorCode(err) === "ERR_TLS_CERT_ALTNAME_INVALID") {
+            counts.mismatch.altname++;
           } else {
-            bump("altname");
+            failures.push(`mismatched cert fetch rejected with ${errorCode(err)}`);
           }
         },
       ),
@@ -146,11 +169,13 @@ for (let batch = 0; batch < 8 || !stallsSettled; batch++) {
           failures.push(`aborted mismatched cert fetch resolved with status ${res.status}`);
         },
         err => {
-          const code = typeof err?.code === "string" ? err.code : err?.name;
-          if (code === "ERR_TLS_CERT_ALTNAME_INVALID" || code === "TimeoutError" || err?.name === "TimeoutError") {
-            bump(code === "ERR_TLS_CERT_ALTNAME_INVALID" ? "altname" : "aborted");
+          const code = errorCode(err);
+          if (code === "ERR_TLS_CERT_ALTNAME_INVALID") {
+            counts.racedMismatch.altname++;
+          } else if (code === "TimeoutError") {
+            counts.racedMismatch.aborted++;
           } else {
-            failures.push(`aborted mismatched cert fetch rejected with ${code ?? err}`);
+            failures.push(`aborted mismatched cert fetch rejected with ${code}`);
           }
         },
       ),
@@ -166,48 +191,37 @@ for (let batch = 0; batch < 8 || !stallsSettled; batch++) {
       })
         .then(res => res.text())
         .then(
-          () => bump("good"),
+          () => counts.keepalive.ok++,
           err => {
-            const code = typeof err?.code === "string" ? err.code : err?.name;
+            const code = errorCode(err);
             // redirect-target 302s loop back to the same handler; hangups and
             // truncation surface as ECONNRESET-flavored errors.
-            if (
-              code === "TimeoutError" ||
-              code === "ECONNRESET" ||
-              code === "ConnectionClosed" ||
-              err?.name === "TimeoutError"
-            ) {
-              bump("churn");
+            if (code === "TimeoutError" || code === "ECONNRESET" || code === "ConnectionClosed") {
+              counts.keepalive.churn++;
             } else {
-              failures.push(`good cert fetch rejected with ${code ?? err}`);
+              failures.push(`good cert fetch rejected with ${code}`);
             }
           },
         ),
     );
   }
 
+  if (batch > 0 && batch % abortEvery === 0) {
+    // Wait for every ClientHello, so the abort hits a connected socket that's mid-handshake.
+    await allStalled;
+    stallControllers.shift()?.abort();
+  }
+
   await Promise.all(jobs);
 }
 
-// Stalled handshakes run concurrently with the batches above (launched before
-// the loop, which churns until they settle); BUN_CONFIG_HTTP_IDLE_TIMEOUT=1
-// fails each through on_timeout mid-handshake, the AbortSignal keeps the
-// fixture bounded either way.
 await Promise.all(stallJobs);
 
 mismatchServer.close();
 goodServer.close();
 stallServer.close();
 
-if (failures.length > 0) {
-  console.log("unexpected outcomes:", failures.slice(0, 10));
-  process.exit(1);
-}
-if ((counts.get("altname") ?? 0) === 0) {
-  console.log("expected at least one ERR_TLS_CERT_ALTNAME_INVALID rejection");
-  process.exit(1);
-}
-console.log("OK", JSON.stringify(Object.fromEntries(counts)));
+console.log(JSON.stringify({ ...counts, failures: failures.slice(0, 10) }));
 // Keepalive server-side sockets survive server.close() and would keep the
 // process alive; everything is settled at this point.
-process.exit(0);
+process.exit(failures.length > 0 ? 1 : 0);

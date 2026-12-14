@@ -1,14 +1,15 @@
 // Builds JS values from the immutable JSON AST rows (`E::JsonTape`, see src/ast/e.rs) that the
 // JSON and XML parsers produce: one call for the whole document, keys and short values through
-// the VM's JSONAtomStringCache the way JSON.parse does it.
+// the VM's JSONCache the way JSON.parse does it.
 
 #include "root.h"
+#include "headers-handwritten.h"
 
 #include <JavaScriptCore/IdentifierInlines.h>
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCInlines.h>
-#include <JavaScriptCore/JSONAtomStringCacheInlines.h>
+#include <JavaScriptCore/JSONCacheInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <wtf/text/ASCIIFastPath.h>
 
@@ -77,7 +78,7 @@ enum class RowEncoding : uint8_t {
     Utf16 = 2,
 };
 
-extern "C" EncodedJSValue Bun__JSONRows__wtf8ToJS(JSGlobalObject*, const Latin1Character*, size_t);
+extern "C" EncodedJSValue Bun__JSONRows__wtf8ToJS(JSGlobalObject*, FfiSlice<Latin1Character>);
 
 template<RowEncoding encoding>
 class RowsToJS {
@@ -165,10 +166,10 @@ private:
     ALWAYS_INLINE Identifier identifier(const RowStr& key)
     {
         if constexpr (encoding == RowEncoding::Utf16)
-            return Identifier::fromString(m_vm, m_vm.jsonAtomStringCache.makeIdentifier(utf16(key)));
+            return Identifier::fromString(m_vm, m_vm.jsonCache().makeIdentifier(m_vm, utf16(key)));
         else {
             if (encoding == RowEncoding::Latin1 || charactersAreAllASCII(key.span())) [[likely]]
-                return Identifier::fromString(m_vm, m_vm.jsonAtomStringCache.makeIdentifier(key.span()));
+                return Identifier::fromString(m_vm, m_vm.jsonCache().makeIdentifier(m_vm, key.span()));
             JSValue decoded = utf8(key);
             if (!decoded) [[unlikely]]
                 return {};
@@ -180,11 +181,11 @@ private:
     {
         JSString* result;
         if constexpr (encoding == RowEncoding::Utf16)
-            result = m_vm.jsonAtomStringCache.tryMakeJSString(utf16(s));
+            result = m_vm.jsonCache().tryMakeJSString(m_vm, utf16(s));
         else {
             if (encoding == RowEncoding::Utf8 && !charactersAreAllASCII(s.span())) [[unlikely]]
                 return utf8(s);
-            result = m_vm.jsonAtomStringCache.tryMakeJSString(s.span());
+            result = m_vm.jsonCache().tryMakeJSString(m_vm, s.span());
         }
         if (!result) [[unlikely]] {
             auto scope = DECLARE_THROW_SCOPE(m_vm);
@@ -206,7 +207,7 @@ private:
         String strict = String::fromUTF8(s.span());
         if (!strict.isNull()) [[likely]]
             return jsString(m_vm, WTF::move(strict));
-        return JSValue::decode(Bun__JSONRows__wtf8ToJS(m_globalObject, s.ptr, s.len));
+        return JSValue::decode(Bun__JSONRows__wtf8ToJS(m_globalObject, { s.ptr, s.len }));
     }
 
     JSGlobalObject* m_globalObject;

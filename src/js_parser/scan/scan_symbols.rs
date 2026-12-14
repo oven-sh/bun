@@ -1,10 +1,10 @@
 use crate::js_lexer;
 use crate::p::P;
-use crate::parser::FindSymbolResult;
+use crate::parser::{FindSymbolResult, LOC_MODULE_SCOPE};
 use bun_ast as js_ast;
 use bun_ast::{Ref, Scope};
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn find_symbol(
         &mut self,
         loc: bun_ast::Loc,
@@ -22,15 +22,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // early-`return` builds its own `FindSymbolResult` without reading it.
         let declare_loc: bun_ast::Loc;
         let mut is_inside_with_scope = false;
+        let mut scope_use = true;
         // This function can show up in profiling.
         // That's part of why we do this.
         // Instead of rehashing `name` for every scope, we do it just once.
         let hash = Scope::get_member_hash(name);
 
         let ref_: Ref = 'brk: {
-            // `Scope.parent` is an arena-backref `Option<StoreRef<Scope>>`; walk via the
-            // safe `StoreRef` wrapper (Deref) instead of a raw-ptr loop.
-            let mut current: Option<js_ast::StoreRef<Scope>> = Some(self.current_scope);
+            let mut current = Some(&self.current_scope);
+            let mut outer_scopes = self.outer_scopes.iter().rev();
 
             let mut did_forbid_arguments = false;
 
@@ -54,6 +54,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // Is the symbol a member of this scope?
                 if let Some(member) = scope.get_member_with_hash(name, hash) {
                     declare_loc = member.loc;
+                    // Unbound globals live in the module scope.
+                    scope_use = self.track_scope_uses
+                        && (scope.loc != LOC_MODULE_SCOPE
+                            || self.symbols[member.ref_.inner_index() as usize].kind
+                                != js_ast::symbol::Kind::Unbound);
                     break 'brk member.ref_;
                 }
 
@@ -93,7 +98,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
 
-                current = scope.parent;
+                current = outer_scopes.next();
             }
 
             // Allocate an "unbound" symbol
@@ -106,27 +111,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 });
             }
 
-            let gpe = self
-                .module_scope_mut()
-                .get_or_put_member_with_hash(name, hash);
-
-            // I don't think this happens?
-            if gpe.found_existing {
-                let existing = *gpe.value_ptr;
-                declare_loc = existing.loc;
-                break 'brk existing.ref_;
+            let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
+            if self.options.features.test_role.injects_globals() {
+                self.jest.did_declare_unbound(name, new_ref);
             }
 
-            // gpe borrows self.module_scope while self.new_symbol needs &mut self.
-            // Drop gpe, allocate, then re-insert.
-            let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
-
-            *self
-                .module_scope_mut()
-                .get_or_put_member_with_hash(name, hash)
-                .value_ptr = js_ast::scope::Member { ref_: new_ref, loc };
+            let members = &mut self.module_scope_mut().members;
+            *members.get_or_put_hashed(hash, name).value_ptr =
+                js_ast::scope::Member { ref_: new_ref, loc };
 
             declare_loc = loc;
+            scope_use = false;
 
             break 'brk new_ref;
         };
@@ -136,12 +131,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // property on the target object of the "with" statement. We must not rename
         // it or we risk changing the behavior of the code.
         if is_inside_with_scope {
-            self.symbols[ref_.inner_index() as usize].set_must_not_be_renamed(true);
+            self.set_must_not_be_renamed_through_links(ref_);
         }
 
         // Track how many times we've referenced this symbol
         if RECORD_USAGE {
-            self.record_usage(ref_);
+            self.record_usage_impl(ref_, scope_use);
         }
 
         Ok(FindSymbolResult {

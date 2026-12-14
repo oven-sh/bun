@@ -12,6 +12,7 @@ import {
   tls,
 } from "harness";
 import path from "path";
+import { reservedPort } from "../../../_util/reserved-port";
 
 describe.concurrent("Server", () => {
   test("should not use 100% CPU when websocket is idle", async () => {
@@ -87,8 +88,8 @@ describe.concurrent("Server", () => {
 
       const { promise, resolve } = Promise.withResolvers();
       Bun.connect({
-        hostname: server.hostname,
-        port: server.port,
+        hostname: server.hostname!,
+        port: server.port!,
 
         socket: {
           async open(socket) {
@@ -107,6 +108,62 @@ describe.concurrent("Server", () => {
     }
 
     expect(received).toEqual(expected);
+  });
+
+  // Otherwise the socket, its topics and its lifetime would belong to the server that received the
+  // request, but it would use the other server's handlers and connection counters.
+  test.each([
+    ["an HTTP server", false],
+    ["an HTTPS server", true],
+  ])("upgrade() on %s throws for a Request received by a different server", async (_label, otherIsTLS) => {
+    const events: string[] = [];
+    const websocket = (name: string) => ({
+      open(ws: ServerWebSocket) {
+        events.push(name + ".open");
+        ws.close();
+      },
+      message() {},
+    });
+    using other = Bun.serve({
+      port: 0,
+      tls: otherIsTLS ? tls : undefined,
+      fetch: () => new Response("other"),
+      websocket: websocket("other"),
+    });
+    const { promise: results, resolve, reject } = Promise.withResolvers<Record<string, string>>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: websocket("server"),
+      fetch(req, server) {
+        try {
+          const result: Record<string, string> = {};
+          try {
+            result.otherUpgrade = String(other.upgrade(req));
+          } catch (e) {
+            result.otherUpgrade = (e as Error).message;
+          }
+          // timeout() and requestIP() only touch the request's own connection, so any server object works.
+          other.timeout(req, 10);
+          result.otherRequestIP = typeof other.requestIP(req)?.address;
+          result.ownUpgrade = String(server.upgrade(req));
+          resolve(result);
+        } catch (e) {
+          reject(e);
+          throw e;
+        }
+      },
+    });
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+    const { promise: closed, resolve: onClose } = Promise.withResolvers<void>();
+    ws.onclose = () => onClose();
+    expect(await results).toEqual({
+      otherUpgrade: "upgrade() must be called on the same server that received the request",
+      otherRequestIP: "string",
+      ownUpgrade: "true",
+    });
+    await closed;
+    expect(events).toEqual(["server.open"]);
   });
 
   test("should not allow Bun.serve without first argument being a object", () => {
@@ -352,6 +409,73 @@ describe.concurrent("Server", () => {
     }
   });
 
+  test("server.fetch should work with a URL object", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response(`${req.method} ${req.url}`),
+    });
+    const url = new URL("/from-url?x=1", server.url);
+    expect(await (await server.fetch(url)).text()).toBe(`GET ${url.href}`);
+    expect(await (await server.fetch(url, { method: "POST", body: "b" })).text()).toBe(`POST ${url.href}`);
+    expect(await (await server.fetch(url, { method: "LIST" })).text()).toBe(`LIST ${url.href}`);
+    expect(await (await server.fetch(new Request(url, { method: "LIST" }))).text()).toBe(`LIST ${url.href}`);
+    // @ts-expect-error
+    await expect(server.fetch({})).rejects.toThrow("fetch() expects a string, but received Object");
+  });
+
+  test("server.fetch passes the server as the handler's second argument", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        return Response.json({
+          isServer: srv === server,
+          upgrade: srv.upgrade(req),
+          requestIP: srv.requestIP(req),
+        });
+      },
+      websocket: { message() {} },
+    });
+    expect(await (await server.fetch("/")).json()).toEqual({ isServer: true, upgrade: false, requestIP: null });
+  });
+
+  test("server.fetch(url, { headers }) copies a Headers object", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        return new Response(req.headers.get("x-i") ?? "none");
+      },
+    });
+    const url = `http://${server.hostname}:${server.port}/`;
+    const kept: Headers[] = [];
+    for (let i = 0; i < 200; i++) {
+      const headers = new Headers({ "x-i": String(i) });
+      const response = await server.fetch(url, { headers });
+      expect(await response.text()).toBe(String(i));
+      if (i % 2 === 0) kept.push(headers);
+      if (i % 50 === 0) Bun.gc(true);
+    }
+    Bun.gc(true);
+    // The Requests that server.fetch() created have been collected.
+    expect(kept.map(h => h.get("x-i"))).toEqual(kept.map((_, i) => String(i * 2)));
+  });
+
+  test.each([
+    ["the default hostname", {}, "http://0.0.0.0"],
+    ["tls", { hostname: "127.0.0.1", tls }, "https://127.0.0.1"],
+    ["only an http3 listener", { hostname: "127.0.0.1", tls, http3: true, http1: false }, "https://127.0.0.1"],
+  ])("server.fetch() joins a relative URL onto the bound port with %s", async (_, options, origin) => {
+    using server = Bun.serve({ ...options, port: 0, fetch: req => new Response(req.url) });
+    const response = await server.fetch("/relative");
+    expect(await response.text()).toBe(`${origin}:${server.port}/relative`);
+  });
+
+  test("server.fetch() joins a relative URL onto a baseURI that has no port", async () => {
+    // @ts-expect-error baseURI is undocumented
+    using server = Bun.serve({ port: 0, baseURI: "https://example.com/api/", fetch: req => new Response(req.url) });
+    const response = await server.fetch("/relative");
+    expect(await response.text()).toBe("https://example.com/api/relative");
+  });
+
   test("server should return a body for a OPTIONS Request", async () => {
     using server = Bun.serve({
       port: 0,
@@ -477,14 +601,14 @@ describe.concurrent("Server", () => {
     // Test that HTTPS keep-alive doesn't cause it to re-use the connection on
     // the next attempt, when the next attempt has reject unauthorized enabled
     {
-      expect(
+      await expect(
         async () => await fetch(server.url, { tls: { rejectUnauthorized: true } }).then(res => res.text()),
       ).toThrow("self signed certificate");
     }
 
     {
       using _ = rejectUnauthorizedScope(true);
-      expect(async () => await fetch(server.url).then(res => res.text())).toThrow("self signed certificate");
+      await expect(async () => await fetch(server.url).then(res => res.text())).toThrow("self signed certificate");
     }
 
     {
@@ -515,6 +639,32 @@ test.concurrent("Bun.serve().unref() works", async () => {
 
 test.concurrent("unref keeps process alive for ongoing connections", async () => {
   expect(await bunRun(path.join(import.meta.dir, "unref-fixture-2.ts"))).toSpawn("Completed: 10");
+});
+
+// By not timing out, this test passes: ref() on a server whose stop() has
+// completed must not take a loop ref that nothing will ever release.
+test.concurrent("ref() after a completed stop() does not keep the process alive", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const fetch = () => new Response("x");
+        const graceful = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
+        const abrupt = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
+        await graceful.stop();
+        await abrupt.stop(true);
+        graceful.ref();
+        abrupt.ref();
+        console.log("stopped", graceful.port, abrupt.port);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "stopped 0 0\n", stderr: "", exitCode: 0 });
 });
 
 test.concurrent("Bun does not crash when given invalid config", async () => {
@@ -586,7 +736,7 @@ test("should be able to await server.stop()", async () => {
   const ready = Promise.withResolvers();
   const received = Promise.withResolvers();
   using server = Bun.serve({
-    port: 0,
+    port: await reservedPort(),
     // Avoid waiting for DNS resolution in fetch()
     hostname: "127.0.0.1",
     async fetch(req) {
@@ -614,7 +764,7 @@ test("should be able to await server.stop()", async () => {
   // Wait for the server to stop
   await stopped;
   // Ensure the server is completely stopped
-  expect(async () => await fetch(server.url)).toThrow();
+  await expect(async () => await fetch(server.url)).toThrow();
 });
 
 describe.concurrent("server.stop() drain promise counts open connections", () => {
@@ -746,6 +896,50 @@ describe.concurrent("server.stop() drain promise counts open connections", () =>
       },
       exitCode: 0,
     });
+  });
+
+  test("stop() and the process don't wait for a client that keeps its side open after the last response", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const net = require("net");
+          const inflight = Promise.withResolvers();
+          const release = Promise.withResolvers();
+          const server = Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            async fetch() {
+              inflight.resolve();
+              await release.promise;
+              return new Response("ok");
+            },
+          });
+          // With allowHalfOpen the client sees the server's FIN and doesn't answer it.
+          const client = net.connect({ port: server.port, host: "127.0.0.1", allowHalfOpen: true });
+          const ended = new Promise(resolve => client.on("end", resolve));
+          client.on("error", () => {});
+          client.resume();
+          client.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+          await inflight.promise;
+          let resolved = false;
+          const stopped = server.stop().then(() => { resolved = true; });
+          release.resolve();
+          // The server lets the connection go when it sends its FIN, a loop turn before the client reads it.
+          await ended;
+          console.log(JSON.stringify({ resolved, clientDestroyed: client.destroyed }));
+          await stopped;
+          client.unref();
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: '{"resolved":true,"clientDestroyed":false}\n', stderr: "" });
+    expect(exitCode).toBe(0);
   });
 
   test("in-flight HEAD request completes across stop(), then its connection is closed", async () => {
@@ -1132,6 +1326,50 @@ describe.concurrent("server.stop() drain promise counts open connections", () =>
     });
   });
 
+  describe("an idle TLS peer that doesn't answer the close_notify", () => {
+    async function idlePeer() {
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: () => new Response("hello") });
+      const responded = Promise.withResolvers<void>();
+      const ended = Promise.withResolvers<void>();
+      const client = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port!,
+        tls: { ca: tls.cert },
+        allowHalfOpen: true,
+        socket: {
+          handshake: socket => void socket.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+          data: (_socket, chunk) => void (chunk.toString().endsWith("hello") && responded.resolve()),
+          end: () => ended.resolve(),
+          close: () => responded.reject(new Error("closed before the response")),
+        },
+      });
+      await responded.promise;
+      const dispose = () => (client.terminate(), void server.stop(true));
+      return { server, client, ended: ended.promise, [Symbol.dispose]: dispose };
+    }
+
+    test("holds stop() until it does", async () => {
+      using peer = await idlePeer();
+      const stopped = peer.server.stop();
+      await peer.ended;
+      await new Promise(setImmediate);
+      expect(Bun.peek.status(stopped)).toBe("pending");
+      peer.client.end();
+      await stopped;
+    });
+
+    // The deadline is 8 s away or more.
+    test.each([
+      ["before", (server: Server) => (server.closeIdleConnections(), server.stop())],
+      ["after", (server: Server) => Promise.all([server.stop(), server.closeIdleConnections()])],
+    ])("doesn't hold stop() with closeIdleConnections() %s it", async (_label, stop) => {
+      using peer = await idlePeer();
+      const startedAt = performance.now();
+      await Promise.all([stop(peer.server), peer.ended]);
+      expect(performance.now() - startedAt).toBeLessThan(5_000);
+    });
+  });
+
   test("closeIdleConnections() is a one-shot sweep that spares busy connections and keeps listening", async () => {
     await using proc = Bun.spawn({
       cmd: [
@@ -1221,8 +1459,8 @@ describe.concurrent("server.stop() drain promise counts open connections", () =>
 
   test("websocket-only server: a second stop() returns the still-pending promise", async () => {
     // After upgrade() the filter fires -1, so a websocket-only server has
-    // active_connection_count == 0 and only the has_active_web_sockets() term
-    // in get_all_closed_promise's early-return keeps a repeat stop() call from
+    // active_connection_count == 0 and only the active_websocket_count term
+    // of the server's phase keeps a repeat stop() call from
     // handing back a fresh resolved promise while the first one is pending.
     await using proc = Bun.spawn({
       cmd: [
@@ -1352,6 +1590,75 @@ describe.concurrent("server.stop() drain promise counts open connections", () =>
     });
   });
 
+  test("stop() drains TLS connections whose handshake is queued behind the per-iteration budget", async () => {
+    // The loop runs five TLS handshakes per iteration and parks the rest of a
+    // burst in a loop-wide low-priority queue, unlinked from the socket list
+    // the stop() sweep walks. The first request to arrive stops the server, so
+    // most of the burst is still parked at that moment. A parked connection
+    // that the sweep misses stays keep-alive: it answers every later request
+    // and holds the drain promise open until the client hangs up. The client
+    // only hangs up after a third answer, so one answer on a connection means
+    // the server closed it after the first response.
+    const connections = 30;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          let stopped;
+          let resolved = false;
+          const server = Bun.serve({
+            port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)},
+            idleTimeout: 255,
+            fetch() {
+              stopped ??= server.stop().then(() => { resolved = true; });
+              return new Response("ok");
+            },
+          });
+          const GET = "GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n";
+          const END = "\\r\\n\\r\\nok";
+          const conns = [];
+          for (let i = 0; i < ${connections}; i++) {
+            const closed = Promise.withResolvers();
+            const conn = { answers: 0, closed: closed.promise };
+            let buf = "";
+            Bun.connect({
+              hostname: "127.0.0.1", port: server.port, tls: { rejectUnauthorized: false },
+              socket: {
+                handshake: s => void s.write(GET),
+                data(s, d) {
+                  buf += d.toString("latin1");
+                  while (buf.includes(END)) {
+                    buf = buf.slice(buf.indexOf(END) + END.length);
+                    if (++conn.answers < 3) s.write(GET);
+                    else s.end();
+                  }
+                },
+                close: () => closed.resolve(),
+                error: () => {},
+                connectError: () => closed.resolve(),
+              },
+            }).catch(() => {});
+            conns.push(conn);
+          }
+          await Promise.all(conns.map(c => c.closed));
+          await stopped;
+          console.log(JSON.stringify({ resolved, answers: conns.map(c => c.answers).join("") }));
+          process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, out: JSON.parse(stdout.trim() || "null"), exitCode }).toEqual({
+      stderr: "",
+      out: { resolved: true, answers: Buffer.alloc(connections, "1").toString() },
+      exitCode: 0,
+    });
+  });
+
   test("server.reload() keeps the connection count coherent", async () => {
     // clearRoutes() used to wipe filterHandlers, so a connection open across
     // reload left active_connection_count stuck > 0 forever. With the stuck
@@ -1414,7 +1721,7 @@ test("should be able to await server.stop(true) with keep alive", async () => {
   const ready = Promise.withResolvers();
   const received = Promise.withResolvers();
   using server = Bun.serve({
-    port: 0,
+    port: await reservedPort(),
     // Avoid waiting for DNS resolution in fetch()
     hostname: "127.0.0.1",
     async fetch(req) {
@@ -1437,12 +1744,12 @@ test("should be able to await server.stop(true) with keep alive", async () => {
   await stopped;
 
   // It should fail before the server responds
-  expect(async () => {
+  await expect(async () => {
     await (await responsePromise).text();
   }).toThrow();
 
   // Ensure the server is completely stopped
-  expect(async () => await fetch(server.url)).toThrow();
+  await expect(async () => await fetch(server.url)).toThrow();
 });
 
 // Shared rig for the "late keep-alive" tests below: open a raw TCP socket,
@@ -1452,7 +1759,7 @@ test("should be able to await server.stop(true) with keep alive", async () => {
 // so a (former) panic in the dispatch trampoline surfaces as a non-zero exit
 // instead of taking down the runner.
 //
-// `deinit_if_we_can` defers the wrapper downgrade while the connection is
+// `apply_phase` defers the wrapper downgrade while the connection is
 // still open, so the held request always dispatches and completes against a
 // live wrapper. What happens to the pipelined request depends on the server:
 // a Bun.serve graceful stop marks the busy connection close-when-idle, so the
@@ -1701,9 +2008,10 @@ test.concurrent("late keep-alive request to a node:http server after close() sti
   );
 });
 
-test("node:http close() drops the loop ref once in-flight requests finish, without waiting for the surviving connection", async () => {
+test("node:http close() holds the loop ref while the connection that survived it is open, and drops it when that connection closes", async () => {
+  // Node.js prints the same. A server that dropped the loop ref with the connection open would print true.
   expect(await bunRun(path.join(import.meta.dir, "node-http-close-unref-fixture.ts"))).toSpawn(
-    JSON.stringify({ status: "HTTP/1.1 200 OK", connectionOpenAtExit: true }),
+    JSON.stringify({ status: "HTTP/1.1 200 OK", connectionOpenAtExit: false }),
   );
 });
 
@@ -1883,7 +2191,7 @@ test("server wrapper survives GC while a websocket is connected after stop()", a
   // stays alive (active_websockets > 0), but stop() previously downgraded
   // js_value immediately, so GC could finalize the JS wrapper — and with it
   // m_routeList — while the connection was still in use. With the downgrade
-  // deferred into deinit_if_we_can's idle predicate, the wrapper must outlive
+  // deferred into apply_phase's idle predicate, the wrapper must outlive
   // the websocket and become collectable only after the last close.
   await using proc = Bun.spawn({
     cmd: [
@@ -1909,7 +2217,7 @@ test("server wrapper survives GC while a websocket is connected after stop()", a
         }
 
         // objectTypeCounts includes the (lazily created) prototype object(s)
-        // once the first server is constructed — and on libuv platforms both
+        // once the first server is constructed — and on Windows both
         // Debug and non-Debug prototypes may end up materialized. Measure the
         // floor while a trivial server is the only live instance: whatever the
         // count is above that one instance is prototype(s). Assertions are
@@ -1962,6 +2270,9 @@ test("server wrapper survives GC while a websocket is connected after stop()", a
 
         await drain(baseline);
         const afterCloseGC = serverCount();
+        if (afterCloseGC !== baseline) {
+          console.error(await require(${JSON.stringify(path.join(import.meta.dir, "what-keeps-a-server.ts"))}).whatKeepsAServer());
+        }
 
         console.log(JSON.stringify({ baseline, afterStopGC, afterCloseGC }));
         process.exit(0);
@@ -1979,7 +2290,7 @@ test("server wrapper survives GC while a websocket is connected after stop()", a
   // collect the wrapper. baseline already includes the prototype(s), so the
   // live instance shows as baseline+1.
   expect(afterStopGC).toBeGreaterThan(baseline);
-  // Last websocket closing triggers deinit_if_we_can → downgrade → wrapper
+  // Last websocket closing triggers apply_phase → downgrade → wrapper
   // becomes collectable again (no leak).
   expect(afterCloseGC).toBe(baseline);
 }, 15_000);
@@ -1988,7 +2299,7 @@ test.concurrent("should be able to async upgrade using custom protocol", async (
   const serverClose = Promise.withResolvers<{ code: number; reason: string }>();
   using server = Bun.serve<unknown>({
     port: 0,
-    async fetch(req: Request, server: Server) {
+    async fetch(req: Request, server: Server<undefined>) {
       await Bun.sleep(1);
 
       if (server.upgrade(req)) return;
@@ -2092,8 +2403,8 @@ test.concurrent("should be able to abrubtly close a upload request", async () =>
     return;
   }
   await Bun.connect({
-    hostname: server.hostname,
-    port: server.port,
+    hostname: server.hostname!,
+    port: server.port!,
     data: {
       state: 0,
       pending: null,
@@ -2107,6 +2418,62 @@ test.concurrent("should be able to abrubtly close a upload request", async () =>
   await aborted.promise;
   // The body iterator saw exactly the one chunk, then the truncated upload aborted it.
   expect(await handlerDone.promise).toEqual({ error: "AbortError", received: chunk.byteLength });
+});
+
+// Same failure, but delivered while nothing is reading: the handler takes
+// req.body (which creates the native stream) and only starts reading after the
+// client has gone away. The stored abort must surface from the first read; it
+// used to come out as a clean `{ done: true }`, indistinguishable from a
+// complete upload.
+test("reading an upload whose client went away before the first read rejects", async () => {
+  const bodyTaken = Promise.withResolvers<void>();
+  const clientClosed = Promise.withResolvers<void>();
+  const outcome = Promise.withResolvers<string>();
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = req.body!;
+      bodyTaken.resolve();
+      await clientClosed.promise;
+      try {
+        // The abort reaches the body on a later event-loop turn. Bun.inspect(req)
+        // lists the body stream while the body is still pending and stops listing
+        // it once the body holds the error; reading it to find out is the very
+        // thing under test.
+        const deadline = Date.now() + 10_000;
+        while (Bun.inspect(req).includes("ReadableStream")) {
+          if (Date.now() > deadline) throw new Error("the abort never reached the idle body");
+          await Bun.sleep(1);
+        }
+        outcome.resolve(
+          await body
+            .getReader()
+            .read()
+            .then(
+              result => `resolved: ${JSON.stringify(result)}`,
+              error => `rejected: ${(error as Error).name}`,
+            ),
+        );
+      } catch (error) {
+        outcome.reject(error);
+      }
+      return new Response("unreachable by the client");
+    },
+  });
+  const socket = await Bun.connect({
+    hostname: server.hostname!,
+    port: server.port!,
+    socket: {
+      open(socket) {
+        socket.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npartial");
+      },
+      data() {},
+      close: () => clientClosed.resolve(),
+    },
+  });
+  await bodyTaken.promise;
+  socket.end();
+  expect(await outcome.promise).toBe("rejected: AbortError");
 });
 
 // This test is disabled because it can OOM the CI
@@ -2338,11 +2705,12 @@ describe.concurrent("HEAD requests #15355", () => {
       expect(await response.text()).toBe("");
     }
     {
+      // A null body does not say what GET would send, so HEAD sends no Content-Length (RFC 9110 8.6).
       const response = await fetch(server.url + "/null", {
         method: "HEAD",
       });
       expect(response.status).toBe(200);
-      expect(response.headers.get("content-length")).toBe("0");
+      expect(response.headers.get("content-length")).toBeNull();
       expect(response.headers.get("x-bun-test")).toBe("1");
       expect(await response.text()).toBe("");
     }
@@ -2377,7 +2745,10 @@ describe.concurrent("HEAD requests #15355", () => {
       expect(await response.text()).toBe("Hello World");
     }
 
-    function doHead(server: Server, path: string): Promise<{ statusLine: string; headers: string; body: string }> {
+    function doHead(
+      server: Server<undefined>,
+      path: string,
+    ): Promise<{ statusLine: string; headers: string; body: string }> {
       const { promise, resolve, reject } = Promise.withResolvers<{
         statusLine: string;
         headers: string;
@@ -2447,7 +2818,7 @@ describe.concurrent("HEAD requests #15355", () => {
       });
       const response = await fetch(server.url, { method: "HEAD" });
       expect(response.status).toBe(404);
-      expect(response.headers.get("content-length")).toBe("0");
+      expect(response.headers.get("content-length")).toBeNull();
     });
     test("status only with headers", async () => {
       using server = Bun.serve({
@@ -2531,7 +2902,7 @@ describe.concurrent("HEAD requests #15355", () => {
             const cl = await rawHead("/cl");
             console.log(JSON.stringify({
               te: /transfer-encoding:\\s*(.+)\\r\\n/i.exec(te)?.[1],
-              cl: /content-length:\\s*(.+)\\r\\n/i.exec(cl)?.[1],
+              cl: /content-length:\\s*(.+)\\r\\n/i.exec(cl)?.[1] ?? null,
             }));
           `,
         ],
@@ -2558,10 +2929,11 @@ describe.concurrent("HEAD requests #15355", () => {
 
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-      // "1, 2" is not a valid integer so Content-Length parses as 0; what we
-      // care about is that parsing it does not read freed memory.
+      // "1, 2" is not a valid Content-Length so it is not forwarded; what we
+      // care about is that parsing it does not read freed memory. A Transfer-Encoding
+      // says that GET would stream, and "chunked" is the only coding GET sends.
       expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
-        stdout: JSON.stringify({ te: "gzip, chunked", cl: "0" }),
+        stdout: JSON.stringify({ te: "chunked", cl: null }),
         stderr: "",
       });
       expect(exitCode).toBe(0);
@@ -2625,12 +2997,53 @@ describe.concurrent("HEAD requests #15355", () => {
   });
 });
 
+// Bun.serve can't tunnel, so the bytes after a CONNECT head are never answered.
+describe.concurrent("closes the connection after the response to a CONNECT request", () => {
+  const head = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+  const next = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  const immediate = () => new Promise<void>(resolve => setImmediate(resolve));
+  const notAProxy = () => new Response("not a proxy", { status: 405 });
+
+  test.each([
+    ["head in one read", [head + next], notAProxy],
+    ["head split across reads", [head.slice(0, 40), head.slice(40) + next], notAProxy],
+    ["handler responds later", [head + next], () => immediate().then(notAProxy)],
+    ["origin-form target", [head.replace("example.com:443", "/a") + next], notAProxy],
+  ] as const)("%s", async (_, writes, fetch) => {
+    // The idle timeout must not be what closes the connection.
+    await using server = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 255, fetch });
+    let received = "";
+    const closed = Promise.withResolvers<void>();
+    const socket = await Bun.connect({
+      hostname: "127.0.0.1",
+      port: server.port!,
+      socket: {
+        data(_socket, data) {
+          received += data.toString("latin1");
+        },
+        close: () => closed.resolve(),
+        error: (_socket, error) => closed.reject(error),
+      },
+    });
+    for (const write of writes) {
+      socket.write(write);
+      socket.flush();
+      // The server shares this event loop and reads the write before the second immediate runs.
+      await immediate();
+      await immediate();
+    }
+    await closed.promise;
+    expect(received.match(/^HTTP\/1\.1 .*$/gm)).toEqual(["HTTP/1.1 405 Method Not Allowed"]);
+    expect(received).toEndWith("\r\n\r\nnot a proxy");
+  });
+});
+
 describe.concurrent("websocket and routes test", () => {
   const serverConfigurations = [
     {
       // main route for upgrade
       routes: {
-        "/": (req: Request, server: Server) => {
+        "/": (req: Request, server: Server<undefined>) => {
           if (server.upgrade(req)) return;
           return new Response("Forbidden", { status: 403 });
         },
@@ -2642,7 +3055,7 @@ describe.concurrent("websocket and routes test", () => {
     {
       // Generic route for upgrade
       routes: {
-        "/*": (req: Request, server: Server) => {
+        "/*": (req: Request, server: Server<undefined>) => {
           if (server.upgrade(req)) return;
           return new Response("Forbidden", { status: 403 });
         },
@@ -2656,7 +3069,7 @@ describe.concurrent("websocket and routes test", () => {
     {
       routes: {
         "/ws": {
-          GET: (req: Request, server: Server) => {
+          GET: (req: Request, server: Server<undefined>) => {
             if (server.upgrade(req)) return;
             return new Response("Forbidden", { status: 403 });
           },
@@ -2674,12 +3087,12 @@ describe.concurrent("websocket and routes test", () => {
     {
       routes: {
         "/": {
-          POST: (req: Request, server: Server) => {
+          POST: (req: Request, server: Server<undefined>) => {
             return new Response("Hello World");
           },
         },
       },
-      fetch: (req: Request, server: Server) => {
+      fetch: (req: Request, server: Server<undefined>) => {
         if (server.upgrade(req)) return;
         return new Response("Forbidden", { status: 403 });
       },
@@ -2691,7 +3104,7 @@ describe.concurrent("websocket and routes test", () => {
     {
       routes: {
         "/": {
-          POST: (req: Request, server: Server) => {
+          POST: (req: Request, server: Server<undefined>) => {
             return new Response("Hello World");
           },
         },
@@ -2702,7 +3115,7 @@ describe.concurrent("websocket and routes test", () => {
     },
     // fetch only
     {
-      fetch: (req: Request, server: Server) => {
+      fetch: (req: Request, server: Server<undefined>) => {
         if (server.upgrade(req)) return;
         return new Response("Forbidden", { status: 403 });
       },
@@ -2724,7 +3137,7 @@ describe.concurrent("websocket and routes test", () => {
             ws.send(`recv: ${message}`);
           },
         },
-      });
+      } as Bun.Serve.Options<undefined>);
 
       {
         const { promise, resolve, reject } = Promise.withResolvers();
@@ -2758,7 +3171,7 @@ describe.concurrent("websocket and routes test", () => {
         } else {
           const result = await promise;
           expect(errorFired).toBe(true); // Error event should fire for failed upgrade
-          expect(result).toBe(1002);
+          expect(result).toBe(1006);
         }
         if (hasPOST) {
           const result = await fetch(url, {
@@ -2809,17 +3222,17 @@ test.concurrent("should be able to redirect when using empty streams #15320", as
   }).toEqual({ status: 200, redirected: true, url: `http://localhost:${server.port}/`, text: "Hello, World" });
 });
 
-test("HEAD request for a Response with an S3 file body reports the object size and the server keeps serving", async () => {
-  // Answering a HEAD request whose Response body is an S3-backed Blob resolves
-  // the object size with an async S3 stat before writing headers. Run the
-  // server in a subprocess so a crash on that completion path shows up as a
-  // non-zero exit code instead of taking down the test runner.
+test("HEAD request for new Response(s3file) follows the redirect to the object and the server keeps serving", async () => {
+  // `new Response(s3file)` is a 302 to a presigned URL. fetch() follows it, so
+  // the S3 origin answers the HEAD with the object size. Run the server in a
+  // subprocess so a crash shows up as a non-zero exit code instead of taking
+  // down the test runner.
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
       "-e",
       `
-        // Fake S3 origin: answers the stat (HEAD) with a fixed Content-Length.
+        // Fake S3 origin: answers HEAD with a fixed Content-Length.
         const s3Origin = Bun.serve({
           port: 0,
           fetch(req) {
@@ -2885,6 +3298,54 @@ test("HEAD request for a Response with an S3 file body reports the object size a
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
   expect(stdout.trim()).toBe("s3-head-ok");
+  expect(exitCode).toBe(0);
+});
+
+test("HEAD for a Response with an S3-backed Blob body doesn't wait for S3", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        let s3Requests = 0;
+        const { promise: s3Asked, resolve: onS3Asked } = Promise.withResolvers();
+        const { promise: gate, resolve: openGate } = Promise.withResolvers();
+        using s3Origin = Bun.serve({
+          port: 0,
+          async fetch() {
+            s3Requests++;
+            onS3Asked();
+            await gate;
+            return new Response("0123456789");
+          },
+        });
+        const s3 = new Bun.S3Client({
+          accessKeyId: "test",
+          secretAccessKey: "test",
+          bucket: "my-bucket",
+          endpoint: s3Origin.url.href,
+        });
+        using app = Bun.serve({
+          port: 0,
+          fetch: () => fetch(URL.createObjectURL(s3.file("object.txt"))),
+        });
+        const head = fetch(app.url, { method: "HEAD" });
+        // If the server waits for S3 before responding, the Response is unreferenced and the GC can collect it.
+        await Promise.race([s3Asked, head]);
+        Bun.gc(true);
+        openGate();
+        const res = await head;
+        console.log(res.status, res.headers.get("content-length"), s3Requests);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("200 0 0\n");
   expect(exitCode).toBe(0);
 });
 
@@ -3119,7 +3580,7 @@ describe.concurrent("handler GC tracing (heapStats wrapper-count)", () => {
         }
 
         // Materialize prototype(s) first so baseline = whatever floor this
-        // build settles at (libuv platforms may surface 2, not 1): while the
+        // build settles at (Windows may surface 2, not 1): while the
         // trivial server is the only live instance, everything above one is
         // prototype(s). The final drain must collect it as well.
         const baseline = (() => {
@@ -3299,7 +3760,7 @@ describe.concurrent("handler GC tracing (heapStats wrapper-count)", () => {
         client.close();
         await closed.promise;
         client = null;
-        // The last ws closing triggers on_websocket_closed → deinit_if_we_can,
+        // The last ws closing triggers on_websocket_closed → apply_phase,
         // which downgrades the wrapper without an explicit stop(true) — that's
         // the path under test, so no force-finish here.
         const afterClose = await gcUntilCountAtMost(baseline);
@@ -3485,7 +3946,7 @@ describe.concurrent("handler GC tracing (heapStats wrapper-count)", () => {
 
   // with_async_context_if_needed wraps each handler in a fresh AsyncContextFrame
   // that is NOT a property of the user's options arg. Stored as a raw JSValue in
-  // heap-boxed ServerConfig, it must stay rooted across init→listen→ptr_to_js→
+  // heap-boxed ServerConfig, it must stay rooted across init→listen→wrap→
   // slot-set (which includes vm.perform_gc()).
   test("handlers wrapped via AsyncLocalStorage survive Bun.serve init under collectContinuously", async () => {
     await using proc = Bun.spawn({
@@ -3509,7 +3970,7 @@ describe.concurrent("handler GC tracing (heapStats wrapper-count)", () => {
         const r = await fetch(server.url, { keepalive: false });
         const body = await r.text();
         server.stop(true);
-        // The handler's ALS context wrapper survived init→ptr_to_js (would crash
+        // The handler's ALS context wrapper survived init→wrap (would crash
         // under collectContinuously if the AsyncContextFrame were collected).
         console.log(JSON.stringify({ body, ok: body === "1" }));
       `,
@@ -3589,7 +4050,7 @@ describe.concurrent("handler GC tracing (heapStats wrapper-count)", () => {
     expect({ body, msgs }).toEqual({ body: "ok-fetch", msgs: ["ws-open", "m:hi"] });
   }, 30_000);
 
-  // Sibling of the above for server.reload(): on_reload_from_zig moves the
+  // Sibling of the above for server.reload(): apply_reload moves the
   // websocket handler shadows into the heap-boxed self.config before
   // write_ws_handler_slots roots them, and each wrap_handler_slot allocates
   // via with_async_context_if_needed. Pre-PR on_create's server.protect()

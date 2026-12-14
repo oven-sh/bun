@@ -26,9 +26,10 @@
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
-use bun_ast::{self, E, Expr, Loc, Log, Source};
+use bun_ast::expr::Store;
+use bun_ast::{self, E, Expr, ExprData, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
-use bun_core::{self, StackCheck};
+use bun_core::{self, StackCheck, handle_oom};
 
 /// Tracks how a table or array came to exist, which decides whether later
 /// syntax may extend it. See "Table" and "Array of Tables" in the spec.
@@ -86,12 +87,20 @@ struct KeySeg<'a> {
 // Each scan mode returns its own narrow token type: a token that is illegal
 // at a grammar position cannot be produced there.
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    /// `[a.b]`
+    Table,
+    /// `[[a.b]]`
+    ArrayOfTables,
+}
+
 /// What begins a top-level expression.
 enum LineStart<'a> {
     Eof,
-    /// `[` (`aot` for `[[`) at `pos`.
+    /// `[` or `[[` at `pos`.
     TableOpen {
-        aot: bool,
+        header: HeaderKind,
         pos: usize,
     },
     Key(KeySeg<'a>),
@@ -153,12 +162,76 @@ enum ArrayItem<'a> {
     Eof { pos: usize },
 }
 
+/// A token of a document, as a range of its text. What is between two tokens is white space, line
+/// breaks and comments.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TokenKind {
+    /// `[` of `[a]`
+    TableOpen,
+    /// `]` of `[a]`
+    TableClose,
+    /// `[[` of `[[a]]`
+    ArrayTableOpen,
+    /// `]]` of `[[a]]`
+    ArrayTableClose,
+    /// One segment of a key, with its quotes.
+    Key,
+    Dot,
+    Equals,
+    /// A string, a number, a date, a time or a boolean.
+    Scalar,
+    ArrayOpen,
+    ArrayClose,
+    InlineOpen,
+    InlineClose,
+    Comma,
+}
+
 pub struct TOML;
 
 impl TOML {
+    /// The tokens of `text` in its order, for who wants a document as it is written. The syntax is
+    /// what [`TOML::parse`] takes. What tables and keys mean is not looked at (a key can be there
+    /// twice), and an integer can have any size. `Err`: what is wrong with the syntax, and at which byte.
+    pub fn tokens(text: &[u8]) -> Result<Vec<Token>, (Vec<u8>, usize)> {
+        let source = Source::init_path_string(b"".as_slice(), text);
+        let mut log = Log::init();
+        let bump = Bump::new();
+        let is_short_enough = source.check_parseable_len(&log, "TOML document").is_ok();
+        let mut tokenizer = Tokenizer {
+            scanner: Scanner {
+                src: text,
+                pos: 0,
+                bump: &bump,
+                source: &source,
+                log: &mut log,
+                redact: false,
+                keeps_text: true,
+            },
+            tokens: Vec::new(),
+        };
+        if is_short_enough && tokenizer.document().is_ok() {
+            return Ok(tokenizer.tokens);
+        }
+        Err(match log.msgs.get_mut().first() {
+            Some(first) => (
+                first.data.text.to_vec(),
+                first.data.location.as_ref().map_or(0, |it| it.offset),
+            ),
+            None => (b"Syntax error".to_vec(), 0),
+        })
+    }
+
     pub fn parse<'a>(
-        source: &'a Source,
-        log: &mut Log,
+        source: &'a Source<'a>,
+        log: &Log,
         bump: &'a Bump,
         redact_logs: bool,
     ) -> crate::Result<Expr> {
@@ -171,10 +244,12 @@ impl TOML {
                 source,
                 log,
                 redact: redact_logs,
+                keeps_text: false,
             },
             bump,
             stack_check: StackCheck::init(),
             meta: HashMap::default(),
+            key_index: HashMap::default(),
             block: 0,
         };
         match parser.parse_root() {
@@ -232,9 +307,11 @@ struct Scanner<'a, 'log> {
     src: &'a [u8],
     pos: usize,
     bump: &'a Bump,
-    source: &'a Source,
-    log: &'log mut Log,
+    source: &'a Source<'a>,
+    log: &'log Log,
     redact: bool,
+    /// The caller goes by the text of a number, so its value need not fit anything.
+    keeps_text: bool,
 }
 
 impl<'a, 'log> Scanner<'a, 'log> {
@@ -421,11 +498,13 @@ impl<'a, 'log> Scanner<'a, 'log> {
             let pos = self.pos;
             self.pos += 1;
             // `array-table-open = %x5B.5B`: the second bracket is adjacent.
-            let aot = self.peek() == b'[';
-            if aot {
+            let header = if self.peek() == b'[' {
                 self.pos += 1;
-            }
-            return Ok(LineStart::TableOpen { aot, pos });
+                HeaderKind::ArrayOfTables
+            } else {
+                HeaderKind::Table
+            };
+            return Ok(LineStart::TableOpen { header, pos });
         }
         Ok(LineStart::Key(self.scan_key_segment()?))
     }
@@ -481,7 +560,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
 
     /// After a key segment in a header: `ws` then `.` or the closing
     /// bracket(s). `]]` must be adjacent (`array-table-close = %x5D.5D`).
-    fn scan_header_sep(&mut self, aot: bool) -> PResult<HeaderSep> {
+    fn scan_header_sep(&mut self, header: HeaderKind) -> PResult<HeaderSep> {
         self.skip_ws();
         match self.peek() {
             b'.' => {
@@ -490,7 +569,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
             }
             b']' => {
                 self.pos += 1;
-                if aot {
+                if header == HeaderKind::ArrayOfTables {
                     if self.peek() != b']' {
                         return Err(self.err_char(
                             self.pos,
@@ -501,13 +580,14 @@ impl<'a, 'log> Scanner<'a, 'log> {
                 }
                 Ok(HeaderSep::Close)
             }
-            _ => Err(if aot {
-                self.err_char(
+            _ => Err(match header {
+                HeaderKind::ArrayOfTables => self.err_char(
                     self.pos,
                     "Expected ']]' to close an array-of-tables header but found",
-                )
-            } else {
-                self.err_char(self.pos, "Expected ']' to close a table header but found")
+                ),
+                HeaderKind::Table => {
+                    self.err_char(self.pos, "Expected ']' to close a table header but found")
+                }
             }),
         }
     }
@@ -1014,6 +1094,9 @@ impl<'a, 'log> Scanner<'a, 'log> {
         } else {
             i64::MAX as u64
         };
+        if self.keeps_text {
+            return Ok(ValueData::Number(0.0));
+        }
         if int_overflow || magnitude > signed_limit {
             return Err(self.err(start, b"Integer is outside the 64-bit signed range"));
         }
@@ -1043,13 +1126,11 @@ impl<'a, 'log> Scanner<'a, 'log> {
         };
         self.pos += 2;
 
-        let is_digit = |c: u8| -> bool {
-            match radix {
-                16 => c.is_ascii_hexdigit(),
-                8 => (b'0'..=b'7').contains(&c),
-                _ => c == b'0' || c == b'1',
-            }
+        let digit_value = |c: u8| {
+            let digit = bun_core::fmt::hex_digit_value(c).map(u64::from);
+            digit.filter(|&digit| digit < radix)
         };
+        let is_digit = |c: u8| digit_value(c).is_some();
 
         if !is_digit(self.peek()) {
             return Err(self.err(
@@ -1062,10 +1143,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
         let mut overflow = false;
         loop {
             let c = self.peek();
-            if is_digit(c) {
-                let digit = u64::from(
-                    bun_core::fmt::hex_digit_value_u32(u32::from(c)).expect("checked by is_digit"),
-                );
+            if let Some(digit) = digit_value(c) {
                 value = match value.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
                     Some(v) => v,
                     None => {
@@ -1085,6 +1163,9 @@ impl<'a, 'log> Scanner<'a, 'log> {
 
         self.expect_value_terminator()?;
 
+        if self.keeps_text {
+            return Ok(ValueData::Number(0.0));
+        }
         if overflow || value > i64::MAX as u64 {
             return Err(self.err(start, b"Integer is outside the 64-bit signed range"));
         }
@@ -1112,7 +1193,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
     /// Counts the quote run at the cursor. Runs of 3-5 close a multi-line
     /// string (the final 3 are the delimiter, up to 2 belong to the content);
     /// longer runs are an error.
-    fn quote_run_close(&mut self, quote: u8) -> PResult<(usize, bool)> {
+    fn quote_run(&mut self, quote: u8) -> PResult<usize> {
         let mut run = 0usize;
         while self.peek_at(self.pos + run) == quote {
             run += 1;
@@ -1123,7 +1204,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
                 b"Too many quotes at the end of a multi-line string",
             ));
         }
-        Ok((run, run >= 3))
+        Ok(run)
     }
 
     /// Copies the borrowed prefix `src[start..end]` into a buffer the first
@@ -1135,12 +1216,11 @@ impl<'a, 'log> Scanner<'a, 'log> {
         end: usize,
         buf: &'b mut Option<ArenaVec<'a, u8>>,
     ) -> &'b mut ArenaVec<'a, u8> {
-        if buf.is_none() {
+        buf.get_or_insert_with(|| {
             let mut b: ArenaVec<'a, u8> = ArenaVec::with_capacity_in(end - start + 16, bump);
             b.extend_from_slice(&src[start..end]);
-            *buf = Some(b);
-        }
-        buf.as_mut().expect("just set")
+            b
+        })
     }
 
     /// Returns (decoded bytes, is_ascii). The content borrows the source
@@ -1177,9 +1257,8 @@ impl<'a, 'log> Scanner<'a, 'log> {
                         self.pos += 1;
                         return Ok((text, is_ascii));
                     }
-                    let (run, closes) = self.quote_run_close(b'"')?;
-                    if closes {
-                        let extra = run - 3;
+                    let run = self.quote_run(b'"')?;
+                    if let Some(extra) = run.checked_sub(3) {
                         let text = match buf.take() {
                             Some(mut b) => {
                                 for _ in 0..extra {
@@ -1398,9 +1477,8 @@ impl<'a, 'log> Scanner<'a, 'log> {
                         self.pos += 1;
                         return Ok((text, is_ascii));
                     }
-                    let (run, closes) = self.quote_run_close(b'\'')?;
-                    if closes {
-                        let extra = run - 3;
+                    let run = self.quote_run(b'\'')?;
+                    if let Some(extra) = run.checked_sub(3) {
                         let text = match buf.take() {
                             Some(mut b) => {
                                 for _ in 0..extra {
@@ -1476,6 +1554,152 @@ impl<'a, 'log> Scanner<'a, 'log> {
 
 // ── parser ──────────────────────────────────────────────────────────────────
 
+/// Consumes tokens from the scanner and lists their ranges: [`TOML::tokens`]. The grammar is that
+/// of [`Parser`]. There is no recursion.
+struct Tokenizer<'a, 'log> {
+    scanner: Scanner<'a, 'log>,
+    tokens: Vec<Token>,
+}
+
+impl<'a> Tokenizer<'a, '_> {
+    /// A token from `start` to the cursor.
+    fn push(&mut self, kind: TokenKind, start: usize) {
+        self.tokens.push(Token {
+            kind,
+            start: start as u32,
+            end: self.scanner.pos as u32,
+        });
+    }
+
+    /// A token of `len` bytes that ends at the cursor.
+    fn push_last(&mut self, kind: TokenKind, len: usize) {
+        self.push(kind, self.scanner.pos - len);
+    }
+
+    fn document(&mut self) -> PResult<()> {
+        self.scanner.init_document()?;
+        loop {
+            match self.scanner.scan_line_start()? {
+                LineStart::Eof => return Ok(()),
+                LineStart::TableOpen { header, pos } => {
+                    let (open, close) = match header {
+                        HeaderKind::ArrayOfTables => {
+                            (TokenKind::ArrayTableOpen, TokenKind::ArrayTableClose)
+                        }
+                        HeaderKind::Table => (TokenKind::TableOpen, TokenKind::TableClose),
+                    };
+                    self.push(open, pos);
+                    loop {
+                        let key = self.scanner.scan_key_after_sep()?;
+                        self.push(TokenKind::Key, key.pos);
+                        match self.scanner.scan_header_sep(header)? {
+                            HeaderSep::Dot => self.push_last(TokenKind::Dot, 1),
+                            HeaderSep::Close => break,
+                        }
+                    }
+                    self.push_last(close, 1 + usize::from(header == HeaderKind::ArrayOfTables));
+                    self.scanner.scan_line_end(b"a table header")?;
+                }
+                LineStart::Key(first) => {
+                    self.keyval(first)?;
+                    self.scanner.scan_line_end(b"a key/value pair")?;
+                }
+            }
+        }
+    }
+
+    /// `first` has been scanned: the rest of its key, `=` and the value with all that is in it.
+    fn keyval(&mut self, first: KeySeg<'a>) -> PResult<()> {
+        // What closes the arrays and inline tables that are open.
+        let mut open: Vec<TokenKind> = Vec::new();
+        let mut key = first;
+        'keyval: loop {
+            self.push(TokenKind::Key, key.pos);
+            while let KeyvalSep::Dot = self.scanner.scan_keyval_sep()? {
+                self.push_last(TokenKind::Dot, 1);
+                let next = self.scanner.scan_key_after_sep()?;
+                self.push(TokenKind::Key, next.pos);
+            }
+            self.push_last(TokenKind::Equals, 1);
+            let mut value = self.scanner.scan_value_required()?;
+            'value: loop {
+                // Whether a value is complete. Otherwise an array or an inline table has been opened.
+                let mut is_after_value = false;
+                match value.data {
+                    ValueData::ArrayOpen => {
+                        self.push(TokenKind::ArrayOpen, value.pos);
+                        open.push(TokenKind::ArrayClose);
+                    }
+                    ValueData::InlineOpen => {
+                        self.push(TokenKind::InlineOpen, value.pos);
+                        open.push(TokenKind::InlineClose);
+                    }
+                    _ => {
+                        self.push(TokenKind::Scalar, value.pos);
+                        is_after_value = true;
+                    }
+                }
+                loop {
+                    let Some(&close) = open.last() else {
+                        return Ok(());
+                    };
+                    let is_inline = close == TokenKind::InlineClose;
+                    if is_after_value {
+                        let separator = if is_inline {
+                            let what = "Expected ',' or '}' in an inline table but found";
+                            self.scanner.scan_list_sep(b'}', what)?
+                        } else {
+                            let what = "Expected ',' or ']' in an array but found";
+                            self.scanner.scan_list_sep(b']', what)?
+                        };
+                        match separator {
+                            ListSep::Comma => self.push_last(TokenKind::Comma, 1),
+                            ListSep::Close => {
+                                self.push_last(close, 1);
+                                open.pop();
+                                continue;
+                            }
+                        }
+                    }
+                    if is_inline {
+                        match self.scanner.scan_inline_key()? {
+                            InlineKey::Close => {}
+                            InlineKey::Eof { pos } => {
+                                return Err(self
+                                    .scanner
+                                    .err(pos, b"Unterminated inline table; expected '}'"));
+                            }
+                            InlineKey::Key(first) => {
+                                key = first;
+                                continue 'keyval;
+                            }
+                        }
+                    } else {
+                        match self.scanner.scan_array_item()? {
+                            ArrayItem::Close => {}
+                            ArrayItem::Eof { pos } => {
+                                return Err(self
+                                    .scanner
+                                    .err(pos, b"Unterminated array; expected ']'"));
+                            }
+                            ArrayItem::Value(item) => {
+                                value = item;
+                                continue 'value;
+                            }
+                        }
+                    }
+                    self.push_last(close, 1);
+                    open.pop();
+                    is_after_value = true;
+                }
+            }
+        }
+    }
+}
+
+/// A table with more keys than this is searched through its entry in `Parser::key_index`.
+const MAX_SCANNED_KEYS: usize = 64;
+
 /// Consumes tokens from the scanner and builds the `Expr` tree. Has no
 /// access to source bytes; every decision is made on a typed token.
 struct Parser<'a, 'log> {
@@ -1484,6 +1708,8 @@ struct Parser<'a, 'log> {
     stack_check: StackCheck,
     /// Keyed by `E::Object::as_ptr()` / `E::Array::as_ptr()` addresses.
     meta: HashMap<usize, Meta>,
+    /// The keys of each table that has more than `MAX_SCANNED_KEYS`, by the same address.
+    key_index: HashMap<usize, HashMap<&'a [u8], Expr>>,
     /// Current definition block: bumped per table header and per inline table.
     block: u32,
 }
@@ -1503,19 +1729,18 @@ impl<'a, 'log> Parser<'a, 'log> {
     fn parse_root(&mut self) -> PResult<Expr> {
         let start = self.scanner.init_document()?;
 
-        let root = Expr::init(E::Object::default(), loc_of(start));
-        let root_ptr = root
-            .data
-            .e_object()
-            .expect("infallible: just constructed")
-            .as_ptr();
+        let root_ptr = Store::append(E::Object::default());
+        let root = Expr {
+            loc: loc_of(start),
+            data: ExprData::EObject(root_ptr),
+        };
 
-        let mut current: *mut E::Object = root_ptr;
+        let mut current: StoreRef<E::Object> = root_ptr;
         loop {
             match self.scanner.scan_line_start()? {
                 LineStart::Eof => return Ok(root),
-                LineStart::TableOpen { aot, pos } => {
-                    current = self.parse_table_header(root_ptr, aot, pos)?;
+                LineStart::TableOpen { header, pos } => {
+                    current = self.parse_table_header(root_ptr, header, pos)?;
                     self.scanner.scan_line_end(b"a table header")?;
                 }
                 LineStart::Key(first) => {
@@ -1530,40 +1755,36 @@ impl<'a, 'log> Parser<'a, 'log> {
     /// Returns the table that becomes current.
     fn parse_table_header(
         &mut self,
-        root: *mut E::Object,
-        aot: bool,
+        root: StoreRef<E::Object>,
+        header: HeaderKind,
         header_pos: usize,
-    ) -> PResult<*mut E::Object> {
+    ) -> PResult<StoreRef<E::Object>> {
         let mut path: ArenaVec<'a, KeySeg<'a>> = ArenaVec::with_capacity_in(0, self.bump);
         path.push(self.scanner.scan_key_after_sep()?);
         loop {
-            match self.scanner.scan_header_sep(aot)? {
+            match self.scanner.scan_header_sep(header)? {
                 HeaderSep::Dot => path.push(self.scanner.scan_key_after_sep()?),
                 HeaderSep::Close => break,
             }
         }
 
         self.block += 1;
-        self.navigate_header(root, &path, aot, header_pos)
+        self.navigate_header(root, &path, header, header_pos)
     }
 
     fn navigate_header(
         &mut self,
-        root: *mut E::Object,
+        root: StoreRef<E::Object>,
         path: &[KeySeg<'a>],
-        is_aot: bool,
+        header: HeaderKind,
         header_pos: usize,
-    ) -> PResult<*mut E::Object> {
-        let mut cur: *mut E::Object = root;
+    ) -> PResult<StoreRef<E::Object>> {
+        let mut cur: StoreRef<E::Object> = root;
         for (i, seg) in path.iter().enumerate() {
             let last = i + 1 == path.len();
-            // SAFETY: `cur` always points at an E::Object inside the AST store,
-            // created earlier in this parse; the store lives in `self.bump`.
-            let cur_obj: &mut E::Object = unsafe { &mut *cur };
-            let existing = cur_obj.as_property(seg.text).map(|q| q.expr);
-            match existing {
+            match self.find_key(cur, seg.text) {
                 None => {
-                    if last && is_aot {
+                    if last && header == HeaderKind::ArrayOfTables {
                         let array = self.new_array(seg.pos, Kind::AotArray);
                         let elem = self.append_aot_elem(array.1, seg.pos)?;
                         self.insert_key(cur, *seg, array.0)?;
@@ -1581,10 +1802,9 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
                 Some(found) => {
                     if let Some(obj) = found.data.e_object() {
-                        let ptr = obj.as_ptr();
-                        let meta = self.meta_of(ptr as usize);
+                        let meta = self.meta_of(obj.as_ptr() as usize);
                         if last {
-                            if is_aot {
+                            if header == HeaderKind::ArrayOfTables {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
                                     "Cannot redefine table",
@@ -1595,13 +1815,13 @@ impl<'a, 'log> Parser<'a, 'log> {
                             match meta.kind {
                                 Kind::HeaderImplicit => {
                                     self.meta.insert(
-                                        ptr as usize,
+                                        obj.as_ptr() as usize,
                                         Meta {
                                             kind: Kind::Header,
                                             block: self.block,
                                         },
                                     );
-                                    cur = ptr;
+                                    cur = obj;
                                 }
                                 Kind::Inline => {
                                     return Err(self.scanner.err_keyed(
@@ -1629,11 +1849,10 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     "",
                                 ));
                             }
-                            cur = ptr;
+                            cur = obj;
                         }
                     } else if let Some(arr) = found.data.e_array() {
-                        let ptr = arr.as_ptr();
-                        let meta = self.meta_of(ptr as usize);
+                        let meta = self.meta_of(arr.as_ptr() as usize);
                         if meta.kind != Kind::AotArray {
                             return Err(self.scanner.err_keyed(
                                 header_pos,
@@ -1643,7 +1862,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             ));
                         }
                         if last {
-                            if !is_aot {
+                            if header == HeaderKind::Table {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
                                     "Cannot redefine array of tables",
@@ -1651,25 +1870,19 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     " as a table",
                                 ));
                             }
-                            cur = self.append_aot_elem(ptr, seg.pos)?;
+                            cur = self.append_aot_elem(arr, seg.pos)?;
                         } else {
                             // Descend into the most recent element.
-                            // SAFETY: AoT arrays only ever contain E::Object
-                            // elements appended by `append_aot_elem`.
-                            let items = unsafe { (*ptr).items.as_slice() };
+                            let items = arr.items.as_slice();
                             let last_elem = items.last().expect("AoT arrays are never empty");
-                            cur = last_elem
-                                .data
-                                .e_object()
-                                .expect("AoT elements are tables")
-                                .as_ptr();
+                            cur = last_elem.data.e_object().expect("AoT elements are tables");
                         }
                     } else {
                         return Err(self.scanner.err_keyed(
                             header_pos,
                             "Cannot redefine key",
                             seg.text,
-                            if last && is_aot {
+                            if last && header == HeaderKind::ArrayOfTables {
                                 " as an array of tables"
                             } else {
                                 " as a table"
@@ -1684,7 +1897,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
     /// The rest of `key = value` (including dotted keys) after the first key
     /// segment, inserted into `table`.
-    fn parse_keyval(&mut self, table: *mut E::Object, first: KeySeg<'a>) -> PResult<()> {
+    fn parse_keyval(&mut self, table: StoreRef<E::Object>, first: KeySeg<'a>) -> PResult<()> {
         let mut path: ArenaVec<'a, KeySeg<'a>> = ArenaVec::with_capacity_in(0, self.bump);
         path.push(first);
         loop {
@@ -1702,15 +1915,13 @@ impl<'a, 'log> Parser<'a, 'log> {
     /// and inserts `value` at the final segment.
     fn assign_path(
         &mut self,
-        table: *mut E::Object,
+        table: StoreRef<E::Object>,
         path: &[KeySeg<'a>],
         value: Expr,
     ) -> PResult<()> {
         let mut cur = table;
         for seg in &path[..path.len() - 1] {
-            // SAFETY: `cur` points at a live E::Object in the AST store.
-            let cur_obj: &mut E::Object = unsafe { &mut *cur };
-            match cur_obj.as_property(seg.text).map(|q| q.expr) {
+            match self.find_key(cur, seg.text) {
                 None => {
                     let (expr, ptr) = self.new_table(seg.pos, Kind::Dotted);
                     self.insert_key(cur, *seg, expr)?;
@@ -1725,8 +1936,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             "",
                         ));
                     };
-                    let ptr = obj.as_ptr();
-                    let meta = self.meta_of(ptr as usize);
+                    let meta = self.meta_of(obj.as_ptr() as usize);
                     let extendable = meta.kind == Kind::Dotted && meta.block == self.block;
                     if !extendable {
                         return Err(self.scanner.err_keyed(
@@ -1736,7 +1946,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             " with a dotted key",
                         ));
                     }
-                    cur = ptr;
+                    cur = obj;
                 }
             }
         }
@@ -1774,7 +1984,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
     /// The rest of `[ ... ]` after the opening bracket.
     fn parse_array(&mut self, pos: usize) -> PResult<Expr> {
-        let (array, ptr) = self.new_array(pos, Kind::StaticArray);
+        let (array, mut ptr) = self.new_array(pos, Kind::StaticArray);
 
         loop {
             match self.scanner.scan_array_item()? {
@@ -1784,8 +1994,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
                 ArrayItem::Value(token) => {
                     let value = self.parse_value(token)?;
-                    // SAFETY: `ptr` points at the E::Array constructed above.
-                    unsafe { (*ptr).push(self.bump, value)? };
+                    ptr.push(self.bump, value)?;
                 }
             }
             match self
@@ -1833,7 +2042,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         // Inline tables are closed: nothing may extend them later.
         self.meta.insert(
-            ptr as usize,
+            ptr.as_ptr() as usize,
             Meta {
                 kind: Kind::Inline,
                 block: self.block,
@@ -1845,15 +2054,14 @@ impl<'a, 'log> Parser<'a, 'log> {
 
     // ── table bookkeeping ──────────────────────────────────────────────────
 
-    fn new_table(&mut self, pos: usize, kind: Kind) -> (Expr, *mut E::Object) {
-        let expr = Expr::init(E::Object::default(), loc_of(pos));
-        let ptr = expr
-            .data
-            .e_object()
-            .expect("infallible: just constructed")
-            .as_ptr();
+    fn new_table(&mut self, pos: usize, kind: Kind) -> (Expr, StoreRef<E::Object>) {
+        let ptr = Store::append(E::Object::default());
+        let expr = Expr {
+            loc: loc_of(pos),
+            data: ExprData::EObject(ptr),
+        };
         self.meta.insert(
-            ptr as usize,
+            ptr.as_ptr() as usize,
             Meta {
                 kind,
                 block: self.block,
@@ -1862,15 +2070,14 @@ impl<'a, 'log> Parser<'a, 'log> {
         (expr, ptr)
     }
 
-    fn new_array(&mut self, pos: usize, kind: Kind) -> (Expr, *mut E::Array) {
-        let expr = Expr::init(E::Array::default(), loc_of(pos));
-        let ptr = expr
-            .data
-            .e_array()
-            .expect("infallible: just constructed")
-            .as_ptr();
+    fn new_array(&mut self, pos: usize, kind: Kind) -> (Expr, StoreRef<E::Array>) {
+        let ptr = Store::append(E::Array::default());
+        let expr = Expr {
+            loc: loc_of(pos),
+            data: ExprData::EArray(ptr),
+        };
         self.meta.insert(
-            ptr as usize,
+            ptr.as_ptr() as usize,
             Meta {
                 kind,
                 block: self.block,
@@ -1879,19 +2086,23 @@ impl<'a, 'log> Parser<'a, 'log> {
         (expr, ptr)
     }
 
-    fn append_aot_elem(&mut self, array: *mut E::Array, pos: usize) -> PResult<*mut E::Object> {
+    fn append_aot_elem(
+        &mut self,
+        mut array: StoreRef<E::Array>,
+        pos: usize,
+    ) -> PResult<StoreRef<E::Object>> {
         let (elem, ptr) = self.new_table(pos, Kind::ArrayElem);
-        // SAFETY: `array` points at a live E::Array in the AST store.
-        unsafe { (*array).push(self.bump, elem)? };
+        array.push(self.bump, elem)?;
         Ok(ptr)
     }
 
-    fn insert_key(&mut self, obj: *mut E::Object, seg: KeySeg<'a>, value: Expr) -> PResult<()> {
-        // SAFETY: `obj` points at a live E::Object in the AST store.
-        let obj: &mut E::Object = unsafe { &mut *obj };
-        // The duplicate check must use the UTF-8 key bytes: `as_property`
-        // compares correctly against both 8-bit and UTF-16 stored keys.
-        if obj.as_property(seg.text).is_some() {
+    fn insert_key(
+        &mut self,
+        mut obj: StoreRef<E::Object>,
+        seg: KeySeg<'a>,
+        value: Expr,
+    ) -> PResult<()> {
+        if self.find_key(obj, seg.text).is_some() {
             return Err(self
                 .scanner
                 .err_keyed(seg.pos, "Cannot redefine key", seg.text, ""));
@@ -1903,6 +2114,39 @@ impl<'a, 'log> Parser<'a, 'log> {
             Expr::init(E::String::init_re_encode_utf8(seg.text, self.bump), key_loc)
         };
         obj.append_property(key_expr, value);
+        if obj.properties.len() > MAX_SCANNED_KEYS {
+            self.index_key(obj, seg.text, value);
+        }
         Ok(())
+    }
+
+    /// The value that `table` has for `key` (UTF-8).
+    fn find_key(&self, table: StoreRef<E::Object>, key: &'a [u8]) -> Option<Expr> {
+        if table.properties.len() <= MAX_SCANNED_KEYS {
+            // Compares correctly against both 8-bit and UTF-16 stored keys.
+            return table.as_property(key).map(|q| q.expr);
+        }
+        self.key_index
+            .get(&(table.as_ptr() as usize))
+            .and_then(|keys| keys.get(key).copied())
+    }
+
+    /// Adds the key that `table` just got. The first one past the limit brings those before it along.
+    #[cold]
+    fn index_key(&mut self, table: StoreRef<E::Object>, key: &'a [u8], value: Expr) {
+        let address = table.as_ptr() as usize;
+        if let Some(keys) = self.key_index.get_mut(&address) {
+            keys.insert(key, value);
+            return;
+        }
+        let mut keys = HashMap::default();
+        for property in table.properties.iter() {
+            let (Some(key), Some(value)) = (&property.key, property.value) else {
+                continue;
+            };
+            let text = key.data.e_string().expect("a TOML key is a string");
+            keys.insert(handle_oom(text.string(self.bump)), value);
+        }
+        self.key_index.insert(address, keys);
     }
 }

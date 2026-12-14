@@ -72,16 +72,24 @@ static void free_global_string(void* str, void* ptr, unsigned len)
     EncodedSlice__freeGlobal(reinterpret_cast<const unsigned char*>(ptr), len);
 }
 
+static WTF::String tryConvertValidUTF8ToString(std::span<const unsigned char> bytes);
+
 static WTF::String convertUTF8ToString(std::span<const unsigned char> bytes)
 {
+    if (!bytes.empty() && simdutf::validate_utf8(reinterpret_cast<const char*>(bytes.data()), bytes.size())) [[likely]]
+        return tryConvertValidUTF8ToString(bytes);
+
     // fromUTF8ReplacingInvalidSequences CRASH()es past a ~2^30-byte input
     // (it sizes an intermediate Vector<char16_t> by byte count).
-    if (WTF::isValidCapacityForVector<char16_t>(bytes.size())) [[likely]]
-        return WTF::String::fromUTF8ReplacingInvalidSequences(bytes);
-
-    const char* data = reinterpret_cast<const char*>(bytes.data());
-    if (!simdutf::validate_utf8(data, bytes.size())) [[unlikely]]
+    if (!WTF::isValidCapacityForVector<char16_t>(bytes.size())) [[unlikely]]
         return {};
+    return WTF::String::fromUTF8ReplacingInvalidSequences(bytes);
+}
+
+// `bytes` must be valid UTF-8. Returns null if the allocation fails or the result exceeds the max string length.
+static WTF::String tryConvertValidUTF8ToString(std::span<const unsigned char> bytes)
+{
+    const char* data = reinterpret_cast<const char*>(bytes.data());
     size_t utf16Length = simdutf::utf16_length_from_utf8(data, bytes.size());
     if (utf16Length > WTF::String::MaxLength) [[unlikely]]
         return {};
@@ -133,7 +141,7 @@ static const WTF::String toString(EncodedSlice str)
         }
 
         return !isTaggedUTF16Ptr(str.ptr)
-            ? WTF::String(WTF::ExternalStringImpl::create({ untag(str.ptr), str.len }, untagVoid(str.ptr), free_global_string))
+            ? WTF::String(WTF::ExternalStringImpl::create({ byteCast<Latin1Character>(untag(str.ptr)), str.len }, untagVoid(str.ptr), free_global_string))
             : WTF::String(WTF::ExternalStringImpl::create({ reinterpret_cast<const char16_t*>(untag(str.ptr)), str.len }, untagVoid(str.ptr), free_global_string));
     }
 
@@ -143,37 +151,9 @@ static const WTF::String toString(EncodedSlice str)
     }
 
     return !isTaggedUTF16Ptr(str.ptr)
-        ? WTF::String(WTF::StringImpl::createWithoutCopying({ untag(str.ptr), str.len }))
+        ? WTF::String(WTF::StringImpl::createWithoutCopying({ byteCast<Latin1Character>(untag(str.ptr)), str.len }))
         : WTF::String(WTF::StringImpl::createWithoutCopying(
               { reinterpret_cast<const char16_t*>(untag(str.ptr)), str.len }));
-}
-
-static const WTF::String toStringCopy(EncodedSlice str, StringPointer ptr)
-{
-    if (str.len == 0 || str.ptr == nullptr || ptr.len == 0) {
-        return WTF::String();
-    }
-    if (isTaggedUTF8Ptr(str.ptr)) [[unlikely]] {
-        // Check if the resulting UTF-16 string could possibly exceed the maximum length.
-        size_t maxLength = std::min(Bun__stringSyntheticAllocationLimit, static_cast<size_t>(WTF::String::MaxLength));
-        if (ptr.len > maxLength) [[unlikely]] {
-            size_t utf16Length = simdutf::utf16_length_from_utf8(reinterpret_cast<const char*>(&untag(str.ptr)[ptr.off]), ptr.len);
-            if (utf16Length > maxLength) {
-                return {};
-            }
-        }
-        return convertUTF8ToString(std::span { &untag(str.ptr)[ptr.off], ptr.len });
-    }
-
-    // This will fail if the string is too long. Let's make it explicit instead of an ASSERT.
-    if (ptr.len > Bun__stringSyntheticAllocationLimit || ptr.len > WTF::String::MaxLength) [[unlikely]] {
-        return {};
-    }
-
-    return !isTaggedUTF16Ptr(str.ptr)
-        ? WTF::String(WTF::StringImpl::create(std::span { &untag(str.ptr)[ptr.off], ptr.len }))
-        : WTF::String(WTF::StringImpl::create(
-              std::span { &reinterpret_cast<const char16_t*>(untag(str.ptr))[ptr.off], ptr.len }));
 }
 
 static const WTF::String toStringCopy(EncodedSlice str)
@@ -234,7 +214,7 @@ static void appendToBuilder(EncodedSlice str, WTF::StringBuilder& builder)
         return;
     }
 
-    builder.append({ untag(str.ptr), str.len });
+    builder.append({ byteCast<Latin1Character>(untag(str.ptr)), str.len });
 }
 
 static JSC::JSString* toJSStringGC(EncodedSlice str, JSC::JSGlobalObject* global)
@@ -257,7 +237,7 @@ static EncodedSlice toEncodedSlice(const WTF::StringImpl* str)
 {
     return (!str || str->isEmpty())
         ? EncodedSliceEmpty
-        : EncodedSlice { str->is8Bit() ? str->span8().data() : taggedUTF16Ptr(str->span16().data()),
+        : EncodedSlice { str->is8Bit() ? byteCast<uint8_t>(str->span8().data()) : taggedUTF16Ptr(str->span16().data()),
               str->length() };
 }
 
@@ -265,16 +245,17 @@ static EncodedSlice toEncodedSlice(const WTF::StringView& str)
 {
     return str.isEmpty()
         ? EncodedSliceEmpty
-        : EncodedSlice { str.is8Bit() ? str.span8().data() : taggedUTF16Ptr(str.span16().data()),
+        : EncodedSlice { str.is8Bit() ? byteCast<uint8_t>(str.span8().data()) : taggedUTF16Ptr(str.span16().data()),
               str.length() };
 }
 
-static EncodedSlice toEncodedSlice(JSC::JSString* str, JSC::JSGlobalObject* global)
+// `str` is Latin-1 or UTF-16.
+static WTF::StringView toStringView(EncodedSlice str)
 {
-    if (str->isSubstring()) {
-        return toEncodedSlice(str->view(global));
-    }
-    return toEncodedSlice(str->value(global));
+    RELEASE_ASSERT(!isTaggedUTF8Ptr(str.ptr));
+    if (isTaggedUTF16Ptr(str.ptr))
+        return std::span { reinterpret_cast<const char16_t*>(untag(str.ptr)), str.len };
+    return std::span { byteCast<Latin1Character>(untag(str.ptr)), str.len };
 }
 
 static void throwException(JSC::ThrowScope& scope, JSC::EncodedJSValue err, JSC::JSGlobalObject* global)
@@ -301,7 +282,7 @@ static const WTF::String toStringStatic(EncodedSlice str)
     // and asserts a trailing NUL) over-reads. Intern via a length-bounded span
     // instead — same atom-table caching, no NUL dependency.
     auto* untagged = untag(str.ptr);
-    return WTF::String(AtomStringImpl::add(std::span { untagged, str.len }));
+    return WTF::String(AtomStringImpl::add(std::span { byteCast<Latin1Character>(untagged), str.len }));
 }
 
 static const JSC::Identifier toIdentifier(EncodedSlice str, JSC::JSGlobalObject* global)
@@ -327,18 +308,6 @@ static void throwSystemError(JSC::ThrowScope& scope, JSC::JSGlobalObject* global
 static void throwSystemError(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, ASCIILiteral message, ASCIILiteral syscall, int err)
 {
     scope.throwException(globalObject, createSystemError(globalObject, message, syscall, err));
-}
-
-template<typename WebCoreType, typename OutType>
-OutType* WebCoreCast(JSC::EncodedJSValue JSValue0)
-{
-    // we must use jsDynamicCast here so that we check that the type is correct
-    WebCoreType* jsdomURL = dynamicDowncast<WebCoreType>(JSC::JSValue::decode(JSValue0));
-    if (jsdomURL == nullptr) {
-        return nullptr;
-    }
-
-    return reinterpret_cast<OutType*>(&jsdomURL->wrapped());
 }
 
 #pragma clang diagnostic pop

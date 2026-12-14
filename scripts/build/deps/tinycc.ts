@@ -13,6 +13,7 @@
 import type { Dependency, DirectBuild } from "../source.ts";
 
 const TINYCC_COMMIT = "05f0fafaa3be31e31d7b4b5c17dc60f62c991171";
+const TINYCC_SHA256 = "4834114e5ee1c4f3cc39f29399698747a6177aa1b69b1e00d031a0b33671e115";
 
 export const tinycc: Dependency = {
   name: "tinycc",
@@ -25,9 +26,10 @@ export const tinycc: Dependency = {
     kind: "github-archive",
     repo: "oven-sh/tinycc",
     commit: TINYCC_COMMIT,
+    sha256: TINYCC_SHA256,
   }),
 
-  patches: ["patches/tinycc/tcc.h.patch"],
+  patches: ["patches/tinycc/tcc.h.patch", "patches/tinycc/check-getcwd.patch"],
 
   build: cfg => {
     const sources = ["libtcc.c", "tccpp.c", "tccgen.c", "tccdbg.c", "tccelf.c", "tccasm.c", "tccrun.c"];
@@ -41,6 +43,10 @@ export const tinycc: Dependency = {
       ONE_SOURCE: 0,
       TCC_LIBTCC1: "",
       CONFIG_TCC_BACKTRACE: 0,
+      // TinyCC's own locks are created on first use with an unsynchronized
+      // check (wait_sem in tcc.h), so two threads can both get one. bun holds
+      // LIBTCC_LOCK (src/tcc_sys/tcc.rs) around every libtcc call instead.
+      CONFIG_TCC_SEMLOCK: 0,
       // TCC_VERSION only appears in CLI help (tcc.c, not built) and DWARF
       // producer string. Use the commit hash for both so bumping TINYCC_COMMIT
       // is the only thing to update.

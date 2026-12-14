@@ -2,9 +2,13 @@
  * WEBKIT_VERSION is used as the release tag; --webkit-version overrides still
  * hit the plain `autobuild-<sha>` tag. Configure-time only. */
 import { describe, expect, test } from "bun:test";
+import { isMacOS, isWindows, tempDir } from "harness";
+import { chmodSync } from "node:fs";
+import { join } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
-import { webkit, WEBKIT_VERSION } from "../../../scripts/build/deps/webkit.ts";
+import { webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
+import { pinnedSha256 } from "../../../scripts/build/download.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
 function mockToolchain(): Toolchain {
@@ -13,17 +17,20 @@ function mockToolchain(): Toolchain {
     cxx: "/fake/llvm/bin/clang++",
     hostCc: undefined,
     hostCxx: undefined,
-    clangVersion: "21.1.8",
-    clangResourceDir: "/fake/llvm/lib/clang/21",
+    clangVersion: "23.1.1",
+    clangResourceDir: "/fake/llvm/lib/clang/23",
     ar: "/fake/llvm/bin/llvm-ar",
-    ranlib: "/fake/llvm/bin/llvm-ranlib",
     ld: "/fake/llvm/bin/ld.lld",
     ld64Lld: "/fake/llvm/bin/ld64.lld",
-    rustLld: undefined,
-    rustLlvmVersion: "22.1.4",
+    rustLlvmVersion: "23.1.1",
+    rustSysroot: undefined,
+    rustHostTriple: undefined,
     strip: "/fake/bin/strip",
     llvmStrip: "/fake/llvm/bin/llvm-strip",
     nm: "/fake/llvm/bin/llvm-nm",
+    readobj: "/fake/llvm/bin/llvm-readobj",
+    objdump: "/fake/llvm/bin/llvm-objdump",
+    cxxfilt: "/fake/llvm/bin/llvm-cxxfilt",
     dsymutil: "/fake/llvm/bin/dsymutil",
     bun: "/fake/bin/bun",
     jsRuntime: "/fake/bin/bun",
@@ -35,7 +42,6 @@ function mockToolchain(): Toolchain {
     rustupHome: undefined,
     msvcLinker: undefined,
     rc: undefined,
-    mt: undefined,
     nasm: undefined,
   };
 }
@@ -94,6 +100,28 @@ describe("WebKit prebuilt URL", () => {
     );
   });
 
+  test("every variant has the suffix of its lane", () => {
+    const suffixOf = (partial: PartialConfig) =>
+      prebuiltUrlOf(resolveLinuxRelease(partial)).match(/bun-webkit-linux-amd64(.*)\.tar\.gz$/)?.[1];
+    expect({
+      release: suffixOf({}),
+      lto: suffixOf({ lto: true }),
+      ltoHardened: suffixOf({ lto: true, hardened: true }),
+      hardened: suffixOf({ hardened: true }),
+      asan: suffixOf({ asan: true }),
+      assertions: suffixOf({ assertions: true }),
+      fuzzilli: suffixOf({ assertions: true, fuzzilli: true }),
+    }).toEqual({
+      release: "",
+      lto: "-lto",
+      ltoHardened: "-lto-hardened",
+      hardened: "-hardened",
+      asan: "-asan",
+      assertions: "-assertions",
+      fuzzilli: "-assertions-coverage",
+    });
+  });
+
   test("baseline does not affect the suffix (every x64 WebKit is built at the nehalem floor)", () => {
     expect(prebuiltUrlOf(resolveLinuxRelease({ lto: true, baseline: true }))).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-lto.tar.gz`,
@@ -101,6 +129,46 @@ describe("WebKit prebuilt URL", () => {
     expect(prebuiltUrlOf(resolveLinuxRelease({ asan: true, baseline: true }))).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-asan.tar.gz`,
     );
+  });
+
+  test("--hardened=on takes the hardened prebuilt where one is published", () => {
+    expect(prebuiltUrlOf(resolveLinuxRelease({ hardened: true }))).toBe(
+      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-hardened.tar.gz`,
+    );
+    expect(prebuiltUrlOf(resolveLinuxRelease({ hardened: true, lto: true }))).toBe(
+      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-lto-hardened.tar.gz`,
+    );
+    const others = [
+      { arch: "aarch64" },
+      { buildType: "Debug" },
+      { asan: true },
+      { assertions: true },
+      { fuzzilli: true },
+    ];
+    for (const other of others as PartialConfig[]) {
+      expect(() => resolveLinuxRelease({ hardened: true, ...other })).toThrow("or webkit=local");
+      expect(resolveLinuxRelease({ hardened: true, webkit: "local", ...other }).hardened).toBe(true);
+    }
+    expect(() => resolveLinuxRelease({ hardened: true, abi: "musl" })).toThrow("or webkit=local");
+  });
+
+  test("--hardened-malloc=on takes a prebuilt compiled with it where one is published", () => {
+    const hardened: PartialConfig = { hardened: true, lto: true, hardenedMalloc: true };
+    const name = (partial: PartialConfig) =>
+      prebuiltUrlOf(resolveLinuxRelease({ ...hardened, ...partial }))
+        .split("/")
+        .pop();
+    expect(name({ webAssembly: false })).toBe(
+      "bun-webkit-linux-amd64-lto-hardened-no-webassembly-hardened-malloc.tar.gz",
+    );
+    expect(name({})).toBe("bun-webkit-linux-amd64-lto-hardened-hardened-malloc.tar.gz");
+    expect(name({ arch: "aarch64", baseline: false })).toBe(
+      "bun-webkit-linux-arm64-lto-hardened-hardened-malloc.tar.gz",
+    );
+    for (const other of [{ lto: false }, { hardened: false }] as PartialConfig[]) {
+      expect(() => resolveLinuxRelease({ ...hardened, ...other })).toThrow("or webkit=local");
+      expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).hardenedMalloc).toBe(true);
+    }
   });
 
   test("--webkit-version=<sha> uses the plain autobuild-<sha> tag", () => {
@@ -117,6 +185,68 @@ describe("WebKit prebuilt URL", () => {
     expect(prebuiltUrlOf(cfg)).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${tag}/bun-webkit-linux-amd64.tar.gz`,
     );
+  });
+
+  test("webkit.sha256 has the pins of WEBKIT_VERSION (bun run pin-webkit)", async () => {
+    const lines = (await Bun.file(webkitSha256Sums).text()).trimEnd().split("\n");
+    const isPin = (line: string) => /^[0-9a-f]{64}  (\S+)\/bun-webkit-[\w-]+\.tar\.gz$/.exec(line)?.[1] === defaultTag;
+    expect(lines.filter(line => !isPin(line))).toEqual([]);
+
+    for (const partial of [{}, { lto: true }, { lto: true, hardened: true }, { asan: true }, { hardened: true }]) {
+      const url = prebuiltUrlOf(resolveLinuxRelease(partial));
+      expect([url, pinnedSha256(webkitSha256Sums, url)]).toEqual([url, expect.stringMatching(/^[0-9a-f]{64}$/)]);
+    }
+  });
+
+  /** The tarball a release build links when nothing is said about LTO, and whether it is pinned. */
+  const releasePrebuilt = (partial: PartialConfig, toolchain = mockToolchain()) => {
+    const url = prebuiltUrlOf(resolveConfig({ buildType: "Release", ...partial }, toolchain));
+    return [url.split("/").pop(), pinnedSha256(webkitSha256Sums, url) !== undefined];
+  };
+
+  test("a release build for FreeBSD or Windows is LTO on both architectures, and its prebuilt is pinned", () => {
+    expect([
+      releasePrebuilt({ os: "freebsd", arch: "x64", freebsdSysroot: "/fake" }),
+      releasePrebuilt({ os: "freebsd", arch: "aarch64", freebsdSysroot: "/fake" }),
+      releasePrebuilt({ os: "windows", arch: "x64", winsysroot: "/fake" }),
+      releasePrebuilt({ os: "windows", arch: "aarch64", winsysroot: "/fake" }),
+    ]).toEqual([
+      ["bun-webkit-freebsd-amd64-lto.tar.gz", true],
+      ["bun-webkit-freebsd-arm64-lto.tar.gz", true],
+      ["bun-webkit-windows-amd64-lto.tar.gz", true],
+      ["bun-webkit-windows-arm64-lto.tar.gz", true],
+    ]);
+  });
+
+  test.skipIf(isWindows)("a release build for Android is LTO on both architectures, and its prebuilt is pinned", () => {
+    // For Android resolveConfig reads the NDK, and asks clang for its resource directory.
+    const prebuilt = `ndk/toolchains/llvm/prebuilt/${isMacOS ? "darwin" : "linux"}-x86_64`;
+    using dir = tempDir("webkit-prebuilt-android", {
+      [`${prebuilt}/sysroot/.keep`]: "",
+      [`${prebuilt}/lib/clang/18/.keep`]: "",
+      "clang": `#!/bin/sh\necho "$(dirname "$0")/resources"\n`,
+    });
+    const cc = join(String(dir), "clang");
+    chmodSync(cc, 0o755);
+    const android = (arch: "x64" | "aarch64") =>
+      releasePrebuilt(
+        { os: "linux", abi: "android", arch, androidNdk: join(String(dir), "ndk") },
+        { ...mockToolchain(), cc },
+      );
+    expect([android("x64"), android("aarch64")]).toEqual([
+      ["bun-webkit-linux-amd64-android-lto.tar.gz", true],
+      ["bun-webkit-linux-arm64-android-lto.tar.gz", true],
+    ]);
+  });
+
+  test("the pins apply to WEBKIT_VERSION however it is spelled, and to no other version", () => {
+    const sumsOf = (partial: PartialConfig) => {
+      const src = webkit.source(resolveLinuxRelease(partial));
+      return src.kind === "prebuilt" ? src.sha256sums : src.kind;
+    };
+    expect(sumsOf({})).toBe(webkitSha256Sums);
+    expect(sumsOf({ webkitVersion: defaultTag })).toBe(webkitSha256Sums);
+    expect(sumsOf({ webkitVersion: "autobuild-preview-pr-999-deadbeef" })).toBeUndefined();
   });
 
   test("WEBKIT_VERSION is either a 40-hex sha or an autobuild-* tag", () => {

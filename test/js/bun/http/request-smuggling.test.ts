@@ -18,7 +18,7 @@ test("rejects multiple Transfer-Encoding headers with chunked", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest = [
     "POST / HTTP/1.1",
@@ -55,7 +55,7 @@ test("rejects Transfer-Encoding with chunked not last", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest = [
     "POST / HTTP/1.1",
@@ -81,6 +81,40 @@ test("rejects Transfer-Encoding with chunked not last", async () => {
   });
 });
 
+test.each(["chunked,", "chunked, ", "chunked ,,"])(
+  "rejects a malformed list in the Transfer-Encoding header (%j)",
+  async te => {
+    await using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        return new Response("OK");
+      },
+    });
+
+    const client = net.connect(server.port!, "127.0.0.1");
+
+    const maliciousRequest = [
+      "POST / HTTP/1.1",
+      "Host: localhost",
+      `Transfer-Encoding: ${te}`,
+      "",
+      "1",
+      "A",
+      "0",
+      "",
+      "",
+    ].join("\r\n");
+
+    const response = await new Promise<string>((resolve, reject) => {
+      client.on("error", reject);
+      client.on("data", data => resolve(data.toString()));
+      client.write(maliciousRequest);
+    });
+    client.destroy();
+    expect(response).toStartWith("HTTP/1.1 400");
+  },
+);
+
 test("rejects duplicate chunked in Transfer-Encoding", async () => {
   await using server = Bun.serve({
     port: 0,
@@ -89,7 +123,7 @@ test("rejects duplicate chunked in Transfer-Encoding", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest = [
     "POST / HTTP/1.1",
@@ -125,7 +159,7 @@ test("rejects Transfer-Encoding + Content-Length", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest = [
     "POST / HTTP/1.1",
@@ -170,7 +204,7 @@ test.each([
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest =
     "POST / HTTP/1.0\r\n" +
@@ -203,7 +237,7 @@ test("accepts Transfer-Encoding: chunked on an HTTP/1.1 request", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
   const request =
     "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
 
@@ -264,7 +298,7 @@ test("rejects conflicting duplicate Content-Length headers", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest = [
     "POST / HTTP/1.1",
@@ -298,7 +332,7 @@ test("accepts duplicate Content-Length headers with identical values", async () 
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const request = ["POST / HTTP/1.1", "Host: localhost", "Content-Length: 5", "Content-Length: 5", "", "Hello"].join(
     "\r\n",
@@ -329,7 +363,7 @@ test("rejects empty-valued Content-Length followed by smuggled Content-Length", 
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
   const smuggled = "GET /admin HTTP/1.1\r\nHost: x\r\n\r\n";
   const payload =
     "POST /api HTTP/1.1\r\n" +
@@ -364,7 +398,7 @@ test("accepts valid Transfer-Encoding: chunked", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const validRequest = [
     "POST / HTTP/1.1",
@@ -405,7 +439,7 @@ test("rejects Transfer-Encoding: gzip, chunked", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const request = ["POST / HTTP/1.1", "Host: localhost", "Transfer-Encoding: gzip, chunked", "", "0", "", ""].join(
     "\r\n",
@@ -435,7 +469,7 @@ test("accepts Transfer-Encoding with whitespace around chunked", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const validRequest = [
     "POST / HTTP/1.1",
@@ -474,7 +508,7 @@ test("rejects malformed Transfer-Encoding with chunked-false", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const maliciousRequest = [
     "POST / HTTP/1.1",
@@ -526,7 +560,7 @@ test("prevents request smuggling attack", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   // Try to smuggle a GET /bad request
   const smuggleAttempt = [
@@ -577,7 +611,7 @@ test("rejects split Transfer-Encoding headers gzip + chunked", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   const request = [
     "POST / HTTP/1.1",
@@ -647,7 +681,7 @@ describe("Transfer-Encoding lists with codings other than a single chunked", () 
         return new Response("OK");
       },
     });
-    const { status } = await rawPost(server.port, headerLines, plainChunked);
+    const { status } = await rawPost(server.port!, headerLines, plainChunked);
     expect(status).toBe("400");
     expect(handlerReached).toBe(false);
   });
@@ -667,7 +701,7 @@ describe("Transfer-Encoding lists with codings other than a single chunked", () 
     });
     const gz = Buffer.from(Bun.gzipSync("hello"));
     const body = gz.length.toString(16) + "\r\n" + gz.toString("latin1") + "\r\n0\r\n\r\n";
-    const { status } = await rawPost(server.port, ["Transfer-Encoding: gzip, chunked"], body);
+    const { status } = await rawPost(server.port!, ["Transfer-Encoding: gzip, chunked"], body);
     expect(status).toBe("400");
     expect(seen).toBeUndefined();
   });
@@ -742,7 +776,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // Chunk size 5, but terminator is "XY" instead of "\r\n"
     const maliciousRequest =
@@ -785,7 +819,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // Chunk size 3, terminator is "\rX" instead of "\r\n"
     const maliciousRequest =
@@ -828,7 +862,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // Chunk size 3, terminator is "X\n" instead of "\r\n"
     const maliciousRequest =
@@ -867,7 +901,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     const validRequest =
       "POST / HTTP/1.1\r\n" +
@@ -894,11 +928,11 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     });
   });
 
-  // TE.TE desync: the last-chunk "0\r\n" must be followed by a strict "\r\n"
-  // (end-of-body). Consuming arbitrary bytes there lets an attacker smuggle a
-  // second request while an upstream proxy parses the same bytes as a valid
-  // trailer line. See https://github.com/oven-sh/bun/issues/29732.
-  test("rejects arbitrary bytes in place of final CRLF after zero-chunk", async () => {
+  // TE.TE desync (https://github.com/oven-sh/bun/issues/29732): skipping two
+  // unchecked bytes after "0\r\n" would drop "X:" and run the rest as a second
+  // request. Those bytes are the first request's trailer section (RFC 9112
+  // 7.1.2), which ends at an empty line.
+  test("doesn't dispatch a request line inside a chunked body's trailer section", async () => {
     const urls: string[] = [];
     await using server = Bun.serve({
       port: 0,
@@ -911,43 +945,43 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
-    // The bytes "X:" replace the required "\r\n" after the zero-chunk.
-    // A vulnerable server consumes "X:" as the terminator and then parses
-    // "POST /admin HTTP/1.1" as a second (smuggled) request.
+    // The first request can't send "Connection: close", because Bun drops
+    // everything after such a request and the test would pass for the wrong
+    // reason. "/after" is the control: it shows that a request right after the
+    // trailer section does run.
     const smuggleAttempt =
       "POST / HTTP/1.1\r\n" +
       "Host: localhost\r\n" +
       "Transfer-Encoding: chunked\r\n" +
       "\r\n" +
       "0\r\n" +
-      "X:POST /admin HTTP/1.1\r\n" +
+      "X:GET /admin HTTP/1.1\r\n" +
       "Host: localhost\r\n" +
-      "Content-Length: 5\r\n" +
       "\r\n" +
-      "admin";
+      "GET /after HTTP/1.1\r\n" +
+      "Host: localhost\r\n" +
+      "Connection: close\r\n" +
+      "\r\n";
 
-    await new Promise<void>((resolve, reject) => {
-      let responseData = "";
+    const responseData = await new Promise<string>((resolve, reject) => {
+      let data = "";
       client.on("error", reject);
-      client.on("data", data => {
-        responseData += data.toString();
+      client.on("data", chunk => {
+        data += chunk.toString();
       });
-      client.on("close", () => {
-        expect(responseData).toContain("HTTP/1.1 400");
-        // The smuggled second request must never reach the handler.
-        expect(urls).not.toContain("/admin");
-        // No ADMIN-ACCESS body should have been produced.
-        expect(responseData).not.toContain("ADMIN-ACCESS");
-        resolve();
-      });
+      client.on("close", () => resolve(data));
       client.write(smuggleAttempt);
     });
+
+    expect({ urls, adminBody: responseData.includes("ADMIN-ACCESS") }).toEqual({
+      urls: ["/", "/after"],
+      adminBody: false,
+    });
   });
 
-  test("rejects zero-chunk terminator with wrong first byte", async () => {
-    // First byte of the terminator must be '\r'. Anything else must be rejected.
+  test("rejects a bare LF in the trailer section", async () => {
     await using server = Bun.serve({
       port: 0,
       fetch() {
@@ -955,10 +989,10 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     const maliciousRequest =
-      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "A\n"; // 'A' instead of '\r'
+      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "A\n";
 
     await new Promise<void>((resolve, reject) => {
       let responseData = "";
@@ -974,8 +1008,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     });
   });
 
-  test("rejects zero-chunk terminator with CR but wrong second byte", async () => {
-    // Second byte of the terminator must be '\n'. Anything else must be rejected.
+  test("rejects a CR without LF in the trailer section", async () => {
     await using server = Bun.serve({
       port: 0,
       fetch() {
@@ -983,10 +1016,10 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     const maliciousRequest =
-      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "\rA"; // '\r' followed by 'A' instead of '\n'
+      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "\rA";
 
     await new Promise<void>((resolve, reject) => {
       let responseData = "";
@@ -999,6 +1032,52 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
         resolve();
       });
       client.write(maliciousRequest);
+    });
+  });
+
+  test.each([
+    ["a line without a colon", "justtext\r\n"],
+    ["a request line", "GET /admin HTTP/1.1\r\nHost: localhost\r\n"],
+    ["a space in a field name", "X T: 1\r\n"],
+    ["a space before the colon", "X-T : 1\r\n"],
+    ["an empty field name", ": v\r\n"],
+    ["a control byte in a value", "X-T: a\x01b\r\n"],
+    ["a NUL in a value", "X-T: a\0b\r\n"],
+    ["a DEL in a value", "X-T: a\x7fb\r\n"],
+    ["a folded line", "X-T: 1\r\n folded\r\n"],
+    ["Transfer-Encoding", "Transfer-Encoding: chunked\r\n"],
+    ["Content-Length", "Content-Length: 5\r\n"],
+    ["a malformed line behind 200 fields", "X-T: 1\r\n".repeat(200) + "justtext\r\n"],
+    ["Content-Length behind 200 fields", "X-T: 1\r\n".repeat(200) + "Content-Length: 5\r\n"],
+  ])("rejects a trailer section with %s", async (_name, trailers) => {
+    const urls: string[] = [];
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        urls.push(new URL(req.url).pathname);
+        await req.text();
+        return new Response("OK");
+      },
+    });
+
+    const client = net.connect(server.port!, "127.0.0.1");
+    const responseData = await new Promise<string>((resolve, reject) => {
+      let data = "";
+      client.on("error", reject);
+      client.on("data", chunk => {
+        data += chunk.toString();
+      });
+      client.on("close", () => resolve(data));
+      client.write(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" +
+          trailers +
+          "\r\nGET /after HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      );
+    });
+
+    expect({ statuses: responseData.match(/HTTP\/1\.1 \d+/g), urls }).toEqual({
+      statuses: ["HTTP/1.1 400"],
+      urls: ["/"],
     });
   });
 
@@ -1017,7 +1096,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
     client.setNoDelay(true);
 
     // Attach the data/close/error listeners BEFORE any write so the response
@@ -1046,14 +1125,8 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
   test("accepts zero-chunk with correct CRLF terminator split across segments", async () => {
     // Control for the fragmentation test above: a valid split must still work.
     //
-    // Tricky bit: the parser emits the FIN chunk as soon as it sees the
-    // zero-chunk size line (`0\r\n`) — before the terminator bytes are
-    // consumed. That means the server can respond to request 1 based on just
-    // the first segment. To prove the `\n` in the second segment *does* get
-    // validated (rather than being ignored or causing an error), we pipeline
-    // a second request after it: if the drop-trailer loop rejected the `\n`
-    // as malformed, the state would go to STATE_IS_ERROR, the connection
-    // would be torn down, and the pipelined GET would never complete.
+    // The pipelined GET only completes if the parser accepted the `\n` in the
+    // second segment.
     const seen: string[] = [];
     await using server = Bun.serve({
       port: 0,
@@ -1065,7 +1138,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
     client.setNoDelay(true);
 
     // Listeners first — see comment in the previous test.
@@ -1122,7 +1195,7 @@ describe("chunked encoding size hardening", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // 16 hex digits all 'F' — sets overflow bits and must be rejected
     const maliciousRequest =
@@ -1178,7 +1251,7 @@ describe("chunked encoding size hardening", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // Send the chunk header claiming 4GB of data, followed by a few bytes,
     // then close the connection.
@@ -1218,7 +1291,7 @@ describe("chunked encoding size hardening", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // Use hex chunk sizes that are perfectly valid
     const validRequest =
@@ -1294,7 +1367,7 @@ describe("chunk size strict hex digit validation", () => {
     });
 
     // "9" = 9 bytes
-    const response = await sendRawChunkedRequest(server.port, "9", "123456789");
+    const response = await sendRawChunkedRequest(server.port!, "9", "123456789");
     expect(response).toContain("HTTP/1.1 200");
     expect(receivedBody).toBe("123456789");
   });
@@ -1310,7 +1383,7 @@ describe("chunk size strict hex digit validation", () => {
     });
 
     // "a" = 10 bytes
-    const response = await sendRawChunkedRequest(server.port, "a", "1234567890");
+    const response = await sendRawChunkedRequest(server.port!, "a", "1234567890");
     expect(response).toContain("HTTP/1.1 200");
     expect(receivedBody).toBe("1234567890");
   });
@@ -1326,7 +1399,7 @@ describe("chunk size strict hex digit validation", () => {
     });
 
     // "B" = 11 bytes
-    const response = await sendRawChunkedRequest(server.port, "B", "12345678901");
+    const response = await sendRawChunkedRequest(server.port!, "B", "12345678901");
     expect(response).toContain("HTTP/1.1 200");
     expect(receivedBody).toBe("12345678901");
   });
@@ -1342,7 +1415,7 @@ describe("chunk size strict hex digit validation", () => {
     });
 
     // "1a" = 26 bytes
-    const response = await sendRawChunkedRequest(server.port, "1a", "abcdefghijklmnopqrstuvwxyz");
+    const response = await sendRawChunkedRequest(server.port!, "1a", "abcdefghijklmnopqrstuvwxyz");
     expect(response).toContain("HTTP/1.1 200");
     expect(receivedBody).toBe("abcdefghijklmnopqrstuvwxyz");
   });
@@ -1352,12 +1425,13 @@ describe("chunk size strict hex digit validation", () => {
     test(`rejects '${ch}' in chunk size (not a hex digit)`, async () => {
       await using server = Bun.serve({
         port: 0,
+        // Reads the body: the request says "Connection: close", and nothing is parsed behind a complete response to it.
         async fetch(req) {
-          return new Response("OK");
+          return new Response(await req.text());
         },
       });
 
-      const response = await sendRawChunkedRequest(server.port, `1${ch}`, "A".repeat(32));
+      const response = await sendRawChunkedRequest(server.port!, `1${ch}`, "A".repeat(32));
       expect(response).toContain("HTTP/1.1 400");
     });
   }
@@ -1368,12 +1442,13 @@ describe("chunk size strict hex digit validation", () => {
     test(`rejects '${ch}' (ASCII ${ch.charCodeAt(0)}) in chunk size`, async () => {
       await using server = Bun.serve({
         port: 0,
+        // Reads the body: the request says "Connection: close", and nothing is parsed behind a complete response to it.
         async fetch(req) {
-          return new Response("OK");
+          return new Response(await req.text());
         },
       });
 
-      const response = await sendRawChunkedRequest(server.port, `1${ch}`, "A".repeat(32));
+      const response = await sendRawChunkedRequest(server.port!, `1${ch}`, "A".repeat(32));
       expect(response).toContain("HTTP/1.1 400");
     });
   }
@@ -1383,12 +1458,13 @@ describe("chunk size strict hex digit validation", () => {
     test(`rejects '${ch}' in chunk size`, async () => {
       await using server = Bun.serve({
         port: 0,
+        // Reads the body: the request says "Connection: close", and nothing is parsed behind a complete response to it.
         async fetch(req) {
-          return new Response("OK");
+          return new Response(await req.text());
         },
       });
 
-      const response = await sendRawChunkedRequest(server.port, `1${ch}`, "A".repeat(32));
+      const response = await sendRawChunkedRequest(server.port!, `1${ch}`, "A".repeat(32));
       expect(response).toContain("HTTP/1.1 400");
     });
   }
@@ -1413,7 +1489,7 @@ describe("pipelined request header isolation", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     // First request: has Content-Length header with a body
     // Second request: has NO headers at all (just request line + \r\n\r\n)
@@ -1471,7 +1547,7 @@ describe("pipelined request header isolation", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     const body = "X".repeat(30);
     // Request 1: POST with Content-Length
@@ -1535,7 +1611,7 @@ describe("pipelined request header isolation", () => {
       },
     });
 
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
 
     const body = "B".repeat(50);
     // Request 1: POST with Content-Length: 50
@@ -1578,11 +1654,16 @@ describe("pipelined request header isolation", () => {
   });
 });
 
-test("rejects Transfer-Encoding header with empty value", async () => {
-  // RFC 9112 requires rejecting a request whose Transfer-Encoding field names no
-  // valid transfer coding. Treating a present-but-empty Transfer-Encoding value as
-  // if the header were absent falls back to Content-Length framing, so the bytes
-  // after the declared body get parsed as a second pipelined request (CL.TE desync).
+// RFC 9112 requires rejecting a request whose Transfer-Encoding field names no
+// valid transfer coding. Treating a present-but-empty Transfer-Encoding value as
+// if the header were absent falls back to Content-Length framing, so the bytes
+// after the declared body get parsed as a second pipelined request (CL.TE desync).
+// Unlike node:http (which follows llhttp and only rejects the field when it comes
+// after Content-Length), Bun.serve rejects it in either order.
+test.each([
+  ["before", ["Transfer-Encoding: ", "Content-Length: 4"]],
+  ["after", ["Content-Length: 4", "Transfer-Encoding: "]],
+])("rejects Transfer-Encoding header with empty value %s Content-Length", async (name, headers) => {
   const seen: string[] = [];
   await using server = Bun.serve({
     port: 0,
@@ -1593,7 +1674,7 @@ test("rejects Transfer-Encoding header with empty value", async () => {
     },
   });
 
-  const client = net.connect(server.port, "127.0.0.1");
+  const client = net.connect(server.port!, "127.0.0.1");
 
   // Transfer-Encoding is present but its value is empty. If it were treated as
   // absent, Content-Length would frame only the first 4 bytes ("ABCD") and the
@@ -1601,8 +1682,7 @@ test("rejects Transfer-Encoding header with empty value", async () => {
   const payload =
     "POST / HTTP/1.1\r\n" +
     "Host: localhost\r\n" +
-    "Transfer-Encoding: \r\n" +
-    "Content-Length: 4\r\n" +
+    `${headers.join("\r\n")}\r\n` +
     "\r\n" +
     "ABCD" +
     "GET /admin HTTP/1.1\r\n" +
@@ -1646,7 +1726,7 @@ test.each([
   });
 
   const { promise, resolve, reject } = Promise.withResolvers<string>();
-  const client = net.connect(server.port, "127.0.0.1", () => {
+  const client = net.connect(server.port!, "127.0.0.1", () => {
     client.write(
       "POST /a HTTP/1.1\r\n" +
         "Host: localhost\r\n" +
@@ -1674,10 +1754,10 @@ describe("Host header field values in request.url", () => {
   // Windows refuses connections under accept-backlog/TIME_WAIT churn even while the
   // server is listening, so a refused connect (before anything was read) is retried.
   const maxRefusedConnects = 20;
-  async function sendRawRequest(server: { port: number }, payload: string): Promise<string> {
+  async function sendRawRequest(server: { port?: number }, payload: string): Promise<string> {
     for (let attempt = 0; ; attempt++) {
       const outcome = await new Promise<{ response: string } | { refused: true }>((resolve, reject) => {
-        const client = net.connect(server.port, "127.0.0.1");
+        const client = net.connect(server.port!, "127.0.0.1");
         const chunks: Buffer[] = [];
         client.on("error", error => {
           if (
@@ -1690,7 +1770,7 @@ describe("Host header field values in request.url", () => {
             reject(error);
           }
         });
-        client.on("data", chunk => chunks.push(chunk));
+        client.on("data", (chunk: Buffer) => chunks.push(chunk));
         // `close` rather than `end`: `close` fires on every teardown path, so a
         // server that fails to FIN (or a connection reset) still resolves the
         // promise instead of hanging the test.
@@ -1777,6 +1857,131 @@ describe("Host header field values in request.url", () => {
     const response = await sendRawRequest(server, "GET /index HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n");
     expect(response).toContain("HTTP/1.1 200");
     expect(response.slice(response.indexOf("\r\n\r\n") + 4)).toBe("/index");
+  });
+
+  // RFC 9112 3.2. req.url would use the first line and the Host header would join them all.
+  test.each([
+    ["two Host lines", "GET /index HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nConnection: close\r\n\r\n"],
+    ["two identical Host lines", "GET /index HTTP/1.1\r\nHost: a.test\r\nHost: a.test\r\nConnection: close\r\n\r\n"],
+    [
+      "three Host lines in mixed case",
+      "GET /index HTTP/1.1\r\nHost: a.test\r\nHOST: b.test\r\nhost: c.test\r\nConnection: close\r\n\r\n",
+    ],
+    ["two Host lines on HTTP/1.0", "GET /index HTTP/1.0\r\nHost: a.test\r\nHost: b.test\r\n\r\n"],
+    [
+      "two Host lines on a static route",
+      "GET /static HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nConnection: close\r\n\r\n",
+    ],
+    [
+      "two Host lines on a WebSocket upgrade",
+      "GET /index HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    ],
+  ])("rejects a request with %s", async (_name, payload) => {
+    const urls: string[] = [];
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      routes: { "/static": new Response("static") },
+      fetch(req, server) {
+        urls.push(req.url);
+        if (server.upgrade(req)) return;
+        return new Response("OK");
+      },
+      websocket: {
+        message() {},
+      },
+    });
+
+    // The valid request ahead of it is still answered.
+    const response = await sendRawRequest(server, "GET /first HTTP/1.1\r\nHost: a.test\r\n\r\n" + payload);
+    expect({ statuses: response.match(/HTTP\/1\.1 \d+/g), urls }).toEqual({
+      statuses: ["HTTP/1.1 200", "HTTP/1.1 400"],
+      urls: ["http://a.test/first"],
+    });
+  });
+
+  test("node:http keeps the first of two Host lines", async () => {
+    const server = createServer((req, res) => {
+      res.end(String(req.headers.host));
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const response = await sendRawRequest(
+        server.address() as { port: number },
+        "GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nConnection: close\r\n\r\n",
+      );
+      expect(response).toContain("HTTP/1.1 200");
+      expect(response.slice(response.indexOf("\r\n\r\n") + 4)).toBe("a.test");
+    } finally {
+      server.close();
+    }
+  });
+
+  // Only node:http relaxes the Host requirement, because Node emits 'upgrade'
+  // and 'connect' before it checks for Host. Bun.serve has no such events, so a
+  // request without Host would reach fetch() with a relative req.url.
+  test.each([
+    ["Upgrade: websocket", "GET /index HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"],
+    ["Upgrade: foo", "GET /index HTTP/1.1\r\nUpgrade: foo\r\n\r\n"],
+    ["empty Upgrade", "GET /index HTTP/1.1\r\nUpgrade:\r\n\r\n"],
+    ["CONNECT", "CONNECT example.com:443 HTTP/1.1\r\n\r\n"],
+  ])("rejects an HTTP/1.1 request with no Host header even with %s", async (_name, payload) => {
+    let fetchCalled = false;
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        fetchCalled = true;
+        return new Response("OK");
+      },
+      websocket: {
+        message() {},
+      },
+    });
+
+    // Only read the status line. If the server wrongly serves the request it
+    // keeps the connection open, so waiting for close would hang.
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    const client = net.connect(server.port, "127.0.0.1", () => client.write(payload));
+    client.on("error", reject);
+    let received = "";
+    client.on("data", chunk => {
+      received += chunk.toString();
+      if (received.includes("\r\n")) resolve(received);
+    });
+    try {
+      const response = await promise;
+      expect(response).toStartWith("HTTP/1.1 400");
+      expect(fetchCalled).toBe(false);
+    } finally {
+      client.destroy();
+    }
+  });
+
+  test("a node:http server still emits 'upgrade' for a request with no Host header", async () => {
+    const server = createServer((req, res) => {
+      res.writeHead(500);
+      res.end();
+    });
+    const { promise, resolve, reject } = Promise.withResolvers<string | undefined>();
+    server.on("upgrade", (req, socket) => {
+      resolve(req.headers.host);
+      socket.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: foo\r\nConnection: Upgrade\r\n\r\n");
+    });
+    server.on("clientError", reject);
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const response = await sendRawRequest(
+        server.address() as { port: number },
+        "GET / HTTP/1.1\r\nUpgrade: foo\r\nConnection: Upgrade\r\n\r\n",
+      );
+      expect(response).toStartWith("HTTP/1.1 101");
+      expect(await promise).toBeUndefined();
+    } finally {
+      server.close();
+    }
   });
 
   test.each([

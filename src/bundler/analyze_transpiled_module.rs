@@ -1,7 +1,3 @@
-use core::ptr::NonNull;
-
-use bun_core;
-
 // ──────────────────────────────────────────────────────────────────────────
 // Re-exports from the printer crate
 //
@@ -33,14 +29,6 @@ pub type RequestedModuleValue = FetchParameters;
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RecordKind(pub u8);
-// SAFETY: `#[repr(transparent)]` over `u8` — no padding, every bit pattern is
-// a valid `u8`. `Pod` lets
-// `bytemuck::{cast_slice,try_cast_slice}` reinterpret byte buffers and the
-// printer-crate `#[repr(u8)]` enum into `&[RecordKind]` without `unsafe`.
-unsafe impl bytemuck::Zeroable for RecordKind {}
-// SAFETY: see above — `#[repr(transparent)]` over `u8`, so no padding and every
-// bit pattern is valid; `RecordKind` is `Copy + 'static` with no interior refs.
-unsafe impl bytemuck::Pod for RecordKind {}
 
 impl RecordKind {
     /// module_name, import_name, local_name, fetch_parameters
@@ -143,8 +131,9 @@ pub enum ModuleInfoStrings<'a> {
 /// One name of a record, as the runtime resolves it.
 #[derive(Clone, Copy)]
 pub enum ModuleInfoString<'a> {
-    /// `is_8bit` Latin-1 bytes, else 2-byte-aligned little-endian UTF-16.
-    Chars { chars: &'a [u8], is_8bit: bool },
+    Latin1(&'a [u8]),
+    /// 2-byte-aligned little-endian.
+    Utf16(&'a [u8]),
     /// `EncoderStringTable::slotFor`.
     Slot(u32),
 }
@@ -275,15 +264,6 @@ impl ModuleInfoDeserialized {
         self.table.get(id)
     }
 
-    /// Consumes the heap allocation containing `self`.
-    ///
-    /// # Safety
-    /// `this` must have been produced by one of the constructors below.
-    pub(crate) unsafe fn deinit(this: *mut ModuleInfoDeserialized) {
-        // SAFETY: caller contract — see fn doc above.
-        drop(unsafe { bun_core::heap::take(this) });
-    }
-
     /// The self-contained form (a module's own string table followed by its
     /// body, as the runtime transpiler cache stores it). The bytes are copied
     /// once; the record views the copy.
@@ -340,7 +320,12 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
     fn u32(&mut self) -> Result<u32, ModuleInfoError> {
-        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        let (head, rest) = self
+            .rem
+            .split_first_chunk()
+            .ok_or(ModuleInfoError::BadModuleInfo)?;
+        self.rem = rest;
+        Ok(u32::from_le_bytes(*head))
     }
 }
 #[inline]
@@ -425,19 +410,13 @@ impl<'a> ModuleInfoStringTable<'a> {
         let (offset, end) = (offset as usize, (offset + len) as usize);
         let (&tag, rest) = self.buf[offset..end].split_first()?;
         match tag {
-            1 => Some(ModuleInfoString::Chars {
-                chars: rest,
-                is_8bit: true,
-            }),
+            1 => Some(ModuleInfoString::Latin1(rest)),
             0 => {
                 let chars = self.buf.get((offset + 2) & !1..end)?;
                 chars
                     .len()
                     .is_multiple_of(2)
-                    .then_some(ModuleInfoString::Chars {
-                        chars,
-                        is_8bit: false,
-                    })
+                    .then_some(ModuleInfoString::Utf16(chars))
             }
             _ => None,
         }
@@ -445,7 +424,7 @@ impl<'a> ModuleInfoStringTable<'a> {
 }
 
 /// The executable's module-info string table: `u32 count` then one `u32`
-/// slot per string, each resolved by `JSC__IdentifierArray__setFromSlot`
+/// slot per string, each resolved by `JSC__Identifier__setFromSlot`
 /// exactly as the bytecode cache resolves its own string slots — up to three
 /// Latin-1 characters inline (tag 1), an ordinal into the executable's
 /// bytecode string table (tag 2), or the empty string (tag 3). Built by
@@ -470,9 +449,8 @@ impl<'a> ModuleInfoSlotTable<'a> {
     }
     #[inline]
     pub fn get(&self, id: u32) -> Option<u32> {
-        let at = (id as usize).checked_mul(4)?;
-        let bytes = self.slots.get(at..at + 4)?;
-        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+        let slot = self.slots.as_chunks().0.get(id as usize)?;
+        Some(u32::from_le_bytes(*slot))
     }
 }
 
@@ -503,6 +481,16 @@ impl ModuleInfoSlotTableBuilder {
         }
         ids
     }
+    /// Interns one string (a module key the pre-resolved graph names); returns its table id.
+    pub fn intern(&mut self, s: &[u8], slot_for: impl Fn(&[u8]) -> u32) -> u32 {
+        if let Some(&id) = self.ids.get(s) {
+            return id;
+        }
+        let id = u32::try_from(self.slots.len()).expect("int cast");
+        self.slots.push(slot_for(s));
+        self.ids.insert(s.into(), id);
+        id
+    }
     pub fn count(&self) -> u32 {
         self.slots.len() as u32
     }
@@ -519,19 +507,6 @@ impl ModuleInfoSlotTableBuilder {
 // ──────────────────────────────────────────────────────────────────────────
 // Extension shims over the printer-crate types
 // ──────────────────────────────────────────────────────────────────────────
-
-/// Extension constructor: `StringID::from_raw(u32)` — used by
-/// `linker_context::generateChunksInParallel` when rewriting cross-chunk
-/// specifier IDs.
-pub(crate) trait StringIDExt {
-    fn from_raw(raw: u32) -> StringID;
-}
-impl StringIDExt for StringID {
-    #[inline]
-    fn from_raw(raw: u32) -> StringID {
-        StringID(raw)
-    }
-}
 
 /// Bridges the printer-crate `ModuleInfo` builder to the serialized view
 /// JSC consumes.
@@ -550,13 +525,10 @@ impl ModuleInfoExt for ModuleInfo {
 }
 
 // zig__renderDiff, zig__ModuleInfoDeserialized__toJSModuleRecord, and the
-// JSModuleRecord/IdentifierArray opaques: see bun_bundler_jsc::analyze_jsc
+// JSModuleRecord/Identifier handles: see bun_bundler_jsc::analyze_jsc
 
+/// C++ gives back the `Box` it took from `ResolvedSource.module_info`, never null.
 #[unsafe(no_mangle)]
-extern "C" fn zig__ModuleInfoDeserialized__deinit(info: *mut ModuleInfoDeserialized) {
-    // SAFETY: C++ caller passes a non-null pointer obtained from `create` or
-    // `ModuleInfoExt::into_deserialized`.
-    let info = unsafe { NonNull::new(info).unwrap_unchecked() };
-    // SAFETY: `info` is a valid, exclusively-owned pointer; `deinit` is its only destructor.
-    unsafe { ModuleInfoDeserialized::deinit(info.as_ptr()) }
+extern "C" fn zig__ModuleInfoDeserialized__deinit(info: Box<ModuleInfoDeserialized>) {
+    drop(info);
 }

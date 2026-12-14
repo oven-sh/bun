@@ -16,10 +16,14 @@ pub enum Error {
     UnknownEncoding,
     #[error("WriteFailed")]
     WriteFailed,
+    #[error("MaxPathExceeded")]
+    MaxPathExceeded,
     #[error("MissingData")]
     MissingData,
     #[error("InvalidHash")]
     InvalidHash,
+    #[error("InvalidSourceMap")]
+    InvalidSourceMap,
     #[error("NotARegularFile")]
     NotARegularFile,
     #[error("CacheDisabled")]
@@ -40,20 +44,14 @@ pub enum Error {
     TarballFailedToExtract,
     #[error("ServerEntryPointGenerate")]
     ServerEntryPointGenerate,
-    #[error("UnexpectedPendingResolution")]
-    UnexpectedPendingResolution,
     #[error("WorkerTerminated")]
     WorkerTerminated,
-    #[error("JSErrorObject")]
-    JSErrorObject,
     #[error("ThreadSpawnFailed")]
     ThreadSpawnFailed,
     #[error("MissingDebugInfo")]
     MissingDebugInfo,
     #[error("EndOfFile")]
     EndOfFile,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error(transparent)]
     Sys(#[from] bun_errno::SystemErrno),
     #[error(transparent)]
@@ -62,10 +60,6 @@ pub enum Error {
     Core(#[from] bun_core::Error),
     #[error(transparent)]
     Resolver(#[from] bun_resolver::Error),
-    #[error(transparent)]
-    MakeLibUvOwned(#[from] bun_sys::MakeLibUvOwnedError),
-    #[error(transparent)]
-    Path(#[from] bun_paths::path_options::Error),
     #[error(transparent)]
     Bundler(#[from] bun_bundler::Error),
     #[error(transparent)]
@@ -80,8 +74,6 @@ pub enum Error {
     ToJS(#[from] bun_ast::ToJSError),
     #[error(transparent)]
     Url(#[from] bun_url::Error),
-    #[error(transparent)]
-    Paths(#[from] bun_paths::Error),
     #[error("{0}")]
     ErrorCode(crate::error_code::ErrorCode),
 }
@@ -98,8 +90,10 @@ impl Error {
             Self::InvalidModuleType => "InvalidModuleType",
             Self::UnknownEncoding => "UnknownEncoding",
             Self::WriteFailed => "WriteFailed",
+            Self::MaxPathExceeded => "MaxPathExceeded",
             Self::MissingData => "MissingData",
             Self::InvalidHash => "InvalidHash",
+            Self::InvalidSourceMap => "InvalidSourceMap",
             Self::NotARegularFile => "NotARegularFile",
             Self::CacheDisabled => "CacheDisabled",
             Self::InvalidInputHash => "InvalidInputHash",
@@ -110,19 +104,14 @@ impl Error {
             Self::JSError => "JSError",
             Self::TarballFailedToExtract => "TarballFailedToExtract",
             Self::ServerEntryPointGenerate => "ServerEntryPointGenerate",
-            Self::UnexpectedPendingResolution => "UnexpectedPendingResolution",
             Self::WorkerTerminated => "WorkerTerminated",
-            Self::JSErrorObject => "JSErrorObject",
             Self::ThreadSpawnFailed => "ThreadSpawnFailed",
             Self::MissingDebugInfo => "MissingDebugInfo",
             Self::EndOfFile => "EndOfFile",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
             Self::Resolver(e) => e.name(),
-            Self::MakeLibUvOwned(e) => <&'static str>::from(e),
-            Self::Path(e) => <&'static str>::from(e),
             Self::Bundler(e) => e.name(),
             Self::Watcher(e) => e.name(),
             Self::Install(e) => e.name(),
@@ -130,7 +119,6 @@ impl Error {
             Self::Patch(e) => e.name(),
             Self::ToJS(e) => <&'static str>::from(e),
             Self::Url(e) => e.name(),
-            Self::Paths(e) => e.name(),
             Self::ErrorCode(e) => <&'static str>::from(*e),
         }
     }
@@ -153,13 +141,6 @@ impl From<bun_sys::Error> for Error {
     #[inline]
     fn from(e: bun_sys::Error) -> Self {
         Self::Sys(e.into())
-    }
-}
-
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
     }
 }
 

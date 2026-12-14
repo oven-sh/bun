@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 
 const Markdown = Bun.markdown;
@@ -411,7 +412,7 @@ describe("Bun.markdown.render", () => {
 describe("Bun.markdown buffer input", () => {
   test("the input buffer stays attached while a callback runs and is released after", () => {
     const input = new TextEncoder().encode("# Hello\n\nworld\n");
-    let detachedDuringRender: boolean | null = null;
+    let detachedDuringRender = null as boolean | null;
     const result = Markdown.render(input, {
       heading: (children: string) => {
         input.buffer.transfer();
@@ -425,5 +426,112 @@ describe("Bun.markdown buffer input", () => {
 
     input.buffer.transfer();
     expect((input.buffer as ArrayBuffer).detached).toBe(true);
+  });
+
+  test.each([
+    [
+      "a large view whose buffer was never read",
+      (bytes: Buffer) => {
+        const view = new Uint8Array(bytes);
+        return { view, release: () => view.buffer.transfer(0) };
+      },
+    ],
+    [
+      "a view of a WebAssembly.Memory",
+      (bytes: Buffer) => {
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        const view = new Uint8Array(memory.buffer, 0, bytes.length);
+        view.set(bytes);
+        return { view, release: () => (memory.grow(1), new Uint8Array(memory.buffer).fill(0x78)) };
+      },
+    ],
+  ])("renders what %s held when the call began", (_, create) => {
+    const source = "# a\n\n" + Buffer.alloc(40_000, "paragraph\n\n").toString();
+    const { view, release } = create(Buffer.from(source));
+    const result = Markdown.render(view, {
+      heading: (children: string) => {
+        release();
+        for (let i = 0; i < 8; i++) new Uint8Array(source.length).fill(0x78);
+        return children;
+      },
+    });
+    expect(result).toBe(Markdown.render(source, {}));
+  });
+
+  test("the copy of a WebAssembly.Memory does not bring the next collection closer", () => {
+    const view = new Uint8Array(new WebAssembly.Memory({ initial: 32 }).buffer).fill(0x0a);
+    view.set(Buffer.from("# a"));
+    Bun.gc(true);
+    const before = heapStats().extraMemorySize;
+    let during: number | undefined;
+    Markdown.render(view, { heading: () => ((during = heapStats().extraMemorySize), "") });
+    expect(during! - before).toBeLessThan(view.length / 2);
+  });
+
+  // A pin prevents a detach but not a shrink, and `resize()` unmaps the trimmed pages.
+  // The options are read before the bytes, so a getter that shrinks the input leaves nothing to render.
+  describe("survives a resizable input that shrinks during the call", () => {
+    const source = "# Hello\n\nworld **bold**\n";
+
+    function resizableInput() {
+      const bytes = new TextEncoder().encode(source);
+      const buffer = new ArrayBuffer(bytes.length, { maxByteLength: bytes.length });
+      const view = new Uint8Array(buffer);
+      view.set(bytes);
+      return { buffer, view };
+    }
+
+    test("html", () => {
+      const { buffer, view } = resizableInput();
+      const options = {
+        get autolinks() {
+          buffer.resize(0);
+          return true;
+        },
+      };
+      expect(Markdown.html(view, options)).toBe(Markdown.html("", { autolinks: true }));
+      expect(buffer.byteLength).toBe(0);
+    });
+
+    test("ansi", () => {
+      const { buffer, view } = resizableInput();
+      const theme = {
+        get colors() {
+          buffer.resize(0);
+          return false;
+        },
+      };
+      expect(Markdown.ansi(view, theme)).toBe(Markdown.ansi("", { colors: false }));
+      expect(buffer.byteLength).toBe(0);
+    });
+
+    test("render", () => {
+      const { buffer, view } = resizableInput();
+      const result = Markdown.render(view, {
+        heading: (children: string) => {
+          buffer.resize(0);
+          return `<h1>${children}</h1>`;
+        },
+        paragraph: (children: string) => `<p>${children}</p>`,
+        strong: (children: string) => `<b>${children}</b>`,
+      });
+      expect(result).toBe("<h1>Hello</h1><p>world <b>bold</b></p>");
+      expect(buffer.byteLength).toBe(0);
+    });
+
+    test("react", () => {
+      const { buffer, view } = resizableInput();
+      const options = {
+        reactVersion: 18,
+        get autolinks() {
+          buffer.resize(0);
+          return true;
+        },
+      };
+      expect(Markdown.react(view, undefined, options)).toEqual(
+        Markdown.react("", undefined, { reactVersion: 18, autolinks: true }),
+      );
+      expect(buffer.byteLength).toBe(0);
+    });
   });
 });

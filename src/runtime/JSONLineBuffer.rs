@@ -3,7 +3,7 @@ use bun_core::strings;
 
 /// Buffer for newline-delimited data that tracks scan positions to avoid O(n²) scanning.
 /// Each byte is scanned exactly once. We track:
-/// - newline_pos: position of first known newline (if any)
+/// - line: position of first known newline (if any)
 /// - scanned_pos: how far we've scanned (bytes before this have been checked)
 /// - head: offset into the buffer where unconsumed data starts (avoids copying on each consume)
 ///
@@ -11,14 +11,25 @@ use bun_core::strings;
 /// When we consume a message, we just advance `head` instead of copying.
 /// Compaction only happens when head exceeds a threshold.
 #[derive(Default)]
-pub struct JSONLineBuffer {
+pub(crate) struct JSONLineBuffer {
     pub(crate) data: Vec<u8>,
     /// Offset into data where unconsumed content starts.
     pub(crate) head: u32,
-    /// Position of a known upcoming newline relative to head, if any.
-    pub(crate) newline_pos: Option<u32>,
+    line: Line,
     /// How far we've scanned for newlines relative to head.
     pub(crate) scanned_pos: u32,
+    /// Maximum line length, not counting the newline. Capped so a line plus its newline fits in a `u32`.
+    max_line: u32,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Line {
+    #[default]
+    Unfinished,
+    /// Position of a known upcoming newline relative to head.
+    EndsAt(u32),
+    /// A line exceeded `max_line`. The buffer is freed and later bytes are dropped.
+    TooLong,
 }
 
 /// Return type of [`JSONLineBuffer::next`]: a complete message slice plus its newline offset.
@@ -31,14 +42,27 @@ impl JSONLineBuffer {
     /// Compact the buffer when head exceeds this threshold.
     const COMPACTION_THRESHOLD: u32 = 16 * 1024 * 1024; // 16 MB
 
+    pub(crate) fn new(max_line: usize) -> Self {
+        Self {
+            // Consuming a line also consumes its newline, so `max_line + 1` must not overflow.
+            max_line: max_line.min(u32::MAX as usize - 1) as u32,
+            ..Self::default()
+        }
+    }
+
     /// Get the active (unconsumed) portion of the buffer.
     fn active_slice(&self) -> &[u8] {
         &self.data.slice()[self.head as usize..]
     }
 
-    /// Scan for newline in unscanned portion of the buffer.
+    /// True if a line exceeded `max_line`. `next` returns `None` from then on.
+    pub(crate) fn is_too_long(&self) -> bool {
+        self.line == Line::TooLong
+    }
+
+    /// Scan the unscanned bytes for a newline, and reject the line if it's longer than `max_line`.
     fn scan_for_newline(&mut self) {
-        if self.newline_pos.is_some() {
+        if self.line != Line::Unfinished {
             return;
         }
         let slice = self.active_slice();
@@ -47,13 +71,22 @@ impl JSONLineBuffer {
         }
 
         let unscanned = &slice[self.scanned_pos as usize..];
-        if let Some(local_idx) = strings::index_of_char(unscanned, b'\n') {
-            let pos = self.scanned_pos.saturating_add(local_idx);
-            self.newline_pos = Some(pos);
-            self.scanned_pos = pos.saturating_add(1); // Only scanned up to (and including) the newline
-        } else {
-            debug_assert!((slice.len() as u64) <= u32::MAX as u64);
-            self.scanned_pos = u32::try_from(slice.len()).expect("int cast"); // No newline, scanned everything
+        let newline = strings::index_of_char_usize(unscanned, b'\n')
+            .map(|local_idx| self.scanned_pos as usize + local_idx);
+        // Without a newline, all the unconsumed bytes are one unfinished line.
+        let line_len = newline.unwrap_or(slice.len());
+        if line_len > self.max_line as usize {
+            *self = Self::new(self.max_line as usize);
+            self.line = Line::TooLong;
+            return;
+        }
+        // `line_len <= max_line <= u32::MAX - 1`, so neither cast truncates.
+        match newline {
+            Some(pos) => {
+                self.line = Line::EndsAt(pos as u32);
+                self.scanned_pos = pos as u32 + 1; // Only scanned up to (and including) the newline
+            }
+            None => self.scanned_pos = line_len as u32, // No newline, scanned everything
         }
     }
 
@@ -68,13 +101,18 @@ impl JSONLineBuffer {
 
     /// Append bytes to the buffer, scanning only new data for newline.
     pub(crate) fn append(&mut self, bytes: &[u8]) {
+        if self.is_too_long() {
+            return;
+        }
         let _ = self.data.write(bytes);
         self.scan_for_newline();
     }
 
     /// Returns the next complete message (up to and including newline) if available.
     pub(crate) fn next(&self) -> Option<Next<'_>> {
-        let pos = self.newline_pos?;
+        let Line::EndsAt(pos) = self.line else {
+            return None;
+        };
         Some(Next {
             data: &self.active_slice()[0..(pos as usize) + 1],
             newline_pos: pos,
@@ -89,14 +127,13 @@ impl JSONLineBuffer {
         // Adjust scanned_pos (subtract consumed bytes, but don't go negative)
         self.scanned_pos = self.scanned_pos.saturating_sub(bytes);
 
-        // Adjust newline_pos
-        if let Some(pos) = self.newline_pos {
+        if let Line::EndsAt(pos) = self.line {
             if bytes > pos {
                 // Consumed past the known newline - clear it and scan for next
-                self.newline_pos = None;
+                self.line = Line::Unfinished;
                 self.scan_for_newline();
             } else {
-                self.newline_pos = Some(pos - bytes);
+                self.line = Line::EndsAt(pos - bytes);
             }
         }
 
@@ -110,7 +147,6 @@ impl JSONLineBuffer {
             }
             self.head = 0;
             self.scanned_pos = 0;
-            self.newline_pos = None;
             return;
         }
 
@@ -118,20 +154,6 @@ impl JSONLineBuffer {
         if self.head >= Self::COMPACTION_THRESHOLD {
             self.compact();
         }
-    }
-
-    /// Notify the buffer that `nread` bytes were written directly into the
-    /// tail of `data` (via `data.uv_alloc_spare_u8()`).
-    ///
-    /// Takes a length, not a `&[u8]`, because the only caller's slice would
-    /// alias `&mut self.data` — and only the length is used here. Passing the
-    /// slice through would re-introduce the Stacked-Borrows hazard the
-    /// `on_read` refactor removed.
-    #[cfg(windows)]
-    pub(crate) fn notify_written(&mut self, nread: usize) {
-        // SAFETY: caller (libuv on_read) wrote `nread` bytes into the uv_alloc_spare* slice.
-        unsafe { self.data.uv_commit(nread) };
-        self.scan_for_newline();
     }
 }
 

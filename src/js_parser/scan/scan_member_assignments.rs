@@ -179,7 +179,7 @@ fn object_literal_owns_path(object: Expr, keys: &[&[u8]], arena: &Bump) -> bool 
     }
     true
 }
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// The member assignment that alone keeps `part` from being removable.
     pub(crate) fn member_assignment_candidate(
         &mut self,
@@ -263,14 +263,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    fn follow_symbol_link(&self, mut ref_: Ref) -> Ref {
-        loop {
-            let symbol = &self.symbols[ref_.inner_index() as usize];
-            if !symbol.has_link() {
-                return ref_;
-            }
-            ref_ = symbol.link.get();
-        }
+    fn follow_symbol_link(&self, ref_: Ref) -> Ref {
+        js_ast::symbol::follow_symbols(&self.symbols, ref_)
     }
 
     /// `X.a.b = v` with a side-effect-free `v`, rooted at a local identifier.
@@ -526,7 +520,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
             // A subclass with a static block or initializer can reach this class through `this`.
             if part.can_be_removed_if_unused
-                && use_.count_estimate == 1
+                && use_.count_estimate() == 1
                 && self.class_declaration_parent(part) == Some(class_ref)
             {
                 return true;

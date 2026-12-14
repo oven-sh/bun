@@ -164,8 +164,10 @@ console.log(total([1, 2, 3]), new shapes.Box(2).volume(), (await import("./sums.
 `,
     },
     differsToday:
-      "2 units differ, none may: the bodies of shapes.cjs and sums.cjs, of 219 and 209 bytes on Linux x64 where the test run has 197 and 191",
-    unitsThatDifferToday: 2,
+      "3 units differ: the bodies of shapes.cjs and sums.cjs, of 217 and 196 bytes on Linux x64 where the test run has 195 and 189, which none may, and total()",
+    // total() checks that `area` has its value. Code that a test loads from disk finds sums.cjs half done in require.cache while it requires shapes.cjs, so
+    // a test run proves nothing of the variables of a CommonJS file that requires others and that another file names. An executable does.
+    unitsThatDifferToday: 3,
   },
   "a test takes one file out of require.cache, and the others are not touched": {
     files: {

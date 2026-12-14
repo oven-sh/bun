@@ -371,7 +371,7 @@ function connectionListener(this: Server, socket) {
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
-  if (USES_THREADS && tlsServer) checkListeningThread(this);
+  if (USES_THREADS && tlsServer && refusesConnection(this, socket)) return;
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (tlsServer) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
@@ -381,12 +381,35 @@ function secureConnectionListener(this: Server, socket) {
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
 }
 
+let didWarnOfRefusal = false;
+
 // checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
-function checkListeningThread(server: Server) {
+function refusesConnection(server: Server, socket) {
   const threads = require("internal/threads");
   const timer = server[kConnectionsCheckingInterval];
-  if (threads.isOfAnotherThread(server[serverSymbol]) || (threads.isOfAnotherThread(timer) && !timer._destroyed))
+  if (!threads.isOfAnotherThread(timer ?? server[serverSymbol]) || timer?._destroyed) return false;
+  try {
     threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
+  } catch (error) {
+    // The caller is a listener that runs when a client chooses.
+    socket.on("error", noopOnError);
+    socket.destroy();
+    // The usual listener ignores a socket that is not writable.
+    if (!didWarnOfRefusal) process.emitWarning(error as Error);
+    didWarnOfRefusal = true;
+    server.emit("clientError", error, socket);
+  }
+  return true;
+}
+
+// As in Node, which has no list before 'listening', the thread that listens ignores the earlier connections of another.
+function connectionsOf(server: Server) {
+  const threads = require("internal/threads");
+  const connections = server[kConnections];
+  if (!threads.isOfAnotherThread(connections)) return connections;
+  const timer = server[kConnectionsCheckingInterval];
+  const listener = server[serverSymbol] ?? (timer?._destroyed ? undefined : timer);
+  return listener && !threads.isOfAnotherThread(listener) ? (server[kConnections] = undefined) : connections;
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -611,8 +634,6 @@ function setupConnectionsTracking(this: any) {
   if (this[kConnectionsCheckingInterval]) {
     clearInterval(this[kConnectionsCheckingInterval]);
   }
-  // As in Node, which has no list before 'listening', the earlier connections of another thread are not checked.
-  if (USES_THREADS && require("internal/threads").isOfAnotherThread(this[kConnections])) this[kConnections] = undefined;
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
   this[kConnectionsCheckingInterval].unref();
@@ -630,7 +651,7 @@ function checkConnections(this: Server) {
   const sweep = headersTimeout !== 0 || requestTimeout !== 0;
 
   // llhttp keeps the times of the connections it parses, uWS those of its own.
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (sweep && parsed !== undefined) {
     const expired = parsed.expired(headersTimeout, requestTimeout);
     for (let i = 0; i < expired.length; i++) {
@@ -681,7 +702,7 @@ Server.prototype.unref = function () {
 };
 
 Server.prototype.closeAllConnections = function () {
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (parsed !== undefined) {
     const connections = parsed.all();
     for (let i = 0, l = connections.length; i < l; i++) {
@@ -736,7 +757,7 @@ function lastRequestWaits(socket) {
 }
 
 function closeIdleParsedConnections(server) {
-  const parsed = server[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(server) : server[kConnections];
   if (parsed === undefined) return;
   const connections = parsed.idle();
   for (let i = 0, l = connections.length; i < l; i++) {
@@ -1874,7 +1895,7 @@ function refuseRequest(socket, err) {
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server, socket) {
-  if (USES_THREADS) checkListeningThread(server);
+  if (USES_THREADS && refusesConnection(server, socket)) return;
   socket.server = server;
 
   const { timeout } = server;
@@ -1886,7 +1907,9 @@ function connectionListenerInternal(server, socket) {
   const lenientFlags = calculateLenientFlags(server.httpValidation, server.insecureHTTPParser);
 
   // Node makes the list at 'listening'. A server that never listens tracks its connections too.
-  const connections = (server[kConnections] ??= new ConnectionsList());
+  const connections = USES_THREADS
+    ? (connectionsOf(server) ?? (server[kConnections] = new ConnectionsList()))
+    : (server[kConnections] ??= new ConnectionsList());
   parser.initialize(HTTPParser.REQUEST, {}, server.maxHeaderSize || 0, lenientFlags, connections);
   parser.socket = socket;
   socket.parser = parser;

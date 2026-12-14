@@ -446,11 +446,21 @@ const cases = {
   },
 
   async "an HTTP server refuses connections that it could not time out"() {
-    const refuses = server => () =>
-      assert.throws(() => server.emit("connection", new PassThrough()), {
-        name: "ConcurrentAccessError",
-        message: "An HTTP server can only be given connections by the thread that it listens on",
-      });
+    const warnings = [];
+    process.removeAllListeners("warning").on("warning", ({ name }) => warnings.push(name));
+    const refuses =
+      (server, event = "connection") =>
+      () => {
+        const connect = () => Object.assign(new PassThrough(), { alpnProtocol: "http/1.1" });
+        const [heard, unheard, errors] = [connect(), connect(), []];
+        server.once("clientError", ({ name, message }, socket) =>
+          errors.push(name, message, socket.end("400") === heard),
+        );
+        for (const socket of [heard, unheard]) server.emit(event, socket);
+        const message = "An HTTP server can only be given connections by the thread that it listens on";
+        assert.deepStrictEqual(errors, ["ConcurrentAccessError", message, true]);
+        assert.deepStrictEqual([heard.destroyed, unheard.destroyed], [true, true]);
+      };
     await besideAnyThreads(() =>
       onThread(async () => {
         const server = createImpatientServer().listen(0, "127.0.0.1");
@@ -465,6 +475,9 @@ const cases = {
     withoutSocket.emit("listening");
     await onThread(refuses(withoutSocket));
     await onThread(refuses(await listening(https.createServer())));
+    for (const server of [https.createServer(), http2.createSecureServer({ allowHTTP1: true })])
+      await onThread(refuses(await listening(server), "secureConnection"));
+    assert.deepStrictEqual(warnings, ["ConcurrentAccessError"]);
   },
 
   async "an HTTP server takes the connections of any thread while it does not listen"() {
@@ -479,6 +492,9 @@ const cases = {
     await listen();
     await onThread(serve);
     await onThread(listen);
+    await serve();
+    // It is unref'd, so it closes with its thread.
+    await onThread(() => listening(server));
     await serve();
   },
 

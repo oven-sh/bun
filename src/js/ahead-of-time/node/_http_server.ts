@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b6e4e8f1f2035a9f7020145360f818fb6e0a95a645ea07aa792481121c0328e7.
+// Written against that file with the SHA-256 0a99266af8e1fe80c885bf80c349359045fe2b00a7f110fd5df684c3e630c787.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -554,7 +554,7 @@ function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSock
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
-  if (USES_THREADS && tlsServer) checkListeningThread(this);
+  if (USES_THREADS && tlsServer && refusesConnection(this, socket)) return;
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (tlsServer) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
@@ -564,12 +564,35 @@ function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServ
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
 }
 
+let didWarnOfRefusal = false;
+
 // checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
-function checkListeningThread(server: $Node.HttpServer) {
+function refusesConnection(server: $Node.HttpServer, socket: $Node.Duplex) {
   const threads = require("internal/threads");
   const timer = server[kConnectionsCheckingInterval];
-  if (threads.isOfAnotherThread(server[serverSymbol]) || (threads.isOfAnotherThread(timer) && !timer!._destroyed))
+  if (!threads.isOfAnotherThread(timer ?? server[serverSymbol]) || timer?._destroyed) return false;
+  try {
     threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
+  } catch (error) {
+    // The caller is a listener that runs when a client chooses.
+    socket.on("error", noopOnError);
+    socket.destroy();
+    // The usual listener ignores a socket that is not writable.
+    if (!didWarnOfRefusal) process.emitWarning(error as Error);
+    didWarnOfRefusal = true;
+    server.emit("clientError", error, socket);
+  }
+  return true;
+}
+
+// As in Node, which has no list before 'listening', the thread that listens ignores the earlier connections of another.
+function connectionsOf(server: $Node.HttpServer) {
+  const threads = require("internal/threads");
+  const connections = server[kConnections];
+  if (!threads.isOfAnotherThread(connections)) return connections;
+  const timer = server[kConnectionsCheckingInterval];
+  const listener = server[serverSymbol] ?? (timer?._destroyed ? undefined : timer);
+  return listener && !threads.isOfAnotherThread(listener) ? (server[kConnections] = undefined) : connections;
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -1055,8 +1078,6 @@ function setupConnectionsTracking(this: $Node.HttpServer) {
   if (this[kConnectionsCheckingInterval]) {
     clearInterval(this[kConnectionsCheckingInterval]);
   }
-  // As in Node, which has no list before 'listening', the earlier connections of another thread are not checked.
-  if (USES_THREADS && require("internal/threads").isOfAnotherThread(this[kConnections])) this[kConnections] = undefined;
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
   this[kConnectionsCheckingInterval]!.unref();
@@ -1074,7 +1095,7 @@ function checkConnections(this: $Node.HttpServer) {
   const sweep = headersTimeout !== 0 || requestTimeout !== 0;
 
   // llhttp keeps the times of the connections it parses, uWS those of its own.
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (sweep && parsed !== undefined) {
     const expired = parsed.expired(headersTimeout, requestTimeout);
     for (let i = 0; i < expired.length; i++) {
@@ -1126,7 +1147,7 @@ Server.prototype.unref = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.closeAllConnections = function (this: $Node.HttpServer) {
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (parsed !== undefined) {
     const connections = parsed.all();
     for (let i = 0, l = connections.length; i < l; i++) {
@@ -1184,7 +1205,7 @@ function lastRequestWaits(socket: $Node.HttpServerSocket) {
 }
 
 function closeIdleParsedConnections(server: $Node.HttpServer) {
-  const parsed = server[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(server) : server[kConnections];
   if (parsed === undefined) return;
   const connections = parsed.idle();
   for (let i = 0, l = connections.length; i < l; i++) {
@@ -2618,7 +2639,7 @@ if (IS_COMPILED_AHEAD_OF_TIME) {
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.HttpSocket) {
-  if (USES_THREADS) checkListeningThread(server);
+  if (USES_THREADS && refusesConnection(server, socket)) return;
   socket.server = server;
 
   const { timeout } = server;
@@ -2630,7 +2651,9 @@ function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.Http
   const lenientFlags = calculateLenientFlags(server.httpValidation, server.insecureHTTPParser);
 
   // Node makes the list at 'listening'. A server that never listens tracks its connections too.
-  const connections = (server[kConnections] ??= new ConnectionsList());
+  const connections = USES_THREADS
+    ? (connectionsOf(server) ?? (server[kConnections] = new ConnectionsList()))
+    : (server[kConnections] ??= new ConnectionsList());
   parser.initialize(HTTPParser.REQUEST, {}, server.maxHeaderSize || 0, lenientFlags, connections);
   parser.socket = socket;
   socket.parser = parser;

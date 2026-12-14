@@ -19,7 +19,7 @@ use crate::hir::environment::OutputMode;
 use crate::hir::environment_config::EnvironmentConfig;
 #[cfg(any(debug_assertions, bun_asan, feature = "fixtures"))]
 use crate::hir::environment_config::{
-    ExhaustiveEffectDepsMode, ExternalFunctionConfig, InstrumentationConfig,
+    ExhaustiveDepsReportMode, ExternalFunctionConfig, InstrumentationConfig,
 };
 use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::expr::Data as ExprData;
@@ -605,16 +605,14 @@ pub(crate) fn parse_fixture_pragmas(source: &[u8], opts: &mut ReactCompilerOptio
             b"validateExhaustiveEffectDependencies" => {
                 env.validate_exhaustive_effect_dependencies = match val {
                     None | Some(b"true") | Some(b"\"all\"") | Some(b"all") => {
-                        ExhaustiveEffectDepsMode::All
+                        Some(ExhaustiveDepsReportMode::All)
                     }
-                    Some(b"false") | Some(b"\"off\"") | Some(b"off") => {
-                        ExhaustiveEffectDepsMode::Off
-                    }
+                    Some(b"false") | Some(b"\"off\"") | Some(b"off") => None,
                     Some(b"\"missing-only\"") | Some(b"missing-only") => {
-                        ExhaustiveEffectDepsMode::MissingOnly
+                        Some(ExhaustiveDepsReportMode::MissingOnly)
                     }
                     Some(b"\"extra-only\"") | Some(b"extra-only") => {
-                        ExhaustiveEffectDepsMode::ExtraOnly
+                        Some(ExhaustiveDepsReportMode::ExtraOnly)
                     }
                     _ => env.validate_exhaustive_effect_dependencies,
                 };

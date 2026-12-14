@@ -2542,11 +2542,12 @@ pub struct TypeNode {
     pub end: u32,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+/// Ordered like the result of `getMappedTypeOptionality`.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum MappedModifier {
+    Remove,
     None,
     Add,
-    Remove,
 }
 
 /// How `readonly` or `?` is written in a mapped type.

@@ -83,8 +83,7 @@ pub(crate) struct S3HttpSimpleTask {
     /// The HTTP client's abort flag: set when the request's context stops so a
     /// request still queued or in flight fails promptly and comes back.
     signal_store: signals::Store,
-    /// Taken by `on_response`.
-    callback: Option<Callback>,
+    callback: Callback,
     http_state: HttpThreadState,
     concurrent_task: ConcurrentTask,
     /// A copy for the HTTP thread to read. Empty for `Callback::Sink`, which has its own.
@@ -278,17 +277,17 @@ enum ErrorType {
     Failure,
 }
 
-impl S3HttpSimpleTask {
+impl HttpThreadState {
     fn error_with_body(&self, callback: Callback, error_type: ErrorType) -> bun_jsc::JsResult<()> {
         let mut code: &[u8] = b"UnknownError";
         let mut message: &[u8] = b"an unexpected error has occurred";
         let mut has_error_code = false;
         let parsed;
-        if let Some(err) = self.http_state.result.fail {
+        if let Some(err) = self.result.fail {
             code = err.name().as_bytes();
             has_error_code = true;
         } else {
-            let bytes = self.http_state.body.list.as_slice();
+            let bytes = self.body.list.as_slice();
             if !bytes.is_empty() {
                 message = bytes;
                 parsed = xml_response::parse_error(bytes);
@@ -326,7 +325,7 @@ impl S3HttpSimpleTask {
         }
         let mut code: &[u8] = b"UnknownError";
         let mut message: &[u8] = b"an unexpected error has occurred";
-        let bytes = self.http_state.body.list.as_slice();
+        let bytes = self.body.list.as_slice();
         if !bytes.is_empty() {
             message = bytes;
         }
@@ -336,7 +335,9 @@ impl S3HttpSimpleTask {
         }
         Some(S3Error { code, message })
     }
+}
 
+impl S3HttpSimpleTask {
     /// this is the task callback from the last task result and is always in the main thread
     pub(crate) fn on_response(self: AliasableBox<Self>) -> bun_jsc::JsResult<()> {
         // The next request of a multipart upload, a retry, and the script this calls continue
@@ -347,12 +348,11 @@ impl S3HttpSimpleTask {
         self.abort_handle.leave();
         let mut this = self.into_box();
 
-        let callback = this.callback.take().expect("a request is answered once");
-        if !this.http_state.result.is_success() {
-            return this.error_with_body(callback, ErrorType::Failure);
+        let (callback, http_state) = (this.callback, &mut this.http_state);
+        if !http_state.result.is_success() {
+            return http_state.error_with_body(callback, ErrorType::Failure);
         }
-        debug_assert!(this.http_state.result.metadata.is_some());
-        let response = this.http_state.result.metadata.as_ref().unwrap();
+        let response = http_state.result.metadata.as_ref().unwrap();
         match (callback, response.status_code()) {
             (Callback::Stat(callback), 200) => callback(S3StatResult::Success(S3StatSuccess {
                 etag: response.header(b"etag").unwrap_or(b""),
@@ -365,7 +365,7 @@ impl S3HttpSimpleTask {
             })),
             (Callback::Delete(callback), 200 | 204) => callback(S3DeleteResult::Success),
             (Callback::ListObjects(callback), 200) => {
-                let body = this.http_state.body.list.as_slice();
+                let body = http_state.body.list.as_slice();
                 let result = match list_objects::parse_s3_list_objects_result(body) {
                     Some(listing) => S3ListObjectsResult::Success(Box::new(listing)),
                     // Half a listing is worse than none: S3 emits keys with control characters as is.
@@ -378,7 +378,7 @@ impl S3HttpSimpleTask {
             }
             (Callback::Upload(callback), 200) => callback(S3UploadResult::Success),
             (Callback::Download(callback), 200 | 204 | 206) => {
-                let body = core::mem::take(&mut this.http_state.body);
+                let body = core::mem::take(&mut http_state.body);
                 callback(S3DownloadResult::Success(S3DownloadSuccess { body }))
             }
             // 404: the store no longer has the upload, which is what an abort is for.
@@ -387,31 +387,30 @@ impl S3HttpSimpleTask {
                 sink.on_reply(request, Ok(b""))
             }
             (Callback::Sink(sink, Request::Create), 200 | 204 | 206) => {
-                let id = xml_response::parse_upload_id(&this.http_state.body.list);
+                let id = xml_response::parse_upload_id(&http_state.body.list);
                 sink.on_reply(Request::Create, Ok(&id.unwrap_or_default()))
             }
             (Callback::Sink(sink, Request::Create), 404)
-                if xml_response::parse_error(&this.http_state.body.list)
+                if xml_response::parse_error(&http_state.body.list)
                     .is_none_or(|error| error.code.is_none()) =>
             {
                 sink.on_reply(Request::Create, Err(NO_UPLOAD_ID))
             }
             (Callback::Sink(sink, request @ (Request::Part(..) | Request::Commit(..))), status) => {
-                let parsed = xml_response::parse_error(&this.http_state.body.list);
+                let parsed = xml_response::parse_error(&http_state.body.list);
                 let etag = match request {
                     Request::Part(..) => response.header(b"etag"),
                     _ => Some(&b""[..]),
                 };
-                match (this.response_error(status, parsed.as_ref()), etag) {
+                match (http_state.response_error(status, parsed.as_ref()), etag) {
                     (Some(err), _) => sink.on_reply(request, Err(err)),
                     (None, Some(etag)) => sink.on_reply(request, Ok(etag)),
-                    (None, None) => {
-                        this.error_with_body(Callback::Sink(sink, request), ErrorType::Failure)
-                    }
+                    (None, None) => http_state
+                        .error_with_body(Callback::Sink(sink, request), ErrorType::Failure),
                 }
             }
             (callback @ (Callback::Upload(_) | Callback::Sink(..)), _) => {
-                this.error_with_body(callback, ErrorType::Failure)
+                http_state.error_with_body(callback, ErrorType::Failure)
             }
             (
                 callback @ (Callback::Stat(_)
@@ -420,8 +419,8 @@ impl S3HttpSimpleTask {
                 | Callback::ListObjects(_)),
                 status,
             ) => match status {
-                404 => this.error_with_body(callback, ErrorType::NotFound),
-                _ => this.error_with_body(callback, ErrorType::Failure),
+                404 => http_state.error_with_body(callback, ErrorType::NotFound),
+                _ => http_state.error_with_body(callback, ErrorType::Failure),
             },
         }
     }
@@ -602,7 +601,7 @@ pub(crate) fn send(
         async_http_id: 0,
         request: SignedRequest::new(sign_result, headers.buf, proxy),
         signal_store: Default::default(),
-        callback: Some(callback),
+        callback,
         http_state: HttpThreadState::default(),
         concurrent_task: ConcurrentTask::default(),
         body,
@@ -614,7 +613,7 @@ pub(crate) fn send(
     // SAFETY: only `on_response` moves or frees these fields, and `http` is dropped before `post`.
     let (request, body, signals): (&'static SignedRequest, &'static [u8], _) = unsafe {
         let body = match &(*this).callback {
-            Some(Callback::Sink(_, request)) => request.body(),
+            Callback::Sink(_, request) => request.body(),
             _ => &(*this).body,
         };
         (&(*this).request, body, (*this).signal_store.to())

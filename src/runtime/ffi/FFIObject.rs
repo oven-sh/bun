@@ -76,7 +76,8 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         ("closeCallback", ffi::Bun__FFI__closeCallback),
         ("cfunction", ffi::Bun__FFI__cfunction),
     ];
-    let object = JSValue::create_empty_object(global_object, fields.len() + 3);
+    let cell = JSObject::create_empty(global_object, fields.len() + 3);
+    let object = cell.to_js();
 
     for &(name, func) in &fields {
         object.put(
@@ -92,10 +93,7 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         Bun__FFI__CStringConstructor(global_object),
     );
 
-    FFI__ptr__put(
-        global_object,
-        object.get_object().expect("infallible: just created"),
-    );
+    FFI__ptr__put(global_object, cell);
     object.put(global_object, b"read", reader::to_js(global_object));
 
     object
@@ -120,12 +118,11 @@ pub(crate) mod reader {
     ];
 
     pub(crate) fn to_js(global_this: &JSGlobalObject) -> JSValue {
-        let obj = JSValue::create_empty_object(global_this, PUT_FNS.len());
-        let object = obj.get_object().expect("infallible: just created");
+        let object = JSObject::create_empty(global_this, PUT_FNS.len());
         for put in PUT_FNS {
             put(global_this, object);
         }
-        obj
+        object.to_js()
     }
 
     // ── slow-path (type-checked) readers ──────────────────────────────────────

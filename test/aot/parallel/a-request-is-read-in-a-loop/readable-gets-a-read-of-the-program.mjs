@@ -31,15 +31,10 @@ async function handle(req, res) {
 function send(port, body) {
   return new Promise(resolve => {
     const request = http.request({ port, host: "127.0.0.1", method: "POST", agent: false }, response => {
-      clearTimeout(patience);
       response.resume();
       response.on("close", resolve);
     });
     request.on("error", resolve);
-    const patience = setTimeout(() => {
-      say("  no answer");
-      request.destroy();
-    }, 1500);
     request.end(body);
   });
 }

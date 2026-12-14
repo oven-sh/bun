@@ -275,7 +275,6 @@ fn start_vm(
         })
         .map_err(|error| failed(error.name()))?;
     vm.load_extra_env();
-    vm.event_loop().ensure_waker();
     Ok(())
 }
 

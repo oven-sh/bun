@@ -1,5 +1,4 @@
 use core::mem;
-use core::ptr::NonNull;
 
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, event_loop::EventLoop};
 use bun_sys::{self, Fd};
@@ -9,7 +8,7 @@ use crate::node::types::FdJsc as _;
 use crate::api::bun_spawn::stdio::Stdio;
 use crate::webcore::ReadableStream;
 use bun_io::max_buf;
-use bun_ptr::{Attached, RefPtr};
+use bun_ptr::{Attached, ParentRef, RefPtr};
 
 use super::subprocess_pipe_reader::PipeReader;
 use super::{StdioResult, Subprocess};
@@ -63,7 +62,7 @@ impl Readable {
     pub(crate) fn init(
         stdio: &Stdio,
         event_loop: &EventLoop,
-        process: NonNull<Subprocess<'static>>,
+        process: ParentRef<Subprocess>,
         result: StdioResult,
         max_size: Option<&max_buf::OwnerRef>,
     ) -> Readable {

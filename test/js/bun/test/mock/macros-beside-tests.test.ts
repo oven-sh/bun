@@ -32,8 +32,8 @@ test.concurrent.each([
     stdio: ["ignore", "pipe", "pipe"],
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout.replace(/^bun test v.*$/m, "").trim()).toBe(String(loads));
   expect(stderr).toContain("(pass) runs");
+  expect(stdout.replace(/^(bun test v|\[macro\] ).*$/gm, "").trim()).toBe(String(loads));
   expect(exitCode).toBe(0);
 });
 

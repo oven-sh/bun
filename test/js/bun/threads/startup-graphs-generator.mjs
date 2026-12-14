@@ -146,7 +146,9 @@ export function generate(seed) {
     : [];
   // If it enters a cycle with the entry at another module, the entry is not the last of that cycle to run.
   if (overtaken.length) overtaken.push(...reach(target, entry));
-  const checksThread = !route.wait && !oneIn(3) && !overtaken.length;
+  // Importers run where a top-level await ends, which is on the Thread if that began it.
+  const sharesAwait = route.loads && inner.some(each => each.wait && reaches(target, each));
+  const checksThread = !route.wait && !oneIn(3) && !overtaken.length && !sharesAwait;
   const sharesState = oneIn(2);
   // A CommonJS file that requires an ES module is loaded in another way than one that does not.
   const helpers = graph.hasCommonJs && oneIn(2) ? "helpers.cjs" : "helpers.mjs";

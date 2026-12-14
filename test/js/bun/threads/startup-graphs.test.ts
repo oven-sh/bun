@@ -4,13 +4,13 @@ import { generate, modes, passed, run } from "./startup-graphs-generator.mjs";
 
 const isSlow = isDebug || isASAN;
 const graphs: [what: string, seed: number, checksum: number][] = [
-  ["imports a module with a top-level await", 209, 1383041588],
+  ["imports a module with a top-level await", 209, 759295274],
   ["requires an ES module that imports its CommonJS starter", 3643, 913737883],
   ["imports a CommonJS file by a computed name", 1080, 1879472259],
   ["imports the entry", 56, 3074856963],
   ["imports a module that imports the entry", 18, 4194620297],
-  ["imports a module that another dependency waits for", 530, 2189963765],
-  ["requires a module with a top-level await", 1483, 2531973555],
+  ["imports a module that another dependency waits for", 530, 2733641500],
+  ["requires a module with a top-level await", 1483, 2768171289],
   ["requires the entry", 439, 2346231859],
 ];
 

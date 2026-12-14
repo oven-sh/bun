@@ -574,6 +574,7 @@ function serializeAMimeType() {
 }
 
 let globalDispatcher: Dispatcher | undefined;
+if (USES_THREADS) globalDispatcher = new Dispatcher();
 
 // Add missing dispatcher functions
 function setGlobalDispatcher(dispatcher: Dispatcher) {

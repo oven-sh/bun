@@ -955,6 +955,25 @@ const cases = {
     assert.deepStrictEqual(warnings, ["first", "other code", "no code"]);
   },
 
+  async "os.tmpdir converts to the path while other threads call it"() {
+    const os = require("node:os");
+    const { tmpdir } = os;
+    await race(() => {
+      for (let i = 0; i < 1000; i++) assert.strictEqual(`${os.tmpdir}`, tmpdir());
+    });
+  },
+
+  async "v8.cachedDataVersionTag() covers the flags that every thread has set"() {
+    const v8 = require("node:v8");
+    await race(() => {
+      for (let i = 0; i < 300; i++) {
+        const before = v8.cachedDataVersionTag();
+        v8.setFlagsFromString("--x");
+        assert.notStrictEqual(v8.cachedDataVersionTag(), before);
+      }
+    });
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

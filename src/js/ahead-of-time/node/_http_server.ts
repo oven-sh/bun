@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f1e829e9b26850bca9b09221e83a91c07f5d747918e84e7bb629aa57c9c0ea58.
+// Written against that file with the SHA-256 7d4ca9ccd7f385ce4f02f7d6a4dcacf84b87db48892f8f803ef3f7cc511bf633.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1978,6 +1978,10 @@ Server.prototype[kRealListen] = function (
     applyServerCustomOptions(this);
     // Only `bun --hot` sets an id. The next listen() on this address reuses this native server.
     if (handle.id !== "") {
+      if (USES_THREADS) {
+        const made: typeof nativeServerOwners = new (require("internal/primordials").SafeWeakMap)();
+        require("internal/threads").exclusively(() => (nativeServerOwners ??= made));
+      }
       const owners = (nativeServerOwners ??= new (require("internal/primordials").SafeWeakMap)());
       const previous = owners.get(handle);
       owners.set(handle, this);

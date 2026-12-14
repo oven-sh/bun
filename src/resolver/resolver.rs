@@ -2530,6 +2530,278 @@ impl<'a> Resolver<'a> {
         a || b
     }
 
+    fn is_dir_on_disk(path: &[u8]) -> bool {
+        if path.len() >= MAX_PATH_BYTES {
+            return false;
+        }
+        let zpath = bun_paths::Path::from(path);
+        bun_sys::stat(&zpath).is_ok_and(|st| bun_sys::S::ISDIR(st.st_mode as _))
+    }
+
+    fn bust_not_found_ancestors(&mut self, path: &[u8]) -> bool {
+        let mut busted = false;
+        for anc in bun_paths::ancestors(path) {
+            if anc.len() >= MAX_PATH_BYTES {
+                continue;
+            }
+            if let Some(cached) = self.dir_cache.get(anc)
+                && cached.has_checked_if_exists()
+                && cached.value().is_none()
+                && Self::is_dir_on_disk(anc)
+            {
+                busted |= self.bust_dir_cache(anc);
+            }
+        }
+        busted
+    }
+
+    fn dir_entries_missing_or_err(&mut self, dir: &[u8], entry_name: &[u8]) -> bool {
+        let dir = bun_paths::without_trailing_sep(dir);
+        let rfs = self.rfs_ptr();
+        // SAFETY: `rfs` points at the process-global RealFS singleton; `entries_mutex` is
+        // dropped before this fn returns so callers can subsequently acquire it in `bust_dir_cache`.
+        unsafe {
+            let _lock = (*rfs).entries_mutex.lock_guard();
+            match (*rfs).entries.get(dir) {
+                Some(Fs::file_system::real_fs::EntriesOption::Entries(entries)) => {
+                    entries.get(entry_name).is_none()
+                }
+                Some(Fs::file_system::real_fs::EntriesOption::Err(_)) | None => true,
+            }
+        }
+    }
+
+    fn find_existing_entry_basename(
+        &self,
+        path: &[u8],
+        ext_order: options::ExtOrder,
+        check_exts: bool,
+    ) -> Option<Vec<u8>> {
+        if path.len() < MAX_PATH_BYTES && bun_sys::exists(path) {
+            return Some(bun_paths::basename(path).to_vec());
+        }
+        if !check_exts {
+            return None;
+        }
+        let mut candidate = bun_paths::Path::from(path);
+        let base_len = candidate.len();
+        for ext in self.opts.ext_order_slice(ext_order) {
+            candidate.truncate(base_len);
+            let _ = candidate.extend_from_slice(ext);
+            if candidate.len() < MAX_PATH_BYTES && bun_sys::exists(&candidate) {
+                return Some(bun_paths::basename(&candidate).to_vec());
+            }
+        }
+        for ext in &self.opts.extra_cjs_extensions {
+            candidate.truncate(base_len);
+            let _ = candidate.extend_from_slice(ext);
+            if candidate.len() < MAX_PATH_BYTES && bun_sys::exists(&candidate) {
+                return Some(bun_paths::basename(&candidate).to_vec());
+            }
+        }
+        let base = bun_paths::basename(path);
+        if let Some(last_dot) = strings::last_index_of_char(base, b'.') {
+            let ext = &base[last_dot..];
+            let ts_exts = rewritten_file_extensions(ext, || {
+                !self.opts.conditions.import.contains_key(b"aot")
+            });
+            if !ts_exts.is_empty() {
+                let stem_len = base_len - base.len() + last_dot;
+                for replacement in ts_exts {
+                    candidate.truncate(stem_len);
+                    let _ = candidate.extend_from_slice(replacement);
+                    if candidate.len() < MAX_PATH_BYTES && bun_sys::exists(&candidate) {
+                        return Some(bun_paths::basename(&candidate).to_vec());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn bust_node_modules_target(
+        &mut self,
+        nm_dir: &[u8],
+        nm_subpath: &[u8],
+        kind: ast::ImportKind,
+        check_last_exts: bool,
+    ) -> bool {
+        let ext_order = self.opts.extension_order.kind(kind, true);
+        let comps: Vec<&[u8]> = bun_paths::components(nm_subpath).collect();
+        let mut parent = bun_paths::Path::from(nm_dir);
+        let mut busted = false;
+        for (idx, &comp) in comps.iter().enumerate() {
+            let is_last = idx + 1 == comps.len();
+            let next = bun_paths::Path::join(&[&parent, comp]);
+            let Some(found_basename) =
+                self.find_existing_entry_basename(&next, ext_order, is_last && check_last_exts)
+            else {
+                break;
+            };
+            if self.dir_entries_missing_or_err(&parent, &found_basename) {
+                busted |= self.bust_dir_cache(&parent);
+            }
+            busted |= self.bust_dir_cache(&next);
+            parent = next;
+        }
+        busted
+    }
+
+    fn bust_package_from_base(
+        &mut self,
+        top_level_dir: &[u8],
+        base: &[u8],
+        nm_subpath: &[u8],
+        kind: ast::ImportKind,
+        check_last_exts: bool,
+    ) -> bool {
+        let resolved_base = bun_paths::Path::resolve(&[top_level_dir, base]);
+        let ancestors: Vec<&[u8]> = bun_paths::ancestors(&resolved_base)
+            .filter(|dir| dir.len() < MAX_PATH_BYTES)
+            .collect();
+        let mut busted = false;
+        let mut highest_dir_cache_bust_idx: Option<usize> = None;
+        let mut candidate_nm_dirs: Vec<bun_paths::Path> = Vec::new();
+
+        for (i, &dir) in ancestors.iter().enumerate() {
+            if let Some(cached) = self.dir_cache.get(dir)
+                && cached.has_checked_if_exists()
+            {
+                if let Some(dir_info) = cached.value() {
+                    if !dir_info.is_node_modules() {
+                        let nm_dir = bun_paths::Path::join(&[dir, b"node_modules"]);
+                        if dir_info.has_node_modules() {
+                            candidate_nm_dirs.push(nm_dir);
+                        } else if Self::is_dir_on_disk(&nm_dir) {
+                            busted |= self.bust_dir_cache(dir);
+                            highest_dir_cache_bust_idx = Some(i);
+                            candidate_nm_dirs.push(nm_dir);
+                        }
+                    }
+                } else if Self::is_dir_on_disk(dir) {
+                    busted |= self.bust_dir_cache(dir);
+                    highest_dir_cache_bust_idx = Some(i);
+                    if bun_paths::basename(dir) != b"node_modules" {
+                        let nm_dir = bun_paths::Path::join(&[dir, b"node_modules"]);
+                        if Self::is_dir_on_disk(&nm_dir) {
+                            candidate_nm_dirs.push(nm_dir);
+                        }
+                    }
+                }
+            } else if bun_paths::basename(dir) != b"node_modules" {
+                let nm_dir = bun_paths::Path::join(&[dir, b"node_modules"]);
+                if Self::is_dir_on_disk(&nm_dir) {
+                    candidate_nm_dirs.push(nm_dir);
+                }
+            }
+        }
+
+        // Invalidate child DirInfo entries up to `max_idx` so their `parent` pointers
+        // pick up the refreshed ancestor DirInfo (e.g. updated `HasNodeModules`).
+        if let Some(max_idx) = highest_dir_cache_bust_idx {
+            for &desc in &ancestors[..max_idx] {
+                busted |= DirInfo::hash_map_instance().remove(desc);
+            }
+        }
+
+        for nm_dir in &candidate_nm_dirs {
+            busted |= self.bust_node_modules_target(nm_dir, nm_subpath, kind, check_last_exts);
+        }
+        busted
+    }
+
+    /// Bust directory cache entries relevant to a failed runtime resolution so a single
+    /// retry sees directories, `node_modules` folders, or packages created since startup.
+    pub fn bust_dir_cache_for_runtime_not_found(
+        &mut self,
+        top_level_dir: &[u8],
+        base_dirs: &[&[u8]],
+        specifier: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        let mut busted = false;
+
+        if bun_paths::is_absolute(specifier) {
+            let path = path_of_specifier(specifier, kind);
+            // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
+            let as_spelled = bun_paths::dirname_or_root(specifier);
+            busted |= self.bust_dir_cache(as_spelled);
+            let resolved = bun_paths::Path::resolve(&[specifier]);
+            busted |= self.bust_dir_cache(&resolved);
+            busted |= self.bust_dir_cache(bun_paths::dirname_or_root(&resolved));
+            busted |= self.bust_not_found_ancestors(&resolved);
+            for &base in base_dirs {
+                let parts = [top_level_dir, base, &path, b".."];
+                busted |= self.bust_dir_cache(&bun_paths::Path::resolve(&parts));
+            }
+            return busted;
+        }
+
+        let has_custom = self.custom_dir_paths.is_some();
+        let custom_bases: Vec<Vec<u8>> = match self.custom_dir_paths {
+            Some(paths) => paths
+                .iter()
+                .map(|p| {
+                    let utf8 = p.to_utf8();
+                    self.folder_on_disk_of_given_folder(utf8.slice())
+                        .into_owned()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let bases: Vec<&[u8]> = if has_custom {
+            custom_bases.iter().map(Vec::as_slice).collect()
+        } else {
+            base_dirs.to_vec()
+        };
+
+        if is_package_path_not_absolute(specifier) {
+            let nm_subpath = path_in_node_modules(specifier, kind, WrittenIn::Code).into_owned();
+            let check_last_exts =
+                !specifier.ends_with(b"/") && !(cfg!(windows) && specifier.ends_with(b"\\"));
+            for &base in &bases {
+                busted |= self.bust_package_from_base(
+                    top_level_dir,
+                    base,
+                    &nm_subpath,
+                    kind,
+                    check_last_exts,
+                );
+            }
+            let node_path_dirs: Vec<bun_paths::Path> = self
+                .env_loader()
+                .and_then(|env| env.get(b"NODE_PATH"))
+                .filter(|v| !v.is_empty())
+                .map(|node_path| {
+                    let delim = if cfg!(windows) { b';' } else { b':' };
+                    let cwd = bun_core::top_level_dir();
+                    node_path
+                        .split(|&b| b == delim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| {
+                            let p = bun_sys::typed_spelling(cwd, p, from_portable_rooted);
+                            bun_paths::Path::resolve(&[&*p])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for dir in &node_path_dirs {
+                busted |= self.bust_node_modules_target(dir, &nm_subpath, kind, check_last_exts);
+            }
+        } else {
+            let path = path_of_specifier(specifier, kind);
+            for &base in &bases {
+                let target = bun_paths::Path::resolve(&[top_level_dir, base, &path]);
+                let parent = bun_paths::dirname_or_root(&target);
+                busted |= self.bust_dir_cache(parent);
+                busted |= self.bust_dir_cache(&target);
+                busted |= self.bust_not_found_ancestors(&target);
+            }
+        }
+
+        busted
+    }
+
     pub(crate) fn load_node_modules(
         &mut self,
         import_path: &[u8],

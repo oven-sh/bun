@@ -4450,8 +4450,6 @@ impl VirtualMachine {
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
         let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
-        let bust_dir_cache =
-            |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
         let result: bun_resolver::Result = loop {
             let import_kind = match system {
                 ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
@@ -4486,23 +4484,22 @@ impl VirtualMachine {
                     }
                     retry_on_not_found = false;
 
-                    let path = bun_resolver::path_of_specifier(normalized_specifier, import_kind);
-                    let bust_parent_from = |base: &[u8]| {
-                        let parts = [top_level_dir, base, &path, b".."];
-                        bust_dir_cache(&bun_paths::Path::resolve(&parts))
-                    };
                     let busted = if bun_paths::is_absolute(normalized_specifier) {
-                        // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
-                        let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
-                        bust_dir_cache(as_spelled) | bust_parent_from(source_to_use)
+                        self.transpiler.with_mut(|t| {
+                            t.resolver.bust_dir_cache_for_runtime_not_found(
+                                top_level_dir,
+                                &[source_to_use],
+                                normalized_specifier,
+                                import_kind,
+                            )
+                        })
                     } else {
-                        let mut busted_working_directory = false;
                         // The folder of a module of an executable stands for a folder on disk, and that is where the resolver has looked.
                         let is_in_executable =
                             bun_options_types::standalone_path::is_bun_standalone_file_path(
                                 source_to_use,
                             );
-                        let folder_on_disk = match self.standalone_module_graph {
+                        let standalone_folder = match self.standalone_module_graph {
                             Some(graph) if is_in_executable => {
                                 let root = graph.root_on_disk();
                                 let base = root.as_deref().unwrap_or(top_level_dir);
@@ -4514,16 +4511,27 @@ impl VirtualMachine {
                                         t.resolver.read_dir_info_ignore_error(it).is_some()
                                     })
                                 });
-                                // From there the resolver has gone on to the working directory.
-                                if found.is_some() {
-                                    busted_working_directory = bust_parent_from(top_level_dir);
-                                }
-                                Some(found.unwrap_or_else(|| top_level_dir.to_vec()))
+                                Some(found)
                             }
                             _ => None,
                         };
-                        bust_parent_from(folder_on_disk.as_deref().unwrap_or(source_to_use))
-                            || busted_working_directory
+                        let pair: [&[u8]; 2];
+                        let bases: &[&[u8]] = match &standalone_folder {
+                            Some(Some(folder)) => {
+                                pair = [folder.as_slice(), top_level_dir];
+                                &pair
+                            }
+                            Some(None) => core::slice::from_ref(&top_level_dir),
+                            None => core::slice::from_ref(&source_to_use),
+                        };
+                        self.transpiler.with_mut(|t| {
+                            t.resolver.bust_dir_cache_for_runtime_not_found(
+                                top_level_dir,
+                                bases,
+                                normalized_specifier,
+                                import_kind,
+                            )
+                        })
                     };
 
                     // Only re-query if we previously had something cached.

@@ -375,6 +375,7 @@ impl FileLowering<'_, '_, '_, '_> {
             ScopeSlot::This => this_position(self, scope),
             ScopeSlot::NewTarget
             | ScopeSlot::ArgumentsBinding
+            | ScopeSlot::TemplateObject(_)
             | ScopeSlot::Class(ClassSlot::DecoratorState | ClassSlot::PrivateMethod(_)) => {
                 DeclaredType::untyped()
             }

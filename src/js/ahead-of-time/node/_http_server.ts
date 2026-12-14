@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ac7f7e14f8967df5fa26dc9a01e71a2e7efce3c124f7c1fca0ce6c7c0791989a.
+// Written against that file with the SHA-256 350191c06e590a1015248543e87148f4b3b545550b771adafef1b5954b1380ae.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1100,25 +1100,34 @@ function onRequestTimeout(socket: $Node.HttpSocket) {
 
 // The thread that listened here before can have accepted it.
 function isOfThisThread(socket: $Node.HttpSocket) {
-  return !USES_THREADS || !isOfAnotherThread(socket, (socket as { $owningThread?: number }).$owningThread);
+  return !isOfAnotherThread(socket, (socket as { $owningThread?: number }).$owningThread);
+}
+
+// A closed server is held by its upgraded connections alone.
+function checkOwnerOfRef(server: $Node.HttpServer) {
+  const listener = server[serverSymbol];
+  const handedOff = server[kHandedOffSockets];
+  if (listener) checkOwner(listener, "A listening socket");
+  else if (handedOff) for (const socket of handedOff) if (!socket.destroyed) checkOwner(socket, "A socket");
 }
 
 Server.prototype.ref = function (this: $Node.HttpServer) {
-  if (USES_THREADS) checkOwner(this[serverSymbol], "A listening socket");
+  if (USES_THREADS) checkOwnerOfRef(this);
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
-  if (this._unref && handedOff) for (const socket of handedOff) if (isOfThisThread(socket)) socket.ref();
+  if (this._unref && handedOff)
+    for (const socket of handedOff) if (!USES_THREADS || isOfThisThread(socket)) socket.ref();
   this._unref = false;
   this[serverSymbol]?.ref?.();
   return this;
 };
 
 Server.prototype.unref = function (this: $Node.HttpServer) {
-  if (USES_THREADS) checkOwner(this[serverSymbol], "A listening socket");
+  if (USES_THREADS) checkOwnerOfRef(this);
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];
-  if (handedOff) for (const socket of handedOff) if (isOfThisThread(socket)) socket.unref();
+  if (handedOff) for (const socket of handedOff) if (!USES_THREADS || isOfThisThread(socket)) socket.unref();
   return this;
 };
 

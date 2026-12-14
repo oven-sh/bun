@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a417ee7e0269bb7799739f9c45734cd606aebc1f8a7fbaadf7b979e2425cb7e8.
+// Written against that file with the SHA-256 e1a35bdaf2a28744270b78621a5e6015d95a63a93812b5ca8f695db208e3cf9d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -1303,7 +1303,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(
   if (this._ended) {
     return this;
   }
-  if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (USES_THREADS && isLeftByOwner(this, "An HTTP message")) return this;
 
   listenSocketTimeout(this);
   msecs = getTimerDuration(msecs, "msecs");

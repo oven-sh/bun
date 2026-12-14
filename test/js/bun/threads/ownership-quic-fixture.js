@@ -22,7 +22,9 @@ async function textOf(stream) {
   return text;
 }
 
+let peer;
 async function echo(session) {
+  peer = session;
   session.closed.catch(ignore);
   session.onstream = async stream => {
     stream.closed.catch(ignore);
@@ -53,6 +55,9 @@ refuse(() => writer.fail());
 assert.ok(await isRefusedLater(() => writer.end()));
 writer.writeSync("text");
 writer.endSync();
+await written.closed;
+assert.ok(await isRefusedLater(() => textOf(written)));
+assert.strictEqual(await new Thread(() => writer.end()).asyncJoin(), 4);
 assert.strictEqual(await textOf(written), "text");
 
 const aborted = await client.createBidirectionalStream();
@@ -66,6 +71,8 @@ await client.closed;
 
 refuse(() => server.destroy(other));
 refuse(() => server.close());
+// Otherwise close() waits for its idle timeout.
+peer.destroy();
 await server.close();
 const onAnotherThread = call => new Thread(call).join();
 for (const it of [client, server]) onAnotherThread(() => void it.close());

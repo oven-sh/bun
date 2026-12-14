@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b07ed0cb7f713f0b55ae568a408c9c6bc30364a157fc8d0b499cd9ae5ce24ea2.
+// Written against that file with the SHA-256 3c6bd072ef793b3fd78d4e9286f8465b70a9eda22a7f17e61b40618f32d11a67.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -8,6 +8,7 @@
 const { Stream: streamOfProgram } = require("internal/stream");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const isLeftByOwner = USES_THREADS ? require("internal/threads").isLeftByOwner : (undefined as never);
 const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
 const { Stream } = require("internal/streams/legacy");
 // The other text takes what lies under `Stream` on node:stream when it is loaded. Here the class above OutgoingMessage is written into the compiled program.
@@ -576,7 +577,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
-  if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (USES_THREADS && isLeftByOwner(this, "An HTTP message")) return this;
   if (callback) {
     this.on("timeout", callback);
   }

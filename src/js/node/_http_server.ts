@@ -654,25 +654,35 @@ function onRequestTimeout(socket) {
 
 // The thread that listened here before can have accepted it.
 function isOfThisThread(socket) {
-  return !USES_THREADS || !require("internal/threads").isOfAnotherThread(socket, socket.$owningThread);
+  return !require("internal/threads").isOfAnotherThread(socket, socket.$owningThread);
+}
+
+// A closed server is held by its upgraded connections alone.
+function checkOwnerOfRef(server) {
+  const listener = server[serverSymbol];
+  const handedOff = server[kHandedOffSockets];
+  if (listener) require("internal/threads").checkOwner(listener, "A listening socket");
+  else if (handedOff)
+    for (const socket of handedOff) if (!socket.destroyed) require("internal/threads").checkOwner(socket, "A socket");
 }
 
 Server.prototype.ref = function () {
-  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
+  if (USES_THREADS) checkOwnerOfRef(this);
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
-  if (this._unref && handedOff) for (const socket of handedOff) if (isOfThisThread(socket)) socket.ref();
+  if (this._unref && handedOff)
+    for (const socket of handedOff) if (!USES_THREADS || isOfThisThread(socket)) socket.ref();
   this._unref = false;
   this[serverSymbol]?.ref?.();
   return this;
 };
 
 Server.prototype.unref = function () {
-  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
+  if (USES_THREADS) checkOwnerOfRef(this);
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];
-  if (handedOff) for (const socket of handedOff) if (isOfThisThread(socket)) socket.unref();
+  if (handedOff) for (const socket of handedOff) if (!USES_THREADS || isOfThisThread(socket)) socket.unref();
   return this;
 };
 

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0cee9f141a6964871cf59f46645c4c350c4abf09fa2bd7331e9057ec74fe9094.
+// Written against that file with the SHA-256 b273205d952c5375fe560a7eab42e5cbd8963d90ee65a6a003879f54a9fb025f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1488,7 +1488,8 @@ const removingAllMethod = (Readable.prototype.removeAllListeners = function (
   ev?: $Node.EventName,
 ) {
   if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable")) {
-    if (isLeftByOwner(this, "A stream")) return this;
+    if (isLeftByOwner(this, "A stream"))
+      return this._readableState.closeEmitted ? Stream.prototype.removeAllListeners.$apply(this, arguments) : this;
   }
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 

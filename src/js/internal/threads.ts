@@ -165,7 +165,7 @@ function isLeftByOwner(object: any, what: string): boolean {
   const owner = object.$owningThread;
   if (owner === currentThread().owner || !isOfAnotherThread(object, owner)) return false;
   if (!object.destroyed) checkOtherOwner(object, owner, what);
-  return object.destroyed;
+  return object.destroyed && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object);
 }
 
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {

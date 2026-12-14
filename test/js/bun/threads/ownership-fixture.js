@@ -302,7 +302,7 @@ const refusedCalls = {
     const { response } = await exchange();
     refuse(() => response.writeHead(500));
     assert.deepStrictEqual([response.headersSent, response.statusCode], [false, 200]);
-    response.writeHead(204);
+    response.writeHead(204, { connection: "close" });
     response.end();
   },
 
@@ -433,7 +433,31 @@ const cases = {
     await once(server, "close");
     const notRunning = onThread(() => new Promise(resolve => server.close(resolve)));
     assert.strictEqual((await notRunning).message, "The server is not running");
-    assert.strictEqual(events, 1);
+    // As on one thread, each close() of a closed server emits the event again.
+    assert.strictEqual(events, 2);
+    await onThread(() => (server.close(), once(server, "close")));
+  },
+
+  async "any thread may wait for a WebSocketServer that is closing"() {
+    const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await once(server, "listening");
+    server.close();
+    const { promise, resolve } = Promise.withResolvers();
+    new Thread(() => server.close(resolve)).join();
+    assert.strictEqual(await promise, undefined);
+  },
+
+  async "any thread may tidy up a closed stream or message"() {
+    const stream = new Readable().on("data", ignore);
+    await once(stream.destroy(), "close");
+    new Thread(() => void stream.removeAllListeners()).join();
+    assert.strictEqual(stream.listenerCount("data"), 0);
+
+    const { request, response } = await exchange();
+    for (const it of [request, response, http.request({ port: 1, host: "127.0.0.1" })]) {
+      quiet(it).destroy();
+      new Thread(() => void it.setTimeout(0)).join();
+    }
   },
 
   async "a server has connections of the thread that listened before"() {
@@ -453,6 +477,7 @@ const cases = {
       await once(client.resume(), "close");
     });
     await Atomics.waitAsync(isOpen, "value", 0).value;
+    for (const call of [() => server.ref(), () => server.unref()]) assert.ok(isRefusedNow(call));
     await listening(server);
     server.ref().unref();
     open(mayClose);

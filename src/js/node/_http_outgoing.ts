@@ -417,7 +417,7 @@ function runChunkCallbacks(callbacks, err) {
 }
 
 OutgoingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "An HTTP message")) return this;
   if (callback) {
     this.on("timeout", callback);
   }

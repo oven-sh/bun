@@ -1161,7 +1161,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(msecs, callback) {
   if (this._ended) {
     return this;
   }
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS && require("internal/threads").isLeftByOwner(this, "An HTTP message")) return this;
 
   listenSocketTimeout(this);
   msecs = getTimerDuration(msecs, "msecs");

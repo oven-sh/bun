@@ -1806,7 +1806,7 @@ class QuicStream {
     if (inner.iteratorLocked) {
       throw $ERR_INVALID_STATE("Stream is already being read");
     }
-    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle, "A QUIC stream");
+    if (USES_THREADS) require("internal/threads").checkOwner(this.#handle ?? inner.reader, "A QUIC stream");
     inner.iteratorLocked = true;
 
     inner.reader ??= this.#handle?.getReader();
@@ -2417,7 +2417,7 @@ class QuicStream {
         validateAbortSignal(signal, "options.signal");
         signal.throwIfAborted();
       }
-      if (USES_THREADS) require("internal/threads").checkOwner(handle, "A QUIC stream");
+      if (USES_THREADS && !closed && !errored) require("internal/threads").checkOwner(handle, "A QUIC stream");
 
       const n = endSync();
 

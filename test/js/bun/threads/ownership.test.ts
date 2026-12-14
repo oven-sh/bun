@@ -12,6 +12,8 @@ async function run(cmd: string[], env = {}) {
 
 const cases = [
   "any thread may close what is closed",
+  "any thread may wait for a WebSocketServer that is closing",
+  "any thread may tidy up a closed stream or message",
   "a server has connections of the thread that listened before",
   "a refused call leaves the object as it was",
   "a Thread cannot use the objects of its joiner",

@@ -35,7 +35,6 @@
 
 [bun_core]
 "const_param_copies_code:src/bun_core/string/immutable/unicode.rs" = 1
-"duplicate_body:src/bun_core/util.rs" = 1
 
 [bun_css]
 "bool_cluster:src/css/css_parser.rs" = 1

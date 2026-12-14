@@ -2166,13 +2166,13 @@ pub fn poll_once(fds: &mut [libc::pollfd], timeout_ms: core::ffi::c_int) -> core
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) }
 }
 
-/// Non-blocking poll for readability. POSIX-only.
+/// One non-blocking `poll(2)` of `fd` for `event` (`POLLIN` or `POLLOUT`), an error or a hangup.
 #[cfg(not(windows))]
-pub fn is_readable(fd: Fd) -> Pollable {
+fn poll_now(fd: Fd, event: core::ffi::c_short) -> Pollable {
     debug_assert!(fd.is_valid());
     let mut polls = [libc::pollfd {
         fd: fd.native(),
-        events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+        events: event | libc::POLLERR | libc::POLLHUP,
         revents: 0,
     }];
     let n = poll_once(&mut polls, 0);
@@ -2186,8 +2186,13 @@ pub fn is_readable(fd: Fd) -> Pollable {
     };
     crate::scoped_log!(
         SYS,
-        "poll({}, .readable): {} ({}{})",
+        "poll({}, .{}): {} ({}{})",
         fd,
+        if event == libc::POLLOUT {
+            "writable"
+        } else {
+            "readable"
+        },
         result,
         rc.tag_name(),
         if polls[0].revents & libc::POLLERR != 0 {
@@ -2197,6 +2202,12 @@ pub fn is_readable(fd: Fd) -> Pollable {
         },
     );
     rc
+}
+
+/// Non-blocking poll for readability. POSIX-only.
+#[cfg(not(windows))]
+pub fn is_readable(fd: Fd) -> Pollable {
+    poll_now(fd, libc::POLLIN)
 }
 #[cfg(windows)]
 pub fn is_readable(_fd: Fd) -> Pollable {
@@ -2207,34 +2218,7 @@ pub fn is_readable(_fd: Fd) -> Pollable {
 /// Non-blocking `poll(fd, POLLOUT)`; reports writability.
 #[cfg(not(windows))]
 pub fn is_writable(fd: Fd) -> Pollable {
-    debug_assert!(fd.is_valid());
-    let mut polls = [libc::pollfd {
-        fd: fd.native(),
-        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-        revents: 0,
-    }];
-    let n = poll_once(&mut polls, 0);
-    let result = n > 0;
-    let rc = if result && (polls[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-        Pollable::Hup
-    } else if result {
-        Pollable::Ready
-    } else {
-        Pollable::NotReady
-    };
-    crate::scoped_log!(
-        SYS,
-        "poll({}, .writable): {} ({}{})",
-        fd,
-        result,
-        rc.tag_name(),
-        if polls[0].revents & libc::POLLERR != 0 {
-            " ERR "
-        } else {
-            ""
-        },
-    );
-    rc
+    poll_now(fd, libc::POLLOUT)
 }
 
 // ── os_entropy ────────────────────────────────────────────────────────────

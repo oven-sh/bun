@@ -5,6 +5,7 @@
 use bun_ast::{E, Expr, ExprData, G, ToJSError};
 use bun_collections::VecExt;
 use bun_core::ffi::FfiSlice;
+use bun_core::strings::CodeUnits;
 use bun_core::{StackCheck, String as BunString, strings};
 use bun_jsc::{JSGlobalObject, JSValue, JsError, StringJsc as _};
 
@@ -241,9 +242,11 @@ macro_rules! impl_string_to_js {
             // rope into a temporary heap buffer and serialize from that
             // instead. Ropes are only ever built from UTF-8 parts
             // (`resolve_rope_if_needed` is a no-op for UTF-16).
-            if s.next.is_some() && s.is_utf8() {
+            if s.next.is_some()
+                && let CodeUnits::U8(first) = s.code_units()
+            {
                 let mut bytes: Vec<u8> = Vec::with_capacity(s.rope_len as usize);
-                bytes.extend_from_slice(s.slice8());
+                bytes.extend_from_slice(first);
                 let mut next = s.next;
                 while let Some(part) = next {
                     let part = part.get();
@@ -257,13 +260,13 @@ macro_rules! impl_string_to_js {
                 return Ok(JSValue::js_empty_string(global));
             }
 
-            if s.is_utf8() {
-                utf8_bytes_to_js(s.slice8(), global)
-            } else {
-                let utf16 = s.slice16();
-                let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-                chars.copy_from_slice(utf16);
-                out.into_js(global).map_err(js_err)
+            match s.code_units() {
+                CodeUnits::U8(utf8) => utf8_bytes_to_js(utf8, global),
+                CodeUnits::U16(utf16) => {
+                    let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
+                    chars.copy_from_slice(utf16);
+                    out.into_js(global).map_err(js_err)
+                }
             }
         }
     };

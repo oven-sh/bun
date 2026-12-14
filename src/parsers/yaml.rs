@@ -15,6 +15,7 @@ use bun_ast::{self, E, Expr, G};
 use bun_ast::{self as ast, Loc};
 use bun_collections::{StringHashMap, VecExt};
 use bun_core::scoped::SetForScope;
+use bun_core::strings::CodeUnits;
 use bun_core::{self, StackCheck};
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1498,16 +1499,11 @@ fn yaml_merge_key_expr_eql(l: &Expr, r: &Expr) -> bool {
         (ast::ExprData::ENumber(ln), ast::ExprData::ENumber(rn)) => ln.value() == rn.value(),
         (ast::ExprData::EString(ls), ast::ExprData::EString(rs)) => {
             // UTF-8/UTF-16-aware string equality.
-            if ls.is_utf16() != rs.is_utf16() {
-                if ls.is_utf16() {
-                    rs.eql_bytes(ls.data.slice())
-                } else {
-                    ls.eql_bytes(rs.data.slice())
-                }
-            } else if ls.is_utf16() {
-                ls.slice16() == rs.slice16()
-            } else {
-                ls.data == rs.data
+            match (ls.code_units(), rs.code_units()) {
+                (CodeUnits::U16(_), CodeUnits::U8(_)) => rs.eql_bytes(ls.data.slice()),
+                (CodeUnits::U8(_), CodeUnits::U16(_)) => ls.eql_bytes(rs.data.slice()),
+                (CodeUnits::U16(l), CodeUnits::U16(r)) => l == r,
+                (CodeUnits::U8(l), CodeUnits::U8(r)) => l == r,
             }
         }
         // pointer comparison

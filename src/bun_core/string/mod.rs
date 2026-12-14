@@ -27,7 +27,7 @@ pub use write::Write;
 // `bun_core::strings` (the alias in lib.rs); `immutable` is the module name.
 #[path = "immutable.rs"]
 pub mod immutable;
-use crate::strings;
+use crate::strings::{self, CodeUnits};
 
 // Unicode ID-Start/ID-Continue two-stage tables.
 // Pure data with no upward deps; hosted here so [`lexer`], [`mutable_string`],
@@ -207,6 +207,12 @@ impl String {
         unsafe { &*self.value.wtf_string_impl }
     }
 
+    /// [`Self::as_wtf`], or `None` for any other tag.
+    #[inline(always)]
+    fn wtf(&self) -> Option<&WTFStringImplStruct> {
+        (self.tag == Tag::WTFStringImpl).then(|| self.as_wtf())
+    }
+
     /// `'static` ASCII slice (no encoding tag, no scan); `to_utf8`/`into_utf8`
     /// borrow the bytes directly. Generic over `str`/`[u8]` so call sites may
     /// pass either `"lit"` or `b"lit"`.
@@ -329,7 +335,7 @@ impl String {
         let s = unsafe {
             BunString__createExternal(bytes.as_ptr(), bytes.len(), true, ctx_erased, cb_erased)
         };
-        debug_assert!(s.tag != Tag::WTFStringImpl || s.as_wtf().ref_count() == 1);
+        debug_assert!(s.wtf().is_none_or(|wtf| wtf.ref_count() == 1));
         s
     }
 
@@ -566,32 +572,32 @@ impl String {
     /// An external string, whose owner gets the characters back.
     #[inline]
     pub fn borrows_characters(&self) -> bool {
-        self.tag == Tag::WTFStringImpl && self.as_wtf().borrows_characters()
+        self.wtf().is_some_and(|wtf| wtf.borrows_characters())
     }
     /// What [`thread_isolated_copy`] yields: no thread-affine state (not an
     /// atom, symbol or substring), so the value may be handed to one other
     /// thread. Non-WTF tags are inert and always qualify.
     #[inline]
     pub(crate) fn is_thread_isolated(&self) -> bool {
-        self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_isolated()
+        self.wtf().is_none_or(|wtf| wtf.is_thread_isolated())
     }
     /// What [`make_thread_shareable`] yields: isolated, pre-hashed and never
     /// atomized in place, so any number of threads may hold it.
     #[inline]
     pub(crate) fn is_thread_shareable(&self) -> bool {
-        self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_shareable()
+        self.wtf().is_none_or(|wtf| wtf.is_thread_shareable())
     }
 
     #[inline]
     fn ref_(&self) {
-        if self.tag == Tag::WTFStringImpl {
-            self.as_wtf().r#ref()
+        if let Some(wtf) = self.wtf() {
+            wtf.r#ref()
         }
     }
     #[inline]
     fn deref(&self) {
-        if self.tag == Tag::WTFStringImpl {
-            self.as_wtf().deref()
+        if let Some(wtf) = self.wtf() {
+            wtf.deref()
         }
     }
 
@@ -649,9 +655,18 @@ impl String {
             _ => &[],
         }
     }
+    /// The 8-bit ones are Latin-1, or UTF-8 if [`Self::is_utf8`]. An empty or dead string has none.
+    #[inline(always)]
+    pub fn code_units(&self) -> CodeUnits<'_> {
+        match self.tag {
+            Tag::WTFStringImpl => self.as_wtf().code_units(),
+            Tag::EncodedSlice | Tag::StaticEncodedSlice => self.encoded().raw_code_units(),
+            _ => CodeUnits::U8(&[]),
+        }
+    }
     pub fn ensure_hash(&self) {
-        if self.tag == Tag::WTFStringImpl {
-            self.as_wtf().ensure_hash()
+        if let Some(wtf) = self.wtf() {
+            wtf.ensure_hash()
         }
     }
 
@@ -664,16 +679,16 @@ impl String {
         if len == 0 || len > dst.len() {
             return None;
         }
-        if self.is_utf16() {
-            crate::strings::narrow_ascii_u16(self.utf16(), dst)
-        } else {
-            let src = self.byte_slice();
-            if strings::first_non_ascii(src).is_some() {
-                return None;
+        match self.code_units() {
+            CodeUnits::U16(src) => crate::strings::narrow_ascii_u16(src, dst),
+            CodeUnits::U8(src) => {
+                if strings::first_non_ascii(src).is_some() {
+                    return None;
+                }
+                let dst = &mut dst[..len];
+                dst.copy_from_slice(src);
+                Some(dst)
             }
-            let dst = &mut dst[..len];
-            dst.copy_from_slice(src);
-            Some(dst)
         }
     }
 
@@ -688,11 +703,12 @@ impl String {
     where
         M::Value: Copy,
     {
-        if self.is_utf16() {
-            let mut buf = [0u8; 256];
-            strings::in_map_case_insensitive(self.ascii_into(&mut buf)?, map)
-        } else {
-            strings::in_map_case_insensitive(self.byte_slice(), map)
+        match self.code_units() {
+            CodeUnits::U16(_) => {
+                let mut buf = [0u8; 256];
+                strings::in_map_case_insensitive(self.ascii_into(&mut buf)?, map)
+            }
+            CodeUnits::U8(bytes) => strings::in_map_case_insensitive(bytes, map),
         }
     }
 
@@ -719,18 +735,14 @@ impl String {
             Tag::EncodedSlice | Tag::StaticEncodedSlice => {
                 StringView::from_encoded(self.encoded().substring_with_len(start_index, end_index))
             }
-            Tag::WTFStringImpl => {
-                let w = self.as_wtf();
-                if w.is_8bit() {
-                    StringView::from_encoded(EncodedSlice::latin1(
-                        &w.latin1_slice()[start_index..end_index],
-                    ))
-                } else {
-                    StringView::from_encoded(EncodedSlice::utf16(
-                        &w.utf16_slice()[start_index..end_index],
-                    ))
+            Tag::WTFStringImpl => match self.as_wtf().code_units() {
+                CodeUnits::U8(latin1) => {
+                    StringView::from_encoded(EncodedSlice::latin1(&latin1[start_index..end_index]))
                 }
-            }
+                CodeUnits::U16(utf16) => {
+                    StringView::from_encoded(EncodedSlice::utf16(&utf16[start_index..end_index]))
+                }
+            },
             _ => StringView::new(self),
         }
     }
@@ -764,16 +776,15 @@ impl String {
     /// [`to_utf8`]: Self::to_utf8
     pub fn into_utf8(self) -> Utf8Bytes<'static> {
         match self.tag {
-            Tag::WTFStringImpl => {
-                let wtf = self.as_wtf();
-                if !wtf.is_8bit() {
-                    return Utf8Bytes::Owned(strings::to_utf8_alloc(wtf.utf16_slice()));
+            Tag::WTFStringImpl => match self.as_wtf().code_units() {
+                CodeUnits::U16(utf16) => Utf8Bytes::Owned(strings::to_utf8_alloc(utf16)),
+                CodeUnits::U8(latin1) => {
+                    if let Some(utf8) = strings::to_utf8_from_latin1(latin1) {
+                        return Utf8Bytes::Owned(utf8);
+                    }
+                    Utf8Bytes::Shared(self)
                 }
-                if let Some(utf8) = strings::to_utf8_from_latin1(wtf.latin1_slice()) {
-                    return Utf8Bytes::Owned(utf8);
-                }
-                Utf8Bytes::Shared(self)
-            }
+            },
             Tag::EncodedSlice => self.encoded().to_utf8().into_owned(),
             Tag::StaticEncodedSlice => Utf8Bytes::Borrowed(self.static_bytes()),
             _ => Utf8Bytes::EMPTY,
@@ -790,24 +801,20 @@ impl String {
     /// transcoding needed.
     pub fn as_utf8(&self) -> Option<&[u8]> {
         match self.tag {
-            Tag::WTFStringImpl => {
-                let w = self.as_wtf();
-                if w.is_8bit() && strings::is_all_ascii(w.latin1_slice()) {
-                    Some(w.latin1_slice())
-                } else {
-                    None
-                }
-            }
+            Tag::WTFStringImpl => match self.as_wtf().code_units() {
+                CodeUnits::U8(latin1) if strings::is_all_ascii(latin1) => Some(latin1),
+                _ => None,
+            },
             Tag::EncodedSlice | Tag::StaticEncodedSlice => {
                 let encoded = self.encoded();
-                if encoded.is_16bit() {
+                let CodeUnits::U8(bytes) = encoded.raw_code_units() else {
                     return None;
-                }
+                };
                 if encoded.is_utf8() {
-                    return Some(encoded.slice());
+                    return Some(bytes);
                 }
-                if strings::is_all_ascii(encoded.slice()) {
-                    return Some(encoded.slice());
+                if strings::is_all_ascii(bytes) {
+                    return Some(bytes);
                 }
                 None
             }
@@ -890,23 +897,10 @@ impl String {
     /// Dispatches on encoding to [`strings::visible::width::exclude_ansi_colors`].
     pub fn visible_width_exclude_ansi_colors(&self, ambiguous_as_wide: bool) -> usize {
         use crate::strings::visible::width::exclude_ansi_colors as w;
-        if self.is_utf16() {
-            return w::utf16(self.utf16(), ambiguous_as_wide);
-        }
-        if self.is_utf8() {
-            return w::utf8(self.encoded().slice());
-        }
-        w::latin1(self.latin1(), ambiguous_as_wide)
-    }
-
-    /// Coarse encoding classifier.
-    pub fn encoding(&self) -> strings::EncodingNonAscii {
-        if self.is_utf16() {
-            strings::EncodingNonAscii::Utf16
-        } else if self.is_utf8() {
-            strings::EncodingNonAscii::Utf8
-        } else {
-            strings::EncodingNonAscii::Latin1
+        match self.code_units() {
+            CodeUnits::U16(utf16) => w::utf16(utf16, ambiguous_as_wide),
+            CodeUnits::U8(utf8) if self.is_utf8() => w::utf8(utf8),
+            CodeUnits::U8(latin1) => w::latin1(latin1, ambiguous_as_wide),
         }
     }
 
@@ -916,20 +910,18 @@ impl String {
     /// caller owns mapping `None` to an error (e.g. `ENAMETOOLONG`).
     pub fn encode_into_utf16_buf_z(&self, buf: &mut [u16]) -> Option<usize> {
         let cap = buf.len().checked_sub(1)?;
-        let len = match self.encoding() {
-            strings::EncodingNonAscii::Utf8 => {
-                strings::try_convert_utf8_to_utf16_in_buffer(&mut buf[..cap], self.utf8())?.len()
+        let len = match self.code_units() {
+            CodeUnits::U8(src) if self.is_utf8() => {
+                strings::try_convert_utf8_to_utf16_in_buffer(&mut buf[..cap], src)?.len()
             }
-            strings::EncodingNonAscii::Utf16 => {
-                let src = self.utf16();
+            CodeUnits::U16(src) => {
                 if src.len() > cap {
                     return None;
                 }
                 buf[..src.len()].copy_from_slice(src);
                 src.len()
             }
-            strings::EncodingNonAscii::Latin1 => {
-                let src = self.latin1();
+            CodeUnits::U8(src) => {
                 if src.len() > cap {
                     return None;
                 }
@@ -939,19 +931,6 @@ impl String {
         };
         buf[len] = 0;
         Some(len)
-    }
-
-    /// Raw UTF-8 byte slice. Debug-asserts `self` is a UTF-8-safe
-    /// `EncodedSlice`/`StaticEncodedSlice` (use [`as_utf8`] for the checked
-    /// variant).
-    #[inline]
-    pub(crate) fn utf8(&self) -> &[u8] {
-        debug_assert!(matches!(
-            self.tag,
-            Tag::EncodedSlice | Tag::StaticEncodedSlice
-        ));
-        debug_assert!(self.as_utf8().is_some());
-        self.encoded().slice()
     }
 
     /// Consume `self` into a [`Utf8WithString`].
@@ -983,10 +962,9 @@ impl String {
 
     pub fn index_of_ascii_char(&self, chr: u8) -> Option<usize> {
         debug_assert!(chr < 128);
-        if self.is_utf16() {
-            self.utf16().iter().position(|&c| c == chr as u16)
-        } else {
-            strings::index_of_char_usize(self.byte_slice(), chr)
+        match self.code_units() {
+            CodeUnits::U16(utf16) => utf16.iter().position(|&c| c == chr as u16),
+            CodeUnits::U8(bytes) => strings::index_of_char_usize(bytes, chr),
         }
     }
 
@@ -1194,13 +1172,11 @@ impl core::fmt::Display for String {
 
 impl core::fmt::Display for EncodedSlice<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.is_utf8() {
-            return write!(f, "{}", crate::fmt::s(self.slice()));
+        match self.raw_code_units() {
+            CodeUnits::U8(utf8) if self.is_utf8() => write!(f, "{}", crate::fmt::s(utf8)),
+            CodeUnits::U16(utf16) => crate::fmt::format_utf16_type(utf16, f),
+            CodeUnits::U8(latin1) => crate::fmt::format_latin1(latin1, f),
         }
-        if self.is_16bit() {
-            return crate::fmt::format_utf16_type(self.utf16_slice(), f);
-        }
-        crate::fmt::format_latin1(self.slice(), f)
     }
 }
 
@@ -1329,6 +1305,16 @@ impl<'a> EncodedSlice<'a> {
         // goes `usize → *const u16` directly to keep the alignment lint quiet).
         unsafe { core::slice::from_raw_parts(self.untagged_ptr() as usize as *const u16, self.len) }
     }
+    /// As [`Self::code_units`], regardless of encoding: the 8-bit ones are UTF-8 if [`Self::is_utf8`].
+    // `always`, as on every `code_units()`: else LLVM computes both slices ahead of the caller's `match`.
+    #[inline(always)]
+    pub fn raw_code_units(self) -> CodeUnits<'a> {
+        if self.is_16bit() {
+            CodeUnits::U16(self.utf16_slice())
+        } else {
+            CodeUnits::U8(self.slice())
+        }
+    }
     /// Raw bytes regardless of encoding (`len * 2` for UTF-16).
     pub fn byte_slice(self) -> &'a [u8] {
         if self.len == 0 {
@@ -1350,35 +1336,32 @@ impl<'a> EncodedSlice<'a> {
         if self.is_utf8() {
             return self.len;
         }
-        if self.is_16bit() {
-            return crate::strings::element_length_utf16_into_utf8(self.utf16_slice());
+        match self.code_units() {
+            CodeUnits::U16(utf16) => crate::strings::element_length_utf16_into_utf8(utf16),
+            CodeUnits::U8(latin1) => bun_simdutf_sys::simdutf::length::utf8::from::latin1(latin1),
         }
-        bun_simdutf_sys::simdutf::length::utf8::from::latin1(self.slice())
     }
 
     /// Number of bytes the UTF-16LE encoding of this string would occupy.
     pub(crate) fn utf16_byte_length(self) -> usize {
-        if self.is_utf8() {
-            return crate::strings::element_length_utf8_into_utf16(self.slice()) * 2;
+        match self.raw_code_units() {
+            CodeUnits::U8(utf8) if self.is_utf8() => {
+                crate::strings::element_length_utf8_into_utf16(utf8) * 2
+            }
+            CodeUnits::U16(_) => self.len * 2,
+            // Latin-1 → one UTF-16 code unit per byte.
+            CodeUnits::U8(_) => self.len * 2,
         }
-        if self.is_16bit() {
-            return self.len * 2;
-        }
-        // Latin-1 → one UTF-16 code unit per byte.
-        self.len * 2
     }
 
     /// Allocate a NUL-terminated UTF-8 copy.
     pub fn to_owned_slice_z(self) -> crate::ZBox {
-        if self.is_utf8() {
-            let mut v = self.slice().to_vec();
-            v.push(0);
-            return crate::ZBox::from_vec_with_nul(v);
-        }
-        let mut list = if self.is_16bit() {
-            crate::strings::to_utf8_alloc(self.utf16_slice())
-        } else {
-            crate::strings::allocate_latin1_into_utf8_with_list(Vec::new(), 0, self.slice())
+        let mut list = match self.raw_code_units() {
+            CodeUnits::U8(utf8) if self.is_utf8() => utf8.to_vec(),
+            CodeUnits::U16(utf16) => crate::strings::to_utf8_alloc(utf16),
+            CodeUnits::U8(latin1) => {
+                crate::strings::allocate_latin1_into_utf8_with_list(Vec::new(), 0, latin1)
+            }
         };
         list.push(0);
         crate::ZBox::from_vec_with_nul(list)
@@ -1387,12 +1370,11 @@ impl<'a> EncodedSlice<'a> {
     /// First index whose code unit matches any byte in `chars`. The 16-bit
     /// branch narrows each unit to the Latin-1 range before comparing.
     pub fn index_of_any(self, chars: &[u8]) -> Option<usize> {
-        if self.is_16bit() {
-            self.utf16_slice()
+        match self.raw_code_units() {
+            CodeUnits::U16(utf16) => utf16
                 .iter()
-                .position(|&c| c < 256 && chars.contains(&(c as u8)))
-        } else {
-            crate::strings::index_of_any(self.slice(), chars)
+                .position(|&c| c < 256 && chars.contains(&(c as u8))),
+            CodeUnits::U8(bytes) => crate::strings::index_of_any(bytes, chars),
         }
     }
 
@@ -1411,20 +1393,21 @@ impl<'a> EncodedSlice<'a> {
     /// Encoding-aware equality against ASCII bytes.
     pub fn eq_ascii(self, ascii: &[u8]) -> bool {
         debug_assert!(ascii.is_ascii(), "eq_ascii expects ASCII");
-        if self.is_16bit() {
-            return strings::eql_comptime_utf16(self.utf16_slice(), ascii);
+        match self.raw_code_units() {
+            CodeUnits::U16(utf16) => strings::eql_comptime_utf16(utf16, ascii),
+            CodeUnits::U8(bytes) => bytes == ascii,
         }
-        self.slice() == ascii
     }
 
     /// Encoding-aware ASCII prefix check.
     pub fn starts_with_ascii(self, ascii: &[u8]) -> bool {
         debug_assert!(ascii.is_ascii(), "starts_with_ascii expects ASCII");
-        if self.is_16bit() {
-            let s = self.utf16_slice();
-            return s.len() >= ascii.len() && s.iter().zip(ascii).all(|(&c, &a)| c == u16::from(a));
+        match self.raw_code_units() {
+            CodeUnits::U16(s) => {
+                s.len() >= ascii.len() && s.iter().zip(ascii).all(|(&c, &a)| c == u16::from(a))
+            }
+            CodeUnits::U8(s) => s.starts_with(ascii),
         }
-        self.slice().starts_with(ascii)
     }
 
     /// Encoding-aware equality.
@@ -1462,10 +1445,10 @@ impl<'a> EncodedSlice<'a> {
     /// Re-wrap a sub-range of the underlying storage, preserving the
     /// UTF-8/16-bit tag bits.
     pub fn substring_with_len(self, start_index: usize, end_index: usize) -> Self {
-        if self.is_16bit() {
-            return Self::utf16(&self.utf16_slice()[start_index..end_index]);
-        }
-        let mut out = Self::latin1(&self.slice()[start_index..end_index]);
+        let mut out = match self.raw_code_units() {
+            CodeUnits::U16(utf16) => return Self::utf16(&utf16[start_index..end_index]),
+            CodeUnits::U8(bytes) => Self::latin1(&bytes[start_index..end_index]),
+        };
         if self.is_utf8() {
             out.mark(TAG_UTF8_BIT);
         }
@@ -1487,10 +1470,10 @@ impl<'a> EncodedSlice<'a> {
         if self.len == 0 {
             return Utf8Bytes::EMPTY;
         }
-        if self.is_16bit() {
-            return Utf8Bytes::Owned(crate::strings::to_utf8_alloc(self.utf16_slice()));
-        }
-        let bytes = self.slice();
+        let bytes = match self.raw_code_units() {
+            CodeUnits::U16(utf16) => return Utf8Bytes::Owned(crate::strings::to_utf8_alloc(utf16)),
+            CodeUnits::U8(bytes) => bytes,
+        };
         if !self.is_utf8() {
             // Non-UTF-8 = Latin-1; transcode if any byte ≥ 0x80.
             if let Some(v) = crate::strings::to_utf8_from_latin1(bytes) {
@@ -1507,12 +1490,10 @@ impl<'a> EncodedSlice<'a> {
 
     /// Copies the bytes into a fresh `WTF::StringImpl`.
     fn to_owned_string(self) -> String {
-        if self.is_16bit() {
-            String::clone_utf16(self.utf16_slice())
-        } else if self.is_utf8() {
-            String::clone_utf8(self.slice())
-        } else {
-            String::clone_latin1(self.slice())
+        match self.raw_code_units() {
+            CodeUnits::U16(utf16) => String::clone_utf16(utf16),
+            CodeUnits::U8(utf8) if self.is_utf8() => String::clone_utf8(utf8),
+            CodeUnits::U8(latin1) => String::clone_latin1(latin1),
         }
     }
 }
@@ -1638,11 +1619,10 @@ impl Utf8WithString {
     /// the JS thread: keep a WTF-backed `string` only when it backs the bytes
     /// and is not an atom/symbol, otherwise own the bytes and drop it.
     pub fn make_thread_isolated(&mut self) {
-        if self.string.tag != Tag::WTFStringImpl {
+        let Some(wtf) = self.string.wtf() else {
             return;
-        }
+        };
         if self.utf8.is_none() {
-            let wtf = self.string.as_wtf();
             // The job only reads the bytes and the deref happens on the JS thread, so a plain/substring impl may stay.
             if !wtf.is_atom() && !wtf.is_symbol() {
                 return;

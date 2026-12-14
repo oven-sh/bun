@@ -5,7 +5,7 @@ use crate::node::types::Encoding;
 use crate::webcore::jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_base64::Alphabet;
 use bun_core::String as BunString;
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 use bun_simdutf_sys::simdutf as bun_simdutf;
 
 // `bun_core::String` exposes safe `Vec<u8>`/`Vec<u16>` → WTF::ExternalStringImpl
@@ -824,10 +824,9 @@ pub(crate) trait EncodedSliceEncode {
 
 impl EncodedSliceEncode for bun_core::EncodedSlice<'_> {
     fn encode_with_allocator(&self, enc: Encoding) -> Vec<u8> {
-        if self.is_16bit() {
-            construct_from_u16_dyn(self.utf16_slice(), enc)
-        } else {
-            construct_from_u8_dyn(self.slice(), enc)
+        match self.code_units() {
+            CodeUnits::U16(utf16) => construct_from_u16_dyn(utf16, enc),
+            CodeUnits::U8(latin1) => construct_from_u8_dyn(latin1, enc),
         }
     }
 }

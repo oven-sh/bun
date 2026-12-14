@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use bun_core::String as BunString;
-use bun_core::strings::EncodingNonAscii;
+use bun_core::strings::CodeUnits;
 use bun_jsc::js_object::PojoFields;
 use bun_jsc::{FromAny, JSGlobalObject, JSObject, JSValue, JsError, JsResult, StringJsc};
 
@@ -45,10 +47,8 @@ pub(crate) fn myers_diff(
 
     // JS strings arrive as Latin-1 or UTF-16. When the two sides differ, widen the
     // Latin-1 side so both diff over the same code unit.
-    let actual_is_16 = actual.encoding() == EncodingNonAscii::Utf16;
-    let expected_is_16 = expected.encoding() == EncodingNonAscii::Utf16;
-    if !actual_is_16 && !expected_is_16 {
-        let (a, e) = (actual.byte_slice(), expected.byte_slice());
+    let (actual, expected) = (actual.code_units(), expected.code_units());
+    if let (CodeUnits::U8(a), CodeUnits::U8(e)) = (actual, expected) {
         return if lines {
             diff_lines::<u8>(global, a, e, check_comma_disparity, output)
         } else {
@@ -56,26 +56,18 @@ pub(crate) fn myers_diff(
         };
     }
 
-    let widen =
-        |s: &BunString| -> Vec<u16> { s.byte_slice().iter().map(|&b| u16::from(b)).collect() };
-    let actual_wide: Vec<u16>;
-    let expected_wide: Vec<u16>;
-    let a: &[u16] = if actual_is_16 {
-        actual.utf16()
-    } else {
-        actual_wide = widen(actual);
-        &actual_wide
-    };
-    let e: &[u16] = if expected_is_16 {
-        expected.utf16()
-    } else {
-        expected_wide = widen(expected);
-        &expected_wide
-    };
+    let (a, e) = (widen(actual), widen(expected));
     if lines {
-        diff_lines::<u16>(global, a, e, check_comma_disparity, output)
+        diff_lines::<u16>(global, &a, &e, check_comma_disparity, output)
     } else {
-        diff_chars::<u16>(global, a, e, output)
+        diff_chars::<u16>(global, &a, &e, output)
+    }
+}
+
+fn widen(units: CodeUnits<'_>) -> Cow<'_, [u16]> {
+    match units {
+        CodeUnits::U16(utf16) => Cow::Borrowed(utf16),
+        CodeUnits::U8(latin1) => latin1.iter().map(|&b| u16::from(b)).collect(),
     }
 }
 

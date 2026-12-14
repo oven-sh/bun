@@ -10,7 +10,8 @@ use core::mem::{self, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr};
 
 use bun_core::ip_address::{self, IpText};
-use bun_core::{CStrRef, String as BunString, strings};
+use bun_core::strings::{self, CodeUnits};
+use bun_core::{CStrRef, String as BunString};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{CommonString, JSGlobalObject, JSString, JSValue, JsError, JsResult, StringJsc};
@@ -154,21 +155,22 @@ impl SocketAddress {
     /// Returns `undefined` if the input is invalid.
     pub(crate) fn parse<'a>(heap: &JsHeap<'a>, input: &BunString) -> Option<JsWrapper<'a, Self>> {
         const PREFIX: &str = "http://";
-        let url_str: BunString = if input.is_8bit() {
-            let from_chars = input.latin1();
-            let (str, to_chars) =
-                BunString::create_uninitialized_latin1(from_chars.len() + PREFIX.len());
-            to_chars[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
-            to_chars[PREFIX.len()..].copy_from_slice(from_chars);
-            str
-        } else {
-            let from_chars = input.utf16();
-            let (str, to_chars) =
-                BunString::create_uninitialized_utf16(from_chars.len() + PREFIX.len());
-            // bun.strings.literal(u16, "http://")
-            to_chars[..PREFIX.len()].copy_from_slice(bun_core::w!("http://"));
-            to_chars[PREFIX.len()..].copy_from_slice(from_chars);
-            str
+        let url_str: BunString = match input.code_units() {
+            CodeUnits::U8(from_chars) => {
+                let (str, to_chars) =
+                    BunString::create_uninitialized_latin1(from_chars.len() + PREFIX.len());
+                to_chars[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+                to_chars[PREFIX.len()..].copy_from_slice(from_chars);
+                str
+            }
+            CodeUnits::U16(from_chars) => {
+                let (str, to_chars) =
+                    BunString::create_uninitialized_utf16(from_chars.len() + PREFIX.len());
+                // bun.strings.literal(u16, "http://")
+                to_chars[..PREFIX.len()].copy_from_slice(bun_core::w!("http://"));
+                to_chars[PREFIX.len()..].copy_from_slice(from_chars);
+                str
+            }
         };
 
         let url = bun_jsc::url::Parsed::from_string(&url_str)?;
@@ -559,8 +561,7 @@ fn family_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AddressFa
             ));
         }
 
-        if fam_str.is_8bit() {
-            let slice = fam_str.latin1();
+        if let CodeUnits::U8(slice) = fam_str.code_units() {
             if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv4") {
                 return Ok(AddressFamily::Ipv4);
             }

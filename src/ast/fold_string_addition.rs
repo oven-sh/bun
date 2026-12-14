@@ -90,14 +90,14 @@ pub fn fold_string_addition(
                     }
                     // "bar" + `baz${bar}` => `barbaz${bar}`
                     Data::ETemplate(right) => {
-                        if right.head.is_utf8() {
+                        if let Some(right_head) = right.head.cooked_utf8() {
                             return Some(Expr::init(
                                 E::Template {
                                     tag: None,
                                     parts: right.parts,
                                     head: e::TemplateContents::Cooked(join_strings(
                                         left.get(),
-                                        right.head.cooked(),
+                                        right_head,
                                     )),
                                 },
                                 l.loc,
@@ -144,17 +144,16 @@ pub fn fold_string_addition(
                             // provenance) — write through `parts_mut()`.
                             if !left.parts().is_empty() {
                                 let i = left.parts().len() - 1;
-                                let last_tail = &left.parts()[i].tail;
-                                if last_tail.is_utf8() {
+                                if let Some(last_tail) = left.parts()[i].tail.cooked_utf8() {
                                     let new_tail = e::TemplateContents::Cooked(join_strings(
-                                        last_tail.cooked(),
+                                        last_tail,
                                         right.get(),
                                     ));
                                     left.parts_mut()[i].tail = new_tail;
                                     return Some(lhs);
                                 }
-                            } else if left.head.is_utf8() {
-                                let new_head = join_strings(left.head.cooked(), right.get());
+                            } else if let Some(left_head) = left.head.cooked_utf8() {
+                                let new_head = join_strings(left_head, right.get());
                                 left.head = e::TemplateContents::Cooked(new_head);
                                 return Some(lhs);
                             }
@@ -162,14 +161,14 @@ pub fn fold_string_addition(
                     }
                     // `foo${bar}` + `a${hi}b` => `foo${bar}a${hi}b`
                     Data::ETemplate(right) => {
-                        if right.tag.is_none() && right.head.is_utf8() {
+                        if right.tag.is_none()
+                            && let Some(right_head) = right.head.cooked_utf8()
+                        {
                             if !left.parts().is_empty() {
                                 let i = left.parts().len() - 1;
-                                let last_tail = &left.parts()[i].tail;
-                                if last_tail.is_utf8() && right.head.is_utf8() {
+                                if let Some(last_tail) = left.parts()[i].tail.cooked_utf8() {
                                     let new_tail = e::TemplateContents::Cooked(join_strings(
-                                        last_tail.cooked(),
-                                        right.head.cooked(),
+                                        last_tail, right_head,
                                     ));
                                     left.parts_mut()[i].tail = new_tail;
 
@@ -181,9 +180,8 @@ pub fn fold_string_addition(
                                     left.parts = new_parts;
                                     return Some(lhs);
                                 }
-                            } else if left.head.is_utf8() && right.head.is_utf8() {
-                                let new_head =
-                                    join_strings(left.head.cooked(), right.head.cooked());
+                            } else if let Some(left_head) = left.head.cooked_utf8() {
+                                let new_head = join_strings(left_head, right_head);
                                 left.head = e::TemplateContents::Cooked(new_head);
                                 left.parts = right.parts;
                                 return Some(lhs);

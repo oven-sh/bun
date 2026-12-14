@@ -4,7 +4,7 @@ use bun_ast::op::{Level, TABLE};
 use bun_ast::{E, Expr, ExprData, ExprTag, G, Loc, LocRef, OpCode, OptionalChain, Ref, flags};
 use bun_core::identifier::is_identifier;
 use bun_core::strings::{
-    contains_char, index_of_char_usize, is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8,
+    CodeUnits, contains_char, index_of_char_usize, is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8,
 };
 use bun_react_compiler::SymbolOrigin;
 use bun_sema::atom::{Atom, known, number_to_string};
@@ -875,12 +875,10 @@ fn operator_of(code: OpCode) -> Operator {
 }
 
 fn string_text(text: &E::EString) -> Cow<'_, [u8]> {
-    if text.is_utf16() {
-        return Cow::Owned(wtf16_to_wtf8(text.slice16()));
-    }
-    let bytes = match text.next {
-        None => Cow::Borrowed(text.slice8()),
-        Some(_) => Cow::Owned(join_rope(text)),
+    let bytes = match (text.code_units(), text.next) {
+        (CodeUnits::U16(utf16), _) => return Cow::Owned(wtf16_to_wtf8(utf16)),
+        (CodeUnits::U8(utf8), None) => Cow::Borrowed(utf8),
+        (CodeUnits::U8(_), Some(_)) => Cow::Owned(join_rope(text)),
     };
     if is_valid_utf8(&bytes) {
         return bytes;

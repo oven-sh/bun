@@ -1079,6 +1079,7 @@ impl Materializer<'_> {
 mod tests {
     use super::*;
     use bun_ast::expr::Data;
+    use bun_core::strings::CodeUnits;
 
     struct Parsed {
         root: Option<Expr>,
@@ -1262,10 +1263,11 @@ mod tests {
     }
 
     fn estring_to_string(s: &E::String) -> String {
-        if s.is_utf16() {
-            String::from_utf16(s.slice16()).expect("invalid utf16 in EString")
-        } else {
-            String::from_utf8(s.data.to_vec()).expect("invalid utf8 in EString")
+        match s.code_units() {
+            CodeUnits::U16(utf16) => String::from_utf16(utf16).expect("invalid utf16 in EString"),
+            CodeUnits::U8(utf8) => {
+                String::from_utf8(utf8.to_vec()).expect("invalid utf8 in EString")
+            }
         }
     }
 

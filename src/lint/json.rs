@@ -7,7 +7,7 @@ use crate::utils::text::{number_to_string, string_from_code_points};
 use bun_ast::E::JsonValue;
 use bun_ast::expr::Data;
 use bun_ast::{ASTMemoryAllocator, Expr, Log, Source};
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 use bun_parsers::json::ParsedJson;
 use bun_parsers::json5::JSON5Parser;
 use bun_parsers::toml::TOML;
@@ -235,10 +235,10 @@ fn from_expr(expr: &Expr, room: NestingLimit) -> Option<Json> {
         // Infinity stays a number: YAML's `.inf`, TOML's `inf`, JSON5's `Infinity`. NaN becomes `null`, as in
         // `JSON.stringify`.
         Data::ENumber(it) if !it.value().is_nan() => Json::Number(it.value()),
-        Data::EString(it) if it.is_utf16() => Json::String(string_from_code_points(
-            it.slice16().iter().map(|unit| u32::from(*unit)),
-        )),
-        Data::EString(it) => Json::String(it.slice8().to_vec()),
+        Data::EString(it) => Json::String(match it.code_units() {
+            CodeUnits::U16(it) => string_from_code_points(it.iter().map(|unit| u32::from(*unit))),
+            CodeUnits::U8(it) => it.to_vec(),
+        }),
         Data::EArray(it) => {
             let mut items = Vec::with_capacity(it.slice().len());
             for item in it.slice() {

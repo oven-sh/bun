@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use bun_core::strings::EncodingNonAscii;
+use bun_core::strings::CodeUnits;
 use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -121,11 +121,12 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
 pub(crate) fn extracted_split_new_lines_fast_path_strings_only(
     value: &BunString,
 ) -> Option<Vec<BunString>> {
-    match value.encoding() {
-        EncodingNonAscii::Utf16 => Some(split(value.utf16(), BunString::clone_utf16)),
-        EncodingNonAscii::Latin1 => Some(split(value.byte_slice(), BunString::clone_latin1)),
-        EncodingNonAscii::Utf8 => strings::is_all_ascii(value.byte_slice())
-            .then(|| split(value.byte_slice(), BunString::clone_utf8)),
+    match value.code_units() {
+        CodeUnits::U16(utf16) => Some(split(utf16, BunString::clone_utf16)),
+        CodeUnits::U8(latin1) if !value.is_utf8() => Some(split(latin1, BunString::clone_latin1)),
+        CodeUnits::U8(utf8) => {
+            strings::is_all_ascii(utf8).then(|| split(utf8, BunString::clone_utf8))
+        }
     }
 }
 

@@ -3,7 +3,7 @@ use bun_collections::VecExt;
 use std::io::Write as _;
 
 use bstr::BStr;
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 
 use crate::lexer as js_lexer;
 use crate::lower::defer_requires::function_called_in_place;
@@ -2424,8 +2424,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if e_.args.len_u32() == 1 {
             if let Some(dot) = e_.target.data.e_dot() {
                 if let Some(target_str) = dot.target.data.e_string() {
-                    if !target_str.is_utf16() && dot.name == b"charCodeAt" {
-                        let str_ = target_str.data;
+                    if let CodeUnits::U8(str_) = target_str.code_units()
+                        && dot.name == b"charCodeAt"
+                    {
                         let arg1 = e_.args.at(0).unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
                             let float = n.value();

@@ -1365,14 +1365,17 @@ pub(crate) mod strings_impl {
         let mut measured = Vec::with_capacity(parts.len());
         for part in parts {
             debug_assert!(!part.is_utf8());
-            measured.push(if part.is_8bit() {
-                let input = WithUtf8Len::latin1(part.latin1());
-                utf8_len += input.utf8_len();
-                Part::Latin1(input)
-            } else {
-                let input = WithUtf8Len::utf16_with_replacement(part.utf16());
-                utf8_len += input.utf8_len();
-                Part::Utf16(input)
+            measured.push(match part.code_units() {
+                CodeUnits::U8(latin1) => {
+                    let input = WithUtf8Len::latin1(latin1);
+                    utf8_len += input.utf8_len();
+                    Part::Latin1(input)
+                }
+                CodeUnits::U16(utf16) => {
+                    let input = WithUtf8Len::utf16_with_replacement(utf16);
+                    utf8_len += input.utf8_len();
+                    Part::Utf16(input)
+                }
             });
         }
         let mut list = Vec::new();

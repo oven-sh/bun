@@ -3,7 +3,8 @@
 use core::fmt::{self, Display, Write as _};
 
 use bun_collections::CaseInsensitiveAsciiStringArrayHashMap;
-use bun_core::{EncodedSlice, String as BunString, strings};
+use bun_core::strings::{self, CodeUnits};
+use bun_core::{EncodedSlice, String as BunString};
 use bun_http::Headers;
 use bun_http::ssl_config::SSLConfig;
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -100,10 +101,10 @@ fn port_or_default(url: &URL, scheme: HttpScheme) -> u16 {
 
 /// One byte for each code unit, as in `fetch()`.
 pub(super) fn isomorphic_encode(text: &BunString) -> Vec<u8> {
-    if !text.is_utf16() {
-        return text.latin1().to_vec();
-    }
-    let units = text.utf16().iter();
+    let units = match text.code_units() {
+        CodeUnits::U8(latin1) => return latin1.to_vec(),
+        CodeUnits::U16(utf16) => utf16.iter(),
+    };
     units.map(|&it| u8::try_from(it).unwrap_or(b'?')).collect()
 }
 

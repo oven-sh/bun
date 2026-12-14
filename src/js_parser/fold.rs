@@ -1,6 +1,7 @@
 #![warn(unused_must_use)]
 use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
+use bun_core::strings::CodeUnits;
 
 use crate::p::P;
 use crate::parser::{self as js_parser, RelocateVars, RelocateVarsMode, UsedAs};
@@ -26,14 +27,11 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
         // We only support ascii ropes for now
         return Some(s.rope_len);
     }
-    if !s.is_utf16() {
-        if !s.data.iter().all(|&b| b < 128) {
-            return None;
-        }
-        return Some(s.data.len() as u32);
+    match s.code_units() {
+        CodeUnits::U8(utf8) if !utf8.iter().all(|&b| b < 128) => None,
+        CodeUnits::U8(ascii) => Some(ascii.len() as u32),
+        CodeUnits::U16(utf16) => Some(utf16.len() as u32),
     }
-    // UTF-16: `data.len()` stores the u16 element count (see EString::init_utf16).
-    Some(s.data.len() as u32)
 }
 
 #[inline]

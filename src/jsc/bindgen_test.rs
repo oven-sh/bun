@@ -22,6 +22,7 @@ use crate::{
     JSArray, JSAtomString, JSGlobalObject, JSObject, JSString, JSValue, JsCell, JsClass, JsRef,
     JsResult, WrapperGuard,
 };
+use bun_core::strings::CodeUnits;
 use bun_ptr::RefPtr;
 
 // This example should be kept in sync with bindgen's documentation
@@ -358,8 +359,10 @@ pub(crate) fn pinned_bytes_after_callback<'a>(
 pub(crate) fn string_as_is_or_bytes<'a>(heap: &JsHeap<'a>, data: StringOrJsBytes<'a>) -> Vec<u8> {
     match data {
         StringOrJsBytes::Bytes(bytes) => [&[0], bytes.get(heap)].concat(),
-        StringOrJsBytes::String(text) if text.is_8bit() => [&[1], text.latin1()].concat(),
-        StringOrJsBytes::String(text) => [&[2], bun_core::slice_as_bytes(text.utf16())].concat(),
+        StringOrJsBytes::String(text) => match text.code_units() {
+            CodeUnits::U8(latin1) => [&[1], latin1].concat(),
+            CodeUnits::U16(utf16) => [&[2], bun_core::slice_as_bytes(utf16)].concat(),
+        },
     }
 }
 

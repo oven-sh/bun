@@ -6,7 +6,7 @@ use bun_aot::statistics::{LimitId, LimitValues};
 use bun_ast::expr::Data;
 use bun_ast::{E, Expr, G, Loc, Log, StoreRef};
 use bun_core::fmt::format_json_string_utf8;
-use bun_core::strings::{is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8};
+use bun_core::strings::{CodeUnits, is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8};
 use bun_sema::atom::{Atom, Interner, number_to_string};
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::session::{ArenaHashSet, map_in, set_in};
@@ -306,8 +306,8 @@ fn join_items(
 }
 
 fn string_text<'t>(string: &'t E::EString, scratch: &'t Arena) -> Result<Cow<'t, [u8]>, NotData> {
-    if string.is_utf16() {
-        return Ok(Cow::Owned(wtf16_to_wtf8(string.slice16())));
+    if let CodeUnits::U16(utf16) = string.code_units() {
+        return Ok(Cow::Owned(wtf16_to_wtf8(utf16)));
     }
     Ok(to_canonical_wtf8(string.flattened(scratch).data.slice()))
 }

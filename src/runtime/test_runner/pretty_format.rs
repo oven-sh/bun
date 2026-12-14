@@ -6,6 +6,7 @@ use core::ops::DerefMut;
 use bun_collections::HashMap;
 use bun_core::fmt as bun_fmt;
 use bun_core::scoped::SetForScope;
+use bun_core::strings::CodeUnits;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
     self as jsc, ComptimeStringMapExt as _, IndentScope, JSGlobalObject, JSObject,
@@ -1018,45 +1019,49 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
 
         if !is_symbol {
             // TODO: make this one pass?
-            if (!key.is_16bit() && bun_ast::lexer_tables::is_latin1_identifier(key.slice()))
-                || (key.is_16bit()
-                    && bun_ast::lexer_tables::is_latin1_identifier_u16(key.utf16_slice()))
-            {
-                this.add_for_new_line(key.len + 2);
+            let units = key.code_units();
+            let is_identifier = match units {
+                CodeUnits::U8(it) => bun_ast::lexer_tables::is_latin1_identifier(it),
+                CodeUnits::U16(it) => bun_ast::lexer_tables::is_latin1_identifier_u16(it),
+            };
+            match units {
+                _ if is_identifier => {
+                    this.add_for_new_line(key.len + 2);
 
-                writer.print(format_args!(
-                    concat!("{}", "\"{}\"", "{}", ":", "{}", " "),
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
-                    *key,
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
-                ));
-            } else if key.is_16bit() {
-                let utf16_slice = key.utf16_slice();
-
-                this.add_for_new_line(utf16_slice.len() + 2);
-
-                if ENABLE_ANSI_COLORS {
-                    writer.write_all(pretty_fmt_const!(true, "<r><green>").as_bytes());
+                    writer.print(format_args!(
+                        concat!("{}", "\"{}\"", "{}", ":", "{}", " "),
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
+                        *key,
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
+                    ));
                 }
+                CodeUnits::U16(utf16_slice) => {
+                    this.add_for_new_line(utf16_slice.len() + 2);
 
-                writer.write_all(b"\"");
-                writer.write_16_bit(utf16_slice);
-                writer.print(format_args!(
-                    "\"{}:{} ",
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><d>"),
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
-                ));
-            } else {
-                this.add_for_new_line(key.len + 2);
+                    if ENABLE_ANSI_COLORS {
+                        writer.write_all(pretty_fmt_const!(true, "<r><green>").as_bytes());
+                    }
 
-                writer.print(format_args!(
-                    "{}{}{}:{} ",
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><green>"),
-                    bun_fmt::format_json_string_latin1(key.slice()),
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><d>"),
-                    pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
-                ));
+                    writer.write_all(b"\"");
+                    writer.write_16_bit(utf16_slice);
+                    writer.print(format_args!(
+                        "\"{}:{} ",
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><d>"),
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
+                    ));
+                }
+                CodeUnits::U8(latin1) => {
+                    this.add_for_new_line(key.len + 2);
+
+                    writer.print(format_args!(
+                        "{}{}{}:{} ",
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><green>"),
+                        bun_fmt::format_json_string_latin1(latin1),
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><d>"),
+                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
+                    ));
+                }
             }
         } else {
             this.add_for_new_line(1 + b"[Symbol()]:".len() + key.len);
@@ -1264,21 +1269,24 @@ impl<'a> Formatter<'a> {
                         ));
                     }
 
-                    if str.is_16bit() {
+                    match str.code_units() {
                         // streaming print
-                        writer.print(format_args!("{}", str));
-                    } else if strings::is_all_ascii(str.slice()) {
+                        CodeUnits::U16(_) => writer.print(format_args!("{}", str)),
                         // fast path
-                        writer.write_all(str.slice());
-                    } else if str.len > 0 {
+                        CodeUnits::U8(ascii) if strings::is_all_ascii(ascii) => {
+                            writer.write_all(ascii)
+                        }
+                        CodeUnits::U8([]) => {}
                         // slow path
-                        let buf = strings::allocate_latin1_into_utf8_with_list(
-                            Vec::with_capacity(str.len),
-                            0,
-                            str.slice(),
-                        );
-                        if !buf.is_empty() {
-                            writer.write_all(&buf);
+                        CodeUnits::U8(latin1) => {
+                            let buf = strings::allocate_latin1_into_utf8_with_list(
+                                Vec::with_capacity(str.len),
+                                0,
+                                latin1,
+                            );
+                            if !buf.is_empty() {
+                                writer.write_all(&buf);
+                            }
                         }
                     }
 

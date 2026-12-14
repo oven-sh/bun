@@ -7,6 +7,7 @@ use core::fmt;
 use crate::Loc;
 use bun_alloc::{AllocError, Arena as Bump};
 use bun_collections::VecExt;
+use bun_core::strings::CodeUnits;
 use bun_core::{self};
 
 use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
@@ -581,7 +582,9 @@ impl Expr {
         hash_fn: fn(&[u8]) -> u64,
     ) -> Result<Option<u64>, AllocError> {
         match &self.data {
-            Data::EString(str) if str.is_utf8() => Ok(Some(hash_fn(&str.data))),
+            Data::EString(str) if let CodeUnits::U8(utf8) = str.code_units() => {
+                Ok(Some(hash_fn(utf8)))
+            }
             Data::EString(_) => {
                 debug_assert!(
                     false,
@@ -602,8 +605,8 @@ impl Expr {
     ) -> Result<Option<u64>, AllocError> {
         match &self.data {
             Data::EString(str) => {
-                if str.is_utf8() {
-                    return Ok(Some(hash_fn(&str.data)));
+                if let CodeUnits::U8(utf8) = str.code_units() {
+                    return Ok(Some(hash_fn(utf8)));
                 }
                 let utf8_str = str.string(bump)?;
                 // bump-allocated, freed on reset
@@ -2231,11 +2234,9 @@ impl Data {
             }
             Data::EString(e) => {
                 // Only the *first* rope segment is hashed.
-                let current: &E::String = e;
-                if current.is_utf8() {
-                    hasher.update(&current.data);
-                } else {
-                    hasher.update(bun_core::slice_as_bytes(current.slice16()));
+                match e.code_units() {
+                    CodeUnits::U8(utf8) => hasher.update(utf8),
+                    CodeUnits::U16(utf16) => hasher.update(bun_core::slice_as_bytes(utf16)),
                 }
                 hasher.update(b"\x00");
             }

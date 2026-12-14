@@ -9,6 +9,7 @@ use core::ptr::NonNull;
 
 use bun_bundler::Transpiler;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
+use bun_core::strings::CodeUnits;
 use bun_io as Async;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
@@ -6660,21 +6661,25 @@ impl VirtualMachine {
                 'brk: {
                     if let Some(code) = optional_code {
                         if bun_core::is_all_ascii(code) {
-                            let has_prefix = if message.is_utf16() {
-                                let msg_chars = message.utf16();
-                                msg_chars.len() > code.len() + 2 + 1
-                                    && code
-                                        .iter()
-                                        .zip(msg_chars.iter())
-                                        .all(|(&a, &b)| u16::from(a) == b)
-                                    && msg_chars[code.len()] == u16::from(b':')
-                                    && msg_chars[code.len() + 1] == u16::from(b' ')
-                            } else {
-                                let msg_chars = message.latin1();
-                                msg_chars.len() > code.len() + 2 + 1
-                                    && bun_core::strings::eql_long(&msg_chars[..code.len()], code)
-                                    && msg_chars[code.len()] == b':'
-                                    && msg_chars[code.len() + 1] == b' '
+                            let has_prefix = match message.code_units() {
+                                CodeUnits::U16(msg_chars) => {
+                                    msg_chars.len() > code.len() + 2 + 1
+                                        && code
+                                            .iter()
+                                            .zip(msg_chars.iter())
+                                            .all(|(&a, &b)| u16::from(a) == b)
+                                        && msg_chars[code.len()] == u16::from(b':')
+                                        && msg_chars[code.len() + 1] == u16::from(b' ')
+                                }
+                                CodeUnits::U8(msg_chars) => {
+                                    msg_chars.len() > code.len() + 2 + 1
+                                        && bun_core::strings::eql_long(
+                                            &msg_chars[..code.len()],
+                                            code,
+                                        )
+                                        && msg_chars[code.len()] == b':'
+                                        && msg_chars[code.len() + 1] == b' '
+                                }
                             };
                             if has_prefix {
                                 break 'brk (

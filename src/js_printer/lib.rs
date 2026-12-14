@@ -21,7 +21,7 @@ use bun_ast::{ImportKind, ImportRecord};
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_core::strings;
-use bun_core::strings::CodepointIterator;
+use bun_core::strings::{CodeUnits, CodepointIterator};
 use bun_options_types::bundle_enums as bundle_opts;
 
 /// Local stand-in for `bun_core::strings::Encoding` that derives `ConstParamTy` so it can
@@ -2493,10 +2493,9 @@ pub(crate) mod __gated_printer {
             if self.dialect == Dialect::Json {
                 return b'"';
             }
-            if str.is_utf8() {
-                best_quote_char_for_string(str.slice8(), allow_backtick)
-            } else {
-                best_quote_char_for_string(str.slice16(), allow_backtick)
+            match str.code_units() {
+                CodeUnits::U8(utf8) => best_quote_char_for_string(utf8, allow_backtick),
+                CodeUnits::U16(utf16) => best_quote_char_for_string(utf16, allow_backtick),
             }
         }
 
@@ -3674,11 +3673,11 @@ pub(crate) mod __gated_printer {
 
                         if let Some(str) = e.index.data.as_e_string() {
                             let str = str.flattened(self.bump);
-                            if str.is_utf8() {
+                            if let CodeUnits::U8(name) = str.code_units() {
                                 if let Some(value) =
-                                    self.try_to_get_imported_enum_value(e.target, str.slice8())
+                                    self.try_to_get_imported_enum_value(e.target, name)
                                 {
-                                    self.print_inlined_enum(value, str.slice8(), level);
+                                    self.print_inlined_enum(value, name, level);
                                     return;
                                 }
                             }
@@ -3686,9 +3685,8 @@ pub(crate) mod __gated_printer {
                         if e.is_import_property_use
                             && let Some(str) = e.index.unwrap_inlined().data.as_e_string()
                             && let str = str.flattened(self.bump)
-                            && str.is_utf8()
-                            && let Some(binding) =
-                                self.import_member_binding(e.target, str.slice8())
+                            && let CodeUnits::U8(name) = str.code_units()
+                            && let Some(binding) = self.import_member_binding(e.target, name)
                         {
                             self.print_expr(binding, level, flags);
                             return;

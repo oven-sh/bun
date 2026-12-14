@@ -23,7 +23,7 @@ use bun_ast::stmt::Data as StmtData;
 use bun_ast::symbol::Kind;
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Ref, S, Stmt, StoreRef};
 use bun_collections::VecExt;
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 use bun_sort::{SharedSort, SortByNumber};
 
 use crate::p::P;
@@ -486,10 +486,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 for it in object.properties.slice() {
                     match it.key.map(|it| it.data) {
                         Some(ExprData::EString(key))
-                            if key.is_utf8()
+                            if let CodeUnits::U8(key) = key.code_units()
                                 && !it.flags.contains(js_ast::flags::Property::IsComputed) =>
                         {
-                            keys.push(key.slice8().to_vec())
+                            keys.push(key.to_vec())
                         }
                         // It could replace another property.
                         _ => return,

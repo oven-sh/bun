@@ -1568,6 +1568,42 @@ fn file_whose_path_is_written_elsewhere_counts_where_a_start_is_out_of_sight() {
 }
 
 #[test]
+fn test_run_guesses_no_file_that_the_package_publishes() {
+    let package = r#"{ "name": "project", "type": "module", "main": "dist/index.js", "exports": { ".": { "import": "./dist/index.js" }, "./sdk": ["./dist/sdk.js"] } }"#;
+    let pool = "export const start = (entry: string | URL) => new Worker(entry);\n";
+    let test_file = r#"import { start } from "./pool.ts";
+export const manifest = { main: "./dist/index.js", exports: "./dist/sdk.js" };
+export const other = "./dist/other.js";
+start(new URL("./w.ts", import.meta.url));
+"#;
+    let files = [
+        ("a.test.ts", test_file),
+        ("pool.ts", pool),
+        ("w.ts", WORKER),
+        ("dist/index.js", WORKER),
+        ("dist/sdk.js", WORKER),
+        ("dist/other.js", WORKER),
+        ("package.json", package),
+    ];
+    let found_in = |project: TestProject| {
+        load(&project, |loaded| {
+            let mut found = describe_found(&loaded.contents.found_entry_points);
+            found.sort();
+            found
+        })
+    };
+    let not_published = ["dist/other.js MayStartWorker", "w.ts MayStartWorker"];
+    assert_eq!(found_in(test_run(&files)), not_published);
+    let all = [
+        "dist/index.js MayStartWorker",
+        "dist/other.js MayStartWorker",
+        "dist/sdk.js MayStartWorker",
+        "w.ts MayStartWorker",
+    ];
+    assert_eq!(found_in(executable(&files)), all);
+}
+
+#[test]
 fn embedded_file_of_code_counts_where_a_start_is_out_of_sight() {
     let starts = [
         ("new Worker(table[process.argv[2]])", "/project/w.ts", true),

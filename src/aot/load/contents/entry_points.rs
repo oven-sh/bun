@@ -9,15 +9,17 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, CodeUnit};
 use bun_sema::hir::{ExprId, ExprKind, Flags, StmtKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedForm};
+use bun_sema::json::Json;
 use bun_sema::program::{
     CodeAnswer, CodeView, EntryPointsFound, FileId, Files, Naming, NamingLoad,
 };
 use bun_sema::resolve::{
-    CaseSensitivity, CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted,
-    may_load_computed, normalize_slashes, to_path,
+    CaseSensitivity, CodeHost, CodeOptions, Host, ancestors, inside, is_declaration_file_name,
+    join_unrooted, may_load_computed, normalize_slashes, parent_directory, to_path,
 };
+use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sema_driver::host::{from_native, to_native};
+use bun_sema_driver::host::{from_argument, from_native, to_native};
 use bun_sema_driver::{FileFinder, FileFinderTables, resolve_names_known_in_part};
 use bun_threading::Guarded;
 
@@ -545,6 +547,33 @@ impl Mention {
     }
 }
 
+fn list_published_files(host: &LoadHost<'_>, package: &[u8]) -> FxHashSet<Vec<u8>> {
+    let session = Session::new();
+    let text = host.read(&inside(package, b"package.json"));
+    let manifest = text.and_then(|it| host.parse_runtime_package_json(session.arena(), &it));
+    let fields = manifest
+        .as_ref()
+        .and_then(Json::as_object)
+        .unwrap_or_default();
+    let publishes = |name: &[u8]| matches!(name, b"main" | b"module" | b"exports");
+    let mut pending: Vec<&Json> = (fields.iter())
+        .filter(|(name, _)| publishes(name))
+        .map(|(_, value)| value)
+        .collect();
+    let mut files = FxHashSet::default();
+    while let Some(value) = pending.pop() {
+        match value {
+            Json::String(target) => {
+                files.insert(from_argument(package, target));
+            }
+            Json::Array(items) => pending.extend(items),
+            Json::Object(entries) => pending.extend(entries.iter().map(|it| &it.1)),
+            Json::Null | Json::Bool(_) | Json::Number(_) => {}
+        }
+    }
+    files
+}
+
 /// False where `EntryPointFinder::collect_mentions()` finds nothing in `file`.
 fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
     let analysis = code.analysis(file);
@@ -578,6 +607,7 @@ pub(crate) struct EntryPointFinder<'a, 'h> {
     real_root: OnceLock<Vec<u8>>,
     case_sensitivity: CaseSensitivity,
     found: Guarded<FoundSoFar>,
+    files_published_by_packages: Guarded<FxHashMap<Vec<u8>, FxHashSet<Vec<u8>>>>,
 }
 
 const _: fn() = || {
@@ -595,8 +625,27 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             real_root: OnceLock::new(),
             case_sensitivity: input.host.case_sensitivity(),
             found: Guarded::new(FoundSoFar::default()),
+            files_published_by_packages: Guarded::new(FxHashMap::default()),
             input,
         }
+    }
+
+    fn package_around<'p>(&self, path: &'p [u8]) -> Option<&'p [u8]> {
+        let host = self.input.host;
+        ancestors(parent_directory(path)).find(|it| host.is_file(&inside(it, b"package.json")))
+    }
+
+    fn is_published_by_own_package(&self, path: &[u8], written_in: &[u8]) -> bool {
+        let Some(package) = self.package_around(path) else {
+            return false;
+        };
+        if is_in_node_modules(path) || self.package_around(written_in) != Some(package) {
+            return false;
+        }
+        let mut published = self.files_published_by_packages.lock();
+        let files = (published.entry(package.to_vec()))
+            .or_insert_with(|| list_published_files(self.input.host, package));
+        files.contains(path)
     }
 
     fn key_of(&self, path: &[u8]) -> Vec<u8> {
@@ -1534,7 +1583,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     let stays_in_root = question.source == NameSource::WrittenElsewhere
                         && question.read_as == ReadAs::EntryPoint
                         && !self.input.options.aot.runs_in_place;
-                    let files: Vec<NamedFile> = match stays_in_root {
+                    let mut files: Vec<NamedFile> = match stays_in_root {
                         true => {
                             let left_out = &mut found.names_left_out;
                             let written_at = started_at.as_ref().map_or(0, |it| it.1);
@@ -1553,6 +1602,12 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         }
                         false => self.answer(&finders, &question),
                     };
+                    if self.input.options.load.runs_tests()
+                        && question.source == NameSource::WrittenElsewhere
+                    {
+                        let written_in = &question.file_name;
+                        files.retain(|it| !self.is_published_by_own_package(&it.path, written_in));
+                    }
                     let is_whole = question.names.iter().all(|name| name.1.is_none());
                     starts_worker_by_whole_name = because.is_sure_start()
                         && is_whole

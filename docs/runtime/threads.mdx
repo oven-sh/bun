@@ -637,7 +637,7 @@ Any thread can call `expect()`, but only the main thread knows which test is run
 
 ## Limits
 
-- **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
+- **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`. Threads also call `membarrier`, and their synchronous `node:fs` functions can call `openat2`, `statx` and `fstatfs`. Allow those four, or make them fail with an error.
 - **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread.
 - **Stalled pipes.** These operations can hold up the threads that share their native thread, garbage collection, and any thread that has to pause the others. The program hangs if the other end of the pipe waits for one of those threads.
   - Printing an uncaught error while a write to `stderr` blocks. Threads on other native threads go on, so their output can land inside the error, and their exit can cut it off.

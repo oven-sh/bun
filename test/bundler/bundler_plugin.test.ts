@@ -101,6 +101,17 @@ describe("bundler", () => {
   });
 
   // Load Plugin Errors
+  for (const loader of ["constructor", "__proto__"]) {
+    itBundled(`plugin/LoadUnknownLoader_${loader}`, {
+      files: loadFixture,
+      plugins(builder) {
+        builder.onLoad({ filter: /\.magic$/ }, () => ({ contents: "", loader: loader as any }));
+      },
+      bundleErrors: {
+        "/foo.magic": [`onLoad() returned the loader "${loader}", which is not supported`],
+      },
+    });
+  }
   itBundled("plugin/LoadThrow", {
     files: loadFixture,
     plugins(builder) {

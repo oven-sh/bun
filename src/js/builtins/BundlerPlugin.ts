@@ -813,7 +813,7 @@ export function runOnLoadPlugins(
         }
 
         const chosenLoader = LOADERS_MAP[loader];
-        if (chosenLoader === undefined) {
+        if (typeof chosenLoader !== "number") {
           throw new TypeError(`onLoad() returned the loader "${loader}", which is not supported`);
         }
 

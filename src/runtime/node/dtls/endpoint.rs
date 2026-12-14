@@ -50,7 +50,7 @@ const LARGEST_RECORD: i32 = 13 + 16384 + 2048;
 pub(crate) struct Endpoint {
     ref_count: Cell<u32>,
     /// Strong while it listens or has a session.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     global: BackRef<JSGlobalObject>,
     script_context: ContextId,
     abort_handle: AbortHandleOf<Self>,
@@ -207,7 +207,7 @@ impl Endpoint {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let this = RefPtr::new(Self {
             ref_count: Cell::new(1),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             global: BackRef::new(cx.global()),
             script_context: cx.js_thread().context().id(),
             abort_handle: AbortHandle::for_owner::<Self>(),
@@ -264,21 +264,20 @@ impl Endpoint {
     }
 
     fn emit(&self, event: Event, argument: JSValue) {
-        let this = self.this_value.get().try_get();
+        let this = self.this_value.try_get();
         let target = this.and_then(|it| js::dispatch_get_cached(it).zip(js::owner_get_cached(it)));
         event.emit(self.global(), self.script_context, target, argument);
     }
 
     fn keep(&self) {
         self.keep_alive.ref_(bun_io::js_vm_ctx());
-        self.this_value
-            .with_mut(|this_value| this_value.upgrade(self.global()));
+        self.this_value.upgrade(self.global());
     }
 
     fn let_go_if_idle(&self) {
         if self.server_context.get().is_none() && self.sessions.get().is_empty() {
             self.keep_alive.unref(bun_io::js_vm_ctx());
-            self.this_value.with_mut(JsRef::downgrade);
+            self.this_value.downgrade();
         }
     }
 
@@ -379,7 +378,7 @@ impl Endpoint {
             }
             return;
         }
-        let Some(this_value) = self.this_value.get().try_get() else {
+        let Some(this_value) = self.this_value.try_get() else {
             return;
         };
         let context_value = js::context_get_cached(this_value);

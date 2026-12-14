@@ -86,7 +86,7 @@ type Failure = Cow<'static, [u8]>;
 pub(crate) struct Session {
     ref_count: Cell<u32>,
     /// Strong until destroyed.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     global: BackRef<JSGlobalObject>,
     script_context: ContextId,
     /// It and its BIO point at `self`. `None` once destroyed and out of BoringSSL.
@@ -252,7 +252,7 @@ impl Session {
         let timeout_ms = endpoint.options().handshake_timeout;
         let session = RefPtr::new(Self {
             ref_count: Cell::new(1),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             global: BackRef::new(endpoint.global()),
             script_context: endpoint.script_context(),
             ssl: JsCell::new(Some(ssl)),
@@ -357,7 +357,7 @@ impl Session {
     }
 
     fn emit(&self, event: Event, argument: JSValue) {
-        let this = self.this_value.get().try_get();
+        let this = self.this_value.try_get();
         let target = this.and_then(|it| js::dispatch_get_cached(it).zip(js::owner_get_cached(it)));
         event.emit(self.global(), self.script_context, target, argument);
     }
@@ -382,7 +382,7 @@ impl Session {
         question: Option<&[u8]>,
     ) -> Option<JSValue> {
         let global = self.global();
-        let this_value = self.this_value.get().try_get()?;
+        let this_value = self.this_value.try_get()?;
         let callback = callback_of(js::context_get_cached(this_value)?)?;
         if global.has_exception() {
             return None;
@@ -556,7 +556,7 @@ impl Session {
             return;
         }
         self.state.set(State::Ending);
-        let this_value = self.this_value.get().try_get();
+        let this_value = self.this_value.try_get();
         match this_value.and_then(|this_value| js::thrown_take_cached(this_value, self.global())) {
             Some(thrown) => self.emit(Event::Thrown, thrown),
             None => self.emit_made(Event::Error, |global| {
@@ -568,7 +568,7 @@ impl Session {
 
     /// The caller holds a ref.
     pub(super) fn accept(&self, client_hello: &[u8]) {
-        let this_value = self.this_value.get().try_get();
+        let this_value = self.this_value.try_get();
         if this_value.and_then(js::owner_get_cached).is_none() {
             return self.destroy();
         }
@@ -691,7 +691,7 @@ impl Session {
         if !self.in_ssl.get() {
             self.ssl.set(None);
         }
-        self.this_value.with_mut(JsRef::downgrade);
+        self.this_value.downgrade();
     }
 
     pub(crate) fn send<'a>(&self, heap: &JsHeap<'a>, data: &[u8]) -> bindgen::Result<'a, u32> {

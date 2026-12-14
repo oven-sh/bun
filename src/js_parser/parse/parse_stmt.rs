@@ -555,10 +555,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 bad_async_range = Some(p.lexer.range());
             }
 
-            // Track the decl slice separately so we can reference it after `decls` is moved into
-            // an arena-backed S::Local. The Vec's heap buffer stays put across the move; the
-            // arena outlives this fn, so the lifetime-erased view remains valid.
-            let mut decls_ptr: bun_ast::StoreSlice<G::Decl> = bun_ast::StoreSlice::EMPTY;
             let init_loc = p.lexer.loc();
             let mut is_var = false;
             match p.lexer.token {
@@ -569,7 +565,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let mut stmt_opts = ParseStatementOptions::default();
                     let decls =
                         p.parse_and_declare_decls(js_ast::symbol::Kind::Hoisted, &mut stmt_opts)?;
-                    decls_ptr = bun_ast::StoreSlice::new(decls.slice());
                     init_ = Some(p.s(
                         S::Local {
                             kind: js_ast::s::Kind::KVar,
@@ -585,7 +580,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let mut stmt_opts = ParseStatementOptions::default();
                     let decls =
                         p.parse_and_declare_decls(js_ast::symbol::Kind::Constant, &mut stmt_opts)?;
-                    decls_ptr = bun_ast::StoreSlice::new(decls.slice());
                     init_ = Some(p.s(
                         S::Local {
                             kind: js_ast::s::Kind::KConst,
@@ -604,14 +598,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         ..Default::default()
                     };
 
-                    let res = p.parse_expr_or_let_stmt(&mut stmt_opts)?;
-                    match res.stmt_or_expr {
+                    match p.parse_expr_or_let_stmt(&mut stmt_opts)? {
                         js_ast::StmtOrExpr::Stmt(stmt) => {
                             bad_let_range = None;
                             bad_async_range = None;
-                            // Keep the "let"/"using" declarations visible to the for-in/for-of
-                            // checks below ("forbid_initializers"), like the "var"/"const" arms.
-                            decls_ptr = bun_ast::StoreSlice::new(res.decls.slice());
                             init_ = Some(stmt);
                         }
                         js_ast::StmtOrExpr::Expr(expr) => {
@@ -629,6 +619,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
             }
+
+            let decls = match init_.as_ref().map(|init| &init.data) {
+                Some(js_ast::StmtData::SLocal(local)) => local.decls.slice(),
+                _ => &[],
+            };
 
             // "in" expressions are allowed again
             p.allow_in = true;
@@ -666,7 +661,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                p.forbid_initializers(decls_ptr.slice(), "of", false)?;
+                p.forbid_initializers(decls, "of", false)?;
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -685,7 +680,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Detect for-in loops
             if p.lexer.token == T::TIn {
-                p.forbid_initializers(decls_ptr.slice(), "in", is_var)?;
+                p.forbid_initializers(decls, "in", is_var)?;
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Lowest)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -706,7 +701,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 match &init_stmt.data {
                     js_ast::StmtData::SLocal(local) => {
                         if local.kind == js_ast::s::Kind::KConst {
-                            p.require_initializers(js_ast::s::Kind::KConst, decls_ptr.slice())?;
+                            p.require_initializers(js_ast::s::Kind::KConst, decls)?;
                         }
                     }
                     _ => {}
@@ -1782,8 +1777,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             expr = p.parse_async_prefix_expr(async_range, Level::Lowest, EFlags::None)?;
             p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
         } else {
-            let expr_or_let = p.parse_expr_or_let_stmt(opts)?;
-            match expr_or_let.stmt_or_expr {
+            match p.parse_expr_or_let_stmt(opts)? {
                 js_ast::StmtOrExpr::Stmt(stmt) => {
                     p.lexer.expect_or_insert_semicolon()?;
                     return Ok(stmt);

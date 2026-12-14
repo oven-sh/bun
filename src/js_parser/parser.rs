@@ -222,8 +222,6 @@ pub mod Runtime {
         /// Allow runtime usage of require(), converting `require` into `__require`
         pub auto_polyfill_require: bool,
 
-        pub replace_exports: ReplaceableExportMap,
-
         /// Scan for '// @bun' at the top of this file, halting a parse if it is
         /// seen. This is used in `bun run` after a `bun build --target=bun`,
         /// and you know the contents is already correct.
@@ -313,7 +311,6 @@ pub mod Runtime {
                 set_breakpoint_on_first_line: false,
                 trim_unused_imports: false,
                 auto_polyfill_require: false,
-                replace_exports: ReplaceableExportMap::default(),
                 dont_bundle_twice: false,
                 code_coverage: false,
                 unwrap_commonjs_packages: &[],
@@ -435,8 +432,7 @@ pub mod Runtime {
     // here so `parser::Runtime::{Imports, ReplaceableExport, ...}` and
     // `bun_ast::runtime::{...}` are the same nominal types.
     pub(crate) use bun_ast::runtime::{
-        Imports, ReactCompilerMode, ReplaceableExport, ReplaceableExportMap, ServerComponentsMode,
-        TestRunRole,
+        Imports, ReactCompilerMode, ReplaceableExport, ServerComponentsMode, TestRunRole,
     };
 }
 pub type RuntimeFeatures = Runtime::Features;
@@ -448,7 +444,6 @@ pub use crate::p::P;
 // (js_printer depends on js_parser). Downstream callers import bun_js_printer directly.
 
 pub use bun_ast as js_ast;
-use js_ast::G;
 pub use js_ast::{
     B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
     StmtNodeIndex, StmtNodeList, Symbol,
@@ -850,25 +845,6 @@ impl<'a> JSXTag<'a> {
             range: tag_range,
             name,
         })
-    }
-}
-
-pub struct ExprOrLetStmt {
-    pub(crate) stmt_or_expr: js_ast::StmtOrExpr,
-    // `decls` borrows the heap buffer that was just moved into `S::Local`.
-    // The buffer pointer is stable across
-    // the move, but borrowck can't see that — store as `RawSlice` to record the
-    // outlives-holder invariant without a per-site unsafe cast. Read by the
-    // for-loop parser so for-in/for-of heads can validate "let"/"using" decls.
-    pub(crate) decls: bun_collections::RawSlice<G::Decl>,
-}
-
-impl Default for ExprOrLetStmt {
-    fn default() -> Self {
-        Self {
-            stmt_or_expr: js_ast::StmtOrExpr::default(),
-            decls: bun_collections::RawSlice::EMPTY,
-        }
     }
 }
 
@@ -1794,7 +1770,7 @@ pub enum WrapMode {
 /// from including the link to the refresh runtime, our notation of $RefreshReg$ is just
 /// pointing at `Refresh.register`, which means when we call it, the second argument has
 /// to be a string containing the filepath, not just the component name.
-pub struct ReactRefresh<'a> {
+pub struct ReactRefresh {
     /// Set if this JSX/TSX file uses the refresh runtime. If so,
     /// we must insert an import statement to it.
     pub(crate) register_used: bool,
@@ -1818,36 +1794,27 @@ pub struct ReactRefresh<'a> {
     /// `.s_local`, as we must hash the variable destructure if the
     /// hook's result is assigned directly to a local.
     // ARENA: identity-compared against Store-allocated AST node.
-    pub(crate) last_hook_seen: Option<*const E::Call>,
+    pub(crate) last_hook_seen: Option<js_ast::StoreRef<E::Call>>,
 
-    /// Every function sets up stack memory to hold data related to it's
-    /// hook tracking. This is a pointer to that ?HookContext, where an
-    /// inner null means there are no hook calls.
+    /// The hook calls of the function being visited.
     ///
-    /// The inner value is initialized when the first hook .e_call is
+    /// The context is initialized when the first hook .e_call is
     /// visited, where the '_s' symbol is reserved. Additional hook calls
     /// append to the `hasher` and `user_hooks` as needed.
     ///
-    /// When a function is done visiting, the stack location is checked,
+    /// When a function is done visiting, the context is checked,
     /// and then it will insert `var _s = ...`, add the `_s()` call at
     /// the start of the function, and then add the call to `_s(func, ...)`.
-    ///
-    /// A raw nullable pointer to stack storage on the visiting fn frame,
-    /// modeled as `Option<NonNull<_>>`
-    /// (Copy) so the save/set/restore dance in visitStmt/visitExpr can take a
-    /// stack-local address without the `'a` borrow the visitor cannot satisfy.
-    pub(crate) hook_ctx_storage: Option<core::ptr::NonNull<Option<HookContext>>>,
+    pub(crate) hook_calls: HookCalls,
 
     /// This is the most recently generated `_s` call. This is used to compare
     /// against seen calls to plain identifiers when in "export default" and in
     /// "const Component =" to know if an expression had been wrapped in a hook
     /// signature function.
     pub(crate) latest_signature_ref: Ref,
-
-    _phantom: core::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> Default for ReactRefresh<'a> {
+impl Default for ReactRefresh {
     fn default() -> Self {
         Self {
             register_used: false,
@@ -1856,11 +1823,17 @@ impl<'a> Default for ReactRefresh<'a> {
             create_signature_ref: Ref::NONE,
             force_reset: false,
             last_hook_seen: None,
-            hook_ctx_storage: None,
+            hook_calls: HookCalls::Ignored,
             latest_signature_ref: Ref::NONE,
-            _phantom: core::marker::PhantomData,
         }
     }
+}
+
+pub(crate) enum HookCalls {
+    /// Outside a function, or in a method, which takes no signature.
+    Ignored,
+    NoneSeen,
+    Seen(Box<HookContext>),
 }
 
 pub struct HookContext {
@@ -1869,23 +1842,9 @@ pub struct HookContext {
     pub(crate) user_hooks: ArrayHashMap<Ref, Expr>,
 }
 
-impl ReactRefresh<'_> {
-    /// Reborrow the stack-allocated `Option<HookContext>` that
-    /// `hook_ctx_storage` points at. The returned
-    /// borrow is detached from `self` because the storage lives on a *caller*
-    /// stack frame (set/restored around each visit), disjoint from the parser
-    /// struct. Centralises the one `unsafe` so call sites in `p.rs` /
-    /// `visit/mod.rs` stay safe; callers must not hold two results live at
-    /// once.
-    #[inline]
-    pub(crate) fn hook_ctx_mut<'s>(&self) -> Option<&'s mut Option<HookContext>> {
-        // SAFETY: `hook_ctx_storage` is `Some` only while a `visit_*` frame
-        // higher on the stack has installed `&mut react_hook_data` (a stack
-        // local) and will restore the previous value before returning, so the
-        // pointee is live and at a stable address for any `'s` not outlasting
-        // that frame. The storage is disjoint from `*self`, so `&mut self`
-        // calls between accessor uses do not invalidate the returned borrow.
-        self.hook_ctx_storage.map(|p| unsafe { &mut *p.as_ptr() })
+impl ReactRefresh {
+    pub(crate) fn replace_hook_calls(&mut self, hook_calls: HookCalls) -> HookCalls {
+        core::mem::replace(&mut self.hook_calls, hook_calls)
     }
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L42

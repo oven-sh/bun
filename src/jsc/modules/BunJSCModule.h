@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <wtf/FileSystem.h>
+#include <wtf/JSONValues.h>
 #include <wtf/MemoryFootprint.h>
 #include <wtf/text/WTFString.h>
 
@@ -515,6 +516,47 @@ JSC_DEFINE_HOST_FUNCTION(functionStartSamplingProfiler,
     return JSC::JSValue::encode(jsUndefined());
 }
 
+// toJSONString() aborts when a profile's JSON exceeds the maximum string length.
+static JSValue jsonValueToJS(JSGlobalObject* globalObject, JSON::Value& value)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    switch (value.type()) {
+    case JSON::Value::Type::Null:
+        return jsNull();
+    case JSON::Value::Type::Boolean:
+        return jsBoolean(*value.asBoolean());
+    case JSON::Value::Type::Double:
+    case JSON::Value::Type::Integer:
+        return jsNumber(*value.asDouble());
+    case JSON::Value::Type::String:
+        return jsString(vm, value.asString());
+    case JSON::Value::Type::Object: {
+        JSObject* object = constructEmptyObject(globalObject);
+        for (auto& entry : *value.asObject()) {
+            JSValue property = jsonValueToJS(globalObject, entry.value);
+            RETURN_IF_EXCEPTION(scope, {});
+            object->putDirectMayBeIndex(globalObject, Identifier::fromString(vm, entry.key), property);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        return object;
+    }
+    case JSON::Value::Type::Array: {
+        JSArray* array = constructEmptyArray(globalObject, nullptr);
+        RETURN_IF_EXCEPTION(scope, {});
+        for (auto& item : *value.asArray()) {
+            JSValue element = jsonValueToJS(globalObject, item);
+            RETURN_IF_EXCEPTION(scope, {});
+            array->putDirectIndex(globalObject, array->length(), element);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        return array;
+    }
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
 JSC_DECLARE_HOST_FUNCTION(functionSamplingProfilerStackTraces);
 JSC_DEFINE_HOST_FUNCTION(functionSamplingProfilerStackTraces,
     (JSC::JSGlobalObject * globalObject,
@@ -529,8 +571,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSamplingProfilerStackTraces,
             globalObject, scope,
             createError(globalObject, "Sampling profiler was never started"_s)));
 
-    WTF::String jsonString = vm.samplingProfiler()->stackTracesAsJSON()->toJSONString();
-    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSONParse(globalObject, jsonString)));
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(jsonValueToJS(globalObject, vm.samplingProfiler()->stackTracesAsJSON())));
 }
 
 JSC_DECLARE_HOST_FUNCTION(functionGetRandomSeed);
@@ -758,7 +799,7 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
         StringPrintStream byteCodes;
         samplingProfiler.reportTopBytecodes(byteCodes);
 
-        JSValue stackTraces = JSONParse(globalObject, samplingProfiler.stackTracesAsJSON()->toJSONString());
+        JSValue stackTraces = jsonValueToJS(globalObject, samplingProfiler.stackTracesAsJSON());
 
         // Use pause() instead of shutdown() to allow the profiler to be restarted
         // shutdown() sets m_isShutDown=true which is never reset, making the profiler unusable
@@ -773,7 +814,7 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
         JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
         Bun::putDirectNamed(vm, result, "functions"_s, jsString(vm, topFunctions.toString()));
         Bun::putDirectNamed(vm, result, "bytecodes"_s, jsString(vm, byteCodes.toString()));
-        Bun::putDirectNamed(vm, result, "stackTraces"_s, stackTraces.isEmpty() ? jsNull() : stackTraces);
+        Bun::putDirectNamed(vm, result, "stackTraces"_s, stackTraces);
 
         return result;
     };

@@ -282,6 +282,35 @@ describe("bun:jsc", () => {
     expect(stdout).toBe("ok\n");
     expect(exitCode).toBe(0);
   });
+
+  it.concurrent.each([
+    ["profile", `jsc.profile(() => recurse(200, ms), 100).stackTraces`],
+    [
+      "samplingProfilerStackTraces",
+      `(jsc.startSamplingProfiler(undefined, 100), recurse(200, ms), jsc.samplingProfilerStackTraces())`,
+    ],
+  ])("%s returns stack traces whose JSON exceeds the maximum string length", async (_, collectStackTraces) => {
+    // Every frame repeats the name of its function.
+    const script = `
+      const jsc = require("bun:jsc");
+      function busyWait(ms) { for (const until = performance.now() + ms; performance.now() < until; ); return 0; }
+      function recurse(depth, ms) { return (depth ? recurse(depth - 1, ms) : busyWait(ms)) + 1; }
+      const nameLength = 1 << 20;
+      recurse.displayName = Buffer.alloc(nameLength, "x").toString("latin1");
+      jsc.noInline(recurse);
+      let frameCounts = [];
+      for (let ms = 2; frameCounts.reduce((sum, count) => sum + count, 0) * nameLength < 2 ** 31; ms *= 2) {
+        if (ms > 4096) throw new Error("too few samples: " + frameCounts);
+        frameCounts = ${collectStackTraces}.traces.map(
+          trace => trace.frames.filter(frame => frame.name.length === nameLength).length,
+        );
+      }
+      console.log(Math.max(...frameCounts));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "201\n", stderr: "", exitCode: 0 });
+  });
 });
 
 it("deserialize returns a Date whose getTime() is NaN when the timestamp is a NaN with a payload", () => {
@@ -879,7 +908,7 @@ it("deserialize applies the same nesting depth limit to arrays as to objects", a
   expect({ stdout, exitCode }).toEqual({ stdout: "rejected\n65\n", exitCode: 0 });
 });
 
-describe("JsRef::Weak liveness", () => {
+describe("weak JsRef liveness", () => {
   // collectSyncWithoutSweep leaves dead cells allocated until the incremental sweeper reaches them.
   it("dead-but-unswept cells read as not live, kept cells read as live", () => {
     const { jscInternals } = require("bun:internal-for-testing");

@@ -53,6 +53,22 @@ describe.concurrent("import source", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("TypeScript keeps a binding that only dead code uses", () => {
+    const transpiler = new Bun.Transpiler({ loader: "ts", trimUnusedImports: true });
+    expect(transpiler.transformSync(`import source x from "a"; if (false) console.log(x);`)).toBe(
+      `import source x from "a";\nif (false)\n  ;\n`,
+    );
+  });
+
+  test.each([
+    [{ loader: "js", trimUnusedImports: true }, ""],
+    [{ loader: "js", trimUnusedImports: false, exports: { eliminate: ["f"] } }, "export function f() { return x; }"],
+    [{ loader: "ts", exports: { eliminate: ["f"] } }, "export function f() { return x; }"],
+  ] satisfies [Bun.TranspilerOptions, string][])("an unused one is removed with %j", (options, rest) => {
+    const code = `import source x from "a"; import source y from "b"; y(); ${rest}`;
+    expect(new Bun.Transpiler(options).transformSync(code)).toBe(`import source y from "b";\ny();\n`);
+  });
+
   test.each([
     `import source x from "a";`,
     `import source from "a";`,

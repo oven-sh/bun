@@ -10,9 +10,7 @@ use bun_io::JsKeepAlive;
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::node::PathLike;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, WorkPool, WorkPoolTask,
-};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsRef, JsResult, WorkPool, WorkPoolTask};
 use bun_ptr::{BackRef, CellExt as _, RefPtr, ThreadSafeRefCount};
 use bun_resolver::fs;
 use bun_sys::{self, PosixStat};
@@ -346,7 +344,7 @@ impl StatWatcherScheduler {
 // TODO: make this a top-level struct
 //
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy). `closed` is
+// interior mutability via `Cell`. `closed` is
 // `AtomicBool` because it is genuinely cross-thread (written by `close()` on
 // the JS thread, read by the work-pool callback).
 // `persistent`/`poll_ref`/`this_value` are JS-thread-only. Read-only-after-construction fields stay bare.
@@ -374,7 +372,7 @@ pub(crate) struct StatWatcher {
     // gives safe `&JSGlobalObject` projection (Deref) at every read site.
     global_this: BackRef<JSGlobalObject>,
 
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
 
     poll_ref: JsKeepAlive,
 
@@ -498,7 +496,7 @@ impl StatWatcher {
         let el_ctx = self.ctx.loop_ctx();
         self.poll_ref.unref(el_ctx);
         self.mark_closed();
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
     }
 
     /// The scheduler holds its own ref; `mark_closed` tells it to drop it.
@@ -519,7 +517,7 @@ impl StatWatcher {
             return Ok(());
         }
 
-        let Some(js_this) = self.this_value.get().try_get() else {
+        let Some(js_this) = self.this_value.try_get() else {
             return Ok(());
         };
         let global_this = self.global_this();
@@ -538,7 +536,7 @@ impl StatWatcher {
             return Ok(());
         }
 
-        let Some(js_this) = self.this_value.get().try_get() else {
+        let Some(js_this) = self.this_value.try_get() else {
             return Ok(());
         };
         let global_this = self.global_this();
@@ -610,7 +608,7 @@ impl StatWatcher {
         if self.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(js_this) = self.this_value.get().try_get() else {
+        let Some(js_this) = self.this_value.try_get() else {
             return Ok(());
         };
         let global_this = self.global_this();
@@ -662,7 +660,7 @@ impl StatWatcher {
             // Instant.now will not fail on our target platforms.
             created: Instant::now(),
             global_this: args.global_this,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             // InitStatTask is responsible for setting this
             // SAFETY: all-zero is a valid PosixStat (POD #[repr(C)])

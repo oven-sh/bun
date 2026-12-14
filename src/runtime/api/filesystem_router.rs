@@ -1,5 +1,7 @@
 //! `Bun.FileSystemRouter` / `MatchedRoute` — Next.js-style file router.
 
+use core::cell::OnceCell;
+
 use bun_core::strings;
 
 use bun_ast as Log;
@@ -291,7 +293,7 @@ impl FileSystemRouter {
             query_start: route.pathname.len() - route.query_string.len(),
             pathname: path,
             params_list,
-            param_map: JsCell::new(None),
+            param_map: OnceCell::new(),
             origin: self.origin.clone(),
             asset_prefix: self.asset_prefix.clone(),
             base_dir: self.base_dir.clone(),
@@ -343,7 +345,7 @@ pub(crate) struct MatchedRoute {
     /// Ranges into `name[1..]` and `pathname` after its leading slashes.
     params_list: route_param::List,
     /// Made by the first of `params` and `query` to need it.
-    param_map: JsCell<Option<QueryStringMap<'static>>>,
+    param_map: OnceCell<QueryStringMap<'static>>,
     origin: Option<WTFString>,
     asset_prefix: Option<WTFString>,
     base_dir: WTFString,
@@ -406,12 +408,12 @@ impl MatchedRoute {
             return Self::create_query_object(heap, None);
         }
 
-        if self.param_map.get().is_none() {
-            self.param_map
-                .set(QueryStringMap::init_with_scanner(self.scanner(b""))?);
-        }
-
-        Self::create_query_object(heap, self.param_map.get().as_ref())
+        let map = match self.param_map.get() {
+            Some(map) => Some(map),
+            None => QueryStringMap::init_with_scanner(self.scanner(b""))?
+                .map(|map| self.param_map.get_or_init(|| map)),
+        };
+        Self::create_query_object(heap, map)
     }
 
     pub(crate) fn get_pathname(&self) -> impl AsRef<[u8]> {

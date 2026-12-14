@@ -18,7 +18,7 @@ use bun_jsc::{
     CommonAbortReasonExt as _, GlobalRef, JSGlobalObject, JSValue, JsRef, JsResult,
     VirtualMachineRef as VirtualMachine,
 };
-use bun_jsc::{JsCell, JsCellRefExt as _, WrapperGuard};
+use bun_jsc::{JsCell, WrapperGuard};
 use bun_ptr::{RefPtr, ThreadSafeRefCount};
 use bun_sys::{self, SystemErrno};
 use bun_threading::Mutex;
@@ -62,7 +62,7 @@ pub(crate) struct FSWatcher {
     poll_ref: KeepAlive,
     global_this: GlobalRef,
     /// The JS wrapper, held strong while the watcher is open so that the listener stays callable.
-    pub(crate) js_this: JsCell<JsRef>,
+    pub(crate) js_this: JsRef,
     encoding: Encoding,
 
     /// User can call close and pre-detach so we need to track this
@@ -662,11 +662,11 @@ impl FSWatcher {
         if !self.closed.get() {
             self.closed.set(true);
             // Taken before `detach()` clears it: roots the wrapper while 'close' is emitted.
-            let js_this = self.js_this.replace(JsRef::empty());
+            let root = self.js_this.take_root();
             drop(guard);
             self.detach();
 
-            if let Some(js_this) = js_this.try_get() {
+            if let Some(js_this) = root.get() {
                 if let Some(listener) = js::listener_get_cached(js_this) {
                     bun_output::scoped_log!(fs_watch, "emit('close')");
                     // Reported here rather than returned: `close()` runs from
@@ -716,7 +716,7 @@ impl FSWatcher {
         self.signal.set(None);
 
         // Idempotent: `detach()` can run more than once (close + finalize).
-        self.js_this.set(JsRef::empty());
+        drop(self.js_this.take_root());
     }
 
     pub(crate) fn do_close(&self, _: &mut JsScope<'_>) {
@@ -760,7 +760,7 @@ impl FSWatcher {
             persistent: Cell::new(args.persistent),
             path_watcher: Cell::new(None),
             global_this: GlobalRef::from(args.global_this),
-            js_this: JsCell::new(JsRef::empty()),
+            js_this: JsRef::empty(),
             encoding: args.encoding,
             closed: Cell::new(false),
             verbose: args.verbose,

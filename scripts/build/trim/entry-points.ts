@@ -31,8 +31,7 @@ const largestFunctionThatOnlyReturns = 32;
 const unwindRecordSection = /^\.[px]data(\$|$)/;
 
 export type EntryPointFailure =
-  | GraphFailure
-  | { kind: "GuardWithoutReference"; guard: number; entry: undefined; feature: number; target: string };
+  GraphFailure | { kind: "GuardWithoutReference"; guard: number; entry: undefined; feature: number; target: string };
 
 export interface EntryPointReading {
   entryPoints: EntryPoint[];
@@ -214,13 +213,10 @@ function guardEveryReference(graph: SectionGraph, definitions: EntryPointDefinit
     const { entry } = definition;
     const guards = referrers.subarray(referrerStart[entry]!, referrerStart[entry + 1]!);
     const isFoldedWithOtherCode = namedSections.get(entry)!.size < 1 + (graph.aliases.get(entry)?.length ?? 0);
-    return Array.from(
-      isFoldedWithOtherCode ? guards.subarray(0, 1) : guards,
-      (guard): EntryPoint => ({
-        guard,
-        ...definition,
-      }),
-    );
+    return Array.from(isFoldedWithOtherCode ? guards.subarray(0, 1) : guards, (guard): EntryPoint => ({
+      guard,
+      ...definition,
+    }));
   });
 }
 

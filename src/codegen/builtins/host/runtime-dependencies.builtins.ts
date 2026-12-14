@@ -850,9 +850,13 @@ export default b.declarations(
   b.namespace(warningsOfRejections, {}, { listsAllMembers: true }),
   b.namespace(interpretedFiles, {}, { callsFunctions: functionsOfInterpreter }),
   b.namespace(interpretedAsyncFiles, {}, { callsFunctions: asyncFunctionsOfInterpreter }),
-  b.namespace(moduleLoaderOfTestRuns, {}, {
-    callsFunctions: [...moduleLoaderFunctions, ...functionsIn("builtins/CommonJS", "requireResolve")],
-  }),
+  b.namespace(
+    moduleLoaderOfTestRuns,
+    {},
+    {
+      callsFunctions: [...moduleLoaderFunctions, ...functionsIn("builtins/CommonJS", "requireResolve")],
+    },
+  ),
   ...nativeCalls,
   callsOfInspect,
   Object.entries(loadedModulesByPath).flatMap(([path, loads]) => b.extend(path, { loads })),

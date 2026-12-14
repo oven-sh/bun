@@ -12,8 +12,8 @@ import {
   type DeclaredUseInput,
 } from "./declared-uses.ts";
 import {
-  findCFunctionEntryPoints,
   findBuiltinFunctions,
+  findCFunctionEntryPoints,
   findCxxFunctionEntryPoints,
   findStaticTableEntryPoints,
   indexOfBuiltinFunctions,

@@ -150,24 +150,27 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
   },
 };
 
-describe.concurrent.each(Object.entries(programs))("%s", (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"] }) => {
-  test.each(runs)("%s", async mode => {
-    using dir = tempDir("language", { [file]: code });
-    async function run(...args: string[]) {
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), ...args],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout: stdout.trim(), stderr, exitCode };
-    }
-    if (mode !== "run") {
-      const built = await run("build", "--target=bun", mode, file, "--outfile=built.js");
-      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
-    }
-    expect(await run("run", mode === "run" ? file : "built.js")).toEqual({ stdout: output, stderr: "", exitCode: 0 });
-  });
-});
+describe.concurrent.each(Object.entries(programs))(
+  "%s",
+  (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"] }) => {
+    test.each(runs)("%s", async mode => {
+      using dir = tempDir("language", { [file]: code });
+      async function run(...args: string[]) {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      }
+      if (mode !== "run") {
+        const built = await run("build", "--target=bun", mode, file, "--outfile=built.js");
+        expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      }
+      expect(await run("run", mode === "run" ? file : "built.js")).toEqual({ stdout: output, stderr: "", exitCode: 0 });
+    });
+  },
+);

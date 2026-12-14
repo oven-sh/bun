@@ -27,7 +27,17 @@ for (const f of functions) console.log(run(f, 6), n);
     });
     const build = (...flags: string[]) =>
       run(
-        [bunExe(), "build", "--compile", "--aot", "--aot-harden=proof-checks", ...flags, "main.mjs", "--outfile", "compiled"],
+        [
+          bunExe(),
+          "build",
+          "--compile",
+          "--aot",
+          "--aot-harden=proof-checks",
+          ...flags,
+          "main.mjs",
+          "--outfile",
+          "compiled",
+        ],
         String(dir),
         bunEnv,
       );

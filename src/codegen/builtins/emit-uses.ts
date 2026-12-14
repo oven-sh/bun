@@ -1,7 +1,7 @@
 import type {
   BuiltinEntry,
-  BuiltinFunction,
   BuiltinFeatureUse,
+  BuiltinFunction,
   BuiltinKind,
   BuiltinUses,
 } from "../../../scripts/build/trim/types.ts";
@@ -60,12 +60,10 @@ export function builtinUsesOf(model: TableModel, target: TargetPlatform): Builti
     });
   const functions = unguardedFunctionsOf(model)
     .filter(builtin => builtin.platforms.includes(target))
-    .map(
-      (builtin): BuiltinFunction => ({
-        id: builtin.id,
-        holder: (builtin.holder?.sameObjectAs ?? builtin.holder ?? builtin).id,
-        nativeSymbols: symbolsOf(builtin),
-      }),
-    );
+    .map((builtin): BuiltinFunction => ({
+      id: builtin.id,
+      holder: (builtin.holder?.sameObjectAs ?? builtin.holder ?? builtin).id,
+      nativeSymbols: symbolsOf(builtin),
+    }));
   return { entries, functions, namedByEngine: namedBuiltinsOf(model).map(({ id }) => id) };
 }

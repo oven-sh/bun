@@ -127,17 +127,15 @@ const usesThatReachResult: readonly UseSpec[] = [b.returned, heldValuesAnswered]
 const receiverParameter: DirectParameterSpec = { value: "Receiver", cppType: "JSC::JSCell*" };
 
 function createSourcedDeclarations(file: string, declarations: readonly Declaration[]): SourcedDeclaration[] {
-  return declarations.map(
-    (declaration): SourcedDeclaration => ({
-      declaration,
-      source: {
-        file,
-        line: null,
-        origin: "Host",
-        proof: declaration.declares === "Member" && declaration.signatures.length > 0 ? "ByConstruction" : "Structure",
-      },
-    }),
-  );
+  return declarations.map((declaration): SourcedDeclaration => ({
+    declaration,
+    source: {
+      file,
+      line: null,
+      origin: "Host",
+      proof: declaration.declares === "Member" && declaration.signatures.length > 0 ? "ByConstruction" : "Structure",
+    },
+  }));
 }
 
 function setMemberParts(

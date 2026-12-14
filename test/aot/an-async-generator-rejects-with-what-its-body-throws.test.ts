@@ -75,7 +75,11 @@ test("a compiled async generator rejects with what its body throws", async () =>
   using dir = tempDir("async-generator-rejects", { "main.mjs": program });
   const directory = String(dir);
   const env = { ...bunEnv, NO_COLOR: "1" };
-  const built = await run([bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", "program"], directory, env);
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", "program"],
+    directory,
+    env,
+  );
   expect(built).toMatchObject({ exitCode: 0 });
   const [plain, compiled] = await Promise.all([
     run([bunExe(), "main.mjs"], directory, env),

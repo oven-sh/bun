@@ -38,7 +38,12 @@ const pointedAt = (name: string, folder: string) => ({
 const shelf = (...sideEffects: string[]) => ({
   files: {
     "main.mjs": `import { One } from "shelf";\nconsole.log(One.first(1), globalThis.ran.join());\n`,
-    "node_modules/shelf/package.json": JSON.stringify({ name: "shelf", version: "1.0.0", main: "./index.mjs", sideEffects }),
+    "node_modules/shelf/package.json": JSON.stringify({
+      name: "shelf",
+      version: "1.0.0",
+      main: "./index.mjs",
+      sideEffects,
+    }),
     "node_modules/shelf/index.mjs": `(globalThis.ran ??= []).push("index");\nexport * as One from "./one.mjs";\nexport * as Two from "./two.mjs";\nexport * as Listed from "./in/listed.mjs";\n`,
     "node_modules/shelf/one.mjs": `const answer = value => value;\nexport const first = function () { return answer.apply(this, arguments); };\n`,
     "node_modules/shelf/two.mjs": `(globalThis.ran ??= []).push("two");\nexport const second = 2;\n`,
@@ -144,7 +149,8 @@ const projects: Record<string, { files: Record<string, string>; says: string; pl
   },
 };
 
-for (const list of spellings) projects[`a file that isn't in ${JSON.stringify(list)} hands on namespaces, of which one is used`] = shelf(...list);
+for (const list of spellings)
+  projects[`a file that isn't in ${JSON.stringify(list)} hands on namespaces, of which one is used`] = shelf(...list);
 
 test.concurrent.each(Object.keys(projects))(
   "%s",

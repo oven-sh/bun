@@ -130,6 +130,9 @@ impl<O: Copy> Search<'_, '_, O> {
     fn symbol_of_parameter(&self, function: FnId, index: usize) -> Option<SymbolId> {
         let parameter = self.hir[function].params.iter().nth(index)?;
         let symbol = self.bound.pat_symbol[self.hir[parameter].pat.idx()];
+        if symbol == SymbolId::NONE {
+            return None;
+        }
         let place = find_place_of_plain_parameter(self.hir, self.bound, symbol)?;
         (place == (function, index) && self.bound.is_stable_binding(symbol)).then_some(symbol)
     }

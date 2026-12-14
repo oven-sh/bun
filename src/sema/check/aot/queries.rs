@@ -37,7 +37,6 @@ use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::hash::Hash;
-use std::hint::cold_path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -282,14 +281,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     #[inline]
-    fn forget_what_a_question_leaves(&mut self) {
+    fn forget_what_a_question_leaves(&mut self) -> bool {
         // Nothing has been rejected if the trap isn't set. This is called several times for each question.
-        if self.c.task.work_trap.get() != WORK_TRAP_DISARMED {
-            cold_path();
-            self.c.forget_rejected();
-            self.c.task.work_trap.set(WORK_TRAP_DISARMED);
-        }
+        let is_trapped = self.c.task.work_trap.get() != WORK_TRAP_DISARMED;
+        let ends_visit = is_trapped && self.disarm_unless_discarded();
         debug_assert!(!self.c.has_rejected());
+        ends_visit
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn disarm_unless_discarded(&mut self) -> bool {
+        self.c.forget_rejected();
+        if self.c.was_discarded() {
+            self.answer_nothing_from_now_on();
+            return true;
+        }
+        self.c.task.work_trap.set(WORK_TRAP_DISARMED);
+        false
     }
 
     #[inline(never)]
@@ -326,14 +335,16 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.c.leaves_depth_limit_unreported && self.c.instantiation_limit_hits != limit_hits {
             self.unstable_answers += 1;
         }
-        self.forget_what_a_question_leaves();
+        let ends_visit = self.forget_what_a_question_leaves();
         let ran_out_of_stack = (self.c.ran_out_of_stack).replace(had_run_out_of_stack);
         self.lacks_stack |= ran_out_of_stack;
         let is_flow_analysis_disabled = !self.c.flow_analysis_disabled.is_empty();
         if is_flow_analysis_disabled || !self.flow_analysis_disabled_around.is_empty() {
             self.put_flow_analysis_disabled_back();
         }
-        if ran_out_of_stack {
+        if ends_visit {
+            Some(GaveUp::Unresolved)
+        } else if ran_out_of_stack {
             Some(GaveUp::OutOfStack)
         } else if is_flow_analysis_disabled {
             Some(GaveUp::FlowAnalysisDisabled)
@@ -455,7 +466,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn note_answer_is_known(&mut self) {
         match self.depth {
             0 => self.statistics.asked += 1,
-            _ => self.forget_what_a_question_leaves(),
+            _ => {
+                self.forget_what_a_question_leaves();
+            }
         }
     }
 

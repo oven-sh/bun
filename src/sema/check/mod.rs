@@ -4520,11 +4520,9 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// True if nothing that the rest of the visit computes is kept. It ends at the next statement, but a class with all its
-    /// members is one, and what the types of other files need has no end in sight. The types are still all there if it's
-    /// lowering that asks, unless it's the stack that they lack.
+    /// members is one, and what the types of other files need has no end in sight.
     fn rejects_every_query(&self) -> bool {
         self.task.was_discarded()
-            && (!self.answers_lowering || self.needs_stack_of_last_round.get())
     }
 
     /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic

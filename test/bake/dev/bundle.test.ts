@@ -495,16 +495,11 @@ devTest("the server reads the namespace of a client reference proxy after an upd
     await dev.fetch("/").equals("keys: marker | value: function | uid: marker");
   },
 });
-// Regression test: DirectoryWatchStore.Dep.source_file_path borrows the key
-// string from IncrementalGraph.bundled_files. When a client-component boundary
-// is demoted (its "use client" directive is removed) the server graph calls
-// disconnect_and_delete_client_file which frees that key. Previously the
-// Dep was left pointing at freed memory, and the next directory-watch event
-// that re-resolved that Dep read it (use-after-free, caught by ASAN).
+// Demoting a client component boundary deletes the file from the client graph, along with its directory watches.
 devTest("removing 'use client' from a component with a pending resolution failure", {
   // separateSSRGraph is required so the "use client" file is parsed with the
   // browser target; otherwise the resolution failure is attributed to the
-  // server graph and the client-graph key is never borrowed.
+  // server graph.
   framework: {
     ...minimalFramework,
     serverComponents: {
@@ -544,7 +539,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Re-bundle Comp.ts with a failing import while it is still a CCB.
     // With separateSSRGraph the re-parse runs under the browser target,
     // so trackResolutionFailure inserts a second Dep whose
-    // source_file_path is the client graph's key for Comp.ts.
+    // source_file is Comp.ts in the client graph.
     await dev.write(
       "components/Comp.ts",
       `
@@ -558,7 +553,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Drop the directive and the failing import so the server parse
     // succeeds. The server graph now sees scb=false with
     // was_ccb=true and calls disconnect_and_delete_client_file, which
-    // frees the key string that the Comp.ts Dep still references.
+    // removes the Comp.ts Dep.
     await dev.write(
       "components/Comp.ts",
       `
@@ -569,9 +564,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
 
     // Create the previously-missing file. The components/ directory watch
     // is still alive (Sibling's Dep), so HotReloadEvent.processFileList
-    // walks every Dep for components/ and dereferences each
-    // source_file_path. Under ASAN the stale Comp.ts client-graph Dep is
-    // a heap-use-after-free here and the dev server aborts.
+    // walks every Dep for components/.
     await dev.write("components/missing.ts", `export const value = "ok";`, { errors: null });
 
     // The server must still be alive and responding.

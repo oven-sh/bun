@@ -15,6 +15,7 @@ use bun_ast::import_record::{Flags as ImportRecordFlags, ImportRecord};
 use crate::defines::Define;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::MockHoistOrder;
+use crate::lower::import_meta_glob::ImportMetaGlobMode;
 use crate::p::P;
 use crate::parser::{
     Jest, ParseStatementOptions, RuntimeFeatures, RuntimeImports, ScanPassResult, StatementScope,
@@ -22,7 +23,7 @@ use crate::parser::{
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
-use bun_ast::runtime::TestRunRole;
+use bun_ast::runtime::{ReplaceableExportMap, TestRunRole};
 use bun_ast::{B, E, Expr, G, S, Stmt};
 
 // Named instantiations of `P<'_, TS>`.
@@ -135,6 +136,8 @@ pub struct Options<'a, 'log> {
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
     pub features: RuntimeFeatures,
+    /// `None` instead of an empty map.
+    pub replace_exports: Option<&'log ReplaceableExportMap>,
 
     pub tree_shaking: bool,
     pub bundle: bool,
@@ -154,7 +157,7 @@ pub struct Options<'a, 'log> {
 
     pub transform_only: bool,
 
-    pub expand_import_meta_glob: bool,
+    pub import_meta_glob: ImportMetaGlobMode<'log>,
 
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
@@ -191,8 +194,7 @@ impl Options<'_, '_> {
     /// Intentionally NOT carried over (lazy-export / `lazy_export_ast` does
     /// not consult them):
     /// - `macro_remap` — macro evaluation runs only on the full parse path.
-    /// - `features.replace_exports` — visit-pass-only; the lazy stub has no
-    ///   user statements to rewrite.
+    /// - `replace_exports`, `import_meta_glob` — the lazy stub has no user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
     pub fn clone_for_lazy_export(&self) -> Self {
@@ -231,7 +233,6 @@ impl Options<'_, '_> {
                 set_breakpoint_on_first_line: f.set_breakpoint_on_first_line,
                 trim_unused_imports: f.trim_unused_imports,
                 auto_polyfill_require: f.auto_polyfill_require,
-                replace_exports: Default::default(),
                 dont_bundle_twice: f.dont_bundle_twice,
                 code_coverage: f.code_coverage,
                 lists_loads: f.lists_loads,
@@ -249,6 +250,7 @@ impl Options<'_, '_> {
                 repl_mode: f.repl_mode,
                 jsx_optimization_inline: f.jsx_optimization_inline,
             },
+            replace_exports: None,
             tree_shaking: self.tree_shaking,
             bundle: self.bundle,
             code_splitting: self.code_splitting,
@@ -260,7 +262,7 @@ impl Options<'_, '_> {
             jsc_builtin_syntax: self.jsc_builtin_syntax,
             output_format: self.output_format,
             transform_only: self.transform_only,
-            expand_import_meta_glob: self.expand_import_meta_glob,
+            import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
             framework: self.framework,
@@ -328,6 +330,7 @@ impl Options<'_, '_> {
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
             features: RuntimeFeatures::default(),
+            replace_exports: None,
             tree_shaking: false,
             bundle: false,
             code_splitting: false,
@@ -339,7 +342,7 @@ impl Options<'_, '_> {
             jsc_builtin_syntax: false,
             output_format: options::Format::Esm,
             transform_only: false,
-            expand_import_meta_glob: false,
+            import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
             framework: None,

@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, tempDir } from "harness";
 
-const programs: Record<string, { code: string; output: string; file?: string; runs?: string[] }> = {
+function systemKnowsLettersOfUnicode17() {
+  try {
+    new Function("var \u088f, _\u30fb;");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const programs: Record<string, { code: string; output: string; file?: string; runs?: string[]; skip?: boolean }> = {
   "a function in a block of sloppy code": {
     code: `
       console.log(typeof inBlock, typeof inIf, typeof inSwitch);
@@ -141,6 +150,7 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
   "names with letters of Unicode 17": {
     code: "var \u088f = 1, _\u30fb = 2; console.log(\u088f, _\u30fb);",
     output: "1 2",
+    skip: isMacOS && !systemKnowsLettersOfUnicode17(),
   },
   "the name of an anonymous default export": {
     file: "entry.mjs",
@@ -152,8 +162,8 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
 
 describe.concurrent.each(Object.entries(programs))(
   "%s",
-  (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"] }) => {
-    test.each(runs)("%s", async mode => {
+  (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"], skip = false }) => {
+    test.skipIf(skip).each(runs)("%s", async mode => {
       using dir = tempDir("language", { [file]: code });
       async function run(...args: string[]) {
         await using proc = Bun.spawn({

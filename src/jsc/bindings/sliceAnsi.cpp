@@ -998,7 +998,8 @@ static std::optional<WTF::String> emitSliceStreaming(
     auto enterSpecZone = [&]() {
         if (inSpecZone) return;
         inSpecZone = true;
-        specZoneMark = result.length();
+        // length() asserts !hasOverflowed(). shrink() ignores the mark of an overflowed result.
+        specZoneMark = result.hasOverflowed() ? 0 : result.length();
         specStyles = activeStyles;
         specHyperlink = activeHyperlink;
         specHyperlinkClosePrefix = activeHyperlinkClosePrefix;

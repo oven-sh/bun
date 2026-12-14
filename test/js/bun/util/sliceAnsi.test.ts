@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux } from "harness";
+import { totalmem } from "node:os";
 
 // Constants matching the upstream slice-ansi test suite
 const ESCAPE = "\u001B";
@@ -1672,6 +1673,120 @@ describe("Bun.sliceAnsi", () => {
         exitCode: 0,
       });
     });
+  });
+
+  // sliceAnsi builds its result in a buffer that records a failure to grow, and the call then throws a RangeError.
+  // With an ellipsis and a non-negative end, the walk does not know yet if the end cuts the text. It writes the
+  // last columns as a speculative zone, which a cut replaces with the ellipsis, and reads the length of the result
+  // where the zone starts. Each row with a zone below reaches that read after the buffer has failed to grow.
+  describe("a result buffer that cannot grow", () => {
+    const MiB = 1024 * 1024;
+    const outOfMemory = "RangeError: Out of memory";
+    // A row is a call, as the child writes it, and what the child prints for it.
+    type Row = [call: string, result: string];
+    // Columns of `wide` (16-bit): "a" x M, 安 at M, "bcd" at M + 2, 安 at M + 5, M + 7 and M + 9. It is M + 11 wide.
+    // Columns of `narrow` (8-bit): "a" x M, é at M, "bcd" at M + 1, é at M + 4, M + 5 and M + 6. It is M + 7 wide.
+    const refusedRows: Row[] = [
+      // Without an ellipsis there is no zone.
+      ["wide, 0, M + 8", outOfMemory],
+      // The zone starts inside the run of "a", which is copied in one piece.
+      ['wide, 0, M - 5, "."', outOfMemory],
+      // The zone starts at the 安 at M + 7, and the end cuts the text.
+      ['wide, 0, M + 8, "."', outOfMemory],
+      // The zone starts at the last 安, and the end cuts nothing.
+      ['wide, 0, M + 11, ".."', outOfMemory],
+      // Nothing is in the range, so the call returns. It shows that the child can read the input.
+      ['wide, M + 50, M + 60, "."', "length 0"],
+      // The 8-bit input with a 16-bit ellipsis. The zone starts inside the run of "a", then at an é. Then a call
+      // that returns.
+      ['narrow, 1, M - 5, "\\u2026"', outOfMemory],
+      ['narrow, 1, M + 6, "\\u2026"', outOfMemory],
+      ['narrow, M + 50, M + 60, "\\u2026"', "length 0"],
+    ];
+    // The child prints "<call>: <result>" as soon as a call returns or throws, so a child that dies shows where.
+    const calls = (rows: Row[]) => {
+      const list = rows.map(([call]) => `[${JSON.stringify(call)}, () => Bun.sliceAnsi(${call})]`);
+      return `
+        for (const [call, slice] of [${list.join(", ")}]) {
+          try {
+            console.log(call + ": length " + slice().length);
+          } catch (e) {
+            console.log(call + ": " + e.name + ": " + e.message);
+          }
+        }`;
+    };
+    const printed = (rows: Row[]) => ({ stdout: rows.map(([call, result]) => `${call}: ${result}`), exitCode: 0 });
+    // ASAN warns on stderr for each allocation that it refuses, so stderr is in the result only when the child dies.
+    async function run(env: typeof bunEnv, code: string, launcher: string[] = []) {
+      await using proc = Bun.spawn({ cmd: [...launcher, bunExe(), "-e", code], env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim().split("\n"), exitCode, ...(exitCode !== 0 && { stderr }) };
+    }
+    const refused = (M: number, beforeTheCalls = "") => `
+      const M = ${M};
+      const a = Buffer.alloc(M, "a").toString();
+      const wide = "\\x1b[31m" + a + "安\\x1b[39mbcd安安安";
+      const narrow = "\\x1b[31m" + a + "\\xe9\\x1b[39mbcd\\xe9\\xe9\\xe9";
+      // Makes each rope one string before anything is refused.
+      Bun.stringWidth(wide);
+      Bun.stringWidth(narrow);
+      ${beforeTheCalls}
+      ${calls(refusedRows)}`;
+
+    // With Malloc=1 the buffer comes from the system allocator, so ASAN's allocation cap makes it fail to grow.
+    // The result starts as an 8-bit buffer as long as the input, which is 1.5 MiB. Its first 16-bit text asks for
+    // a 16-bit buffer of twice that length, which is 6 MiB.
+    test.concurrent.skipIf(!isASAN)("throws when ASAN refuses the allocation", async () => {
+      const env = {
+        ...bunEnv,
+        Malloc: "1",
+        // symbolize=0: symbolizing a failure report outlasts the test timeout.
+        // detect_leaks=0: Malloc=1 exposes JSC's never-freed startup allocations to LSAN.
+        ASAN_OPTIONS: [
+          bunEnv.ASAN_OPTIONS,
+          "allocator_may_return_null=1",
+          "max_allocation_size_mb=4",
+          "symbolize=0",
+          "detect_leaks=0",
+        ]
+          .filter(Boolean)
+          .join(":"),
+      };
+      expect(await run(env, refused(1.5 * MiB))).toEqual(printed(refusedRows));
+    });
+
+    // The child fills its address space with pages it never writes, as test/js/node/buffer-oom.test.ts does. The
+    // kernel then refuses the result buffer. The shadow memory of ASAN does not fit under the limit.
+    test.concurrent.skipIf(!isLinux || isASAN)("throws when the kernel refuses the allocation", async () => {
+      const SIZE = 16 * MiB;
+      const fill = `const held = [];
+        try { for (;;) held.push(new ArrayBuffer(${SIZE})); } catch {}
+        // With --hardened-malloc=on strings have addresses of their own, with room left when there is none for buffers.
+        try { for (let text; (text = new TextDecoder("latin1").decode(new Uint8Array(held[0]))).length === ${SIZE}; ) held.push(text); } catch {}`;
+      const launcher = ["sh", "-c", 'ulimit -c 0 && ulimit -v 4194304 && exec "$0" "$@"'];
+      expect(await run(bunEnv, refused(SIZE, fill), launcher)).toEqual(printed(refusedRows));
+    });
+
+    // Nothing is refused here. The slice opens the five styles again, so its result is longer than the input of
+    // 2^31 - 2 characters, and no string is longer than 2^31 - 1. The length is what is under test, so the child
+    // holds the input twice (4.3 GB), as the child of error-message-string-length-limit.test.ts does. It takes 2
+    // seconds in a release build and more on a loaded machine, so this one test carries its own ceiling. A debug
+    // build takes 35 seconds and skips it.
+    const memory = Math.min(totalmem(), process.constrainedMemory() || Infinity);
+    test.concurrent.skipIf(isDebug || memory < 10 * 1024 ** 3)(
+      "throws when the result passes the longest string",
+      async () => {
+        // A call that returns, a call with no zone, and a call whose zone starts inside the run of "a".
+        const rows: Row[] = [
+          ['input, 2 ** 31, 2 ** 31 + 10, "."', "length 0"],
+          ["input, 0, 2 ** 31 - 18", outOfMemory],
+          ['input, 0, 2 ** 31 - 18, "."', outOfMemory],
+        ];
+        const code = `const input = "\\x1b[1;3;4;31;42m" + "a".repeat(2 ** 31 - 16);${calls(rows)}`;
+        expect(await run(bunEnv, code)).toEqual(printed(rows));
+      },
+      30_000,
+    );
   });
 
   // The slice reopens the active styles and the hyperlink, closes them at the end and adds the ellipsis,

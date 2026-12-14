@@ -766,13 +766,21 @@ impl Arena {
         if due == 0 {
             return;
         }
-        let taken = due & !group.used.fetch_or(due, SeqCst);
+        let is_too_many = |stretches| stretches > STRETCHES.get().max(os::max_stretches());
+        let taken;
         {
             let _guard = MAP_LOCK.lock();
+            // Nothing is taken in vain: putting it back may schedule the next purge, which would come here again.
+            let counts =
+                bits::runs(due).map(|it| self.count_stretches(index * 64 + it.start, it.len()));
+            if counts.min().is_some_and(is_too_many) {
+                return LEFT_MAPPED.set(true);
+            }
+            taken = due & !group.used.fetch_or(due, SeqCst);
             for run in bits::runs(bits::whole_groups(taken & idle(), GRANULE)) {
                 let (first, size) = (index * 64 + run.start, run.len() * SLICE);
                 let stretches = self.count_stretches(first, run.len());
-                if stretches > STRETCHES.get().max(os::max_stretches()) {
+                if is_too_many(stretches) {
                     LEFT_MAPPED.set(true);
                     continue;
                 }

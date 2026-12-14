@@ -739,45 +739,75 @@ fn holes_do_not_use_up_the_mappings_that_the_system_allows() {
     );
 }
 
+/// Frees every other block until the allocator may make no more holes. Returns the blocks between the holes, and 1000
+/// that follow them.
+fn make_all_the_holes_allowed() -> (&'static Heap, Vec<*mut c_void>, Vec<*mut c_void>) {
+    // An allocator that cannot read `vm.max_map_count` takes 65,530, whatever this machine has.
+    let files = limit_open_files(0);
+    let heap = mi_heap_new_in_domain(OF_HOLES).unwrap();
+    let allocate = |_| {
+        let block = mi_heap_malloc(heap, 600 * KIB);
+        assert!(!block.is_null());
+        // SAFETY: the block is live.
+        unsafe { block.write_bytes(1, 1) };
+        block
+    };
+    let mut blocks: Vec<_> = (0..50_000).map(allocate).collect();
+    limit_open_files(files);
+    blocks.sort_unstable();
+    let last = blocks.split_off(49_000);
+    blocks.iter().copied().step_by(2).for_each(free);
+    mi_heap_collect(heap, true);
+    let stretches = mappings_in(OF_HOLES).len();
+    assert!(stretches.abs_diff(65_530 / 4) < 100, "{stretches}");
+    (heap, blocks.into_iter().skip(1).step_by(2).collect(), last)
+}
+
 #[test]
 fn with_all_the_holes_allowed_what_needs_no_other_is_unmapped() {
     alone(
         "with_all_the_holes_allowed_what_needs_no_other_is_unmapped",
         || {
-            // An allocator that cannot read `vm.max_map_count` takes 65,530, whatever this machine has.
-            let files = limit_open_files(0);
-            let heap = mi_heap_new_in_domain(OF_HOLES).unwrap();
-            let allocate = |_| {
-                let block = mi_heap_malloc(heap, 600 * KIB);
-                assert!(!block.is_null());
-                // SAFETY: the block is live.
-                unsafe { block.write_bytes(1, 1) };
-                block
-            };
-            let mut blocks: Vec<_> = (0..50_000).map(allocate).collect();
-            limit_open_files(files);
-            blocks.sort_unstable();
-            let (scattered, last) = blocks.split_at(49_000);
-            let mapped_without = |blocks: &[*mut c_void], step| {
-                blocks.iter().copied().step_by(step).for_each(free);
+            let (heap, scattered, last) = make_all_the_holes_allowed();
+            let with_holes = bytes_in(OF_HOLES) / MIB;
+            let mapped_without = |blocks: Vec<_>| {
+                blocks.into_iter().for_each(free);
                 mi_heap_collect(heap, true);
                 bytes_in(OF_HOLES) / MIB
             };
-            let with_holes = mapped_without(scattered, 2);
-            let stretches = mappings_in(OF_HOLES).len();
-            assert!(stretches.abs_diff(65_530 / 4) < 100, "{stretches}");
             // Mapping has no cap: the first block of another domain makes one stretch too many.
             assert!(mappings_in(ORDINARY[0]).is_empty());
             assert!(!mi_heap_malloc(mi_heap_new_in_domain(ORDINARY[0]).unwrap(), 8).is_null());
             // These have a live block below them, so their stretch can only shrink from its end.
-            let without_last = mapped_without(last, 1);
-            let without_any = mapped_without(&scattered[1..], 2);
+            let without_last = mapped_without(last);
+            let without_any = mapped_without(scattered);
             assert!(
                 without_last + 550 < with_holes && without_any < 16,
                 "{with_holes}, {without_last}, {without_any} MiB"
             );
         },
     );
+}
+
+#[test]
+fn with_all_the_holes_allowed_purging_comes_to_rest() {
+    alone("with_all_the_holes_allowed_purging_comes_to_rest", || {
+        // This leaves free slices that no purge takes.
+        Opt::MinimalPurgeSize.set(256);
+        make_all_the_holes_allowed();
+        let purges = || {
+            // Purges if one is due and there is no scavenger.
+            mi_collect(false);
+            let table = mi_stats().to_string();
+            let (_, rest) = table.split_once("arena_purges").unwrap();
+            rest.split_ascii_whitespace().next().unwrap().to_owned()
+        };
+        assert!((0..20).any(|_| {
+            let before = purges();
+            thread::sleep(core::time::Duration::from_millis(200));
+            purges() == before
+        }));
+    });
 }
 
 #[test]

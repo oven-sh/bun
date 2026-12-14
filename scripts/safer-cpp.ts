@@ -41,6 +41,8 @@ const stop = new AbortController();
 async function clang(unit: Unit, args: string[]) {
   const end = unit.arguments.findIndex(a => a === "-include-pch" || a === "-c");
   const compile = unit.arguments.slice(0, end).map(a => a.replaceAll('\\"', '"'));
+  // libstdc++ 15 and later assert at -O0. To the checkers, std::atomic::load() is then a call that can free anything.
+  compile.push("-D_GLIBCXX_NO_ASSERTIONS");
   const proc = Bun.spawn({
     cmd: [...compile, "-fdiagnostics-color=never", "-fno-caret-diagnostics", ...args],
     cwd: unit.directory,

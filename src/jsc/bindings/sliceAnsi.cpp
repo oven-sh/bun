@@ -840,6 +840,18 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
         prevCp = cp;
         hasPrev = true;
         p += charLen;
+
+        // A run of printable ASCII after a printable ASCII character. No character of the run joins the one before
+        // it, so each but the last is a cluster of one column. The last stays: a combining mark can follow it.
+        if (isASCIIPrintable(cp) && dataEnd - p > 1 && isASCIIPrintable(p[0]) && isASCIIPrintable(p[1])) {
+            using SIMDLane = std::conditional_t<sizeof(Char) == 1, uint8_t, uint16_t>;
+            const size_t run = ANSI::firstNonAsciiPrintable(std::span { reinterpret_cast<const SIMDLane*>(p), static_cast<size_t>(dataEnd - p) });
+            totalW += gs.width() + (run - 2);
+            p += run - 1;
+            prevCp = static_cast<uint32_t>(p[-1]);
+            gs.reset(prevCp, ambiguousIsWide);
+            breakState = 0;
+        }
     }
     if (hasPrev) totalW += gs.width();
     return totalW;

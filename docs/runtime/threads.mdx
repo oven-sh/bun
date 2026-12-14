@@ -187,6 +187,8 @@ Reading an inherited property takes several steps: look in the object, get its p
 
 `array.at()` with a negative index is two reads, like `array[array.length - 1]`. If another thread shortens the array in between, it can return `undefined`.
 
+`Buffer.from(array)`, `typedArray.set(array)`, `fn.apply(null, array)` and most copies of an `Array` subclass aren't snapshots: if another thread changes the array meanwhile, they can mix old and new elements or end in padding, so hold a `Lock`.
+
 A plain flag doesn't publish other writes. After `result = 42; state.done = true`, another thread can see `state.done` and still read the old `result`. Such code often works on x64 and then fails on ARM64. Set the flag with `Atomics.store()` and read it with `Atomics.load()`, or use a `Lock` or `join()`.
 
 Most npm packages assume one thread. Hold a `Lock` while you use one that keeps state.

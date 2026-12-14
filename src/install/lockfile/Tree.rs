@@ -1848,12 +1848,10 @@ impl Tree {
                 let resolution: &Resolution =
                     &builder.lockfile().packages.items_resolution()[res_id as usize];
                 range.try_npm().is_some_and(|range| {
-                    resolution.tag == crate::resolution::Tag::Npm
-                        && (range.version).satisfies(
-                            resolution.npm().version,
-                            builder.buf(),
-                            builder.buf(),
-                        )
+                    let crate::resolution::Kind::Npm(npm) = resolution.kind() else {
+                        return false;
+                    };
+                    (range.version).satisfies(npm.version, builder.buf(), builder.buf())
                 })
             };
             // Every platform installs such a dependency, unless an option like `--omit` skips it.

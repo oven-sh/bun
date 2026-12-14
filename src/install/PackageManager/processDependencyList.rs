@@ -14,7 +14,9 @@ use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::{ArrivedPackage, PackageManager, RemoteTurn, enqueue, run_tasks};
 use crate::package_manager_task as Task;
 use crate::repository_real::{RepositoryExt as _, locked_scp_like};
-use crate::resolution::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::resolution::{
+    Kind as ResolutionKind, ResolutionType, Tag as ResolutionTag, TaggedValue,
+};
 use crate::{
     Dependency, DependencyID, ExtractData, ExtractDataJson, Features, INVALID_PACKAGE_ID,
     PackageID, Resolution, TaskCallbackContext, dependency,
@@ -72,22 +74,18 @@ impl<'a> ResolverContext for GitResolver<'a> {
         builder: &mut StringBuilder<'_>,
         _json: &Expr,
     ) -> Result<ResolutionType<u64>, crate::Error> {
-        // `git` and `github` share the `Repository` payload in the value union,
-        // so writing through `.github` is correct for both tags.
-        // SAFETY: caller guarantees `tag` is `.git` or `.github` (see
-        // `process_extracted_tarball_package`); both store a `Repository`.
-        let mut repo = *self.resolution.repository();
+        let (mut repo, tagged): (_, fn(_) -> _) = match self.resolution.kind() {
+            ResolutionKind::Git(&repo) => (repo, TaggedValue::Git),
+            ResolutionKind::Github(&repo) => (repo, TaggedValue::Github),
+            // Only constructed inside the `.git | .github` arm of
+            // `process_extracted_tarball_package`; any other tag is a bug.
+            _ => unreachable!(),
+        };
         repo.resolved = builder.append::<SemverString>(self.resolved);
         if let Some(locked) = &self.locked_repo {
             repo.repo = builder.append::<SemverString>(locked);
         }
-        Ok(ResolutionType::init(match self.resolution.tag {
-            ResolutionTag::Git => TaggedValue::Git(repo),
-            ResolutionTag::Github => TaggedValue::Github(repo),
-            // Only constructed inside the `.git | .github` arm of
-            // `process_extracted_tarball_package`; any other tag is a bug.
-            _ => unreachable!(),
-        }))
+        Ok(ResolutionType::init(tagged(repo)))
     }
 
     fn fallback_name(&self) -> Option<Vec<u8>> {
@@ -392,14 +390,13 @@ impl PackageManager {
         data: &ExtractData,
         log_level: LogLevel,
     ) -> Option<Package> {
-        match resolution.tag {
-            ResolutionTag::Git | ResolutionTag::Github => {
+        match resolution.kind() {
+            ResolutionKind::Git(repository) | ResolutionKind::Github(repository) => {
                 let package = 'package: {
-                    let fallback_name: Vec<u8> = resolution
-                        .repository()
+                    let fallback_name: Vec<u8> = repository
                         .fallback_package_name(self.lockfile.buffers.string_bytes.as_slice())
                         .to_vec();
-                    let repo = self.lockfile.str(&resolution.repository().repo);
+                    let repo = self.lockfile.str(&repository.repo);
                     let mut resolver = GitResolver {
                         resolved: &data.resolved,
                         resolution,
@@ -448,7 +445,7 @@ impl PackageManager {
 
                 Some(self.append_extracted_package(package, data, package_id))
             }
-            ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+            ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                 let json = data.json.as_ref().unwrap();
                 let mut package = Package::default();
 

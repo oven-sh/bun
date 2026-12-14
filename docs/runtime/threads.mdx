@@ -364,6 +364,8 @@ Waiting for a module's synchronous code blocks the thread, even in `import()`. I
 
 The CommonJS files that an ES module imports, directly or not, can run in a different order on a thread than on the main thread. A file that needs another to run first should `require()` it.
 
+A thread's import of a CommonJS file can freeze its named exports for every later importer. If other code adds an export after the file has ended, a named import of it can then throw a `SyntaxError`, as it does in Node.js, and a changed export can keep its old value. In a compiled program, this can happen even if the change came before the thread's import. To see such changes, use `require()` or read the property from the default import.
+
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
 An `import()` settles on the thread that called it, so it can't settle while that thread is blocked. If the main thread calls `join()` or `Atomics.wait()` for a thread that needs one of its pending imports, neither can continue, and the program can hang without an error. `await` the import before you block, or use `asyncJoin()`.
@@ -424,6 +426,7 @@ A CommonJS file that calls `require()` on an ES module that imports it forms a c
 
 - If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread in the test runs described below.
 - If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. A load can also throw `require() async module` or a `ReferenceError`.
+- If a thread imports a CommonJS file in the cycle while the main thread is loading it, two `import()` calls for that file can give different namespace objects. To avoid this, remove the cycle, or let the main thread finish loading it before you start the threads.
 - A compiled CommonJS file has one set of exports for all of its importers. One that imported it inside the cycle can see them change when the file ends. If the file throws, loading such an importer later can fail with that error, or run the file again.
 
 Under `bun test --aot`, threads share the loading of these cycles if any file of the run, including a dependency:

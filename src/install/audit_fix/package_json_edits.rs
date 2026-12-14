@@ -181,7 +181,7 @@ fn apply_to_target(
             match &edit.site {
                 EditSite::Dependencies => {
                     for group in bun_install_types::DependencyGroup::FOUR {
-                        if let Some(mut query) = root.as_property(group.prop) {
+                        if let Some(mut query) = root.as_property(group.prop()) {
                             rewrite_property(arena, &mut query.expr, edit);
                         }
                     }

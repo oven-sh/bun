@@ -1349,6 +1349,7 @@ function onSNIResolution(state: SNIState, err: unknown, context?: unknown) {
   state.settled = true;
   consumeSNIResult(state, err, context);
   if (!state.suspended) return; // synchronous resolution - serverName's return carries it
+  if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
   if (state.failed !== undefined) {
     stashSNIError(state);
     state.socketHandle?.resumeSNI(undefined, true);
@@ -1499,6 +1500,7 @@ const SocketHandlers = {
       state.suspended = true;
       return true;
     }
+    if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
     const failed = state.failed;
     if (failed !== undefined) {
       // Stash the error so the handshake-failure handler emits
@@ -2537,6 +2539,8 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
     initSocketHandle(this);
   }
 
+  if (USES_THREADS && tls && require("internal/threads").failsForSecureContext(this, tls.secureContext)) return this;
+
   if (!pipe) {
     lookupAndConnect(this, options);
   } else {
@@ -2773,6 +2777,7 @@ Socket.prototype[
     isNamedPipeSocket(socket) ||
     hasUnflushedWrites(connection)
   ) {
+    if (USES_THREADS && require("internal/threads").failsForSecureContext(this, tls.secureContext)) return;
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.
     attachTLSEngine(this, connection, options);
@@ -4178,6 +4183,7 @@ Server.prototype[kRealListen] = function (
   contexts: Map<string, $Node.SecureContext> | null,
   fd: number | undefined,
 ) {
+  if (USES_THREADS) require("internal/threads").checkContextsOfServerNames(contexts);
   // NOTE: accepted sockets are always allowHalfOpen:true at the native layer
   // (hardcoded below); the stream layer implements allowHalfOpen=false
   // semantics itself, so the server option is consumed in JS only.

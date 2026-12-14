@@ -62,6 +62,15 @@ impl Event {
         js::set_type(this, heap, kind);
     }
 
+    fn check_owner<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> Result<'a, ()> {
+        if this.to_js().belongs_to_another_thread() {
+            let class = bstr::BStr::new(this.to_js().get_class_info_name().unwrap_or(b"Event"));
+            let message = format!("This {class} belongs to another thread");
+            return Err(heap.concurrent_access_error(&message));
+        }
+        Ok(())
+    }
+
     fn flags(&self) -> Flags {
         Flags::from_bits_retain(self.flags.load(Ordering::Relaxed))
     }
@@ -139,14 +148,25 @@ impl Event {
         }
     }
 
-    pub(crate) fn get_cancel_bubble(&self) -> bool {
-        self.has(STOPPED)
+    pub(crate) fn get_cancel_bubble<'a>(
+        &self,
+        _: JsWrapper<'a, Self>,
+        _: &JsHeap<'a>,
+    ) -> Result<'a, bool> {
+        Ok(self.has(STOPPED))
     }
 
-    pub(crate) fn set_cancel_bubble(&self, cancel: bool) {
+    pub(crate) fn set_cancel_bubble<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        cancel: bool,
+    ) -> Result<'a, ()> {
+        Self::check_owner(this, heap)?;
         if cancel {
             self.stop_propagation();
         }
+        Ok(())
     }
 
     pub(crate) fn get_bubbles(&self) -> bool {
@@ -169,14 +189,25 @@ impl Event {
         0.0
     }
 
-    pub(crate) fn get_return_value(&self) -> bool {
-        !self.has(Flags::CANCELED)
+    pub(crate) fn get_return_value<'a>(
+        &self,
+        _: JsWrapper<'a, Self>,
+        _: &JsHeap<'a>,
+    ) -> Result<'a, bool> {
+        Ok(!self.has(Flags::CANCELED))
     }
 
-    pub(crate) fn set_return_value(&self, value: bool) {
+    pub(crate) fn set_return_value<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        value: bool,
+    ) -> Result<'a, ()> {
+        Self::check_owner(this, heap)?;
         if !value {
             self.prevent_default();
         }
+        Ok(())
     }
 
     pub(crate) fn composed_path<'a>(

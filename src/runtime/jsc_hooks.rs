@@ -1599,7 +1599,7 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    let value = crate::webcore::body::for_printing(global, value);
+    let value = crate::webcore::body::copy_if_shared(global, value);
     if let Some(response) = value.as_class_ref::<Response>() {
         let mut w = AsFmt::new(writer_);
         let result = response.write_format::<_, _, C>(formatter, &mut w);

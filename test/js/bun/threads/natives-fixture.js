@@ -88,6 +88,67 @@ const cases = {
     });
   },
 
+  async "a Request or Response of another thread does not pass for something else"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response("denied", { status: 403 });
+    assert(response.body);
+    const shared = new Request("http://a/");
+    await onThread(async () => {
+      const options = { port: 0, fetch: () => new Response() };
+      using server = Bun.serve(options);
+      for (const route of [{ GET: response, POST: options.fetch }, response]) {
+        assert.throws(() => Bun.serve({ ...options, routes: { "/": route } }).stop(), refusal("Response"));
+        assert.throws(() => server.reload({ ...options, routes: { "/": route } }), refusal("Response"));
+      }
+      assert.throws(() => Bun.spawn([process.execPath], { stdin: request }), refusal("Request"));
+      assert.throws(() => Bun.spawn([process.execPath], { stdin: response }), refusal("Response"));
+      assert.throws(() => new HTMLRewriter().transform(response), refusal("Response"));
+      assert.throws(() => new HTMLRewriter().transform(shared), { message: "Expected Response or Body" });
+    });
+    same(shared.bodyUsed, false);
+  },
+
+  async "threads serve one table of routes"() {
+    await Bun.write("denied.html", "file");
+    const denied = body => new Response(body, { status: 403, headers: { a: "b" } });
+    const routes = {
+      "/text": { GET: denied("tëxt"), POST: () => new Response() },
+      "/bytes": { GET: denied(Buffer.from("bytes")) },
+      "/file": { GET: denied(Bun.file("denied.html")) },
+      "/empty": { GET: denied(null) },
+      "/json": { GET: Response.json(1, { status: 403 }) },
+    };
+    const plain = Object.fromEntries(Object.entries(routes).map(([path, { GET }]) => [path, GET]));
+    async function serve(routes) {
+      using server = Bun.serve({ port: 0, routes, fetch: () => new Response("fallback") });
+      const ask = async path => {
+        const it = await fetch(new URL(path, server.url));
+        return [it.status, it.headers.get("a"), it.headers.get("content-type"), await it.text()];
+      };
+      same(await Promise.all(Object.keys(routes).map(ask)), [
+        [403, "b", "text/plain;charset=utf-8", "tëxt"],
+        [403, "b", null, "bytes"],
+        [403, "b", "text/html;charset=utf-8", "file"],
+        [403, "b", null, ""],
+        [403, null, "application/json;charset=utf-8", "1"],
+      ]);
+    }
+    for (const table of [routes, plain]) {
+      await together(() => serve(table));
+      await serve(table);
+    }
+    same(await onThread(() => plain["/text"].text()), "tëxt");
+    await assert.rejects(serve(plain), { message: "Response body has already been used" });
+
+    // A copy of the text for each route would be 400 MB.
+    const large = new Response(Buffer.alloc(2 << 20, "a").toString());
+    const many = Object.fromEntries(Array.from({ length: 200 }, (_, id) => ["/" + id, large]));
+    const before = process.memoryUsage.rss();
+    using _ = Bun.serve({ port: 0, routes: many });
+    assert(process.memoryUsage.rss() - before < Number(process.env.MAX_GROWTH_MB ?? 100) << 20);
+    same(large.headers.get("content-type"), "text/plain;charset=utf-8");
+  },
+
   async "any thread can print any instance"() {
     using server = Bun.serve({ port: 0, fetch: () => new Response("a") });
     const channel = new BroadcastChannel("a");
@@ -311,6 +372,56 @@ const cases = {
     same(await onThread(() => read(response)), [200, "OK", url, "b", [1]]);
     same(response.bodyUsed, true);
     same(await read(await onThread(() => fetch(url))), [200, "OK", url, "b", [1]]);
+  },
+
+  async "any thread can read an Event"() {
+    const event = new MessageEvent("a", { cancelable: true });
+    const read = () => [event.cancelBubble, event.returnValue, event.ports, Object.isFrozen(event.ports)];
+    const lists = await together(() => {
+      assert.throws(() => (event.cancelBubble = true), refusal("MessageEvent"));
+      assert.throws(() => (event.returnValue = false), refusal("MessageEvent"));
+      same(read(), [false, true, [], true]);
+      return event.ports;
+    });
+    same(new Set([...lists, event.ports]).size, 1);
+    event.cancelBubble = true;
+    event.returnValue = false;
+    same(await onThread(read), [true, false, [], true]);
+
+    const { port1 } = new MessageChannel();
+    using _ = { [Symbol.dispose]: () => port1.close() };
+    const init = ports => event.initMessageEvent("a", false, false, null, "", "", null, ports);
+    for (const other of [[port1], []]) {
+      init([port1]);
+      const state = { readers: THREADS };
+      const readers = together(() => {
+        try {
+          for (let step = 0; step < STEPS * 100; step++) assert(event.ports.length >= other.length);
+        } finally {
+          Atomics.sub(state, "readers", 1);
+        }
+      });
+      while (Atomics.load(state, "readers") > 0) {
+        init(other);
+        init([port1]);
+        assert.strictEqual(event.ports[0], port1);
+      }
+      await readers;
+    }
+  },
+
+  async "any thread can read the referrer of a Request"() {
+    const headers = { referrer: "http://b/" };
+    for (const join of ["join", "asyncJoin"]) {
+      using server = Bun.serve({ port: 0, fetch: it => new Thread(() => new Response(it.referrer))[join]() });
+      same(await (await fetch(server.url, { headers })).text(), "http://b/");
+    }
+
+    const requests = Array.from({ length: STEPS }, () => new Request("http://a/", { headers }));
+    await repeatedly((thread, step) => {
+      if (step % THREADS === thread) same(requests[step].body, null);
+      same(requests[step].referrer, "http://b/");
+    });
   },
 
   async "a signal is aborted once, for all threads"() {

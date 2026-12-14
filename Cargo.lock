@@ -468,7 +468,6 @@ dependencies = [
  "bun_simdutf_sys",
  "bun_sort",
  "bun_windows_sys",
- "bun_wyhash",
  "const_format",
  "itoa",
  "libc",

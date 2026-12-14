@@ -24,6 +24,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -33,6 +34,12 @@ import { isHardened, locksEnvironment } from "../aot/hardened";
 
 // harness.ts takes the variable out of bunEnv where the environment is locked. An executable that is not compiled ahead of time reads it there too.
 const envWithInternals = { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" };
+
+// Linux 6.18 refuses to write to the executable of a process with threads for some milliseconds after its end.
+function replaceExecutable(path: string, bytes: Buffer) {
+  rmSync(path);
+  writeFileSync(path, bytes, { mode: 0o755 });
+}
 
 describe("Bun.build compile", () => {
   test("compile with current platform target string", async () => {
@@ -961,7 +968,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             edited++;
           }
           expect(edited).toBe(1);
-          writeFileSync(outfile, file);
+          replaceExecutable(outfile, file);
 
           const unused = await record("unused.order");
           // app.js ran from its bytecode; lazy.js is neither evaluated nor not, and none of its functions is listed.
@@ -1741,26 +1748,33 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
           built = String(selfKillDir);
         }, 120_000);
 
+        // The file is written under a temporary name, the time XOR the pid, which two runs that end together can share.
+        function inFolderOfItsOwn(name: string) {
+          mkdirSync(join(built, name));
+          return join(built, name, "app.order");
+        }
+
         // A signal that does not end the process does not end the recording either: the file is written at the real exit.
         test.concurrent(
           "SIGWINCH: the recording goes on",
           async () => {
             const dir = built;
             const record = async (argv: string[], name: string) => {
+              const out = inFolderOfItsOwn(name);
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), ...argv],
-                env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(dir, name) },
+                env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: out },
                 stdout: "pipe",
                 stderr: "pipe",
               });
               const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-              const lines = (await Bun.file(join(dir, name)).text()).split("\n");
+              const lines = (await Bun.file(out).text()).split("\n");
               return { stdout, exitCode, decoded: lines.filter(line => line.startsWith("F ")).length };
             };
-            const winch = await record(["SIGWINCH"], "SIGWINCH.order");
+            const winch = await record(["SIGWINCH"], "SIGWINCH");
             expect({ stdout: winch.stdout, exitCode: winch.exitCode }).toEqual({ stdout: "ran\nafter\n", exitCode: 0 });
             // One more function than a run that ends at the signal: the one that ran after it.
-            const term = await record(["SIGTERM"], "SIGTERM-compared.order");
+            const term = await record(["SIGTERM"], "SIGTERM-compared");
             expect(winch.decoded).toBeGreaterThan(term.decoded);
           },
           60_000,
@@ -1773,7 +1787,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             "sent %s: the recording is there",
             async how => {
               const dir = built;
-              const out = join(dir, `${signal}-${how.replaceAll(" ", "-")}.order`);
+              const out = inFolderOfItsOwn(`${signal}-${how.replaceAll(" ", "-")}`);
               const onTerminal = how.endsWith("on a terminal");
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), signal, how],
@@ -1931,7 +1945,7 @@ server.close();`;
           const { recordAt, regionEnds } = linkedLayout(outfile);
           const file = readFileSync(outfile);
           file.writeUInt32LE(regionEnds[1] + 1, recordAt + 8);
-          writeFileSync(outfile, file);
+          replaceExecutable(outfile, file);
           const edited = await runInternals(outfile);
           expect({ joined: edited.joined, fromBytecode: edited.fromBytecode }).toEqual({
             joined: unordered.joined,

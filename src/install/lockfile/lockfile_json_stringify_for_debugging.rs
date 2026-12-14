@@ -3,7 +3,7 @@ use bun_core::fmt as bun_fmt;
 use bun_semver::ExternalString;
 use bun_semver::string::JsonFormatterOptions;
 
-use crate::bin::Tag as BinTag;
+use crate::bin::Kind as BinKind;
 use crate::dependency::{Behavior, URI, Value};
 use crate::integrity::Tag as IntegrityTag;
 use crate::{Dependency, DependencyID, Npm, Origin, PackageID, invalid_package_id};
@@ -361,20 +361,19 @@ where
             w.write(origin_name(pkg.meta.origin).as_bytes())?;
 
             w.object_field(b"bin")?;
-            match pkg.bin.tag {
-                BinTag::None => w.write_null()?,
-                BinTag::File => {
+            match pkg.bin.kind() {
+                BinKind::None => w.write_null()?,
+                BinKind::File(file) => {
                     w.begin_object()?;
 
                     w.object_field(b"file")?;
-                    w.write(pkg.bin.file().slice(sb))?;
+                    w.write(file.slice(sb))?;
 
                     let _ = w.end_object();
                 }
-                BinTag::NamedFile => {
+                BinKind::NamedFile(named_file) => {
                     w.begin_object()?;
 
-                    let named_file = *pkg.bin.named_file();
                     w.object_field(b"name")?;
                     w.write(named_file[0].slice(sb))?;
 
@@ -383,15 +382,14 @@ where
 
                     let _ = w.end_object();
                 }
-                BinTag::Dir => {
+                BinKind::Dir(dir) => {
                     w.object_field(b"dir")?;
-                    w.write(pkg.bin.dir().slice(sb))?;
+                    w.write(dir.slice(sb))?;
                 }
-                BinTag::Map => {
+                BinKind::Map(map) => {
                     w.begin_object()?;
 
-                    let data: &[ExternalString] =
-                        pkg.bin.map().get(this.buffers.extern_strings.as_slice());
+                    let data: &[ExternalString] = map.get(this.buffers.extern_strings.as_slice());
                     let mut bin_i: usize = 0;
                     while bin_i < data.len() {
                         w.object_field(data[bin_i].slice(sb))?;

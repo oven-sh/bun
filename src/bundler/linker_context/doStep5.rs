@@ -28,7 +28,7 @@ impl LinkerContext<'_, '_> {
     ///
     /// # Safety
     ///
-    /// Until this returns, nothing else touches the rows that it takes from `split_raw()`.
+    /// Until this returns, nothing else touches the rows that it takes from `items_raw()`.
     pub(crate) unsafe fn do_step5(&self, source_index_: Index, _: usize) {
         let source_index = source_index_.get();
         let _trace = perf::trace("Bundler.CreateNamespaceExports");
@@ -45,19 +45,18 @@ impl LinkerContext<'_, '_> {
         // we must use this arena here
         let arena: &Bump = worker.arena();
 
-        let (ast, meta) = (c.graph.ast.split_raw(), c.graph.meta.split_raw());
+        let (ast, meta) = (&c.graph.ast, &c.graph.meta);
         // SAFETY: `id < meta.len() == ast.len()`, and these rows are this call's alone. These five
         // columns are never borrowed whole, and step 5 writes no other.
         let (sorted_aliases, meta_flags, ast_flags, parts, named_imports) = unsafe {
             (
                 &mut *meta
-                    .sorted_and_filtered_export_aliases
-                    .cast::<js_meta::SortedAndFilteredExportAliases>()
+                    .items_raw::<"sorted_and_filtered_export_aliases", js_meta::SortedAndFilteredExportAliases>()
                     .add(id as usize),
-                &mut *meta.flags.cast::<js_meta::Flags>().add(id as usize),
-                &mut *ast.flags.cast::<AstFlags>().add(id as usize),
-                &mut *ast.parts.cast::<bun_ast::PartList>().add(id as usize),
-                &mut *ast.named_imports.cast::<NamedImports>().add(id as usize),
+                &mut *meta.items_raw::<"flags", js_meta::Flags>().add(id as usize),
+                &mut *ast.items_raw::<"flags", AstFlags>().add(id as usize),
+                &mut *ast.items_raw::<"parts", bun_ast::PartList>().add(id as usize),
+                &mut *ast.items_raw::<"named_imports", NamedImports>().add(id as usize),
             )
         };
 

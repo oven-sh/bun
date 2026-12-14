@@ -3,7 +3,7 @@ use bstr::BStr;
 use crate::bun_fs::FileSystem;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile_real::package::workspace_map::{MissingWorkspace, WorkspaceMap};
-use crate::{Error, ResolutionTag};
+use crate::{Error, ResolutionKind};
 use bun_collections::{StringArrayHashMap, index_sort};
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, strings};
@@ -21,7 +21,9 @@ use super::update_package_json_and_install::{
     package_json_entry_or_crash, remove_dependencies_from_package_json,
     remove_leftover_node_modules, save_entry,
 };
-use super::workspace_package_json_cache::{GetJSONOptions, GetResult, MapEntry};
+use super::workspace_package_json_cache::{
+    GetJSONOptions, GetResult, MapEntry, WorkspacePackageJSONCache,
+};
 use super::workspace_selection::{self, Candidate, LinkTargets, RootSelection, WorkspaceGraph};
 use super::{
     Command, PackageManager, PackageUpdateInfo, Subcommand, UpdateRequest, UpdateTargetWorkspace,
@@ -50,15 +52,15 @@ impl WorkspaceTarget {
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
         let res = lockfile.packages.items_resolution()[pkg_id as usize];
-        match res.tag {
-            ResolutionTag::Root => Some(WorkspaceTarget::root()),
-            ResolutionTag::Workspace => {
+        match res.kind() {
+            ResolutionKind::Root => Some(WorkspaceTarget::root()),
+            ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
                 Some(WorkspaceTarget {
                     name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
                     name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
                     package_json_path: crate::lockfile::join_top_level_dir(&[
-                        res.workspace().slice(buf),
+                        workspace.slice(buf),
                         b"package.json",
                     ])?
                     .as_bytes()
@@ -211,7 +213,15 @@ pub(crate) fn fetch_entry<'a>(
     target: &WorkspaceTarget,
 ) -> &'a mut MapEntry {
     let log = manager.log;
-    match manager.workspace_package_json_cache.get_with_path(
+    fetch_entry_in(&mut manager.workspace_package_json_cache, log, target)
+}
+
+pub(super) fn fetch_entry_in<'a>(
+    json_cache: &'a mut WorkspacePackageJSONCache,
+    log: &bun_ast::Log,
+    target: &WorkspaceTarget,
+) -> &'a mut MapEntry {
+    match json_cache.get_with_path(
         log,
         &target.package_json_path,
         GetJSONOptions {
@@ -294,8 +304,11 @@ fn restore_order(updates: &mut [UpdateRequest], before: &[PackageNameHash]) {
 }
 
 /// The `(prefix, path)` of a positional naming a local path, which is relative to the invoking cwd.
-pub(crate) fn local_relative_path(request: &UpdateRequest) -> Option<(&'static [u8], &[u8])> {
-    let buf = request.version_buf();
+pub(crate) fn local_relative_path<'a>(
+    request: &'a UpdateRequest,
+    lockfile: &'a Lockfile,
+) -> Option<(&'static [u8], &'a [u8])> {
+    let buf = request.version_buf(lockfile);
     let literal = request.version.literal.slice(buf);
     let file_prefix: &'static [u8] = if literal.starts_with(b"file:") {
         b"file:"
@@ -321,26 +334,25 @@ pub(crate) fn local_relative_path(request: &UpdateRequest) -> Option<(&'static [
 }
 
 #[cold]
-fn local_path_too_long(request: &UpdateRequest) -> ! {
+fn local_path_too_long(literal: &[u8]) -> ! {
     Output::err_generic(
         "Dependency \"{}\" has an unsafe folder path",
-        (BStr::new(
-            request.version.literal.slice(request.version_buf()),
-        ),),
+        (BStr::new(literal),),
     );
     Global::crash();
 }
 
-fn resolve_from_cwd(cwd: &[u8], request: &UpdateRequest, path: &[u8]) -> Path {
+fn resolve_from_cwd(cwd: &[u8], literal: &[u8], path: &[u8]) -> Path {
     Path::resolve(&[cwd, &from_portable(path)])
         .check_len()
-        .unwrap_or_else(|_| local_path_too_long(request))
+        .unwrap_or_else(|_| local_path_too_long(literal))
 }
 
 /// `None` means the global package.json, which stores `abs` itself, like `-g /abs/path` does.
 fn spell_relative_to(
     package_json_path: Option<&[u8]>,
     request: &UpdateRequest,
+    literal: &[u8],
     prefix: &[u8],
     abs: &[u8],
 ) -> Vec<u8> {
@@ -350,7 +362,7 @@ fn spell_relative_to(
         .filter(|relative| !strings::contains_char(relative, b'\\'));
     let rel: &[u8] = &relative.unwrap_or_else(|| Path::resolve(&[abs]).into_portable());
     if rel.len() >= bun_paths::MAX_PATH_BYTES {
-        local_path_too_long(request);
+        local_path_too_long(literal);
     }
     let mut positional = Vec::with_capacity(request.name.len() + prefix.len() + rel.len() + 4);
     if request.is_aliased() {
@@ -363,8 +375,7 @@ fn spell_relative_to(
     }
     positional.extend_from_slice(rel);
     // The trailing separator is what tells a directory named `lib.tgz/` from a tarball.
-    let typed = request.version.literal.slice(request.version_buf());
-    if typed.last().is_some_and(|&last| portable::is_sep(last)) && !positional.ends_with(b"/") {
+    if literal.last().is_some_and(|&last| portable::is_sep(last)) && !positional.ends_with(b"/") {
         positional.push(b'/');
     }
     positional
@@ -391,20 +402,19 @@ pub(super) fn respell_local_paths(
     };
     let mut requests: Vec<UpdateRequest> = Vec::with_capacity(updates.len());
     for request in updates {
-        let Some((prefix, path)) = local_relative_path(&request) else {
+        let Some((prefix, path)) = local_relative_path(&request, &manager.lockfile) else {
             requests.push(request);
             continue;
         };
-        let abs = resolve_from_cwd(cwd, &request, path);
-        let positional = spell_relative_to(target, &request, prefix, &abs);
-        let log = manager.log;
-        let subcommand = manager.subcommand;
+        let literal = request.literal(&manager.lockfile);
+        let abs = resolve_from_cwd(cwd, literal, path);
+        let positional = spell_relative_to(target, &request, literal, prefix, &abs);
         UpdateRequest::parse(
-            Some(&mut *manager),
-            log,
+            &mut manager.known_npm_aliases,
+            manager.log,
             &[positional.as_slice()],
             &mut requests,
-            subcommand,
+            manager.subcommand,
         );
     }
     requests
@@ -424,17 +434,19 @@ fn assign_requests(
     let mut requests: Vec<UpdateRequest> = Vec::with_capacity(updates.len());
     let mut slots: Vec<Slot> = Vec::with_capacity(updates.len());
     for request in updates {
-        let Some((prefix, path)) = local_relative_path(&request) else {
+        let Some((prefix, path)) = local_relative_path(&request, &manager.lockfile) else {
             slots.push(Slot::Shared(request.name_hash));
             requests.push(request);
             continue;
         };
-        let abs = resolve_from_cwd(original_cwd, &request, path);
+        let literal = request.literal(&manager.lockfile);
+        let abs = resolve_from_cwd(original_cwd, literal, path);
         slots.push(Slot::PerTarget(
             targets
                 .iter()
                 .map(|target| {
-                    spell_relative_to(Some(&*target.package_json_path), &request, prefix, &abs)
+                    let package_json_path = Some(&*target.package_json_path);
+                    spell_relative_to(package_json_path, &request, literal, prefix, &abs)
                 })
                 .collect(),
         ));
@@ -450,14 +462,12 @@ fn assign_requests(
         .map(Vec::as_slice)
         .collect();
     if !positionals.is_empty() {
-        let log = manager.log;
-        let subcommand = manager.subcommand;
         UpdateRequest::parse(
-            Some(&mut *manager),
-            log,
+            &mut manager.known_npm_aliases,
+            manager.log,
             &positionals,
             &mut requests,
-            subcommand,
+            manager.subcommand,
         );
     }
 
@@ -469,7 +479,7 @@ fn assign_requests(
                     Slot::Shared(name_hash) => *name_hash,
                     Slot::PerTarget(spellings) => requests
                         .iter()
-                        .find(|request| request.version_buf() == spellings[i].as_slice())
+                        .find(|request| request.input == Some(spellings[i].as_slice()))
                         .unwrap_or_else(|| {
                             Output::err_generic(
                                 "\"{}\" is spelled differently relative to each selected workspace; add it to one workspace at a time",
@@ -532,7 +542,7 @@ pub(crate) struct PendingWrite {
 }
 
 impl PendingWrite {
-    /// Package ids of the targets that received `request`; `clean_with_logger` resolves it from these.
+    /// Package ids of the targets that received `request`; `bind_update_requests` resolves it from these.
     pub(crate) fn workspace_ids_receiving(
         &self,
         lockfile: &Lockfile,

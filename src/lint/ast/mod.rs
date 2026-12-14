@@ -54,8 +54,8 @@ pub use stmt::*;
 pub use ty::*;
 
 pub use bun_sema::hir::{
-    BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, Keyword, MappedModifier, MemberKind,
-    PropKind, UnOp, VarKind,
+    BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, ImportPhase, Keyword,
+    MappedModifier, MemberKind, PropKind, UnOp, VarKind,
 };
 
 use crate::language::LanguageOptions;

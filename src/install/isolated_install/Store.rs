@@ -383,8 +383,8 @@ pub mod entry {
             let pkg_name = self.name;
             let pkg_res = self.resolution;
 
-            match pkg_res.tag {
-                crate::resolution::Tag::Root => {
+            match pkg_res.kind() {
+                crate::resolution::Kind::Root => {
                     if pkg_name.is_empty() {
                         write!(
                             f,
@@ -397,8 +397,7 @@ pub mod entry {
                         write!(f, "{}@root", pkg_name.fmt_store_path(string_buf))
                     }
                 }
-                crate::resolution::Tag::Folder => {
-                    let folder = *pkg_res.folder();
+                crate::resolution::Kind::Folder(folder) => {
                     write!(f, "{}@", pkg_name.fmt_store_path(string_buf))?;
                     write_resolution(
                         f,

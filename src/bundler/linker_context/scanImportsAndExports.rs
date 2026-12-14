@@ -90,7 +90,7 @@ pub(crate) fn scan_imports_and_exports(
             }
 
             // Is it CSS?
-            if css_asts[id].is_some() {
+            if let Some(css_ast) = css_asts[id].as_deref() {
                 // Inline URLs for non-CSS files into the CSS file
                 let _ = LinkerContext::scan_css_imports(
                     id as u32,
@@ -107,6 +107,7 @@ pub(crate) fn scan_imports_and_exports(
                     &this.graph.symbols,
                     log,
                     id,
+                    css_ast,
                     css_asts,
                     ast.import_records,
                     input_files,
@@ -588,7 +589,7 @@ pub(crate) fn scan_imports_and_exports(
         // `do_step5` only touches distinct SoA rows per `source_index` (the
         // columns are pre-sized and never reallocate during this step).
         // The tasks share one `&LinkerContext`; the callee uses it
-        // for reads and writes per-row cells via raw `split_raw()` pointers.
+        // for reads and writes per-row cells via `items_raw()` pointers.
         {
             let ctx: &LinkerContext<'_, '_> = this;
             let worker_pool = this.worker_pool();
@@ -1688,14 +1689,11 @@ mod __css_validation {
         symbols: &symbol::Map,
         log: &Log,
         id: usize,
+        css_ast: &BundlerStyleSheet<'bump>,
         css_asts: &CssAsts<'bump>,
         import_records_list: &[ImportRecordList<'bump>],
         input_files: &[Source],
     ) {
-        // `css_asts[id]` checked Some by caller. We only *read* the AST here;
-        // `other_css_ast` below may alias the same allocation when a file
-        // composes from itself, so bind as shared.
-        let css_ast: &BundlerStyleSheet = css_asts[id].as_deref().unwrap();
         let import_records: &[ImportRecord] = import_records_list[id].as_slice();
 
         // Validate cross-file "composes: ... from" named imports

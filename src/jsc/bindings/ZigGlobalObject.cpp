@@ -3734,7 +3734,7 @@ extern "C" bool JSGlobalObject__setTimeZone(JSC::JSGlobalObject* globalObject, c
 {
     auto& vm = JSC::getVM(globalObject);
 
-    if (WTF::setTimeZoneOverride(Zig::toString(*timeZone))) {
+    if (JSC::callRemovable<JSC::RemovableFeature::Date, JSC::RemovedFeatureStub::ReturnDefault, WTF::setTimeZoneOverride>(Zig::toString(*timeZone))) {
         Bun::resetDateCachesAfterTimeZoneChange(vm);
         return true;
     }

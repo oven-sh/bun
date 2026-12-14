@@ -20,6 +20,7 @@ icu-data confusables : Tools
 icu-data character-names : Tools
 icu-data nfkc-simple-case-fold : Tools
 icu-data windows-zones except-windows : Tools
+icu-data time-zones except-windows : Date IntlDateTimeFormat Temporal Cron
 
 icu-language-group nb nn no
 icu-language-group en hi

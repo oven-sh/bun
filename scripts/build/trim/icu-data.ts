@@ -31,6 +31,7 @@ export const icuItemClasses = [
   "character-names",
   "nfkc-simple-case-fold",
   "windows-zones",
+  "time-zones",
 ] as const;
 
 export type IcuItemClass = (typeof icuItemClasses)[number];
@@ -53,6 +54,10 @@ function classOfTopLevelItem(file: string, extension: string): IcuItemClass | un
       return "nfkc-simple-case-fold";
     case "windowsZones.res":
       return "windows-zones";
+    case "zoneinfo64.res":
+    case "timezoneTypes.res":
+    case "metaZones.res":
+      return "time-zones";
     case "units.res":
     case "grammaticalFeatures.res":
       return "unit";
@@ -104,7 +109,7 @@ export function classOfIcuItem(name: string): IcuItemClass | undefined {
     case "unit":
       return "unit";
     case "zone":
-      return ["root.res", "pool.res", "en.res"].includes(file) ? undefined : "zone";
+      return ["root.res", "pool.res", "en.res"].includes(file) ? "time-zones" : "zone";
     default:
       return undefined;
   }

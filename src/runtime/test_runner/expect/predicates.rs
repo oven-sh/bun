@@ -29,12 +29,12 @@ predicates! {
     to_be_function, "toBeFunction", |v| v.is_callable();
     to_be_integer, "toBeInteger", |v| v.is_any_int();
     to_be_nan, "toBeNaN", |v| v.get_number().is_some_and(f64::is_nan);
-    to_be_negative, "toBeNegative", |v| v.get_number().is_some_and(|n| n.is_finite() && n.round() < 0.0);
+    to_be_negative, "toBeNegative", |v| v.get_number().is_some_and(|n| n.is_finite() && n < 0.0);
     to_be_nil, "toBeNil", |v| v.is_undefined_or_null();
     to_be_null, "toBeNull", |v| v.is_null();
     to_be_number, "toBeNumber", |v| v.is_number();
     to_be_odd, "toBeOdd", |v| is_odd(v) == Some(true);
-    to_be_positive, "toBePositive", |v| v.get_number().is_some_and(|n| n.is_finite() && n.round() > 0.0);
+    to_be_positive, "toBePositive", |v| v.get_number().is_some_and(|n| n.is_finite() && n > 0.0);
     to_be_string, "toBeString", |v| v.is_string();
     to_be_symbol, "toBeSymbol", |v| v.is_symbol();
     to_be_true, "toBeTrue", |v| v == JSValue::TRUE;

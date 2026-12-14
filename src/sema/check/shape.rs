@@ -2002,7 +2002,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     let resolved = self.shape_memo(ty, |c| {
                         c.mapped_types_in_progress.push(ty);
-                        let shape = c.build_mapped_shape(file, node, mapper);
+                        let shape = c.build_mapped_shape(ty, file, node, mapper);
                         c.mapped_types_in_progress.pop();
                         shape
                     });

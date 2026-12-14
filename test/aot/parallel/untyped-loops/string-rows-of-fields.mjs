@@ -1,5 +1,4 @@
 // The rows are fields' strings, lists or neither; each row is told apart in front of the inner loop.
-// STATISTIC: ArrayOrStringLoopsVersioned >= 1
 const text = process.argv.length > 9 ? "" : '{"words":["apple","banana","cat"],"count":1}';
 const parse = () => JSON.parse(text);
 

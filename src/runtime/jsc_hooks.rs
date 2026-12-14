@@ -990,7 +990,7 @@ fn has_blob_url(blob_id: &[u8]) -> bool {
 
 fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>> {
     let registry = crate::webcore::object_url_registry::ObjectURLRegistry::singleton();
-    let blob = registry.resolve_and_dupe(blob_id, vm.global())?;
+    let blob = registry.resolve_and_dupe(blob_id)?;
     let loader = blob.get_loader(vm).filter(|_| !blob.needs_to_read_file());
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
@@ -1080,7 +1080,6 @@ mod without_on_load_plugins {
     fn get_loader_and_virtual_source<'a>(
         specifier_str: &'a [u8],
         jsc_vm: &'a VirtualMachine,
-        global_object: &JSGlobalObject,
         virtual_source_to_use: &'a mut Option<bun_ast::Source<'a>>,
         source_blob: &'a mut Option<Blob>,
     ) -> bun_jsc::CrateResult<LoaderResult<'a>> {
@@ -1108,8 +1107,8 @@ mod without_on_load_plugins {
 
         let is_blob = is_blob_url(specifier);
         if is_blob {
-            if let Some(blob) = ObjectURLRegistry::singleton()
-                .resolve_and_dupe(&specifier[b"blob:".len()..], global_object)
+            if let Some(blob) =
+                ObjectURLRegistry::singleton().resolve_and_dupe(&specifier[b"blob:".len()..])
             {
                 let blob: &'a Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
@@ -1188,7 +1187,6 @@ mod without_on_load_plugins {
         let lr = get_loader_and_virtual_source(
             specifier_clone.slice(),
             jsc_vm,
-            global_object,
             &mut virtual_source_to_use,
             &mut source_blob,
         )?;
@@ -3266,7 +3264,7 @@ fn get_loader_and_virtual_source<'a>(
     let is_blob = crate::webcore::object_url_registry::is_blob_url(specifier);
     if is_blob {
         match crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
-            .resolve_and_dupe(&specifier[b"blob:".len()..], jsc_vm.global())
+            .resolve_and_dupe(&specifier[b"blob:".len()..])
         {
             Some(blob) => {
                 // The caller's slot keeps the blob alive for `'a`.

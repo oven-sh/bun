@@ -61,6 +61,8 @@ pub(crate) struct Attack {
     /// The pattern is at least this slow.
     pub(crate) complexity: Complexity,
     pub(crate) input: Vec<Part>,
+    /// How often to repeat, if that has to suit a count in the pattern.
+    pub(crate) count: Option<usize>,
     /// Where the two loops that compete for the input are in the pattern. `None`: the search for the start of the match.
     pub(crate) loops: [Option<Range<u32>>; 2],
 }
@@ -136,9 +138,14 @@ fn may_repeat(source: &[u8]) -> bool {
 }
 
 fn analyze(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
+    /// The parser has no budget, and a short constant expression can make a string of any length.
+    const MAX_LENGTH: usize = 1 << 20;
     let Ok(flags) = parse_flags(flags, Options::default()) else {
         return Verdict::Safe;
     };
+    if source.len() > MAX_LENGTH {
+        return Verdict::Unknown;
+    }
     let mode = Mode {
         unicode: flags.unicode,
         unicode_sets: flags.unicode_sets,
@@ -194,13 +201,14 @@ fn attack(pattern: &Pattern, witness: Witness) -> Attack {
             .map(|it| pattern.alphabet.characters[usize::from(*it)])
             .collect()
     };
-    let mut input = Vec::new();
+    let (mut input, mut count) = (Vec::new(), witness.count);
     for (prefix, pump) in witness.pumps {
         let (mut prefix, pump) = (text(&prefix), text(&pump));
         // With a backreference it can matter that two runs have the same length.
         if pattern.groups.is_empty() {
             while prefix.ends_with(&pump) {
                 prefix.truncate(prefix.len() - pump.len());
+                count = count.map(|it| it + 1);
             }
             if prefix.is_empty()
                 && matches!(input.last(), Some(Part::Repeated(last)) if *last == pump)
@@ -218,6 +226,7 @@ fn attack(pattern: &Pattern, witness: Witness) -> Attack {
     Attack {
         complexity: witness.complexity,
         input,
+        count,
         loops,
     }
 }
@@ -312,7 +321,8 @@ impl Analysis<'_> {
         {
             self.ceiling = ceiling;
         }
-        let looks_behind = looped.program.differences.in_lookbehinds;
+        let differences = looped.program.differences;
+        let looks_behind = differences.in_lookbehinds;
         let flat = if looks_behind {
             self.study::<N>(Model::Flat)
         } else {
@@ -327,6 +337,13 @@ impl Analysis<'_> {
                     .guess::<N>(study.program, goal, bound, looks_behind)
                     .is_some();
             }
+        }
+        if differences.in_least_counts
+            && highest > Complexity::Polynomial(measure::MAX_DEGREE)
+            && self.is_worth_measuring(highest)
+            && let Some(padded) = Program::new(self.pattern, Model::Padded, &Budget::new())
+        {
+            self.guess::<N>(padded, highest, bound, looks_behind);
         }
         // These come last, since a report leaves less budget for a higher degree.
         if self.is_worth_measuring(bound) {
@@ -377,6 +394,7 @@ impl Analysis<'_> {
                     complexity: LINEAR,
                     pumps: vec![(Word::new(), tail)],
                     suffix: Word::new(),
+                    count: None,
                     places: [NOWHERE, cycle.place],
                 };
                 witness.complexity = matcher.growth(&witness, bound)?;
@@ -520,8 +538,13 @@ impl Analysis<'_> {
             if let Some(witness) = ambiguity.witnesses(&Budget::new()).next() {
                 self.record(witness);
             }
-            if is_all {
-                bound = ambiguity.complexity().unwrap_or(bound);
+            if is_all && let Some(complexity) = ambiguity.complexity() {
+                let steep = Complexity::Polynomial(measure::MAX_DEGREE);
+                // `(?!.{254})` makes what follows it constant, but the constant can explode.
+                if !self.pattern.counts.is_empty() && complexity <= steep && steep < bound {
+                    self.measure(all_paths, bound, complexity, false);
+                }
+                bound = complexity;
             }
         }
         bound
@@ -570,8 +593,6 @@ impl Analysis<'_> {
                 break;
             }
         }
-        let budget = &self.budget(goal);
-        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
         let letters = self.pattern.alphabet.rarest_first();
         let mut ends = vec![Word::new()];
         ends.extend(letters.iter().take(MAX_LETTERS).map(|it| vec![*it]));
@@ -607,13 +628,30 @@ impl Analysis<'_> {
                 ..*seeds.first()?
             })
         });
-        for mut witness in seeds
+        let witnesses = seeds
             .iter()
             .cloned()
             .chain(with_suffix)
             .chain(with_prefix)
-            .chain(with_pump)
-        {
+            .chain(with_pump);
+        let measured = self.try_growth(witnesses, goal, bound, looks_behind);
+        seeds.retain(|it| it.complexity.min(goal) == Complexity::Exponential);
+        if !seeds.is_empty() && !self.pattern.counts.is_empty() && self.is_worth_measuring(goal) {
+            self.try_counts(&seeds, &ends);
+        }
+        measured
+    }
+
+    fn try_growth(
+        &mut self,
+        witnesses: impl Iterator<Item = Witness>,
+        goal: Complexity,
+        bound: Complexity,
+        looks_behind: bool,
+    ) -> Option<()> {
+        let budget = &self.budget(goal);
+        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
+        for mut witness in witnesses {
             if !self.is_worth_measuring(goal) {
                 break;
             }
@@ -627,6 +665,51 @@ impl Analysis<'_> {
                     };
                 witness.complexity = growth.min(goal);
                 self.record(witness);
+            }
+        }
+        Some(())
+    }
+
+    /// `^(.|\s){1,500}$` only explodes on more than 500 characters, and `^(?=.{1,32}$)(a+)+$` only on nearly 32.
+    fn try_counts(&mut self, seeds: &[Witness], ends: &[Word]) -> Option<()> {
+        let budget = &Budget::new();
+        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
+        let pairs = ends
+            .iter()
+            .flat_map(|end| seeds.iter().map(move |it| (it, &it.pumps[0].1, end)));
+        let vary = |seed: &Witness, pump: Word, suffix: &Word| Witness {
+            pumps: vec![(seed.pumps[0].0.clone(), pump)],
+            suffix: suffix.clone(),
+            ..*seed
+        };
+        let with_suffix = pairs
+            .clone()
+            .map(|(seed, pump, end)| vary(seed, pump.clone(), end));
+        // In `(\S+\s*){1,200}`, it takes spaces to exceed the count.
+        let with_separator = pairs
+            .clone()
+            .map(|(seed, pump, end)| vary(seed, [&pump[..], pump, end].concat(), &seed.suffix));
+        // Within a length, `(\d{1,3},?)+` is slowest without commas.
+        let with_one_letter = pairs.flat_map(|(seed, pump, end)| {
+            pump.iter()
+                .take(MAX_LETTERS)
+                .map(move |it| vary(seed, vec![*it], end))
+        });
+        for witness in seeds
+            .iter()
+            .cloned()
+            .chain(with_suffix)
+            .chain(with_separator)
+            .chain(with_one_letter)
+        {
+            for &limit in &self.pattern.counts {
+                if let count @ Some(_) = matcher.explosion_near(&witness, limit as usize)? {
+                    self.record(Witness { count, ..witness });
+                    break;
+                }
+            }
+            if self.to_beat() == Complexity::Exponential {
+                break;
             }
         }
         Some(())

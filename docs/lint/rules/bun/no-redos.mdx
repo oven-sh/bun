@@ -69,6 +69,14 @@ const word = "[a-z]+";
 const slug = new RegExp(`^(${word}-?)*$`);
 ```
 
+A limit on the length doesn't help if a short input is already slow:
+
+{/* bad {"count": 2} */}
+```js
+const name = /^(?=.{1,32}$)(\w+\s?)*$/;
+const comment = /^(.|\s){1,500}$/;
+```
+
 Not reported:
 
 {/* good */}
@@ -108,7 +116,7 @@ Quadratic patterns are common, and they only get slow on inputs of tens of thous
 const trimmed = text.replace(/\s+$/, "");
 ```
 
-The result can be unknown for a pattern that is very large, or that has a backreference, a large count, a loop or a lookahead in a lookbehind, or a class that matches strings:
+The result can be unknown for a pattern that is very large, or that has a backreference, a large count, a loop or a lookahead in a lookbehind, or a class with strings in it:
 
 {/* bad {"options": [{"reportUnknown": true}]} */}
 ```js
@@ -146,3 +154,4 @@ Once you've fixed the exponential patterns, switch to `"quadratic"` to find the 
 - A pattern can be slower than the report says. With a backreference or a count, the input may be slow for only some values of `n`.
 - It assumes an engine that backtracks as the specification describes. An engine may optimize a reported pattern.
 - A count below 5,000, as in `.{0,1000}`, counts as a constant. The rule reports counts that explode on a short input, like `/^(\w+\s?){1,50}$/`, but not a pattern that is linear with a large constant, like `/(.{1,3}){1,10}$/`. That constant can be seconds: the rule doesn't report `/^.{0,1000}.{0,1000}.{0,1000}.{0,1000}x/`.
+- It finds a count that explodes by trying a fixed list of inputs, so it can miss one, even with `reportUnknown`. It assumes that a count of 8 or less doesn't explode, and misses `/^(\w?\w?\w?\w?\w?){8}$/`.

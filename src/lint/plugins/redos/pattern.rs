@@ -5,13 +5,14 @@ use super::{Budget, Interner};
 use bun_core::strings;
 use bun_lint::regex::ast::{Assertion, CharacterSet, INFINITY, Kind, Node, Nodes};
 use bun_lint::regex::{Ast, Flags, characters_of_class};
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::ops::Range;
 use std::sync::LazyLock;
 
 /// Bounds the recursion over the tree.
 pub(super) const MAX_DEPTH: u32 = 150;
-/// So few repetitions cannot multiply the ways to match into a problem.
+/// So few repetitions seldom multiply the ways to match into a problem.
 pub(super) const SMALL_COUNT: u32 = 8;
 /// A limit this high protects from nothing: recheck's `attackLimit` divided by its `maxAttackStringSize`.
 pub(super) const UNBOUNDED_FROM: u32 = 5000;
@@ -88,6 +89,8 @@ pub(super) struct Pattern {
     pub(super) delimiters: Vec<Option<Set>>,
     /// Where each quantified element is in the source.
     pub(super) places: Vec<Range<u32>>,
+    /// The different counts between [`SMALL_COUNT`] and [`UNBOUNDED_FROM`], in ascending order.
+    pub(super) counts: Vec<u32>,
     pub(super) alphabet: Alphabet,
     pub(super) is_sticky: bool,
 }
@@ -118,6 +121,7 @@ impl Pattern {
             referenced,
             groups: Vec::new(),
             places: Vec::new(),
+            counts: Vec::new(),
             sets: Interner::new(),
             ascii_sets: [ANY; 256],
             end,
@@ -133,6 +137,8 @@ impl Pattern {
                 lowering.sets.intern(ranges);
             }
         }
+        lowering.counts.sort_numbers();
+        lowering.counts.dedup();
         Some(Pattern {
             root,
             alphabet: Alphabet::new(&lowering.sets.items, budget)?,
@@ -147,6 +153,7 @@ impl Pattern {
                 .collect(),
             groups: lowering.groups,
             places: lowering.places,
+            counts: lowering.counts,
             is_sticky: flags.sticky,
         })
     }
@@ -314,17 +321,14 @@ fn fold_ascii(ranges: &mut Ranges, flags: Flags) {
     normalize(ranges);
 }
 
-/// About how many ranges it takes to resolve a class, even if none is left, as in `[\p{L}--\p{L}]`.
-fn work_to_resolve(class: Node, flags: Flags) -> usize {
-    class
-        .descendants()
-        .map(|it| match it.kind() {
-            Kind::CharacterSet(CharacterSet::Property(_)) => 1000,
-            Kind::CharacterSet(_) => 10,
-            Kind::CharacterClassRange { .. } if flags.ignore_case => 10,
-            _ => 1,
-        })
-        .sum()
+/// About how many ranges it takes to resolve an element of a class.
+fn work_to_resolve(element: Node, flags: Flags) -> usize {
+    match element.kind() {
+        Kind::CharacterSet(CharacterSet::Property(_)) => 1000,
+        Kind::CharacterSet(_) => 10,
+        Kind::CharacterClassRange { .. } if flags.ignore_case => 10,
+        _ => 1,
+    }
 }
 
 struct Lowering<'a> {
@@ -333,6 +337,7 @@ struct Lowering<'a> {
     captured: Option<Vec<Vec<Node<'a>>>>,
     groups: Vec<Term>,
     places: Vec<Range<u32>>,
+    counts: Vec<u32>,
     sets: Interner<Ranges>,
     /// The set of each ASCII character without and with the `i` flag, or [`ANY`] if there is none yet.
     ascii_sets: [Set; 256],
@@ -435,6 +440,10 @@ impl<'a> Lowering<'a> {
                 let first_group = self.groups.len() as u32;
                 let body = self.term(element, flags, depth + 1)?;
                 self.places.push(node.start()..node.end());
+                let count = if max == INFINITY { min } else { max };
+                if SMALL_COUNT < count && count < UNBOUNDED_FROM {
+                    self.counts.push(count);
+                }
                 let has_lost_limit =
                     (UNBOUNDED_FROM..INFINITY).contains(&max) && max - min > SMALL_COUNT;
                 Term::Repeat(Box::new(Repeat {
@@ -506,17 +515,59 @@ impl<'a> Lowering<'a> {
                 }
                 Term::Read(self.ascii_sets[slot])
             }
-            _ => {
-                self.budget.spend(work_to_resolve(node, flags))?;
-                let ranges = self
-                    .plain_set(node, flags)
-                    .or_else(|| self.unicode_set(node, flags))?;
-                Term::Read(self.sets.intern(ranges))
-            }
+            _ => Term::Read(self.sets.intern(self.set(node, flags, 0)?)),
         })
     }
 
-    /// `None` if it takes Unicode's tables, or the syntax of the `v` flag.
+    /// `None` for a class with strings in it. Yarr only gets the elements: its set operations visit every code point.
+    fn set(&self, node: Node, flags: Flags, depth: u32) -> Option<Ranges> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let set = |node: Node| self.set(node, flags, depth + 1);
+        let others = |node: Node| Some(complement(&set(node)?, self.end));
+        let union = |mut a: Ranges, b: Ranges| {
+            a.extend_from_slice(&b);
+            a
+        };
+        let any_of = |nodes: Nodes| {
+            nodes
+                .iter()
+                .try_fold(Ranges::new(), |all, it| Some(union(all, set(it)?)))
+        };
+        let (mut ranges, negate) = match node.kind() {
+            Kind::CharacterClass {
+                negate, elements, ..
+            } => (any_of(elements)?, negate),
+            Kind::ExpressionCharacterClass { negate, expression } => (set(expression)?, negate),
+            Kind::ClassIntersection { left, right } => (union(others(left)?, others(right)?), true),
+            Kind::ClassSubtraction { left, right } => (union(others(left)?, set(right)?), true),
+            Kind::ClassStringDisjunction { alternatives } => (any_of(alternatives)?, false),
+            Kind::StringAlternative { elements } if elements.len() == 1 => {
+                (any_of(elements)?, false)
+            }
+            Kind::StringAlternative { .. } => return None,
+            _ => {
+                self.budget.spend(work_to_resolve(node, flags))?;
+                return self
+                    .plain_set(node, flags)
+                    .or_else(|| self.unicode_set(node, flags));
+            }
+        };
+        self.budget.spend(1 + ranges.len() / 4)?;
+        normalize(&mut ranges);
+        Some(self.negated_if(negate, ranges))
+    }
+
+    fn negated_if(&self, negate: bool, ranges: Ranges) -> Ranges {
+        if negate {
+            complement(&ranges, self.end)
+        } else {
+            ranges
+        }
+    }
+
+    /// `None` if it takes Unicode's tables.
     fn plain_set(&self, node: Node, flags: Flags) -> Option<Ranges> {
         let range = |first, last: u32| {
             (last < 0x80 || !flags.ignore_case).then(|| smallvec![(first, last + 1)])
@@ -535,33 +586,27 @@ impl<'a> Lowering<'a> {
                 (Ranges::from_slice(&SPACES), negate)
             }
             Kind::CharacterSet(CharacterSet::Word { negate }) => (Ranges::from_slice(WORD), negate),
-            Kind::CharacterClass {
-                unicode_sets: false,
-                negate,
-                elements,
-            } => {
-                let mut ranges = Ranges::new();
-                for element in elements {
-                    ranges.extend_from_slice(&self.plain_set(element, flags)?);
-                }
-                (ranges, negate)
-            }
             _ => return None,
         };
         fold_ascii(&mut ranges, flags);
-        Some(if negate {
-            complement(&ranges, self.end)
-        } else {
-            ranges
-        })
+        Some(self.negated_if(negate, ranges))
     }
 
-    /// `None` for a class that has strings.
+    /// `None` for a property of strings.
     fn unicode_set(&self, node: Node, flags: Flags) -> Option<Ranges> {
-        let source = match node.character() {
-            Some(value @ ..0x1_0000) => format!("[\\u{value:04X}]").into_bytes(),
-            Some(value) => format!("[\\u{{{value:X}}}]").into_bytes(),
-            None => node.raw().to_vec(),
+        let escape = |value: u32| match value {
+            ..0x1_0000 => format!("\\u{value:04X}"),
+            _ => format!("\\u{{{value:X}}}"),
+        };
+        let source = match node.kind() {
+            Kind::Character { value } => format!("[{}]", escape(value)).into_bytes(),
+            Kind::CharacterClassRange { min, max } => format!(
+                "[{}-{}]",
+                escape(min.character()?),
+                escape(max.character()?)
+            )
+            .into_bytes(),
+            _ => node.raw().to_vec(),
         };
         let class = characters_of_class(&source, flags)?;
         let ranges = class
@@ -570,10 +615,6 @@ impl<'a> Lowering<'a> {
             .map(|&(first, last)| (first, self.end.min(last + 1)));
         let mut ranges: Ranges = ranges.filter(|it| it.0 < it.1).collect();
         normalize(&mut ranges);
-        Some(if class.is_inverted {
-            complement(&ranges, self.end)
-        } else {
-            ranges
-        })
+        Some(self.negated_if(class.is_inverted, ranges))
     }
 }

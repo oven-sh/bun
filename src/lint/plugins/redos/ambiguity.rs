@@ -19,6 +19,8 @@ pub(super) struct Witness {
     pub(super) complexity: Complexity,
     pub(super) pumps: Vec<(Word, Word)>,
     pub(super) suffix: Word,
+    /// `n`, if only that one is known to be slow. There is one pump then.
+    pub(super) count: Option<usize>,
     /// The loops that read the last pump.
     pub(super) places: [u32; 2],
 }
@@ -135,6 +137,7 @@ impl<'a, const N: usize> Ambiguity<'a, N> {
                 complexity: first.complexity,
                 pumps,
                 suffix,
+                count: None,
                 places: last.places,
             })
         })

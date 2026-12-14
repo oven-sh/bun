@@ -2429,7 +2429,7 @@ const reported = (stdout: string, file = "a.js") =>
 
 describe.concurrent("bun/no-redos", () => {
   /** The message for each pattern. */
-  async function analyze(patterns: RegExp[]) {
+  async function analyze(patterns: (RegExp | string)[]) {
     const files = {
       "bunfig.toml": `[lint.rules]\n"bun/no-redos" = ["error", { reportUnknown = true }]\n`,
       "a.js": patterns.map(it => `use(${it});\n`).join(""),
@@ -2441,7 +2441,7 @@ describe.concurrent("bun/no-redos", () => {
     return patterns.map((_, i) => messages.find(it => it.ruleId === "bun/no-redos" && it.line === i + 1)?.message);
   }
 
-  const complexities: Record<string, Record<string, RegExp[]>> = {
+  const complexities: Record<string, Record<string, (RegExp | string)[]>> = {
     "ambiguity": {
       "linear": [/^foo$/, /^((fi|bu)z{2}){1,2}$/, /^(a+b)*$/, /^a*b*$/, /^(aa)*b(aa)*$/, /^(a()*a)*$/, /^(a?)*$/],
       "O(n^2)": [/^a*a*$/, /^a*aa*$/, /^.*a.*a$/s, /^(.a)*a(.a)*a$/s, /^(aa)*(aaa)*$/, /^a*?a*?$/],
@@ -2520,6 +2520,52 @@ describe.concurrent("bun/no-redos", () => {
       "exponential": [/^(?:a|a){1,40}$/, /^(a?){30}a{30}$/, /^(a?){50}a{50}$/, /^(\w+\s?){1,50}$/],
       // Exponential, but only with more than 5,000 characters after the run.
       "unknown": [/^(a+)+.{0,5000}$/s],
+    },
+    "the match only fails when a count runs out": {
+      linear: [/^(?:.|\n){1,100}$/, /^(?:.|\s){1,100}/, /^(?:.|\s){1,20}$/],
+      exponential: [/^(?:.|\s){0,100}$/, /^(a+?){32}/],
+    },
+    "only a separator makes a count run out": {
+      exponential: [/^(?:\S+\s*){1,100}$/],
+    },
+    "a lookahead limits the length": {
+      linear: [/^(?=.{1,16}$)(\w+\s?)*$/],
+      exponential: [/^(?=.{1,32}$)(\w+\s?)*$/, /^(?=.{40}$)(\w+-?)+$/, /^(?!.{60})(?:\w{2,}-?)+$/],
+    },
+    "only one letter of the pump explodes within the length": {
+      exponential: [/^(?=.{1,64}$)(?:\d{1,3},?)+$/],
+    },
+    "an exact count makes an explosion constant": {
+      linear: [/^(a+)+a{10}/],
+      exponential: [/^(a+)+a{40}/],
+    },
+    "required iterations before a count that explodes": {
+      linear: [/^(?:\d+\.){3,9}(?:\w|\d){1,10}$/],
+      exponential: [/^(?:\d+\.){3,9}(?:\w|\d){1,64}$/, /^(?:[a-f]{2}:){9}(?:\w|\d){40}@/],
+    },
+    "an explosion that levels off is not quadratic": {
+      "O(n^3)": [/(?:ab|ab){1,22}$/],
+      "exponential": [/(?:\w|\d){1,23}@/],
+    },
+    "a long input does not make a polynomial exponential": {
+      "O(n^4)": [/^(?:a|a){1,9}a*a*a*a*b{200}/],
+    },
+    "set operations": {
+      linear: [/^([^\w--\d]|a)*$/v, /^([\w&&\d]|a)*$/v, /^([\w--k]|K)*$/iv, /^([^\P{Lu}]|a)*$/iu, /^([_^-é]|!)*$/i],
+      exponential: [
+        /^([^\w--\d]|1)*$/v,
+        /^([[^a]&&[^b]]|c)*$/v,
+        /^([\q{a|b}]|B)*$/iv,
+        /^([^\P{Lu}]|a)*$/iv,
+        /^([à-é]|É)*$/i,
+        /^([𐐀-𐐅]|𐐨)*$/iv,
+        // JavaScriptCore rejects this valid class.
+        String.raw`/^([\s[a--b]]|a)*$/v`,
+      ],
+      unknown: [/^([\q{}]|a)*$/v, `/[a${Buffer.alloc(3 * 200, "--b")}]+$/v`],
+    },
+    "many set operations on large sets": {
+      "O(n^2)": [`/[\\S${Buffer.alloc(3 * 5000, "[a]")}]+$/v`],
     },
     "characters": {
       "linear": [
@@ -2712,6 +2758,17 @@ describe.concurrent("bun/no-redos", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("a pattern of more than a megabyte is not parsed", async () => {
+    // The parser would reject both at once.
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { reportUnknown: true }] } }),
+      "a.js": [2 ** 20, 2 ** 20 + 1].map(length => `RegExp("${Buffer.alloc(length, "+")}");\n`).join(""),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ line: 2, messageId: "unknown" }]);
+    expect(exitCode).toBe(1);
+  });
+
   const doubled = (name: string, length: number) =>
     Array.from({ length }, (_, i) => `const ${name}${i + 1} = ${name}${i} + ${name}${i};`).join(" ");
 
@@ -2728,6 +2785,24 @@ describe.concurrent("bun/no-redos", () => {
     };
     const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
     expect(reported(stdout)).toEqual([`2 ${rule}`]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["bun/no-redos", "no-misleading-character-class"])("%s gives up sooner on large constants", async rule => {
+    const text = `"${Buffer.alloc(2 ** 16, "a")}"`;
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules: { [rule]: 2 } }),
+      "a.js": [
+        `const a0 = ${text} && "", b0 = String(${text}) && ""; ${doubled("a", 8)} ${doubled("b", 7)}`,
+        // The limit is 2 ** 24 bytes. The result of a call counts too.
+        `RegExp(a7 + a0 + "[👍]+$");`,
+        `RegExp(a8 + a0 + "[👍]+$");`,
+        `RegExp(b6 + a0 + "[👍]+$");`,
+        `RegExp(b7 + a0 + "[👍]+$");`,
+      ].join("\n"),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual([`2 ${rule}`, `4 ${rule}`]);
     expect(exitCode).toBe(1);
   });
 
@@ -2755,6 +2830,13 @@ describe.concurrent("bun/no-redos", () => {
     // Measuring finds a longer input, with an `a` before each backslash.
     expect(await analyze([/([´'])(?:(?!\1)[^\\\r\n]|\\.)*\1/])).toEqual([
       'This regular expression can take O(n^2) time on input like `"\\\\\'".repeat(n)`.',
+    ]);
+  });
+
+  test("the message has the number of repetitions if it comes from a count", async () => {
+    expect(await analyze([/^(?:.|\s){0,100}$/, /^(?=.{1,30}$)(\w+\s?)*$/])).toEqual([
+      'This regular expression can take exponential time on input like `"a" + " ".repeat(101)`.',
+      'This regular expression can take exponential time on input like `"a".repeat(29) + "!"`.',
     ]);
   });
 

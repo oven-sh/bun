@@ -21,9 +21,9 @@ const POLYNOMIAL: &Message =
 const UNKNOWN: &Message = &Message::new("unknown", "Could not determine how long this regular expression can take.");
 
 /// A JavaScript expression. It is ASCII, since the characters that matter are often invisible.
-fn show_input(input: &[Part]) -> String {
+fn show_input(attack: &Attack) -> String {
     let mut shown = String::new();
-    for part in input {
+    for part in &attack.input {
         let (Part::Once(text) | Part::Repeated(text)) = part;
         shown.push_str(if shown.is_empty() { "\"" } else { " + \"" });
         for &code in text {
@@ -33,7 +33,11 @@ fn show_input(input: &[Part]) -> String {
                 None => shown.push_str(&format!("\\u{{{code:x}}}")),
             }
         }
-        shown.push_str(if matches!(part, Part::Repeated(_)) { "\".repeat(n)" } else { "\"" });
+        match (part, attack.count) {
+            (Part::Once(_), _) => shown.push('"'),
+            (Part::Repeated(_), None) => shown.push_str("\".repeat(n)"),
+            (Part::Repeated(_), Some(count)) => shown.push_str(&format!("\".repeat({count})")),
+        }
     }
     shown
 }
@@ -138,7 +142,7 @@ impl NoRedos {
             Complexity::Exponential => cx.report(e, EXPONENTIAL),
             Complexity::Polynomial(degree) => cx.report(e, POLYNOMIAL).data("degree", degree),
         };
-        report.data("input", show_input(&attack.input)).hint_with(|| hint(pattern, attack));
+        report.data("input", show_input(attack)).hint_with(|| hint(pattern, attack));
     }
 
     fn check_call<'a>(&self, e: Expr<'a>, call: Call<'a>, cx: &Cx<'a, Self>) -> Option<()> {

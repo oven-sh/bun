@@ -63,6 +63,8 @@ pub(super) enum Model {
     Unrolled,
     /// Also, a large count is a loop. That is smaller, and shows the ambiguity of `(a|a){40}`, which is finite.
     Looped,
+    /// Like `Looped`, but the required iterations that it leaves out follow the loop. Only good for guessing inputs.
+    Padded,
     /// Like `Looped`, but `(.)x\1` is `axa|bxb|..`. That holds for inputs with one character for each letter, like all that are measured.
     Spelled,
     /// Like `Looped`, but a lookbehind is read like other text, and other assertions are left out. Only good for guessing inputs.
@@ -73,6 +75,8 @@ pub(super) enum Model {
 #[derive(Copy, Clone, Default)]
 pub(super) struct Differences {
     pub(super) in_counts: bool,
+    /// It requires fewer iterations, so the pattern fails early on its witnesses. Implies `in_counts`.
+    pub(super) in_least_counts: bool,
     pub(super) in_references: bool,
     /// It may be wrong about a lookbehind, or miss the time spent in one. So it is no upper bound.
     pub(super) in_lookbehinds: bool,
@@ -359,7 +363,7 @@ impl Compiler<'_> {
         let (mut min, mut max) = (repeat.min, repeat.max);
         let mut can_skip = false;
         self.differences.in_counts |= repeat.has_lost_limit;
-        if matches!(self.model, Model::Looped | Model::Spelled | Model::Flat) {
+        if !matches!(self.model, Model::Real | Model::Unrolled) {
             let is_large = |count: u32| count > 1 && count.saturating_mul(cx.copies) > SMALL_COUNT;
             if matches!(repeat.body, Term::Read(_)) {
                 if is_large(max - min) {
@@ -371,7 +375,10 @@ impl Compiler<'_> {
             }
             self.differences.in_counts |= can_skip || (min, max) != (repeat.min, repeat.max);
         }
-        let next = if min < repeat.min || can_skip {
+        let next = if self.model == Model::Padded {
+            (min..repeat.min).try_fold(next, |next, _| self.iteration(repeat, next, cx))?
+        } else if min < repeat.min || can_skip {
+            self.differences.in_least_counts |= min < repeat.min;
             self.push(Instruction::Unsure(next))
         } else {
             next

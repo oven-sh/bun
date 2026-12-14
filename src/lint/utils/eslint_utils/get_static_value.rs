@@ -64,7 +64,11 @@ fn evaluate(expr: Expr<'_>, names: Option<Names>) -> Option<StaticValue<'_>> {
         _ => {}
     }
     let mut evaluator = Evaluator {
-        resolver: names.map(|names| Resolver { names, lookups: 0 }),
+        resolver: names.map(|names| Resolver {
+            names,
+            lookups: 0,
+            bytes: 0,
+        }),
         symbols: SmallVec::new(),
     };
     evaluator.eval(expr).ok()
@@ -72,11 +76,15 @@ fn evaluate(expr: Expr<'_>, names: Option<Names>) -> Option<StaticValue<'_>> {
 
 /// `b = a + a, c = b + b, ..` takes exponential time. Upstream has no limit.
 const MAX_LOOKUPS: u32 = 1 << 14;
+/// Each lookup evaluates the whole initializer again.
+const MAX_BYTES: usize = 1 << 24;
 
 struct Resolver {
     names: Names,
     /// How many times the initializer of a variable was evaluated.
     lookups: u32,
+    /// The total length of these initializers, and of the strings that calls like `padEnd()` returned.
+    bytes: usize,
 }
 
 struct Evaluator<'a> {
@@ -249,9 +257,10 @@ impl<'a> Evaluator<'a> {
         }
         let init = declaration.init().ok_or(Stop::NotStatic)?;
         resolver.lookups += 1;
-        if resolver.lookups > MAX_LOOKUPS {
+        if resolver.lookups > MAX_LOOKUPS || resolver.bytes > MAX_BYTES {
             return Err(Stop::Abort);
         }
+        resolver.bytes += init.text().len();
         // Upstream recurses until the stack overflows, and catches that.
         if self.symbols.contains(&symbol) {
             return Err(Stop::Abort);
@@ -392,7 +401,13 @@ impl<'a> Evaluator<'a> {
             return Err(Stop::NotStatic);
         };
         match function.member() {
-            Member::Call => Ok(Link::Value(call(function, &this, &args)?)),
+            Member::Call => {
+                let value = call(function, &this, &args)?;
+                if let (Some(resolver), Some(text)) = (&mut self.resolver, value.as_str()) {
+                    resolver.bytes += text.len();
+                }
+                Ok(Link::Value(value))
+            }
             Member::PassThrough => Ok(Link::Value(
                 args.into_iter().next().unwrap_or(StaticValue::Undefined),
             )),

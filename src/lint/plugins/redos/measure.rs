@@ -11,6 +11,7 @@ use std::cell::RefCell;
 
 /// recheck's `attackLimit`: seconds of matching.
 const TOO_MANY_STEPS: u64 = 1_500_000_000;
+const MAX_STEPS: u64 = TOO_MANY_STEPS * TOO_MANY_STEPS;
 /// Repeat counts differ by multiples of this, so that loops over 2, 3, 4 or 6 pumps are in the same phase at each.
 const STRIDE: usize = 12;
 /// Steps that double with each pump are too many after this many pumps.
@@ -106,7 +107,8 @@ impl<'a> Matcher<'a> {
                 return Some(Some(if is_exponential {
                     Complexity::Exponential
                 } else {
-                    Complexity::Polynomial(degree.max(2))
+                    // A limit in the pattern can flatten the last doubling, but the steps exceed `count` cubed.
+                    Complexity::Polynomial(degree.max(3))
                 }));
             }
             if degree == 0 || count >= DOUBLINGS && degree < MAX_DEGREE {
@@ -117,7 +119,28 @@ impl<'a> Matcher<'a> {
         Some(None)
     }
 
-    /// At least 1. It stops counting far above [`TOO_MANY_STEPS`].
+    /// A number of repetitions that explodes: one that fits in a length `limit`, or that exceeds a count `limit`.
+    pub(super) fn explosion_near(
+        &mut self,
+        witness: &Witness,
+        limit: usize,
+    ) -> Option<Option<usize>> {
+        let (prefix, pump) = witness.pumps.first()?;
+        let fitting =
+            |length: usize| length.saturating_sub(prefix.len() + witness.suffix.len()) / pump.len();
+        for count in [fitting(limit), fitting(limit - 1), limit + 1] {
+            // About the steps of `2 * MAX_DEGREE` loops in a row. A long input is slow with fewer too.
+            let polynomial = ((count * pump.len()) as u64 / 4).saturating_pow(2 * MAX_DEGREE);
+            if count > 0
+                && self.steps(witness, count)? >= polynomial.clamp(TOO_MANY_STEPS, MAX_STEPS)
+            {
+                return Some(Some(count));
+            }
+        }
+        Some(None)
+    }
+
+    /// At least 1. It stops counting at [`MAX_STEPS`].
     fn steps(&mut self, witness: &Witness, count: usize) -> Option<u64> {
         let mut input = Word::new();
         for (prefix, pump) in &witness.pumps {
@@ -137,9 +160,7 @@ impl<'a> Matcher<'a> {
             self.budget.spend(run.work)?;
             return Some(run.steps);
         }
-        let run = self
-            .machine
-            .run(&input, TOO_MANY_STEPS * TOO_MANY_STEPS, self.budget)?;
+        let run = self.machine.run(&input, MAX_STEPS, self.budget)?;
         input.pop();
         runs.entry(input).or_default().push(run);
         Some(run.steps)

@@ -213,11 +213,10 @@ impl TickMode {
 
     /// 0 means the default, like @sinonjs/fake-timers.
     fn interval_from_js(global: &JSGlobalObject, what: &str, value: JSValue) -> JsResult<TickMode> {
-        if !value.is_number() {
+        let Some(ms) = value.get_number() else {
             return Err(global
                 .throw_invalid_arguments(format_args!("{what} must be a number of milliseconds")));
-        }
-        let ms = value.as_number();
+        };
         if !(0.0..=f64::from(i32::MAX)).contains(&ms) {
             return Err(global.throw_invalid_arguments(format_args!(
                 "{what} is out of range. It must be >= 0 and <= {}. Received {ms}",
@@ -271,8 +270,8 @@ impl Options {
         }
 
         if let Some(now) = value.get(global, "now")? {
-            let now = if now.is_number() {
-                now.as_number()
+            let now = if let Some(now) = now.get_number() {
+                now
             } else if now.is_date() {
                 now.get_unix_timestamp()
             } else {
@@ -304,12 +303,12 @@ impl Options {
         }
 
         let should_advance_time = match value.get(global, "shouldAdvanceTime")? {
-            Some(should) if !should.is_boolean() => {
+            Some(should) if let Some(should) = should.get_boolean() => should,
+            Some(_) => {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'shouldAdvanceTime' must be a boolean"
                 )));
             }
-            Some(should) => should.as_boolean(),
             None => false,
         };
         let advance_time_delta = match value.get(global, "advanceTimeDelta")? {
@@ -320,17 +319,19 @@ impl Options {
             options.tick_mode = advance_time_delta;
         }
         if let Some(advance_timers) = value.get(global, "advanceTimers")? {
-            if advance_timers.is_boolean() {
-                if advance_timers.as_boolean() {
+            if let Some(advance) = advance_timers.get_boolean() {
+                if advance {
                     options.tick_mode = TickMode::Interval(TickMode::DEFAULT_INTERVAL_MS);
                 }
-            } else if !advance_timers.is_number() {
+            } else if let Some(ms) = advance_timers.get_number() {
+                if ms != 0.0 {
+                    options.tick_mode =
+                        TickMode::interval_from_js(global, "'advanceTimers'", advance_timers)?;
+                }
+            } else {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'advanceTimers' must be a boolean or a number of milliseconds"
                 )));
-            } else if advance_timers.as_number() != 0.0 {
-                options.tick_mode =
-                    TickMode::interval_from_js(global, "'advanceTimers'", advance_timers)?;
             }
         }
 
@@ -338,12 +339,11 @@ impl Options {
             let Some(limit) = value.get(global, option)? else {
                 continue;
             };
-            if !limit.is_number() {
+            let Some(limit) = limit.get_number() else {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'{option}' must be a number of timers"
                 )));
-            }
-            let limit = limit.as_number();
+            };
             if !(0.0..=f64::from(u32::MAX)).contains(&limit) {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'{option}' is out of range. It must be >= 0 and <= {}. Received {limit}",
@@ -1482,8 +1482,8 @@ fn date_now_of_script(global: &JSGlobalObject) -> JsResult<f64> {
     let returned = now.call(global, date, &[])?;
     let ms = if returned.is_date() {
         returned.get_unix_timestamp()
-    } else if returned.is_number() {
-        returned.as_number().floor()
+    } else if let Some(ms) = returned.get_number() {
+        ms.floor()
     } else {
         0.0
     };

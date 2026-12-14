@@ -139,6 +139,22 @@ describe.concurrent("transports", () => {
 describe.concurrent("routing", () => {
   const unimplemented = { code: Status.UNIMPLEMENTED, message: "The method is not implemented" };
 
+  test.each([
+    ["POST", { POST: Echo.routes(echo)["/test.v1.Echo/Unary"] }],
+    ["GET", { GET: Echo.routes({})["/test.v1.Echo/Unary"] }],
+    ["POST", { GET: () => new Response(), POST: Echo.routes(echo)["/test.v1.Echo/Bidi"] }],
+  ])("a route can't be under the key %s", async (key, value) => {
+    const routes: any = { "/a": value, "/b": new Response("after") };
+    const error = expect.objectContaining({
+      code: "ERR_INVALID_ARG_TYPE",
+      message: `Invalid route "/a". Pass a gRPC route without the key ${key}`,
+    });
+    expect(() => Bun.serve({ port: 0, http2: true, routes }).stop(true)).toThrow(error);
+    await using server = Bun.serve({ port: 0, http2: true, routes: { "/b": new Response("before") } });
+    expect(() => server.reload({ routes })).toThrow(error);
+    expect(await (await fetch(new URL("/b", server.url))).text()).toBe("before");
+  });
+
   test("several services on one server and one connection", async () => {
     const named = (text: string) => (_: any, context: any) => ({ text, number: context.requestIP().port });
     await using server = Bun.serve({
@@ -864,6 +880,23 @@ describe.concurrent("sizes", () => {
     await using server = Bun.serve({ port: 0, fetch: () => new Response("before") });
     expect(() => server.reload({ routes })).toThrow("gRPC routes need http2: true");
     expect(await (await fetch(server.url)).text()).toBe("before");
+  });
+
+  test("routes need http2: true on the server that --hot keeps", async () => {
+    using dir = tempDir("grpc-hot", {
+      "main.ts": `import { Echo } from ${JSON.stringify(join(import.meta.dir, "echo.proto"))};
+        Bun.serve({ id: "a", port: 0, fetch: () => new Response() });
+        try {
+          Bun.serve({ id: "a", port: 0, http2: true, routes: Echo.routes({}) });
+        } catch (error) {
+          console.log(error.message);
+        }
+        process.exit(0);`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "--hot", "main.ts"], cwd: String(dir), env: bunEnv });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("gRPC routes need http2: true\n");
+    expect(exitCode).toBe(0);
   });
 
   test("a slow handler holds the client back", async () => {

@@ -22,10 +22,10 @@ fn color_int_from_js(
     input: JSValue,
     property: &'static str,
 ) -> JsResult<u8> {
-    if input.is_empty() || input.is_undefined() || !input.is_number() {
+    let Some(number) = input.get_number() else {
         return Err(global.throw_invalid_argument_type("color", property, "integer"));
-    }
-    Ok(clamp_to_u8(input.as_number()))
+    };
+    Ok(clamp_to_u8(number))
 }
 
 /// `list` is an array, a typed array or an `ArrayBuffer`.

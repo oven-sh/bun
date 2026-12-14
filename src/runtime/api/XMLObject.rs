@@ -222,8 +222,7 @@ impl Space {
     /// `JSON.stringify`'s `space`, except that a string must be XML whitespace.
     fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
-        if space.is_number() {
-            let n = space.as_number();
+        if let Some(n) = space.get_number() {
             if n.is_nan() || n < 1.0 {
                 return Ok(Space::Minified);
             }

@@ -144,7 +144,7 @@ public:
 
     static OwnedString adopt(BunString string) { return OwnedString { string }; }
     [[nodiscard]] BunString leak() { return std::exchange<BunString>(*this, {}); }
-    const BunString& get() const { return *this; }
+    const BunString& get() const LIFETIME_BOUND { return *this; }
 
     WTF::String transferToWTFString();
     JSC::JSValue transferToJS(JSC::JSGlobalObject*);
@@ -401,16 +401,16 @@ namespace Bun {
 JSC::JSString* toJS(JSC::JSGlobalObject*, BunString);
 // Returns the empty identifier for a zero-length string with any tag.
 JSC::Identifier toIdentifier(JSC::VM&, const BunString&);
-BunString toString(WTF::String& wtfString);
-BunString toString(const WTF::String& wtfString);
-BunString toString(WTF::StringImpl* wtfString);
+BunString toString(WTF::String& wtfString LIFETIME_BOUND);
+BunString toString(const WTF::String& wtfString LIFETIME_BOUND);
+BunString toString(WTF::StringImpl* wtfString LIFETIME_BOUND);
 
 OwnedString toStringRef(JSC::JSGlobalObject* globalObject, JSC::JSValue value);
 OwnedString toStringRef(WTF::String wtfString);
 
 // This creates a detached string view, which cannot be ref/unref.
 // Be very careful using this, and ensure the memory owner does not get destroyed.
-BunString toStringView(WTF::StringView view);
+BunString toStringView(WTF::StringView view LIFETIME_BOUND);
 }
 
 typedef struct {

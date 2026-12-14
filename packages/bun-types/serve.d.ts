@@ -730,7 +730,8 @@ declare module "bun" {
         | Partial<
             Record<
               HTTPMethod,
-              Handler<BunRequest<Path>, Server<WebSocketData>, Response> | Exclude<BaseRouteValue, false>
+              | Handler<BunRequest<Path>, Server<WebSocketData>, Response>
+              | Exclude<BaseRouteValue, false | import("bun:grpc").Route>
             >
           >;
     };
@@ -743,7 +744,7 @@ declare module "bun" {
             Record<
               HTTPMethod,
               | Handler<BunRequest<Path>, Server<WebSocketData>, Response | undefined | void>
-              | Exclude<BaseRouteValue, false>
+              | Exclude<BaseRouteValue, false | import("bun:grpc").Route>
             >
           >;
     };

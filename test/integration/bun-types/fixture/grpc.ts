@@ -37,3 +37,7 @@ const bidi = route(
 route(false, false, () => "1", frame);
 
 Bun.serve({ http2: true, routes: { "/s/unary": unary, "/s/bidi": bidi } });
+// @ts-expect-error it has its own method
+Bun.serve({ http2: true, routes: { "/s/unary": { POST: unary } } });
+// @ts-expect-error it has its own method
+Bun.serve({ http2: true, websocket: { message() {} }, routes: { "/s/unary": { POST: unary } } });

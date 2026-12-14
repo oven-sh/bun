@@ -1372,14 +1372,13 @@ impl<const SSL: bool> NewServer<SSL> {
     fn register_static_route<'r, T: server_config::StaticRouteLike>(
         &'r self,
         router: Router<'r, Self>,
+        app: &'r uws_sys::NewApp<SSL>,
         route: &'r bun_ptr::RefPtr<T>,
         entry: &server_config::StaticRouteEntry,
         path_has_user_head_route: bool,
     ) {
         let server = AnyServer::from(std::ptr::from_ref(self));
         let (path, method) = (&entry.path[..], entry.method);
-        // `listen()` set it.
-        let app = self.app().unwrap();
         server_config::apply_static_route(
             server,
             router.for_app(app),
@@ -1617,16 +1616,16 @@ impl<const SSL: bool> NewServer<SSL> {
 
             match &entry.route {
                 AnyRoute::Static(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                 }
                 AnyRoute::File(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                 }
                 AnyRoute::Directory(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                 }
                 AnyRoute::Html(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                     if let Some(dev) = dev_server {
                         // SAFETY: `dev` is the live `*mut DevServer` snapshotted
                         // from `self.dev_server` above; no other `&mut` to it

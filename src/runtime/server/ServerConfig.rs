@@ -878,6 +878,14 @@ impl ServerConfig {
                             }
                             found = true;
 
+                            if function.is::<GrpcRoute>() {
+                                return Err(global.throw_invalid_arguments(format_args!(
+                                    "Invalid route {}. Pass a gRPC route without the key {}",
+                                    bun_fmt::quote(&path),
+                                    method.as_str(),
+                                )));
+                            }
+
                             if function.is_callable() {
                                 let callback = function.with_async_context_if_needed(global);
                                 args.user_routes_to_build.push(UserRouteBuilder {

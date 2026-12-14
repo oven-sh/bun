@@ -309,7 +309,7 @@ pub(crate) fn run_task(
             task,
             [Shell],
             |copy: crate::node::fs::ShellAsyncCpTask| -> JsResult<()> {
-                copy.report_to_shell();
+                copy.run_from_main_thread();
                 Ok(())
             }
         )?,

@@ -57,8 +57,8 @@ pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOp
         check_server_identity: None,
     };
     if let Some(reject) = tls.get(global, "rejectUnauthorized")? {
-        if reject.is_boolean() {
-            parsed.reject_unauthorized = Some(reject.as_boolean());
+        if let Some(reject) = reject.get_boolean() {
+            parsed.reject_unauthorized = Some(reject);
         } else if reject.is_number() {
             parsed.reject_unauthorized = Some(reject.to_int32() != 0);
         }
@@ -110,10 +110,10 @@ pub(crate) enum ProxyArg {
 }
 
 pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResult<ProxyArg> {
-    if proxy_arg.is_boolean() {
+    if let Some(enabled) = proxy_arg.get_boolean() {
         // `true` names no proxy; treating it as "inherit" would go direct
         // wherever the environment has none.
-        if proxy_arg.as_boolean() {
+        if enabled {
             return Err(invalid_proxy(global, proxy_arg));
         }
         return Ok(ProxyArg::Policy(ProxyOption::Direct));
@@ -349,8 +349,8 @@ impl FetchSession {
         }
 
         if let Some(keep_alive) = options.get(global, "keepAlive")? {
-            if keep_alive.is_boolean() {
-                this.keep_alive = keep_alive.as_boolean();
+            if let Some(keep_alive) = keep_alive.get_boolean() {
+                this.keep_alive = keep_alive;
             } else if keep_alive.is_object() {
                 if let Some(seconds) = positive_number(global, keep_alive, "idleTimeout")? {
                     this.pool.idle_timeout_ms = (seconds.ceil() as u32).saturating_mul(1000);
@@ -358,7 +358,7 @@ impl FetchSession {
                 if let Some(count) = keep_alive.get(global, "maxIdleSockets")? {
                     const FIELD_NAME: &[u8] = b"keepAlive.maxIdleSockets";
                     // `validate_integer_range` takes NaN for the default.
-                    if count.is_number() && count.as_number().is_nan() {
+                    if count.get_number().is_some_and(f64::is_nan) {
                         return Err(global.throw_range_error(
                             f64::NAN,
                             jsc::RangeErrorOptions {
@@ -438,11 +438,7 @@ fn positive_number(
     if value.is_undefined() {
         return Ok(None);
     }
-    let number = if value.is_number() {
-        value.as_number()
-    } else {
-        f64::NAN
-    };
+    let number = value.get_number().unwrap_or(f64::NAN);
     if !(number.is_finite() && number > 0.0) {
         return Err(global.throw_invalid_arguments(format_args!(
             "FetchSession: 'keepAlive.{name}' must be a positive number"

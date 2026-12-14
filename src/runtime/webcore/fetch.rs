@@ -560,11 +560,7 @@ fn fetch_impl(
             if value.is_null() {
                 return Ok(None);
             }
-            let n = if value.is_number() {
-                value.as_number()
-            } else {
-                f64::NAN
-            };
+            let n = value.get_number().unwrap_or(f64::NAN);
             if n.is_nan() || n < 0.0 || n.fract() != 0.0 {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "fetch: 'maxRedirects' must be a non-negative integer"
@@ -669,11 +665,10 @@ fn fetch_impl(
             global_this,
             jsc::CommonString::FetchOptionTimeout,
             |timeout| {
-                if !timeout.is_number() {
+                let Some(ms) = timeout.get_number() else {
                     return Ok(flag(timeout).map(|enabled| !enabled));
-                }
+                };
                 // A finite positive `timeout` (in ms) also governs the socket idle deadline, instead of `BUN_CONFIG_HTTP_IDLE_TIMEOUT`.
-                let ms = timeout.as_number();
                 if ms.is_finite() && ms > 0.0 {
                     idle_timeout_seconds =
                         Some((ms / 1000.0).ceil().min(core::ffi::c_uint::MAX as f64)
@@ -710,14 +705,14 @@ fn fetch_impl(
                 verb.to_js_string_view(global_this)?
                     .eq_ascii(b"curl")
                     .then_some(http::HTTPVerboseLevel::Curl)
-            } else if verb.is_boolean() {
-                Some(if verb.to_boolean() {
-                    http::HTTPVerboseLevel::Headers
-                } else {
-                    http::HTTPVerboseLevel::None
-                })
             } else {
-                None
+                verb.get_boolean().map(|enabled| {
+                    if enabled {
+                        http::HTTPVerboseLevel::Headers
+                    } else {
+                        http::HTTPVerboseLevel::None
+                    }
+                })
             })
         })?
     {

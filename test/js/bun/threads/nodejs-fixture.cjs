@@ -599,6 +599,42 @@ const cases = {
     assert.strictEqual(emitter.listenerCount("kept"), 400);
   },
 
+  async "events.once() and on() leave no listener if another thread emits before they return"() {
+    const events = require("node:events");
+    const { signal } = new AbortController();
+    // Emits on another thread as soon as there is a listener for `type`.
+    class Impatient extends events {
+      constructor(type, ...args) {
+        super();
+        const emitOnce = () => {
+          if (this.listenerCount(type) === 0 || this.hasEmitted) return this;
+          this.hasEmitted = true;
+          new Thread(() => this.emit(type, ...args)).join();
+          return this;
+        };
+        this.once = (...args) => (super.once(...args), emitOnce());
+        this.on = (...args) => (super.on(...args), emitOnce());
+      }
+    }
+    for (const options of [undefined, { signal }]) {
+      const emitter = new Impatient("event", 1);
+      assert.deepStrictEqual(await events.once(emitter, "event", options), [1]);
+      assert.deepStrictEqual(emitter.eventNames(), []);
+
+      const bare = { on: assert.fail, once: (type, listener) => void (type === "event" && listener(1)) };
+      assert.deepStrictEqual(await events.once(bare, "event", options), [1]);
+
+      const closed = new Impatient("close");
+      const iterator = events.on(closed, "event", { close: ["close", "end"], ...options });
+      assert.strictEqual((await iterator.next()).done, true);
+      assert.deepStrictEqual(closed.eventNames(), []);
+
+      const failed = new Impatient("error", new Error("failed"));
+      await assert.rejects(events.on(failed, "event", { close: ["end"], ...options }).next(), /failed/);
+      assert.deepStrictEqual(failed.eventNames(), []);
+    }
+  },
+
   async "a once() listener is called once"() {
     const EventEmitter = require("node:events");
     const count = { calls: 0 };

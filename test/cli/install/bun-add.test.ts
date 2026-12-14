@@ -2,6 +2,7 @@ import type { BunLockFile } from "bun";
 import { $, file, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "crypto";
+import { symlinkSync, writeFileSync } from "fs";
 import { access, appendFile, copyFile, mkdir, readlink, rm, writeFile } from "fs/promises";
 import {
   bunExe,
@@ -4509,5 +4510,120 @@ describe("-g and a package.json above the global directory", () => {
     expect(stdout.trim()).toBe(join(String(home), ".bun", "bin"));
     expect(await readdirSorted(globalDirOf(String(home)))).toEqual(entries);
     expect(exitCode).toBe(0);
+  });
+
+  // The cwd can have a package.json of its own, so the message says where none was found.
+  it.each(["update", "remove", "patch"])(
+    "`bun %s -g` names the global directory without a package.json",
+    async verb => {
+      using home = tempDir("bun-global-no-manifest-message", { "package.json": strayRoot() });
+
+      const { stderr, exitCode } = await runGlobal(String(home), verb, "pkg");
+      const line = stderr.split(/\r?\n/).find(line => line.includes("nothing to")) ?? "";
+      expect(line).toStartWith('No package.json in the global directory "');
+      expect(line).toEndWith(`${join(basename(String(home)), ".bun", "install", "global")}", so nothing to ${verb}`);
+      // The global bin directory is not created either.
+      expect(await readdirSorted(join(String(home), ".bun"))).toEqual(["install"]);
+      expect(await readdirSorted(globalDirOf(String(home)))).toEqual([]);
+      expect(exitCode).toBe(1);
+    },
+  );
+
+  // Before the global directory was the project of `-g`, `bun add -g` installed into the project above it and made
+  // the bins lead there. No global package owns those bins.
+  describe("bins that lead out of the global directory", () => {
+    const binDirOf = (home: string) => join(home, ".bun", "bin");
+    const leftoverLine = (name: string) => `- ${name} (bin with a missing target)`;
+
+    // `target` starts at `<home>/.bun`. On Windows a bin is a `.bunx` file beside a copy of the launcher. The layout
+    // of the `.bunx` file is in src/install/windows-shim/BinLinkingShim.rs.
+    function writeBin(home: string, name: string, ...target: string[]) {
+      if (!isWindows) return symlinkSync(join("..", ...target), join(binDirOf(home), name));
+      const flags = Buffer.alloc(2);
+      flags.writeUInt16LE(0xab30);
+      writeFileSync(
+        join(binDirOf(home), `${name}.bunx`),
+        Buffer.concat([Buffer.from(`${target.join("\\")}"\0`, "utf16le"), flags]),
+      );
+      writeFileSync(join(binDirOf(home), `${name}.exe`), "");
+    }
+    const binFiles = (...names: string[]) =>
+      isWindows ? names.flatMap(name => [`${name}.bunx`, `${name}.exe`]) : names;
+
+    function homeWithBins(files: Record<string, string> = {}) {
+      const home = tempDir("bun-global-leftover-bins", {
+        "package.json": strayRoot(),
+        "node_modules/live/cli.js": "",
+        "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+        // A program that is not a bin of a package.
+        ".bun/bin/program.exe": "",
+        ...files,
+      });
+      writeBin(String(home), "leftover", "..", "node_modules", "leftover", "cli.js");
+      writeBin(String(home), "live", "..", "node_modules", "live", "cli.js");
+      // The global directory can be empty because it was moved away. Its bins are not leftovers.
+      writeBin(String(home), "unreachable", "install", "global", "node_modules", "unreachable", "cli.js");
+      return home;
+    }
+    // On POSIX a dead link in the global bin directory may belong to another tool, so all of them stay.
+    const kept = [...binFiles(...(isWindows ? [] : ["leftover"]), "live", "unreachable"), "program.exe"].sort();
+    const all = [...binFiles("leftover", "live", "unreachable"), "program.exe"].sort();
+
+    const manifest = ".bun/install/global/package.json";
+    it.each([
+      ["has no package.json", {}, ["leftover"], "so nothing to remove", 1],
+      ["has an empty package.json", { [manifest]: "" }, ["leftover"], "file is empty", 1],
+      ["has a package.json that is not an object", { [manifest]: "[]" }, ["leftover"], "is not an Object", 1],
+      ["has a package.json of {}", { [manifest]: "{}" }, ["leftover"], "package.json is empty {}", 1],
+      ["has no dependencies", { [manifest]: '{"name":"g"}' }, ["leftover"], "doesn't have dependencies", 0],
+      [
+        "has other dependencies",
+        { [manifest]: JSON.stringify({ dependencies: { other: "file:../../../other" } }) },
+        ["leftover"],
+        "",
+        0,
+      ],
+      ["gets no package name", { [manifest]: '{"name":"g"}' }, [], "no package specified to remove", 0],
+    ] as const)(
+      "`bun remove -g` removes them on Windows when the global directory %s",
+      async (_, files, names, message, code) => {
+        using home = homeWithBins(files);
+
+        const first = await runGlobal(String(home), "remove", ...names);
+        expect(first.stderr).toContain(message);
+        expect({
+          printed: first.stderr.includes(leftoverLine("leftover")),
+          bins: await readdirSorted(binDirOf(String(home))),
+          manifest: (await file(join(String(home), manifest)).exists())
+            ? await file(join(String(home), manifest)).text()
+            : undefined,
+        }).toEqual({ printed: isWindows, bins: kept, manifest: files[manifest] });
+        expect(first.stderr).not.toContain(leftoverLine("live"));
+        expect(first.stderr).not.toContain(leftoverLine("unreachable"));
+        expect(first.exitCode).toBe(code);
+
+        const second = await runGlobal(String(home), "remove", ...names);
+        expect(second.stderr).not.toContain("bin with a missing target");
+        expect(await readdirSorted(binDirOf(String(home)))).toEqual(kept);
+        expect(second.exitCode).toBe(code);
+      },
+    );
+
+    it.each([
+      ["--dry-run", {}],
+      ["--dry-run", { [manifest]: '{"name":"g"}' }],
+      ["--no-save", {}],
+      ["--no-save", { [manifest]: '{"name":"g"}' }],
+      ["--config=dry-run.toml", {}],
+      ["--config=dry-run.toml", { [manifest]: '{"name":"g"}' }],
+    ])("`bun remove -g %s` keeps them", async (flag, files) => {
+      using home = homeWithBins({ "dry-run.toml": "[install]\ndryRun = true\n", ...files });
+
+      const { stderr, exitCode } = await runGlobal(String(home), "remove", "leftover", flag);
+      expect(stderr).toContain("nothing to remove");
+      expect(stderr).not.toContain("bin with a missing target");
+      expect(await readdirSorted(binDirOf(String(home)))).toEqual(all);
+      expect(exitCode).toBe(manifest in files ? 0 : 1);
+    });
   });
 });

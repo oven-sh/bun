@@ -104,6 +104,24 @@ describe("Intl.DateTimeFormat", () => {
     }
     expect(out).toMatchSnapshot();
   });
+
+  // tzdb 2026f: Cuba stays at -04 on 2026-11-01. macOS has the tz data of the system's ICU, which can be older.
+  test.skipIf(isMacOS)("America/Havana does not fall back on 2026-11-01", () => {
+    const havana = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "America/Havana",
+      hourCycle: "h23",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZoneName: "longOffset",
+    });
+    const instants = ["2025-11-02T05:00:00Z", "2026-11-01T04:59:00Z", "2026-11-01T05:00:00Z", "2026-12-01T12:00:00Z"];
+    expect(Object.fromEntries(instants.map(iso => [iso, havana.format(new Date(iso))]))).toEqual({
+      "2025-11-02T05:00:00Z": "00:00 GMT-05:00",
+      "2026-11-01T04:59:00Z": "00:59 GMT-04:00",
+      "2026-11-01T05:00:00Z": "01:00 GMT-04:00",
+      "2026-12-01T12:00:00Z": "08:00 GMT-04:00",
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

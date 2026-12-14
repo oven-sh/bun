@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "e565ef9f42b3b687fec9a9d90b7b2a758714e6f4";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1167-3a31a937";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -920,7 +920,7 @@ function icuBuild(wk: WebKitBuild): string[] {
   const libs = [...data, ...code];
   gen(wk, {
     outputs: libs,
-    inputs: [script],
+    inputs: [script, join(wk.W, "icu", "source.json")],
     cwd: wk.W,
     cmd: [
       // pwsh, which build.ts already runs under on Windows: Windows PowerShell

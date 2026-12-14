@@ -214,7 +214,23 @@ pub fn analyze_file<'s>(
     atoms: &Interner<'s>,
     arena: &'s Arena,
 ) -> (Bound<'s>, FileAnalysis<'s>) {
-    analyze::run(hir, options, inputs, &file, atoms, arena)
+    analyze::run(hir, options, inputs, &file, atoms, arena, None)
+}
+
+/// Changes a tree that is bound and folded, and returns whether it did.
+pub type ChangeTree<'f, 's> = &'f mut dyn FnMut(&mut File<'s>, &Bound<'s>, &Decisions<'s>) -> bool;
+
+/// `analyze_file()`, with the changes made before imports are looked for, if the format of the file is known by then.
+pub fn analyze_file_with_changes<'s>(
+    hir: &mut File<'s>,
+    options: BindOptions,
+    inputs: &FoldInputs<'s>,
+    file: FileInputs<'s>,
+    atoms: &Interner<'s>,
+    arena: &'s Arena,
+    change_tree: ChangeTree<'_, 's>,
+) -> (Bound<'s>, FileAnalysis<'s>) {
+    analyze::run(hir, options, inputs, &file, atoms, arena, Some(change_tree))
 }
 
 /// The bindings of a file that is neither folded nor scanned: those that `analyze_file` returns, unless they depend on

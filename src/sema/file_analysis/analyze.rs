@@ -1,11 +1,15 @@
-use super::{AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, has_live_top_level_await};
+use super::{
+    AnalyzedAgain, AnalyzedAgainFrom, ChangeTree, FileAnalysis, FileInputs,
+    has_live_top_level_await,
+};
 use crate::atom::Interner;
 use crate::bind::{BindOptions, Bound, bind_below_defines};
 use crate::fold::{FoldError, FoldInputs, FoldResult, fold_file};
 use crate::hir::{File, FileKind, Strictness};
-use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites};
+use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites, macro_import_symbols};
 use crate::module_format::{
     EsmSyntax, FormatDecision, ModuleFormat, decide_module_format, file_esm_syntax,
+    find_format_by_syntax,
 };
 use crate::session::Arena;
 use bun_core::file_steps::{self, FileStep};
@@ -31,13 +35,36 @@ pub(super) fn run<'s>(
     file: &FileInputs<'s>,
     atoms: &Interner<'s>,
     arena: &'s Arena,
+    change_tree: Option<ChangeTree<'_, 's>>,
 ) -> (Bound<'s>, FileAnalysis<'s>) {
     let names_in_place = inputs.names_in_place();
     let mut bound = bind(hir, options, inputs, atoms, arena);
     if bound.ran_out_of_stack {
         return (bound, FileAnalysis::default());
     }
-    let (mut folded, mut scan) = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+    let mut folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+    if let Some(change_tree) = change_tree
+        && let Some(format) = find_format_by_syntax(hir)
+        && (format == ModuleFormat::CommonJs || hir.strictness == Strictness::BySyntax)
+        && macro_import_symbols(hir, &bound).is_empty()
+    {
+        loop {
+            let has_sloppy_functions = hir.makes_sloppy_functions();
+            bound.runtime.set_module_goal(format, has_sloppy_functions);
+            if !change_tree(hir, &bound, &folded.decisions) {
+                break;
+            }
+            drop(bound);
+            bound = bind(hir, options, inputs, atoms, arena);
+            if bound.ran_out_of_stack {
+                return (bound, FileAnalysis::default());
+            }
+            folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+        }
+        // The goal of a file that was just bound.
+        bound.runtime.set_module_goal(ModuleFormat::CommonJs, false);
+    }
+    let mut scan = scan_folded_file(hir, &bound, inputs, file, &folded, atoms, arena);
     let decision = decide_format(hir, &bound, &folded, &scan);
     let format = decision.formats.get(file.declared_module_type);
     let has_sloppy_functions = hir.makes_sloppy_functions();
@@ -51,7 +78,8 @@ pub(super) fn run<'s>(
             if bound.ran_out_of_stack {
                 return (bound, FileAnalysis::default());
             }
-            (folded, scan) = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+            folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+            scan = scan_folded_file(hir, &bound, inputs, file, &folded, atoms, arena);
         }
     }
     bound.runtime.set_module_goal(format, has_sloppy_functions);
@@ -70,10 +98,7 @@ pub(super) fn run_again<'s>(
     arena: &'s Arena,
 ) -> Option<AnalyzedAgain<'s>> {
     let folded = match from {
-        AnalyzedAgainFrom::Folding => {
-            let _step = file_steps::count(FileStep::Fold);
-            fold_file(hir, bound, inputs, file, atoms, arena)
-        }
+        AnalyzedAgainFrom::Folding => fold_bound_file(hir, bound, inputs, file, atoms, arena),
         AnalyzedAgainFrom::ImportScan => FoldResult {
             decisions: previous.decisions,
             errors: previous
@@ -201,12 +226,9 @@ fn fold_bound_file<'s>(
     file: &FileInputs<'s>,
     atoms: &Interner<'s>,
     arena: &'s Arena,
-) -> (FoldResult<'s>, ImportScan<'s>) {
-    let step = file_steps::count(FileStep::Fold);
-    let folded = fold_file(hir, bound, inputs, file, atoms, arena);
-    drop(step);
-    let scan = scan_folded_file(hir, bound, inputs, file, &folded, atoms, arena);
-    (folded, scan)
+) -> FoldResult<'s> {
+    let _step = file_steps::count(FileStep::Fold);
+    fold_file(hir, bound, inputs, file, atoms, arena)
 }
 
 #[inline(never)]

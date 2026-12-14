@@ -61,7 +61,10 @@ JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject* globalObject,
     if (globalObject->vm().hasCompiledCode()) [[unlikely]]
         JSC::AOT::didRejectRequire(globalObject, specifier);
 #endif
-    return JSC::createTypeError(globalObject, makeString("require() async module \""_s, specifier, "\" is unsupported. use \"await import()\" instead."_s));
+    auto& vm = JSC::getVM(globalObject);
+    auto* error = JSC::createTypeError(globalObject, makeString("require() async module \""_s, specifier, "\" is unsupported. use \"await import()\" instead."_s));
+    error->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), JSC::jsNontrivialString(vm, "ERR_REQUIRE_ASYNC_MODULE"_s), 0);
+    return error;
 }
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)

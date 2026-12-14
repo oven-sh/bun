@@ -91,6 +91,10 @@ impl<'a> EnvMap<'a> {
         self.map.get(&EnvStr::Slice(key)).map(EnvStr::slice)
     }
 
+    pub(crate) fn remove(&mut self, key: &EnvStr<'a>) -> Option<EnvStr<'a>> {
+        self.map.remove(key)
+    }
+
     pub(crate) fn clone(&self) -> Self {
         EnvMap {
             map: self.map.clone().expect("OOM"),

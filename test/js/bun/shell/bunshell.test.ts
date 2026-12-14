@@ -1658,6 +1658,39 @@ describe("deno_task", () => {
       .stdout("1 testing test this out\n")
       .runAsTest("exported vars 2");
 
+    const print = { raw: `${BUN} -p '[process.env.VAR, process.env.OTHER].join()'` };
+
+    TestBuilder.command`VAR=1 && export VAR && ${print} && echo $VAR`
+      .env(bunEnv)
+      .stdout("1,\n1\n")
+      .runAsTest("export of a variable that has a value");
+
+    TestBuilder.command`export VAR=1 && export VAR && ${print} && echo $VAR`
+      .env(bunEnv)
+      .stdout("1,\n1\n")
+      .runAsTest("export of an exported variable keeps its value");
+
+    TestBuilder.command`export VAR=1; VAR=2; ${print}; echo $VAR; OTHER=3; ${print}`
+      .env({ ...bunEnv, OTHER: "0" })
+      .stdout("2,0\n2\n2,3\n")
+      .runAsTest("an assignment to an exported variable is exported");
+
+    TestBuilder.command`VAR=1; export VAR=2; echo $VAR; ${print}; VAR=3; echo $VAR; ${print}`
+      .env(bunEnv)
+      .stdout("2\n2,\n3\n3,\n")
+      .runAsTest("export with a value replaces the variable's value");
+
+    TestBuilder.command`export VAR; VAR=1; ${print}; (VAR=2; ${print}); ${print}`
+      .env(bunEnv)
+      .stdout("1,\n2,\n1,\n")
+      .runAsTest("a variable that is exported before it has a value");
+
+    TestBuilder.command`PWD=x; OLDPWD=y; cd sub; [[ $PWD != x ]] && [[ $OLDPWD != y ]] && echo "the folders"`
+      .directory("sub")
+      .env({ PATH: process.env.PATH })
+      .stdout("the folders\n")
+      .runAsTest("cd sets PWD and OLDPWD after an assignment to them");
+
     // `export` is a declaration utility: a `NAME=value` operand expands like
     // an assignment, with no field splitting of the substitution output.
     TestBuilder.command`export NAME=$(echo "hello world") && echo "NAME=[$NAME] world=[$world]"`

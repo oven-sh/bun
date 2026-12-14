@@ -1642,16 +1642,17 @@ impl<'a> ShellExecEnv<'a> {
         // `init()` with `in_init = true`) still exports the resolved cwd.
         if !in_init {
             let oldpwd = EnvStr::Refcounted(self.__prev_cwd.clone());
-            self.export_env.insert(EnvStr::Slice(b"OLDPWD"), oldpwd);
+            self.export_var(EnvStr::Slice(b"OLDPWD"), Some(oldpwd));
         }
         let pwd = EnvStr::Refcounted(self.__cwd.clone());
-        self.export_env.insert(EnvStr::Slice(b"PWD"), pwd);
+        self.export_var(EnvStr::Slice(b"PWD"), Some(pwd));
 
         Ok(())
     }
 
     /// Routes `label = value` into an env map depending on where the
-    /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell).
+    /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell, or
+    /// export if `FOO` is exported).
     pub(crate) fn assign_var(
         &mut self,
         label: EnvStr<'a>,
@@ -1660,7 +1661,21 @@ impl<'a> ShellExecEnv<'a> {
     ) {
         match assign_ctx {
             AssignCtx::Cmd => self.cmd_local_env.insert(label, value),
+            AssignCtx::Shell if self.export_env.get(label.slice()).is_some() => {
+                self.export_env.insert(label, value)
+            }
             AssignCtx::Shell => self.shell_env.insert(label, value),
+        }
+    }
+
+    /// `export label=value`, or `export label` without a value. `shell_env` is read before `export_env`, so a name is
+    /// only in one of them.
+    pub(crate) fn export_var(&mut self, label: EnvStr<'a>, value: Option<EnvStr<'a>>) {
+        let unexported = self.shell_env.remove(&label);
+        match value.or(unexported) {
+            Some(value) => self.export_env.insert(label, value),
+            None if self.export_env.get(label.slice()).is_some() => {}
+            None => self.export_env.insert(label, EnvStr::Slice(b"")),
         }
     }
 

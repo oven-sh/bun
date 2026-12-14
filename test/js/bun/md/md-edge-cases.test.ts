@@ -1520,10 +1520,17 @@ describe("ansi renderer line wrapping", () => {
       ]);
     });
 
+    test.each([0, 1, 2, 3, 4, 5, 6, 7])("a long word of flags after %d letters wraps between two flags", letters => {
+      const firstRow = Math.floor((20 - letters) / 2);
+      const wrapped = ["a".repeat(letters) + flag.repeat(firstRow)];
+      for (let rest = 100 - firstRow; rest > 0; rest -= 10) wrapped.push(flag.repeat(Math.min(rest, 10)));
+      expect(lines(`${"a".repeat(letters)}${flag.repeat(100)}\n`, 20)).toEqual(wrapped);
+    });
+
     test("a wide character that does not fit at the end of a line starts the next line", () => {
-      expect(lines("xxxx 安安安安\n", 6)).toEqual(["xxxx", "安安安", "安"]);
-      expect(lines(`xxxx ${heart.repeat(4)}\n`, 6)).toEqual(["xxxx", heart.repeat(3), heart]);
-      expect(lines("aa `cd`安安安安\n", 6)).toEqual(["aa", "cd安安", "安安"]);
+      expect(lines("xxxx 安安安安\n", 6)).toEqual(["xxxx ", "安安安", "安"]);
+      expect(lines(`xxxx ${heart.repeat(4)}\n`, 6)).toEqual(["xxxx ", heart.repeat(3), heart]);
+      expect(lines("aa `cd`安安安安\n", 6)).toEqual(["aa cd", "安安安", "安"]);
     });
   });
 });

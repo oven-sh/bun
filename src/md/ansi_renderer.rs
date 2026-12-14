@@ -815,16 +815,19 @@ impl<'a> AnsiRenderer<'a> {
                 let mut rest = word;
                 while !rest.is_empty() {
                     let r = max.saturating_sub(self.col);
-                    let mut cut = if r == 0 { 0 } else { visible_index_at(rest, r) };
+                    if r == 0 {
+                        self.wrap_break();
+                        continue;
+                    }
+                    let mut cut = visible_index_at(rest, r);
                     if cut == 0 {
-                        // Not even one grapheme cluster fits in the rest of
-                        // the line. A fresh line has the most room there is.
-                        let one = first_cluster_end(rest);
+                        // The first grapheme cluster is wider than the rest
+                        // of the line. A fresh line has the most room there is.
                         if self.col > indent {
-                            self.break_before(visible_width(&rest[0..one]));
+                            self.wrap_break();
                             continue;
                         }
-                        cut = one;
+                        cut = first_cluster_end(rest);
                     }
                     self.write_raw(&rest[0..cut]);
                     self.col += visible_width(&rest[0..cut]);

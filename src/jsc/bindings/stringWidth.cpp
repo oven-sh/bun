@@ -1192,6 +1192,7 @@ struct WTF8Decoded {
     char32_t codePoint;
     uint8_t length;
 };
+static constexpr size_t kMaxWTF8SequenceLength = 4;
 
 // The codepoint at `p`, as visibleUTF8Width() decodes it: a sequence that
 // `end` cuts short is U+FFFD.
@@ -1211,6 +1212,7 @@ static WTF8Decoded decodeWTF8(const uint8_t* p, const uint8_t* end)
 // A walk that stops after a few clusters looks for the next escape sequence
 // in a window of the text, not in all of a long text.
 static constexpr size_t kEscapeScanWindow = 256;
+static_assert(kEscapeScanWindow > kMaxWTF8SequenceLength);
 
 // Walks UTF-8 `input` one grapheme cluster at a time. Escape sequences are
 // zero-width and do not end a cluster. `onCluster(offset, closedWidth)` runs
@@ -1225,25 +1227,23 @@ static size_t walkUTF8Clusters(std::span<const uint8_t> input, const OnCluster& 
     const uint8_t* p = begin;
 
     while (p != end) {
-        const uint8_t* windowEnd = end;
-        if (static_cast<size_t>(end - p) > kEscapeScanWindow) {
-            // Not between the bytes of a codepoint: they can be the two of a C1 introducer.
-            windowEnd = p + kEscapeScanWindow;
-            while (windowEnd != p + 1 && (*windowEnd & 0xC0) == 0x80)
-                windowEnd--;
-        }
+        const bool isWindow = static_cast<size_t>(end - p) > kEscapeScanWindow;
+        const uint8_t* const windowEnd = isWindow ? p + kEscapeScanWindow : end;
         const uint8_t* const esc = findEscapeIntroducerUTF8(p, windowEnd);
         const uint8_t* const runEnd = esc ? esc : windowEnd;
-        while (p != runEnd) {
+        // A window does not end the run. An introducer can begin unseen in
+        // its last byte, so a codepoint that can reach that byte waits for
+        // the next window.
+        const uint8_t* const decodeEnd = !esc && isWindow ? windowEnd - kMaxWTF8SequenceLength : runEnd;
+        while (p < decodeEnd) {
             const WTF8Decoded decoded = decodeWTF8(p, runEnd);
             if (stepper.add(decoded.codePoint) && !onCluster(static_cast<size_t>(p - begin), stepper.closedWidth()))
                 return stepper.closedWidth();
             p += decoded.length;
         }
-        if (!esc)
-            continue;
         // *esc is an introducer, so consumeANSI() always makes progress.
-        p = ANSI::consumeANSI<true>(esc, end);
+        if (esc)
+            p = ANSI::consumeANSI<true>(esc, end);
     }
     return stepper.width();
 }

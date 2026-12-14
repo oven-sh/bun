@@ -539,12 +539,12 @@ impl Analysis<'_> {
                 self.record(witness);
             }
             if is_all && let Some(complexity) = ambiguity.complexity() {
+                let goal = std::mem::replace(&mut bound, complexity);
                 let steep = Complexity::Polynomial(measure::MAX_DEGREE);
                 // `(?!.{254})` makes what follows it constant, but the constant can explode.
-                if !self.pattern.counts.is_empty() && complexity <= steep && steep < bound {
-                    self.measure(all_paths, bound, complexity, false);
+                if !self.pattern.counts.is_empty() && bound <= steep && steep < goal {
+                    self.measure(all_paths, goal, bound, false);
                 }
-                bound = complexity;
             }
         }
         bound

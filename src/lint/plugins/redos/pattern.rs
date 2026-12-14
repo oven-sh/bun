@@ -84,6 +84,8 @@ pub(super) struct Pattern {
     pub(super) root: Term,
     /// What is in the groups that a backreference refers to.
     pub(super) groups: Vec<Term>,
+    /// Of each group, what it reads if that is one character and the group [`is_local`].
+    pub(super) delimiters: Vec<Option<Set>>,
     /// Where each quantified element is in the source.
     pub(super) places: Vec<Range<u32>>,
     pub(super) alphabet: Alphabet,
@@ -127,6 +129,15 @@ impl Pattern {
         Some(Pattern {
             root,
             alphabet: Alphabet::new(&lowering.sets.items, budget)?,
+            delimiters: lowering
+                .groups
+                .iter()
+                .zip(&lowering.referenced)
+                .map(|(term, node)| match *term {
+                    Term::Read(set) if is_local(*node) => Some(set),
+                    _ => None,
+                })
+                .collect(),
             groups: lowering.groups,
             places: lowering.places,
             is_sticky: flags.sticky,
@@ -205,20 +216,13 @@ fn is_always_set(group: Node, reference: Node) -> bool {
         })
 }
 
-/// The characters of each text that a group like `("|')` or `(["'])` captures, if all references follow it in its alternative.
-fn texts_of(group: Node<'_>) -> Option<Vec<Vec<Node<'_>>>> {
-    let (
-        Kind::CapturingGroup {
-            alternatives,
-            references,
-            ..
-        },
-        parent,
-    ) = (group.kind(), group.parent()?)
+/// Whether all references to `group` follow it in its alternative.
+fn is_local(group: Node) -> bool {
+    let (Kind::CapturingGroup { references, .. }, Some(parent)) = (group.kind(), group.parent())
     else {
-        return None;
+        return false;
     };
-    let follows = |it: Node| {
+    references.iter().all(|it| {
         matches!(
             it.kind(),
             Kind::Backreference {
@@ -227,6 +231,13 @@ fn texts_of(group: Node<'_>) -> Option<Vec<Vec<Node<'_>>>> {
             }
         ) && encloses(parent, it)
             && is_always_set(group, it)
+    })
+}
+
+/// The characters of each text that a group like `("|')` or `(["'])` captures, if it [`is_local`].
+fn texts_of(group: Node<'_>) -> Option<Vec<Vec<Node<'_>>>> {
+    let Kind::CapturingGroup { alternatives, .. } = group.kind() else {
+        return None;
     };
     let texts: Vec<Vec<Node>> = alternatives
         .iter()
@@ -257,7 +268,7 @@ fn texts_of(group: Node<'_>) -> Option<Vec<Vec<Node<'_>>>> {
         _ => texts,
     };
     let is_literal = !texts.is_empty() && texts.iter().flatten().all(|it| it.character().is_some());
-    (is_literal && references.iter().all(follows)).then_some(texts)
+    (is_literal && is_local(group)).then_some(texts)
 }
 
 /// Adds the other cases of the ASCII letters, and normalizes.

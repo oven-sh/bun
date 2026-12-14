@@ -12,6 +12,7 @@ use super::{unicode, wtf8};
 use bun_core::strings;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 /// `RegExpValidator`'s and `RegExpParser`'s options.
 #[derive(Copy, Clone, Debug)]
@@ -436,7 +437,8 @@ struct Validator<'s, 'h> {
     last_range: (f64, f64),
     last_str_value: Vec<u8>,
     last_assertion_is_quantifiable: bool,
-    num_capturing_parens: i32,
+    /// Counting takes a pass over the pattern, and only `\1` and the like need it.
+    num_capturing_parens: OnceCell<i32>,
 
     /// Outermost first.
     disjunctions: Vec<Disjunction>,
@@ -627,7 +629,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             last_range: (0.0, f64::INFINITY),
             last_str_value: Vec::new(),
             last_assertion_is_quantifiable: false,
-            num_capturing_parens: 0,
+            num_capturing_parens: OnceCell::new(),
             disjunctions: Vec::new(),
             names: Vec::new(),
             group_names: Vec::new(),
@@ -781,11 +783,9 @@ impl<'s, 'h> Validator<'s, 'h> {
         self.at(self.index + self.width).0
     }
 
-    fn next_code_points(&self) -> (i32, i32, i32) {
+    fn next_code_points(&self) -> (i32, i32) {
         let (cp2, w2) = self.at(self.index + self.width);
-        let (cp3, w3) = self.at(self.index + self.width + w2);
-        let (cp4, _) = self.at(self.index + self.width + w2 + w3);
-        (cp2, cp3, cp4)
+        (cp2, self.at(self.index + self.width + w2).0)
     }
 
     #[inline]
@@ -813,7 +813,7 @@ impl<'s, 'h> Validator<'s, 'h> {
 
     fn eat3(&mut self, a: u8, b: u8, c: u8) -> bool {
         if self.is(a) {
-            let (cp2, cp3, _) = self.next_code_points();
+            let (cp2, cp3) = self.next_code_points();
             if cp2 == i32::from(b) && cp3 == i32::from(c) {
                 self.advance();
                 self.advance();
@@ -1153,7 +1153,7 @@ impl<'s, 'h> Validator<'s, 'h> {
 
     fn consume_pattern(&mut self) -> Consumed<()> {
         let start = self.pos();
-        self.num_capturing_parens = self.count_capturing_parens();
+        self.num_capturing_parens.take();
         self.clear_group_specifiers();
 
         self.handler.on_pattern_enter(start);
@@ -1210,31 +1210,32 @@ impl<'s, 'h> Validator<'s, 'h> {
         }
     }
 
-    fn count_capturing_parens(&mut self) -> i32 {
-        let start = self.index;
+    fn num_capturing_parens(&self) -> i32 {
+        *self
+            .num_capturing_parens
+            .get_or_init(|| self.count_capturing_parens())
+    }
+
+    fn count_capturing_parens(&self) -> i32 {
+        let mut index = self.start;
         let mut in_class = false;
-        let mut escaped = false;
         let mut count = 0i32;
-        while self.cp != EOF {
-            if escaped {
-                escaped = false;
-            } else if self.is(b'\\') {
-                escaped = true;
-            } else if self.is(b'[') {
-                in_class = true;
-            } else if self.is(b']') {
-                in_class = false;
-            } else if self.is(b'(') && !in_class {
-                let (cp2, cp3, cp4) = self.next_code_points();
-                if cp2 != i32::from(b'?')
-                    || (cp3 == i32::from(b'<') && cp4 != i32::from(b'=') && cp4 != i32::from(b'!'))
-                {
-                    count = count.saturating_add(1);
-                }
+        while let (cp, width) = self.at(index)
+            && cp != EOF
+        {
+            index += width;
+            match u8::try_from(cp) {
+                Ok(b'\\') => index += self.at(index).1,
+                Ok(b'[') => in_class = true,
+                Ok(b']') => in_class = false,
+                Ok(b'(') if !in_class => match self.source[index..self.end] {
+                    [b'?', b'<', b'=' | b'!', ..] => {}
+                    [b'?', ref rest @ ..] if !rest.starts_with(b"<") => {}
+                    _ => count = count.saturating_add(1),
+                },
+                _ => {}
             }
-            self.advance();
         }
-        self.rewind(start);
         count
     }
 
@@ -1689,14 +1690,14 @@ impl<'s, 'h> Validator<'s, 'h> {
         });
         match number {
             0 => self.oxc_stops(self.index),
-            _ if number <= self.num_capturing_parens => None,
+            _ if number <= self.num_capturing_parens() => None,
             _ => Some(self.oxc_unknown_group_number(self.index - 1, self.index + digits.len())),
         }
     }
 
     #[cold]
     fn oxc_unknown_group_number(&self, start: usize, end: usize) -> Oxc {
-        let help = match self.num_capturing_parens {
+        let help = match self.num_capturing_parens() {
             0 => Cow::Borrowed("There are no capturing groups defined in this pattern"),
             1 => Cow::Borrowed("This pattern only has 1 capturing group"),
             count => Cow::Owned(format!("This pattern only has {count} capturing groups")),
@@ -1711,7 +1712,7 @@ impl<'s, 'h> Validator<'s, 'h> {
         let start = self.index;
         if self.eat_decimal_escape() {
             let n = self.last_int_value;
-            if n <= self.num_capturing_parens {
+            if n <= self.num_capturing_parens() {
                 self.handler.on_backreference(
                     start as u32 - 1,
                     self.index as u32,

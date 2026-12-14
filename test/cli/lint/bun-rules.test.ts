@@ -2542,6 +2542,20 @@ describe.concurrent("bun/no-redos", () => {
         /\W[^"]*(?:(?:b+ü{2,}[ab])b*s){2}(?:[^é]){2,}(?:(?:.\S{2}[^é]{0}){2,}\S*a+|[^"]0)|A(?!(?:..b+|).+)[\w=].+a{2}/iu,
       ],
     },
+    "a backreference to one character": {
+      "O(n^2)": [/(\w)\1*$/, /(\W)\w*\1?\w*!$/],
+      "exponential": [
+        /^(.)(?:\1|a)*$/,
+        /^(.)(?:(?!\1)\w|\d)*$/,
+        /^(.)(?:\w|\w|\w|\w){8}(?:\w|\w|\w|\w){8}(?:\1|(?!\1).)*$/,
+      ],
+      // Inputs with few different characters are fast, which says nothing about the others.
+      "unknown": [/%(\W)(?:(?!\1)[^])*\1/],
+    },
+    "a lookahead keeps alternatives apart": {
+      linear: [/^(?:ab|(?!ab)[^])*c/, /^(?:.{20}d|(?:ab|(?!ab)[^])*c)/],
+      exponential: [/^(?:ab|(?!ac)[^])*c/, /^(?:.{20}d|(?:\w|\w|\w|\w){8}(?:\w|\w|\w|\w){8}(?:ab|(?!ab)[^])*c)/],
+    },
     "around 64 different characters": {
       "exponential": [62, 63, 64, 65, 200].map(length => {
         const text = String.fromCharCode(...Array.from({ length }, (_, i) => 0x4e00 + i));
@@ -2581,6 +2595,17 @@ describe.concurrent("bun/no-redos", () => {
     };
     const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js", "b.js"]);
     expect([reported(stdout), reported(stdout, "b.js")]).toEqual([["1 bun/no-redos", "2 bun/no-redos"], []]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("growth that is allowed does not use up the budget", async () => {
+    const rules = { "bun/no-redos": [2, { maxComplexity: "quadratic", reportUnknown: true }] };
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules }),
+      "a.js": `${/a(?:\b[^a]|a{0,50}(?=\wb))*"*$/s};\n${/(a+)+$/};`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual(["2 bun/no-redos"]);
     expect(exitCode).toBe(1);
   });
 

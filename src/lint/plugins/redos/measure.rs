@@ -2,7 +2,7 @@
 
 use super::alphabet::Word;
 use super::ambiguity::Witness;
-use super::machine::Machine;
+use super::machine::{Machine, Run};
 use super::pattern::Pattern;
 use super::program::{Model, Program};
 use super::{Budget, Complexity, LINEAR};
@@ -18,9 +18,9 @@ const DOUBLINGS: usize = 32;
 /// recheck's `maxDegree`. What is steeper takes too many steps on a short input.
 pub(super) const MAX_DEGREE: u32 = 4;
 
-/// The steps on each input that a pattern was run on, and the work that it took. That is spent again each time, so
-/// this has no effect on a verdict.
-pub(super) type Runs = FxHashMap<Word, (u64, usize)>;
+/// The runs of a pattern, by their input without its last letter. The work is spent again each time, so this has no
+/// effect on a verdict.
+pub(super) type Runs = FxHashMap<Word, Vec<Run>>;
 
 pub(super) struct Matcher<'a> {
     machine: Machine<'a>,
@@ -45,9 +45,7 @@ impl<'a> Matcher<'a> {
 
     /// How the steps grow with the repetitions of the pumps, if that is at most `bound`. `None`: out of budget.
     pub(super) fn growth(&mut self, witness: &Witness, bound: Complexity) -> Option<Complexity> {
-        if witness.complexity > Complexity::Polynomial(MAX_DEGREE)
-            && let Some(complexity) = self.explosion(witness)?
-        {
+        if let Some(complexity) = self.explosion(witness)? {
             return Some(complexity);
         }
         let [a, b, c] = [
@@ -94,7 +92,10 @@ impl<'a> Matcher<'a> {
     }
 
     /// How steep the growth is if a short input takes too many steps, even if a count ends the growth later.
-    fn explosion(&mut self, witness: &Witness) -> Option<Option<Complexity>> {
+    pub(super) fn explosion(&mut self, witness: &Witness) -> Option<Option<Complexity>> {
+        if witness.complexity <= Complexity::Polynomial(MAX_DEGREE) {
+            return Some(None);
+        }
         let mut before = self.steps(witness, 4)?;
         for count in [8, 16, 32, 64, 128, 256] {
             let steps = self.steps(witness, count)?;
@@ -127,16 +128,20 @@ impl<'a> Matcher<'a> {
             input.extend_from_slice(&pump.repeat(count));
         }
         input.extend_from_slice(&witness.suffix);
+        let (&last, rest) = input.split_last()?;
         let mut runs = self.runs.borrow_mut();
-        if let Some(&(steps, work)) = runs.get(&input) {
-            self.budget.spend(work)?;
-            return Some(steps);
+        if let Some(run) = runs
+            .get(rest)
+            .and_then(|it| it.iter().find(|it| it.last_letters.has(last)))
+        {
+            self.budget.spend(run.work)?;
+            return Some(run.steps);
         }
-        let before = self.budget.left();
-        let steps = self
+        let run = self
             .machine
             .run(&input, TOO_MANY_STEPS * TOO_MANY_STEPS, self.budget)?;
-        runs.insert(input, (steps, before - self.budget.left()));
-        Some(steps)
+        input.pop();
+        runs.entry(input).or_default().push(run);
+        Some(run.steps)
     }
 }

@@ -42,6 +42,17 @@ pub(super) struct Letters<const N: usize>([u64; N]);
 impl<const N: usize> Letters<N> {
     pub(super) const NONE: Self = Letters([0; N]);
 
+    pub(super) fn only(letter: Letter) -> Self {
+        let mut letters = Self::NONE;
+        letters.insert(letter);
+        letters
+    }
+
+    /// This or its complement, whichever has `letter`.
+    pub(super) fn side_of(self, letter: Letter) -> Self {
+        if self.has(letter) { self } else { !self }
+    }
+
     pub(super) fn insert(&mut self, letter: Letter) {
         self.0[usize::from(letter / 64)] |= 1 << (letter % 64);
     }
@@ -132,11 +143,19 @@ fn most_readable(start: u32, end: u32) -> (usize, u32) {
 pub(super) struct Alphabet {
     /// A character of each letter, the most readable first.
     pub(super) characters: Vec<u32>,
-    /// The letters of each set that it was made from.
+    /// The letters of each set that it was made from, and then each letter alone.
     pub(super) sets: Vec<Letters<WIDE>>,
 }
 
 impl Alphabet {
+    /// For each letter of `set`, the set that has only that.
+    pub(super) fn singletons(&self, set: u32) -> impl DoubleEndedIterator<Item = u32> {
+        let first = self.sets.len() - self.characters.len();
+        (0..self.characters.len())
+            .filter(move |it| self.sets[set as usize].has(*it as Letter))
+            .map(move |it| (first + it) as u32)
+    }
+
     /// The alphabet fits in `N` words.
     pub(super) fn set<const N: usize>(&self, set: u32) -> Letters<N> {
         Letters(std::array::from_fn(|it| self.sets[set as usize].0[it]))
@@ -201,7 +220,11 @@ impl Alphabet {
             letters
         };
         Some(Alphabet {
-            sets: sets.iter().map(letters_of).collect(),
+            sets: sets
+                .iter()
+                .map(letters_of)
+                .chain((0..ranked.len()).map(|it| Letters::only(it as Letter)))
+                .collect(),
             characters: ranked.into_iter().map(|it| it & 0xFF_FFFF).collect(),
         })
     }

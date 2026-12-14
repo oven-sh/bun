@@ -63,7 +63,9 @@ pub(super) enum Model {
     Unrolled,
     /// Also, a large count is a loop. That is smaller, and shows the ambiguity of `(a|a){40}`, which is finite.
     Looped,
-    /// Also, a lookbehind is read like other text, and other assertions are left out. Only good for guessing inputs.
+    /// Like `Looped`, but `(.)x\1` is `axa|bxb|..`. That holds for inputs with one character for each letter, like all that are measured.
+    Spelled,
+    /// Like `Looped`, but a lookbehind is read like other text, and other assertions are left out. Only good for guessing inputs.
     Flat,
 }
 
@@ -117,6 +119,7 @@ impl Program {
             model,
             instructions,
             differences: Differences::default(),
+            captured: vec![None; pattern.groups.len()],
             budget,
         };
         let cx = Context {
@@ -146,6 +149,8 @@ struct Compiler<'a> {
     model: Model,
     instructions: Vec<Instruction>,
     differences: Differences,
+    /// For [`Model::Spelled`], the letter of each group in the copy that is being made.
+    captured: Vec<Option<Set>>,
     budget: &'a Budget,
 }
 
@@ -153,6 +158,55 @@ impl Compiler<'_> {
     fn push(&mut self, instruction: Instruction) -> Pc {
         self.instructions.push(instruction);
         self.instructions.len() as Pc - 1
+    }
+
+    /// What `term` reads, if that is one letter.
+    fn as_read(&self, term: &Term, cx: Context) -> Option<Set> {
+        match term {
+            Term::Read(set) => Some(*set),
+            Term::Reference { group, .. } if !cx.is_copy => self.captured[*group as usize],
+            Term::Sequence(terms) if let [only @ Term::Reference { .. }] = &terms[..] => {
+                self.as_read(only, cx)
+            }
+            _ => None,
+        }
+    }
+
+    fn sequence(&mut self, mut terms: &[Term], mut next: Pc, cx: Context) -> Option<Pc> {
+        let pattern = self.pattern;
+        let delimiter = |(index, term): (usize, &Term)| match *term {
+            Term::Capture(group) => {
+                Some((index, group as usize, pattern.delimiters[group as usize]?))
+            }
+            _ => None,
+        };
+        if self.model == Model::Spelled
+            && !cx.is_copy
+            && cx.depth < MAX_DEPTH
+            && let Some((index, group, set)) = terms.iter().enumerate().find_map(delimiter)
+        {
+            next = pattern
+                .alphabet
+                .singletons(set)
+                .try_rfold(FAIL, |others, letter| {
+                    self.captured[group] = Some(letter);
+                    let rest = self.sequence(
+                        &terms[index + 1..],
+                        next,
+                        Context {
+                            depth: cx.depth + 1,
+                            ..cx
+                        },
+                    )?;
+                    let copy = self.term(&Term::Read(letter), rest, cx)?;
+                    Some(self.push(Instruction::Split(copy, others)))
+                })?;
+            self.captured[group] = None;
+            terms = &terms[..index];
+        }
+        terms
+            .iter()
+            .try_rfold(next, |next, it| self.term(it, next, cx))
     }
 
     /// Where to start to match `term` and go on at `next`.
@@ -176,9 +230,7 @@ impl Compiler<'_> {
             Term::Sequence(ref terms) if is_backward => terms
                 .iter()
                 .try_fold(next, |next, it| self.term(it, next, cx))?,
-            Term::Sequence(ref terms) => terms
-                .iter()
-                .try_rfold(next, |next, it| self.term(it, next, cx))?,
+            Term::Sequence(ref terms) => self.sequence(terms, next, cx)?,
             Term::Choice(ref terms) => terms.iter().try_rfold(FAIL, |rest, it| {
                 let first = self.term(it, next, cx)?;
                 Some(if rest == FAIL {
@@ -218,7 +270,7 @@ impl Compiler<'_> {
                 negate,
                 ref body,
             } => {
-                let is_peek = matches!(**body, Term::Read(_));
+                let is_peek = self.as_read(body, cx).is_some();
                 // While it decides a lookbehind, the automaton sees one character ahead.
                 self.differences.in_lookbehinds |=
                     is_backward && direction == Direction::Forward && !is_peek;
@@ -275,6 +327,9 @@ impl Compiler<'_> {
                 group,
                 next,
             }),
+            Term::Reference { .. } if let Some(set) = self.as_read(term, cx) => {
+                self.term(&Term::Read(set), next, cx)?
+            }
             Term::Reference {
                 group,
                 can_be_unset,
@@ -304,7 +359,7 @@ impl Compiler<'_> {
         let (mut min, mut max) = (repeat.min, repeat.max);
         let mut can_skip = false;
         self.differences.in_counts |= repeat.has_lost_limit;
-        if matches!(self.model, Model::Looped | Model::Flat) {
+        if matches!(self.model, Model::Looped | Model::Spelled | Model::Flat) {
             let is_large = |count: u32| count > 1 && count.saturating_mul(cx.copies) > SMALL_COUNT;
             if matches!(repeat.body, Term::Read(_)) {
                 if is_large(max - min) {

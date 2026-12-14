@@ -144,6 +144,7 @@ fn analyze(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
         pattern: &pattern,
         allowed,
         runs: &RefCell::default(),
+        ceiling: Complexity::Exponential,
         worst: None,
     };
     let is_safe = if pattern.alphabet.characters.len() <= u64::BITS as usize {
@@ -207,17 +208,28 @@ fn attack(pattern: &Pattern, witness: Witness) -> Attack {
     }
 }
 
+/// Only for leaving out a search that cannot find anything. To steer one by it would change which inputs are tried.
+fn upper_bound<const N: usize>(paths: &Paths<N>, counted: Counted) -> Complexity {
+    Ambiguity::new(paths, Wanted::Worst, counted, &Budget::small())
+        .complexity()
+        .unwrap_or(Complexity::Exponential)
+}
+
 /// What is known about one [`Model`] of the pattern.
 struct Study {
     program: Program,
     /// The pattern is no slower than this.
     bound: Complexity,
+    /// A witness can be steep enough for [`Matcher::explosion`].
+    can_explode: bool,
 }
 
 struct Analysis<'a> {
     pattern: &'a Pattern,
     allowed: Complexity,
     runs: &'a RefCell<Runs>,
+    /// No input that can be measured is slower than this.
+    ceiling: Complexity,
     /// The worst that is known to happen, if that is more than allowed.
     worst: Option<Witness>,
 }
@@ -229,6 +241,10 @@ const MAX_LETTERS: usize = 8;
 impl Analysis<'_> {
     fn to_beat(&self) -> Complexity {
         self.worst.as_ref().map_or(self.allowed, |it| it.complexity)
+    }
+
+    fn is_worth_measuring(&self, goal: Complexity) -> bool {
+        goal.min(self.ceiling) > self.to_beat()
     }
 
     /// Once there is something to report, a higher degree is worth less work.
@@ -264,6 +280,14 @@ impl Analysis<'_> {
         } else {
             bound
         };
+        // A ceiling says nothing about such constants.
+        if highest > self.to_beat()
+            && !looped.can_explode
+            && self.pattern.delimiters.iter().any(Option::is_some)
+            && let Some(ceiling) = self.ceiling::<N>()
+        {
+            self.ceiling = ceiling;
+        }
         let looks_behind = looped.program.differences.in_lookbehinds;
         let flat = if looks_behind {
             self.study::<N>(Model::Flat)
@@ -272,7 +296,7 @@ impl Analysis<'_> {
         };
         let mut is_complete = true;
         for (study, goal) in [(Some(looped), highest), (unrolled, bound), (flat, bound)] {
-            if goal > self.to_beat()
+            if self.is_worth_measuring(goal)
                 && let Some(study) = study
             {
                 is_complete &= self
@@ -281,6 +305,14 @@ impl Analysis<'_> {
             }
         }
         Some(is_complete && bound <= self.to_beat())
+    }
+
+    /// The pattern has no differences in lookbehinds.
+    fn ceiling<const N: usize>(&self) -> Option<Complexity> {
+        let budget = &Budget::small();
+        let program = Program::new(self.pattern, Model::Spelled, budget)?;
+        let automaton = Automaton::<N>::new(&program, &self.pattern.alphabet, budget)?;
+        Some(upper_bound(&automaton.all_paths(budget)?, Counted::Failing))
     }
 
     /// Measures the witnesses of `program`. `None`: out of budget.
@@ -296,7 +328,7 @@ impl Analysis<'_> {
         let automaton = Automaton::<N>::new(&program, &self.pattern.alphabet, budget)?;
         let measured = self.measure(&automaton.all_paths(budget)?, goal, bound, looks_behind);
         // For an exact automaton, `study` has already run out of budget on these paths.
-        if goal > self.to_beat()
+        if self.is_worth_measuring(goal)
             && program.differences.any()
             && let Some(tried) = automaton.tried_paths(automaton.letters, &self.budget(goal))
         {
@@ -308,9 +340,13 @@ impl Analysis<'_> {
     fn study<const N: usize>(&mut self, model: Model) -> Option<Study> {
         let budget = &Budget::new();
         let program = Program::new(self.pattern, model, budget)?;
-        let mut bound = Complexity::Exponential;
+        let (mut bound, mut can_explode) = (Complexity::Exponential, true);
         if model == Model::Flat || program.differences.in_lookbehinds {
-            return Some(Study { program, bound });
+            return Some(Study {
+                program,
+                bound,
+                can_explode,
+            });
         }
         let automaton = Automaton::<N>::new(&program, &self.pattern.alphabet, budget)?;
         let paths = automaton.all_paths(budget)?;
@@ -319,6 +355,9 @@ impl Analysis<'_> {
         for (counted, budget) in [(Counted::Any, budget), (Counted::Failing, &Budget::small())] {
             let ambiguity = Ambiguity::new(&paths, Wanted::Worst, counted, budget);
             bound = ambiguity.complexity().map_or(bound, |it| it.min(bound));
+            if counted == Counted::Any {
+                can_explode = bound > Complexity::Polynomial(measure::MAX_DEGREE);
+            }
             if bound > self.to_beat()
                 && let Some(witness) = ambiguity.witnesses(&Budget::new()).next()
             {
@@ -336,19 +375,28 @@ impl Analysis<'_> {
                 suspects.push(witness);
             }
             if bound <= self.to_beat() {
-                return Some(Study { program, bound });
+                return Some(Study {
+                    program,
+                    bound,
+                    can_explode,
+                });
             }
         }
         if !program.differences.any() {
-            bound = self.decide(&automaton, &suspects, bound);
+            bound = self.decide(&automaton, &paths, &suspects, bound);
         }
-        Some(Study { program, bound })
+        Some(Study {
+            program,
+            bound,
+            can_explode,
+        })
     }
 
     /// Lowers `bound` to the complexity, if the budget is enough. `automaton` is exact.
     fn decide<const N: usize>(
         &mut self,
         automaton: &Automaton<N>,
+        all_paths: &Paths<N>,
         suspects: &[Witness],
         mut bound: Complexity,
     ) -> Complexity {
@@ -365,6 +413,17 @@ impl Analysis<'_> {
         .flatten()
         {
             let is_all = letters == automaton.letters;
+            // Lookaheads keep the alternatives of a loop apart. They seldom stop the search for the start, which is quadratic.
+            if is_all
+                && bound > self.to_beat().max(Complexity::Polynomial(2))
+                && let Some(paths) = automaton.allowed_paths(&Budget::small())
+                && upper_bound(&paths, Counted::Any) <= self.to_beat()
+            {
+                let most = self.to_beat();
+                // That says nothing about the constant, which can still explode.
+                self.measure(all_paths, bound, most, false);
+                return most;
+            }
             // If a few letters make too many paths, so do all.
             if bound <= self.to_beat() || is_all && is_too_large {
                 continue;
@@ -419,6 +478,7 @@ impl Analysis<'_> {
         let mut seeds: Vec<Witness> = Vec::new();
         for seed in Ambiguity::new(paths, Wanted::All, Counted::Any, &self.budget(goal))
             .witnesses(&Budget::new())
+            .take_while(|it| looks_behind || it.complexity > self.to_beat())
             .take(MAX_SEEDS * 4)
         {
             if !seeds
@@ -475,11 +535,18 @@ impl Analysis<'_> {
             .chain(with_prefix)
             .chain(with_pump)
         {
-            if goal <= self.to_beat() {
+            if !self.is_worth_measuring(goal) {
                 break;
             }
             if looks_behind || witness.complexity > self.to_beat() {
-                witness.complexity = matcher.growth(&witness, bound)?.min(goal);
+                // Only an explosion is steeper than that.
+                let growth =
+                    if self.to_beat() >= bound.min(Complexity::Polynomial(measure::MAX_DEGREE)) {
+                        matcher.explosion(&witness)?.unwrap_or(LINEAR)
+                    } else {
+                        matcher.growth(&witness, bound)?
+                    };
+                witness.complexity = growth.min(goal);
                 self.record(witness);
             }
         }

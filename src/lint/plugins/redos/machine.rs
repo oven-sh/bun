@@ -65,6 +65,14 @@ struct Frame {
     open: u32,
 }
 
+#[derive(Copy, Clone)]
+pub(super) struct Run {
+    pub(super) steps: u64,
+    pub(super) work: usize,
+    /// The matcher cannot tell these from the last letter of the input, so with each of them there, the run is the same.
+    pub(super) last_letters: Letters<WIDE>,
+}
+
 pub(super) struct Machine<'a> {
     sets: &'a [Letters<WIDE>],
     ops: Vec<Op>,
@@ -232,8 +240,8 @@ impl<'a> Machine<'a> {
         self.captures.intern(&self.row)
     }
 
-    /// At least 1. It stops counting above `max_steps`.
-    pub(super) fn run(&mut self, input: &[Letter], max_steps: u64, budget: &Budget) -> Option<u64> {
+    /// At least 1 step. It stops counting above `max_steps`.
+    pub(super) fn run(&mut self, input: &[Letter], max_steps: u64, budget: &Budget) -> Option<Run> {
         self.captures.clear();
         self.pages.clear();
         self.known.clear();
@@ -246,10 +254,18 @@ impl<'a> Machine<'a> {
         let mut first_capture = FxHashMap::default();
         let (mut steps, mut work, max_work) = (0u64, 0, budget.left());
         let sets = self.sets;
-        let reads = |set: Set, at: u32| {
-            input
-                .get(at as usize)
-                .is_some_and(|it| sets[set as usize].has(*it))
+        let (&last, rest) = input.split_last()?;
+        let mut last_letters = !Letters::NONE;
+        let mut reads = |set: Set, at: u32| {
+            let set = &sets[set as usize];
+            match rest.get(at as usize) {
+                Some(&letter) => set.has(letter),
+                None if at as usize == rest.len() => {
+                    last_letters = last_letters & set.side_of(last);
+                    set.has(last)
+                }
+                None => false,
+            }
         };
         'run: while steps < max_steps {
             let result = loop {
@@ -375,6 +391,20 @@ impl<'a> Machine<'a> {
             };
         }
         budget.spend(work)?;
-        Some(steps)
+        // Captured texts are compared, so it also matters which other letters of the input the last one equals.
+        if !self.row.is_empty() {
+            let mut others = Letters::NONE;
+            rest.iter().for_each(|it| others.insert(*it));
+            last_letters = if others.has(last) {
+                Letters::only(last)
+            } else {
+                last_letters & !others
+            };
+        }
+        Some(Run {
+            steps,
+            work,
+            last_letters,
+        })
     }
 }

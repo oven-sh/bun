@@ -319,8 +319,15 @@ impl<const N: usize> Circuit<N> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PrunedBy {
+    Lookaheads,
+    LookaheadsAndSuccess,
+}
+
 /// What decides which paths the matcher tries.
 struct Pruning {
+    by: PrunedBy,
     /// The other branches take constant time, so it does not matter whether they are tried.
     leads_to_cycle: Vec<bool>,
     /// The bit of each branch that futures know about. The fewer, the fewer futures there are.
@@ -476,6 +483,18 @@ impl<const N: usize> Automaton<N> {
 
     /// Only the paths that the matcher gets to, because all before them fail, on inputs that consist of `letters`.
     pub(super) fn tried_paths(&self, letters: Letters<N>, budget: &Budget) -> Option<Paths<N>> {
+        self.pruned_paths(PrunedBy::LookaheadsAndSuccess, letters, budget)
+    }
+
+    /// [`Automaton::all_paths`] without those that a lookahead rules out, if there is one. That takes far fewer futures.
+    pub(super) fn allowed_paths(&self, budget: &Budget) -> Option<Paths<N>> {
+        self.branches
+            .iter()
+            .find(|it| matches!(it, Branch::Look { is_peek: false, .. }))?;
+        self.pruned_paths(PrunedBy::Lookaheads, self.letters, budget)
+    }
+
+    fn pruned_paths(&self, by: PrunedBy, letters: Letters<N>, budget: &Budget) -> Option<Paths<N>> {
         let mut leads_to_cycle = vec![false; self.branches.len()];
         let components = self.next.components();
         for &branch in components.iter().flatten() {
@@ -487,6 +506,7 @@ impl<const N: usize> Automaton<N> {
                     .any(|it| leads_to_cycle[it.to as usize]);
         }
         let mut pruning = Pruning {
+            by,
             leads_to_cycle,
             bit_of: vec![UNKNOWN; self.branches.len()],
             succeeds: Rows::new(0),
@@ -517,6 +537,8 @@ impl<const N: usize> Automaton<N> {
                 is_peek: false,
                 ..
             } = branch
+                && (pruning.by == PrunedBy::LookaheadsAndSuccess
+                    || matches!(branch, Branch::Look { .. }))
                 && self.next.edges(index as u32)[1..]
                     .iter()
                     .any(|it| pruning.leads_to_cycle[it.to as usize])
@@ -779,6 +801,7 @@ impl<'a, const N: usize> Closures<'a, N> {
             &mut self.tried,
             &mut self.pending,
         );
+        let stops_at_success = pruning.is_some_and(|it| it.by == PrunedBy::LookaheadsAndSuccess);
         self.walks += 1;
         self.asked.clear();
         let matters = |branch: u32| pruning.is_none_or(|it| it.leads_to_cycle[branch as usize]);
@@ -844,7 +867,7 @@ impl<'a, const N: usize> Closures<'a, N> {
                     }
                 }
                 Branch::Either(first, second) => {
-                    if matters(second) && can_be(first, false) {
+                    if matters(second) && (!stops_at_success || can_be(first, false)) {
                         pending.push((second, on, reach));
                     }
                     pending.push((first, on, reach));

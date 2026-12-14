@@ -17,7 +17,7 @@ use bun_collections::VecExt;
 
 use core::ptr::NonNull;
 
-use bun_ast::{ImportKind, ImportRecord};
+use bun_ast::{ImportKind, ImportPhase, ImportRecord};
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_core::strings;
@@ -2656,7 +2656,8 @@ pub(crate) mod __gated_printer {
                 //      const bar = globalThis.Bun
                 //
                 if record.tag == ImportRecordTag::Bun {
-                    if record.kind == ImportKind::Dynamic {
+                    if record.kind == ImportKind::Dynamic && record.phase == ImportPhase::Evaluation
+                    {
                         self.print_space_before_identifier();
                         self.print(b"Promise.resolve(globalThis.Bun)");
                         if wrap {
@@ -2932,11 +2933,10 @@ pub(crate) mod __gated_printer {
             let wrap_with_to_esm = record.flags.contains(ImportRecordFlags::WRAP_WITH_TO_ESM);
 
             // Allow it to fail at runtime, if it should
-            let phase = record.flags.phase();
             if module_type != bundle_opts::Format::InternalBakeDev
-                || phase != js_ast::ImportPhase::Evaluation
+                || record.phase != ImportPhase::Evaluation
             {
-                self.print_import_call_head(phase);
+                self.print_import_call_start(record.phase);
                 self.print_import_record_path(record);
             } else {
                 self.print_symbol(self.options.hmr_ref);
@@ -2972,14 +2972,12 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        /// `import(`, `import.defer(` or `import.source(`.
-        fn print_import_call_head(&mut self, phase: js_ast::ImportPhase) {
-            self.print(b"import");
-            if let Some(keyword) = phase.keyword() {
-                self.print(b".");
-                self.print(keyword);
+        fn print_import_call_start(&mut self, phase: ImportPhase) {
+            match phase {
+                ImportPhase::Evaluation => self.print(b"import("),
+                ImportPhase::Defer => self.print(b"import.defer("),
+                ImportPhase::Source => self.print(b"import.source("),
             }
-            self.print(b"(");
         }
 
         /// Closes a `__toESM(` call: `, 1` (`isNodeMode`) for an ES module by
@@ -3583,7 +3581,7 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::EImport(e) => {
                     // Handle non-string expressions
-                    if e.is_import_record_null() {
+                    if let Some(phase) = e.phase_without_record() {
                         let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
                         if wrap {
                             self.print(b"(");
@@ -3592,12 +3590,12 @@ pub(crate) mod __gated_printer {
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
                         if self.options.module_type == bundle_opts::Format::InternalBakeDev
-                            && e.phase == js_ast::ImportPhase::Evaluation
+                            && phase == ImportPhase::Evaluation
                         {
                             self.print_symbol(self.options.hmr_ref);
                             self.print(b".dynamicImport(");
                         } else {
-                            self.print_import_call_head(e.phase);
+                            self.print_import_call_start(phase);
                         }
                         // TODO: leading_interior_comments
                         self.print_expr(e.expr, Level::Comma, ExprFlag::none());
@@ -6008,7 +6006,9 @@ pub(crate) mod __gated_printer {
                     self.add_source_mapping(stmt.loc);
 
                     if self.dialect == Dialect::BunJs {
-                        if record.tag == ImportRecordTag::Bun {
+                        // `import source x from "bun"` is printed as written: "bun" has no module source, and the engine says so.
+                        if record.tag == ImportRecordTag::Bun && record.phase != ImportPhase::Source
+                        {
                             self.print_global_bun_import_statement(s);
                             self.prev_stmt_tag = new_tag;
                             return Ok(());
@@ -6081,25 +6081,10 @@ pub(crate) mod __gated_printer {
 
                     self.print(b"import");
 
-                    // `import defer` grammatically requires `* as ns`; if a
-                    // later pass stripped the star binding (or disabled it on
-                    // the record) the statement can no longer be printed as a
-                    // phase import, so drop the `defer` token rather than emit
-                    // `import defer"./x";`. scan_imports preserves the binding
-                    // for `phase_defer` imports, so this is belt-and-suspenders.
-                    let phase_defer = record.flags.contains(ImportRecordFlags::PHASE_DEFER)
-                        && record
-                            .flags
-                            .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
-                    if phase_defer {
-                        self.print(b" defer");
-                    }
-                    // `import source` grammatically requires one binding, which
-                    // scan_imports keeps in `default_name`.
-                    let phase_source = record.flags.contains(ImportRecordFlags::PHASE_SOURCE)
-                        && s.default_name.is_some();
-                    if phase_source {
-                        self.print(b" source");
+                    match record.phase {
+                        ImportPhase::Evaluation => {}
+                        ImportPhase::Defer => self.print(b" defer"),
+                        ImportPhase::Source => self.print(b" source"),
                     }
 
                     let mut item_count: usize = 0;
@@ -6287,7 +6272,7 @@ pub(crate) mod __gated_printer {
                             } else {
                                 FP::None
                             };
-                            let phase = if phase_defer {
+                            let phase = if record.phase == ImportPhase::Defer {
                                 analyze_transpiled_module::ModulePhase::Defer
                             } else {
                                 analyze_transpiled_module::ModulePhase::Evaluation
@@ -6331,7 +6316,7 @@ pub(crate) mod __gated_printer {
                             let local_name = self.name_for_symbol(s.namespace_ref);
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let local_name_id = mi.str(local_name);
-                            if phase_defer {
+                            if record.phase == ImportPhase::Defer {
                                 mi.add_import_info_namespace_defer(
                                     irp_id,
                                     local_name_id,

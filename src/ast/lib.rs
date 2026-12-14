@@ -17,34 +17,6 @@ use bun_core::Output;
 use bun_ptr::{CellExt as _, VecCellExt as _};
 
 // Discriminants are wire-stable for serialization.
-/// How far the host takes a module before the importer gets it. The numbers are `JSC::ModulePhase`.
-///
-/// https://tc39.es/proposal-defer-import-eval/#sec-modulerequest-record
-/// https://tc39.es/proposal-source-phase-imports/#sec-modulerequest-record
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub enum ImportPhase {
-    /// `import x from "mod"` and `import("mod")`: the module is linked and evaluated.
-    #[default]
-    Evaluation = 0,
-    /// `import defer * as ns from "mod"` and `import.defer("mod")`: the module is evaluated when `ns` is first read.
-    Defer = 1,
-    /// `import source x from "mod"` and `import.source("mod")`: `x` is the compiled module (a `WebAssembly.Module`).
-    /// The dependencies of the module are not loaded and nothing is evaluated.
-    Source = 2,
-}
-
-impl ImportPhase {
-    /// The word after `import` (a statement) or after `import.` (a call).
-    pub const fn keyword(self) -> Option<&'static [u8]> {
-        match self {
-            ImportPhase::Evaluation => None,
-            ImportPhase::Defer => Some(b"defer"),
-            ImportPhase::Source => Some(b"source"),
-        }
-    }
-}
-
 #[repr(u8)]
 #[derive(
     Clone, Copy, PartialEq, Eq, Hash, Debug, Default, enum_map::Enum, strum::IntoStaticStr,
@@ -2685,7 +2657,9 @@ pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
-pub use import_record::{Flags as ImportRecordFlags, ImportRecord, Tag as ImportRecordTag};
+pub use import_record::{
+    Flags as ImportRecordFlags, ImportPhase, ImportRecord, Tag as ImportRecordTag,
+};
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
 

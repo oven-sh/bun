@@ -723,8 +723,7 @@ pub struct TransposeState {
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
-    /// Of the `import()` call that is transposed.
-    pub(crate) phase: bun_ast::ImportPhase,
+    pub(crate) import_phase: bun_ast::ImportPhase,
 }
 
 impl Default for TransposeState {
@@ -734,7 +733,7 @@ impl Default for TransposeState {
             loc: bun_ast::Loc::EMPTY,
             import_loader: None,
             import_options: Expr::EMPTY,
-            phase: bun_ast::ImportPhase::Evaluation,
+            import_phase: bun_ast::ImportPhase::Evaluation,
         }
     }
 }

@@ -279,7 +279,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         if is_test_module(record.path.text) || record.path.text == b"bun" {
             return MockHoistOrder::BeforeHoisted;
         }
-        if import.phase != bun_ast::ImportPhase::Evaluation
+        if record.phase != js_ast::ImportPhase::Evaluation
             || record.loader.is_some()
             || record.tag != js_ast::ImportRecordTag::None
         {
@@ -354,7 +354,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 options: Expr::EMPTY,
                 import_record_index: import.import_record_index,
                 namespace_ref: Ref::NONE,
-                phase: bun_ast::ImportPhase::Evaluation,
             },
             loc,
         );

@@ -17,7 +17,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<Expr, Error> {
         let p = self;
         let mut phase = bun_ast::ImportPhase::Evaluation;
-        // Parse an "import.meta" expression, or the phase of an "import.defer()" or "import.source()" call
+        // Parse an "import.meta" expression
         if p.lexer.token == T::TDot {
             p.lexer.next()?;
             if p.lexer.is_contextual_keyword(b"meta") {
@@ -26,17 +26,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.has_import_meta = true;
                 return Ok(p.new_expr(E::ImportMeta {}, loc));
             } else if p.lexer.is_contextual_keyword(b"defer") {
-                // https://tc39.es/proposal-defer-import-eval/#sec-import-calls
                 phase = bun_ast::ImportPhase::Defer;
                 p.lexer.next()?;
             } else if p.lexer.is_contextual_keyword(b"source") {
-                // https://tc39.es/proposal-source-phase-imports/#sec-import-calls
                 phase = bun_ast::ImportPhase::Source;
                 p.lexer.next()?;
             } else {
-                p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
-                p.lexer
-                    .expected_string(b"\"meta\", \"defer\" or \"source\"")?;
+                p.lexer.expected_string(b"\"meta\"")?;
             }
         }
 
@@ -98,16 +94,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(slice) = slice_opt {
                 let import_record_index =
                     p.add_import_record(bun_ast::ImportKind::Dynamic, value.loc, slice);
-                p.import_records.items_mut()[import_record_index as usize]
-                    .flags
-                    .set_phase(phase);
+                p.import_records.items_mut()[import_record_index as usize].phase = phase;
                 return Ok(p.new_expr(
                     E::Import {
                         expr: value,
                         import_record_index,
                         options: import_options,
                         namespace_ref: Ref::NONE,
-                        phase,
                     },
                     loc,
                 ));
@@ -120,10 +113,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             E::Import {
                 expr: value,
                 // .leading_interior_comments = comments,
-                import_record_index: u32::MAX,
+                import_record_index: E::Import::no_record(phase),
                 options: import_options,
                 namespace_ref: Ref::NONE,
-                phase,
             },
             loc,
         ))

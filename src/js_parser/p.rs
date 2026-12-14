@@ -1390,13 +1390,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let import_record_index =
                 self.add_import_record(ImportKind::Dynamic, arg.loc, str_.slice(self.arena));
 
+            self.import_records.items_mut()[import_record_index as usize].phase =
+                state.import_phase;
             if let Some(loader) = state.import_loader {
                 self.import_records.items_mut()[import_record_index as usize].loader = Some(loader);
             }
 
-            self.import_records.items_mut()[import_record_index as usize]
-                .flags
-                .set_phase(state.phase);
             self.import_records.items_mut()[import_record_index as usize]
                 .flags
                 .set(
@@ -1452,7 +1451,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     import_record_index,
                     options: state.import_options,
                     namespace_ref,
-                    phase: state.phase,
                 },
                 state.loc,
             );
@@ -1475,9 +1473,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             E::Import {
                 expr: arg,
                 options: state.import_options,
-                import_record_index: u32::MAX,
+                import_record_index: E::Import::no_record(state.import_phase),
                 namespace_ref: Ref::NONE,
-                phase: state.phase,
             },
             state.loc,
         )
@@ -2484,7 +2481,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_single_line: true,
                 default_name: None,
                 star_name_loc: bun_ast::Loc::EMPTY,
-                phase: bun_ast::ImportPhase::Evaluation,
             },
             bun_ast::Loc::default(),
         );
@@ -2653,7 +2649,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     is_single_line: false,
                     default_name: None,
                     star_name_loc: bun_ast::Loc::EMPTY,
-                    phase: bun_ast::ImportPhase::Evaluation,
                 },
                 bun_ast::Loc::EMPTY,
             )
@@ -3932,10 +3927,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.pop_scope();
     }
 
+    /// A macro import and an import of "bun:bundle" are replaced while the file is parsed, so they have no phase.
+    #[cold]
+    fn reject_import_phase(
+        &mut self,
+        phase: bun_ast::ImportPhase,
+        loc: bun_ast::Loc,
+        what: core::fmt::Arguments<'_>,
+    ) {
+        let keyword = match phase {
+            bun_ast::ImportPhase::Evaluation => return,
+            bun_ast::ImportPhase::Defer => "defer",
+            bun_ast::ImportPhase::Source => "source",
+        };
+        self.log().add_range_error_fmt(
+            Some(self.source),
+            js_lexer::range_of_identifier(self.source, loc),
+            format_args!("{what} cannot be imported with \"import {keyword}\""),
+        );
+    }
+
     pub(crate) fn process_import_statement(
         &mut self,
         stmt_: S::Import,
         path: ParsedPath<'a>,
+        phase: bun_ast::ImportPhase,
         loc: bun_ast::Loc,
         was_originally_bare_import: bool,
     ) -> Result<Stmt, crate::Error> {
@@ -3943,6 +3959,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Self::ALLOW_MACROS && (path.is_macro || crate::Macro::is_macro_path(path.text));
         let mut stmt = stmt_;
         if is_macro {
+            self.reject_import_phase(phase, loc, format_args!("A macro"));
             let id = self.add_import_record(ImportKind::Stmt, path.loc, path.text);
             self.import_records.items_mut()[id as usize].path.namespace = crate::Macro::NAMESPACE;
             self.import_records.items_mut()[id as usize]
@@ -3998,6 +4015,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // that provides static feature flag checking at bundle time.
         // We handle it here at parse time (similar to macros) rather than at visit time.
         if path.text == b"bun:bundle" {
+            self.reject_import_phase(phase, loc, format_args!("\"bun:bundle\""));
             // Look for the "feature" import and validate specifiers
             // arena-owned `StoreSlice<ClauseItem>` valid for parser 'a;
             // loop body only reads from `item`, so a shared borrow suffices and
@@ -4047,24 +4065,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             None
         };
-
-        // `import defer` grammatically admits only `* as ns` (no default
-        // binding, no named clause) and `import source` only one binding,
-        // which is kept in `default_name`. The parser guarantees this by
-        // construction; assert it here so any future S::Import producer
-        // that sets `phase` without upholding the shape is caught
-        // immediately rather than surfacing as odd printer output.
-        debug_assert!(match stmt.phase {
-            bun_ast::ImportPhase::Evaluation => true,
-            bun_ast::ImportPhase::Defer =>
-                !stmt.star_name_loc.is_empty()
-                    && stmt.default_name.is_none()
-                    && stmt.items.is_empty(),
-            bun_ast::ImportPhase::Source =>
-                stmt.star_name_loc.is_empty()
-                    && stmt.default_name.is_some()
-                    && stmt.items.is_empty(),
-        });
+        // A remapping replaces named and default bindings, and the binding of `import source` is kept as the default one.
+        // `import defer * as ns` has neither, so it stays an import of the module.
+        if macro_remap.is_some() && phase == bun_ast::ImportPhase::Source {
+            self.reject_import_phase(
+                phase,
+                loc,
+                format_args!(
+                    "\"{}\" has macro remappings and",
+                    bstr::BStr::new(path.text)
+                ),
+            );
+        }
 
         stmt.import_record_index = self.add_import_record(ImportKind::Stmt, path.loc, path.text);
         self.import_records.items_mut()[stmt.import_record_index as usize]
@@ -4073,9 +4085,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 bun_ast::ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT,
                 was_originally_bare_import,
             );
-        self.import_records.items_mut()[stmt.import_record_index as usize]
-            .flags
-            .set_phase(stmt.phase);
+        self.import_records.items_mut()[stmt.import_record_index as usize].phase = phase;
 
         if let Some(star) = stmt.star_name_loc.to_nullable() {
             let name = self.load_name_from_ref(stmt.namespace_ref);
@@ -5027,6 +5037,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             range,
             path,
             tag: bun_ast::ImportRecordTag::None,
+            phase: Default::default(),
             loader: None,
             source_index: bun_ast::Index::INVALID,
             original_path: b"",

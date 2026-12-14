@@ -121,6 +121,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             kind,
             range: Range::default(),
             tag: Default::default(),
+            phase: Default::default(),
             loader: None,
             source_index: Default::default(),
             original_path: b"",

@@ -3042,6 +3042,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
                     len: i32::try_from(end_position - start_position).expect("int cast"),
                 },
                 tag: Default::default(),
+                phase: Default::default(),
                 loader: None,
                 source_index: Default::default(),
                 original_path: b"",

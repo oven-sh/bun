@@ -207,6 +207,39 @@ const cases = {
     }
   },
 
+  "the integer keys are a snapshot"() {
+    const listings = [
+      o => Object.values(o),
+      o => Object.entries(o).map(entry => entry[1]),
+      o => Object.values({ ...o }),
+      o => Object.values(Object.assign({}, o)),
+    ];
+    const [early, late] = [0, 98];
+    for (const box of [n => n, n => n + 0.5, n => "" + n]) {
+      const objects = range(steps / 2).map(round => {
+        const object = makers[round % makers.length]();
+        for (let i = early + 1; i <= late + 1; i++) if (i !== late) object[i] = box(i);
+        return object;
+      });
+      const state = { object: objects[0], fence: 0 };
+      const write = round => {
+        const object = Atomics.store(state, "object", objects[round]);
+        // Threads share the lock of an object once they have met at it.
+        for (let i = 100 + (round % 200); i--; ) object[1] = box(1);
+        object[early] = box(early);
+        Atomics.add(state, "fence", 1);
+        object[late] = box(late);
+      };
+      race(objects.length, write, turn => {
+        const which = turn % listings.length;
+        const values = listings[which](Atomics.load(state, "object"));
+        if (values.includes(box(late)) && values[0] !== box(early))
+          throw new Error(`listing ${which} has only the later of two keys`);
+      });
+      for (const object of objects) same(object[early] + object[late], box(early) + box(late));
+    }
+  },
+
   "Object.assign loses no property"() {
     const targets = range(steps).map(i => (i & 1 ? {} : structuredClone({})));
     const assignAll = thread => {

@@ -6,9 +6,14 @@ test.skipIf(hasNoPrebuiltEngine)(
   async () => {
     const { root, generatedCopy } = copyOfEngine();
     using _ = root;
-    const { exitCode, errors } = await generateAgainst(generatedCopy);
-    expect(errors).not.toContain("another list of the built-ins");
-    expect(exitCode).toBe(0);
+    const { exitCode, errors, tableOfBuiltins } = await generateAgainst(generatedCopy);
+    expect({
+      // The reports of a run begin with "builtins table:". A refusal, or any other error, is another line.
+      errors: errors.split("\n").filter(line => line !== "" && !line.startsWith("builtins table:")),
+      // The generator compares the engine first. It writes the table only when it accepted the engine.
+      isTableWritten: tableOfBuiltins !== "",
+      exitCode,
+    }).toEqual({ errors: [], isTableWritten: true, exitCode: 0 });
   },
   timeLimitOfOneRun,
 );

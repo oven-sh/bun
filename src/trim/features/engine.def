@@ -245,9 +245,9 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ForThreads (^|\s)JSC::(arrayProtoFunc(Concat|Fill|Includes|IndexOf|Join|Push|Shift|Slice|Splice|UnShift)|jsonProtoFuncParse)ForThreads\(
   cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getPropertySlot|getNonIndexPropertySlot|getOwnNonIndexPropertySlot|willPutToPrototype)WithThreads[<(]
   cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|findOrAdd|remove)WithThreads[<(]
-  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::(requireCommonJS|claimPath))WithThreads\(
+  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|hasBuiltinArrayIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::(requireCommonJS|claimPath))WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
-  cxx-function WithThreads (^|\s)JSC::tryConstructGenericTypedArrayViewFromArrayWithThreads<
+  cxx-function WithThreads (^|\s)JSC::(tryConstruct|fill)GenericTypedArrayViewFromArrayWithThreads<
   cxx-function WithThreads ^([^<]*\s)?JSC::(recountElements|tryCollectElements|listAgain)WithThreads[<(]
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads|tryMoveImportJobToMainThread)\(

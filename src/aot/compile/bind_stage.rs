@@ -7,7 +7,9 @@ use super::program_reach::{
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
-use super::thread_use::{ThreadUse, kept_code_can_observe_threads};
+use super::thread_use::{
+    ThreadUse, kept_code_can_observe_threads, warn_if_dependency_turns_threads_off,
+};
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
@@ -1949,6 +1951,9 @@ impl Build<'_> {
                     );
                 }
                 steps.end_with(|| format!("{project_name}: root folders that paths spell"));
+                if self.thread_use == ThreadUse::None {
+                    warn_if_dependency_turns_threads_off(&mut self.diagnostics, view, &left_out);
+                }
                 warn_where_modules_are_reset(&mut self.diagnostics, view, &left_out);
                 let without_file = std::mem::take(&mut self.missing_node_workers);
                 let resolves = std::mem::take(&mut self.resolves_that_miss);

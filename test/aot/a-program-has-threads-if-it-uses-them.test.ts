@@ -136,6 +136,47 @@ describe("a program with a global of its own", () => {
   });
 });
 
+describe("a dependency that may define Thread", () => {
+  const umd = {
+    "node_modules/umd/index.js": `(function (root, factory) {
+      if (typeof module === "object" && module.exports) module.exports = factory();
+      else root.Thread = factory();
+    })(typeof self !== "undefined" ? self : this, () => class {});`,
+  };
+  const start = `import "umd"; new Thread(() => {});`;
+  const flag = "--compile-exec-argv=--useJSThreads";
+  const warningsOf = (main: string, flags: string[] = []) =>
+    slot(async () => {
+      const files = { "main.js": main, ...umd, ...pool };
+      using dir = tempDir("aot-has-threads", files);
+      const result = await compile(String(dir), files, { flags });
+      built(result);
+      return result.stderr.replaceAll("\\", "/").match(/^warn: .*|main\.js:\d+/gm) ?? [];
+    });
+
+  test.concurrent.each([`new Thread(() => {});`, `const { Thread: T } = globalThis; new T(() => {});`])(
+    "is named in a warning at %s",
+    async use => {
+      expect(
+        await warningsOf(`import "umd"; console.log(typeof Thread, new Function("return Thread"));\n${use}`),
+      ).toEqual([
+        `warn: TS100700: This program is compiled without threads, because "node_modules/umd/index.js" may define its own global Thread. To turn threads on, add --useJSThreads to --compile-exec-argv, or pass it to bun run or bun test`,
+        "main.js:2",
+      ]);
+    },
+  );
+
+  test.concurrent.each([
+    ["the build asks for threads", start, [flag]],
+    ["the program defines it too", `${start} globalThis.Thread = Map;`, []],
+    ["the program imports it", `import Thread from "umd"; new Thread();`, []],
+    ["the program only tests for it", `import "umd"; console.log(typeof Thread);`, []],
+    ["the use is left out", `import "umd"; function unused() { new Thread(() => {}); }`, []],
+    ["a comment says so", `// bun-ignore TS100700\n${start}`, []],
+    ["only a dependency uses it", `import "umd"; import { start } from "pool"; start(() => {});`, []],
+  ])("is not if %s", async (_, main, flags) => expect(await warningsOf(main, flags)).toEqual([]));
+});
+
 test.concurrent.each([
   [["--debug-aot", "plain.js"], "false"],
   [["--debug-aot", "--useJSThreads", "plain.js"], "true"],

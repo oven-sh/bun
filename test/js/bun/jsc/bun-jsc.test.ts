@@ -282,6 +282,31 @@ describe("bun:jsc", () => {
     expect(stdout).toBe("ok\n");
     expect(exitCode).toBe(0);
   });
+
+  it.concurrent.each([
+    ["profile", `jsc.profile(() => deep(200, ms), 100).stackTraces`],
+    [
+      "samplingProfilerStackTraces",
+      `(jsc.startSamplingProfiler(undefined, 100), deep(200, ms), jsc.samplingProfilerStackTraces())`,
+    ],
+  ])("%s returns stack traces that are longer than a string can be as JSON", async (_, sample) => {
+    // Every frame repeats the name of its function.
+    const script = `
+      const jsc = require("bun:jsc");
+      function spin(ms) { for (const until = performance.now() + ms; performance.now() < until; ); return 0; }
+      function deep(n, ms) { return (n ? deep(n - 1, ms) : spin(ms)) + 1; }
+      const { length } = (deep.displayName = Buffer.alloc(1 << 20, "x").toString("latin1"));
+      jsc.noInline(deep);
+      let frames = [];
+      for (let ms = 2; frames.reduce((sum, count) => sum + count, 0) * length < 2 ** 31; ms *= 2) {
+        frames = ${sample}.traces.map(trace => trace.frames.filter(frame => frame.name.length === length).length);
+      }
+      console.log(Math.max(...frames));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "201\n", stderr: "", exitCode: 0 });
+  });
 });
 
 it("deserialize returns a Date whose getTime() is NaN when the timestamp is a NaN with a payload", () => {

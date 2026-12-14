@@ -366,7 +366,7 @@ impl WebWorker {
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
         if let Some(exec_argv) = &plan.options.exec_argv {
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
                 if let Some(arg) = flags.invalid {
                     return Err(StartError::InvalidExecArgv(arg));
@@ -719,7 +719,6 @@ impl WebWorker {
         let options = virtual_machine::Options {
             args: init.transform_options,
             cli_args: Some(init.cli_args),
-            graph: crate::virtual_machine::standalone_module_graph(),
             ..Default::default()
         };
         let dot_slash = OnceCell::new();
@@ -1226,7 +1225,7 @@ fn resolve_entry_point_specifier<'s>(
     // this arm and report "Blob URL is missing".
     const BLOB_SPECIFIER_LEN: usize = b"blob:".len() + crate::uuid::UUID::STRING_LENGTH;
     if str.len() >= BLOB_SPECIFIER_LEN && str.starts_with(b"blob:") {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         if (hooks.has_blob_url)(&str[b"blob:".len()..]) {
             // A text that the program writes out is an entry point of a program compiled ahead of time.
             let entry = crate::compiled_program::program_of_executable().and_then(|program| {

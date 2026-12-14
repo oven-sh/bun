@@ -708,14 +708,14 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // is the literal `VirtualMachine::ensure_debugger` body — it owns the "is a debugger
     // configured?" guard and the `block_until_connected` branch, then
     // delegates to those two fns.
-    if vm.debugger.get().is_none() {
+    let Some(debugger) = vm.debugger.get() else {
         return;
-    }
+    };
     // `Debugger::create` can fail (OOM / thread-spawn). The hook signature is
     // `()`, so log via `Output::err` (same shape as the `Transpiler::init`
     // error path above) and return without blocking.
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    if let Err(e) = Debugger::create(vm, unsafe { &*vm.global.get() }) {
+    if let Err(e) = debugger.create(vm, unsafe { &*vm.global.get() }) {
         bun_core::Output::err("Debugger", "{}", format_args!("create failed: {e:?}"));
         return;
     }

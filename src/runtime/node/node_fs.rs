@@ -995,7 +995,9 @@ mod _async_tasks {
     use bun_telemetry_jsc::{NativeSpan, fs as traced_fs};
 
     use super::*;
+    use crate::shell::builtins::cp::ShellCpTask;
     use bun_jsc::job::{OwnedJob, Running};
+    use bun_threading::work_pool::OwnedTask;
     use core::convert::Infallible;
 
     pub(crate) mod async_ {
@@ -1671,53 +1673,64 @@ mod _async_tasks {
     // AsyncCpTask
     // ──────────────────────────────────────────────────────────────────────────
 
-    pub(crate) type AsyncCpTask = NewAsyncCpTask<false>;
-    pub(crate) type ShellAsyncCpTask = NewAsyncCpTask<true>;
+    pub(crate) type AsyncCpTask = NewAsyncCpTask<CpPromise>;
+    pub(crate) type ShellAsyncCpTask = NewAsyncCpTask<Box<ShellCpTask>>;
 
-    // The shell flattens builtins under `crate::shell::builtins::*`. The
-    // `cp_on_copy`/`cp_on_finish` hooks are inherent methods on that type
-    // (cp.rs), called directly below — no trait indirection.
-    pub(crate) type ShellCpTask = crate::shell::builtins::cp::ShellCpTask;
+    /// Receives the result of a copy.
+    pub(crate) trait CpOwner: Sized + 'static {
+        /// May be called from any thread (the subtasks).
+        fn on_copy(&self, src: &[OSPathChar], dest: &[OSPathChar]);
+        /// Called on the thread of the last subtask.
+        fn post(task: Box<NewAsyncCpTask<Self>>);
+    }
+
+    /// `fs.cp` / `fs.promises.cp`.
+    pub(crate) struct CpPromise {
+        promise: JSPromiseStrong,
+        /// Moved out by `post`: the loop may free the task once it is queued.
+        ticket: Option<bun_jsc::Ticket>,
+        _keep_alive: JsKeepAlive,
+        tracker: AsyncTaskTracker,
+        /// The context whose script asked.
+        context: bun_event_loop::ContextId,
+    }
+
+    impl CpOwner for CpPromise {
+        fn on_copy(&self, _: &[OSPathChar], _: &[OSPathChar]) {}
+
+        fn post(mut task: Box<AsyncCpTask>) {
+            let ticket = (task.owner.ticket.take()).expect("fs.cp in flight holds its ticket");
+            ticket.post(ConcurrentTask::ConcurrentTask::create_boxed(task));
+        }
+    }
 
     #[derive(bun_ptr::ThreadSafeRefCounted)]
     #[ref_count(destroy_box = Self::post_completion)]
-    pub(crate) struct NewAsyncCpTask<const IS_SHELL: bool> {
-        pub(crate) promise: JSPromiseStrong,
+    pub(crate) struct NewAsyncCpTask<O: CpOwner> {
+        pub(crate) owner: O,
         pub args: ThreadIsolated<args::Cp<'static>>,
-        /// How the last subtask's thread delivers the completion (moved out
-        /// by it: the loop may free `self` once the completion is queued). For
-        /// a JS loop this is the ticket its VM waits for — the arguments may
-        /// point into JS buffers and the promise lives on the JS heap.
-        poster: Option<bun_jsc::ConcurrentPoster>,
         pub task: WorkPoolTask,
         /// Written from any workpool thread (first `finish_concurrently` caller wins via
-        /// `has_result` CAS); read in `run_from_js_thread` or `report_to_shell`. Wrapped in
+        /// `has_result` CAS); read in `run_from_js_thread` or `run_from_main_thread`. Wrapped in
         /// `Cell` so concurrent subtasks can hold `&Self` and `.set()` without aliased
         /// `&mut`. Cross-thread soundness is provided by the `has_result` CAS (single
         /// writer) + the `ref_count` decrement (happens-before for the JS-thread
         /// read), not by `Cell` itself — `Cell` is `repr(transparent)` over
         /// `UnsafeCell` and `set()` is exactly the prior `*ptr = val` open-coded.
         pub(crate) result: core::cell::Cell<Maybe<ret::Cp>>,
-        /// Inactive for the shell's `cp`, which the shell keeps alive.
-        _keep_alive: JsKeepAlive,
-        pub(crate) tracker: AsyncTaskTracker,
-        /// `fs.cp`: the context whose script asked. The shell's `cp`: a step of its script.
-        pub(crate) context: bun_event_loop::ContextId,
         pub(crate) has_result: AtomicBool,
         /// What this has written where the executable holds something, for the
         /// completion to note. A copy that fails has written some of it.
         written: bun_threading::Guarded<Vec<Box<[u8]>>>,
         /// One ref for the directory scan and one per `CpSingleTask`. Dropping the last ref posts the completion.
         ref_count: bun_ptr::ThreadSafeRefCount<Self>,
-        /// `Some` iff `IS_SHELL`, until the copy is reported to it.
-        pub(crate) shelltask: Option<Box<ShellCpTask>>,
     }
 
-    bun_threading::intrusive_work_task!([const IS_SHELL: bool] NewAsyncCpTask<IS_SHELL>, task);
+    bun_threading::intrusive_work_task!([O: CpOwner] NewAsyncCpTask<O>, task);
 
     /// This task is used by `AsyncCpTask/fs.promises.cp` to copy a single file.
     /// When clonefile cannot be used, this task is started once per file.
-    pub(crate) struct CpSingleTask<const IS_SHELL: bool> {
+    pub(crate) struct CpSingleTask<O: CpOwner> {
         /// Single owned allocation laid out as `<src>\0<dest>\0`. Ownership is
         /// encoded directly as `Box<[OSPathChar]>` and
         /// the two NUL-terminated views are reconstructed via `src()` / `dest()`.
@@ -1725,11 +1738,12 @@ mod _async_tasks {
         src_len: usize,
         dest_len: usize,
         /// Declared after `path_buf`, so the paths are freed before the refcount is decremented.
-        cp_task: bun_ptr::RefPtr<NewAsyncCpTask<IS_SHELL>>,
+        cp_task: bun_ptr::RefPtr<NewAsyncCpTask<O>>,
         pub task: WorkPoolTask,
     }
 
-    bun_threading::owned_task!([const IS_SHELL: bool] CpSingleTask<IS_SHELL>, task);
+    bun_threading::owned_task!(CpSingleTask<CpPromise>, task);
+    bun_threading::owned_task!(CpSingleTask<Box<ShellCpTask>>, task);
 
     fn are_paths_of_copy(path_buf: &[OSPathChar], src_len: usize, dest_len: usize) -> bool {
         path_buf.len() == src_len + 1 + dest_len + 1
@@ -1737,14 +1751,16 @@ mod _async_tasks {
             && path_buf[src_len + 1 + dest_len] == 0
     }
 
-    impl<const IS_SHELL: bool> CpSingleTask<IS_SHELL> {
+    impl<O: CpOwner> CpSingleTask<O> {
         /// `path_buf` layout: `[src @ ..src_len][0][dest @ ..dest_len][0]`.
         pub(crate) fn create(
-            cp_task: bun_ptr::RefPtr<NewAsyncCpTask<IS_SHELL>>,
+            cp_task: bun_ptr::RefPtr<NewAsyncCpTask<O>>,
             path_buf: Box<[OSPathChar]>,
             src_len: usize,
             dest_len: usize,
-        ) {
+        ) where
+            Self: OwnedTask,
+        {
             debug_assert!(are_paths_of_copy(&path_buf, src_len, dest_len));
             WorkPool::schedule_new(CpSingleTask {
                 cp_task,
@@ -1795,7 +1811,7 @@ mod _async_tasks {
                     }
                     Ok(_) => {
                         parent.record_written(self.dest());
-                        parent.on_copy(self.src(), self.dest());
+                        parent.owner.on_copy(self.src(), self.dest());
                     }
                 }
             }
@@ -1803,27 +1819,25 @@ mod _async_tasks {
         }
     }
 
-    impl<const IS_SHELL: bool> bun_event_loop::BoxedTask for NewAsyncCpTask<IS_SHELL> {
-        const TAG: bun_event_loop::TaskTag = if IS_SHELL {
-            bun_event_loop::task_tag::ShellAsyncCpTask
-        } else {
-            bun_event_loop::task_tag::AsyncCpTask
-        };
+    impl bun_event_loop::BoxedTask for AsyncCpTask {
+        const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::AsyncCpTask;
         /// A finished fs.cp whose completion will not run: the drop releases
         /// its promise handle, protected arguments and keep-alive.
         fn release_unrun(self: Box<Self>) {}
         fn context(&self) -> bun_event_loop::ContextId {
-            self.context
+            self.owner.context
         }
     }
 
-    impl<const IS_SHELL: bool> MiniTask for NewAsyncCpTask<IS_SHELL> {
-        fn run_from_main_thread(self: Box<Self>) {
-            self.report_to_shell();
+    impl bun_event_loop::BoxedTask for ShellAsyncCpTask {
+        const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellAsyncCpTask;
+        fn release_unrun(self: Box<Self>) {}
+        fn context(&self) -> bun_event_loop::ContextId {
+            self.owner.context()
         }
     }
 
-    impl<const IS_SHELL: bool> NewAsyncCpTask<IS_SHELL> {
+    impl<O: CpOwner> NewAsyncCpTask<O> {
         /// May be called from any thread (the subtasks).
         fn record_written(&self, dest: &OSPathSliceZ) {
             let Some(graph) = compiled_program_graph() else {
@@ -1844,95 +1858,30 @@ mod _async_tasks {
             }
         }
 
-        pub(crate) fn on_copy(
-            &self,
-            src: impl AsRef<[OSPathChar]>,
-            dest: impl AsRef<[OSPathChar]>,
-        ) {
-            if !IS_SHELL {
-                return;
-            }
-            self.shelltask
-                .as_ref()
-                .expect("IS_SHELL ⇒ shelltask")
-                .cp_on_copy(src.as_ref(), dest.as_ref());
-        }
-
-        /// `fs.cp` / `fs.promises.cp` (JS thread): a promise, an async-stack
-        /// tracker, and a ticket for this VM's loop.
-        pub(crate) fn create(
-            cx: &bun_jsc::JsThread<'_>,
-            cp_args: ThreadIsolated<args::Cp<'static>>,
-            vm: &VirtualMachine,
-        ) -> JSValue {
-            let tracker = AsyncTaskTracker::init(vm);
-            tracker.did_schedule(cx.global());
-            let promise = JSPromiseStrong::init(cx.global());
-            let value = promise.value();
-            Self::schedule_new(
-                promise,
-                cp_args,
-                bun_jsc::ConcurrentPoster::Js(vm.ticket()),
-                tracker,
-                cx.context().id(),
-                None,
-            );
-            value
-        }
-
-        /// The shell's `cp` builtin, from its pool task (any thread): no VM or
-        /// global is touched — the poster is the one the shell task
-        /// already captured on its own thread.
-        pub(crate) fn create_for_shell(
-            cp_args: ThreadIsolated<args::Cp<'static>>,
-            poster: bun_jsc::ConcurrentPoster,
-            shelltask: Box<ShellCpTask>,
-        ) {
-            Self::schedule_new(
-                JSPromiseStrong::default(),
-                cp_args,
-                poster,
-                AsyncTaskTracker { id: 0 },
-                // As `ShellCpTask`, which is waiting for this.
-                bun_event_loop::ContextId::NONE,
-                Some(shelltask),
-            )
-        }
-
-        fn schedule_new(
-            promise: JSPromiseStrong,
-            cp_args: ThreadIsolated<args::Cp<'static>>,
-            poster: bun_jsc::ConcurrentPoster,
-            tracker: AsyncTaskTracker,
-            context: bun_event_loop::ContextId,
-            shelltask: Option<Box<ShellCpTask>>,
-        ) {
+        pub(crate) fn schedule_new(owner: O, cp_args: ThreadIsolated<args::Cp<'static>>)
+        where
+            CpSingleTask<O>: OwnedTask,
+        {
             let task = bun_ptr::RefPtr::new(Self {
-                promise,
-                context,
+                owner,
                 args: cp_args,
                 has_result: AtomicBool::new(false),
                 written: bun_threading::Guarded::new(Vec::new()),
                 // Sentinel — overwritten by `finish_concurrently` (gated by the
                 // `has_result` CAS) before any read on the JS thread.
                 result: core::cell::Cell::new(Ok(())),
-                poster: Some(poster),
                 task: work_pool_task(Self::work_pool_callback),
-                _keep_alive: if IS_SHELL {
-                    JsKeepAlive::default()
-                } else {
-                    JsKeepAlive::active()
-                },
-                tracker,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
-                shelltask,
             });
 
             // SAFETY: the ref leaked by `into_raw` keeps `task` alive until `work_pool_callback` adopts that ref.
             unsafe { WorkPool::schedule(&raw mut (*task.into_raw()).task) };
         }
 
-        unsafe fn work_pool_callback(task: *mut WorkPoolTask) {
+        unsafe fn work_pool_callback(task: *mut WorkPoolTask)
+        where
+            CpSingleTask<O>: OwnedTask,
+        {
             // SAFETY: `schedule_new` scheduled this `task` field and leaked a ref, which is adopted here.
             let this = unsafe { bun_ptr::RefPtr::from_raw(Self::from_task_ptr(task)) };
             Self::cp_async(&mut NodeFS::default(), &this);
@@ -1956,26 +1905,13 @@ mod _async_tasks {
         }
 
         fn post_completion(this: bun_ptr::AliasableBox<Self>) {
-            let mut this = this.into_box();
+            let this = this.into_box();
             // All subtasks have finished. If none reported an error, the copy succeeded.
             if !this.has_result.load(Ordering::Relaxed) {
                 this.has_result.store(true, Ordering::Relaxed);
                 this.result.set(Ok(()));
             }
-
-            let poster = this
-                .poster
-                .take()
-                .expect("fs.cp in flight holds its poster");
-            // Only the shell's task can have a mini loop. Its node is free once a copy has started.
-            if IS_SHELL {
-                poster.post_intrusive(this, |this| {
-                    let shelltask = this.shelltask.as_mut().expect("IS_SHELL ⇒ shelltask");
-                    &mut shelltask.task.concurrent_task
-                });
-            } else {
-                poster.post_js(ConcurrentTask::ConcurrentTask::create_boxed(this));
-            }
+            O::post(this);
         }
 
         fn note_written(&mut self) {
@@ -1983,15 +1919,37 @@ mod _async_tasks {
                 note_opened_for_write(&path, true);
             }
         }
+    }
 
-        pub(crate) fn report_to_shell(mut self: Box<Self>) {
+    impl MiniTask for ShellAsyncCpTask {
+        fn run_from_main_thread(mut self: Box<Self>) {
             self.note_written();
             let result = core::mem::replace(self.result.get_mut(), Ok(()));
             let src = core::mem::take(&mut self.args.src);
             let dest = core::mem::take(&mut self.args.dest);
-            let shelltask = self.shelltask.take().expect("IS_SHELL ⇒ shelltask");
-            shelltask.cp_on_finish(src, dest, result);
-            drop(self);
+            self.owner.on_finish(src, dest, result);
+        }
+    }
+
+    impl AsyncCpTask {
+        pub(crate) fn create(
+            cx: &bun_jsc::JsThread<'_>,
+            cp_args: ThreadIsolated<args::Cp<'static>>,
+            vm: &VirtualMachine,
+        ) -> JSValue {
+            let tracker = AsyncTaskTracker::init(vm);
+            tracker.did_schedule(cx.global());
+            let promise = JSPromiseStrong::init(cx.global());
+            let value = promise.value();
+            let owner = CpPromise {
+                promise,
+                ticket: Some(vm.ticket()),
+                _keep_alive: JsKeepAlive::active(),
+                tracker,
+                context: cx.context().id(),
+            };
+            Self::schedule_new(owner, cp_args);
+            value
         }
 
         pub(crate) fn run_from_js_thread(
@@ -2000,7 +1958,7 @@ mod _async_tasks {
         ) -> JsResult<()> {
             self.note_written();
             let success = (*self.result.get_mut()).is_ok();
-            let promise_value = self.promise.value();
+            let promise_value = self.owner.promise.value();
             let promise = promise_value.as_promise().unwrap();
             let result = match core::mem::replace(self.result.get_mut(), Ok(())) {
                 Err(err) => match err.to_js_with_async_stack(global_object, promise) {
@@ -2014,7 +1972,7 @@ mod _async_tasks {
             };
             promise_value.ensure_still_alive();
 
-            let _dispatch = self.tracker.dispatch(global_object);
+            let _dispatch = self.owner.tracker.dispatch(global_object);
 
             drop(self);
             if success {
@@ -2024,7 +1982,12 @@ mod _async_tasks {
             }
             Ok(())
         }
+    }
 
+    impl<O: CpOwner> NewAsyncCpTask<O>
+    where
+        CpSingleTask<O>: OwnedTask,
+    {
         /// Directory scanning + clonefile will block this thread, then each individual file copy (what the sync version
         /// calls "copy_single_file_sync") will be dispatched as a separate task.
         fn cp_async(nodefs: &mut NodeFS, this: &bun_ptr::RefPtr<Self>) {
@@ -2054,7 +2017,7 @@ mod _async_tasks {
                     let copied = nodefs.copy_embedded_source_at(src, &err, args);
                     if copied.is_ok() {
                         this.record_written(dest);
-                        this.on_copy(src, dest);
+                        this.owner.on_copy(src, dest);
                     }
                     this.finish_concurrently(copied);
                     return;
@@ -2084,7 +2047,7 @@ mod _async_tasks {
                     if r.is_ok() {
                         this.record_written(dest);
                     }
-                    this.on_copy(src, dest);
+                    this.owner.on_copy(src, dest);
                     this.finish_concurrently(r);
                     return;
                 }
@@ -2097,7 +2060,7 @@ mod _async_tasks {
                         let copied = nodefs.copy_embedded_source_at(src, &err, args);
                         if copied.is_ok() {
                             this.record_written(dest);
-                            this.on_copy(src, dest);
+                            this.owner.on_copy(src, dest);
                         }
                         this.finish_concurrently(copied);
                         return;
@@ -2128,7 +2091,7 @@ mod _async_tasks {
                     if r.is_ok() {
                         this.record_written(dest);
                     }
-                    this.on_copy(src, dest);
+                    this.owner.on_copy(src, dest);
                     this.finish_concurrently(r);
                     return;
                 }
@@ -2223,7 +2186,7 @@ mod _async_tasks {
             let normdest: &OSPathSliceZ = dest;
 
             nodefs.mkdir_recursive_os_path(normdest, args::Mkdir::DEFAULT_MODE, false)?;
-            this.on_copy(src, normdest);
+            this.owner.on_copy(src, normdest);
 
             let mut iterator = DirIterator::iterate(fd);
             loop {
@@ -2570,7 +2533,7 @@ mod _async_tasks {
     }
 } // mod _async_tasks
 pub(crate) use _async_tasks::{
-    AsyncCpTask, AsyncReaddirRecursiveTask, FsArgument, FsReturn, ShellAsyncCpTask, async_,
+    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsReturn, ShellAsyncCpTask, async_,
 };
 
 // ──────────────────────────────────────────────────────────────────────────

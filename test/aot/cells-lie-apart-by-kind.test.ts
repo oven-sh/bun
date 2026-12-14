@@ -135,3 +135,54 @@ testHere("an address that held cells of one kind holds cells of no other kind", 
     exitCode: 0,
   });
 });
+
+testHere("a kind keeps its addresses but not its pages", async () => {
+  const { printed, ...rest } = await printedBy(`
+    import { fullGC } from "bun:jsc";
+    import { readFileSync } from "node:fs";
+    const resident = () => Number(/RssAnon:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))![1]) / 1024;
+    // Never touched. It counts for the size of the heap, so that the engine starts no collection of its own.
+    (globalThis as any).ballast = new ArrayBuffer(512 * 2 ** 20);
+    Bun.gc(true);
+    const atStart = resident();
+    const growth = () => resident() - atStart;
+
+    const held: bigint[] = [];
+    function useOnce(cellSize: number, megabytes: number) {
+      const before = process.resourceUsage().minorPageFault;
+      while (held.length * cellSize < megabytes * 2 ** 20) held.push(BigInt(held.length + 1) << BigInt(cellSize * 8));
+      const cost = { faults: process.resourceUsage().minorPageFault - before, growth: growth() };
+      held.length = 0;
+      // Unlike Bun.gc(true) this leaves the blocks unswept, as a collection that the engine starts does.
+      fullGC();
+      return cost;
+    }
+
+    for (let size = 200; size < 200_000; size = Math.ceil(size * 1.4)) useOnce(size, 16);
+    const afterManySizes = growth();
+    let whenIdle = afterManySizes;
+    for (const deadline = performance.now() + 3000; whenIdle >= 16 && performance.now() < deadline; whenIdle = growth()) await Bun.sleep(20);
+
+    const first = useOnce(300_000, 96);
+    const shareFaultedAgain = useOnce(300_000, 96).faults / first.faults;
+    const withAnotherSize = useOnce(400_000, 96).growth;
+    fullGC();
+    const afterCycleWithoutUse = growth();
+    Bun.gc(true);
+    const afterSweep = growth();
+    console.log(JSON.stringify({ afterManySizes, whenIdle, shareFaultedAgain, withAnotherSize, afterCycleWithoutUse, afterSweep }));
+  `);
+  expect(rest).toEqual({ stderr: "", exitCode: 0 });
+  // In MB, but for the share. A busy thread keeps 32 MB that it has no use for.
+  const limits = {
+    afterManySizes: 120,
+    whenIdle: 16,
+    shareFaultedAgain: 0.25,
+    withAnotherSize: 165,
+    afterCycleWithoutUse: 64,
+    afterSweep: 20,
+  };
+  expect(
+    Object.entries(limits).flatMap(([name, limit]) => (printed[name] < limit ? [] : `${name}: ${printed[name]}`)),
+  ).toEqual([]);
+});

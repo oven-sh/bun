@@ -3640,7 +3640,7 @@ export interface ClassOptions extends ClassTableColumns {
   refCounted?: boolean;
   /** With `refCounted`: call `fn finalize(&self)` when the object is collected, before its ref is dropped. */
   finalize?: boolean;
-  /** The struct's `JsCell<JsRef>` field that refers back to the object. It is finalized when the object is collected. */
+  /** The struct's `JsRef` field that refers back to the object. It is finalized when the object is collected. */
   thisValue?: string;
   /** `false`: a class with `extends` or hand-written C++ can subclass `JSName`, and an instance of the subclass is an instance of this class. Without `structSize` the subclass adds no fields. */
   final?: boolean;

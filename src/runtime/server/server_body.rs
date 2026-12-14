@@ -73,7 +73,7 @@ pub(super) use super::server_web_socket::ServerWebSocket;
 pub(super) use super::static_route::StaticRoute;
 
 /// Answer a request that arrived after the finalizer set the wrapper's
-/// `JsRef` to `Finalized` (idle keep-alive sockets aren't counted in
+/// `JsRef` to finalized (idle keep-alive sockets aren't counted in
 /// `pending_requests`, so `self` can outlive the wrapper between the
 /// finalizer and the next-tick `schedule_deinit`). 503 instead of
 /// dispatching into a dead handler shadow. One helper so every dispatch
@@ -811,11 +811,11 @@ impl UpgradeOptions {
         if options.is_undefined_or_null() {
             return Ok(this);
         }
-        if !options.is_object() {
+        let Some(options) = options.get_object() else {
             return Err(
                 global.throw_invalid_arguments(format_args!("upgrade options must be an object"))
             );
-        }
+        };
         if let Some(data) = options.fast_get(global, jsc::BuiltinName::Data)? {
             this.data = data;
         }
@@ -859,7 +859,7 @@ fn idle_timeout_warning_user_data() -> *mut c_void {
 
 #[inline(never)] // Once, not once for each kind of server.
 fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::Request) {
-    request_object.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
+    request_object.get_or_copy_headers(req);
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
@@ -1308,7 +1308,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // See https://github.com/oven-sh/bun/issues/1339
             upgrader.upgrade_context.set(UpgradeState::Upgraded);
             let signal = upgrader.signal.take();
-            let detached = upgrader.resp.take();
+            let base_ref = upgrader.resp.detach();
 
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
             if request.ensure_url().is_err() {
@@ -1339,7 +1339,7 @@ impl<const SSL: bool> NewServer<SSL> {
             upgrader.reclaim_promise_cell();
             upgrader.span.set_status(101);
             upgrader.span.end(false);
-            drop(detached);
+            drop(base_ref);
 
             // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
             // rooted by `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested
@@ -1639,7 +1639,7 @@ impl<const SSL: bool> NewServer<SSL> {
             url = URL::parse(&owned_url_buf);
 
             let init = init.to_js();
-            if init.is_object() {
+            if let Some(init) = init.get_object() {
                 if let Some(method_) = init.fast_get(global, jsc::BuiltinName::Method)? {
                     method = method_jsc::request_method_from_js(global, method_)?;
                 }
@@ -1875,12 +1875,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if self.is_closed() {
             return JSPromise::resolved_promise(global, JSValue::UNDEFINED).to_js();
         }
-        if self.all_closed_promise.get().has_value() {
-            return self.all_closed_promise.get().value();
-        }
-        self.all_closed_promise
-            .set(jsc::JSPromiseStrong::init(global));
-        self.all_closed_promise.get().value()
+        self.all_closed_promise.value_or_init(global)
     }
 
     /// Route handler for the HTTP/2 and HTTP/3 apps (`R` = `uws::H2::Response`

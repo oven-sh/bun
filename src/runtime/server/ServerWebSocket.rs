@@ -1,7 +1,6 @@
 use core::cell::Cell;
 
 use bun_core::Utf8Bytes;
-use bun_jsc::JsCell;
 use bun_jsc::bindgen::{self, Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_telemetry_jsc::websocket::TracedSocket;
@@ -30,12 +29,11 @@ use crate::generated_bindgen::server::BinaryType;
 // — `on_open` → `ws.cork(JS)` → `ws.close()` → `on_close` mutates `flags` /
 // `this_value` of the SAME socket. A `&mut Self` receiver would alias under
 // Stacked Borrows. Receivers therefore take `&self`; per-field interior
-// mutability (`Cell` for flags/signal, `JsCell` for the non-`Copy`
-// `JsRef`) carries the writes.
+// mutability carries the writes.
 pub(crate) struct ServerWebSocket {
     // Lives in `ServerConfig.websocket` for the server's lifetime.
     handler: bun_ptr::BackRef<WebSocketServerHandler>,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     flags: Cell<Flags>,
     signal: Cell<Option<PendingAbortSignal>>,
     traced: TracedSocket,
@@ -262,14 +260,14 @@ fn compress_from_js(
     if value.is_undefined() {
         return Ok(false);
     }
-    if !value.is_boolean() {
+    let Some(compress) = value.get_boolean() else {
         return Err(global_this.throw(format_args!("{fn_name} expects compress to be a boolean")));
-    }
-    Ok(value.to_boolean())
+    };
+    Ok(compress)
 }
 
 /// Runs when `on_close` returns.
-struct DowngradeOnClose<'a>(Option<&'a JsCell<JsRef>>);
+struct DowngradeOnClose<'a>(Option<&'a JsRef>);
 
 impl Drop for DowngradeOnClose<'_> {
     fn drop(&mut self) {
@@ -277,7 +275,7 @@ impl Drop for DowngradeOnClose<'_> {
             // The `server` traced edge set in `init` must outlive this
             // wrapper: `self.handler` points into the server's allocation
             // and publish()/send() still work on closed sockets (#36788).
-            this_value.with_mut(|v| v.downgrade());
+            this_value.downgrade();
         }
     }
 }
@@ -312,7 +310,7 @@ impl ServerWebSocket {
 
     /// The handler lives in `ServerConfig.websocket` for the server's lifetime;
     /// non-null while any `ServerWebSocket` exists. All `ServerWebSocket` state
-    /// is interior-mutable (`Cell`/`JsCell`), so the borrow tied to `&self`
+    /// is interior-mutable (`Cell`), so the borrow tied to `&self`
     /// does not conflict with flag mutation.
     #[inline]
     fn handler(&self) -> &WebSocketServerHandler {
@@ -434,7 +432,7 @@ impl ServerWebSocket {
         }
 
         let handler = self.handler();
-        let Some(app) = handler.app else {
+        let Some(app) = handler.app.get() else {
             bun_output::scoped_log!(WebSocketServer, "{}() closed", fn_name);
             return Ok(JSValue::js_number(0.0));
         };
@@ -478,7 +476,7 @@ impl ServerWebSocket {
         let global_object = handler.global_object();
         let this_value = ServerWebSocket {
             handler: bun_ptr::BackRef::new(handler),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             flags: Cell::new(flags),
             signal: Cell::new(signal),
             traced: TracedSocket::new(global_object),
@@ -491,9 +489,9 @@ impl ServerWebSocket {
         // so this is normally `Some`; keep the `and_then` as
         // defense-in-depth (option getters between that guard and here can
         // re-enter JS and `stop(true)`, and `js_value_for_dispatch` returns
-        // `None` once the wrapper is `Finalized` or the VM's script gate has
+        // `None` once the wrapper is finalized or the VM's script gate has
         // closed).
-        if let Some(server_js) = handler.server.and_then(|s| s.js_value_for_dispatch()) {
+        if let Some(server_js) = handler.server.get().and_then(|s| s.js_value_for_dispatch()) {
             js::server_set_cached(js_value, global_object, server_js);
         }
         this_value
@@ -512,14 +510,14 @@ impl ServerWebSocket {
 
     /// The JS wrapper. `None` once the socket has closed and the wrapper was collected.
     pub(crate) fn js_value(&self) -> Option<JSValue> {
-        self.this_value.get().try_get()
+        self.this_value.try_get()
     }
 
     /// Undoes `init` when uWS rejects the upgrade. Neither `on_open` nor `on_close` runs for
     /// such a socket.
     pub(crate) fn discard_unopened(&self) {
         self.signal.set(None);
-        self.this_value.with_mut(|v| v.downgrade());
+        self.this_value.downgrade();
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -537,7 +535,7 @@ impl ServerWebSocket {
         });
         // Live-socket accounting lives on the server (`Cell`), reached
         // through the type-erased backref so the shared `&Handler` suffices.
-        if let Some(server) = self.handler().server {
+        if let Some(server) = self.handler().server.get() {
             server.on_websocket_opened();
         }
     }
@@ -545,7 +543,7 @@ impl ServerWebSocket {
     /// R-2 (noalias re-entrancy): `&self`, NOT `&mut self`. `ws.cork(...)`
     /// re-enters JS which can `ws.close()` / `ws.send()` on this same socket
     /// via the JS wrapper, flipping `flags.closed`. All state lives
-    /// behind `Cell`/`JsCell`, so the re-entrant frame's writes are visible
+    /// behind `Cell`, so the re-entrant frame's writes are visible
     /// here without aliasing a `noalias` borrow. `handler`/`vm`/`global_object`
     /// are detached `&'a` borrows of the server config (a separate allocation),
     /// so they may legally span the call.
@@ -555,7 +553,7 @@ impl ServerWebSocket {
 
         let handler = self.handler();
         let vm = handler.vm();
-        let server = handler.server;
+        let server = handler.server.get();
         let global_object = handler.global_object();
         let on_open_handler = handler.on_open;
         let on_error = handler.on_error;
@@ -782,7 +780,7 @@ impl ServerWebSocket {
 
     /// `&self` for the same noalias-reentry reason as `on_open` (R-2).
     /// Re-entrant `ws.close()` from the close handler routes through the same
-    /// `Cell<Flags>` / `JsCell<JsRef>`, so no `noalias` view is invalidated.
+    /// `Cell<Flags>` / `JsRef`, so no `noalias` view is invalidated.
     fn on_close(&self, _ws: &AnyWebSocket, code: i32, message: &[u8]) -> JsResult<()> {
         bun_output::scoped_log!(WebSocketServer, "onClose");
         // TODO: Can this called inside finalize?
@@ -791,7 +789,7 @@ impl ServerWebSocket {
         // every `handler` borrow has expired, and `on_websocket_closed` may
         // form `&mut NewServer` (which owns the handler storage) to run the
         // idle pass when this was the last live socket.
-        let server = handler.server;
+        let server = handler.server.get();
         let was_closed = self.is_closed();
         self.update_flags(|f| f.set_closed(true));
         // Whoever set the closed flag owns the decrement; close()/terminate()
@@ -804,7 +802,7 @@ impl ServerWebSocket {
             }
         }
 
-        let was_not_empty = self.this_value.get().is_not_empty();
+        let was_not_empty = self.this_value.is_not_empty();
         let cached_this = self.js_value().unwrap_or(JSValue::UNDEFINED);
         let _downgrade = DowngradeOnClose(was_not_empty.then_some(&self.this_value));
         let signal = self.signal.take();
@@ -1042,7 +1040,7 @@ impl ServerWebSocket {
 
         // Copy the server backref BEFORE end(): on_close re-enters and the
         // user's close handler may call stop(true), which clears handler.server.
-        let server = self.handler().server;
+        let server = self.handler().server.get();
         self.update_flags(|f| f.set_closed(true));
         ws.end(code, reason);
         // on_close re-entered with was_closed=true so it skipped the
@@ -1063,7 +1061,7 @@ impl ServerWebSocket {
 
         // Copy the server backref BEFORE close(): on_close re-enters and the
         // user's close handler may call stop(true), which clears handler.server.
-        let server = self.handler().server;
+        let server = self.handler().server.get();
         self.update_flags(|f| f.set_closed(true));
         ws.close();
         // on_close re-entered with was_closed=true so it skipped the
@@ -1241,7 +1239,7 @@ impl WsPackageSocket {
         let socket = &self.0;
         let handler = socket.handler();
         // `on_websocket_closed` may run the idle pass, which clears `handler.server`.
-        let server = handler.server;
+        let server = handler.server.get();
         let was_closed = socket.is_closed();
         socket.update_flags(|f| f.set_closed(true));
 
@@ -1256,9 +1254,7 @@ impl WsPackageSocket {
             })
         };
 
-        if socket.this_value.get().is_not_empty() {
-            socket.this_value.with_mut(|v| v.downgrade());
-        }
+        socket.this_value.downgrade();
         // If `terminate()` already set the flag, it does its own accounting.
         if !was_closed && let Some(server) = server {
             server.on_websocket_closed();
@@ -1296,6 +1292,7 @@ impl WsPackageSocket {
         // `server` is only cleared when the server drains, and an open socket prevents that.
         let _context = handler
             .server
+            .get()
             .map(|server| handler.vm().enter_context(server.context_id()));
         crate::dispatch::fold(callback());
     }

@@ -65,7 +65,7 @@ pub enum ObservableGetter {
 pub(crate) use bun_spawn::process::StdioKind;
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy). Host-fn bodies re-enter
+// interior mutability via `Cell` / `JsCell`. Host-fn bodies re-enter
 // JS (`run_callback`, promise resolve, getters that materialise streams) and a
 // live `&mut Self` across those calls would alias the fresh `&mut Self` the
 // codegen shim hands to whichever method JS calls next. `UnsafeCell`-backed
@@ -89,7 +89,7 @@ pub struct Subprocess {
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) observable_getters: Cell<EnumSet<ObservableGetter>>,
     pub closed: Cell<EnumSet<StdioKind>>,
-    pub this_value: JsCell<JsRef>,
+    pub this_value: JsRef,
 
     pub(crate) ipc_data: JsCell<Option<Attached<IPC::SendQueue>>>,
     pub(crate) flags: Cell<Flags>,
@@ -106,8 +106,8 @@ pub struct Subprocess {
     pub(crate) event_loop_timer: EventLoopTimer,
     pub(crate) kill_signal: SignalCode,
 
-    pub(crate) stdout_maxbuf: JsCell<Option<MaxBuf::OwnerRef>>,
-    pub(crate) stderr_maxbuf: JsCell<Option<MaxBuf::OwnerRef>>,
+    pub(crate) stdout_maxbuf: Cell<Option<MaxBuf::OwnerRef>>,
+    pub(crate) stderr_maxbuf: Cell<Option<MaxBuf::OwnerRef>>,
     pub(crate) exited_due_to_maxbuf: Cell<Option<MaxBuf::Kind>>,
     pub(crate) span: bun_telemetry_jsc::SpanCell,
 }
@@ -271,7 +271,7 @@ impl Subprocess {
         }
         // The wrapper is gone (finalize() closing stdio that a stopped worker
         // left pending): there is nothing to keep alive or release.
-        if self.this_value.get().is_finalized() {
+        if self.this_value.is_finalized() {
             return;
         }
 
@@ -282,10 +282,9 @@ impl Subprocess {
 
         // Upgrade or downgrade the reference based on pending activity
         if has_pending {
-            let global_this = self.global_this;
-            self.this_value.with_mut(|v| v.upgrade(global_this.get()));
+            self.this_value.upgrade(self.global_this());
         } else {
-            self.this_value.with_mut(|v| v.downgrade());
+            self.this_value.downgrade();
         }
     }
 
@@ -612,7 +611,7 @@ impl Subprocess {
 
     pub(crate) fn on_process_exit(&self, status: &Status, rusage: &Rusage) {
         bun_output::scoped_log!(Subprocess, "onProcessExit()");
-        let this_jsvalue = self.this_value.get().try_get().unwrap_or_default();
+        let this_jsvalue = self.this_value.try_get().unwrap_or_default();
         let global_this = self.global_this();
         let jsc_vm = global_this.bun_vm();
         this_jsvalue.ensure_still_alive();
@@ -974,7 +973,7 @@ impl Subprocess {
             }
             IPC::DecodedIPCMessage::Data(data) => {
                 bun_output::scoped_log!(IPC, "Received IPC message from child");
-                let this_jsvalue = self.this_value.get().try_get().unwrap_or_default();
+                let this_jsvalue = self.this_value.try_get().unwrap_or_default();
                 let _keep = jsc::EnsureStillAlive(this_jsvalue);
                 if !this_jsvalue.is_empty() {
                     if let Some(cb) = js::ipc_callback_get_cached(this_jsvalue) {
@@ -1004,7 +1003,7 @@ impl Subprocess {
 
     pub(crate) fn handle_ipc_close(&self) {
         bun_output::scoped_log!(IPC, "Subprocess#handleIPCClose");
-        let this_jsvalue = self.this_value.get().try_get().unwrap_or_default();
+        let this_jsvalue = self.this_value.try_get().unwrap_or_default();
         let _keep = jsc::EnsureStillAlive(this_jsvalue);
         let global_this = self.global_this;
         let global_this = global_this.get();

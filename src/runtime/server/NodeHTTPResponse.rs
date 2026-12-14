@@ -1048,20 +1048,9 @@ impl NodeHTTPResponse {
             return None;
         };
         let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
-            status_code.to_js(),
-            auto_header_bits.to_js(),
-            keep_alive_timeout_secs.to_js(),
-        );
-        if !status_code.is_int32()
-            || !auto_header_bits.is_int32()
-            || !keep_alive_timeout_secs.is_int32()
-        {
-            return None;
-        }
-        let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
-            status_code.as_int32(),
-            auto_header_bits.as_int32(),
-            keep_alive_timeout_secs.as_int32(),
+            status_code.as_int32()?,
+            auto_header_bits.as_int32()?,
+            keep_alive_timeout_secs.as_int32()?,
         );
         if !(100..=999).contains(&status_code)
             || auto_header_bits < 0
@@ -1161,7 +1150,7 @@ fn strict_content_length_as_given(length: JsLocal<'_>) -> Option<Option<f64>> {
     if length.is_undefined() {
         Some(None)
     } else {
-        length.is_number().then(|| Some(length.as_number()))
+        length.get_number().map(Some)
     }
 }
 

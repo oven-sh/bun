@@ -4570,7 +4570,60 @@ describe("bundler", () => {
         "/entry.js": [`Bundling source phase imports is not supported with the "${format}" output format`],
       },
     });
+    // The rule reads the import record, so it is the same for a call of a string.
+    itBundled(`edgecase/PhaseImportCallExternal+${format}`, {
+      files: {
+        "/entry.js": `import.source("./add.wasm").then(console.log);\nimport.defer("./dep.js").then(console.log);`,
+        "/add.wasm": addWasm,
+        "/dep.js": `export const value = 1;`,
+      },
+      format,
+      external: ["./add.wasm", "./dep.js"],
+      bundleErrors: {
+        "/entry.js": [
+          `Bundling source phase imports is not supported with the "${format}" output format`,
+          `Bundling deferred imports is not supported with the "${format}" output format`,
+        ],
+      },
+    });
   }
+  // A call whose specifier is not a string at build time has no import record. Every format keeps it as written.
+  const computedPhaseImports = {
+    "/entry.js": /* js */ `
+      const wasm = "./add.wasm";
+      const dep = "./dep.js";
+      import.source(wasm)
+        .then(mod => {
+          console.log(new WebAssembly.Instance(mod).exports.add(1, 2));
+          return import.defer(dep);
+        })
+        .then(ns => console.log(Object.prototype.toString.call(ns), ns.value));
+    `,
+    "/add.wasm": addWasm,
+    "/dep.js": `export const value = 1;`,
+  };
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`edgecase/ComputedPhaseImportCallIsKept+${format}`, {
+      files: computedPhaseImports,
+      format,
+      onAfterBundle(api) {
+        api.expectFile("/out.js").toContain("import.source(wasm)");
+        api.expectFile("/out.js").toContain("import.defer(dep)");
+      },
+      run: { stdout: "3\n[object Deferred Module] 1" },
+    });
+  }
+  // With `minifySyntax` a constant specifier becomes a literal, so the same calls get an import record.
+  itBundled("edgecase/PhaseImportCallOfConstantSpecifierMinifySyntax", {
+    files: computedPhaseImports,
+    minifySyntax: true,
+    bundleErrors: {
+      "/entry.js": [
+        "Bundling source phase imports is not supported unless they are external",
+        "Bundling deferred imports is not supported unless they are external",
+      ],
+    },
+  });
   // The "browser" map of package.json turns the file off. The statement would print as an empty object.
   itBundled("edgecase/SourcePhaseImportOfFileTurnedOffByBrowserMap", {
     files: {

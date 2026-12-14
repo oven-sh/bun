@@ -14,6 +14,8 @@ pub use bun_js_printer::analyze_transpiled_module::{
     FetchParameters, ModuleInfo, ModulePhase, StringID,
 };
 
+use bun_js_printer::analyze_transpiled_module::BODY_VERSION;
+
 /// Downstream name for `FetchParameters` — mirrors how
 /// `ModuleInfoDeserialized.requested_modules_values` is consumed in
 /// `bundler_jsc::analyze_jsc::to_js_module_record`.
@@ -103,6 +105,9 @@ impl Flags {
 pub enum ModuleInfoError {
     #[error("BadModuleInfo")]
     BadModuleInfo,
+    /// Another Bun wrote the body. It is not read, and the module's source is analyzed instead.
+    #[error("OtherBodyVersion")]
+    OtherBodyVersion,
 }
 
 /// A validated view over a serialized module record: the body bytes written
@@ -178,9 +183,15 @@ pub fn requested_tag(tag: u8) -> Result<(ModulePhase, u8), ModuleInfoError> {
 impl<'a> Body<'a> {
     fn parse(body: &'a [u8]) -> Result<(Flags, Self), ModuleInfoError> {
         let mut r = Reader { rem: body };
-        let &[flags, id_width, 0, 0] = r.bytes(4)? else {
+        let &[flags, id_width, version, reserved] = r.bytes(4)? else {
             return Err(ModuleInfoError::BadModuleInfo);
         };
+        if version != BODY_VERSION {
+            return Err(ModuleInfoError::OtherBodyVersion);
+        }
+        if reserved != 0 {
+            return Err(ModuleInfoError::BadModuleInfo);
+        }
         width(id_width)?;
         let requested_count = r.u32()? as usize;
         let record_count = r.u32()? as usize;
@@ -198,6 +209,23 @@ impl<'a> Body<'a> {
                 ids: r.rem,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn body_of_another_version_is_declined() {
+    // The header, then no requested modules and no records.
+    let body = |version: u8| [0, 1, version, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(Body::parse(&body(BODY_VERSION)).is_ok());
+    for version in [0, BODY_VERSION + 1, u8::MAX] {
+        assert!(
+            matches!(
+                Body::parse(&body(version)),
+                Err(ModuleInfoError::OtherBodyVersion)
+            ),
+            "version {version}"
+        );
     }
 }
 
@@ -302,12 +330,18 @@ impl ModuleInfoDeserialized {
 
     /// A body inside the executable whose ids index the slot table the
     /// executable shares between all its modules (`StandaloneModuleGraph`).
-    /// Nothing is copied.
+    /// Nothing is copied. `None` for a body that another Bun wrote, and for a corrupt one.
     pub fn create_with_table(
         table: &ModuleInfoSlotTable<'static>,
         body: &'static [u8],
     ) -> Option<Box<ModuleInfoDeserialized>> {
-        let (flags, body) = Body::parse(body).ok()?;
+        let parsed = Body::parse(body);
+        // Only a body of this version has to decode.
+        debug_assert!(
+            !matches!(parsed, Err(ModuleInfoError::BadModuleInfo)),
+            "embedded module_info does not decode"
+        );
+        let (flags, body) = parsed.ok()?;
         Some(Box::new(ModuleInfoDeserialized {
             body,
             table: ModuleInfoStrings::Shared(*table),

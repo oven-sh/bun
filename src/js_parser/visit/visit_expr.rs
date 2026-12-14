@@ -1841,6 +1841,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             return;
         }
+        // The call is not transposed, so it stays without an import record.
+        p.reject_phase_import_without_record_in_dev_server(
+            e_.phase_without_record().unwrap_or_default(),
+            e.loc,
+        );
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
     }

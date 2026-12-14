@@ -178,6 +178,9 @@ pub mod analyze_transpiled_module {
         }
     }
 
+    /// The layout that `serialize_body` writes. An executable can hold a body that another Bun wrote, so every change of the layout gets a new number.
+    pub const BODY_VERSION: u8 = 1;
+
     /// Borrowing view over a finalized/serialized `ModuleInfo`.
     /// Built on demand
     /// (`ModuleInfo::as_deserialized`) or borrows from an owned byte buffer
@@ -283,8 +286,7 @@ pub mod analyze_transpiled_module {
         ///
         /// ```text
         /// u8   flags
-        /// u8   id width W ∈ {1,2,4}, sized for table_count + 3 sentinels
-        /// u8   0, 0
+        /// u8   id width W ∈ {1,2,4}, sized for table_count + 3 sentinels; u8 BODY_VERSION; u8 0
         /// u32  requested-module count, u32 record count
         /// u8   × records:    kind | fetch-kind << 3 | same-name << 6
         /// u8   × requested:  phase | fetch-kind << 2
@@ -298,9 +300,9 @@ pub mod analyze_transpiled_module {
         /// (`*` for a namespace import, `ExportInfoLocal`'s padding, the fetch
         /// parameter itself) are not written; `same-name` elides an import's
         /// local name when it equals the import name.
-        /// phase is a `ModulePhase` in two bits, and `STAR_SOURCE` is written as `table_count + 2`.
+        /// phase is a `ModulePhase` in two bits and `STAR_SOURCE` is written as `table_count + 2`; version 0 had one bit for the phase and no `STAR_SOURCE`.
         /// `bun_bundler::analyze_transpiled_module` (`Body` / `IdCursor`) reads
-        /// this in place when building the `JSModuleRecord`.
+        /// this in place when building the `JSModuleRecord`, and declines a body of another version.
         pub fn serialize_body<W: std::io::Write>(
             &self,
             w: &mut W,
@@ -359,7 +361,7 @@ pub mod analyze_transpiled_module {
                 })
             };
 
-            w.write_all(&[self.flags.to_byte(), id_width, 0, 0])?;
+            w.write_all(&[self.flags.to_byte(), id_width, BODY_VERSION, 0])?;
             w.write_all(
                 &u32::try_from(self.requested_modules_keys.len())
                     .unwrap()

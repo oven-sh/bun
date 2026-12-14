@@ -270,6 +270,10 @@ fn parse_module(
     };
     // Local string id → shared sid; the two sentinels are the same values on both sides.
     let mut shared = |id: StringID| -> u32 {
+        debug_assert!(
+            id != StringID::STAR_SOURCE,
+            "a module with a source phase request is declined before its records are read"
+        );
         if id.0 >= STAR_NAMESPACE {
             return id.0;
         }

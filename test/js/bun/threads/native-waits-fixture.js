@@ -397,6 +397,34 @@ const cases = {
     assert.strictEqual(await thread.asyncJoin(), "ok");
   },
 
+  async "FFI: a threadsafe callback reaches a Thread that its joiner has started"() {
+    const { call_back } = library();
+    const state = { wasCalled: 0, callback: null };
+    function wait() {
+      const { value } = Atomics.waitAsync(state, "wasCalled", 0);
+      const wake = () => void Atomics.notify(state, "wasCalled");
+      Atomics.store(state, "callback", new JSCallback(wake, { args: ["ptr"], threadsafe: true }));
+      return value;
+    }
+    const thread = new Thread(() => new Thread(wait).join());
+    while (!Atomics.load(state, "callback")) await Bun.sleep(1);
+    call_back("", 1, state.callback.ptr);
+    assert.strictEqual(await thread.asyncJoin(), "ok");
+  },
+
+  async "FFI: a threadsafe callback uses the objects of its Thread, which has ended"() {
+    const { call_back } = library();
+    const [hasStarted, wasCalled] = [barrier(2), barrier(2)];
+    const { ptr } = new Thread(() => {
+      const own = new EventTarget();
+      return new JSCallback(() => (own.dispatchEvent(new Event("x")), wasCalled()), { threadsafe: true });
+    }).join();
+    const next = new Thread(() => (hasStarted(), wasCalled()));
+    hasStarted();
+    call_back("", 1, ptr);
+    await next.asyncJoin();
+  },
+
   async "FFI: a call that is given the memory of WebAssembly is made from the same native thread"() {
     const { address_of_errno, set_errno, call_back } = library();
     const haveCalled = barrier(20);

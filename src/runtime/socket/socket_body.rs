@@ -14,7 +14,7 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_ptr::{AsCtxPtr as _, RefPtr};
+use bun_ptr::{AsCtxPtr as _, CellExt as _, OptionCellExt as _, RefPtr};
 // do NOT `use bun_boringssl_sys::SSL` here — it shadows the
 // `const SSL: bool` generic param in `NewSocket<SSL>` below, making rustc
 // resolve `<SSL>` as a type arg (E0747). Use the qualified path instead.
@@ -431,7 +431,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// Bytes `on_data` received. A TLS socket counts plaintext.
     pub(crate) bytes_read: Cell<u64>,
 
-    pub(crate) native_callback: JsCell<NativeCallbacks>,
+    h2: Cell<Option<RefPtr<H2FrameParser>>>,
     /// `upgradeTLS` produces two `TLSSocket` wrappers over one
     /// `us_socket_t` (the encrypted view + the raw-bytes view node:net
     /// expects at index 0). The encrypted half holds a ref on the raw half
@@ -450,7 +450,7 @@ pub(super) type SocketHandler<'a, const SSL: bool> = uws::NewSocketHandler<'a, S
 impl<const SSL: bool> Drop for NewSocket<SSL> {
     fn drop(&mut self) {
         self.mark_inactive();
-        self.detach_native_callback();
+        self.detach_h2();
     }
 }
 
@@ -510,8 +510,8 @@ impl<const SSL: bool> NewSocket<SSL> {
     ) -> Option<Consumer<SSL>> {
         let choose = |this: &RefPtr<Self>| {
             begin(this).then(|| {
-                let h2 = this.native_callback.get().h2();
-                h2.map_or_else(|| Consumer::Js(this.clone()), Consumer::H2)
+                this.h2()
+                    .map_or_else(|| Consumer::Js(this.clone()), Consumer::H2)
             })
         };
         // SAFETY: `choose` runs no script and closes nothing.
@@ -744,7 +744,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             buffered_data_for_node_net: Default::default(),
             bytes_written: Cell::new(0),
             bytes_read: Cell::new(0),
-            native_callback: JsCell::new(NativeCallbacks::None),
+            h2: Cell::new(None),
             twin: SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
         })
@@ -763,17 +763,22 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.buffered_data_for_node_net.get().capacity() as usize + ssl_cost
     }
 
-    /// On `false` the rejected `callback` (and the ref it holds) is dropped.
-    pub(crate) fn attach_native_callback(&self, callback: NativeCallbacks) -> bool {
-        if !matches!(self.native_callback.get(), NativeCallbacks::None) {
+    /// On `false` the rejected `h2` (and the ref it holds) is dropped.
+    pub(crate) fn attach_h2(&self, h2: RefPtr<H2FrameParser>) -> bool {
+        if self.h2.is_some() {
             return false;
         }
-        self.native_callback.set(callback);
+        self.h2.set(Some(h2));
         true
     }
 
-    pub(crate) fn detach_native_callback(&self) {
-        if let NativeCallbacks::H2(h2) = self.native_callback.replace(NativeCallbacks::None) {
+    /// Not a borrow of `self`: the dispatch re-enters JS, which can `detach_h2`.
+    fn h2(&self) -> Option<bun_ptr::BackRef<H2FrameParser>> {
+        self.h2.read(|h2| h2.as_deref().map(bun_ptr::BackRef::new))
+    }
+
+    pub(crate) fn detach_h2(&self) {
+        if let Some(h2) = self.h2.take() {
             h2.on_native_close();
         }
     }
@@ -1055,7 +1060,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.begin_drain() {
             return Ok(());
         }
-        let Some(h2) = self.native_callback.get().h2() else {
+        let Some(h2) = self.h2() else {
             return self.emit_drain();
         };
         h2.on_native_writable();
@@ -1471,7 +1476,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let code = self.settle_queue_for_close(code);
 
         self.socket.detach();
-        self.detach_native_callback();
+        self.detach_h2();
 
         // The kernel is still full of the tail, which a reset for unread input would drop.
         if code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL) {
@@ -1514,7 +1519,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.forget_socket_without_close_event();
             self.discard_queued_writes();
             self.bytes_read.set(0);
-            self.detach_native_callback();
+            self.detach_h2();
         }) else {
             return false;
         };
@@ -2160,7 +2165,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         // null means the previous teardown already ran it.
         self.closing.detach();
         if !self.has_handlers() {
-            self.detach_native_callback();
+            self.detach_h2();
             // The raw twin of `upgradeTLS` gets its close only from here, as below.
             if let Some(raw) = self.twin.take() {
                 fold(raw.on_close(socket, err));
@@ -2171,15 +2176,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         let _cell = handlers.keep_cell_alive();
         log_event("onClose", &handlers);
         // Like Node, an http2 session reports a failed read, not a send that the kernel rejected.
-        let err = if SSL
-            && matches!(self.native_callback.get(), NativeCallbacks::H2(_))
-            && socket.rejected_send_error() != 0
-        {
+        let err = if SSL && self.h2.is_some() && socket.rejected_send_error() != 0 {
             0
         } else {
             err
         };
-        self.detach_native_callback();
+        self.detach_h2();
         // A write whose send failed ends with that error, ahead of `close`. Any other queued write is canceled.
         let send_error = if err > 2 {
             socket.rejected_send_error()
@@ -2281,7 +2283,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.begin_read(data) {
             return Ok(());
         }
-        let Some(h2) = self.native_callback.get().h2() else {
+        let Some(h2) = self.h2() else {
             return self.emit_data(data);
         };
         h2.on_native_read(data)
@@ -3022,7 +3024,9 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn shutdown(&self, _: &mut JsScope<'_>, half_close: bool) {
         if half_close {
             self.socket.get().shutdown_read();
-        } else if !self.native_callback.get().defer_shutdown()
+        } else if !self
+            .h2
+            .read(|h2| h2.as_ref().is_some_and(|h2| h2.defer_shutdown()))
             && !self.waits_to_send_tail()
             && !self.tls_half_waits_to_send_tail()
         {
@@ -3138,7 +3142,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.socket.get().prepare_for_finalize();
             self.close_and_detach(uws::CloseCode::Failure);
         } else {
-            self.detach_native_callback();
+            self.detach_h2();
         }
     }
 
@@ -3329,7 +3333,7 @@ impl TCPSocket {
             // active_connections=1 it holds is transferring to `raw`.
             self.this_value.with_mut(|r| r.downgrade());
         }
-        self.detach_native_callback();
+        self.detach_h2();
 
         // The `raw` half — same `us_socket_t*`, ORIGINAL pre-upgrade
         // *Handlers, writes bypass SSL. Dispatch reaches it via the
@@ -3388,33 +3392,6 @@ impl TCPSocket {
 
 pub(crate) type TCPSocket = NewSocket<false>;
 pub(crate) type TLSSocket = NewSocket<true>;
-
-// ──────────────────────────────────────────────────────────────────────────
-// NativeCallbacks — direct callbacks on HTTP2 when available
-// ──────────────────────────────────────────────────────────────────────────
-
-pub(crate) enum NativeCallbacks {
-    H2(RefPtr<H2FrameParser>),
-    None,
-}
-
-impl NativeCallbacks {
-    /// Not a loan of `self`: the dispatch re-enters JS, which can `detach_native_callback`.
-    fn h2(&self) -> Option<bun_ptr::BackRef<H2FrameParser>> {
-        match self {
-            NativeCallbacks::H2(h2) => Some(bun_ptr::BackRef::new(h2)),
-            NativeCallbacks::None => None,
-        }
-    }
-
-    /// Returns true if the attached parser takes over the half-close and sends the FIN after its own output.
-    pub(crate) fn defer_shutdown(&self) -> bool {
-        match self {
-            NativeCallbacks::H2(h2) => h2.defer_shutdown(),
-            NativeCallbacks::None => false,
-        }
-    }
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // WriteResult

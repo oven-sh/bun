@@ -22,6 +22,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         obj: &JSObject,
     ) -> JSValue;
+    safe fn JSC__JSValue__createEmptyObject(global: &JSGlobalObject, len: usize) -> &JSObject;
     fn JSC__createStructure(
         global: *mut JSGlobalObject,
         owner: *mut JSCell,
@@ -53,6 +54,10 @@ impl JSObject {
         builtin_name: BuiltinName,
     ) -> JsResult<Option<JSValue>> {
         self.to_js().fast_get(global, builtin_name)
+    }
+
+    pub fn create_empty(global: &JSGlobalObject, len: usize) -> &JSObject {
+        JSC__JSValue__createEmptyObject(global, len)
     }
 
     /// Marshall a struct instance into a JSObject, copying its properties.

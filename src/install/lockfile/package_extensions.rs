@@ -14,7 +14,7 @@ use crate::dependency::{self, Behavior, TagExt as _, VersionTag};
 use crate::lockfile_real::override_selector::parse_package_segment;
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice};
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{Dependency, DependencyID, PackageID, PackageNameHash, invalid_package_id};
 
 #[derive(Default)]
@@ -430,13 +430,13 @@ impl Lockfile {
         unresolved: &mut Vec<DependencyID>,
     ) -> Result<bool, AllocError> {
         let resolution = self.packages.items_resolution()[id as usize];
-        if resolution.tag != ResolutionTag::Npm {
+        let ResolutionKind::Npm(npm) = resolution.kind() else {
             return Ok(false);
-        }
+        };
         let mut wanted = Wanted::of(
             rules,
             self.packages.items_name_hash()[id as usize],
-            resolution.npm().version,
+            npm.version,
             self.buffers.string_bytes.as_slice(),
         );
         if wanted.is_empty() && applied.is_empty() {
@@ -603,8 +603,10 @@ impl Lockfile {
             (self.packages.items_resolution()).get(self.buffers.resolutions[at] as usize);
         let is_in_range = version.try_npm().is_some_and(|range| {
             resolved.is_none_or(|resolved| {
-                resolved.tag == ResolutionTag::Npm
-                    && (range.version).satisfies(resolved.npm().version, buf, buf)
+                let ResolutionKind::Npm(npm) = resolved.kind() else {
+                    return false;
+                };
+                (range.version).satisfies(npm.version, buf, buf)
             })
         });
         if !is_in_range || (resolved.is_none() && kind == Kind::Dependency) {

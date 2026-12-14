@@ -173,14 +173,14 @@ impl Tagged {
 
     #[inline]
     pub(super) fn immediate(value: JSValue) -> Self {
-        if value.is_int32() {
-            return Self::int32(value.as_int32());
+        if let Some(int) = value.get_int32() {
+            return Self::int32(int);
         }
-        if value.is_number() {
-            return Self::new(tag::DOUBLE, value.as_double().to_bits(), 8);
+        if let Some(double) = value.get_double() {
+            return Self::new(tag::DOUBLE, double.to_bits(), 8);
         }
-        let tag = if value.is_boolean() {
-            tag::FALSE + u8::from(value.as_boolean())
+        let tag = if let Some(boolean) = value.get_boolean() {
+            tag::FALSE + u8::from(boolean)
         } else {
             tag::UNDEFINED + u8::from(value.is_null())
         };

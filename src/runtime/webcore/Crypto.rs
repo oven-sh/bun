@@ -152,7 +152,7 @@ pub(crate) fn random_uuid_v7<'a>(
             (time as u64, uuid::TimestampSource::Explicit)
         }
         UUIDTimestamp::Clock => (
-            u64::try_from(bun_core::time::milli_timestamp().max(0)).expect("int cast"),
+            bun_core::time::milli_timestamp().max(0).unsigned_abs(),
             uuid::TimestampSource::Clock,
         ),
     };

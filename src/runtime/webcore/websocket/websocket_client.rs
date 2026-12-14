@@ -850,18 +850,16 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         // Multibyte length quantities are expressed in network byte order
-        cursor.body_remain = match byte_size {
-            8 => {
-                let length = u64::from_be_bytes(payload_length_frame_bytes);
-                if length > MAX_PAYLOAD_LENGTH {
-                    return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
-                }
-                length as usize
-            }
-            2 => u16::from_be_bytes([payload_length_frame_bytes[0], payload_length_frame_bytes[1]])
-                as usize,
-            _ => unreachable!(),
+        let length = if byte_size == 2 {
+            let [high, low, ..] = payload_length_frame_bytes;
+            u64::from(u16::from_be_bytes([high, low]))
+        } else {
+            u64::from_be_bytes(payload_length_frame_bytes)
         };
+        if length > MAX_PAYLOAD_LENGTH {
+            return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
+        }
+        cursor.body_remain = length as usize;
 
         self.payload_length_frame_len.set(0);
 

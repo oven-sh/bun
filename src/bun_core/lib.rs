@@ -169,12 +169,6 @@ impl<T> Clone for RawSlice<T> {
         *self
     }
 }
-impl<T> Default for RawSlice<T> {
-    #[inline]
-    fn default() -> Self {
-        RawSlice::EMPTY
-    }
-}
 impl<T> core::ops::Deref for RawSlice<T> {
     type Target = [T];
     #[inline]

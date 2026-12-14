@@ -18,6 +18,7 @@ use crate::estree::{Dialect, NodeType, Nodes, Object, Sink, VNode, Value};
 use crate::language::Tool;
 use crate::selector::{EsNode, Selector};
 use crate::span::Span;
+use bun_collections::recycle_vec;
 use bun_core::strings::Utf16OffsetTable;
 use bun_sort::SortByNumber;
 use std::cell::RefCell;
@@ -188,16 +189,10 @@ pub fn drop_spare_lists() {
     drop(SPARE.take());
 }
 
-/// The same memory, for the nodes of another file.
-fn emptied<'a>(mut nodes: Vec<VNode<'_>>) -> Vec<VNode<'a>> {
-    nodes.clear();
-    nodes.into_iter().map(|_| unreachable!()).collect()
-}
-
 impl Drop for Numbered<'_> {
     fn drop(&mut self) {
         SPARE.with_borrow_mut(|(nodes, tree)| {
-            give_back(emptied(take(&mut self.nodes)), nodes);
+            give_back(recycle_vec(take(&mut self.nodes)), nodes);
             give_back(take(&mut self.types), &mut tree.types);
             give_back(take(&mut self.parents), &mut tree.parents);
         });
@@ -601,7 +596,7 @@ pub(super) fn walk<'a, 's>(
         offsets,
         selectors,
         matches: vec![Vec::new(); selectors.len()],
-        nodes: emptied(nodes),
+        nodes: recycle_vec(nodes),
         tree,
         extra_units: 0,
         open: Vec::new(),

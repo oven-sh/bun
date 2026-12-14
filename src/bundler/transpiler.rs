@@ -66,7 +66,7 @@ impl<'a> Transpiler<'a> {
     #[inline]
     pub fn env(&self) -> &'a dot_env::Loader {
         // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::INSTANCE` singleton, both of
+        // caller-provided loader or the `dot_env::instance()` singleton, both of
         // which live for at least `'a`. Shared access cannot conflict with the
         // raw aliases in `resolver.env_loader` (those are reads or serialized
         // writes on the same thread).
@@ -80,7 +80,7 @@ impl<'a> Transpiler<'a> {
     #[inline]
     pub fn env_mut(&self) -> &'a mut dot_env::Loader {
         // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::INSTANCE` singleton, both of
+        // caller-provided loader or the `dot_env::instance()` singleton, both of
         // which live for at least `'a`. No other live `&mut Loader` exists at
         // any call site (single-threaded; `resolver.env_loader` aliases as a
         // raw `NonNull`, never as a held `&mut`).
@@ -162,7 +162,7 @@ impl<'a> Transpiler<'a> {
         // `E::Object`) — same lifetime as the block-store. Only the bundler
         // resets it; install/`--define` (which also use the block-store) hold
         // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's early-return gate (`memory_allocator() != null`,
+        // the block-store's early-return gate (`has_node_arena()`,
         // Stmt.rs `Store::reset`):
         // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
         // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
@@ -172,7 +172,7 @@ impl<'a> Transpiler<'a> {
         // transpiles left while `--define`/install still hold `StoreRef`s
         // into them (and the side module's debug assert that *its* state is
         // the installed one would fire).
-        if bun_ast::stmt::data::Store::memory_allocator().is_null() {
+        if !bun_ast::ast_memory_allocator::has_node_arena() {
             bun_ast::store_ast_alloc_heap::reset();
         }
     }
@@ -512,17 +512,14 @@ impl<'a> Transpiler<'a> {
                     merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
                 }
 
-                // Copy the listing's basenames out under `entries_mutex`,
+                // Copy the listing's basenames out under the `entries` lock,
                 // refreshing it at our generation in the same critical
                 // section: concurrent resolvers rewrite the `DirEntry` map in
                 // place under that lock, and `dot_env::Loader::load` does
                 // file I/O between probes.
                 let dir = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
-                    match dir_info.get_entries_ref_locked(self.resolver.generation) {
+                    let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
+                    match dir_info.get_entries(&mut entries_map, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
                             entries.data.iter().map(|(k, _)| Box::from(&**k)).collect(),
                         ),
@@ -722,25 +719,6 @@ fn to_parser_module_type(
     m
 }
 
-/// The inline `bun_resolver::fs` module exposes the `FileSystem`
-/// struct + `INSTANCE`/`INSTANCE_LOADED` statics (resolver/lib.rs:120,129) but
-/// not the `init` constructor (that lives in the still-gated file-backed
-/// `resolver/fs.rs`). All fields are `pub` and `EntriesMap`/`Mutex` have
-/// public constructors, so reproduce the singleton-init here:
-/// first call sets `top_level_dir` (defaulting to getcwd),
-/// subsequent calls return the existing instance untouched.
-fn init_file_system(top_level_dir: Option<&'static [u8]>) -> crate::Result<*mut Fs::FileSystem> {
-    // `FileSystem` initialization calls `adjustUlimit()`
-    // to raise RLIMIT_NOFILE and stores the returned limit in
-    // `file_limit`/`file_quota`, and touches the `DirEntry.EntryStore`
-    // singleton. The previous hand-built `Implementation { file_limit: 0, .. }`
-    // skipped both, so `RealFS::need_to_close_files` (resolver/lib.rs:1594)
-    // evaluated `!(0 > 254 && ..)` → always `true`, defeating directory-fd
-    // caching, and the process never had its fd ulimit raised — large module
-    // graphs could hit EMFILE where the spec build does not.
-    Fs::FileSystem::init(top_level_dir).map_err(Into::into)
-}
-
 /// Project this crate's `options::BundleOptions<'a>` into the
 /// resolver-crate FORWARD_DECL subset (`bun_resolver::options::BundleOptions`).
 /// The two are nominally distinct until MOVE_DOWN to `bun_options_types`
@@ -823,9 +801,6 @@ pub(crate) fn resolver_bundle_options_subset(
             }
         }),
         global_cache: src.global_cache,
-        // Both sides store
-        // `Option<NonNull<api::BunInstall>>`, so this is a straight copy.
-        install: src.install,
         load_package_json: src.load_package_json,
         load_tsconfig_json: src.load_tsconfig_json,
         main_field_extension_order: ropts::owned_string_list(src.main_field_extension_order),
@@ -852,7 +827,6 @@ pub(crate) fn resolver_bundle_options_subset(
         compile: src.compile_mode.is_executable(),
         supports_multiple_outputs: src.supports_multiple_outputs,
         tree_shaking: src.tree_shaking,
-        allow_runtime: src.allow_runtime,
     }
 }
 
@@ -873,13 +847,13 @@ impl<'a> Transpiler<'a> {
         // `from_api` → `defines_from_transform_options` always materialises at
         // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
         // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which `expect()`s the store exists). So there is no
+        // resets it — which asserts that the store exists). So there is no
         // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `Store::init()` only allocates the small `Store` header — the first
+        // `create()` only marks the store — the first
         // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
         // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
         // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) costs nothing beyond that header.
+        // `E::String` expression nodes) allocates nothing.
         // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
         // object-literal JSON is parsed below (during option setup) and the
         // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
@@ -888,18 +862,7 @@ impl<'a> Transpiler<'a> {
         // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
         // *do* get the side arena from the first parsed file onward.
 
-        // `FileSystem::init` wants `&'static [u8]`. Intern via `DirnameStore`
-        // (the same path `FileSystem::init` already uses for the
-        // `None`/getcwd case — fs.rs:222) so the cwd lives in the
-        // process-lifetime BSS string store without `Box::leak`. PORTING.md
-        // §Forbidden bars `Box::leak` even for singletons; on subsequent
-        // per-worker `Transpiler::init` calls the previous leak was discarded
-        // (`FileSystem::init` only stores `top_level_dir` on first call).
-        let cwd: Option<&'static [u8]> = match opts.absolute_working_dir.as_deref() {
-            Some(s) => Some(Fs::DirnameStore::instance().append_slice(s)?),
-            None => None,
-        };
-        let fs: *mut Fs::FileSystem = init_file_system(cwd)?;
+        Fs::FileSystem::init(opts.absolute_working_dir.as_deref())?;
 
         let env_loader: *mut dot_env::Loader = match env_loader_ {
             Some(l) => l,
@@ -909,7 +872,7 @@ impl<'a> Transpiler<'a> {
                     // PORTING.md §Forbidden bars `Box::leak` even for
                     // process-lifetime singletons. Transfer ownership into the
                     // global singleton via `heap::alloc` (the AtomicPtr becomes
-                    // the owner; matches `MiniEventLoop::init_global`).
+                    // the owner).
                     bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
                 }
             },
@@ -950,7 +913,7 @@ impl<'a> Transpiler<'a> {
                 outbase,
                 ..Default::default()
             },
-            resolver: Resolver::init1(log, fs, resolver_opts),
+            resolver: Resolver::init1(log, resolver_opts),
             output_files: Vec::new(),
             resolve_results,
             resolve_queue: ResolveQueue::default(),
@@ -1277,7 +1240,7 @@ impl<'a> Transpiler<'a> {
                     Ok(Some(r)) => r,
                     Ok(None) | Err(_) => return None,
                 };
-                return Some(match parsed {
+                Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
                         source: source.clone(),
@@ -1351,49 +1314,19 @@ impl<'a> Transpiler<'a> {
                         loader,
                         empty: false,
                     },
-                });
+                })
             }
-            // TODO: use lazy export AST
-            options::Loader::Toml
-            | options::Loader::Yaml
-            | options::Loader::Json
-            | options::Loader::Jsonc
-            | options::Loader::Json5
-            | options::Loader::Xml => {
-                return parse_data_loader(
-                    source,
-                    loader,
-                    arena,
-                    log,
-                    this_parse.keep_json_and_toml_as_one_statement,
-                );
-            }
-            options::Loader::Text => {
-                return parse_text_loader(source, loader, arena);
-            }
-            options::Loader::Md if !DATA_ONLY => {
-                return parse_md_loader(source, loader, arena, log);
-            }
-            options::Loader::Wasm => {
-                return parse_wasm_loader(source, loader, arena, &path, self.options.target, log);
-            }
-            options::Loader::Css => {}
-            options::Loader::Js
-            | options::Loader::Jsx
-            | options::Loader::Ts
-            | options::Loader::Tsx
-            | options::Loader::Md
-            | options::Loader::File
-            | options::Loader::Napi
-            | options::Loader::Base64
-            | options::Loader::Dataurl
-            | options::Loader::Bunsh
-            | options::Loader::Sqlite
-            | options::Loader::SqliteEmbedded
-            | options::Loader::Html => parse_unsupported_loader(loader, &path),
+            options::Loader::Md if !DATA_ONLY => parse_md_loader(source, loader, arena, log),
+            _ => parse_other_loader(
+                source,
+                loader,
+                arena,
+                &path,
+                self.options.target,
+                log,
+                this_parse.keep_json_and_toml_as_one_statement,
+            ),
         }
-
-        None
     }
 }
 
@@ -1406,10 +1339,12 @@ impl<'a> Transpiler<'a> {
 
 #[cold]
 #[inline(never)]
-fn parse_data_loader<'a>(
+fn parse_other_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
     arena: &'a Arena,
+    path: &bun_paths::fs::Path<'_>,
+    target: options::Target,
     log: &bun_ast::Log,
     keep_json_and_toml_as_one_statement: bool,
 ) -> Option<ParseResult<'a>> {
@@ -1462,9 +1397,26 @@ fn parse_data_loader<'a>(
                 Err(_) => return None,
             }
         }
-        // SAFETY: outer match arm guarantees one of the six.
-        _ => unsafe { core::hint::unreachable_unchecked() },
+        options::Loader::Text => return parse_text_loader(source, loader, arena),
+        options::Loader::Wasm => {
+            return parse_wasm_loader(source, loader, arena, path, target, log);
+        }
+        options::Loader::Css => return None,
+        options::Loader::Js
+        | options::Loader::Jsx
+        | options::Loader::Ts
+        | options::Loader::Tsx
+        | options::Loader::Md
+        | options::Loader::File
+        | options::Loader::Napi
+        | options::Loader::Base64
+        | options::Loader::Dataurl
+        | options::Loader::Bunsh
+        | options::Loader::Sqlite
+        | options::Loader::SqliteEmbedded
+        | options::Loader::Html => parse_unsupported_loader(loader, path),
     };
+    // TODO: use lazy export AST
     let mut expr = value_expr;
 
     if !keep_json_and_toml_as_one_statement

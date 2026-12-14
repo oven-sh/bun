@@ -249,6 +249,10 @@ impl<'tcx> Recorder<'tcx> {
                     .with(DefFlags::UNSAFE, sig.safety().is_unsafe())
                     .with(DefFlags::EXTERN_ABI, !sig.abi().is_rustic_abi())
                     .with(
+                        DefFlags::NO_DYN,
+                        tcx.trait_of_assoc(id).is_some() && tcx.generics_require_sized_self(id),
+                    )
+                    .with(
                         DefFlags::EXPORTED,
                         attrs.contains_extern_indicator() || is_entry,
                     )
@@ -256,6 +260,12 @@ impl<'tcx> Recorder<'tcx> {
                         DefFlags::COLD,
                         attrs.flags.contains(CodegenFnAttrFlags::COLD),
                     )
+                    .with(DefFlags::INLINE_ALWAYS, attrs.inline.always())
+                    .with(
+                        DefFlags::TRACK_CALLER,
+                        attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER),
+                    )
+                    .with(DefFlags::TARGET_FEATURE, !attrs.target_features.is_empty())
             }
             DefKind::Static { mutability, .. } => flags
                 .with(DefFlags::MUTABLE_STATIC, mutability.is_mut())
@@ -264,6 +274,7 @@ impl<'tcx> Recorder<'tcx> {
                     DefFlags::EXPORTED,
                     tcx.codegen_fn_attrs(id).contains_extern_indicator(),
                 ),
+            DefKind::Trait => flags.with(DefFlags::NO_DYN, !tcx.is_dyn_compatible(id)),
             DefKind::Impl { of_trait: true } => flags.with(
                 DefFlags::UNSAFE,
                 tcx.impl_trait_header(id).safety.is_unsafe(),

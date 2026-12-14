@@ -1,6 +1,6 @@
 //! Evaluates calls of the functions in upstream's `callAllowed`.
 
-use super::builtins::{Builtin, Member, get_member, set_property};
+use super::builtins::{Builtin, Member, ObjectBuilder, get_member};
 use super::js_number::{parse_float, parse_int, to_int32, to_radix_string, to_uint32};
 use super::js_string;
 use super::static_value::{
@@ -690,7 +690,7 @@ fn array_method<'a>(
     if matches!(
         name,
         b"every" | b"some" | b"filter" | b"find" | b"findIndex"
-    ) && !matches!(first, StaticValue::Builtin(builtin) if builtin.is_callable())
+    ) && !first.is_callable()
     {
         return Err(Stop::Abort);
     }
@@ -1060,18 +1060,14 @@ fn unescape(units: &[u16]) -> Vec<u16> {
     unescaped
 }
 
-/// `Object.assign(properties, value)`
-pub(super) fn assign<'a>(
-    properties: &mut Vec<(PropertyKey<'a>, StaticValue<'a>)>,
-    value: &StaticValue<'a>,
-) -> Eval<()> {
+/// `Object.assign(object, value)`
+pub(super) fn assign<'a>(object: &mut ObjectBuilder<'a>, value: &StaticValue<'a>) -> Eval<()> {
     if value.is_nullish() {
         return Ok(());
     }
     if let StaticValue::Object(source) = value {
-        return (source.iter())
-            .try_for_each(|(key, value)| set_property(properties, key.clone(), value.clone()));
+        return (source.iter()).try_for_each(|(key, value)| object.set(key.clone(), value.clone()));
     }
     (own_enumerable(value)?.into_iter())
-        .try_for_each(|(key, value)| set_property(properties, PropertyKey::String(key), value))
+        .try_for_each(|(key, value)| object.set(PropertyKey::String(key), value))
 }

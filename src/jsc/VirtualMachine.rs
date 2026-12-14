@@ -78,7 +78,7 @@ pub struct StringTooLong;
 
 #[derive(Default)]
 pub struct EntryPointResult {
-    pub value: JsCell<crate::strong::Optional>, // jsc.Strong.Optional
+    pub value: crate::strong::Optional,
     pub cjs_set_value: Cell<bool>,
     /// True when the entry module evaluated as CommonJS: Node reports a CJS
     /// entry's top-level throw with origin `uncaughtException` but an ESM
@@ -219,10 +219,10 @@ pub struct VirtualMachine {
     pub main_resolved_path: JsCell<bun_core::String>,
     pub main_hash: Cell<u32>,
     /// Set if code overrides Bun.main to a custom value.
-    pub overridden_main: JsCell<crate::strong::Optional>,
+    pub overridden_main: crate::strong::Optional,
     /// `bun bake`: the plugins of `bake.config.ts`, a JS array. The dev server loads them after the
     /// `[serve.static] plugins` of bunfig.toml.
-    pub bake_config_plugins: JsCell<crate::strong::Optional>,
+    pub bake_config_plugins: crate::strong::Optional,
     /// The names of `bake_config_plugins`.
     pub bake_config_plugin_names: JsCell<Box<[Box<[u8]>]>>,
     /// `bun bake`: the next `Bun.serve()` (its own) adds the routers of a framework: the one in
@@ -230,21 +230,20 @@ pub struct VirtualMachine {
     pub bake_pages: Cell<bool>,
     /// `bun bake`: the `framework` object of a plugin in `bake.config.ts`, as for the `app` option of
     /// `Bun.serve()`. Empty for the default React framework.
-    pub bake_framework: JsCell<crate::strong::Optional>,
+    pub bake_framework: crate::strong::Optional,
     /// Synthetic `bun:main` wrapper source.
     pub entry_point: JsCell<bun_bundler::entry_points::ServerEntryPoint>,
     pub origin: bun_url::URL<'static>,
     /// Opaque per-VM `bun_runtime` state (boxed `timer::All` +
     /// `Body::Value::HiveAllocator` + …). Set by
     /// `RuntimeHooks::init_runtime_state` in [`init`]; reclaimed by
-    /// `RuntimeHooks::deinit_runtime_state` on drop. Null when no high
-    /// tier is installed (e.g. `bun_jsc` unit tests).
+    /// `RuntimeHooks::deinit_runtime_state` on drop, and null from then on.
     ///
     /// Note: the per-VM timer state and body-value pool live inside this box —
     /// both types are owned by `bun_runtime` (forward dep). Access goes through
     /// [`RuntimeHooks::timer_insert`] / [`RuntimeHooks::body_value_hive_ref`].
     pub runtime_state: Cell<*mut c_void>,
-    pub event_loop_handle: Cell<Option<&'static uws::ThreadLoop>>,
+    uws_loop: &'static uws::ThreadLoop,
     /// Pending `unref` count drained by the event-loop thread. Atomic because
     /// `KeepAlive::unref_on_next_tick` increments it from OTHER threads.
     pub pending_unref_counter: core::sync::atomic::AtomicI32,
@@ -296,7 +295,6 @@ pub struct VirtualMachine {
     pub auto_killer: ProcessAutoKiller::ProcessAutoKiller,
 
     pub has_any_macro_remappings: Cell<bool>,
-    pub(crate) is_from_devserver: bool,
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
@@ -334,7 +332,7 @@ pub struct VirtualMachine {
 
     pub rare_data: OnceCell<Box<RareData>>,
     pub proxy_env_storage: crate::rare_data::ProxyEnvStorage,
-    pending_internal_promise: JsCell<crate::strong::Optional>,
+    pending_internal_promise: crate::strong::Optional,
     pub pending_internal_promise_reported_at: Cell<u32>,
     pub hot_reload_deferred: Cell<bool>,
     pub entry_point_result: EntryPointResult,
@@ -373,7 +371,7 @@ pub struct VirtualMachine {
     /// `teardown` takes the rest for `join_child_workers`.
     pub(crate) child_workers: JsCell<crate::web_worker::Children>,
     /// This VM's live pool jobs (`bun_jsc::job`); JS thread only.
-    pub(crate) jobs: JsCell<crate::job::JobList>,
+    pub(crate) jobs: crate::job::JobList,
     /// The door out of this thread (`bun_jsc::vm_handle`): tickets for work
     /// that leaves it are taken here, and `teardown` waits on it.
     handle: crate::VmHandle,
@@ -436,7 +434,7 @@ pub struct VirtualMachine {
 
 #[derive(Default)]
 pub struct TestIsolationState {
-    pub saved_cwd: JsCell<Option<Box<[u8]>>>,
+    pub saved_cwd: Cell<Option<Box<[u8]>>>,
     /// The time zone the test runner applied at startup (`TZ`, default
     /// `Etc/UTC`). Empty means no override (local time). With `--isolate`, re-applied
     /// after every file so a `process.env.TZ` write stays with the file that made it.
@@ -1224,12 +1222,10 @@ impl VirtualMachine {
         // By index: an owner's callback may create or free a context.
         let mut i = 0;
         while let Some(context) = self.graph_contexts.get().values().get(i) {
-            let context = context.as_non_null();
             // SAFETY: registered ⇒ not freed.
-            result = result.and(unsafe { self.stop_graph_context(context, reason) });
-            // SAFETY: as above.
-            let dom_context = unsafe { context.as_ref() }.dom_context();
-            dom_context.stop_active_objects();
+            let context = unsafe { context.as_non_null().as_ref() };
+            result = result.and(self.stop_graph_context(context, reason));
+            context.dom_context().stop_active_objects();
             i += 1;
         }
         result
@@ -1254,24 +1250,18 @@ impl VirtualMachine {
     /// Everything the graph's script opened goes (the graph was disposed, or
     /// its realm or VM is going). From here its timers, jobs and late
     /// completions are stale. One stop-phase sweep: may be repeated.
-    ///
-    /// # Safety
-    /// `context` came from [`create_graph_context`](Self::create_graph_context)
-    /// on this VM and was not freed; JS thread.
-    unsafe fn stop_graph_context(
+    fn stop_graph_context(
         &self,
-        context: NonNull<crate::ScriptExecutionContext>,
+        context: &crate::ScriptExecutionContext,
         reason: crate::StopReason,
     ) -> SweepResult {
-        // SAFETY: fn contract.
-        let context = unsafe { context.as_ref() };
         let result = {
             // What stopping it makes its owners do (a connecting socket fails, a client drops
             // its queue) is done in its context: reported to nobody.
             let _context = self.enter_context(context.id());
             context.stop(reason)
         };
-        self.jobs.get().cancel_of_context(context.id());
+        self.jobs.cancel_of_context(context.id());
         if let Some(hooks) = runtime_hooks() {
             (hooks.cancel_timers)(self, Some(context));
         }
@@ -1283,8 +1273,7 @@ impl VirtualMachine {
     /// after stopping what it still owns from the event loop.
     ///
     /// # Safety
-    /// As [`stop_graph_context`](Self::stop_graph_context); the caller does
-    /// not use `context` again.
+    /// `context` came from `create_graph_context` on this VM and was not freed. Nothing borrows it, and the caller does not use it again.
     unsafe fn release_graph_context(&self, context: NonNull<crate::ScriptExecutionContext>) {
         // SAFETY: fn contract.
         let released = unsafe { context.as_ref() };
@@ -1476,19 +1465,10 @@ impl VirtualMachine {
         }
     }
 
-    /// Per-callback hot path: `drain_microtasks_once` calls
-    /// this every time the microtask queue drains, and
-    /// the only call site there is already gated on
-    /// `event_loop_handle.is_some()`.
+    /// Live until teardown, whatever the lifetime says.
     #[inline(always)]
     pub fn uws_loop(&self) -> &'static uws::ThreadLoop {
-        debug_assert!(
-            self.event_loop_handle.get().is_some(),
-            "uws event_loop_handle is null"
-        );
-        // SAFETY: set in `init()` on the JS thread before any host_fn /
-        // event-loop tick runs; never cleared while the VM is live.
-        unsafe { self.event_loop_handle.get().unwrap_unchecked() }
+        self.uws_loop
     }
 
     pub fn on_after_event_loop(&self) {
@@ -1500,10 +1480,6 @@ impl VirtualMachine {
             // SAFETY: called after the tick has dispatched its events.
             unsafe { polls.process_deferred_frees() };
         }
-    }
-
-    fn is_uws_loop_active(&self) -> bool {
-        self.event_loop_handle.get().is_some_and(|h| h.is_active())
     }
 
     fn has_queued_work_excluding_immediates(&self) -> bool {
@@ -1525,7 +1501,7 @@ impl VirtualMachine {
 
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
-            && (self.is_uws_loop_active() || self.has_queued_work_excluding_immediates())
+            && (self.uws_loop.is_active() || self.has_queued_work_excluding_immediates())
     }
 
     pub fn is_event_loop_alive(&self) -> bool {
@@ -1534,7 +1510,7 @@ impl VirtualMachine {
 
     /// `is_event_loop_alive` for `bun test`, which keeps running after an unhandled error.
     pub(crate) fn is_event_loop_alive_despite_errors(&self) -> bool {
-        self.is_uws_loop_active() || self.has_queued_work()
+        self.uws_loop.is_active() || self.has_queued_work()
     }
 
     /// Unlike `is_event_loop_alive`, also counts unref'd handles and timers, since they can still run JS.
@@ -1584,9 +1560,7 @@ impl VirtualMachine {
         #[cfg(windows)]
         let disarmed = 0;
         let fires_nothing = i32::from(timers_hold_loop_ref) + i32::from(has_coordinator) + disarmed;
-        self.event_loop_handle
-            .get()
-            .is_some_and(|h| h.poll_count() > fires_nothing + refs as i32)
+        self.uws_loop.poll_count() > fires_nothing + refs as i32
     }
 
     pub fn wakeup(&self) {
@@ -1716,36 +1690,9 @@ impl VirtualMachine {
         // The actual print path needs `ConsoleObject::Formatter` +
         // `ZigException` (high tier). Dispatch through `RuntimeHooks` —
         // mirroring `auto_tick`/`ensure_debugger` — so the error is actually
-        // emitted to stderr before callers hard-exit. With no hook installed
-        // (low-tier unit tests), fail loudly: PORTING.md §Forbidden bans a
-        // silent no-op here since the real path has observable logic.
+        // emitted to stderr before callers hard-exit.
         if let Some(hooks) = runtime_hooks() {
             (hooks.print_exception)(self, result, exception_list);
-        } else {
-            // Low-tier fallback (no `bun_runtime` installed — unit tests):
-            // we cannot reach `ConsoleObject::Formatter`, so emit a degraded
-            // one-line render via the buffered error writer. The full path
-            // routes through `printErrorlikeObject`
-            // (which formats name/message/stack); the closest we can do here
-            // without the high tier is the value's own `toString`.
-            let writer = bun_core::Output::error_writer();
-            let global = self.global();
-            let display = result
-                .to_error()
-                .unwrap_or(result)
-                .to_js_string_view(global)
-                .ok();
-            match display {
-                Some(s) => {
-                    let utf8 = s.to_utf8();
-                    let _ = writer.write_all(utf8.slice());
-                    let _ = writer.write_all(b"\n");
-                }
-                None => {
-                    let _ = writer.write_all(b"[unhandled exception]\n");
-                }
-            }
-            let _ = writer.flush();
         }
     }
 
@@ -2299,7 +2246,7 @@ impl Drop for VirtualMachine {
         drop(self.rare_data.take());
         if let Some(hooks) = runtime_hooks() {
             let state = self.runtime_state.replace(core::ptr::null_mut());
-            // SAFETY: what `init_runtime_state` returned, on the thread it ran on.
+            // SAFETY: the state that `init_runtime_state` returned, on the thread it ran on.
             unsafe { (hooks.deinit_runtime_state)(state) };
         }
     }
@@ -2318,7 +2265,7 @@ impl VirtualMachine {
         let mut result = SweepResult::Idle;
         // Pool jobs parked on something external (a pipe that never becomes
         // readable): their completions then arrive through the wait.
-        self.jobs.get().cancel_all();
+        self.jobs.cancel_all();
         result = result.and(match hooks {
             // SAFETY: fn contract.
             Some(hooks) => unsafe { (hooks.stop_active_handles_for_vm_teardown)(self) },
@@ -2360,9 +2307,8 @@ impl GraphContext {
 
     pub(crate) fn stop(&self) {
         // SAFETY: it has not been released, and `self` stays on the thread of the VM that made it.
-        let _ = unsafe {
-            VirtualMachine::get().stop_graph_context(self.0, crate::StopReason::Disposed)
-        };
+        let context = unsafe { self.0.as_ref() };
+        let _ = VirtualMachine::get().stop_graph_context(context, crate::StopReason::Disposed);
     }
 }
 
@@ -2388,9 +2334,8 @@ impl bun_event_loop::Taskable for GraphContextStopAgain {
 
 impl GraphContextStopAgain {
     pub fn run(vm: &VirtualMachine, id: crate::ContextId) {
-        if let Some(context) = vm.graph_context(id).map(NonNull::from) {
-            // SAFETY: registered ⇒ not freed.
-            let _ = unsafe { vm.stop_graph_context(context, crate::StopReason::Disposed) };
+        if let Some(context) = vm.graph_context(id) {
+            let _ = vm.stop_graph_context(context, crate::StopReason::Disposed);
         }
     }
 }
@@ -2527,11 +2472,13 @@ impl AfterPreloads {
 }
 
 pub struct RuntimeHooks {
-    /// `bun.api.Timer.All.init()` + `Body.Value.HiveAllocator.init()` +
-    /// `configureDebugger()` — everything `init()` does that names a
-    /// `bun_runtime` type. Called once, before the global object exists.
-    pub init_runtime_state: fn(vm: &VirtualMachine, opts: &InitOptions) -> RuntimeState,
-    /// Frees what `init_runtime_state` returned and clears the high tier's thread-local.
+    /// Applies `tsconfig.json`, configures the debugger and creates `bun_runtime`'s state. Runs before the VM exists.
+    pub init_runtime_state: fn(
+        handle: crate::VmHandle,
+        transpiler: &mut Transpiler<'static>,
+        opts: &InitOptions,
+    ) -> (RuntimeState, Option<&'static crate::debugger::Debugger>),
+    /// Frees the `RuntimeState` and clears the high tier's thread-local.
     pub deinit_runtime_state: unsafe fn(state: RuntimeState),
     /// Starts the `--preload` scripts. The promise covers them and `then`.
     pub load_preloads:
@@ -2816,18 +2763,29 @@ impl VirtualMachine {
         let preserve_symlinks = args.preserve_symlinks.unwrap_or(false);
         args.target = Some(bun_options_types::schema::api::Target::Bun);
         let env_loader = opts.env_loader.map(NonNull::as_ptr);
-        let transpiler = Transpiler::init(heap, log, args, env_loader).inspect_err(|_| {
+        let mut transpiler = Transpiler::init(heap, log, args, env_loader).inspect_err(|_| {
             bun_ast::expr::data::Store::deinit();
             bun_ast::stmt::data::Store::deinit();
         })?;
+        transpiler.options.cli_args = opts.cli_args.take();
+        transpiler.options.emit_dce_annotations = false;
+        transpiler.options.global_cache = opts.global_cache;
+        transpiler.resolver.opts.global_cache = opts.global_cache;
+        transpiler.resolver.package_manager_log = is_main_thread.then_some(log);
+        transpiler.resolver.opts.preserve_symlinks = preserve_symlinks;
+        transpiler.resolver.prefer_module_field = false;
 
         let this = bun_core::heap::into_raw_nn(Box::<VirtualMachine>::new_uninit())
             .cast::<VirtualMachine>();
-        let mut event_loop = EventLoop::new(this);
+        let handle = crate::VmHandle::new(this.as_ptr());
+        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let (runtime_state, debugger) =
+            (hooks.init_runtime_state)(handle.clone(), &mut transpiler, &opts);
+        let uws_loop = uws::Loop::get();
+        let mut event_loop = EventLoop::new(this, uws_loop);
         let _ = (event_loop.tasks.get_mut()).ensure_unused_capacity(64);
         let vm = VirtualMachine {
             global: EnginePtr(Cell::new(core::ptr::null_mut())),
-            transpiler: JsCell::new(transpiler),
             bun_watcher: JsCell::new(None),
             console,
             log,
@@ -2836,15 +2794,15 @@ impl VirtualMachine {
             did_look_for_server: Cell::new(false),
             main_resolved_path: JsCell::new(bun_core::String::EMPTY),
             main_hash: Cell::new(0),
-            overridden_main: JsCell::default(),
-            bake_config_plugins: JsCell::default(),
+            overridden_main: Default::default(),
+            bake_config_plugins: Default::default(),
             bake_config_plugin_names: JsCell::default(),
             bake_pages: Cell::new(false),
-            bake_framework: JsCell::default(),
+            bake_framework: Default::default(),
             entry_point: JsCell::default(),
             origin: Default::default(),
-            runtime_state: Cell::new(core::ptr::null_mut()),
-            event_loop_handle: Cell::new(None),
+            runtime_state: Cell::new(runtime_state),
+            uws_loop,
             pending_unref_counter: Default::default(),
             preload: JsCell::default(),
             standalone_module_graph: opts.graph,
@@ -2875,7 +2833,6 @@ impl VirtualMachine {
             macro_entry_points: JsCell::default(),
             auto_killer: Default::default(),
             has_any_macro_remappings: Cell::new(false),
-            is_from_devserver: false,
             is_in_preload: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
@@ -2894,7 +2851,7 @@ impl VirtualMachine {
             active_tasks: Cell::new(0),
             rare_data: OnceCell::new(),
             proxy_env_storage: Default::default(),
-            pending_internal_promise: JsCell::default(),
+            pending_internal_promise: Default::default(),
             // Not `hot_reload_counter`'s 0, or a reload that races the first load drops its error.
             pending_internal_promise_reported_at: Cell::new(u32::MAX),
             hot_reload_deferred: Cell::new(false),
@@ -2916,11 +2873,11 @@ impl VirtualMachine {
             gc_controller: Default::default(),
             worker: OnceCell::new(),
             child_workers: JsCell::default(),
-            jobs: JsCell::default(),
-            handle: crate::VmHandle::new(this.as_ptr()),
+            jobs: Default::default(),
+            handle,
             pending_ipc: Cell::new(None),
             hot_reload_counter: Cell::new(0),
-            debugger: Cell::new(None),
+            debugger: Cell::new(debugger),
             has_started_debugger: Cell::new(false),
             is_inside_deferred_task_queue: Cell::new(false),
             suppress_microtask_drain: Cell::new(false),
@@ -2941,6 +2898,8 @@ impl VirtualMachine {
             test_isolation_generation: Cell::new(0),
             test_isolation_state: Default::default(),
             _pin: core::marker::PhantomPinned,
+            // Last, so that it is copied into the allocation without a temporary.
+            transpiler: JsCell::new(transpiler),
         };
         // SAFETY: a fresh allocation for a `VirtualMachine`, which lasts as `get` says.
         let vm: &'static VirtualMachine = unsafe {
@@ -2952,23 +2911,8 @@ impl VirtualMachine {
             MAIN_THREAD_VM.store(this.as_ptr(), core::sync::atomic::Ordering::Release);
         }
 
-        vm.transpiler.with_mut(|t| {
-            t.options.cli_args = opts.cli_args.take();
-            t.options.emit_dce_annotations = false;
-            t.options.global_cache = opts.global_cache;
-            t.resolver.opts.global_cache = opts.global_cache;
-            t.resolver.package_manager_log = is_main_thread.then_some(log);
-            t.resolver.opts.preserve_symlinks = preserve_symlinks;
-            t.resolver.prefer_module_field = false;
-        });
-
-        // Before the global object, whose creation arms `WTFTimer`s on `RuntimeState::timer`.
-        if let Some(hooks) = runtime_hooks() {
-            vm.runtime_state.set((hooks.init_runtime_state)(vm, &opts));
-        }
-
-        // JSGlobalObject creation. `ensure_waker()` must run before the FFI.
-        vm.event_loop.ensure_waker();
+        vm.gc_controller.init();
+        vm.event_loop.as_handle().set_as_parent_of(uws_loop);
         if is_main_thread {
             if let Some(graph) = standalone_module_graph() {
                 crate::compiled_program::use_image(graph);
@@ -2992,14 +2936,8 @@ impl VirtualMachine {
         // `uws.Loop.get().internal_loop_data.jsc_vm
         // = vm.jsc_vm` — must run AFTER `jsc_vm` is set so C/uws callbacks can
         // recover the JSC VM via `internal_loop_data`.
-        let uws_loop = uws::Loop::get();
         uws_loop.internal_loop_data.jsc_vm.set(jsc_vm.cast());
 
-        // `ParentDeathWatchdog` install for the main thread.
-        // Must run AFTER `ensure_waker()` (above) has set `event_loop_handle`,
-        // since on macOS the kqueue registration resolves the platform loop via
-        // `loop_ctx → uws_loop()`. No-op off macOS / when `--no-orphans`
-        // is not enabled.
         if is_main_thread {
             bun_io::ParentDeathWatchdog::install_on_event_loop(vm.loop_ctx());
         }
@@ -3095,7 +3033,7 @@ impl VirtualMachine {
         self.has_loaded.set(false);
         self.set_main(entry_path);
         self.main_resolved_path.set(bun_core::String::EMPTY);
-        self.overridden_main.set(Default::default());
+        self.overridden_main.clear();
 
         let hooks = runtime_hooks();
         let _ = self.ensure_debugger(true);
@@ -4077,17 +4015,17 @@ impl VirtualMachine {
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,
     /// long after it has settled and the module loader has let go of it.
     pub fn pending_internal_promise(&self) -> Option<&JSInternalPromise> {
-        let cell = self.pending_internal_promise.get().get()?.to_cell()?;
+        let cell = self.pending_internal_promise.get()?.to_cell()?;
         // SAFETY: only the setter below fills the slot. It roots the cell, and once it holds another the stack does.
         Some(unsafe { &*cell.cast() })
     }
 
     pub fn set_pending_internal_promise(&self, promise: Option<&JSInternalPromise>) {
-        self.pending_internal_promise
-            .with_mut(|slot| match promise {
-                Some(promise) => slot.set(self.global(), promise.to_js()),
-                None => slot.clear_without_deallocation(),
-            })
+        let slot = &self.pending_internal_promise;
+        match promise {
+            Some(promise) => slot.set(self.global(), promise.to_js()),
+            None => slot.clear_without_deallocation(),
+        }
     }
 
     /// After a hot reload, surfaces the entry-point promise's rejection (if any) and re-arms the watcher.
@@ -4416,7 +4354,6 @@ impl VirtualMachine {
             .internal_loop_data
             .jsc_vm
             .set(vm.jsc_vm.get().cast());
-        vm.event_loop().ensure_waker();
         if opts.smol {
             // SAFETY: process-global written once at startup.
             IS_SMOL_MODE.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -5048,12 +4985,10 @@ impl VirtualMachine {
         );
         self.set_main(Some(entry_path));
         self.main_resolved_path.set(bun_core::String::EMPTY);
-        self.overridden_main.set(Default::default());
+        self.overridden_main.clear();
         if self.test_isolation_state.shares_global.get() {
             Bun__Process__resetArgv(self.global());
         }
-
-        self.event_loop().ensure_waker();
 
         let _ = self.ensure_debugger(true);
 
@@ -5290,7 +5225,7 @@ impl VirtualMachine {
             // global makes the next file's call a no-op and dispatches
             // node:quic events into the dead realm.
             if !shares_global {
-                rare.node_quic_callbacks.set(Default::default());
+                rare.node_quic_callbacks.clear();
                 // The next file's `node:tls` starts from the stock defaults, so native clients must too.
                 let had_ca = rare.tls_default_ca.take().is_some();
                 let had_ciphers = rare.tls_default_ciphers.take().is_some();
@@ -5346,8 +5281,8 @@ impl VirtualMachine {
             (hooks.cancel_timers)(self, None);
         }
 
-        self.overridden_main.set(Default::default());
-        self.entry_point_result.value.set(Default::default());
+        self.overridden_main.clear();
+        self.entry_point_result.value.clear();
         self.entry_point_result.cjs_set_value.set(false);
         self.entry_point_result.evaluated_as_cjs.set(false);
         self.set_pending_internal_promise(None);
@@ -5572,8 +5507,7 @@ impl VirtualMachine {
                     let _ = Self::print_stack_trace(writer, &zig_exception.stack, allow_ansi_color);
                 }
                 if let Some(list) = exception_list {
-                    let origin = self.is_from_devserver.then_some(&self.origin);
-                    zig_exception.add_to_error_list(list, self.top_level_dir(), origin);
+                    zig_exception.add_to_error_list(list, self.top_level_dir());
                 }
             }
         }
@@ -5668,13 +5602,7 @@ impl VirtualMachine {
         if stack.is_empty() {
             return Ok(());
         }
-        let vm = VirtualMachine::get();
-        let origin = if vm.is_from_devserver {
-            Some(&vm.origin)
-        } else {
-            None
-        };
-        let dir = vm.top_level_dir();
+        let dir = VirtualMachine::get().top_level_dir();
 
         for frame in stack {
             let file_slice = frame.source_url.to_utf8();
@@ -5708,12 +5636,12 @@ impl VirtualMachine {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d> (<r>{}<d>)<r>\n",
                     frame.name_formatter(allow_ansi_colors),
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if !frame.position.is_invalid() {
                 pretty_write!(
                     "<r>      <d>at <r>{}\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if has_name {
                 pretty_write!(
@@ -5723,7 +5651,7 @@ impl VirtualMachine {
             } else {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d>\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             }
         }
@@ -5818,8 +5746,7 @@ impl VirtualMachine {
             }
         }
         if let Some(list) = exception_list {
-            let origin = self.is_from_devserver.then_some(&self.origin);
-            exception.add_to_error_list(list, self.top_level_dir(), origin);
+            exception.add_to_error_list(list, self.top_level_dir());
         }
         arena_reset
     }
@@ -6341,16 +6268,14 @@ impl VirtualMachine {
         let name = &exception.name;
         let message = &exception.message;
 
-        let is_error_instance = error_instance != JSValue::ZERO
-            && error_instance.is_cell()
-            && error_instance.js_type() == JSType::ErrorInstance;
+        let error_obj = error_instance
+            .get_object()
+            .filter(|_| error_instance.is_error());
         let global_ref = self.global();
         // Holds the owning `bun_core::String` so the latin1 view below stays
         // live for this fn.
         let code_string: Option<bun_core::String>;
-        let code: Option<&[u8]> = if is_error_instance {
-            // SAFETY: `is_error_instance` ⇒ `get_object()` is `Some`.
-            let obj = unsafe { error_instance.get_object().unwrap_unchecked() };
+        let code: Option<&[u8]> = if let Some(obj) = error_obj {
             if let Some(code_value) = obj.get_code_property_vm_inquiry(global_ref) {
                 // Not `is_string()`: converting a String object runs its `toString` /
                 // `Symbol.toPrimitive`. The property loop below prints one.
@@ -6497,10 +6422,8 @@ impl VirtualMachine {
 
         let mut errors_to_append: Vec<crate::ProtectedJSValue> = Vec::new();
 
-        if is_error_instance {
+        if let Some(error_obj) = error_obj {
             let mut saw_cause = false;
-            // SAFETY: `is_error_instance` ⇒ object.
-            let error_obj = unsafe { error_instance.get_object().unwrap_unchecked() };
             let iterator = crate::JSPropertyIterator::init(
                 global_ref,
                 error_obj,
@@ -6881,13 +6804,6 @@ impl VirtualMachine {
         }
 
         if top_frame.is_some() {
-            // SAFETY: per-thread VM.
-            let vm = VirtualMachine::get();
-            let origin = if vm.is_from_devserver {
-                Some(&vm.origin)
-            } else {
-                None
-            };
             for frame in frames {
                 let source_url = frame.source_url.to_utf8();
                 let file: &[u8] =
@@ -6904,7 +6820,7 @@ impl VirtualMachine {
                     let _ = write!(
                         loc_str,
                         "{}",
-                        frame.source_url_formatter(file, origin, LineColumn::Include, false)
+                        frame.source_url_formatter(file, LineColumn::Include, false)
                     );
                     (name_str, loc_str)
                 };

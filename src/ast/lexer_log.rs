@@ -82,18 +82,28 @@ pub trait LexerLog<'s> {
 
     #[cold]
     fn syntax_error(&mut self) -> Result<(), Self::Err> {
+        Err(self.log_syntax_error())
+    }
+
+    #[cold]
+    fn log_syntax_error(&mut self) -> Self::Err {
         // Only add this if there is not already an error — a more descriptive
         // one may already have been emitted.
         if !self.log().has_errors() {
             self.add_error(self.start(), format_args!("Syntax Error"));
         }
-        Err(Self::syntax_err())
+        Self::syntax_err()
     }
 
     #[cold]
     fn add_default_error(&mut self, msg: &[u8]) -> Result<(), Self::Err> {
+        Err(self.log_default_error(msg))
+    }
+
+    #[cold]
+    fn log_default_error(&mut self, msg: &[u8]) -> Self::Err {
         self.add_error(self.start(), format_args!("{}", bstr::BStr::new(msg)));
-        Err(Self::syntax_err())
+        Self::syntax_err()
     }
 
     #[cold]

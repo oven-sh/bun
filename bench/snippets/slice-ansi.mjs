@@ -201,24 +201,74 @@ summary(() => {
   maybeBench("ink-clip (80-col viewport) — Bun.sliceAnsi ", () => bunSlice(logLine, 0, 80));
 });
 
-// The same clip of a very long line (a minified file, one huge log line). The
-// slice is 80 columns whatever the length of the line, and so should the cost be.
+// ============================================================================
+// Rows of a terminal UI: styles open at the cut, a cut inside a link
+// ============================================================================
+
+const rowText = "The quick brown fox jumps over the lazy dog. ".repeat(3); // 135 columns
+const redRow = red(rowText.slice(0, 80));
+const boldRedRow = bold(red(rowText));
+const linkRow = `See ${link("https://bun.sh/docs/api/utils", rowText)}`;
+const fiveStylesRow = `\x1b[1m\x1b[31m\x1b[3m\x1b[4m\x1b[44m${rowText}\x1b[0m`;
+const eightStylesRow = `\x1b[1m\x1b[31m\x1b[3m\x1b[4m\x1b[44m\x1b[7m\x1b[9m\x1b[53m${rowText}\x1b[0m`;
+const boxRow = `│ ${"Name".padEnd(20)} │ ${green("running")} │ ${"12.5 MB".padStart(10)} │`;
+
+for (const [name, row, columns] of [
+  ["red row that fits", redRow, 80],
+  ["bold+red row", boldRedRow, 80],
+  ["row cut inside a link", linkRow, 80],
+  ["row with 5 styles open", fiveStylesRow, 80],
+  ["row with 8 styles open", eightStylesRow, 80],
+  ["box-drawing row", boxRow, 40],
+]) {
+  summary(() => {
+    bench(`${name} [0,${columns}) — npm slice-ansi`, () => npmSliceAnsi(row, 0, columns));
+    maybeBench(`${name} [0,${columns}) — Bun.sliceAnsi `, () => bunSlice(row, 0, columns));
+  });
+}
+
+// ============================================================================
+// A very long line (a minified file, one huge log line)
+// ============================================================================
+
+// A clip at column 0 costs the same whatever the length of the line. A window
+// further right, and a slice from the end, still walk the line up to it.
 const longLine = `${bold("[2024-01-15 12:34:56]")} ${red("ERROR")} ${"x=f(a,b);".repeat(120_000)}`;
 const longLineCjk = red("日本語のテキストです。".repeat(100_000));
 
 summary(() => {
-  bench("ink-clip of a 1M-char line — npm slice-ansi", () => npmSliceAnsi(longLine, 0, 80));
-  maybeBench("ink-clip of a 1M-char line — Bun.sliceAnsi ", () => bunSlice(longLine, 0, 80));
+  bench("clip [0,80) of a 1M-char line — npm slice-ansi", () => npmSliceAnsi(longLine, 0, 80));
+  maybeBench("clip [0,80) of a 1M-char line — Bun.sliceAnsi ", () => bunSlice(longLine, 0, 80));
 });
 
 summary(() => {
-  bench("ink-clip of a 1M-char CJK line — npm slice-ansi", () => npmSliceAnsi(longLineCjk, 0, 80));
-  maybeBench("ink-clip of a 1M-char CJK line — Bun.sliceAnsi ", () => bunSlice(longLineCjk, 0, 80));
+  bench("clip [0,80) of a 1M-char CJK line — npm slice-ansi", () => npmSliceAnsi(longLineCjk, 0, 80));
+  maybeBench("clip [0,80) of a 1M-char CJK line — Bun.sliceAnsi ", () => bunSlice(longLineCjk, 0, 80));
 });
 
+// cli-truncate measures the line before it cuts it, and so does a program that
+// keeps a line that fits as it is.
 summary(() => {
   bench("truncate-end of a 1M-char line — npm cli-truncate", () => npmCliTruncate(longLine, 80));
   maybeBench("truncate-end of a 1M-char line — Bun.sliceAnsi   ", () => bunTruncEnd(longLine, 80, "…"));
+  maybeBench("measure, then clip a 1M-char line — Bun.stringWidth + Bun.sliceAnsi", () =>
+    Bun.stringWidth(longLine) > 80 ? bunSlice(longLine, 0, 80) : longLine,
+  );
+});
+
+summary(() => {
+  bench("truncate-start of a 1M-char line — npm cli-truncate", () =>
+    npmCliTruncate(longLine, 80, { position: "start" }),
+  );
+  maybeBench("truncate-start of a 1M-char line — Bun.sliceAnsi   ", () => bunTruncStart(longLine, 80, "…"));
+});
+
+// Bun only: cli-truncate takes over a second for this line.
+maybeBench("truncate-start of a 1M-char CJK line — Bun.sliceAnsi   ", () => bunTruncStart(longLineCjk, 80, "…"));
+
+summary(() => {
+  bench("window [1e6,1e6+80) of a 1M-char line — npm slice-ansi", () => npmSliceAnsi(longLine, 1_000_000, 1_000_080));
+  maybeBench("window [1e6,1e6+80) of a 1M-char line — Bun.sliceAnsi ", () => bunSlice(longLine, 1_000_000, 1_000_080));
 });
 
 // ============================================================================

@@ -850,7 +850,6 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
             p += run - 1;
             prevCp = static_cast<uint32_t>(p[-1]);
             gs.reset(prevCp, ambiguousIsWide);
-            breakState = 0;
         }
     }
     if (hasPrev) totalW += gs.width();

@@ -1,6 +1,7 @@
 // answers: with-library
 // # entries(), keys() and values() of lists and typed arrays, taken apart by a pattern or whole: every class of elements, heirs, own methods, holes, and a list or a buffer that changes inside the loop.
 // # At the end the shell runs the same text itself: every answer is the same.
+// # LIBRARY: own
 // # RUN: run-in-shell $SHELL
 // # CHECK: 1083 of 1083 of 1083
 // # CHECK-NEXT: exited with 0

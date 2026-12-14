@@ -29,6 +29,14 @@ pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
 
 pub(crate) struct BuildCommand;
 
+pub(crate) struct DependenciesScanner<'s> {
+    pub(crate) analyze: &'s mut dyn FnMut(
+        Context<'_>,
+        &mut bundle_v2::DependenciesScannerResult<'_, '_>,
+    ) -> Result<(), bun_bundler::Error>,
+    pub(crate) entry_points: Box<[Box<[u8]>]>,
+}
+
 impl BuildCommand {
     /// `bun build` subcommand entry point.
     ///
@@ -42,7 +50,7 @@ impl BuildCommand {
     #[inline(never)]
     pub(crate) fn exec(
         ctx: Context,
-        fetcher: Option<&mut bundle_v2::DependenciesScanner<'_>>,
+        fetcher: Option<DependenciesScanner<'_>>,
     ) -> Result<(), crate::Error> {
         Global::configure_allocator(Global::AllocatorConfiguration {
             long_running: true,
@@ -269,7 +277,8 @@ impl BuildCommand {
             Global::exit(1);
         }
 
-        let mut outfile: &[u8] = &ctx.bundler_options.outfile;
+        let outfile = core::mem::take(&mut ctx.bundler_options.outfile);
+        let mut outfile: &[u8] = &outfile;
         let output_to_stdout = !ctx.bundler_options.compile
             && outfile.is_empty()
             && ctx.bundler_options.outdir.is_empty();
@@ -651,7 +660,6 @@ impl BuildCommand {
             if ctx.bundler_options.transform_only {
                 this_transpiler.options.import_path_format = options::ImportPathFormat::Relative;
                 this_transpiler.options.allow_runtime = false;
-                this_transpiler.resolver.opts.allow_runtime = false;
 
                 // TODO: refactor this .transform function
                 let result = this_transpiler.transform(ctx.args.clone())?;
@@ -691,6 +699,12 @@ impl BuildCommand {
                     bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler);
             }
 
+            let analyze = fetcher.map(|it| {
+                let ctx = &mut *ctx;
+                move |result: &mut bundle_v2::DependenciesScannerResult<'_, '_>| {
+                    (it.analyze)(ctx, result)
+                }
+            });
             let build_result = match BundleV2::generate_from_cli(
                 this_transpiler,
                 arena,
@@ -698,7 +712,7 @@ impl BuildCommand {
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
-                fetcher,
+                analyze,
             ) {
                 Ok(r) => r,
                 Err(err) => {
@@ -935,6 +949,7 @@ impl BuildCommand {
 
                 Output::flush();
 
+                let compile_target = &ctx.bundler_options.compile_target;
                 let is_cross_compile = !compile_target.is_default();
 
                 outfile = compile_outfile(outfile);

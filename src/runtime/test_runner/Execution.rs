@@ -512,18 +512,15 @@ impl Execution {
                 // step the sequence
                 // if the group is complete, step the group
 
-                let Some((sequence, group)) = this.get_current_and_valid_execution_sequence(data)
+                let (RefDataValue::Execution { entry_data: Some(entry_data), .. }, Some((sequence, group))) =
+                    (data, this.get_current_and_valid_execution_sequence(data))
                 else {
                     group_log::log(format_args!(
                         "runOneCompleted: the data is outdated, invalid, or did not know the sequence",
                     ));
                     return Ok(StepResult::Waiting { timeout: Timespec::EPOCH });
                 };
-                let sequence_index = match data {
-                    RefDataValue::Execution { entry_data: Some(ed), .. } => ed.sequence_index,
-                    // get_current_and_valid_execution_sequence returned Some ⇒ data is Execution with entry_data
-                    _ => unreachable!(),
-                };
+                let sequence_index = entry_data.sequence_index;
 
                 debug_assert!(sequence.active_entry.get().is_some());
                 if sequence.waits_for_matchers() {

@@ -106,7 +106,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         origin: _, output_dir: _, preserve_extensions: _,
         entry_points: _, import_path_format: _, defines_loaded: _, mark_builtins_as_external: _,
         polyfill_node_globals: _, load_tsconfig_json: _, load_package_json: _, conditions: _,
-        extra_cjs_extensions: _, global_cache: _, install_preference: _, install: _,
+        extra_cjs_extensions: _, global_cache: _, install_preference: _,
         inline_entrypoint_import_meta_main: _, type_check: _,
         deprecated_namespace_object_setters: _, bytecode_depth: _, optimize_bytecode: _,
         bytecode_order: _, compile_target_builtins: _, metafile: _, metafile_json_path: _,

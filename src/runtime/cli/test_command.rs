@@ -9,6 +9,7 @@ use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
 use bun_core::{pretty_error, pretty_errorln};
@@ -2767,7 +2768,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -3690,7 +3691,6 @@ impl TestCommand {
             }
         }
 
-        vm_.event_loop().ensure_waker();
         vm_.run_with_api_lock(|| {
             Context {
                 reporter: reporter_,
@@ -3713,7 +3713,7 @@ impl TestCommand {
         Ok(FileSystem::get()
             .filename_store
             .append_slice(resolution.path_pair.primary.text)
-            .expect("oom"))
+            .unwrap_or_oom())
     }
 
     fn never_settled<'a>(
@@ -4001,7 +4001,7 @@ impl TestCommand {
                         )
                         .as_bytes(),
                     );
-                    let top_level_dir = FileSystem::instance().top_level_dir();
+                    let top_level_dir = FileSystem::get().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);

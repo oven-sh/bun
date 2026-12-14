@@ -2053,11 +2053,8 @@ fn init_scoped_debug_writer_at_startup() {
 
     if let Some(path) = env_var::BUN_DEBUG.get() {
         if !path.is_empty() && path != b"0" && path != b"false" {
-            use std::io::Write as _;
-            let mut pid = Vec::new();
-            write!(&mut pid, "{}", crate::ffi::getpid()).expect("failed to allocate path");
-
-            let path_fmt = strings::replace_owned(path, b"{pid}", &pid);
+            let pid = crate::ffi::getpid().to_string();
+            let path_fmt = strings::replace_owned(path, b"{pid}", pid.as_bytes());
 
             let fd: Fd = match crate::__bun_sys_create_file(Fd::cwd(), &path_fmt) {
                 Ok(fd) => fd,

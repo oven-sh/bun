@@ -1,3 +1,4 @@
+// Under ASAN plain Bun gets that deep only if its JIT is through with the getter in time.
 const deep = +process.argv[2] || 4000;
 const base = deep % 97;
 class Chain { left: number; constructor(left: number) { this.left = left; } get deeper(): Row | null { return this.left === 0 ? null : copy(new Chain(this.left - 1)); } }
@@ -6,3 +7,6 @@ function copy(c: Chain): Row | null { return { f0: (c.left + 0) | 0, f1: (c.left
 const made = copy(new Chain(deep));
 let count = 0, sum = 0; for (let at = made; at; at = at.next) { count++; sum += at.f0 + at.f299; }
 console.log("SAID", count, sum);
+/* Output under ASAN:
+SAID 4001 17200299
+*/

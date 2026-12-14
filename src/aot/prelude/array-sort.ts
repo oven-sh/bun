@@ -819,7 +819,8 @@ export function toSortedByKeys<T>(array: T[], comparator: unknown, direction: nu
   if (!isCopied)
     $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
   const isSorted: boolean = $sortByKeys(sorted, keys, direction | 0);
-  if (!isSorted) $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  if (!isSorted)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
   return $truncateNewArray<T>(sorted, count);
 }
 

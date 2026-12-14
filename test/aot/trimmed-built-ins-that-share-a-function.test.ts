@@ -12,9 +12,17 @@ const emitter = `import { EventEmitter } from "node:events";\nconst emitter = ne
 
 test.concurrent.each([
   ["Date.prototype.getTime", `console.log(new Date(5).getTime());`, "5"],
-  ["Date.prototype.getTime.call()", `const { getTime } = Date.prototype;\nconsole.log(getTime.call(new Date(5)));`, "5"],
+  [
+    "Date.prototype.getTime.call()",
+    `const { getTime } = Date.prototype;\nconsole.log(getTime.call(new Date(5)));`,
+    "5",
+  ],
   ["Date.prototype.valueOf", `console.log(new Date(5).valueOf());`, "5"],
-  ["Date.prototype.valueOf.call()", `const { valueOf } = Date.prototype;\nconsole.log(valueOf.call(new Date(5)));`, "5"],
+  [
+    "Date.prototype.valueOf.call()",
+    `const { valueOf } = Date.prototype;\nconsole.log(valueOf.call(new Date(5)));`,
+    "5",
+  ],
   ["a date as a number", `const date = process.argv[2] ? [1] : new Date(5);\nconsole.log(+date);`, "5"],
   ["String.prototype.toString", `console.log(new String(process.argv[2] ?? "x").toString());`, "x"],
   ["String.prototype.toString.call()", `const { toString } = String.prototype;\nconsole.log(toString.call("x"));`, "x"],

@@ -13,14 +13,22 @@ test("first", () => {
 `;
 
 test.concurrent.each([
-  ["that requires a file", `import { expect, test } from "bun:test";\ntest("as compiled", () => expect(require("./dep.cjs").value).toBe(1));\n`],
-  ["that is a CommonJS module", `const { expect, test } = require("bun:test");\nconst { value } = require("./dep.cjs");\ntest("as compiled", () => expect(value).toBe(1));\n`],
+  [
+    "that requires a file",
+    `import { expect, test } from "bun:test";\ntest("as compiled", () => expect(require("./dep.cjs").value).toBe(1));\n`,
+  ],
+  [
+    "that is a CommonJS module",
+    `const { expect, test } = require("bun:test");\nconst { value } = require("./dep.cjs");\ntest("as compiled", () => expect(value).toBe(1));\n`,
+  ],
 ])("a test file %s and is written over says what is missing", async (_, second) => {
   using dir = tempDir("aot-test-file-written", { ...modules, "a.test.ts": first, "b.test.ts": second });
   const { stderr, exitCode } = await run([bunExe(), "test", "--aot"], String(dir), bunEnv);
   expect(stderr).toContain("(pass) first");
   expect(stderr).not.toContain("internal AOT error");
-  expect(stderr).toContain("The module loader was not compiled into this test run. A file was written after the run was compiled");
+  expect(stderr).toContain(
+    "The module loader was not compiled into this test run. A file was written after the run was compiled",
+  );
   expect(exitCode).toBe(1);
 });
 

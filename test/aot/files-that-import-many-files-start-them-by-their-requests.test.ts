@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
-import { readFileSync } from "node:fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { findImages, imageHeader, programTables } from "./cli/compiled-image";
 import { run } from "./harness/run";
@@ -68,9 +68,17 @@ test.concurrent("a file that throws among those that another one imports ends it
   for (const index of numbers(20)) files[`leaf${index}.mjs`] = `import "./say.mjs";\n` + leaf(`leaf${index}`);
   files["leaf11.mjs"] = `import "./say.mjs";\n${leaf("leaf11")}throw new Error("eleven " + value);\n`;
   files["many.mjs"] =
-    `import "./say.mjs";\n` + numbers(20).map(index => `import "./leaf${index}.mjs";\n`).join("") + leaf("many");
+    `import "./say.mjs";\n` +
+    numbers(20)
+      .map(index => `import "./leaf${index}.mjs";\n`)
+      .join("") +
+    leaf("many");
   files["more.mjs"] =
-    `import "./say.mjs";\n` + numbers(20).map(index => `import "./leaf${19 - index}.mjs";\n`).join("") + leaf("more");
+    `import "./say.mjs";\n` +
+    numbers(20)
+      .map(index => `import "./leaf${19 - index}.mjs";\n`)
+      .join("") +
+    leaf("more");
   files["main.mjs"] = `import "./say.mjs";
 for (const load of [() => import("./many.mjs"), () => import("./more.mjs"), () => import("./many.mjs")]) {
   await load().then(() => said.push("loaded"), error => said.push(error.message));
@@ -83,31 +91,35 @@ for (const load of [() => import("./many.mjs"), () => import("./more.mjs"), () =
   expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
 });
 
-test.concurrent("the starts of files are not listed beside what the files import", async () => {
-  const program = (imports: number) => {
-    const files: Record<string, string> = { "say.mjs": say };
-    for (const index of numbers(200)) files[`leaf${index}.mjs`] = `import "./say.mjs";\n` + leaf(`leaf${index}`);
-    for (const index of numbers(40))
-      files[`middle${index}.mjs`] =
-        `import "./say.mjs";\n` +
-        numbers(imports)
-          .map(other => `import "./leaf${other}.mjs";\n`)
+test.concurrent(
+  "the starts of files are not listed beside what the files import",
+  async () => {
+    const program = (imports: number) => {
+      const files: Record<string, string> = { "say.mjs": say };
+      for (const index of numbers(200)) files[`leaf${index}.mjs`] = `import "./say.mjs";\n` + leaf(`leaf${index}`);
+      for (const index of numbers(40))
+        files[`middle${index}.mjs`] =
+          `import "./say.mjs";\n` +
+          numbers(imports)
+            .map(other => `import "./leaf${other}.mjs";\n`)
+            .join("") +
+          leaf(`middle${index}`);
+      files["main.mjs"] =
+        numbers(200)
+          .map(index => `import "./leaf${index}.mjs";\n`)
           .join("") +
-        leaf(`middle${index}`);
-    files["main.mjs"] =
-      numbers(200)
-        .map(index => `import "./leaf${index}.mjs";\n`)
-        .join("") +
-      numbers(40)
-        .map(index => `import "./middle${index}.mjs";\n`)
-        .join("") +
-      `console.log(said.length);\n`;
-    return files;
-  };
-  using few = await build(program(1));
-  using many = await build(program(200));
-  // A request takes three bytes, and up to two more where a link goes by it. A step that starts a file takes four.
-  expect((sizeOfTables(String(many)) - sizeOfTables(String(few))) / (40 * 199)).toBeLessThan(6);
-  const { plain, compiled } = await outputs(String(many));
-  expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
-}, 60_000);
+        numbers(40)
+          .map(index => `import "./middle${index}.mjs";\n`)
+          .join("") +
+        `console.log(said.length);\n`;
+      return files;
+    };
+    using few = await build(program(1));
+    using many = await build(program(200));
+    // A request takes three bytes, and up to two more where a link goes by it. A step that starts a file takes four.
+    expect((sizeOfTables(String(many)) - sizeOfTables(String(few))) / (40 * 199)).toBeLessThan(6);
+    const { plain, compiled } = await outputs(String(many));
+    expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
+  },
+  60_000,
+);

@@ -24,7 +24,7 @@ use super::{Dialect, Field};
 use crate::ast::{
     ExprKind, ExprTag, Flags, FnBody, FnKind, MappedModifier, MemberKind, ModuleName, Node,
     PatKind, PropKind, StmtKind, StmtTag, TypeKind, TypeTag, UnOp, VarDecl, VarKind,
-    assign_op_text, bin_op_text, un_op_text,
+    assign_op_text, bin_op_text, import_phase_text, un_op_text,
 };
 use crate::rule::NodeTags;
 
@@ -644,7 +644,7 @@ estree_schema! {
     ImportExpression [ExprTag::ImportCall] (v) {
         node Source = of!(expr v, ExprKind::ImportCall { args } => args).get(0).and_then(VNode::from_expr);
         node Options = of!(expr v, ExprKind::ImportCall { args } => args).get(1).and_then(VNode::from_expr);
-        ts_data Phase = v.expr()?.import_call_phase();
+        ts_data Phase = v.expr()?.import_call_phase().and_then(import_phase_text);
         ts_hidden Attributes = of!(expr v, ExprKind::ImportCall { args } => args).get(1).and_then(VNode::from_expr);
     }
     MetaProperty [ExprTag::ImportMeta, ExprTag::NewTarget] (v) {
@@ -734,7 +734,7 @@ estree_schema! {
         part Source = source(v);
         part Attributes = attributes(v)?;
         ts_data ImportKind = if of!(stmt v, StmtKind::Import(import) => import).is_type_only() { "type" } else { "value" };
-        ts_data Phase = of!(stmt v, StmtKind::Import(import) => import).phase();
+        ts_data Phase = import_phase_text(of!(stmt v, StmtKind::Import(import) => import).phase());
         ts_hidden Assertions = attributes(v)?;
     }
     ImportDefaultSpecifier [StmtTag::Import] (v) {

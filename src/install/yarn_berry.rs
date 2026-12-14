@@ -29,7 +29,7 @@ use crate::package_manager_real::package_json_write_back;
 use crate::package_manager_real::update_package_json_and_install::save_entry;
 use crate::pnpm::e_object_mut;
 use crate::repository::Repository;
-use crate::resolution::{Resolution, Tag as ResolutionTag, TaggedValue};
+use crate::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag, TaggedValue};
 use crate::versioned_url::VersionedURLType;
 use crate::{
     DependencyID, Error, GetJsonOptions, INVALID_PACKAGE_ID, PackageID, PackageManager,
@@ -262,13 +262,7 @@ struct PackageExtension {
 /// The first value found wins: `YARN_*` variables, then the rc file of the project, of each parent
 /// folder, and of the home folder.
 fn read_yarnrc(log: &bun_ast::Log, manager: &PackageManager) -> Result<YarnRc, Error> {
-    let env = |key: &[u8]| -> Option<&[u8]> {
-        manager
-            .env
-            .as_ref()
-            .and_then(|env| env.get().get(key))
-            .filter(|v| !v.is_empty())
-    };
+    let env = |key: &[u8]| -> Option<&[u8]> { manager.env().get(key).filter(|v| !v.is_empty()) };
     let mut out = YarnRc {
         registry: env(b"YARN_NPM_REGISTRY_SERVER").map(Box::from),
         transparent_workspaces: env(b"YARN_ENABLE_TRANSPARENT_WORKSPACES").and_then(yarn_bool),
@@ -1134,9 +1128,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         // this package's yarn locator, as (name, reference)
         let owner: Option<(Vec<u8>, Vec<u8>)> = {
             let res = this.packages.items_resolution()[pkg_id];
-            let ws_path: Option<&[u8]> = match res.tag {
-                ResolutionTag::Root => Some(b"."),
-                ResolutionTag::Workspace => Some(res.workspace().slice(string_bytes!(this))),
+            let ws_path: Option<&[u8]> = match res.kind() {
+                ResolutionKind::Root => Some(b"."),
+                ResolutionKind::Workspace(workspace) => Some(workspace.slice(string_bytes!(this))),
                 _ => None,
             };
             match ws_path {
@@ -1296,12 +1290,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                         if let Some(ws_path) = this.workspace_paths.get(&dep.name_hash) {
                             let ws_path = ws_path.slice(string_bytes!(this));
                             // a path to the workspace's own folder is the workspace
-                            let same_folder = match bound.tag {
-                                ResolutionTag::Folder => {
-                                    bound.folder().slice(string_bytes!(this)) == ws_path
+                            let same_folder = match bound.kind() {
+                                ResolutionKind::Folder(folder) => {
+                                    folder.slice(string_bytes!(this)) == ws_path
                                 }
-                                ResolutionTag::Symlink => {
-                                    bound.symlink().slice(string_bytes!(this))
+                                ResolutionKind::Symlink(symlink) => {
+                                    symlink.slice(string_bytes!(this))
                                         == &*dependency::link_path_for_lockfile(ws_path)
                                 }
                                 _ => false,
@@ -1332,16 +1326,19 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                                 .map(|d| d.version),
                             _ => Some(dep.version.clone()),
                         };
-                        let accepted = match (own.as_ref().map(|v| &v.value), bound.tag) {
-                            (Some(dependency::Value::Npm(range)), ResolutionTag::Npm) => {
+                        let accepted = match (own.as_ref().map(|v| &v.value), bound.kind()) {
+                            (Some(dependency::Value::Npm(range)), ResolutionKind::Npm(npm)) => {
                                 range.version.satisfies(
-                                    bound.npm().version,
+                                    npm.version,
                                     string_bytes!(this),
                                     string_bytes!(this),
                                 )
                             }
-                            (Some(dependency::Value::Workspace(_)), ResolutionTag::Workspace)
-                            | (Some(dependency::Value::DistTag(_)), ResolutionTag::Npm) => true,
+                            (
+                                Some(dependency::Value::Workspace(_)),
+                                ResolutionKind::Workspace(_),
+                            )
+                            | (Some(dependency::Value::DistTag(_)), ResolutionKind::Npm(_)) => true,
                             _ => false,
                         };
                         if !accepted {
@@ -1389,11 +1386,11 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     let reached = reachable::packages(this, &this.buffers.resolutions, reachable::Options::all(0));
     for (pid, res) in this.packages.items_resolution().iter().enumerate() {
         if reached.is_set(pid)
-            && res.tag == ResolutionTag::Npm
+            && let ResolutionKind::Npm(npm) = res.kind()
             && !this.packages.items_meta()[pid].integrity.tag.is_supported()
         {
             let name = this.packages.items_name()[pid].slice(string_bytes!(this));
-            let url = res.npm().url.slice(string_bytes!(this));
+            let url = npm.url.slice(string_bytes!(this));
             let configured = registry_without_auth(manager.scope_for_package_name(name).url.href());
             if !url.is_empty() && !lockfile::bun_lock::url_is_under_registry(url, &configured) {
                 bail!(
@@ -1930,8 +1927,7 @@ fn append_manifest_dependencies(
             }
             append_dependency(this, log, name, spec, behavior)?;
             if let Some(existing) = replaces {
-                let dep = this.buffers.dependencies.pop().expect("just appended");
-                this.buffers.dependencies[existing] = dep;
+                this.buffers.dependencies.swap_remove(existing);
             }
         }
     }
@@ -2200,12 +2196,12 @@ fn edit_package_json(
 
     if let Some(catalogs) = catalogs {
         let default = catalogs.get(b"").filter(|m| m.count() > 0);
-        let mut named: Vec<&[u8]> = catalogs
+        let mut named: Vec<(&[u8], _)> = catalogs
             .iter()
             .filter(|(k, m)| !k.is_empty() && m.count() > 0)
-            .map(|(k, _)| &**k)
+            .map(|(k, m)| (&**k, m))
             .collect();
-        named.shared_sort();
+        named.shared_sort_by_key(|&(group, _)| group);
         let has_key = |json: &Expr, key: &[u8]| {
             json.get(key).is_some()
                 || json
@@ -2229,10 +2225,8 @@ fn edit_package_json(
                 ws_obj.put(&bump, b"catalog", sorted_object(default))?;
             }
             if want_named {
-                let groups = named.into_iter().map(|group| {
-                    let ranges = catalogs.get(group).expect("listed above");
-                    (group, sorted_object(ranges))
-                });
+                let groups =
+                    (named.into_iter()).map(|(group, ranges)| (group, sorted_object(ranges)));
                 ws_obj.put(&bump, b"catalogs", object_expr(groups))?;
             }
             e_object_mut(&mut json).put(&bump, b"workspaces", workspaces)?;

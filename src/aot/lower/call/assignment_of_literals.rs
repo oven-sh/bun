@@ -1,6 +1,6 @@
 use bun_sema::atom::known;
 use bun_sema::bind::{BindingInitializer, BindingKind, Parent};
-use bun_sema::hir::{Call, Chain, ExprId, ExprKind, PatKind, PropKey, PropKind};
+use bun_sema::hir::{Call, Chain, ExprId, ExprKind, PatKind, PropId, PropKey, PropKind, Span};
 use smallvec::SmallVec;
 
 use super::written_operands::find_locked_builtin;
@@ -71,9 +71,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> SmallVec<[Source; 2]> {
         (sources.iter())
             .map(
-                |&source| match self.is_literal_of_plain_names(source, most_names) {
-                    true => self.lower_source_literal(source),
-                    false => Source::Value(self.lower_expression(source)),
+                |&source| match self.find_properties_of_plain_names(source, most_names) {
+                    Some(properties) => self.lower_source_literal(source, properties),
+                    None => Source::Value(self.lower_expression(source)),
                 },
             )
             .collect()
@@ -178,15 +178,23 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn is_literal_of_plain_names(&mut self, source: ExprId, most_names: usize) -> bool {
+        (self.find_properties_of_plain_names(source, most_names)).is_some()
+    }
+
+    fn find_properties_of_plain_names(
+        &mut self,
+        source: ExprId,
+        most_names: usize,
+    ) -> Option<Span<PropId>> {
         let hir = self.file.hir;
         let ExprKind::Object(properties) = hir[hir.skip_type_assertions(source)].kind else {
-            return false;
+            return None;
         };
         if properties.len() > most_names {
-            return false;
+            return None;
         }
         let mut names: SmallVec<[_; 8]> = SmallVec::new();
-        properties.iter().all(|id| {
+        let are_plain = properties.iter().all(|id| {
             let property = hir[id];
             let PropKey::Name(name) = hir.runtime_property_key(id) else {
                 return false;
@@ -198,7 +206,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 && !names.contains(&name);
             names.push(name);
             is_plain
-        })
+        });
+        are_plain.then_some(properties)
     }
 
     fn begin_literal_of(
@@ -215,11 +224,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         made
     }
 
-    fn lower_source_literal(&mut self, literal: ExprId) -> Source {
+    fn lower_source_literal(&mut self, literal: ExprId, properties: Span<PropId>) -> Source {
         let hir = self.file.hir;
-        let ExprKind::Object(properties) = hir[hir.skip_type_assertions(literal)].kind else {
-            unreachable!("is_literal_of_plain_names has looked");
-        };
         let mut values = Properties::new();
         let mut waiting = 0;
         let mut made = None;

@@ -525,7 +525,7 @@ enum FileMode {
 
 impl FileMode {
     fn to_bun_mode(self) -> sys::Mode {
-        sys::Mode::try_from(self as u32).expect("int cast")
+        self as u32
     }
 
     fn from_u32(mode: u32) -> Option<FileMode> {
@@ -573,11 +573,11 @@ struct FileCreation<'a> {
     pub(crate) hash: Option<&'a [u8]>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PatchFilePartKind {
+#[derive(Copy, Clone)]
+pub(crate) enum PatchFilePartKind<'a> {
     FilePatch,
-    FileDeletion,
-    FileCreation,
+    FileDeletion { mode: &'a [u8] },
+    FileCreation { mode: &'a [u8] },
     FileRename,
     FileModeChange,
 }
@@ -840,10 +840,10 @@ fn patch_file_second_pass<'a>(
         let parts_before = result.parts.len();
         let ty: PatchFilePartKind = if file.rename_from.is_some_and(|s| !s.is_empty()) {
             PatchFilePartKind::FileRename
-        } else if file.deleted_file_mode.is_some_and(|s| !s.is_empty()) {
-            PatchFilePartKind::FileDeletion
-        } else if file.new_file_mode.is_some_and(|s| !s.is_empty()) {
-            PatchFilePartKind::FileCreation
+        } else if let Some(mode) = file.deleted_file_mode.filter(|s| !s.is_empty()) {
+            PatchFilePartKind::FileDeletion { mode }
+        } else if let Some(mode) = file.new_file_mode.filter(|s| !s.is_empty()) {
+            PatchFilePartKind::FileCreation { mode }
         } else if !file.hunks.is_empty() {
             PatchFilePartKind::FilePatch
         } else {
@@ -854,20 +854,20 @@ fn patch_file_second_pass<'a>(
 
         match ty {
             PatchFilePartKind::FileRename => {
-                if file.rename_from.is_none() || file.rename_to.is_none() {
+                let (Some(from_path), Some(to_path)) = (file.rename_from, file.rename_to) else {
                     return Err(ParseErr::rename_from_and_to_not_give);
-                }
+                };
 
                 result
                     .parts
                     .push(PatchFilePart::FileRename(Box::new(FileRename {
-                        from_path: file.rename_from.unwrap(),
-                        to_path: file.rename_to.unwrap(),
+                        from_path,
+                        to_path,
                     })));
 
                 destination_file_path = file.rename_to;
             }
-            PatchFilePartKind::FileDeletion => {
+            PatchFilePartKind::FileDeletion { mode } => {
                 let path = file
                     .from_path
                     .or(file.diff_line_from_path)
@@ -877,15 +877,14 @@ fn patch_file_second_pass<'a>(
                     .push(PatchFilePart::FileDeletion(Box::new(FileDeletion {
                         hunk: file.hunks.first_mut().map(mem::take).map(Box::new),
                         path,
-                        mode: parse_file_mode(file.deleted_file_mode.unwrap())
-                            .ok_or(ParseErr::bad_file_mode)?,
+                        mode: parse_file_mode(mode).ok_or(ParseErr::bad_file_mode)?,
                         hash: file.before_hash,
                     })));
             }
             // The patch doesn't have the content, and creating an empty file isn't what it asks
             // for.
-            PatchFilePartKind::FileCreation if file.is_binary => {}
-            PatchFilePartKind::FileCreation => {
+            PatchFilePartKind::FileCreation { .. } if file.is_binary => {}
+            PatchFilePartKind::FileCreation { mode } => {
                 let path = file
                     .to_path
                     .or(file.diff_line_to_path)
@@ -895,8 +894,7 @@ fn patch_file_second_pass<'a>(
                     .push(PatchFilePart::FileCreation(Box::new(FileCreation {
                         hunk: file.hunks.first_mut().map(mem::take).map(Box::new),
                         path,
-                        mode: parse_file_mode(file.new_file_mode.unwrap())
-                            .ok_or(ParseErr::bad_file_mode)?,
+                        mode: parse_file_mode(mode).ok_or(ParseErr::bad_file_mode)?,
                         hash: file.after_hash,
                     })));
             }
@@ -937,7 +935,7 @@ fn patch_file_second_pass<'a>(
             *offset = hunk.offset;
             return Err(ParseErr::no_path_given_for_hunk);
         }
-        let is_binary = file.is_binary && ty != PatchFilePartKind::FileDeletion;
+        let is_binary = file.is_binary && !matches!(ty, PatchFilePartKind::FileDeletion { .. });
         if has_no_part || is_binary {
             result.skipped.push(SkippedSection {
                 offset: file.offset,
@@ -1562,7 +1560,7 @@ fn git_diff_postprocess(
                 }
                 continue;
             }
-            if saw_a_folder.is_none() || saw_a_folder.unwrap() != line_idx as usize {
+            if saw_a_folder != Some(line_idx as usize) {
                 if let Some(idx) = strings::index_of(&stdout[line_start..line_end], old_folder) {
                     let line = &stdout[line_start..line_end];
                     if idx + old_folder.len() < line_len && line[idx + old_folder.len()] == b'/' {
@@ -1573,7 +1571,7 @@ fn git_diff_postprocess(
                     }
                 }
             }
-            if saw_b_folder.is_none() || saw_b_folder.unwrap() != line_idx as usize {
+            if saw_b_folder != Some(line_idx as usize) {
                 if let Some(idx) = strings::index_of(&stdout[line_start..line_end], new_folder) {
                     let line = &stdout[line_start..line_end];
                     if idx + new_folder.len() < line_len && line[idx + new_folder.len()] == b'/' {

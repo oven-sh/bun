@@ -5,7 +5,7 @@ use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_glob as glob;
 use bun_paths as path;
-use bun_paths::{MAX_PATH_BYTES, Path};
+use bun_paths::Path;
 
 use super::DependencyGroup;
 use crate::lockfile_real::{Lockfile, pruned_workspaces};
@@ -414,8 +414,6 @@ impl WorkspaceMap {
                             ),
                         );
                     } else {
-                        let mut cwd_buf = vec![0u8; MAX_PATH_BYTES];
-                        let cwd_len = bun_sys::getcwd(&mut cwd_buf).expect("unreachable");
                         let _ = log.add_error_fmt(
                             Some(source),
                             arr.item_loc(source, i),
@@ -423,7 +421,7 @@ impl WorkspaceMap {
                                 "{} reading package.json for workspace package \"{}\" from \"{}\"",
                                 err.name(),
                                 bun_core::fmt::escape_control_chars(input_path),
-                                BStr::new(&cwd_buf[..cwd_len]),
+                                BStr::new(root_dir),
                             ),
                         );
                     }

@@ -261,7 +261,7 @@ impl Process {
     pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let waitpid_result = posix_spawn::wait4(
             self.pid,
-            if sync_ { 0 } else { libc::WNOHANG as u32 },
+            if sync_ { 0 } else { libc::WNOHANG },
             Some(rusage),
         );
         self.on_wait_pid(&waitpid_result)
@@ -302,7 +302,7 @@ impl Process {
                 return None;
             }
             // No thread could start. Try once more, then report the error rather than block the loop.
-            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage));
+            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG, Some(rusage));
             let status = Status::from(self.pid, &retry).unwrap_or(Status::Err(err_));
             return Some(self.on_exit(status));
         }
@@ -497,7 +497,7 @@ impl Process {
         #[cfg(target_os = "macos")]
         let Some(status) = Status::from(
             self.pid,
-            &posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage)),
+            &posix_spawn::wait4(self.pid, libc::WNOHANG, Some(rusage)),
         ) else {
             let _ = self.reap_on_thread();
             return None;
@@ -944,7 +944,7 @@ pub mod waiter_thread_posix {
                     let _ = active.remove(i).into_raw();
                 } else {
                     let mut rusage = rusage_zeroed();
-                    let result = posix_spawn::wait4(pid, libc::WNOHANG as u32, Some(&mut rusage));
+                    let result = posix_spawn::wait4(pid, libc::WNOHANG, Some(&mut rusage));
                     if matches!(&result, Ok(r) if r.pid != pid) {
                         i += 1;
                         continue;
@@ -1875,7 +1875,7 @@ mod spawn_process_body {
                         // One last reap for anything we adopted as subreaper before
                         // the disarm defer above drops it (LIFO: this runs first).
                         loop {
-                            match posix_spawn::wait4(-1, libc::WNOHANG as u32, None) {
+                            match posix_spawn::wait4(-1, libc::WNOHANG, None) {
                                 Err(_) => break,
                                 Ok(w) => {
                                     if w.pid <= 0 {
@@ -2081,11 +2081,11 @@ mod spawn_process_body {
                 };
                 *len += 1;
             };
-            if ppid > 1 {
+            if let Ok(ident @ 2..) = usize::try_from(ppid) {
                 add(
                     &mut changes_buf,
                     &mut changes_len,
-                    usize::try_from(ppid).expect("int cast"),
+                    ident,
                     libc::EVFILT_PROC,
                     libc::NOTE_EXIT,
                     TAG_PPID,
@@ -2225,11 +2225,7 @@ mod spawn_process_body {
                         // SIGCHLD: probe for a stop. May also observe the exit
                         // (racing NOTE_EXIT in this batch) — stash the status so
                         // `reapChild` below doesn't block on an already-reaped pid.
-                        let r = posix_spawn::wait4(
-                            child,
-                            (libc::WNOHANG | libc::WUNTRACED) as u32,
-                            None,
-                        );
+                        let r = posix_spawn::wait4(child, libc::WNOHANG | libc::WUNTRACED, None);
                         if let Ok(ref w) = r {
                             if w.pid == child {
                                 if libc::WIFSTOPPED(w.status as i32) {
@@ -2380,8 +2376,7 @@ mod spawn_process_body {
                 -1
             };
 
-            let mut child_status: Option<Status> = None;
-            loop {
+            let child_status = loop {
                 // Reap *before* poll(). Covers (a) the SIGCHLD-before-block race —
                 // child may have exited between spawnProcessPosix and the
                 // sigprocmask above, in which case the kernel discarded SIGCHLD
@@ -2400,9 +2395,9 @@ mod spawn_process_body {
                 //
                 // WUNTRACED only on a TTY: bridges Ctrl-Z via `JobControl`.
                 // Non-TTY callers never see stops, matching plain `bun run`.
-                let wopts: u32 =
-                    (libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 }) as u32;
+                let wopts = libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 };
                 let wait_target: libc::pid_t = if drain_orphans { -1 } else { child };
+                let mut child_status: Option<Status> = None;
                 loop {
                     let r = posix_spawn::wait4(wait_target, wopts, None);
                     let w = match &r {
@@ -2421,8 +2416,8 @@ mod spawn_process_body {
                         child_status = Status::from(child, &r);
                     }
                 }
-                if child_status.is_some() {
-                    break;
+                if let Some(status) = child_status {
+                    break status;
                 }
 
                 for i in 0..2 {
@@ -2484,11 +2479,11 @@ mod spawn_process_body {
                     let mut si_bytes = [0u8; core::mem::size_of::<libc::signalfd_siginfo>()];
                     while chld_fd.read(&mut si_bytes).unwrap_or(0) == si_bytes.len() {}
                 }
-            }
+            };
             for i in 0..2 {
                 let _ = drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i]);
             }
-            Some(Ok(child_status.unwrap()))
+            Some(Ok(child_status))
         }
 
         /// Non-blocking drain of `fd` into `bytes`. Closes and invalidates both

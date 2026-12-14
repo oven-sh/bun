@@ -296,6 +296,8 @@ test("--trim-without suggests a name that it takes", async () => {
       `${how}: using a removed feature ends the program even when file descriptor 2 takes no more bytes`,
       async () => {
         const hello = await build("hello.ts", ...flags, "--trim");
+        // Where macOS scans a new executable, the first start waits behind those of the other tests.
+        expect(await run([hello.executable], folder)).toEqual(saysHello);
         const pipe = join(folder, isAot ? "pipe-aot" : "pipe");
         expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
         const readerThatNeverReads = openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK);

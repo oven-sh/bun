@@ -1,6 +1,7 @@
 use smallvec::SmallVec;
 
-use super::{Cleanup, CleanupExit, CleanupLanding, CleanupPath, ControlEntry, Exit};
+use super::{Cleanup, CleanupExit, ControlEntry, Exit};
+use crate::ir::generated::IteratorCompletion;
 use crate::ir::{BlockId, Edge, ValueId};
 use crate::lower::FunctionLowering;
 
@@ -30,31 +31,39 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    pub(crate) fn end_cleanup_per_exit(
-        &mut self,
-        landing: CleanupLanding,
-        emit: &mut dyn FnMut(&mut FunctionLowering<'_, '_, '_, '_, '_>, CleanupPath),
-    ) {
+    /// Continues in the handler, and answers the block behind the cleanup.
+    fn end_cleanup_per_exit(&mut self, emit: &mut dyn FnMut(&mut Self)) -> BlockId {
         let (cleanup, after) = self.pop_cleanup();
         for exit in &cleanup.exits {
             self.continue_in(exit.block);
-            emit(self, CleanupPath::Normal);
+            emit(self);
             self.continue_exit(exit.exit, after);
         }
         self.continue_in(cleanup.handler.block());
-        match landing {
-            CleanupLanding::KeepsException => {
-                let exception = self.builder.catch_exception();
-                emit(self, CleanupPath::Rethrow);
-                self.builder.rethrow(exception);
-            }
-            CleanupLanding::TakesValue => {
-                let thrown = self.builder.catch_value();
-                emit(self, CleanupPath::Throw { thrown });
-                if !self.builder.is_unreachable() {
-                    self.emit_throw(thrown);
-                }
-            }
+        after
+    }
+
+    pub(crate) fn end_cleanup_keeping_exception(
+        &mut self,
+        emit: &mut dyn FnMut(&mut Self, IteratorCompletion),
+    ) {
+        let after =
+            self.end_cleanup_per_exit(&mut |lowering| emit(lowering, IteratorCompletion::Normal));
+        let exception = self.builder.catch_exception();
+        emit(self, IteratorCompletion::Throw);
+        self.builder.rethrow(exception);
+        self.continue_in(after);
+    }
+
+    pub(crate) fn end_cleanup_taking_thrown_value(
+        &mut self,
+        emit: &mut dyn FnMut(&mut Self, Option<ValueId>),
+    ) {
+        let after = self.end_cleanup_per_exit(&mut |lowering| emit(lowering, None));
+        let thrown = self.builder.catch_value();
+        emit(self, Some(thrown));
+        if !self.builder.is_unreachable() {
+            self.emit_throw(thrown);
         }
         self.continue_in(after);
     }
@@ -91,11 +100,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.continue_in(shared);
         body(self);
-        let continuations: SmallVec<[BlockId; 4]> =
-            (0..=exits.len()).map(|_| self.create_block()).collect();
-        let Some((&landing_path, exit_paths)) = continuations.split_last() else {
-            unreachable!("the landing path always exists");
-        };
+        let exit_paths: SmallVec<[BlockId; 4]> =
+            exits.iter().map(|_| self.create_block()).collect();
+        let landing_path = self.create_block();
         match selector {
             Some(selector) => {
                 let cases: SmallVec<[i64; 4]> = (0..exit_paths.len() as i64).collect();
@@ -107,7 +114,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             None => self.jump(landing_path),
         }
 
-        for (exit, continuation) in exits.iter().zip(exit_paths) {
+        for (exit, continuation) in exits.iter().zip(&exit_paths) {
             self.continue_in(*continuation);
             let returned = exit.exit.returned().and(shared_returned);
             let returned = returned.map(|returned| self.convert_to_result(returned));

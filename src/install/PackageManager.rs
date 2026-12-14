@@ -514,7 +514,7 @@ pub struct PackageManager {
     // Set once in `init()`/`init_with_runtime()` to the process-singleton
     // `DotEnv.Loader` (leaked allocation; outlives the manager). `BackRef`
     // encapsulates the liveness invariant so `env()` is a safe accessor.
-    pub env: Option<bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>>,
+    pub env: bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>,
     /// Install thread only.
     pub progress: Progress,
     pub(crate) downloads_node: Option<ProgressNodeId>,
@@ -1140,9 +1140,7 @@ impl PackageManager {
     // Helper: deref env (set-once BackRef to process-singleton loader)
     #[inline]
     pub(crate) fn env(&self) -> &dot_env::Loader {
-        // `env` is set during init() and never None afterward; `BackRef::get`
-        // encapsulates the deref under the back-reference invariant.
-        self.env.as_ref().expect("env initialised").get()
+        self.env.get()
     }
     #[cfg(bun_asan)]
     pub fn deinit_caches(&mut self) {
@@ -1157,11 +1155,10 @@ impl PackageManager {
     /// mutation with disjoint `&mut self.X` field writes.
     #[inline]
     pub fn env_mut<'a>(&self) -> &'a mut dot_env::Loader {
-        // SAFETY: `env` is set during `init()` and never None afterward; the
-        // pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
+        // SAFETY: the pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
         // that lives outside `self`, so the unbounded `'a` is sound on one thread.
         // `BackRef` guarantees liveness; exclusivity is the caller's contract.
-        unsafe { &mut *self.env.expect("env initialised").as_ptr() }
+        unsafe { &mut *self.env.as_ptr() }
     }
 }
 
@@ -1459,7 +1456,7 @@ fn allocate_package_manager(
         wr!(log, log);
         wr!(root_dir, root_dir);
         wr!(ast_arena, bun_alloc::Arena::new());
-        wr!(env, Some(bun_ptr::BackRef::new_mut(env)));
+        wr!(env, bun_ptr::BackRef::new_mut(env));
         wr!(lockfile, Box::new(Lockfile::default()));
         wr!(
             event_loop,
@@ -1594,7 +1591,6 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
         save_lockfile_path,
         cache_directory,
         dry_run,
-        force,
         save_dev,
         save_optional,
         save_peer,
@@ -1658,7 +1654,6 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
         save_lockfile_path,
         cache_directory,
         dry_run,
-        force,
         save_dev,
         save_optional,
         save_peer,
@@ -2348,17 +2343,15 @@ pub fn init(
     let top_level_dir = fs.top_level_dir();
     // Returns the resolver's BSSMap-owned
     // `*EntriesOption` slot.
-    let entries_option = FileSystem::instance()
-        .read_directory(top_level_dir, 0, true)?
-        .try_entries()?;
+    let entries_option = fs.read_directory(top_level_dir, 0, true)?.try_entries()?;
 
     env.load_process()?;
     // This is read before the project's `.env` files are loaded, so they cannot set it.
     let env_ignores_scripts = env_ignores_scripts(env);
     if cli.env_files.is_empty() && !cli.no_env_file && !ctx.args.disable_default_env_files {
-        // `.data` must only be probed while `entries_mutex` is held.
+        // `.data` must only be probed while `entries` is locked.
         let env_probe_keys = {
-            let _entries_lock = FileSystem::get().fs.entries_mutex.lock_guard();
+            let _entries_lock = fs.fs.entries.lock();
             dot_env::DirEntryKeys(
                 entries_option
                     .data
@@ -2556,7 +2549,7 @@ pub fn init(
             }
         }
 
-        (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32 // @truncate
+        bun_core::time::timestamp().max(0) as u32 // @truncate
     };
 
     Ok((manager, original_cwd_clone))
@@ -2564,10 +2557,6 @@ pub fn init(
 
 pub(crate) fn init_with_runtime(
     log: &'static bun_ast::Log,
-    // Used read-only (`Options::load` only ever reads `config.*`).
-    // Upstream storage is `Option<NonNull<api::BunInstall>>` (bundler + resolver
-    // opts); taking `&mut` here would force a const→mut provenance launder at
-    // the resolver call site.
     bun_install: Option<&Api::BunInstall>,
     cli: &CommandLineArguments,
     env: &mut dot_env::Loader,
@@ -2609,7 +2598,7 @@ fn init_with_runtime_once(
     // leaves `holder::RAW_PTR` null rather than pointing at an uninitialized
     // manager. Returns the resolver's BSSMap-owned `*EntriesOption` slot.
     let top_level_dir = FileSystem::get().top_level_dir();
-    let root_dir = FileSystem::instance()
+    let root_dir = FileSystem::get()
         .read_directory(top_level_dir, 0, true)?
         .try_entries()?;
 
@@ -2750,11 +2739,10 @@ fn init_with_runtime_once(
         Subcommand::Install,
     )?;
 
-    manager.timestamp_for_manifest_cache_control =
-        ((u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32)
-            // When using "bun install", we check for updates with a 300 second cache.
-            // When using bun, we only do staleness checks once per day
-            .saturating_sub(bun_core::time::S_PER_DAY);
+    manager.timestamp_for_manifest_cache_control = (bun_core::time::timestamp().max(0) as u32)
+        // When using "bun install", we check for updates with a 300 second cache.
+        // When using bun, we only do staleness checks once per day
+        .saturating_sub(bun_core::time::S_PER_DAY);
 
     // Gate the disk load on the cached dir listing so the runtime auto-install
     // path doesn't open()/read() a lockfile that isn't there.
@@ -2766,10 +2754,10 @@ fn init_with_runtime_once(
     // passed in does not alias the `&mut Lockfile` receiver.
     manager.lockfile.init_empty();
     if let Ok(fs::EntriesOption::Entries(entries)) =
-        FileSystem::instance().read_directory(project_dir, 0, false)
+        FileSystem::get().read_directory(project_dir, 0, false)
         && {
-            // `.data` probes must hold `entries_mutex`.
-            let _entries_lock = FileSystem::get().fs.entries_mutex.lock_guard();
+            // `.data` probes must hold the `entries` lock.
+            let _entries_lock = FileSystem::get().fs.entries.lock();
             entries.has_comptime_query(b"bun.lock") || entries.has_comptime_query(b"bun.lockb")
         }
         && let Ok(dir) = bun_sys::Dir::open(project_dir)

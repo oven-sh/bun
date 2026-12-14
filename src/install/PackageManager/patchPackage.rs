@@ -1,7 +1,6 @@
-use std::io::Write as _;
-
 use bun_collections::DynamicBitSet;
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_core::{ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
@@ -42,8 +41,10 @@ fn print_resolution_label<'a>(
     string_buf: &[u8],
 ) -> &'a [u8] {
     label.clear();
-    write!(label, "{}", resolution.fmt(string_buf, PathSep::Posix))
-        .expect("formatting into a Vec is infallible");
+    label.push_fmt(format_args!(
+        "{}",
+        resolution.fmt(string_buf, PathSep::Posix)
+    ));
     label
 }
 
@@ -51,13 +52,11 @@ fn print_resolution_label<'a>(
 fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let mut key = Vec::new();
-    write!(
-        key,
+    key.push_fmt(format_args!(
         "{}@{}",
         bstr::BStr::new(pkg.name.slice(string_buf)),
         pkg.resolution.fmt(string_buf, PathSep::Posix)
-    )
-    .expect("formatting into a Vec is infallible");
+    ));
     key
 }
 
@@ -788,8 +787,7 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
             if stderr.len() > 256 {
                 let more = stderr.len() - 256;
                 stderr.truncate(256);
-                write!(stderr, "... ({} more bytes)", more)
-                    .expect("formatting into a Vec is infallible");
+                stderr.push_fmt(format_args!("... ({} more bytes)", more));
             }
             bun_core::pretty_error!(
                 "<r><red>error<r>: failed to create the diff: {}<r>\n",

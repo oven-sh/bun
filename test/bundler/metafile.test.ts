@@ -845,6 +845,21 @@ describe.concurrent("metafile outputs", () => {
     expect(outputs["./b.css"].imports).toEqual([{ path: "z", kind: "import-rule", external: true }]);
   });
 
+  test.each(['"', "\t"])("%j in the name of a chunk is escaped", async char => {
+    using dir = tempDir("metafile-chunk-name", { "a.js": `import("./b.js")`, "b.js": `f()` });
+    const { metafile } = await Bun.build({
+      entrypoints: [join(String(dir), "a.js")],
+      splitting: true,
+      metafile: true,
+      naming: { chunk: `x${char}[name].[ext]` },
+    });
+    const chunk = `./x${char}b.js`;
+    for (const files of [metafile!.inputs, metafile!.outputs]) {
+      expect(Object.values(files).flatMap(file => file.imports)).toMatchObject([{ path: chunk }]);
+    }
+    expect(Object.keys(metafile!.outputs)).toContain(chunk);
+  });
+
   test("absPaths", async () => {
     using dir = tempDir("metafile-abs", {
       "a.js": `import "./a.css"; import("./b.js"); import("ext");`,

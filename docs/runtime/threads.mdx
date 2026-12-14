@@ -551,7 +551,7 @@ A pending read of another thread's body keeps the reader and the process alive, 
 
 Threads can pass one `routes` object to `Bun.serve()`. Each server copies the static responses. If another thread has taken one, for example by reading its `.body` or by returning it from a handler, `Bun.serve()` throws a `ConcurrentAccessError`. Unless the program is compiled, it also throws for an HTML import that another thread loaded.
 
-Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
+Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them. Check `aborted` on the signal that you listen to: if you pass one that has just been aborted to `new Request()`, the request's `signal` is aborted from the start and fires no event.
 
 ## URLs, streams and databases
 
@@ -591,7 +591,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 
 **Shared.** Any thread can use these at any time, without a `Lock`:
 
-- `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`.
+- `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`. `on()` and `off()` can run code of yours if the emitter is a `Proxy`, if it or a listener has an accessor for a property that they use, or if the event's name is an object. That code must not wait for another thread, for example with `lock.hold()`: if the other thread adds or removes a listener of any emitter before it goes on, both wait forever. The same goes for a `Proxy` of a `FileHandle`, and for a `diagnostics_channel` channel with such an accessor.
 - `process.stdout` and `process.stderr`. No other thread's output lands inside a write. When a pipe is full, writes are queued in order, and `console.log()` waits for that queue. If another thread emits their `'error'` event, a `Duplex.from()` that wraps them throws a `ConcurrentAccessError` on that thread and isn't destroyed, `finished()` from `node:stream/promises` with `cleanup: true` can throw there and never settle, and `finished()` with a `signal` leaves its abort listener behind.
 - `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread.
 - `FileHandle`. Its streams are closed by their own threads, so `close()` waits while one of those is blocked.

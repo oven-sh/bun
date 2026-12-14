@@ -319,6 +319,7 @@ declare global {
       [kended]: boolean;
       [ksocket]: Socket | undefined;
       [kUserUnrefed]?: boolean;
+      [kAdoptedFd]?: boolean;
       [kPausedUnref]?: boolean;
       [kOnreadTail]?: Uint8Array;
       [kOnreadDraining]?: boolean;
@@ -722,6 +723,8 @@ const kUserUnrefed = Symbol("kUserUnrefed");
 // only restore a hold they actually removed - re-refing a handle that never
 // held the loop (a wrapped duplex with no fd) would pin the process.
 const kPausedUnref = Symbol("kPausedUnref");
+// Only with threads.
+const kAdoptedFd = Symbol("kAdoptedFd");
 const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
 function onUpgradeAttachedWrite(
@@ -1269,18 +1272,33 @@ function deferEndForOnreadTail(self: $Node.Socket) {
 // EOF, or the read error the handle closed with: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L207-L234
 function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
   if (USES_THREADS) {
-    const isUnrefed = !!(self[kUserUnrefed] || self[kupgraded]?.[kUserUnrefed]);
-    const isIdle = self.readableLength === 0 && !self[kPausedUnref];
-    if (!self[kended] && !self[kOnreadPendingEnd] && require("internal/threads").cutsOff(self, isUnrefed || isIdle)) {
+    if (require("internal/threads").isThreadEnding() && !self[kended] && !self[kOnreadPendingEnd]) {
+      const isIdle = self.readableLength === 0 && !self[kPausedUnref];
+      let isUnrefed = self[kUserUnrefed];
+      let transport: any = self;
+      while (transport[kupgraded]) {
+        transport = transport[kupgraded];
+        if (isIdle) isUnrefed ??= transport[kUserUnrefed];
+      }
+      // A client must not be able to end the process. `new TLSSocket()` swallows errors. A Duplex has no unref().
+      const onlyWarns =
+        self.isServer ||
+        transport.isServer ||
+        transport[kAdoptedFd] ||
+        (self as any)._controlReleased === false ||
+        (isIdle && !(transport instanceof Socket));
+      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
-      if (!isIdle) return void (self.readableLength !== 0 ? self.emit("readable") : self.read());
-      // There is no 'error' event. finished() passes this on in place of an error of its own.
-      const error = new ConnResetException("The thread of this socket has ended");
-      require("internal/threads").excuseIfUnrefed(self, error);
-      self._readableState.errored ??= error;
-      self._writableState.errored ??= error;
-      return void self.destroy();
+      if (self.readableLength !== 0) self.emit("readable");
+      else if (self[kPausedUnref] && self[kOnreadBuffer] !== undefined) self.read();
+      else
+        require("internal/threads").failCutOff(
+          self,
+          new ConnResetException("The thread of this socket has ended"),
+          false,
+        );
+      return;
     }
   }
   if (self.destroyed || (err && endsWithoutError(self))) return;
@@ -2444,6 +2462,7 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       connection = socket;
     }
     if (fd != null) {
+      if (USES_THREADS) this[kAdoptedFd] = true;
       // createConnection({ fd }) gets here after the constructor already adopted the fd.
       if (this._handle?.fd !== fd) {
         this._handle ??= newDetachedSocket(false);
@@ -2827,11 +2846,7 @@ Socket.prototype.read = function read(this: $Node.Socket, size?: number) {
     if (this[kclosed] && !this[kended] && size !== 0 && require("internal/threads").wasCutOff(this)) {
       const chunk = Duplex.prototype.read.$call(this, size);
       if (chunk !== null || this.destroyed) return chunk;
-      const error = new ConnResetException("The thread of this socket has ended");
-      require("internal/threads").excuseIfUnrefed(this, error);
-      // node:http reports a 'close' itself, and would take an 'error' for the end of a body.
-      if (this._httpMessage) this.destroy();
-      else this.once("error", noop).destroy(error);
+      require("internal/threads").failCutOff(this, new ConnResetException("The thread of this socket has ended"), true);
       return null;
     }
   }

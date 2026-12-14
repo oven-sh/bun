@@ -13,6 +13,41 @@ function race(fn) {
   return Promise.all([run(0), ...threads.map(thread => thread.asyncJoin())]);
 }
 
+async function pollUntil(isTrue) {
+  for (const deadline = Date.now() + 20_000; !isTrue(); await Bun.sleep(1))
+    assert(Date.now() < deadline, String(isTrue));
+}
+
+function collectWarnings() {
+  const codes = [];
+  process.removeAllListeners("warning").on("warning", ({ code }) => codes.push(code));
+  return codes;
+}
+
+async function uncaughtErrorOf(start) {
+  const errors = [];
+  const names = ["uncaughtException", "unhandledRejection"];
+  for (const name of names) process.on(name, error => errors.push(error));
+  start();
+  await pollUntil(() => errors.length > 0).finally(() => names.forEach(name => process.removeAllListeners(name)));
+  assert.strictEqual(errors.length, 1);
+  return errors[0];
+}
+
+// The thread has ended with the pipe stalled. `drain()` lets it go on.
+function leaveBehindSlowSink(open) {
+  const later = new AbortController();
+  const { signal } = later;
+  const write = (_, __, done) => (signal.aborted ? done() : signal.addEventListener("abort", () => done()));
+  return new Thread(async () => {
+    const source = await open();
+    const sink = source.pipe(new (require("node:stream").Writable)({ write }));
+    const socket = source.socket ?? source;
+    await pollUntil(() => sink.writableNeedDrain && socket.readableLength >= socket.readableHighWaterMark);
+    return { source, sink, drain: () => later.abort() };
+  }).asyncJoin();
+}
+
 function refusesOtherThreads(...calls) {
   new Thread(() => {
     for (const call of calls) assert.throws(call, ConcurrentAccessError);
@@ -807,17 +842,117 @@ const cases = {
     assert.deepStrictEqual(events, ["a", "ECONNRESET"]);
   },
 
-  async "an idle socket closes quietly with its thread"() {
+  async "an idle unref'd socket emits an error at the end of its thread if that is listened for"() {
     const net = require("node:net");
     const server = net.createServer(socket => socket.resume().on("error", () => {}));
-    const port = await listen(server);
+    const port = await listen(server.unref());
+    const connect = () => net.connect(port, "127.0.0.1").resume().unref();
+    for (const names of [["close"], ["error", "close"]]) {
+      const events = [];
+      await new Thread(() => {
+        const socket = connect();
+        for (const name of ["end", ...names]) socket.on(name, arg => events.push(arg ? name : "clean " + name));
+      }).asyncJoin();
+      assert.deepStrictEqual(events, names);
+    }
+    for (const wait of [
+      () => require("node:events").once(connect(), "end"),
+      () =>
+        require("node:events").once(require("node:http2").connect("http://a", { createConnection: connect }), "ping"),
+      () => Array.fromAsync(require("node:readline").createInterface({ input: connect() })),
+    ]) {
+      await new Thread(() => void wait()).asyncJoin();
+      await assert.rejects(new Thread(wait).asyncJoin(), { code: "ECONNRESET" });
+    }
+  },
+
+  async "the error of an unref'd socket is uncaught on any thread but its own"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server.unref());
+    const read = () => text(net.connect(port, "127.0.0.1").unref());
+    const error = await new Thread(read).asyncJoin().catch(error => error);
+    const rethrow = () => assert.fail(error);
+    for (const fn of [
+      () => new Thread(read).asyncJoin(),
+      () => new Thread(read).join(),
+      () => void new Thread(read).asyncJoin(),
+      () => void Promise.reject(error),
+      () => void setImmediate(rethrow),
+      rethrow,
+    ]) {
+      assert.strictEqual((await uncaughtErrorOf(() => new Thread(fn))).code, "ECONNRESET", String(fn));
+    }
+  },
+
+  async "a paused socket that nothing reads closes with its thread and warns"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server.unref());
+    const warnings = collectWarnings();
+    const closed = resolve => net.connect(port, "127.0.0.1").pause().on("close", resolve);
+    const hadError = await new Thread(() => new Promise(closed)).asyncJoin();
+    assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
+  },
+
+  async "an HTTP/2 session that is destroyed for the end of its thread does not end its streams"() {
+    const http2 = require("node:http2");
+    const port = await listen(http2.createServer((_, response) => response.write("a")).unref());
     const events = [];
     await new Thread(() => {
-      const socket = net.connect(port, "127.0.0.1", () => socket.resume().unref());
-      for (const name of ["end", "error", "close"]) socket.on(name, () => events.push(name));
+      const session = http2.connect("http://127.0.0.1:" + port);
+      session.on("error", ({ code }) => (events.push(code), session.destroy()));
+      const request = session.request().on("data", () => session.unref());
+      for (const name of ["end", "error"]) request.on(name, () => events.push(name));
     }).asyncJoin();
-    assert.deepStrictEqual(events, ["close"]);
-    server.close();
+    assert.deepStrictEqual(events, ["ECONNRESET", "error"]);
+  },
+
+  async "a pipe that its thread cuts off is an uncaught error"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const send = socket => socket.on("error", () => {}).write(Buffer.alloc(4e6, "HTTP/1.1 200 OK\r\n\r\n"));
+    const servers = [
+      net.createServer(it => send(it.resume())),
+      tls.createServer(JSON.parse(process.env.TLS_OPTIONS), send),
+    ];
+    const ports = await Promise.all(servers.map(server => listen(server.unref())));
+    const [plain, secure] = ports.map(port => ({ port, host: "127.0.0.1", rejectUnauthorized: false }));
+    for (const open of [
+      () => net.connect(plain),
+      () => new (require("node:stream").PassThrough)().pipe(net.connect(plain)),
+      () => tls.connect(secure),
+      () => tls.connect({ ...secure, socket: net.connect(secure).unref() }),
+      () => tls.connect({ ...secure, socket: net.connect(secure).unref() }).ref(),
+      () => new Promise(resolve => require("node:http").get(plain, resolve)),
+      () => new Promise(resolve => require("node:https").get(secure, resolve)),
+    ]) {
+      const { source, sink, drain } = await leaveBehindSlowSink(open);
+      const { code } = await uncaughtErrorOf(drain);
+      assert.deepStrictEqual([code, sink.writableEnded, !!source.complete], ["ECONNRESET", false, false], String(open));
+    }
+
+    const warnings = collectWarnings();
+    async function accept({ createServer, connect }, event) {
+      const server = createServer(JSON.parse(process.env.TLS_OPTIONS));
+      const port = await listen(server);
+      new Thread(() => void send(connect({ ...plain, port }).resume()));
+      const [socket] = await require("node:events").once(server, event);
+      server.close();
+      return socket;
+    }
+    const get = (resolve, reject) => require("node:http").get(plain, resolve).on("error", reject);
+    for (const [open, expected] of [
+      [() => net.connect(plain).unref(), []],
+      [() => accept(net, "connection"), ["ECONNRESET"]],
+      [() => accept(tls, "secureConnection"), ["ECONNRESET"]],
+      [() => new Promise(get), ["ECONNRESET"]],
+    ]) {
+      const { source, sink, drain } = await leaveBehindSlowSink(open);
+      drain();
+      await pollUntil(() => source.closed && warnings.length >= expected.length);
+      assert.deepStrictEqual([warnings.splice(0), sink.writableEnded], [expected, false], String(open));
+    }
   },
 
   async "a timer to connect again does not keep the thread of an unref'd socket alive"() {

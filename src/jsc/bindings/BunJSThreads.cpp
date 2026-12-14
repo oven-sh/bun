@@ -11,6 +11,7 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
@@ -356,7 +357,7 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void reportUncaughtException(JSGlobalObject* realm, JSC::Exception* exception) final
     {
-        if (Bun__JSThreads__isExcusedError(JSValue::encode(exception)))
+        if (Bun__JSThreads__isExcusedError(JSValue::encode(exception), realm->vm().group()->scheduler().reportedThread()->id()))
             return;
         Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(defaultGlobalObject(realm->vm()), exception);
     }

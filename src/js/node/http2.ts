@@ -4502,6 +4502,8 @@ class ServerHttp2Session extends Http2Session {
   }
   #onError(error: Error) {
     this.#parser?.readHeldInput();
+    if (USES_THREADS && require("internal/threads").wasCutOff(this[bunHTTP2Socket]))
+      return onCutOff(this, this.#parser, error);
     // Node's socketOnError reads `const session = this[kSession]` and does
     // nothing when it is undefined: destroying the session detaches it from the
     // socket, so a transport error that lands afterwards (the peer's RST racing
@@ -5134,16 +5136,21 @@ function settleUnreadClosedStreams(
     stream.destroy(error != null && stream.listenerCount("error") > 0 ? error : undefined);
   }
 }
+function onCutOff(session: Http2Session, parser: any, error: Error) {
+  if (session.destroyed || session.listenerCount("error") === 0) return;
+  // First, or a destroy() by the listener would end them as if they were whole.
+  parser?.forEachStream(streamCancel);
+  session.emit("error", error);
+}
 function streamCancel(stream: Http2Stream) {
   if (USES_THREADS) {
     // close() would end the readable side as if it were whole.
     const socket = stream[bunHTTP2Session]?.[bunHTTP2Socket];
     if (!stream.closed && require("internal/threads").wasCutOff(socket)) {
       const error = streamErrorFromCode(NGHTTP2_CANCEL);
-      require("internal/threads").excuseIfUnrefed(socket, error);
+      if (require("internal/threads").excuseIfQuiet(socket, error)) stream.once("error", () => {});
       const request = stream[kRequest];
       if (request && !request._readableState.ended) request._readableState.errored ??= error;
-      stream.once("error", () => {});
       return void stream.destroy(error);
     }
   }
@@ -5604,7 +5611,7 @@ class ClientHttp2Session extends Http2Session {
     this.#parser?.readHeldInput();
     const parser = this.#parser;
     const err = this.connecting ? $ERR_SOCKET_CLOSED() : null;
-    if (USES_THREADS && err) require("internal/threads").excuseIfUnrefed(this[bunHTTP2Socket], err);
+    if (USES_THREADS && err) require("internal/threads").excuseIfQuiet(this[bunHTTP2Socket], err);
     // Read before streamCancel, which can close the last open stream.
     const closedAndIdle = this.#isClosedAndIdle();
     const unread = unreadClosedStreams(parser);
@@ -5624,6 +5631,8 @@ class ClientHttp2Session extends Http2Session {
   }
   #onError(error: Error) {
     this.#parser?.readHeldInput();
+    if (USES_THREADS && require("internal/threads").wasCutOff(this[bunHTTP2Socket]))
+      return onCutOff(this, this.#parser, error);
     // See the client session's #onError: Node's socketOnError is a no-op once
     // the session has been detached from the socket, so a transport error that
     // races our own teardown is not re-reported.
@@ -6004,7 +6013,7 @@ class ClientHttp2Session extends Http2Session {
     this.#pendingRequests = null;
     if (pendingRequests === null || pendingRequests.size === 0) return;
     const cancelError = createPendingStreamCancelError(error);
-    if (USES_THREADS) require("internal/threads").excuseIfUnrefed(this[bunHTTP2Socket], cancelError);
+    if (USES_THREADS) require("internal/threads").excuseIfQuiet(this[bunHTTP2Socket], cancelError);
     const sessionCode = this[kGoawayCode] || code;
     for (const req of pendingRequests) {
       if (!req.destroyed) {

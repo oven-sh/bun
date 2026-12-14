@@ -598,7 +598,9 @@ function socketCloseListenerInner() {
     if (!res.complete) {
       if (USES_THREADS) {
         const error = new ConnResetException("aborted");
-        require("internal/threads").excuseIfUnrefed(socket, error);
+        const threads = require("internal/threads");
+        if (!threads.excuseIfQuiet(socket, error) && threads.wasCutOff(socket) && threads.wasCutOff(socket.errored))
+          threads.reportCutOffResponse(req, res, error);
         res.destroy(error);
       } else res.destroy(new ConnResetException("aborted"));
     }
@@ -615,7 +617,7 @@ function socketCloseListenerInner() {
       if (USES_THREADS) {
         const error = new ConnResetException("socket hang up");
         // A throw would skip the rest.
-        if (require("internal/threads").excuseIfUnrefed(socket, error)) req.once("error", () => {});
+        if (require("internal/threads").excuseIfQuiet(socket, error)) req.once("error", () => {});
         emitErrorEvent(req, error);
       } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
@@ -629,7 +631,8 @@ function socketCloseListenerInner() {
   if (outputData) outputData.length = 0;
 
   if (parser) {
-    parser.finish();
+    // It completes a response that has no length.
+    if (!USES_THREADS || !require("internal/threads").wasCutOff(socket)) parser.finish();
     freeParser(parser, req, socket);
   }
 }
@@ -652,7 +655,8 @@ function socketErrorListenerInner(err) {
 
   const parser = socket.parser;
   if (parser) {
-    parser.finish();
+    if (!USES_THREADS || !(require("internal/threads").wasCutOff(socket) || require("internal/threads").wasCutOff(err)))
+      parser.finish();
     freeParser(parser, req, socket);
   }
 

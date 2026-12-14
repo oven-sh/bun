@@ -39,7 +39,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__willUseEventLoop();
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
     safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
-    safe fn Bun__JSThreads__isExcusedError(error: JSValue) -> bool;
+    safe fn Bun__JSThreads__isExcusedError(error: JSValue, failed_thread_id: u64) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -190,7 +190,7 @@ impl VirtualMachine {
 
     /// See `InternalThreads.h`.
     pub(crate) fn excuses_error(&self, error: JSValue) -> bool {
-        self.is_js_thread() && Bun__JSThreads__isExcusedError(error)
+        self.is_js_thread() && Bun__JSThreads__isExcusedError(error, 0)
     }
 
     /// Threads share the exit code.

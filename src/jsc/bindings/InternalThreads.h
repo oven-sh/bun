@@ -6,8 +6,8 @@
 namespace Bun {
 
 // Whether it comes from the closing of an unref'd socket, at the end of a Thread. The main thread would have exited instead,
-// so on a Thread it is never uncaught.
-extern "C" bool Bun__JSThreads__isExcusedError(JSC::EncodedJSValue errorOrException);
+// so on that Thread it is never uncaught. Zero stands for the current thread.
+extern "C" bool Bun__JSThreads__isExcusedError(JSC::EncodedJSValue errorOrException, uint64_t failedThreadID = 0);
 
 JSC_DECLARE_HOST_FUNCTION(jsIsOnSpawnedThread);
 JSC_DECLARE_HOST_FUNCTION(jsIsThreadEnding);

@@ -1,7 +1,9 @@
 use bun_collections::VecExt;
 use core::mem;
 
-use bun_collections::{ArrayHashMap, AutoBitSet, MultiArrayList, StringSet, index_sort};
+use bun_collections::{
+    ArrayHashMap, AutoBitSet, MapEntry, MultiArrayList, StringSet, index_sort, zig_hash_map,
+};
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_paths::{self as path, Path};
@@ -2316,8 +2318,8 @@ impl Package<u64> {
                         linked_members.look_at(relative);
                     }
 
-                    let workspace_entry = workspace_paths.get_or_put(name_hash)?;
-                    let found_matching_workspace = workspace_entry.found_existing;
+                    let workspace_entry = workspace_paths.entry(name_hash);
+                    let found_matching_workspace = matches!(workspace_entry, MapEntry::Occupied(_));
 
                     if let Some(ver) = workspace_version {
                         workspace_versions.put(name_hash, ver)?;
@@ -2340,11 +2342,11 @@ impl Package<u64> {
                                 _ => false,
                             } {
                                 package_dep.version = dependency_version;
-                                *workspace_entry.value_ptr = path;
+                                workspace_entry.insert(path);
                                 return Ok(None);
                             }
                         }
-                    } else if workspace_entry.found_existing {
+                    } else if found_matching_workspace {
                         for package_dep in package_dependencies.iter_mut() {
                             if package_dep.version.tag() == dependency::version::Tag::Workspace
                                 && semver::string::Builder::string_hash(
@@ -2358,7 +2360,7 @@ impl Package<u64> {
                         return Err(crate::Error::InstallFailed);
                     }
 
-                    *workspace_entry.value_ptr = path;
+                    workspace_entry.insert(path);
                 }
             }
             _ => {}
@@ -2381,8 +2383,8 @@ impl Package<u64> {
             && !group.behavior.is_peer()
             && !group.behavior.is_workspace()
         {
-            let entry = duplicate_checker_map.get_or_put(external_alias.hash)?;
-            if entry.found_existing {
+            let entry = duplicate_checker_map.entry(external_alias.hash);
+            if let zig_hash_map::MapEntry::Occupied(original) = &entry {
                 // duplicate dependencies are allowed in optionalDependencies
                 if group.behavior.is_optional() {
                     for package_dep in package_dependencies.iter_mut() {
@@ -2410,7 +2412,7 @@ impl Package<u64> {
                         text: text.into(),
                         location: bun_ast::Location::init_or_null(
                             Some(source),
-                            source.range_of_string(value_loc_of(source, *entry.value_ptr)),
+                            source.range_of_string(value_loc_of(source, *original.get())),
                         ),
                         ..Default::default()
                     });
@@ -2427,7 +2429,7 @@ impl Package<u64> {
                 }
             }
 
-            *entry.value_ptr = key_loc;
+            entry.insert(key_loc);
         }
 
         Ok(Some(this_dep))
@@ -2941,11 +2943,7 @@ impl Package<u64> {
                     .zip(workspace_names.keys().iter())
                 {
                     // workspace names from their package jsons. duplicates not allowed
-                    if seen_workspace_names
-                        .map
-                        .get_or_put(&entry.name)?
-                        .found_existing
-                    {
+                    if seen_workspace_names.map.insert(&entry.name, ()).is_some() {
                         // this path does alot of extra work to format the error message
                         // but this is ok because the install is going to fail anyways, so this
                         // has zero effect on the happy path.

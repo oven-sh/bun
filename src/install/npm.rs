@@ -2659,10 +2659,9 @@ impl PackageManifest {
             if !time_props.is_empty() {
                 time_index.ensure_total_capacity(time_props.len())?;
                 for (i, p) in time_props.iter().enumerate() {
-                    let gop = time_index.get_or_put(Wyhash11::hash(0, p.key.slice()))?;
-                    if !gop.found_existing {
-                        *gop.value_ptr = i as u32;
-                    }
+                    time_index
+                        .entry(Wyhash11::hash(0, p.key.slice()))
+                        .or_insert(i as u32);
                 }
             }
 
@@ -3110,23 +3109,19 @@ impl PackageManifest {
                             let name_map_hash = name_hasher.final_();
                             let version_map_hash = version_hasher.final_();
 
-                            let name_entry =
-                                all_extern_strings_dedupe_map.get_or_put(name_map_hash)?;
-                            if name_entry.found_existing {
-                                name_list = *name_entry.value_ptr;
-                            } else {
-                                *name_entry.value_ptr = name_list;
-                                dependency_names_cursor += count;
-                            }
+                            name_list = *all_extern_strings_dedupe_map
+                                .entry(name_map_hash)
+                                .or_insert_with(|| {
+                                    dependency_names_cursor += count;
+                                    name_list
+                                });
 
-                            let version_entry =
-                                version_extern_strings_dedupe_map.get_or_put(version_map_hash)?;
-                            if version_entry.found_existing {
-                                version_list = *version_entry.value_ptr;
-                            } else {
-                                *version_entry.value_ptr = version_list;
-                                dependency_values_cursor += count;
-                            }
+                            version_list = *version_extern_strings_dedupe_map
+                                .entry(version_map_hash)
+                                .or_insert_with(|| {
+                                    dependency_values_cursor += count;
+                                    version_list
+                                });
                         }
 
                         if is_peer && !optional_peer_dep_names.is_empty() {

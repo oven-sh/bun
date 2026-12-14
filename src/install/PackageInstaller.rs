@@ -2375,13 +2375,9 @@ impl<'a> PackageInstaller<'a> {
                         }
                         let dependencies = self.lockfile().buffers.dependencies.as_slice();
                         let name_hash = dependencies[dependency_id as usize].name_hash;
-                        let entry = (self.summary.packages_with_blocked_scripts)
-                            .get_or_put(name_hash as TruncatedPackageNameHash)
-                            .unwrap_or_oom();
-                        if !entry.found_existing {
-                            *entry.value_ptr = 0;
-                        }
-                        *entry.value_ptr += count;
+                        *(self.summary.packages_with_blocked_scripts)
+                            .entry(name_hash as TruncatedPackageNameHash)
+                            .or_default() += count;
                     }
                 }
 

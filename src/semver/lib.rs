@@ -202,6 +202,7 @@ pub mod semver_string {
 
     use bun_alloc::AllocError;
     use bun_collections::HashMap;
+    use bun_collections::zig_hash_map::MapEntry;
     use bun_core::strings;
 
     use super::external_string::ExternalString;
@@ -565,20 +566,17 @@ pub mod semver_string {
                 return Ok(String::init_inline(str));
             }
 
-            let entry = self.pool.get_or_put(hash)?;
-            if entry.found_existing {
-                // Equal hashes don't mean equal strings, so the second string isn't added to the
-                // pool.
-                if strings::eql(entry.value_ptr.slice(self.bytes), str) {
-                    return Ok(*entry.value_ptr);
+            match self.pool.entry(hash) {
+                MapEntry::Occupied(entry) => {
+                    // Equal hashes don't mean equal strings, so the second string isn't added to
+                    // the pool.
+                    if strings::eql(entry.get().slice(self.bytes), str) {
+                        return Ok(*entry.get());
+                    }
+                    String::init_append(self.bytes, str)
                 }
-                return String::init_append(self.bytes, str);
+                MapEntry::Vacant(entry) => Ok(*entry.insert(String::init_append(self.bytes, str)?)),
             }
-
-            // new entry
-            let new = String::init_append(self.bytes, str)?;
-            *entry.value_ptr = new;
-            Ok(new)
         }
 
         pub fn append_external(&mut self, str: &[u8]) -> Result<ExternalString, AllocError> {
@@ -693,7 +691,7 @@ pub mod semver_string {
     }
 
     // Bridge to `bun_collections::ArrayHashMap` adapted lookups so callers can
-    // pass `ArrayHashContext` directly to `get_index_adapted` / `get_or_put_adapted`
+    // pass `ArrayHashContext` directly to `get_index_adapted` / `entry_adapted`
     // / `put_assume_capacity_context` without a per-crate orphan-rule wrapper.
     impl<'a> bun_collections::array_hash_map::ArrayHashAdapter<String, String>
         for ArrayHashContext<'a>
@@ -779,17 +777,13 @@ pub mod semver_string {
     pub struct StringPool {
         map: HashMap<u64, String, bun_collections::IdentityContext<u64>>,
     }
-    pub struct StringPoolEntry<'a> {
-        pub found_existing: bool,
-        pub value_ptr: &'a mut String,
-    }
     impl StringPool {
-        pub fn get_or_put(&mut self, hash: u64) -> Result<StringPoolEntry<'_>, AllocError> {
-            let gpe = self.map.get_or_put(hash)?;
-            Ok(StringPoolEntry {
-                found_existing: gpe.found_existing,
-                value_ptr: gpe.value_ptr,
-            })
+        #[inline]
+        fn entry(
+            &mut self,
+            hash: u64,
+        ) -> MapEntry<'_, u64, String, bun_collections::IdentityContext<u64>> {
+            self.map.entry(hash)
         }
         #[inline]
         pub fn contains(&self, hash: u64) -> bool {
@@ -901,22 +895,25 @@ pub mod semver_string {
 
             let start = self.len;
             let allocated = &mut self.ptr.as_mut().unwrap()[0..self.cap];
-            let string_entry = self.string_pool.get_or_put(hash).expect("unreachable");
-            if string_entry.found_existing {
-                if !strings::eql(string_entry.value_ptr.slice(allocated), slice_) {
-                    return self.append_without_pool::<T>(slice_, hash);
+            let pooled = match self.string_pool.entry(hash) {
+                MapEntry::Occupied(entry) => {
+                    if !strings::eql(entry.get().slice(allocated), slice_) {
+                        return self.append_without_pool::<T>(slice_, hash);
+                    }
+                    *entry.get()
                 }
-            } else {
-                allocated[start..start + slice_.len()].copy_from_slice(slice_);
-                self.len += slice_.len();
+                MapEntry::Vacant(entry) => {
+                    allocated[start..start + slice_.len()].copy_from_slice(slice_);
+                    self.len += slice_.len();
 
-                let final_slice = &allocated[start..start + slice_.len()];
-                *string_entry.value_ptr = String::init(allocated, final_slice);
-            }
+                    let final_slice = &allocated[start..start + slice_.len()];
+                    *entry.insert(String::init(allocated, final_slice))
+                }
+            };
 
             debug_assert!(self.len <= self.cap);
 
-            T::from_pooled(*string_entry.value_ptr, hash)
+            T::from_pooled(pooled, hash)
         }
     }
 

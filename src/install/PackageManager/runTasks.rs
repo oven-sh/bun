@@ -2,6 +2,7 @@ use crate::lockfile::package::PackageColumns as _;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
+use bun_collections::zig_hash_map::MapEntry;
 use bun_core::strings;
 use bun_core::{Environment, Output};
 use bun_http::{self as http, AsyncHTTP};
@@ -10,6 +11,7 @@ use bun_ptr::{IntrusivePtr as _, Unique};
 use crate::bun_fs::FileSystem;
 use crate::extract_tarball;
 use crate::network_task::Callback as NetworkTaskCallback;
+use crate::network_task::DedupeMapEntry;
 use crate::network_task::Streaming;
 use crate::npm;
 use crate::npm::ManifestFormat;
@@ -890,7 +892,7 @@ pub(crate) fn run_tasks(
 
                     // Resolve phase: drain the
                     // `task_queue` entry too so a later install-phase
-                    // `enqueue_download` doesn't wedge on `found_existing`.
+                    // `enqueue_download` doesn't wedge on finding it.
                     let _ = manager.task_queue.remove(&task.id);
 
                     continue;
@@ -1649,17 +1651,22 @@ impl PackageManager {
         task_id: Task::Id,
         requirement: Requirement,
     ) -> bool {
-        let gpe = self
-            .network_dedupe_map
-            .get_or_put(task_id)
-            .expect("unreachable");
-
-        // if there's an existing network task that is optional, we want to make it non-optional if this one would be required
-        if !gpe.found_existing || requirement == Requirement::Required {
-            gpe.value_ptr.requirement = requirement;
+        match self.network_dedupe_map.entry(task_id) {
+            MapEntry::Occupied(entry) => {
+                // if there's an existing network task that is optional, we want to make it non-optional if this one would be required
+                if requirement == Requirement::Required {
+                    entry.into_mut().requirement = requirement;
+                }
+                true
+            }
+            MapEntry::Vacant(entry) => {
+                entry.insert(DedupeMapEntry {
+                    requirement,
+                    ..Default::default()
+                });
+                false
+            }
         }
-
-        gpe.found_existing
     }
 
     fn network_task_requirement(&self, task_id: Task::Id) -> Requirement {

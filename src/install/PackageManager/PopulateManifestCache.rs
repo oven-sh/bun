@@ -133,7 +133,6 @@ pub fn populate_manifest_cache(
                     continue;
                 }
 
-                // `getOrPut(pkg_id).found_existing` — value is `void`, so this is a set insert.
                 if seen_pkg_ids.insert(pkg_id, ()).is_some() {
                     continue;
                 }

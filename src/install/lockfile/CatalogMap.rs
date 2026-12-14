@@ -5,8 +5,8 @@ use crate::bun_json::{E, Expr, ExprData, value_loc_of_property};
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_ast::{Log, Source};
-use bun_collections::ArrayHashMap;
 use bun_collections::array_hash_map::ArrayHashAdapter;
+use bun_collections::{ArrayHashMap, MapEntry};
 use bun_install::dependency::DependencyExt as _;
 use bun_install::dependency::{
     NpmInfo, Tag as DependencyVersionTag, Value as DependencyVersionValue,
@@ -247,12 +247,9 @@ impl CatalogMap {
         buf: &[u8],
         catalog_name: String,
     ) -> Result<&'a mut Map, AllocError> {
-        let entry = groups.get_or_put_adapted(&catalog_name, &ctx(buf))?;
-        if !entry.found_existing {
-            *entry.key_ptr = catalog_name;
-            *entry.value_ptr = Map::default();
-        }
-        Ok(entry.value_ptr)
+        Ok(groups
+            .entry_adapted(&catalog_name, &ctx(buf), catalog_name)
+            .or_default())
     }
 
     pub(crate) fn parse_append(
@@ -350,20 +347,18 @@ impl CatalogMap {
             };
 
             let buf = builder.string_bytes.as_slice();
-            let entry = group.get_or_put_adapted(&dep_name, &ctx(buf))?;
-
-            if entry.found_existing {
+            let MapEntry::Vacant(entry) = group.entry_adapted(&dep_name, &ctx(buf), dep_name)
+            else {
                 log.add_error(Some(source), key_loc, b"Duplicate catalog");
                 return Ok(());
-            }
+            };
 
-            *entry.key_ptr = dep_name;
-            *entry.value_ptr = Dependency {
+            entry.insert(Dependency {
                 name: dep_name,
                 name_hash: dep_name_hash,
                 version,
                 ..Dependency::default()
-            };
+            });
             Ok(())
         })
     }
@@ -542,14 +537,12 @@ fn put_entries_from_pnpm_lockfile(
         };
 
         let buf = string_buf.bytes.as_slice();
-        let entry = catalog_map.get_or_put_adapted(&dep_name, &ctx(buf))?;
-
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = catalog_map.entry_adapted(&dep_name, &ctx(buf), dep_name)
+        else {
             return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
-        }
+        };
 
-        *entry.key_ptr = dep_name;
-        *entry.value_ptr = dep;
+        entry.insert(dep);
     }
     Ok(())
 }
@@ -589,9 +582,12 @@ fn put_declared_entries(
             }
         };
         let buf = string_buf.bytes.as_slice();
-        let entry = group.get_or_put_adapted(&dep_name, &ctx(buf))?;
-        *entry.key_ptr = dep_name;
-        *entry.value_ptr = dep;
+        group.put_assume_capacity_context(
+            dep_name,
+            dep,
+            |k| ArrayHashAdapter::hash(&ctx(buf), k),
+            |a, b, i| ArrayHashAdapter::eql(&ctx(buf), a, b, i),
+        );
         Ok(())
     })
 }

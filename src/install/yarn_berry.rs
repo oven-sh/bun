@@ -2,7 +2,7 @@
 
 use bun_alloc::AllocError;
 use bun_ast::{E, Expr, ExprData};
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 use bun_core::strings;
 use bun_paths::{Path, from_portable, portable, without_trailing_sep};
 use bun_semver as semver;
@@ -87,7 +87,7 @@ fn duplicate_key(
     let mut seen: StringArrayHashMap<()> = StringArrayHashMap::new();
     for (key, value) in props(expr) {
         if let Some(key) = scalar_text(source, key)
-            && seen.get_or_put(key)?.found_existing
+            && seen.insert(key, ()).is_some()
         {
             return Ok(Some(key));
         }
@@ -357,11 +357,7 @@ fn read_yarnrc_file(
             if !obj.is_object() {
                 return Ok(());
             }
-            let entry = out.catalogs.get_or_put(group)?;
-            if !entry.found_existing {
-                *entry.value_ptr = StringArrayHashMap::new();
-            }
-            let map = &mut *entry.value_ptr;
+            let map = out.catalogs.entry_ref(group).or_default();
             obj.try_for_each_property(|name, _, value| -> Result<(), AllocError> {
                 if let Some(range) = scalar_text(&data, &value) {
                     // Yarn allows `npm:^1.0.0` here. In a Bun catalog that would be an alias.
@@ -667,9 +663,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 arg_buf: buf,
                 existing_buf: buf,
             };
-            let entry = map.get_or_put_adapted(&dep_name.value, &ctx)?;
-            *entry.key_ptr = dep_name.value;
-            *entry.value_ptr = dep;
+            map.put_assume_capacity_context(
+                dep_name.value,
+                dep,
+                |k| ctx.hash(*k),
+                |a, b, i| ctx.eql(*a, *b, i),
+            );
         }
     }
 
@@ -733,15 +732,14 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             if desc.is_empty() {
                 continue;
             }
-            let e = descriptor_to_entry.get_or_put(desc)?;
-            if e.found_existing {
+            let MapEntry::Vacant(e) = descriptor_to_entry.entry_ref(desc) else {
                 bail!(
                     log,
                     "yarn.lock has more than one entry for \"{}\"",
                     shown(desc)
                 );
-            }
-            *e.value_ptr = idx;
+            };
+            e.insert(idx);
         }
         locator_to_entry.put(&locator_key(name, reference), idx)?;
     }
@@ -1898,19 +1896,21 @@ fn append_manifest_dependencies(
                     behavior.insert(Behavior::OPTIONAL);
                 }
             } else {
-                let e = seen.get_or_put(name)?;
-                if e.found_existing {
-                    // As in `Package::parse`: in the root, an optional dependency replaces the
-                    // first entry. In any other package it's a separate dependency.
-                    if is_root && behavior.is_optional() {
-                        replaces = Some(*e.value_ptr);
+                match seen.entry_ref(name) {
+                    MapEntry::Occupied(e) => {
+                        // As in `Package::parse`: in the root, an optional dependency replaces the
+                        // first entry. In any other package it's a separate dependency.
+                        if is_root && behavior.is_optional() {
+                            replaces = Some(*e.get());
+                        }
+                        if declared.get(name).is_some_and(|first| *first != spec) {
+                            several_ranges.put(name, ())?;
+                        }
                     }
-                    if declared.get(name).is_some_and(|first| *first != spec) {
-                        several_ranges.put(name, ())?;
+                    MapEntry::Vacant(e) => {
+                        e.insert(this.buffers.dependencies.len());
+                        declared.put(name, spec)?;
                     }
-                } else {
-                    *e.value_ptr = this.buffers.dependencies.len();
-                    declared.put(name, spec)?;
                 }
                 if behavior.is_dev() {
                     in_dev.put(name, ())?;

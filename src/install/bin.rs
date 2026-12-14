@@ -875,8 +875,7 @@ impl<'a> Linker<'a> {
         }
 
         if let Some(seen) = self.seen.as_deref_mut() {
-            // StringHashMap::get_or_put boxes the key on insert.
-            let _ = seen.get_or_put(abs_dest.as_bytes());
+            seen.fetch_put(abs_dest.as_bytes(), ());
         }
 
         bun_core::analytics::Features::binlinks_inc();
@@ -1763,10 +1762,7 @@ fn bin_owners(
     packages.shared_sort_by_key(|&(order, ..)| order);
     for (_, package_id, alias) in packages {
         for_each_bin_name(lockfile, package_id, *alias, &node_modules, |name| {
-            let entry = bun_core::handle_oom(owners.get_or_put(name));
-            if !entry.found_existing {
-                *entry.value_ptr = package_id;
-            }
+            owners.entry_ref(name).or_insert(package_id);
         });
     }
     owners

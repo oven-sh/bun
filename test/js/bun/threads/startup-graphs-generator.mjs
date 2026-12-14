@@ -70,9 +70,9 @@ function randomFrom(seed) {
   return { random, oneIn: n => !random(n), pick: list => list[random(list.length)] };
 }
 
-function reach(module) {
+function reach(module, stop) {
   const seen = new Set([module]);
-  for (const { dependencies } of seen) for (const next of dependencies) seen.add(next);
+  for (const each of seen) if (each !== stop) for (const next of each.dependencies) seen.add(next);
   return [...seen];
 }
 const reaches = (from, to) => reach(from).includes(to);
@@ -139,7 +139,14 @@ export function generate(seed) {
   let graph;
   while (!graph) graph = tryGraph(dice);
   const { name, route, modules, entry, inner, starter, target, then, joins, when } = graph;
-  const checksThread = !route.wait && !oneIn(3);
+  // CommonJS files run before an ES entry has begun. A Thread that starts under them and loads the entry can run it, without waiting for them.
+  const loadsEntry = route.loads && !entry.isCommonJs && reaches(target, entry);
+  const overtaken = loadsEntry
+    ? inner.filter(each => each.isCommonJs && reaches(each, starter)).flatMap(each => reach(each))
+    : [];
+  // If it enters a cycle with the entry at another module, the entry is not the last of that cycle to run.
+  if (overtaken.length) overtaken.push(...reach(target, entry));
+  const checksThread = !route.wait && !oneIn(3) && !overtaken.length;
   const sharesState = oneIn(2);
   // A CommonJS file that requires an ES module is loaded in another way than one that does not.
   const helpers = graph.hasCommonJs && oneIn(2) ? "helpers.cjs" : "helpers.mjs";
@@ -166,10 +173,7 @@ export function generate(seed) {
 
   let refusal;
   if (route === routes.defer && reaches(target, starter)) refusal = "Unable to synchronously evaluate deferred module";
-  if ((route === routes.require || route === routes.createRequire) && (isAsync(target) || reaches(target, entry)))
-    refusal = "require() async module";
-  // A thread cannot require() the entry before it has begun, whether itself or in a file that it imports.
-  if (route.loads && target.isCommonJs && !reaches(entry, target) && reaches(target, entry))
+  if ((route === routes.require || route === routes.createRequire) && isAsync(target))
     refusal = "require() async module";
   const files = {
     [helpers]: lines(
@@ -192,7 +196,9 @@ export function generate(seed) {
     const onMain = module === entry && checksThread && `if (Thread.current !== main) fail("entry off main");`;
     // A Thread does not wait for the module that started it.
     const earlier =
-      module === entry ? inner : module.dependencies.filter(to => !reaches(to, module) && !reaches(to, starter));
+      module === entry
+        ? inner.filter(to => !overtaken.includes(to))
+        : module.dependencies.filter(to => !reaches(to, module) && !reaches(to, starter));
     const load = to =>
       isCommonJs
         ? `require("./${to.file}");`

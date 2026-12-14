@@ -15,7 +15,7 @@ use crate::{
 use bun_ast::symbol::{self, Kind as SymbolKind};
 use bun_ast::{Dependency, ExportsKind, Ref};
 
-use crate::linker_context_mod::LinkerCtx;
+use crate::linker_context_mod::{LinkerCtx, star_import_holds_namespace};
 use crate::linker_graph::{
     SymbolUseColumns, add_part_to_file, is_external_dynamic_import, top_level_symbol_to_parts,
 };
@@ -70,6 +70,9 @@ pub(crate) fn scan_imports_and_exports(
 
     let input_files: &[Source] = this.parse_graph().input_files.items_source();
     let loaders: &[Loader] = this.parse_graph().input_files.items_loader();
+
+    // The lifted CommonJS modules that some `import *` holds as a value. One entry for each such import.
+    let mut held_lifted_modules: Vec<u32> = Vec::new();
 
     {
         let css_asts = &this.parse_graph().css_asts;
@@ -137,22 +140,30 @@ pub(crate) fn scan_imports_and_exports(
                 if other >= ast.exports_kind.len() {
                     continue;
                 }
-                // `Object.freeze`, `defineProperty` and `delete` on a held default import need the real `module.exports`.
-                if ast.flags[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-                    && !ni.alias_is_star
-                    && ni.alias.is_some_and(|alias| alias.slice() == b"default")
-                    && this
-                        .graph
-                        .symbols
-                        .get_const(*import_ref)
-                        .is_some_and(|symbol| {
-                            // `ns.default` can be the module's own `default` export, which only step 3 resolves.
-                            symbol.import_item_status != bun_ast::ImportItemStatus::Generated
-                                && (ni.is_exported || symbol.import_used_as_value())
-                        })
-                {
-                    ast.exports_kind[other] = ExportsKind::Cjs;
-                    meta.flags[other].wrap = WrapKind::Cjs;
+                if ast.flags[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM) {
+                    if ni.alias_is_star {
+                        if star_import_holds_namespace(
+                            &this.graph.symbols,
+                            *import_ref,
+                            ni.is_exported,
+                        ) {
+                            held_lifted_modules.push(other as u32);
+                        }
+                    // `Object.freeze`, `defineProperty` and `delete` on a held default import need the real `module.exports`.
+                    } else if ni.alias.is_some_and(|alias| alias.slice() == b"default")
+                        && this
+                            .graph
+                            .symbols
+                            .get_const(*import_ref)
+                            .is_some_and(|symbol| {
+                                // `ns.default` can be the module's own `default` export, which only step 3 resolves.
+                                symbol.import_item_status != bun_ast::ImportItemStatus::Generated
+                                    && (ni.is_exported || symbol.import_used_as_value())
+                            })
+                    {
+                        ast.exports_kind[other] = ExportsKind::Cjs;
+                        meta.flags[other].wrap = WrapKind::Cjs;
+                    }
                 }
                 if ast.exports_kind[other] != ExportsKind::Esm {
                     continue;
@@ -491,6 +502,20 @@ pub(crate) fn scan_imports_and_exports(
                     },
                     ..Default::default()
                 };
+            }
+
+            // A held `import *` of a lifted CommonJS module needs an object with `default`. A module that exports
+            // `default` itself already has that key. The wrapper of a CommonJS module gives `__toESM` the real object.
+            for &source_index in &held_lifted_modules {
+                let id = source_index as usize;
+                if output_format != Format::InternalBakeDev
+                    && this.graph.ast.items_exports_kind()[id] != ExportsKind::Cjs
+                    && this.graph.meta.items_flags()[id].wrap != WrapKind::Cjs
+                    && !this.graph.meta.items_resolved_exports()[id].contains(b"default")
+                    && this.graph.lifted_namespaces.get(source_index).is_none()
+                {
+                    this.create_lifted_namespace_part(source_index)?;
+                }
             }
         }
 

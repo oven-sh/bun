@@ -247,11 +247,50 @@ pub struct LinkerGraph<'a> {
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
+    pub(crate) lifted_namespaces: LiftedNamespaces,
 
     /// The files to copy to the output directory, which `AdditionalFile::OutputFile` refers to.
     pub(crate) additional_output_files: Vec<crate::options::OutputFile>,
     /// Source index of the HTML file that each of `Graph::html_imports` stands for.
     pub(crate) html_source_indices: Vec<u32>,
+}
+
+/// `var import_foo = __toESM(exports_foo, 1)` in a CommonJS module whose `exports.x = ...` became ES module exports:
+/// what an `import * as ns` that keeps `ns` as a value binds to. `exports_foo` is `module.exports` and has no `default`.
+#[derive(Clone, Copy)]
+pub(crate) struct LiftedNamespace {
+    pub(crate) ref_: Ref,
+    /// Prints right after the namespace export part, where `exports_foo` gets its properties.
+    pub(crate) part_index: u32,
+}
+
+/// By source index. Only the modules that some `import *` holds have an entry.
+#[derive(Default)]
+pub(crate) struct LiftedNamespaces(bun_collections::HashMap<u32, LiftedNamespace>);
+
+impl LiftedNamespaces {
+    #[inline]
+    pub(crate) fn get(&self, source_index: u32) -> Option<LiftedNamespace> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&source_index).copied()
+    }
+
+    pub(crate) fn is_namespace_ref(&self, source_index: u32, ref_: Ref) -> bool {
+        self.get(source_index)
+            .is_some_and(|namespace| namespace.ref_ == ref_)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, LiftedNamespace)> + '_ {
+        self.0
+            .iter()
+            .map(|(&source_index, &namespace)| (source_index, namespace))
+    }
+
+    pub(crate) fn insert(&mut self, source_index: u32, namespace: LiftedNamespace) {
+        self.0.insert(source_index, namespace);
+    }
 }
 
 impl Drop for LinkerGraph<'_> {
@@ -299,6 +338,7 @@ impl<'a> LinkerGraph<'a> {
             is_scb_bitset: BitSet::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
+            lifted_namespaces: LiftedNamespaces::default(),
             additional_output_files: Vec::new(),
             html_source_indices: Vec::new(),
         }

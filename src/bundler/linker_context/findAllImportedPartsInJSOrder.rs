@@ -666,6 +666,11 @@ impl LoadTimeReads {
         for i in 2..dependents_start.len() {
             dependents_start[i] += dependents_start[i - 1];
         }
+        // A `LiftedNamespace` prints with the namespace object of its file.
+        for (file, namespace) in c.graph.lifted_namespaces.iter() {
+            effects[(first_part_id[file as usize] + namespace.part_index) as usize] =
+                LoadEffect::Hoisted;
+        }
         let mut dependents: Vec<u32> = vec![0; dependents_start[parts_len + 1] as usize];
         for_each_live_part(&mut |_, id, part| {
             for dependency in part.dependencies.iter() {
@@ -1441,8 +1446,18 @@ impl ChunkLayout<'_, '_> {
         if can_be_split {
             let parts_live = &self.c.graph.parts_live[source_index as usize];
             let end = if leaves { parts.len() as u32 } else { run.end };
+            // Prints with the namespace export part.
+            let lifted_namespace_part_index = self
+                .c
+                .graph
+                .lifted_namespaces
+                .get(source_index)
+                .map_or(u32::MAX, |namespace| namespace.part_index);
             for part_index in run.begin..end {
                 let is_namespace_export = part_index == bun_ast::NAMESPACE_EXPORT_PART_INDEX;
+                if part_index == lifted_namespace_part_index {
+                    continue;
+                }
                 if parts_live.is_set(part_index as usize)
                     && (is_namespace_export
                         || self

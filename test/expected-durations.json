@@ -256,6 +256,10 @@
     "default": 4000,
     "asan": 16000
   },
+  "aot/files-that-import-many-files-start-them-by-their-requests.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/twelve-parameters-stored-in-a-try.test.ts": {
     "default": 1200,
     "asan": 4800

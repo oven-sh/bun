@@ -681,6 +681,19 @@ export function toSortedTypedArray(this: any, comparator: unknown): any {
   return sorted;
 }
 
+// The call with a second argument is the one that native code serves.
+$overriddenName = "sort";
+export function sortBigInts(this: any, comparator: unknown): any {
+  if ($typedArrayLength(this) < 20) return $call<any>(Int32Array.prototype.sort, this, comparator, true);
+  return $call<any>(sortTypedArray, this, comparator);
+}
+
+$overriddenName = "toSorted";
+export function toSortedBigInts(this: any, comparator: unknown): any {
+  if ($typedArrayLength(this) < 20) return $call<any>(Int32Array.prototype.toSorted, this, comparator, true);
+  return $call<any>(toSortedTypedArray, this, comparator);
+}
+
 // Stores the first number of a list where it already lies. True says that the storage is writable, of the same kind and as long as before.
 function isWritableBehindFirstStore<T>(array: T[], kind: number, count: number, first: number): boolean {
   const isStored: boolean = $tryPutIndex(array, 0, first);

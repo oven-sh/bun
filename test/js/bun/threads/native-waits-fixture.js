@@ -70,6 +70,7 @@ const library = () =>
     arrive_and_wait: { args: ["ptr", "ptr"] },
     wait_until: { args: ["ptr", "i32"] },
     call_back: { args: ["cstring", "i32", "function"], returns: "i32" },
+    call_back_from_large_frame: { args: ["function"], returns: "i32" },
     use_stack: { args: ["i32"], returns: "i32" },
   }).symbols;
 
@@ -442,6 +443,14 @@ const cases = {
   async "FFI: a call has megabytes of stack"() {
     const { use_stack } = library();
     assert.deepStrictEqual(await together(...Array(20).fill(() => use_stack(3000))), Array(20).fill(3000));
+  },
+
+  async "FFI: a recursion through callbacks ends in a RangeError"() {
+    const { call_back_from_large_frame } = library();
+    const recurse = () => call_back_from_large_frame(again.ptr) + 1;
+    const [again, once] = [callback(recurse), callback(() => 7)];
+    const overflow = () => (assert.throws(recurse, RangeError), call_back_from_large_frame(once.ptr));
+    assert.deepStrictEqual(await together(...Array(10).fill(overflow)), Array(10).fill(7));
   },
 };
 

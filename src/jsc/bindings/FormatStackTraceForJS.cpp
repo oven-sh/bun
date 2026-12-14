@@ -20,6 +20,7 @@
 #include "JavaScriptCore/JSObject.h"
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/StackFrame.h"
+#include "JavaScriptCore/ThreadRestriction.h"
 #include "JavaScriptCore/VM.h"
 
 #include "BunClientData.h"
@@ -915,6 +916,14 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        // Throws on another thread. The stack is not stored through the method table.
+        if (JSC::JSObject* object = callFrame->argument(0).getObject(); object && JSC::isRestrictedToThread(object)) {
+            object->isExtensible(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
 
     JSC::JSValue objectArg = callFrame->argument(0);
     // V8 rejects a Proxy too. JS would never see a `stack` written to the cell's own storage.

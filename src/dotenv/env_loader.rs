@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
 use bun_core::{self, Output};
-use bun_core::{CStringList, strings};
+use bun_core::{CStringList, strings, zstr};
 use bun_paths::{self, Path};
 use bun_sys;
 use bun_url::{HttpScheme, URL};
@@ -643,6 +643,22 @@ impl Loader {
             self.print_loaded(start);
         }
         Ok(())
+    }
+
+    /// Whether [`Loader::load`] could find one of its default files in the working directory.
+    pub fn has_default_file() -> bool {
+        [
+            zstr!(".env"),
+            zstr!(".env.local"),
+            zstr!(".env.development"),
+            zstr!(".env.development.local"),
+            zstr!(".env.production"),
+            zstr!(".env.production.local"),
+            zstr!(".env.test"),
+            zstr!(".env.test.local"),
+        ]
+        .into_iter()
+        .any(|name| bun_sys::exists_at(bun_sys::Fd::cwd(), name))
     }
 
     fn loaded_count(&self) -> usize {

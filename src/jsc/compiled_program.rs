@@ -1033,8 +1033,11 @@ pub extern "C" fn Bun__AOT__setResolvesForCodeFromDisk(
     global: &JSGlobalObject,
     value: bool,
 ) -> bool {
-    (global.bun_vm().transpiler)
-        .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
+    let transpiler = &global.bun_vm().transpiler;
+    if !value && transpiler.get_if_made().is_none() {
+        return false;
+    }
+    transpiler.with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
 }
 
 /// BunCompiledModules.cpp

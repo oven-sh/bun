@@ -365,6 +365,13 @@ impl WebWorker {
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
+        // A compiled program that found no `.env` file at start doesn't load one later.
+        transform_options.disable_default_env_files = parent
+            .transpiler
+            .get()
+            .options
+            .env
+            .disable_default_env_files;
         if let Some(exec_argv) = &plan.options.exec_argv {
             let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
@@ -766,9 +773,11 @@ impl WebWorker {
                 bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
 
             if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
+                let skips_env_files = b.options.env.disable_default_env_files;
                 bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
                     b, graph,
                 );
+                b.options.env.disable_default_env_files |= skips_env_files;
             }
         });
 

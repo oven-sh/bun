@@ -20,6 +20,7 @@ use core::ptr;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::debugger::Debugger;
+use bun_jsc::lazy_transpiler::LazyTranspiler;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
 use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
@@ -79,6 +80,8 @@ pub(crate) struct RuntimeState {
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
     pub(crate) dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+    /// Closes `dns_resolver`. Whoever makes the resolver sets it: an executable that makes none keeps nothing of DNS.
+    pub(crate) stop_dns: core::cell::Cell<Option<fn() -> SweepResult>>,
     /// `vm.body_value_pool` — pooled storage for `Body.Value`
     /// (`Request.body` payloads).
     /// Boxed because `HiveAllocator` is `Fallback<HiveRef<Body::Value, 256>, 256>`
@@ -264,7 +267,7 @@ fn ssl_ctx_cache_get_or_create(
 /// VM init does that names a `bun_runtime` type.
 fn init_runtime_state(
     handle: VmHandle,
-    transpiler: &mut Transpiler<'static>,
+    transpiler: &LazyTranspiler,
     opts: &InitOptions,
 ) -> (OpaqueRuntimeState, Option<&'static Debugger>) {
     // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
@@ -275,7 +278,7 @@ fn init_runtime_state(
             .is_some_and(|program| program.allows_code_from_disk)
     });
     if reads_tsconfig {
-        transpiler.configure_from_tsconfig();
+        transpiler.configure(|t| t.configure_from_tsconfig());
     }
 
     let debugger = match opts.thread {
@@ -288,6 +291,7 @@ fn init_runtime_state(
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
+        stop_dns: core::cell::Cell::new(None),
         body_value_pool: {
             // `Box::new(ManuallyDrop::new(HiveAllocator::init()))` still builds the
             // ~100 KB pool in a stack temporary before moving it into the box (see
@@ -329,7 +333,7 @@ fn init_runtime_state(
 /// `BUN_INSPECT*` env vars into the initial value of `vm.debugger` so
 /// `ensure_debugger` (below) actually starts the inspector.
 fn configure_debugger(
-    transpiler: &mut Transpiler<'static>,
+    transpiler: &LazyTranspiler,
     cli_flag: &bun_options_types::context::Debugger,
 ) -> Option<&'static Debugger> {
     use bun_core::env_var;
@@ -458,10 +462,12 @@ fn configure_debugger(
     bun_jsc::runtime_transpiler_cache::IS_DISABLED
         .store(true, core::sync::atomic::Ordering::Relaxed);
     if debugger.mode != Mode::Connect {
-        transpiler.options.minify_identifiers = false;
-        transpiler.options.minify_syntax = false;
-        transpiler.options.minify_whitespace = false;
-        transpiler.options.debugger = true;
+        transpiler.configure(|t| {
+            t.options.minify_identifiers = false;
+            t.options.minify_syntax = false;
+            t.options.minify_whitespace = false;
+            t.options.debugger = true;
+        });
     }
     Some(Box::leak(Box::new(debugger)))
 }
@@ -502,15 +508,22 @@ fn load_preloads(
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
+    // An executable whose trimming removed the resolver refuses preload scripts.
+    bun_removable_features::call_removable!(FileResolution, Abort, begin_preloads, vm, then)
+}
 
+#[inline(never)]
+fn begin_preloads(
+    vm: &VirtualMachine,
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&JSInternalPromise> {
+    let global = vm.global();
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
-        bun_removable_features::call_removable!(
-            Test,
-            Abort,
-            crate::test_runner::jest::Jest::define_vitest_globals,
-            global
-        )
+        // Only the code of `bun test` sets these options.
+        removable_body_behind_value!(Test, {
+            crate::test_runner::jest::Jest::define_vitest_globals(global)
+        })
         .inspect_err(|_| _ = vm.end_preloads())
         .map_err(|_| bun_jsc::CrateError::JSError)?;
     }
@@ -522,6 +535,7 @@ fn load_preloads(
 }
 
 /// Returns `load` if there is a preload left, or else the promise of what comes after them.
+#[inline(never)]
 fn continue_load<'a>(
     vm: &'a VirtualMachine,
     load: &'a JSInternalPromise,
@@ -599,8 +613,17 @@ pub(crate) fn on_resolve_preload(
     let index = get(1)?.as_number() as usize;
     let top_level_dir = get(2)?.as_array_buffer(vm.global()).unwrap();
     let then = AfterPreloads::ALL[get(3)?.as_number() as usize];
-    let next = continue_load(vm, load, index, top_level_dir.byte_slice(), then)
-        .or_else(|err| vm.reject_failed_load(err))?;
+    let next = bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        continue_load,
+        vm,
+        load,
+        index,
+        top_level_dir.byte_slice(),
+        then,
+    )
+    .or_else(|err| vm.reject_failed_load(err))?;
     if !ptr::eq(next, load) {
         load.pipe_from(vm.global(), next);
     }
@@ -1375,8 +1398,8 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
         return SweepResult::Idle;
     };
     let mut result = SweepResult::Idle;
-    if let Some(resolver) = state.dns_resolver.get() {
-        result = result.and(resolver.close_client_for_terminate());
+    if let Some(stop) = state.stop_dns.get() {
+        result = result.and(stop());
     }
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::close_for_terminate();
@@ -3361,6 +3384,7 @@ fn get_loader_and_virtual_source<'a>(
     })
 }
 
+#[inline(never)]
 fn package_json_of<'a>(
     jsc_vm: &'a VirtualMachine,
     path: &Fs::Path<'_>,
@@ -3418,7 +3442,14 @@ pub(crate) extern "C" fn Bun__isESModuleByExtensionOrPackageType(
 ) -> bool {
     let path = path.to_utf8();
     let path = Fs::Path::init(path.slice());
-    let package_json = package_json_of(global.bun_vm(), &path);
+    // Only the code of `bun test` comes here.
+    let package_json = bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        package_json_of,
+        global.bun_vm(),
+        &path,
+    );
     module_type_of(&path, package_json) == ModuleType::Esm
 }
 
@@ -4054,11 +4085,10 @@ pub(crate) extern "C" fn Bun__compiledProgramDataFileIsPrintedAsJavaScript(
     path: &bun_core::String,
 ) -> bool {
     let path = path.to_utf8();
-    let loaders = &global.bun_vm().transpiler.get().options.loaders;
-    matches!(
-        loader_for_path(&Fs::Path::init(path.slice()), loaders),
-        Some(Loader::Text | Loader::Md)
-    )
+    let path = Fs::Path::init(path.slice());
+    let loader =
+        (global.bun_vm().transpiler).with_loaders(|loaders| loader_for_path(&path, loaders));
+    matches!(loader, Some(Loader::Text | Loader::Md))
 }
 
 /// Transpiles plugin-provided source, writing the result into `ret`.

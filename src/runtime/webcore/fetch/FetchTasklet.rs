@@ -2008,7 +2008,7 @@ impl FetchTasklet {
 
         fetch_tasklet.tracker.did_schedule(cx.global());
 
-        let env = cx.vm().transpiler.get().env_mut();
+        let env = cx.vm().transpiler.env_mut();
         // Capture the proxy env so the HTTP thread can re-resolve per redirect
         // hop (`HTTPClient::reevaluate_proxy_for_redirect`). `ProxySettings`
         // owns copies of the env values, so a later `process.env.HTTP_PROXY =

@@ -2,61 +2,10 @@ import { describe, expect, test } from "bun:test";
 import fs from "fs";
 import { bunEnv, bunExe, isDebug } from "harness";
 import path from "path";
+import { parseJSCFlags } from "./jsc-flags";
 
 const fixturesDir = path.join(import.meta.dir, "fixtures");
 const wasmFixturesDir = path.join(fixturesDir, "wasm");
-
-/**
- * Parse JSC option flags from //@ directives at the top of a test file.
- * Converts --flag=value to BUN_JSC_flag=value environment variables.
- *
- * Supported directives:
- *   //@ runDefault("--flag=value", ...)
- *   //@ runFTLNoCJIT("--flag=value", ...)
- *   //@ runDefaultWasm("--flag=value", ...)
- */
-function parseJSCFlags(filePath: string): Record<string, string> {
-  const content = fs.readFileSync(filePath, "utf-8");
-  const env: Record<string, string> = {};
-
-  // Behind `// @bun` a file is not transpiled, and Bun reads its bytes as Latin-1: a literal with a character above
-  // U+007F would be another string there. Such a fixture has no pragma, or writes the character as an escape.
-  if (content.startsWith("// @bun") && /[^\x00-\x7f]/.test(content)) {
-    throw new Error(
-      `${path.basename(filePath)} is behind "// @bun" and has a character above U+007F, which Bun would read as Latin-1`,
-    );
-  }
-
-  for (const line of content.split("\n")) {
-    if (line === "// @bun" || line.trim() === "") continue;
-    if (!line.startsWith("//@")) break;
-
-    const match = line.match(/^\/\/@ (runDefault|runFTLNoCJIT|runDefaultWasm|requireOptions)\((.*)\)/);
-    const noJIT = /^\/\/@ runNoJIT\b/.test(line);
-    if (!match && !noJIT) continue;
-
-    if (noJIT) {
-      env["BUN_JSC_useJIT"] = "false";
-      continue;
-    }
-    const [, mode, argsStr] = match!;
-
-    // runFTLNoCJIT implies these flags (from WebKit's run-jsc-stress-tests)
-    if (mode === "runFTLNoCJIT") {
-      env["BUN_JSC_useFTLJIT"] = "true";
-      env["BUN_JSC_useConcurrentJIT"] = "false";
-    }
-
-    // Parse explicit flags: "--key=value"
-    const flagPattern = /"--(\w+)=([^"]+)"/g;
-    let flagMatch;
-    while ((flagMatch = flagPattern.exec(argsStr)) !== null) {
-      env[`BUN_JSC_${flagMatch[1]}`] = flagMatch[2];
-    }
-  }
-
-  return env;
-}
 
 // Tests from JavaScriptCore's own suite (vendor/WebKit/JSTests/stress). The fork's CI runs that suite on Linux with
 // glibc only. Here each file runs once on every lane of Bun: macOS, Windows, musl, and the builds with ASAN.
@@ -286,6 +235,12 @@ const fixtureEnv = {
 const fixtureTimeout = isDebug ? 180_000 : undefined;
 
 describe.concurrent("JSC JIT Stress Tests", () => {
+  // scripts/import-jsc-stress-tests.ts takes a file of the directory for a fixture. In no list, it would never run.
+  test("every file of fixtures/ is in jsFixtures", () => {
+    const onDisk = fs.readdirSync(fixturesDir).filter(name => name.endsWith(".js"));
+    expect(onDisk.sort()).toEqual(jsFixtures.toSorted());
+  });
+
   describe("JS (Baseline/DFG/FTL)", () => {
     for (const fixture of jsFixtures) {
       test(

@@ -1722,6 +1722,30 @@ nativeTests.test_external_buffer_untransferable = () => {
   console.log("stats:", JSON.stringify(nativeTests.external_for_transfer_stats()));
 };
 
+// A key that is not a string becomes one that nothing but the call refers to.
+nativeTests.test_property_key_outlives_user_code = (_gc, operation) => {
+  const print = (_, key) => (console.log(String(key)), true);
+  let lookups = 0;
+  const collect = () => {
+    // JSC holds on to the last string that it made a key of.
+    Reflect.has({}, Buffer.from(`other-${lookups++}`).toString());
+    collectGarbage();
+  };
+  const target = new Proxy(new Proxy({}, { has: print, deleteProperty: print }), {
+    get has() {
+      collect();
+    },
+    get deleteProperty() {
+      collect();
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    nativeTests[operation](target, 10n ** 20n + BigInt(i));
+    nativeTests[operation](target, { toString: () => Buffer.from(`string-${i}`).toString() });
+    nativeTests[operation](target, { toString: () => Symbol(i) });
+  }
+};
+
 // A worker creates the buffers and exits: the parent can only ever have copies,
 // and the worker's env teardown finalizes both on the thread that created them.
 nativeTests.test_external_buffer_worker_exit = async () => {

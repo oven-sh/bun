@@ -5039,7 +5039,7 @@ test.concurrent("react-compiler folds numbers as JavaScript computes them", asyn
       }
       export function Power({ n }) {
         const inf = 1 / 0;
-        return <div v={[1 ** inf, (-1) ** inf, 1 ** -inf, 1 ** (0 / 0), (0 / 0) ** 0, 2 ** 10]} n={n} />;
+        return <div v={[1 ** inf, (-1) ** inf, 1 ** -inf, 1 ** (0 / 0), (0 / 0) ** 0, 2 ** 10, 1.05 ** 4]} n={n} />;
       }
       export function Text({ n }) {
         const inf = 1 / 0;
@@ -5094,7 +5094,7 @@ test.concurrent("react-compiler folds numbers as JavaScript computes them", asyn
   expect(out.match(/ _c\(/g)).toHaveLength(4);
   expect(await run("main.js")).toEqual({
     stdout:
-      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024\nfalse false true true true\n-Infinity 3 Infinity 3\n",
+      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024 1.21550625\nfalse false true true true\n-Infinity 3 Infinity 3\n",
     stderr: "",
     exitCode: 0,
   });

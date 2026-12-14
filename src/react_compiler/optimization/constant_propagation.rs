@@ -161,7 +161,7 @@ fn apply_constant_propagation(
             .phis
             .iter()
             .filter_map(|phi| {
-                let value = evaluate_phi(phi, constants)?;
+                let value = evaluate_phi(phi, constants, env)?;
                 Some((phi.place.identifier, value))
             })
             .collect();
@@ -245,7 +245,7 @@ fn apply_constant_propagation(
 // Phi evaluation
 // =============================================================================
 
-fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
+fn evaluate_phi(phi: &Phi, constants: &Constants, env: &Environment) -> Option<Constant> {
     let mut value: Option<Constant> = None;
     for (_pred, operand) in &phi.operands {
         let operand_value = constants.get(operand.identifier)?;
@@ -258,8 +258,13 @@ fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
             }
             Some(current) => match (current, operand_value) {
                 (Constant::Primitive { value: a, .. }, Constant::Primitive { value: b, .. }) => {
-                    // Not `===`, for which -0 and 0 are one value
-                    if a != b {
+                    // To `===`, -0 and 0 are one value.
+                    let is_same = if env.config.numbers_are_those_of_the_engine {
+                        a == b
+                    } else {
+                        js_strict_equal(a, b)
+                    };
+                    if !is_same {
                         return None;
                     }
                 }
@@ -505,7 +510,12 @@ fn evaluate_instruction(
                 Some(Constant::Primitive { value: rhs, .. }),
             ) = (lhs_value, rhs_value)
             {
-                let result = evaluate_binary_op(*operator, lhs, rhs);
+                let pow = if env.config.numbers_are_those_of_the_engine {
+                    bun_ast::math::pow
+                } else {
+                    bun_ast::math::libm_pow
+                };
+                let result = evaluate_binary_op(*operator, lhs, rhs, pow);
                 if let Some(ref prim) = result {
                     let loc = *loc;
                     instr.value = InstructionValue::Primitive {
@@ -873,6 +883,7 @@ fn evaluate_binary_op(
     operator: BinaryOperator,
     lhs: &PrimitiveValue,
     rhs: &PrimitiveValue,
+    pow: fn(f64, f64) -> f64,
 ) -> Option<PrimitiveValue> {
     match operator {
         BinaryOperator::Add => match (lhs, rhs) {
@@ -929,7 +940,7 @@ fn evaluate_binary_op(
         },
         BinaryOperator::Exponent => match (lhs, rhs) {
             (PrimitiveValue::Number(l), PrimitiveValue::Number(r)) => Some(PrimitiveValue::Number(
-                FloatValue::new(bun_ast::math::pow(l.value(), r.value())),
+                FloatValue::new(pow(l.value(), r.value())),
             )),
             _ => None,
         },

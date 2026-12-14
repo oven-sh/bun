@@ -71,12 +71,9 @@ pub(crate) fn view(
             // Try our best to get the package.json name they meant
             'from_package_json: {
                 // `root_dir` is in the resolver's directory cache, so lookups must hold
-                // `entries_mutex`.
+                // the `entries` lock.
                 let has_package_json = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
+                    let _entries_lock = bun_resolver::fs::FileSystem::get().fs.entries.lock();
                     manager.root_dir.has_comptime_query(b"package.json")
                 };
                 if !has_package_json {

@@ -402,7 +402,8 @@ impl FileResponseStream {
         loop {
             let (errno, sent, remain) = self.sendfile.with_mut(|sf| {
                 let adjusted = sf.remain.min(i32::MAX as u64);
-                let mut off: i64 = i64::try_from(sf.offset).expect("int cast");
+                let start: i64 = i64::try_from(sf.offset).expect("int cast");
+                let mut off = start;
                 let rc = sys::linux::sendfile(
                     sf.socket_fd.native(),
                     self.fd.get().native(),
@@ -410,9 +411,7 @@ impl FileResponseStream {
                     adjusted as usize,
                 );
                 let errno = sys::get_errno(rc);
-                let sent: u64 =
-                    u64::try_from((off - i64::try_from(sf.offset).expect("int cast")).max(0))
-                        .unwrap();
+                let sent: u64 = (off - start).max(0).unsigned_abs();
                 sf.offset = u64::try_from(off).expect("int cast");
                 sf.remain = sf.remain.saturating_sub(sent);
                 (errno, sent, sf.remain)

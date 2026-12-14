@@ -167,14 +167,8 @@ impl Integrity {
 
     /// Compute a sha512 integrity hash from raw bytes (e.g. a downloaded tarball).
     pub(crate) fn for_bytes(bytes: &[u8]) -> Integrity {
-        const LEN: usize = SHA512_DIGEST_LEN;
         let mut value: [u8; DIGEST_BUF_LEN] = EMPTY_DIGEST_BUF;
-        Crypto::SHA512::hash(
-            bytes,
-            (&mut value[0..LEN])
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        Crypto::SHA512::hash(bytes, &mut value);
         Integrity {
             tag: Tag::SHA512,
             value,
@@ -192,40 +186,30 @@ impl Integrity {
     }
 
     pub(crate) fn verify_by_tag(tag: Tag, bytes: &[u8], sum: &[u8]) -> bool {
-        let mut digest: [u8; DIGEST_BUF_LEN] = [0u8; DIGEST_BUF_LEN];
-
         match tag {
             Tag::SHA1 => {
                 const LEN: usize = SHA1_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                Crypto::SHA1::hash(bytes, ptr);
-                strings::eql_long(ptr, &sum[0..LEN])
+                let mut digest = [0u8; LEN];
+                Crypto::SHA1::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             Tag::SHA512 => {
                 const LEN: usize = SHA512_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                Crypto::SHA512::hash(bytes, ptr);
-                strings::eql_long(ptr, &sum[0..LEN])
+                let mut digest = [0u8; LEN];
+                Crypto::SHA512::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             Tag::SHA256 => {
                 const LEN: usize = SHA256_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                Crypto::SHA256::hash(bytes, ptr);
-                strings::eql_long(ptr, &sum[0..LEN])
+                let mut digest = [0u8; LEN];
+                Crypto::SHA256::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             Tag::SHA384 => {
                 const LEN: usize = SHA384_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                Crypto::SHA384::hash(bytes, ptr);
-                strings::eql_long(ptr, &sum[0..LEN])
+                let mut digest = [0u8; LEN];
+                Crypto::SHA384::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             _ => false,
         }
@@ -414,11 +398,7 @@ impl Streaming {
                 }
             }
             Hasher::Sha512(h) => {
-                h.r#final(
-                    (&mut out[0..SHA512_DIGEST_LEN])
-                        .try_into()
-                        .expect("infallible: size matches"),
-                );
+                h.r#final(&mut out);
                 Integrity {
                     tag: Tag::SHA512,
                     value: out,

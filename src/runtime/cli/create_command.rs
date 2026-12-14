@@ -7,7 +7,7 @@ use bun_archive::{Archiver, archiver};
 use bun_clap as clap;
 use bun_core::Progress::{NodeId, Progress};
 use bun_core::{Global, Output, pretty_error, pretty_errorln};
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_dotenv as DotEnv;
 use bun_http as HTTP;
 use bun_js_printer as JSPrinter;
@@ -302,7 +302,7 @@ impl CreateCommand {
 
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();
-        // Process-lifetime: every mini event loop (the tasks', a Windows spawn's) keeps a pointer to it.
+        // Leaked: `set_instance` stores the pointer for the lifetime of the process.
         let env_loader: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
         DotEnv::set_instance(std::ptr::from_mut::<DotEnv::Loader>(env_loader));
 
@@ -643,8 +643,7 @@ impl CreateCommand {
                             }
                         };
 
-                        package_json_contents =
-                            MutableString::init(usize::try_from(size).expect("int cast"))?;
+                        package_json_contents = MutableString::init(usize::lossless_from(size))?;
                         // Set len to capacity so the buffer is readable.
                         let cap = package_json_contents.list.capacity();
                         package_json_contents.list.resize(cap, 0);
@@ -1325,41 +1324,20 @@ fn exit_copy_failed(err: bun_sys::Error, path: &[u8], progress: &Progress) -> ! 
     Global::crash();
 }
 
-struct Analyzer<'a> {
-    overwrite: bool,
-    entry_point: &'a [u8],
-    progress: &'a Progress,
-}
-
-impl bun_bundler::bundle_v2::OnDependenciesAnalyze for Analyzer<'_> {
-    fn on_analyze(
-        &mut self,
-        result: &mut bun_bundler::bundle_v2::DependenciesScannerResult<'_, '_>,
-    ) -> Result<(), bun_bundler::Error> {
-        self.progress.end();
-
-        SourceFileProjectGenerator::generate(self.overwrite, self.entry_point, result)
-            .map_err(Into::into)
-    }
-}
-
 fn run_on_entry_point(
     ctx: Command::Context<'_>,
     overwrite: bool,
     entry_point: &[u8],
     progress: &Progress,
 ) -> crate::Result<()> {
-    let mut analyzer = Analyzer {
-        overwrite,
-        entry_point,
-        progress,
-    };
-
-    let mut fetcher = bun_bundler::bundle_v2::DependenciesScanner {
-        analyzer: &mut analyzer,
+    let fetcher = crate::cli::build_command::DependenciesScanner {
+        analyze: &mut |_, result| {
+            progress.end();
+            SourceFileProjectGenerator::generate(overwrite, entry_point, result).map_err(Into::into)
+        },
         entry_points: vec![Box::<[u8]>::from(entry_point)].into_boxed_slice(),
     };
-    crate::cli::build_command::BuildCommand::exec(ctx, Some(&mut fetcher))
+    crate::cli::build_command::BuildCommand::exec(ctx, Some(fetcher))
 }
 
 pub(crate) struct Example {

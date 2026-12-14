@@ -395,9 +395,8 @@ describe.if(isPosix)("BunFrontendDevServer inspector protocol", () => {
     // Create the invalid file
     fs.writeFileSync(join(tempdir, "utils.ts"), invalidContent);
 
-    await Bun.sleep(100);
+    await bundleFailedPromise;
 
-    // Force a rebuild
     const response = await fetch(serverUrl.href);
     expect(response.status).toBe(500);
     await response.blob();

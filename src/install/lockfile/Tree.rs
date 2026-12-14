@@ -6,6 +6,7 @@ use core::mem::MaybeUninit;
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMap, DynamicBitSet, MultiArrayList, index_sort};
 use bun_core::ZStr;
+use bun_core::bytes_at;
 use bun_core::fmt::PathSep;
 use bun_core::{Output, UnwrapOrOom as _};
 use bun_paths::{MAX_PATH_BYTES, Path, to_portable_in_place};
@@ -101,15 +102,31 @@ impl Tree {
         hoisted_dependencies: &[DependencyID],
         deps: &[Dependency],
     ) -> bool {
+        self.unlinked_member_folder(trees, hoisted_dependencies, deps)
+            .is_some()
+    }
+
+    fn unlinked_member_folder<'d>(
+        &self,
+        trees: &[Tree],
+        hoisted_dependencies: &[DependencyID],
+        deps: &'d [Dependency],
+    ) -> Option<&'d bun_semver::String> {
         if self.parent == INVALID_ID {
-            return false;
+            return None;
         }
-        (deps.get(self.dependency_id as usize)).is_some_and(|dep| {
-            dep.behavior.is_workspace()
-                && dep.version.tag() == crate::dependency::VersionTag::Workspace
-        }) && !(trees[self.parent as usize].dependencies)
-            .get(hoisted_dependencies)
-            .contains(&self.dependency_id)
+        let dep = deps.get(self.dependency_id as usize)?;
+        match &dep.version.value {
+            crate::dependency::Value::Workspace(folder)
+                if dep.behavior.is_workspace()
+                    && !(trees[self.parent as usize].dependencies)
+                        .get(hoisted_dependencies)
+                        .contains(&self.dependency_id) =>
+            {
+                Some(folder)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn to_external(self) -> External {
@@ -129,14 +146,12 @@ impl Tree {
 
     pub(crate) fn to_tree(out: External) -> Tree {
         Tree {
-            id: u32::from_ne_bytes(out[0..4].try_into().expect("infallible: size matches")),
-            dependency_id: u32::from_ne_bytes(
-                out[4..8].try_into().expect("infallible: size matches"),
-            ),
-            parent: u32::from_ne_bytes(out[8..12].try_into().expect("infallible: size matches")),
+            id: u32::from_ne_bytes(bytes_at(&out, 0)),
+            dependency_id: u32::from_ne_bytes(bytes_at(&out, 4)),
+            parent: u32::from_ne_bytes(bytes_at(&out, 8)),
             dependencies: DependencyIDSlice::new(
-                u32::from_ne_bytes(out[12..16].try_into().expect("infallible: size matches")),
-                u32::from_ne_bytes(out[16..20].try_into().expect("infallible: size matches")),
+                u32::from_ne_bytes(bytes_at(&out, 12)),
+                u32::from_ne_bytes(bytes_at(&out, 16)),
             ),
         }
     }
@@ -352,14 +367,12 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
             let mut is_workspace_path = false;
             // The tree of an unlinked workspace package is a child of the root tree, so this is the
             // first component. The path starts at the package's own folder, or `./` in bun.lock.
-            if trees[id as usize].is_unlinked_member(trees, hoisted_dependencies, dependencies) {
+            if let Some(folder) =
+                trees[id as usize].unlinked_member_folder(trees, hoisted_dependencies, dependencies)
+            {
                 if PATH_STYLE == IteratorPathStyle::PkgPath {
                     path.set(b"./");
                 } else {
-                    let member = &dependencies[trees[id as usize].dependency_id as usize];
-                    let crate::dependency::Value::Workspace(folder) = &member.version.value else {
-                        unreachable!("checked by `is_unlinked_member`");
-                    };
                     name = folder.slice(buf);
                     // A workspace can be outside the project, e.g. `../shared`.
                     is_workspace_path = true;
@@ -1835,12 +1848,10 @@ impl Tree {
                 let resolution: &Resolution =
                     &builder.lockfile().packages.items_resolution()[res_id as usize];
                 range.try_npm().is_some_and(|range| {
-                    resolution.tag == crate::resolution::Tag::Npm
-                        && (range.version).satisfies(
-                            resolution.npm().version,
-                            builder.buf(),
-                            builder.buf(),
-                        )
+                    let crate::resolution::Kind::Npm(npm) = resolution.kind() else {
+                        return false;
+                    };
+                    (range.version).satisfies(npm.version, builder.buf(), builder.buf())
                 })
             };
             // Every platform installs such a dependency, unless an option like `--omit` skips it.

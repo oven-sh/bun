@@ -416,7 +416,7 @@ impl Start {
                 true => jsc::expect_few_lint_vms(),
                 false => jsc::expect_vm_per_thread(self.is_short.load(Ordering::Relaxed)),
             }
-            // The first VM also creates process-wide singletons like `FileSystem::instance()`, which isn't safe from
+            // The first VM also initializes process-wide singletons like `FileSystem`, which isn't safe from
             // several threads at once. So the others wait here until it's up.
             first = Some(start_vm(log, self.cli_args.get()).and_then(|()| {
                 let vm = VirtualMachine::get();

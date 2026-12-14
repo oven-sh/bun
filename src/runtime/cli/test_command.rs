@@ -2333,7 +2333,7 @@ impl TestCommand {
             bun_core::err_generic!(
                 "--aot does not support code coverage (--coverage, --coverage-reporter, --coverage-include, \"coverage\" in bunfig.toml)"
             );
-            bun_core::note!("Measure coverage in a run without --aot");
+            bun_core::note!("Pass --no-coverage, and measure coverage in a run without --aot");
             Global::exit(1);
         }
 

@@ -327,7 +327,7 @@ describe("bun test --aot", () => {
     },
   );
   const refusal = `error: --aot does not support code coverage (--coverage, --coverage-reporter, --coverage-include, "coverage" in bunfig.toml)
-note: Measure coverage in a run without --aot
+note: Pass --no-coverage, and measure coverage in a run without --aot
 `;
   const covered = { ...locked, "bunfig.toml": "[test]\ncoverage = true\n" };
   test.concurrent.each<[string, Record<string, string>, Record<string, string>]>([
@@ -366,6 +366,12 @@ note: Measure coverage in a run without --aot
     const { stdout, stderr, exitCode } = await bun(String(dir), "test", "--parallel=2", flag);
     expect(passed(stdout + stderr)).toEqual(["a", "b"]);
     expect(stderr.includes("All files")).toBe(flag === "--coverage");
+    expect(exitCode).toBe(0);
+  });
+  test.concurrent.each(["--coverage", "--parallel=2"])("%s --no-coverage is not refused", async flag => {
+    using dir = tempDir("aot-flag-runs-from-source", covered);
+    const { stdout, stderr, exitCode } = await bun(String(dir), "test", "--aot", flag, "--no-coverage");
+    expect(passed(stdout + stderr)).toEqual(["a", "b"]);
     expect(exitCode).toBe(0);
   });
   test("settings for coverage that do not turn it on are not refused", async () => {

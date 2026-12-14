@@ -109,6 +109,10 @@ bun test <patterns>
   Generate a coverage profile
 </ParamField>
 
+<ParamField path="--no-coverage" type="boolean">
+  Turn coverage off. Only a later <code>--coverage</code> turns it on again
+</ParamField>
+
 <ParamField path="--coverage-reporter" type="string" default="text">
   Report coverage in <code>text</code>, <code>lcov</code>, <code>json</code> and/or <code>json-summary</code>. Defaults
   to <code>text</code>. Implies <code>--coverage</code>

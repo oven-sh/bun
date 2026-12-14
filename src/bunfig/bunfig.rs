@@ -301,6 +301,8 @@ impl Parser<'_, '_> {
         if let Some(threshold) = expr.as_number() {
             thresholds.functions = Some(threshold);
             thresholds.lines = Some(threshold);
+            thresholds.statements = Some(threshold);
+            thresholds.branches = Some(threshold);
             return Ok(());
         }
         self.expect(expr, ExprTag::EObject)?;

@@ -88,6 +88,13 @@
           "multiple": false
         },
         {
+          "name": "no-coverage",
+          "description": "Turn coverage off. Only a later --coverage turns it on again.",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "coverage-reporter",
           "description": "Report coverage in 'text', 'lcov', 'json' and/or 'json-summary'. Defaults to 'text'. Implies --coverage.",
           "hasValue": true,

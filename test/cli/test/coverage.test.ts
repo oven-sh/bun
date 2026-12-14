@@ -2489,11 +2489,16 @@ describe.concurrent("coverageThreshold", () => {
     `warn: No file in the coverage report matches "${pattern}", so its thresholds are not checked`;
   const range = "note: A threshold is a number from 0 to 1, such as 0.9 for 90%";
   const keys = `note: The keys are "lines", "functions", "statements", "branches" and "perFile". A glob pattern takes a table of them.`;
+  const totals = { functions: "75.00", lines: "80.00", statements: "88.88", branches: "50.00" };
+  const allBelow = (threshold: number) => Object.entries(totals).map(([what, is]) => below(what, is, threshold));
 
   test.each<[string, string[]]>([
-    ["0.75", []],
-    ["0.76", [below("functions", "75.00", 76)]],
-    ["0.9", [below("functions", "75.00", 90), below("lines", "80.00", 90)]],
+    ["0.5", []],
+    ["0.51", [below("branches", "50.00", 51)]],
+    ["0.76", [below("functions", "75.00", 76), below("branches", "50.00", 76)]],
+    ["0.9", allBelow(90)],
+    ["-1", []],
+    ["-0.5", Object.keys(totals).map(what => above(what, 1, 0.5))],
     ["{ lines = 0.8 }", []],
     ["{ lines = 0.8001 }", [below("lines", "80.00", 80.01)]],
     ["{ functions = 0.75 }", []],
@@ -2507,7 +2512,7 @@ describe.concurrent("coverageThreshold", () => {
       "{ functions = 0.75, branches = 1, perFile = true }",
       [below(`branches in "large.ts"`, "50.00", 100), below(`functions in "small.ts"`, "0.00", 75)],
     ],
-    ["80", [below("functions", "75.00", 8000), below("lines", "80.00", 8000), range]],
+    ["80", [...allBelow(8000), range]],
     ["{ lines = nan }", [below("lines", "80.00", NaN), range]],
     ["{ lines = 0 }", []],
     ["{ lines = -1 }", []],
@@ -2871,7 +2876,9 @@ describe.concurrent("coverageInclude", () => {
     });
     const { stdout, stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
     expect(stdout).not.toContain("ran");
-    expect(messagesOf(stderr)).toEqual(["error: Coverage of lines is 0.00%, which is below the threshold of 10%"]);
+    expect(messagesOf(stderr)).toEqual(
+      ["lines", "statements"].map(it => `error: Coverage of ${it} is 0.00%, which is below the threshold of 10%`),
+    );
     expect(exitCode).toBe(1);
   });
 
@@ -3594,6 +3601,43 @@ test.concurrent.each([[[]], [["--parallel=2"]]])("the flags override bunfig.toml
   const fromFlags = await bun(String(dir), ["test", ...flags, ...parallel]);
   expect(readdirSync(path.join(String(dir), "from-flag"))).toEqual(["coverage-summary.json"]);
   expect(fromFlags.exitCode).toBe(0);
+});
+
+describe.concurrent.each([[[]], [["--parallel=2"]]])("--no-coverage %j", parallel => {
+  test.each<[string, boolean, { BUN_OPTIONS?: string; ".env"?: string }]>([
+    ["", true, {}],
+    ["--no-coverage", false, {}],
+    ["--coverage --no-coverage", false, {}],
+    ["--no-coverage --coverage", true, {}],
+    ["--no-coverage --coverage --no-coverage", false, {}],
+    ["--no-coverage --coverage-reporter=lcov", false, {}],
+    ["--no-coverage --coverage-include=.", false, {}],
+    ["--no-coverage -t --coverage", false, {}],
+    ["-t --no-coverage", true, {}],
+    ["", false, { BUN_OPTIONS: "--no-coverage" }],
+    ["--coverage", true, { BUN_OPTIONS: "--no-coverage" }],
+    ["--no-coverage", false, { BUN_OPTIONS: "--coverage" }],
+    // Only the workers get these.
+    ["", true, { ".env": "BUN_OPTIONS=--no-coverage" }],
+    ["--no-coverage", false, { ".env": "BUN_OPTIONS=--coverage" }],
+  ])("%j is covered: %p, with %j", async (flags, isCovered, { ".env": file = "", ...env }) => {
+    const testFile = `import { folded } from "./lib.ts"; test("--coverage --no-coverage", () => console.log("" + folded));`;
+    using dir = tempDir("cov-off", {
+      ".env": file,
+      "bunfig.toml": bunfig("coverage = true", `coverageReporter = "lcov"`, "coverageThreshold = { functions = 1 }"),
+      "lib.ts": "export const folded = () => 0 || 1;",
+      "a.test.ts": testFile,
+      "b.test.ts": testFile,
+    });
+    const args = ["test", ...parallel, ...flags.split(" ").filter(Boolean)];
+    const { stdout, stderr, exitCode } = await bun(String(dir), args, env);
+    expect((stdout + stderr).match(/^\(\) => .*/gm)).toEqual(Array(2).fill(isCovered ? "() => 0 || 1" : "() => 1"));
+    expect(messagesOf(stderr)).toEqual(
+      isCovered ? ["error: Coverage of functions is 0.00%, which is below the threshold of 100%"] : [],
+    );
+    expect(existsSync(path.join(String(dir), "coverage"))).toBe(isCovered);
+    expect(exitCode).toBe(isCovered ? 1 : 0);
+  });
 });
 
 test.concurrent.each<[string, string[], string]>([

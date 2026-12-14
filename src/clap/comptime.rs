@@ -487,7 +487,8 @@ pub struct ComptimeClap<Id> {
     // Inner `&'static [u8]` slices borrow argv (process-lifetime).
     pub(crate) single_options: Box<[Option<&'static [u8]>]>,
     pub(crate) multi_options: Box<[Box<[&'static [u8]]>]>,
-    pub(crate) flags: Box<[bool]>,
+    /// The last place of each among the flags that were passed, from 1.
+    pub(crate) flags: Box<[u32]>,
     pub(crate) pos: Box<[&'static [u8]]>,
     pub(crate) passthrough_positionals: Box<[&'static [u8]]>,
 
@@ -542,7 +543,8 @@ impl<Id> ComptimeClap<Id> {
 
         let mut single_options: Box<[Option<&'static [u8]>]> =
             vec![None; table.n_single].into_boxed_slice();
-        let mut flags: Box<[bool]> = vec![false; table.n_flags].into_boxed_slice();
+        let mut flags: Box<[u32]> = vec![0; table.n_flags].into_boxed_slice();
+        let mut flags_passed = 0;
 
         let mut stream = StreamingClap::<usize, I> {
             params: table.converted,
@@ -592,7 +594,8 @@ impl<Id> ComptimeClap<Id> {
             } else {
                 debug_assert!(flags.len() != 0);
                 if flags.len() != 0 {
-                    flags[param.id] = true;
+                    flags_passed += 1;
+                    flags[param.id] = flags_passed;
                 }
             }
         }
@@ -611,7 +614,7 @@ impl<Id> ComptimeClap<Id> {
     // All fields are owned, so `Drop` handles cleanup; no explicit deinit needed.
 
     #[inline]
-    pub(crate) fn flag(&self, name: &[u8]) -> bool {
+    pub(crate) fn place_of_flag(&self, name: &[u8]) -> u32 {
         let param = self.table.find(name);
         debug_assert!(
             param.takes_value == Values::None || param.takes_value == Values::OneOptional,
@@ -656,7 +659,7 @@ impl<Id> ComptimeClap<Id> {
     pub(crate) fn has(&self, name: &[u8]) -> bool {
         let param = self.table.find(name);
         match param.takes_value {
-            Values::None => self.flags[param.id],
+            Values::None => self.flags[param.id] != 0,
             Values::One | Values::OneOptional => self.single_options[param.id].is_some(),
             Values::Many | Values::ManyOptional => !self.multi_options[param.id].is_empty(),
         }

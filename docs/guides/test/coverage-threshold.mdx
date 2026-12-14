@@ -30,11 +30,11 @@ All files  |   75.00 |   75.00 |   75.00 |    50.00 |
 
 ---
 
-To set a minimum coverage threshold, add the following to your `bunfig.toml`. A threshold of `0.9` requires that tests cover 90% of the lines and 90% of the functions in the coverage report. Bun checks the threshold against the `All files` row.
+To set a minimum coverage threshold, add the following to your `bunfig.toml`. A threshold of `0.9` requires that tests cover 90% each of the lines, functions, statements and branches in the coverage report. Bun checks the threshold against the `All files` row.
 
 ```toml bunfig.toml icon="settings"
 [test]
-# to require 90% line-level and function-level coverage
+# to require 90% of lines, functions, statements and branches
 coverageThreshold = 0.9
 ```
 
@@ -50,6 +50,8 @@ bun test --coverage
 <test output>
 error: Coverage of functions is 75.00%, which is below the threshold of 90%
 error: Coverage of lines is 75.00%, which is below the threshold of 90%
+error: Coverage of statements is 75.00%, which is below the threshold of 90%
+error: Coverage of branches is 50.00%, which is below the threshold of 90%
 $ echo $?
 1 # this is the exit code of the previous command
 ```

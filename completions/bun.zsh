@@ -1126,6 +1126,7 @@ _bun_test_completion() {
         '--retry[Default retry count for all tests]:retry' \
         '--todo[Include tests that are marked with "test.todo()"]' \
         '--coverage[Generate a coverage profile]' \
+        '--no-coverage[Turn coverage off]' \
         '*--coverage-reporter[The format of the coverage report]:reporter:(text lcov json json-summary)' \
         '--coverage-dir[Directory for coverage files]:directory:_files -/' \
         '*--coverage-include[Report coverage for the files that match this glob, even if no test loads them]:pattern' \

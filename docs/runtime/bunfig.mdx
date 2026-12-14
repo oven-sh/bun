@@ -257,7 +257,7 @@ smol = true
 
 ### `test.coverage`
 
-Enables coverage reporting. Default `false`. Use `--coverage` to override.
+Enables coverage reporting. Default `false`. Use `--coverage` or `--no-coverage` to override.
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
@@ -271,7 +271,7 @@ The coverage threshold. By default, no threshold is set. If your test suite does
 ```toml title="bunfig.toml" icon="settings"
 [test]
 
-# to require 90% line-level and function-level coverage
+# to require 90% of lines, functions, statements and branches
 coverageThreshold = 0.9
 ```
 

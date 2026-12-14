@@ -955,6 +955,9 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
     parse_param!("--seed <INT>                     Set the random seed for test randomization"),
     parse_param!("--coverage                       Generate a coverage profile"),
     parse_param!(
+        "--no-coverage                    Turn coverage off. Only a later --coverage turns it on again."
+    ),
+    parse_param!(
         "--coverage-reporter <STR>...     Report coverage in 'text', 'lcov', 'json' and/or 'json-summary'. Defaults to 'text'. Implies --coverage."
     ),
     parse_param!(
@@ -2209,6 +2212,8 @@ fn parse_coverage_options(args: &clap::Args<clap::Help>, coverage: &mut CodeCove
         coverage.enabled = true;
         coverage.include_patterns = slice_to_owned(args.options(b"--coverage-include"));
     }
+
+    coverage.enabled &= !args.flag_overrides(b"--no-coverage", b"--coverage");
 }
 
 /// Cold path: `bun test` option-group parsing — timeout / reporter /

@@ -126,7 +126,7 @@ math.test.ts:
 
 `bun test --aot` compiles your test files, preloads and everything they import the way `bun compile` does, then runs the compiled code. Most [differences from `bun run`](/compiler/compatibility) show up in your tests as they would in the executable.
 
-`--isolate`, `--parallel`, `--rerun-each` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`. `--watch`, `--hot` and `--inspect` exit with an error. So does [code coverage](/test/code-coverage), whether a flag or `coverage = true` in `bunfig.toml` turns it on.
+`--isolate`, `--parallel`, `--rerun-each` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`. `--watch`, `--hot` and `--inspect` exit with an error. So does [code coverage](/test/code-coverage), whether a flag or `coverage = true` in `bunfig.toml` turns it on. `--no-coverage` turns it off.
 
 `--shard=i/n` groups test files that import the same code, so it can split them differently from `bun test`. Every machine needs the same checkout, and the same `--timings` file if you pass one.
 

@@ -390,7 +390,7 @@ Specify the coverage threshold as a single number or as an object with per-metri
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
-# Simple threshold - applies to lines and functions
+# Simple threshold - applies to lines, functions, statements and branches
 coverageThreshold = 0.8
 
 # Detailed thresholds
@@ -403,7 +403,7 @@ Setting a threshold makes `bun test` exit with code 1 when coverage is enabled a
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
-# Require 90% line and function coverage
+# Require 90% of lines, functions, statements and branches
 coverageThreshold = 0.9
 
 # Different requirements for different metrics

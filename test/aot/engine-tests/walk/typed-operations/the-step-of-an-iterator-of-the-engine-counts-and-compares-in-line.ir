@@ -2,7 +2,7 @@
 # console.log(sumOf(new Set([1, 2]).values()), sumOf([3].values()), sumOf(new Map([[4, 5]]).keys()));
 # RUN: walk f17:Body mechanisms=all
 # CHECK-LABEL: code f17:Body
-# CHECK: = MapNext
+# CHECK: = NextMapEntry
 # CHECK: = Add {{*}}form=Integers
 # CHECK: = StrictEq {{*}}form=Int32AndValue
 # CHECK: = NextSetElement

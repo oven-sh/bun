@@ -14,7 +14,7 @@ description: Run a function on another core, with the same globals, modules and 
 
 - **@noble/hashes** and **crypto-js** compute in module-level buffers, so they return wrong hashes with no error.
 - **React** keeps the current component and context values in module-level state. When threads render at the same time, hooks throw, and one render gets the context values of another. In a server, that shows one user's data to another.
-- **Zod** reuses one module-level object while it creates schemas and errors, so a failed validation can throw a `TypeError`.
+- **Zod** 4 reuses module-level objects while it creates schemas and errors, so creating a schema or failing a validation can throw a `TypeError`. Hold one `Lock` around those calls, or give each thread its own copy of the package.
 - **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
@@ -279,8 +279,8 @@ In a compiled executable the following can pause too, even on an object that onl
 | Operation                                                                                                                                                 | How to avoid it                                                                                                                                                                    |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Object.defineProperty()` or `Object.defineProperties()` that changes the attributes of an existing property or makes it an accessor, with a computed key | Define the property without declaring or assigning it first. Or write the key and the descriptor in the call. That usually doesn't pause, but makes the property slower to access. |
-| `Object.freeze()`, `Object.seal()` or `Object.preventExtensions()` on a class instance, in code that takes any object                                     | Call it on `this` in the constructor, or use object literals. These usually don't pause.                                                                                           |
-| `delete object[key]` on a class instance, in code that takes any object                                                                                   | Write the name, as in `delete object.name`, or assign `undefined`.                                                                                                                 |
+| `Object.freeze()`, `Object.seal()` or `Object.preventExtensions()` on a class instance, in code that takes any object, such as **Immer**'s `produce()`    | Call it on `this` in the constructor, or use object literals. These usually don't pause.                                                                                           |
+| `delete object[key]` on a class instance, in code that takes any object, such as **MobX**'s `makeObservable()` and `makeAutoObservable()`                 | Write the name, as in `delete object.name`, or assign `undefined`.                                                                                                                 |
 | Deleting a property of a prototype or of `globalThis`, or turning one into an accessor                                                                    | Assign `undefined` instead of deleting. Define accessors before you start threads.                                                                                                 |
 | Replacing a getter or setter of a prototype that another thread has used                                                                                  | Keep one accessor, and change a variable that it reads.                                                                                                                            |
 | Changing the prototype of an array or of another prototype                                                                                                | Create the object with its final prototype, with `class List extends Array` or `Object.create()`.                                                                                  |
@@ -293,7 +293,7 @@ In a compiled executable the following can pause too, even on an object that onl
 
 A helper function around `Object.defineProperty()` usually doesn't pause either, if the descriptor is written in it, you call it directly with a string literal as the key, and it gets only a few kinds of objects.
 
-Packages and decorators can do these for you. Immer can pause when it produces class instances, and MobX when it makes the fields of a class observable. Neither paused for plain objects in the same benchmarks.
+Packages and decorators can do these for you. Immer can pause for each class instance that it freezes, and MobX for each field that it makes observable. To avoid that, give plain objects to Immer and to MobX's `observable()`.
 
 ### Values of the wrong type
 

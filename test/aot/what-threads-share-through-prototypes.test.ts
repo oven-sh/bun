@@ -3,7 +3,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { slot, spawned } from "./harness/commands";
-import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import { analyze, analyzeAsIs, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -164,7 +164,7 @@ describe.concurrent("what is stored on a built-in", () => {
     const flags = isMacOS ? ["-undefined", "dynamic_lookup"] : [];
     const path = JSON.stringify(compileFixture(join(String(dir), "addon.c"), { flags }));
     const program = races(`const addon = { exports: {} }; process.dlopen(addon, ${path}); ${store}`, read);
-    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(program)).toMatchObject({ missed: [], run: passed });
   });
 
   test.each([
@@ -201,7 +201,7 @@ describe.concurrent("what is stored on a built-in", () => {
     ],
     [hooks, `(Object.getOwnPropertyNames(new Error("", { cause: list })), found)`],
   ])("or on a prototype by %s is found by %s", async (store, read) => {
-    expect(await analyze(races(head + store, read))).toMatchObject({ missed: [], run: passed });
+    expect(await analyzeAsIs(races(head + store, read))).toMatchObject({ missed: [], run: passed });
   });
 
   test("does not race with the length of an array", async () => {

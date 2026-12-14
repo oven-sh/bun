@@ -171,9 +171,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         site: Call,
         state: PrivateStateSite,
     ) -> Option<ValueId> {
-        if self.file.counts_executions() {
-            return None;
-        }
         match state.role {
             PrivateStateRole::Definition => self.lower_private_state_definition(call, site, state),
             PrivateStateRole::Test => self.lower_private_state_test(call, site, state),
@@ -198,7 +195,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return None;
         };
         let state = self.find_private_state_site(call)?;
-        if state.role != PrivateStateRole::Update || self.file.counts_executions() {
+        if state.role != PrivateStateRole::Update {
             return None;
         }
         let helper_call =

@@ -117,9 +117,6 @@ impl Checker<'_, '_> {
     fn check_call(&mut self, file: FileId, e: ExprId, c: CallId, kind: SignatureKind) {
         let hir = self.hir(file);
         let data = hir[c];
-        if hir.is_count(e) {
-            return;
-        }
         // The `super` of `new super()` is the same as in `super.x`: an instance of the base.
         if kind == SignatureKind::Call && matches!(hir[data.callee].kind, ExprKind::Super) {
             self.check_super_call(file, e, c);

@@ -233,6 +233,20 @@ describe.concurrent("compile/aot/load/macros", () => {
   }
 
   test(
+    "is refused by name, and no test runs: bun test --aot",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-load-macros", {
+          "macros.ts": MACROS,
+          ...calling("number", "number();"),
+          "main.test.js": `import "./main.ts";\nawait Bun.write("a-test-ran.txt", "");\n`,
+        });
+        await expectRefusal([bunExe(), "test", "--aot"], join(String(dir), "a-test-ran.txt"), String(dir));
+      }),
+    600_000,
+  );
+
+  test(
     "an import that nothing calls brings no name: its typeof is undefined, and a read of it throws",
     () =>
       slot(async () => {

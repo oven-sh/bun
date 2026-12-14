@@ -484,9 +484,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let Some(piece) = self.file.starts_piece(statement) else {
             return;
         };
-        if self.file.counted_places.is_some() {
-            return;
-        }
         let Some(mut found) = self.file.find_appended_piece(statements, index, piece) else {
             return;
         };

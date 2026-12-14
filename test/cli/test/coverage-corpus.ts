@@ -657,6 +657,10 @@ export default Type;
 «1»for (var key = «1»1 in {}) «0»key;
 «1»module;
 `,
+  "strings.js": `
+«1»eval("Object(); Object();");
+«1»new Function("Object(); Object();")();
+`,
   // The transpiler or JavaScriptCore has no code for them, or moves them.
   "dropped.ts": `
 const L = «1»1;
@@ -695,9 +699,21 @@ function continues() { «1»for (;;) { «1»fails(); «0»continue; } }
 function declares() { «1»fails(); «0»class A {} }
 «1»for (const it of [constant, enumeration, unused, returns, breaks, continues, declares]) «7»try { «7»it(); } catch {}
 `,
+  "lists.ts": `
+const fail = «1»() => «3»(null as any).a;
+export const a = «1»1, b = «1»a || 2, { c = 3 } = «1»{} as any;
+«1»export namespace N { export const f = «1»1, g = «1»f; }
+«1»try { let a, b = «1»1, c, d = «1»fail(), e = «0»2; } catch {}
+«1»try { «1»for (var i = «1»fail(), j = «0»0; ; ); } catch {}
+«1»outer: «1»for (let i = «1»0, n = «1»2; i < n; i++) «2»for (const j = «2»0, k = «2»1; ; ) «2»continue outer;
+«1»if (a) var k = «1»0, l = «1»1;
+{ using m = «1»null, n = «1»null; }
+«1»(async () => { const o = «1»await fail(), p = «0»1; })().catch(() => {});
+«1»if (a) declare var erased = 1, too = 2;
+`,
   // What has another meaning next to other code.
   "shapes.ts": `
-function same(actual: unknown, expected: unknown) { «14»if (String(actual) !== expected) «0»throw new Error(String(actual)); }
+function same(actual: unknown, expected: unknown) { «15»if (String(actual) !== expected) «0»throw new Error(String(actual)); }
 const names = «1»(...all: any[]) => «7»all.map(it => «21»it.name);
 const named = «1»(value: any, context: any) => { «6»value.seen = context.name; };
 {
@@ -736,6 +752,7 @@ const self = «1»{ get() { «3»return typeof this; } };
 function dangling(a, b) { «2»if (a) { «1»if (b) «0»return 1; } else «1»return 2; «1»return 4; }
 «1»same([dangling(0, 0), dangling(1, 0)], "2,4");
 «1»same((null ?? (0 || 1)) + ((0 || null) ?? 1), "2");
+«1»same([(0 || -1) ** 2, (self && 1)! ?? 0, !(false && self), self && <any>{}], "1,1,true,[object Object]");
 «1»same((() => «1»undefined)(), "undefined");
 export {};
 `,

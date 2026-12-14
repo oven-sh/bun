@@ -73,8 +73,7 @@ impl FileLowering<'_, '_, '_, '_> {
             if let Some(fields) = fields {
                 let object = lowering.prepare_birth(class, source, fields.holds_itself);
                 lowering.set_position(lowering.file.hir[source].anchor);
-                let first = lowering.list_values_evaluated_first(&plan, &fields.evaluated_first);
-                let first = lowering.lower_values_evaluated_first(class, &first);
+                let first = lowering.lower_values_evaluated_first(class, &fields.evaluated_first);
                 lowering.lower_parameters(source);
                 lowering.begin_birth(class, &plan, fields.stores, first, object);
             } else {
@@ -319,11 +318,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .file
             .scopes
             .placement(BindingRef::Slot(scope, ScopeSlot::This));
-        // In a counted build the values that are evaluated first can name it.
-        if holds_itself
-            || self.file.counts_executions()
-            || placement.is_some_and(|it| it.storage != Storage::Local)
-        {
+        if holds_itself || placement.is_some_and(|it| it.storage != Storage::Local) {
             return ObjectAtBirth::Allocated(self.emit_allocation(class));
         }
         let prototype = self.emit_construct_prototype(class);
@@ -366,26 +361,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             true => self.emit_fields_born_with_stores(&birth),
             false => self.birth = Some(birth),
         }
-    }
-
-    /// A counted build lowers every initializer, also where the constructor stores over its value.
-    fn list_values_evaluated_first(
-        &self,
-        plan: &ClassPlan,
-        evaluated_first: &[MemberId],
-    ) -> SmallVec<[MemberId; 4]> {
-        if !self.file.counts_executions() {
-            return SmallVec::from_slice(evaluated_first);
-        }
-        let elements = plan.instance_elements.iter();
-        let initialized = elements.filter_map(|element| match *element {
-            ClassElement::Field {
-                member,
-                value: FieldValue::Initializer,
-            } => Some(member),
-            _ => None,
-        });
-        initialized.collect()
     }
 
     fn lower_values_evaluated_first(
@@ -466,8 +441,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.seal(other);
 
         self.builder.switch_to(unlocked);
-        let first = self.list_values_evaluated_first(plan, &[]);
-        let evaluated_first = self.lower_values_evaluated_first(class, &first);
         let parameters = plan.parameter_properties.iter();
         let parameter_properties = parameters.map(|&it| self.get_parameter_property(it));
         let parameter_properties = parameter_properties.collect();
@@ -482,7 +455,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             parameter_properties,
             stores,
             values,
-            evaluated_first,
+            evaluated_first: SmallVec::new(),
         };
         self.emit_fields_born_with_stores(&birth);
         self.jump(join);

@@ -245,11 +245,10 @@ impl Checker<'_, '_> {
     ) {
         let (mut outer, mut is_labeled) = (s, false);
         while let Some(parent) = statement_parent(bound, outer)
-            && let is_label = matches!(hir[parent].kind, StmtKind::Labeled { .. })
-            && (is_label || hir.body_without_counters(parent) == outer)
+            && matches!(hir[parent].kind, StmtKind::Labeled { .. })
         {
             outer = parent;
-            is_labeled |= is_label;
+            is_labeled = true;
         }
         // The rest of the file is printed anew, without its directives.
         let is_strict_text =

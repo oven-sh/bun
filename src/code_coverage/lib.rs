@@ -13,7 +13,7 @@ mod positions;
 mod report;
 mod walk;
 
-pub use collector::{Collector, CountedText, Loading, Transpiling, describe_compiled_file};
+pub use collector::{Collector, CountedText, Loading, Transpiling};
 pub use files::Origin;
 pub use filter::Project;
 
@@ -46,7 +46,7 @@ fn with_tree<R>(
 }
 
 #[inline(never)]
-pub fn find_places(loader: Loader, text: &[u8]) -> Option<PlacesInFile> {
+fn find_places(loader: Loader, text: &[u8]) -> Option<PlacesInFile> {
     // An executable without the command line keeps `CodeCoverage`, and would keep the parser with it.
     removable_definition!(TestCommand, find_places);
     with_tree(loader, text, |hir, _| walk::find_places(hir, text))

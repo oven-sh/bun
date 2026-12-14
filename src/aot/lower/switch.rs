@@ -141,10 +141,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut first = 0;
         while first < cases.len {
             let mut end = first + 1;
-            while end < cases.len
-                && hir[cases.at(end as usize - 1)].body.is_empty()
-                && !self.file.counts_executions()
-            {
+            while end < cases.len && hir[cases.at(end as usize - 1)].body.is_empty() {
                 end += 1;
             }
             let body = self.create_block();

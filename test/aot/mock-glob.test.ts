@@ -60,33 +60,3 @@ for (const [name, files] of Object.entries(projects)) {
     expect(await runTests(String(dir), { BUN_DEBUG_TEST_AOT_WORDS: "TestRunLayers:0" }, "--aot")).toEqual(plain);
   });
 }
-
-const counted = (glob: string) => ({
-  "package.json": `{}`,
-  "modules/a.ts": `export const a = 1;`,
-  "modules/b.ts": `export const a = 2;`,
-  "glob.ts": `export const keys = Object.keys(${glob});
-export function covered() { return 1; }
-export function thrower() {
-  throw new Error("thrown");
-}
-export function never() { return 2; }`,
-  "positions.test.ts": `import * as glob from "./glob.ts";
-test("positions", () => { glob.covered(); try { glob.thrower(); } catch {} });`,
-});
-
-test.concurrent.each([
-  `import.meta.glob("./modules/*.ts")`,
-  `import.meta.glob("./modules/*.ts", { eager: true })`,
-  `import.meta.glob("./modules/*.ts", { import: "a" })`,
-  `import.meta.glob("./modules/*.ts", { import: "a", eager: true })`,
-])("what %s is turned into is in no coverage report", async glob => {
-  using dir = tempDir("mock-glob-coverage", counted(glob));
-  const report = async (...flags: string[]) => {
-    const { stderr, stdout } = await run([bunExe(), "test", "--coverage", ...flags], String(dir), bunEnv);
-    return (stderr + stdout).split("\n").filter(line => /^\s*(All files|glob\.ts|modules\/)/.test(line));
-  };
-  const plain = await report();
-  expect(plain.length).toBeGreaterThan(1);
-  expect(await report("--aot")).toEqual(plain);
-});

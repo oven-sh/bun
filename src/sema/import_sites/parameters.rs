@@ -299,7 +299,7 @@ pub(super) fn find_values_passed_by_call(
     (function, index, path): ParameterPlace,
     arguments: IdList<ExprId>,
 ) -> Option<ValuesPassed> {
-    let default = hir.without_counters(hir[hir[function].params.iter().nth(index)?].default);
+    let default = hir[hir[function].params.iter().nth(index)?].default;
     let mut passed = hir.ids(arguments).take(index + 1);
     let is_spread = |it: ExprId| matches!(hir[it].kind, ExprKind::Spread(_));
     if passed.clone().any(is_spread) {
@@ -344,7 +344,7 @@ pub(super) fn find_values_passed_under_name(
     let mut is_left_out = false;
     let mut values: SmallVec<[ExprId; 4]> = SmallVec::new();
     if hir[id].default.is_some() {
-        values.push(hir.without_counters(hir[id].default));
+        values.push(hir[id].default);
     }
     let text = bound.symbol(name).name;
     for callee in find_written(text) {

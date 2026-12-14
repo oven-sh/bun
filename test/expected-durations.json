@@ -1965,22 +1965,6 @@
     "default": 270,
     "asan": 940
   },
-  "aot/coverage-emitted-enums.test.ts": {
-    "default": 460,
-    "asan": 970
-  },
-  "aot/coverage-emitted-helpers.test.ts": {
-    "default": 550,
-    "asan": 1100
-  },
-  "aot/coverage-macro.test.ts": {
-    "default": 140,
-    "asan": 370
-  },
-  "aot/coverage-stored-fields.test.ts": {
-    "default": 280,
-    "asan": 610
-  },
   "aot/cpu-profile-wasm-traps.test.ts": {
     "default": 780,
     "asan": 2000
@@ -3553,38 +3537,6 @@
   "aot/runner-suites/bundler-8.test.ts": {
     "default": 29000,
     "asan": 131800
-  },
-  "aot/runner-suites/coverage-1.test.ts": {
-    "default": 23400,
-    "asan": 47800
-  },
-  "aot/runner-suites/coverage-2.test.ts": {
-    "default": 18100,
-    "asan": 72600
-  },
-  "aot/runner-suites/coverage-3.test.ts": {
-    "default": 31100,
-    "asan": 107900
-  },
-  "aot/runner-suites/coverage-4.test.ts": {
-    "default": 20800,
-    "asan": 45400
-  },
-  "aot/runner-suites/coverage-5.test.ts": {
-    "default": 29300,
-    "asan": 67500
-  },
-  "aot/runner-suites/coverage-6.test.ts": {
-    "default": 16100,
-    "asan": 28400
-  },
-  "aot/runner-suites/coverage-7.test.ts": {
-    "default": 30300,
-    "asan": 68300
-  },
-  "aot/runner-suites/coverage-8.test.ts": {
-    "default": 23000,
-    "asan": 42600
   },
   "aot/runner-suites/expect.test.ts": {
     "default": 19400,
@@ -9833,13 +9785,6 @@
     "musl": 2200,
     "windows": 2300,
     "windows-aarch64": 2500
-  },
-  "cli/test/test-aot-coverage.test.ts": {
-    "default": 1300,
-    "asan": 3200,
-    "musl": 400,
-    "windows": 2000,
-    "windows-aarch64": 2700
   },
   "cli/test/test-aot-deep-equality.test.ts": {
     "default": 900,

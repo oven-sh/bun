@@ -752,7 +752,7 @@ pub(crate) fn find_members_below_module(
 
 /// Whether `callee` is `function (mod) { return mod && mod.__esModule ? mod : { default: mod }; }`, as compilers write it.
 fn wraps_as_default(hir: &File<'_>, bound: &Bound<'_>, callee: ExprId) -> bool {
-    let find_function = |e: ExprId| match hir[hir.skip_counters_and_type_assertions(e)].kind {
+    let find_function = |e: ExprId| match hir[hir.skip_type_assertions(e)].kind {
         ExprKind::Fn(function) => Some(function),
         _ => None,
     };
@@ -762,7 +762,7 @@ fn wraps_as_default(hir: &File<'_>, bound: &Bound<'_>, callee: ExprId) -> bool {
     let function = match initializer {
         Some(BindingInitializer::Function(function)) => Some(function),
         Some(BindingInitializer::Expression(written)) => {
-            let written = hir.skip_counters_and_type_assertions(written);
+            let written = hir.skip_type_assertions(written);
             match hir[written].kind {
                 ExprKind::Binary {
                     op: BinOp::Or,
@@ -789,7 +789,7 @@ fn returns_parameter_as_default(hir: &File<'_>, bound: &Bound<'_>, function: FnI
     let returned = match function.body {
         FnBody::Expr(returned) => returned,
         FnBody::Block(statements) => {
-            let mut statements = hir.statements_without_counters(statements);
+            let mut statements = hir.ids(statements);
             match (statements.next().map(|it| hir[it].kind), statements.next()) {
                 (Some(StmtKind::Return(returned)), None) if returned.is_some() => returned,
                 _ => return false,
@@ -798,12 +798,11 @@ fn returns_parameter_as_default(hir: &File<'_>, bound: &Bound<'_>, function: FnI
         FnBody::None => return false,
     };
     let names_parameter = |e: ExprId| {
-        let e = hir.skip_counters_and_type_assertions(e);
+        let e = hir.skip_type_assertions(e);
         matches!(hir[e].kind, ExprKind::Ident(_)) && bound.binding(e) == Binding::Symbol(parameter)
     };
     let holds_parameter_as_default = |e: ExprId| {
-        let ExprKind::Object(properties) = hir[hir.skip_counters_and_type_assertions(e)].kind
-        else {
+        let ExprKind::Object(properties) = hir[hir.skip_type_assertions(e)].kind else {
             return false;
         };
         let mut properties = properties.iter();
@@ -812,7 +811,7 @@ fn returns_parameter_as_default(hir: &File<'_>, bound: &Bound<'_>, function: FnI
                 && hir.runtime_property_key(only) == PropKey::Name(known::default)
                 && names_parameter(hir[only].value))
     };
-    matches!(hir[hir.skip_counters_and_type_assertions(returned)].kind, ExprKind::Cond { branches, .. } if {
+    matches!(hir[hir.skip_type_assertions(returned)].kind, ExprKind::Cond { branches, .. } if {
         let Branches { yes, no } = hir.branches(branches);
         names_parameter(yes) && holds_parameter_as_default(no)
     })

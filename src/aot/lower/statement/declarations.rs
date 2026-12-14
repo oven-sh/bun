@@ -132,9 +132,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) {
         let (hir, bound) = (self.file.hir, self.file.bound);
         let decl = hir[declaration];
-        if hir.is_count(decl.init) {
-            return self.lower_count(decl.init);
-        }
         if decl.flags.contains(Flags::AMBIENT) || self.is_unread_export(decl.pat) {
             return;
         }
@@ -181,7 +178,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             PatKind::Ident(name) => {
                 if target.is_none()
                     && !self.drops_returned_value()
-                    && !self.file.counts_executions()
                     && self.file.is_only_returned(declaration, behind)
                 {
                     self.lower_expression(initializer)
@@ -275,9 +271,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             id: symbol,
         };
         if copy.wraps_unmarked_answer {
-            if file.counts_executions() {
-                return false;
-            }
             let assigned = match hir[copy.written].kind {
                 ExprKind::Cond { test, .. } => match hir[test].kind {
                     ExprKind::Binary { left, .. } => left,

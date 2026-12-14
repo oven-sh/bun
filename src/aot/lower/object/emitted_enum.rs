@@ -197,9 +197,6 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn find_emitted_enum(&mut self, call: ExprId) -> Option<EmittedEnum> {
-        if self.counts_executions() {
-            return None;
-        }
         let (hir, bound) = (self.hir, self.bound);
         let ExprKind::Call(site) = hir[call].kind else {
             return None;

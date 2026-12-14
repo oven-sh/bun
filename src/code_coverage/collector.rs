@@ -4,7 +4,6 @@ use std::sync::Arc;
 use bun_ast::Loader;
 use bun_ast::coverage::{FindPlaces, Place, PlacedInText};
 use bun_collections::{StringArrayHashMap, StringSet};
-use bun_core::strings;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
 use bun_paths::Path;
 use bun_removable_features::removable_definition;
@@ -204,17 +203,6 @@ impl Collector {
         )
     }
 
-    /// `description`: the characters of what `describe_compiled_file` returned.
-    pub fn count_compiled(&'static self, description: &[u8]) -> Option<Box<CountedText>> {
-        let Counts { mut text, counts } = Counts::decode(description)?;
-        Arc::get_mut(&mut text)?.path = self.filter.by_way_of_root(&text.path).as_bytes().into();
-        let placed = PlacedInText {
-            counters: counts.len() as u32,
-            places: Vec::new(),
-        };
-        Some(self.count(text, placed))
-    }
-
     fn count(&'static self, text: Arc<Text>, placed: PlacedInText) -> Box<CountedText> {
         Box::new(CountedText {
             collector: self,
@@ -255,20 +243,6 @@ impl Collector {
             self.of_other_processes.lock().add(counts);
         }
     }
-}
-
-/// A string, in UTF-8, for a compiled program to hold.
-pub fn describe_compiled_file(
-    path: &[u8],
-    origin: Origin,
-    loader: Loader,
-    text: &[u8],
-    counters: u32,
-) -> Vec<u8> {
-    let counts = vec![0; counters as usize];
-    let (text, mut encoded) = (Text::new(path, origin, loader, text), Vec::new());
-    Counts { text, counts }.encode(&mut encoded);
-    bun_core::handle_oom(strings::allocate_latin1_into_utf8(&encoded))
 }
 
 /// `JSC::CoverageCounters`

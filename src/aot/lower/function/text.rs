@@ -177,7 +177,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     FnBody::Block(statements) => hir
                         .ids(statements)
                         .take_while(|&it| it != id)
-                        .filter(|&it| !hir.is_erased_statement(it) && !hir.is_count_statement(it))
+                        .filter(|&it| !hir.is_erased_statement(it))
                         .last(),
                     _ => None,
                 },
@@ -220,7 +220,6 @@ impl FileLowering<'_, '_, '_, '_> {
                 decisions,
                 atoms,
                 values_first_in_text,
-                self.counts_executions(),
             ));
         }
         remove_parts_inside(&mut replaced, left_out);

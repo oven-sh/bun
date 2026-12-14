@@ -765,7 +765,6 @@ fn push_properties_that_hold(
                     };
                     (name, Some(above))
                 }
-                ExprKind::Binary { left, .. } if hir.is_count(left) => (None, Some(above)),
                 _ => return,
             },
             _ => return,

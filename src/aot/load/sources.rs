@@ -86,13 +86,6 @@ pub(crate) struct FileWithQuery {
 
 pub(crate) const JSON_PARSE_ERROR_FOR_BLANK_TEXT: &[u8] = b"JSON Parse error: Unexpected EOF";
 
-/// A file that `bun test --coverage` reports.
-pub(crate) struct CountedFile {
-    /// `bun_code_coverage::describe_compiled_file`
-    pub description: Vec<u8>,
-    pub counters: u32,
-}
-
 pub(crate) struct ParsedSource {
     pub kind: SourceKind,
     pub loader: Loader,
@@ -111,7 +104,6 @@ pub(crate) struct ParsedSource {
     pub contents: FileContents,
     pub of_run: FileOfRun,
     pub byte_count: usize,
-    pub counted: Option<Arc<CountedFile>>,
     pub diagnostics: Vec<FileDiagnostic>,
 }
 
@@ -135,7 +127,6 @@ impl ParsedSource {
             contents: FileContents::default(),
             of_run: FileOfRun::default(),
             byte_count: 0,
-            counted: None,
             diagnostics: Vec::new(),
         }
     }
@@ -266,7 +257,6 @@ struct SourceEntry {
     loader: Loader,
     byte_count: u64,
     depends_on_more_than_source: bool,
-    counted: Option<Arc<CountedFile>>,
     is_second_form: bool,
     public_path: Box<[u8]>,
     display_path: OnceLock<Box<[u8]>>,
@@ -375,14 +365,6 @@ impl Sources {
 
     pub fn diagnostic_path(&self, file: FileId) -> &[u8] {
         &self.entries[file.idx()].diagnostic_path
-    }
-
-    pub fn is_in_coverage_report(&self, file: FileId) -> bool {
-        self.counted(file).is_some()
-    }
-
-    pub(crate) fn counted(&self, file: FileId) -> Option<&CountedFile> {
-        self.entries[file.idx()].counted.as_deref()
     }
 
     fn find_source_path(&self, file: FileId) -> Option<Vec<u8>> {

@@ -933,9 +933,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     fn reparse_type_tag(&mut self, ty: TypeExpr, host: &mut Host, is_last_type_tag: bool) {
         match host {
             Host::VariableStatement(decls) => {
-                let untyped = (self.f.declarations_without_counters(*decls))
-                    .find(|&decl| self.f[decl].ty.is_none());
-                if let Some(decl) = untyped {
+                if let Some(decl) = decls.iter().find(|&decl| self.f[decl].ty.is_none()) {
                     let ty = self.reparse_type(ty);
                     self.f[decl].ty = ty;
                     return;
@@ -1047,9 +1045,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     fn reparse_satisfies_tag(&mut self, ty: TypeExpr, host: &mut Host) {
         match host {
             Host::VariableStatement(decls) => {
-                let initialized = (self.f.declarations_without_counters(*decls))
-                    .find(|&decl| self.f[decl].init.is_some());
-                if let Some(decl) = initialized {
+                if let Some(decl) = decls.iter().find(|&decl| self.f[decl].init.is_some()) {
                     let cast = self.make_cast(ty, self.f[decl].init, false);
                     self.f[decl].init = cast;
                 }

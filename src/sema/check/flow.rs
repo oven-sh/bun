@@ -6068,8 +6068,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             return ty;
         }
-        let hir = self.hir(reference.file);
-        match hir[hir.without_counters(e)].kind {
+        match self.hir(reference.file)[e].kind {
             ExprKind::False => TypeId::UNREACHABLE_NEVER,
             ExprKind::Binary {
                 op: BinOp::And,
@@ -6117,8 +6116,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             return false;
         }
-        let hir = self.hir(file);
-        match hir[hir.without_counters(e)].kind {
+        match self.hir(file)[e].kind {
             ExprKind::False => true,
             ExprKind::Binary {
                 op: BinOp::And,
@@ -9736,7 +9734,6 @@ impl<'p, 's> Checker<'p, 's> {
                 },
                 FlowTarget::Pat(_) => ExprId::NONE,
             };
-            let value = hir.without_counters(value);
             if value.is_some()
                 && matches!(hir[value].kind, ExprKind::Array(items) if items.is_empty())
                 && !is_parenthesized(hir, value)
@@ -12690,7 +12687,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let info = bound.fns[func.idx()];
         Some(match f.body {
-            FnBody::Expr(e) => (hir.without_counters(e), FlowId::NONE),
+            FnBody::Expr(e) => (e, FlowId::NONE),
             FnBody::Block(_) => {
                 let mut returns = bound.ids(info.returns);
                 let (Some(only), None) = (returns.next(), returns.next()) else {

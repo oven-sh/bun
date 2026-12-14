@@ -80,9 +80,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     pub(crate) fn lower_file_statements(&mut self) {
         let hir = self.file.hir;
-        self.count(None);
-        for (index, statement) in hir.ids(hir.body).enumerate() {
-            if self.is_moved_to_file_start(statement, statements_behind(hir.body, index as u32))
+        for statement in hir.ids(hir.body) {
+            if module::is_moved_to_file_start(self.file, statement)
                 && !self.file.decisions().is_dead_stmt(statement)
             {
                 self.lower_statement_in_place(statement, IdList::EMPTY);
@@ -102,15 +101,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         statement: StmtId,
         behind: IdList<StmtId>,
     ) {
-        if !self.is_moved_to_file_start(statement, behind) {
+        if !module::is_moved_to_file_start(self.file, statement) {
             self.lower_statement_in_place(statement, behind);
         }
-    }
-
-    fn is_moved_to_file_start(&self, statement: StmtId, behind: IdList<StmtId>) -> bool {
-        let hir = self.file.hir;
-        let counted = (hir.ids(behind).next()).filter(|_| hir.is_count_statement(statement));
-        module::is_moved_to_file_start(self.file, counted.unwrap_or(statement))
     }
 
     fn lower_checks_of_left_out_store(&mut self, statement: StmtId) {
@@ -152,11 +145,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_statement_in_place(&mut self, statement: StmtId, behind: IdList<StmtId>) {
-        if let StmtKind::Expr(it) = self.file.hir[statement].kind
-            && self.file.hir.is_count(it)
-        {
-            return self.lower_count(it);
-        }
         if self.file.hir.is_in_jsdoc(self.file.hir[statement].start) {
             return;
         }

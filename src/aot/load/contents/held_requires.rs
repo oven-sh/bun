@@ -146,14 +146,13 @@ fn is_module_object(hir: &File<'_>, bound: &Bound<'_>, expression: ExprId) -> bo
 
 fn is_handed_on(hir: &File<'_>, bound: &Bound<'_>, expression: ExprId) -> bool {
     match bound.parent_of_expr(expression) {
-        Parent::Expr(above) => match hir[above].kind {
+        Parent::Expr(above) => matches!(
+            hir[above].kind,
             ExprKind::Call(_)
-            | ExprKind::New(_)
-            | ExprKind::Array(_)
-            | ExprKind::Assign { op: None, .. } => true,
-            ExprKind::Binary { left, .. } if hir.is_count(left) => is_handed_on(hir, bound, above),
-            _ => false,
-        },
+                | ExprKind::New(_)
+                | ExprKind::Array(_)
+                | ExprKind::Assign { op: None, .. }
+        ),
         Parent::VarInit(_) | Parent::Prop(_) | Parent::MemberInit(_) => true,
         _ => false,
     }

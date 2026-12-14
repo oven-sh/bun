@@ -1,5 +1,4 @@
 use core::cell::{Cell, OnceCell, RefCell};
-use std::sync::Arc;
 
 use bun_io::Write as _;
 
@@ -20,12 +19,12 @@ use bun_dotenv as DotEnv;
 use bun_jsc::event_loop::TopLevelWaitError;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue};
-use bun_options_types::aot_options::{CoveredFiles, ReplacedByTests};
+use bun_options_types::aot_options::ReplacedByTests;
 use bun_options_types::context::{JunitSuites, ReactCompilerScope, TestEnvironment, TestGlobals};
 use bun_paths as bun_path;
 use bun_paths::{Path, dirname_or_root, without_trailing_sep};
 use bun_ptr::{CellExt as _, Interned};
-use bun_removable_features::{removable_body, removable_definition};
+use bun_removable_features::removable_body;
 use bun_resolver::fs::FileSystem;
 use bun_sys::{self, Fd, File};
 
@@ -2301,17 +2300,6 @@ extern "C" fn BunTest__codeCoverageForFile(
     })
 }
 
-/// `bun test --aot`
-#[inline(never)]
-#[unsafe(no_mangle)]
-extern "C" fn BunTest__countCompiledFile(
-    vm: &VirtualMachine,
-    description: &bun_core::String,
-) -> Option<Box<CountedText>> {
-    removable_definition!(CodeCoverage, BunTest__countCompiledFile);
-    vm.coverage.get()?.count_compiled(description.latin1())
-}
-
 /// For builds with assertions, which report `node:fs` and the like.
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__countInternalModule(
@@ -2336,6 +2324,18 @@ impl TestCommand {
             Output::is_github_action(),
             core::sync::atomic::Ordering::Relaxed,
         );
+
+        // `BUN_OPTIONS` in an env file reaches the second process, and the workers, which neither compile nor report.
+        if ctx.test_options.coverage.enabled
+            && !ctx.test_options.test_worker
+            && (run_compiled::is_requested(ctx) || run_compiled::runs_compiled_code())
+        {
+            bun_core::err_generic!(
+                "--aot does not support code coverage (--coverage, --coverage-reporter, --coverage-include, \"coverage\" in bunfig.toml)"
+            );
+            bun_core::note!("Measure coverage in a run without --aot");
+            Global::exit(1);
+        }
 
         if !ctx.test_options.test_worker && !run_compiled::is_second_process() {
             // print the version so you know its doing stuff if it takes a sec
@@ -2849,16 +2849,6 @@ impl TestCommand {
             }
             let preloads = find_files_of_preloads(vm, &ctx.preloads);
             if let Some(aot) = (ctx.bundler_options.aot.as_mut()).filter(|aot| !aot.checks_only) {
-                if (vm.coverage.get()).is_some_and(|it| it.ignores_source_maps()) {
-                    bun_core::warn!(
-                        "\"coverageIgnoreSourcemaps\" has no effect on code that runs compiled"
-                    );
-                }
-                aot.covered_files = vm.coverage.get().map(|it| {
-                    CoveredFiles(Arc::new(|path, loader| {
-                        it.will_load(path, loader, Origin::Memory).is_covered
-                    }))
-                });
                 aot.replaced_by_tests = find_what_tests_replace(has_window);
                 aot.replaced_by_tests.test_files =
                     test_files.iter().map(|path| (**path).to_vec()).collect();

@@ -222,7 +222,6 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     code.builds_executable = !input.aot.runs_in_place;
     code.preserves_symlinks = options.preserve_symlinks;
     code.ignores_declared_side_effects = options.ignore_dce_annotations;
-    code.runs_all_files_outside_packages = input.aot.covered_files.is_some();
     // As `bun run` and `bun test` transpile the same files.
     code.transpiles_by_working_directory = input.aot.runs_in_place;
     code.allows_es_module_mark = input.aot.checks_only || input.aot.runs_tests;

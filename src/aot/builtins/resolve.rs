@@ -202,7 +202,7 @@ pub fn passes_every_assertion(
     expression: ExprId,
     constant: Option<Constant>,
 ) -> bool {
-    let mut current = hir.without_counters(expression);
+    let mut current = expression;
     while let Some(operand) = hir.type_assertion_operand(current) {
         if let ExprKind::As { ty, .. } = hir[current].kind {
             let TypeNodeKind::Keyword(keyword) = hir[ty].kind else {

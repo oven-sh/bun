@@ -107,7 +107,6 @@ pub(super) fn goes_out_of_sight(
         };
         match hir[user].kind {
             _ if hir.type_assertion_operand(user) == Some(value) => {}
-            ExprKind::Binary { left, .. } if hir.is_count(left) => {}
             ExprKind::Binary {
                 op: BinOp::And,
                 left,
@@ -212,9 +211,6 @@ impl<'a, 's> ObjectsOutOfSight<'a, 's> {
     }
 
     pub(super) fn look_at(&mut self, expression: ExprId, kind: ExprKind) {
-        if self.request.hir.is_count(expression) {
-            return;
-        }
         if !matches!(
             kind,
             ExprKind::Ident(_) | ExprKind::Dot { .. } | ExprKind::Index { .. }

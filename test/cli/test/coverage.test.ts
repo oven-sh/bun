@@ -1482,9 +1482,7 @@ const rowsOf = (stderr: string) =>
     .split("\n")
     .filter(line => / (\d+\.\d\d|-) \|/.test(line))
     .map(line => line.replaceAll(" ", "").replaceAll("\\", "/"));
-/** But for those of the type checker and about `Bun.plugin`, which come where this file is run with `--aot`. */
-const messagesOf = (stderr: string) =>
-  stderr.split("\n").filter(line => /^(error|warn|note): (?!TS2|TS1\d{3}:|TS100079:)/.test(line));
+const messagesOf = (stderr: string) => stderr.split("\n").filter(line => /^(error|warn|note): /.test(line));
 
 // The check needs threads at the exit, and waits for them.
 const withoutLeakCheck = {
@@ -1908,6 +1906,14 @@ describe.concurrent("what is counted", () => {
     return check(programs, { "a.test.ts": `await import("./statements/moved.js").catch(() => {});` });
   });
 
+  test("code that is left out without coverage, and says what kind of module the file is", () => {
+    const programs = {
+      "branches/mentions.js": `«1»«0»if (typeof module === "object") {}\n1 ? «1»typeof module : «0»0;`,
+      "branches/members.ts": `enum E { A = 1, B = A ? «1»2 : «0»3 }\n«1»if (E.B === 2) {} else «0»module.exports = 1;`,
+    };
+    return check(programs, { "a.test.ts": imports(programs) });
+  });
+
   test("a file that runs though TypeScript reports a syntax error", () => {
     const programs = { "statements/lib.jsx": `/** @jsxRuntime classic */\n/** @jsx Object */\n«1»<p>></p>;` };
     return check(programs, { "a.test.ts": imports(programs) });
@@ -1922,6 +1928,7 @@ describe.concurrent("what is counted", () => {
         const all = (v?: unknown) => [«2»v ?? «1»OBJECT, «2»v ?? «1»OBJECT.a, «2»v ?? «1»LIST, v ? «1»DEFINED : «1»DEFINED.a];
         all(), «1»all(1) && «1»DOTTED["a"];
       `,
+      "branches/numbers.ts": `[0, 1].map(v => [v ? «1»OFFSET! ** 2 : «1»0, «2»v && «1»LIMIT!.toFixed(v)]);`,
       "branches/define.ts": `globalThis.a = LONG, v => [«0»v ?? «0»1, «0»v ?? «0»1, «0»v ?? «0»1];`,
       "branches/json.ts": `import { json } from "../macro.ts" with { type: "macro" };\nglobalThis.a = json(), v => [«0»v ?? «0»1, «0»v ?? «0»1, «0»v ?? «0»1];`,
     };
@@ -1931,6 +1938,7 @@ describe.concurrent("what is counted", () => {
       export const object = () => ({ a: 1, list: [2, 3] });
       export const json = () => Response.json(${long});`;
     const flags = ["--define", `DEFINED={"a":[{}]}`, "--define", `LONG=${long}`, "--define", "DOTTED.a=1"];
+    flags.push("--define=OFFSET=-1", "--define=LIMIT=5");
     // A macro that returns a Response leaks.
     return check(programs, { "macro.ts": macro, "a.test.ts": imports(programs) }, { flags, env: withoutLeakCheck });
   });
@@ -2040,6 +2048,17 @@ test.concurrent("the code that runs does not change", async () => {
   expect(plain.stdout).toContain("no stack overflow");
   expect(covered.stdout).toBe(plain.stdout);
   expect(covered.exitCode).toBe(0);
+});
+
+test.concurrent("an error quotes the code as it is written", async () => {
+  const calls = [`o[true && "n"]()`, "o.n((0 || -1) ** 2)", "o.n(1 && 0 ? 1 : 2)", "o.n(o.a ?? (o.b || 1))"];
+  using dir = tempDir("cov-quoted", {
+    "lib.js": `export default [${calls.map(it => `o => ${it}`)}];`,
+    "a.test.js": `import all from "./lib.js"; for (const it of all) try { it({}); } catch (e) { console.log(e.message); }`,
+  });
+  const { stdout, exitCode } = await bun(String(dir), ["test", "--coverage"]);
+  expect(stdout.match(/(?<=\(In ').*?(?=',)/g)).toEqual(calls);
+  expect(exitCode).toBe(0);
 });
 
 test.concurrent.each([

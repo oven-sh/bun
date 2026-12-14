@@ -30,7 +30,6 @@ use self::function_table::FunctionTable;
 pub(crate) use self::shown_names::MARK_OF_MINIFIED_NAME;
 use self::shown_names::ShownNames;
 use super::class::{ClassState, find_fields_under_signed_members};
-use super::counted_places::CountedPlaces;
 use super::fragment::{FragmentBuilder, ModuleFragment};
 use super::function::{ConstsOfPrefixes, StatementsThatNest, ValuesThatConstsWereFollowedTo};
 use super::layouts::{LayoutState, NamesCreatedOnExports};
@@ -244,7 +243,6 @@ pub(crate) struct FileLowering<'a, 'c, 'p, 's> {
     pub(in crate::lower) statements_that_nest: OnceCell<StatementsThatNest>,
     pub(in crate::lower) values_that_consts_were_followed_to: ValuesThatConstsWereFollowedTo,
     pub(in crate::lower) consts_of_prefixes: ConstsOfPrefixes,
-    pub(in crate::lower) counted_places: Option<CountedPlaces<'a>>,
     pub(in crate::lower) quoted_sources: QuotedSources,
     pub(in crate::lower) written_path: Vec<u8>,
     pub(in crate::lower) known_helpers_lowered: KnownHelpersLowered,
@@ -353,15 +351,12 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         let compiled = queries.files().compiled(file);
         let compiled = compiled.expect("only compiled files are lowered");
         let file_inputs = inputs.files[file.idx()].expect("every lowered file has its inputs");
-        let is_counted = inputs.sources.is_in_coverage_report(file);
         let ScopesOfFile {
             analysis: scopes,
             fields_under_signed_members,
         } = scopes;
-        let counted_places = inputs.sources.counted(file).map(CountedPlaces::of);
         let simplified_expressions = match shared {
             Some(shared) => Arc::clone(&shared.simplified_expressions),
-            None if is_counted => Arc::default(),
             None => {
                 let removable = Removable::of_file(
                     queries.files(),
@@ -418,7 +413,6 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             statements_that_nest: OnceCell::new(),
             values_that_consts_were_followed_to: ValuesThatConstsWereFollowedTo::default(),
             consts_of_prefixes: ConstsOfPrefixes::default(),
-            counted_places,
             quoted_sources: QuotedSources::default(),
             written_path: Vec::new(),
             known_helpers_lowered: KnownHelpersLowered::default(),

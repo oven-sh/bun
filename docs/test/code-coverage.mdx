@@ -95,7 +95,7 @@ Methods and arrow functions have names like `Cart.total`. Istanbul calls them `(
 - Code that runs in a subprocess
 - Code that runs in a [macro](/bundler/macros)
 
-Code that runs in a `Worker` is measured.
+Code that runs in a `Worker` is measured. [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) doesn't support coverage and exits with an error.
 
 ### Files That Are Not Measured
 

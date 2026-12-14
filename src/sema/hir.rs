@@ -1533,9 +1533,6 @@ pub struct Call {
 /// [`Call::close_pos`] of a tagged template whose last piece of text is missing or unterminated (`callIsIncomplete`).
 pub const INCOMPLETE_TEMPLATE: u32 = u32::MAX - 1;
 
-/// [`Call::close_pos`] of what adds to a counter of `bun test --coverage`. The callee is its number.
-pub const COUNTS_COVERAGE: u32 = u32::MAX - 2;
-
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PropKey {
     None,
@@ -3200,8 +3197,6 @@ pub struct FileIn<S: Storage> {
     /// A script for its project that a build runs as a module. Set by the loader.
     pub script_for_project: Option<ScriptContent>,
     pub runs_beside_loader: bool,
-    /// Without any, looking for one reads no node, which could parse a trimmed file again.
-    pub has_counters: bool,
     pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
     pub imported_requires: S::Few<ImportedRequire>,
@@ -3983,21 +3978,6 @@ impl FileBuilder {
     pub fn pat(&mut self, kind: PatKind, pos: u32, end: u32) -> PatId {
         self.add_pat_node(Pat { kind, pos, end })
     }
-    pub fn add_count(&mut self, counter: u32, pos: u32) -> ExprId {
-        self.has_counters = true;
-        let number = ExprKind::Number(self.number(counter.into()));
-        let callee = self.expr(number, pos, pos);
-        let call = self.add_call(Call {
-            callee,
-            args: IdList::EMPTY,
-            type_args: ListAt::EMPTY,
-            close_pos: COUNTS_COVERAGE,
-            chain: Chain::No,
-            is_pure: false,
-        });
-        self.expr(ExprKind::Call(call), pos, pos)
-    }
-
     pub fn number(&mut self, value: f64) -> u32 {
         self.numbers.push(value);
         self.numbers.len() as u32 - 1
@@ -4146,7 +4126,6 @@ macro_rules! file_in_storage {
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
-            has_counters: $this.has_counters,
             script_for_project: $this.script_for_project,
             runs_beside_loader: $this.runs_beside_loader,
             unknown_imports_of_texts: $few!($this.unknown_imports_of_texts),
@@ -4303,7 +4282,6 @@ impl FileBuilder {
             is_flow,
             check_directive,
             is_forced_module,
-            has_counters,
             script_for_project,
             runs_beside_loader,
             unknown_imports_of_texts,
@@ -4415,7 +4393,6 @@ impl FileBuilder {
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();
-        *has_counters = Default::default();
         *script_for_project = Default::default();
         *runs_beside_loader = Default::default();
         unknown_imports_of_texts.clear();

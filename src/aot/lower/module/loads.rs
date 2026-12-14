@@ -223,7 +223,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut modules: Vec<SpelledModule> = Vec::new();
         let mut stack = vec![root];
         while let Some(alternative) = stack.pop() {
-            let alternative = hir.skip_counters_and_type_assertions(alternative);
+            let alternative = self.skip_type_syntax(alternative);
             if let ExprKind::Cond { branches, .. } = hir[alternative].kind {
                 let Branches { yes, no } = hir.branches(branches);
                 stack.extend([no, yes]);
@@ -314,7 +314,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn is_name_read_by_transpiler(&self, name: ExprId) -> bool {
-        let name = self.hir.skip_counters_and_type_assertions(name);
+        let name = self.hir.skip_type_assertions(name);
         if (self.decisions()).is_constant_under_minify_syntax(self.hir, name) {
             return true;
         }
@@ -3112,7 +3112,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) {
         let name = self.file.hir.skip_type_assertions(name);
         self.lower_conditional_arms(name, false, &mut |this, arm| {
-            let arm = this.lower_counters(arm);
             let inner = this.file.hir.skip_type_assertions(arm);
             let is_choice = matches!(this.file.hir[inner].kind, ExprKind::Cond { .. });
             if let Some(text) = this
@@ -3258,7 +3257,8 @@ fn lower_tested_call(
     match hir[id].chain {
         Chain::Start => {
             let exit = chain_exit.expect("an optional call has the exit of its chain");
-            callee.function = lowering.branch_if_nullish(callee.function, exit);
+            let function = callee.function;
+            callee.function = lowering.branch_if_nullish(function, exit);
         }
         Chain::No | Chain::Continue => {}
     }

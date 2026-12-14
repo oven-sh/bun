@@ -491,10 +491,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 };
                 member::lower_member(self, expression, exit)
             }
-            ExprKind::Call(_) if hir.is_count(expression) => {
-                self.lower_count(expression);
-                self.builder.undefined()
-            }
             ExprKind::Call(site) => match hir[site].chain {
                 Chain::No => match self.file.find_emitted_enum(expression) {
                     Some(found) => self.lower_call_of_emitted_enum(&found),
@@ -515,10 +511,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         Some(operand) => self.lower_expression_in(operand, evaluation),
                         None => self.lower_logical(expression, ResultUsage::Value, evaluation.tail),
                     }
-                }
-                BinOp::Comma if hir.without_counters(expression) != expression => {
-                    let value = self.lower_counters(expression);
-                    self.lower_expression_in(value, evaluation)
                 }
                 BinOp::Comma => {
                     if let Some(copied) = self.file.hir.copied_factory_of(expression) {
@@ -571,7 +563,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> Option<ExprId> {
         evaluation.name?;
         let hir = self.file.hir;
-        if self.file.counts_executions() || self.file.stands_as_written(hir[operator].pos) {
+        if self.file.stands_as_written(hir[operator].pos) {
             return None;
         }
         let decisions = self.file.decisions();
@@ -822,7 +814,7 @@ impl FileLowering<'_, '_, '_, '_> {
         names_below_top_level: bool,
         is_below_void: bool,
     ) -> bool {
-        if self.counts_executions() || self.is_in_known_evaluation(expression) {
+        if self.is_in_known_evaluation(expression) {
             return false;
         }
         let hir = self.hir;

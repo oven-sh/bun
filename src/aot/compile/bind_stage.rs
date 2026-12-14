@@ -1664,7 +1664,6 @@ impl Build<'_> {
         let mut known_helpers = KnownHelpers::compute_below_added_names(
             view.files(),
             &contents.names_added_to_builtins,
-            &|file| view.sources.is_in_coverage_report(file),
             &in_parallel,
         );
         known_helpers.keep_private_states_in_collections(&contents.replaced_builtins);

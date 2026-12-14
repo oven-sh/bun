@@ -167,7 +167,6 @@ dependencies = [
  "bun_base64",
  "bun_builtin_sources",
  "bun_bundler",
- "bun_code_coverage",
  "bun_collections",
  "bun_core",
  "bun_glob",

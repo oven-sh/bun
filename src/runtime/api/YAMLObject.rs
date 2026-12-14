@@ -85,10 +85,9 @@ enum Space {
 impl Space {
     fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_indent(global)?;
-        if space.is_number() {
+        if let Some(num_f) = space.get_number() {
             // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
             // toInt32() wraps large values and Infinity to 0, which is wrong.
-            let num_f = space.as_number();
             if num_f.is_nan() || num_f < 1.0 {
                 // handles NaN, -Infinity, 0, negatives
                 return Ok(Space::Minified);
@@ -359,13 +358,12 @@ impl<'a> Stringifier<'a> {
             return Ok(());
         }
 
-        if unwrapped.is_number() {
-            if unwrapped.is_int32() {
-                self.builder.append_int(unwrapped.as_int32());
+        if let Some(num) = unwrapped.get_number() {
+            if let Some(int) = unwrapped.get_int32() {
+                self.builder.append_int(int);
                 return Ok(());
             }
 
-            let num = unwrapped.as_number();
             if num.is_infinite() && num.is_sign_negative() {
                 self.builder.append_latin1(b"-.inf");
                 // } else if num.is_infinite() && num.is_sign_positive() {
@@ -390,8 +388,8 @@ impl<'a> Stringifier<'a> {
                 .into());
         }
 
-        if unwrapped.is_boolean() {
-            if unwrapped.as_boolean() {
+        if let Some(boolean) = unwrapped.get_boolean() {
+            if boolean {
                 self.builder.append_latin1(b"true");
             } else {
                 self.builder.append_latin1(b"false");

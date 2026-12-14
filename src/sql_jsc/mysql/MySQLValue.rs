@@ -158,8 +158,7 @@ impl<'a> Value<'a> {
             return Ok(Value::String(json.into_utf8()));
         }
 
-        if value.is_number() {
-            let number = value.as_number();
+        if let Some(number) = value.get_number() {
             let is_safe_integer =
                 number.trunc() == number && number.abs() <= bun_jsc::MAX_SAFE_INTEGER as f64;
             // -0 stays a double, an integer type would drop its sign

@@ -12,6 +12,7 @@ import { built, slot, spawned } from "../harness/commands";
 import { afterAll } from "../harness/default-timeout";
 import { buildFlags } from "../harness/flags";
 import "../harness/real-executables";
+import { removedAtTheEnd } from "../harness/run";
 import { describe, test } from "../supported";
 import { findImage, imageHeader } from "./compiled-image";
 import { entryPoints, outputOn, project, projectToObfuscate } from "./cross-compile-project";
@@ -144,6 +145,7 @@ describe(`on ${self}`, () => {
 
   async function runBuiltBy(host: string, what: string) {
     const path = join(folder, exe(`${what}-by-${host}`, self));
+    await using _ = removedAtTheEnd(path);
     writeFileSync(path, Bun.gunzipSync(receive(what, host, self)), { mode: 0o755 });
     const { stdout, stderr, exitCode } = await spawned([path], folder, {
       ...env,

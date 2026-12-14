@@ -1033,7 +1033,8 @@ function getCrossCompileSteps(
         ...(isWindows
           ? // The agent ends a batch script behind the first line that fails.
             [`${runTest} || (cd ${folder} & ${upload} & exit /b 1)`, `cd ${folder}`, `${upload} || exit /b 1`]
-          : ["status=0", `${runTest} || status=$$?`, `cd ${folder}`, upload, "exit $$status"]),
+          : // A Mac keeps its disk, and other jobs share it.
+            ["status=0", `${runTest} || status=$$?`, `cd ${folder}`, upload, "rm -f *.zip *.gz", "exit $$status"]),
       ],
     };
   };

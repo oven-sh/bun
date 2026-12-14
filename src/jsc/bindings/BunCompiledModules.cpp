@@ -2007,7 +2007,7 @@ static JSValue createLoadError(JSGlobalObject* realm, const String& path)
     // The engine parses the text of a JSON file next, and what that throws stays thrown.
     if (source.result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         auto scope = DECLARE_THROW_SCOPE(realm->vm());
-        JSC::JSONParseWithException(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
+        JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
         RELEASE_AND_RETURN(scope, JSValue());
     }
     return {};

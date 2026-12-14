@@ -47,7 +47,7 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "node_zlib_binding.bind.ts", "NativeZstd"),
   ),
   extendAll(
-    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer"],
+    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer", "Date"],
     "%ZipEncoder%",
     "%ZipIndex%",
     "%ZipMember%",

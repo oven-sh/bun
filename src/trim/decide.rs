@@ -39,6 +39,17 @@ const TEST_RUNNER_RETAINED_BY_NAME: Feature = Feature::Test;
 // A path that is computed at run time may name a data file on disk: JSON, TOML, text.
 const LOADS_FILES_FROM_DISK: Feature = Feature::DataFileLoaders;
 
+// What is made with the first is guarded by the second as well, where the trim table has no edge that says so.
+const NEEDED_ALONG_WITH: [(Feature, Feature); 5] = [
+    // The engine parses the JSON files itself.
+    (LOADS_FILES_FROM_DISK, Feature::JsonParse),
+    // These hand out a Date.
+    (Feature::Cookie, Feature::Date),
+    (Feature::Cron, Feature::Date),
+    (Feature::S3Client, Feature::Date),
+    (Feature::Test, Feature::Date),
+];
+
 // It may also name a file with code, which is transpiled and interpreted. Of Bun's APIs such a file finds what the program uses, like evaluated text.
 const RUNS_FILES_FROM_DISK: [Feature; 4] = [
     LOADS_FILES_FROM_DISK,
@@ -100,6 +111,7 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     }
     close(&mut retained, edges);
     retain_what_its_executables_enter(&mut retained);
+    retain_what_is_needed_along_with(&mut retained);
     close(&mut retained, edges);
 
     let mut unretained = FeatureSet::EMPTY;
@@ -226,6 +238,18 @@ fn retain_what_its_executables_enter(retained: &mut RetainedFeatures) {
             &Feature::all_entered_from(EnteredFrom::CompiledCode),
             reason,
         );
+    }
+}
+
+fn retain_what_is_needed_along_with(retained: &mut RetainedFeatures) {
+    for (feature, needed) in NEEDED_ALONG_WITH {
+        if retained.set.contains(feature) {
+            let reason = RetainReason::NeededBy {
+                feature,
+                strength: EdgeStrength::AbortingGuard,
+            };
+            retained.insert(needed, reason);
+        }
     }
 }
 
@@ -686,6 +710,7 @@ mod tests {
         let expected = decide_request(&used, &removing_unused()).unused;
         assert_eq!(by_name.unused, expected);
         assert!(!by_name.unused.contains(Feature::DataFileLoaders));
+        assert!(!by_name.unused.contains(Feature::JsonParse));
         assert!(by_name.unused.contains(Feature::RuntimeTranspiler));
         assert!(by_name.unused.contains(Feature::Interpreter));
     }

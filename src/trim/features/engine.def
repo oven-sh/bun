@@ -237,3 +237,5 @@ feature OrderRecorder "what --aot-record-order adds: the recorder of an order fi
   entered-from startup
 
 feature Date "Date, except Date.now and Date.UTC"
+
+feature JSONParse "JSON.parse"

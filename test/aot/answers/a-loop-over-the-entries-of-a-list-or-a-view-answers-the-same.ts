@@ -2,7 +2,7 @@
 // # entries(), keys() and values() of lists and typed arrays, taken apart by a pattern or whole: every class of elements, heirs, own methods, holes, and a list or a buffer that changes inside the loop.
 // # At the end the shell runs the same text itself: every answer is the same.
 // # RUN: run-in-shell $SHELL
-// # CHECK: 1082 of 1082 of 1082
+// # CHECK: 1083 of 1083 of 1083
 // # CHECK-NEXT: exited with 0
 declare function report(value: unknown): void;
 function tell(f: () => unknown) { try { report(String(f())); } catch (e) { report((e as Error).name); } }
@@ -29,3 +29,4 @@ for (const act of [(l: any) => l.push(9), (l: any) => l.pop(), (l: any) => (l.le
 for (const K of [Uint8Array, Float64Array, BigInt64Array] as any[]) for (const way of [ent, keys, vals]) { tell(() => { const v = new K(4); return way(v, (n: number) => { if (n === 1) v.buffer.transfer(); }); }); tell(() => { const v = new K(4); v.buffer.transfer(); return way(v); }); tell(() => { const b = new (ArrayBuffer as any)(32, { maxByteLength: 64 }), v = new K(b); return way(v, (n: number) => { if (n === 1) b.resize(8); }); }); tell(() => { const b = new (ArrayBuffer as any)(16, { maxByteLength: 64 }), v = new K(b); return way(v, (n: number) => { if (n === 1) b.resize(32); }); }); tell(() => { const b = new (ArrayBuffer as any)(32, { maxByteLength: 64 }), v = new K(b, 8, 2); return way(v, (n: number) => { if (n === 0) b.resize(8); }); }); }
 for (let i = 0; i < 30; i++) { tell(() => k.u8(new Uint8Array(i).fill(3))); tell(() => k.f64(new Float64Array(i).fill(1.5))); tell(() => k.nums(Array.from({ length: i }, (_, j) => j % 3 ? j : j + .5))); tell(() => k.nums(Array.from({ length: i }, (_, j) => j))); tell(() => k.names(Array.from({ length: i }, (_, j) => "n" + j))); tell(() => k.viewKeys(new Uint8Array(i))); tell(() => k.viewVals(new Int16Array(i).fill(-2))); tell(() => k.push(Array.from({ length: i }, (_, j) => j))); tell(() => k.put(Array.from({ length: i }, (_, j) => j))); tell(() => k.text(new Uint8Array(i).fill(1))); }
 tell(() => k.u8([1, 2, 3] as any)); tell(() => k.nums(new Uint8Array([1, 2]) as any)); tell(() => k.nums(["a", 1] as any)); tell(() => k.nums([1, , 3] as any)); tell(() => k.u8(null)); tell(() => k.f64(new Map([[1, 2]]) as any)); tell(() => k.names([1, 2] as any)); tell(() => k.row([[1, 2], [3, 4]])); tell(() => k.row([new Uint8Array([1, 2]), [3.5]])); tell(() => k.objs([{ a: 1 }, { a: 2.5 }])); tell(() => k.objs([{ a: 1 }, null])); tell(() => k.strs(["x", "y"])); tell(() => [...k.gen([1, 2])].map(t).join()); tell(() => [...k.gen(new Uint8Array([1, 2]))].map(t).join()); tell(() => h.sum(new Float32Array([1, 2]))); tell(() => h.ent("abc")); tell(() => h.ent(Object.assign([1, 2], { entries: () => [[7, 7]] })));
+report("end");

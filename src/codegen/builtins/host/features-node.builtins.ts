@@ -23,7 +23,7 @@ export default b.declarations(
   ),
 
   extendAll(
-    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText"],
+    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText", "Profilers"],
     ...nativeBindings("Cpp", "NodeVM.cpp", "Bun::createNodeVMBinding"),
   ),
   extendAll(["NodeVm"], "node:vm"),

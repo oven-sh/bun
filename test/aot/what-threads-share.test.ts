@@ -170,6 +170,10 @@ describe.concurrent("nothing else is shared", () => {
         import data from "./data.json";
         console.log(new Thread(() => nameOf(squares[data.list[0].at])).join() === "nine");`,
     },
+    "the value of a promise that join() returns": `
+      const list = await new Thread(async () => [1]).join(); // either
+      list.push(2);
+      console.log(list.length === 2);`,
     "a failure that only the main thread joins": `
       try {
         new Thread(() => { throw new Error(); }).join();
@@ -451,6 +455,13 @@ inBothModes("the engine itself uses", flags => {
     const thread = new Thread(() => void ${adopt});
     value.added = 1; // shared
     console.log(!thread.join());`;
+  const rejecting = (entry: string, joined: string) => `${lose}
+    const thread = new Thread(${entry});
+    const promise = ${joined}.join();
+    await promise.catch( // shared
+      ({ inner }) =>
+        void (inner.added = 1)); // shared
+    console.log(true);`;
   const throwing = (value: string, alias = "value") => `${lose}
     const value = ${value}, alias = ${alias};
     const thread = new Thread(() => { throw value; });
@@ -463,6 +474,12 @@ inBothModes("the engine itself uses", flags => {
     "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
     "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
     "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
+    "the reason of a promise that join() returns": rejecting(`() => Promise.reject({ inner: {} })`, `thread`),
+    "the reason of an async function that is joined": rejecting(`async () => { throw { inner: {} }; }`, `thread`),
+    "the reason of a promise that untracked code joins": rejecting(
+      `() => Promise.reject({ inner: {} })`,
+      `lose(thread)`,
+    ),
     "an object that a thread throws": throwing(`{}`),
     "an error that a thread throws": throwing(`new Error()`),
     "an untracked object that a thread throws": throwing(`lose({})`),

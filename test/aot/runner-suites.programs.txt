@@ -314,6 +314,7 @@ test/bundler/bundler_compile.test.ts: bundler > compile/ImportDeferBytecode+cjs
 test/bundler/bundler_compile.test.ts: bundler > compile/ImportDeferBytecode+esm
 test/bundler/bundler_compile.test.ts: bundler > compile/NonAsciiChunkReadsBackAsUTF8
 test/bundler/bundler_compile.test.ts: bundler > compile/RuntimeRequireEmbeddedCJS+bytecode
+test/bundler/bundler_compile.test.ts: bundler > compile/SourcePhaseImportOfEmbeddedWasm
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBothTsconfigAndPackageJson
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigDefault
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabled

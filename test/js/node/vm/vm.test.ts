@@ -15,6 +15,7 @@ import {
   runInThisContext,
   Script,
   SourceTextModule,
+  SyntheticModule,
 } from "node:vm";
 
 function capture(_: any, _1?: any) {}
@@ -4034,5 +4035,77 @@ describe("import attributes with an array-index key", () => {
     const attributes = await promise;
     expect(attributes).toEqual({ 0: "a", custom: "b" });
     expect(attributes[0]).toBe("a");
+  });
+});
+
+describe("import phases", () => {
+  test("SourceTextModule.moduleRequests has an entry for each phase of a specifier", () => {
+    const mod = new SourceTextModule('import source x from "dep"; import y from "dep";');
+    expect(mod.moduleRequests).toEqual([
+      { specifier: "dep", attributes: {}, phase: "source" },
+      { specifier: "dep", attributes: {}, phase: "evaluation" },
+    ]);
+  });
+
+  // Only a WebAssembly module has a module source. As in Node.js, link() is what rejects.
+  test.each([
+    [
+      "a SourceTextModule",
+      (context: { ran: string[] }) => new SourceTextModule('ran.push("dep");', { context, identifier: "dep" }),
+    ],
+    [
+      "a SyntheticModule",
+      (context: { ran: string[] }) =>
+        new SyntheticModule([], () => void context.ran.push("dep"), { context, identifier: "dep" }),
+    ],
+  ])("a source import that is linked to %s fails and evaluates neither module", async (_, makeDependency) => {
+    const context = createContext({ ran: [] as string[] });
+    const main = new SourceTextModule('import source x from "dep"; ran.push("main");', { context });
+    const dependency = makeDependency(context);
+    const error = await main.link(() => dependency).catch(error => error);
+    expect({ name: error?.name, code: error?.code, message: error?.message }).toEqual({
+      name: "SyntaxError",
+      code: "ERR_SOURCE_PHASE_NOT_DEFINED",
+      message: "Source phase import object is not defined for module 'dep'",
+    });
+    expect(main.status).toBe("unlinked");
+    expect(context.ran).toEqual([]);
+  });
+
+  test("importModuleDynamically receives the phase as its fourth argument", async () => {
+    const phases: Record<string, unknown> = {};
+    const script = new Script('Promise.allSettled([import.source("a"), import("b")])', {
+      importModuleDynamically: ((specifier: string, _referrer: unknown, _attributes: unknown, phase: unknown) => {
+        phases[specifier] = phase;
+        return new SyntheticModule([], () => {});
+      }) as any,
+    });
+    const [source, evaluation] = await script.runInThisContext();
+    expect(phases).toEqual({ a: "source", b: "evaluation" });
+    expect(source.reason?.code).toBe("ERR_SOURCE_PHASE_NOT_DEFINED");
+    expect(evaluation.status).toBe("fulfilled");
+  });
+
+  test("import.source() in code that only the engine parses gives the WebAssembly.Module", async () => {
+    using dir = tempDir("vm-import-source", {
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "add.wasm": Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x6a, 0x0b,
+      ]),
+    });
+    const code = `import.source(${JSON.stringify(join(String(dir), "add.wasm"))})`;
+    const [fromScript, fromFunction, fromEval] = await Promise.all([
+      new Script(code, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInThisContext(),
+      new Function(`return ${code}`)(),
+      (0, eval)(code),
+    ]);
+    expect(fromScript).toBeInstanceOf(WebAssembly.Module);
+    expect((new WebAssembly.Instance(fromScript).exports.add as Function)(2, 3)).toBe(5);
+    expect([fromFunction === fromScript, fromEval === fromScript]).toEqual([true, true]);
+    // Like import(), it needs the option in a Script.
+    const error = await new Script(code).runInThisContext().catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING" });
   });
 });

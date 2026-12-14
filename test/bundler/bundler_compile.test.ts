@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
@@ -183,6 +184,28 @@ describe("bundler", () => {
       },
     });
   }
+  // The executable embeds add.wasm. Its source phase is read from there: the file is gone when the executable runs.
+  itBundled("compile/SourcePhaseImportOfEmbeddedWasm", {
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import file from "./add.wasm";
+        const mod = await import.source(file);
+        const { add } = new WebAssembly.Instance(mod).exports;
+        console.log(typeof file, mod instanceof WebAssembly.Module, (add as Function)(2, 3));
+      `,
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "/add.wasm": Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x6a, 0x0b,
+      ]),
+    },
+    onAfterBundle(api) {
+      rmSync(api.join("add.wasm"));
+    },
+    run: { stdout: "string true 5", stderr: "" },
+  });
   // --bytecode selects cjs output. A wrapped CommonJS file that starts with "use strict"
   // keeps the directive in its wrapper, so the embedded bytecode runs it as strict code.
   itBundled("compile/BytecodeKeepsUseStrictOfWrappedCommonJS", {

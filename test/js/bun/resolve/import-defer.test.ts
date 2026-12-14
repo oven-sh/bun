@@ -1,13 +1,35 @@
 // TC39 proposal-defer-import-eval (Stage 3) — static `import defer * as ns from "..."`
 // https://tc39.es/proposal-defer-import-eval/
+// TC39 proposal-source-phase-imports (Stage 3): `import source x from "..."` and `import.source("...")`
+// https://tc39.es/proposal-source-phase-imports/
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir, type DirectoryTree } from "harness";
 
-async function run(files: Record<string, string>, entry = "main.js") {
+// (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+const ADD_WASM = Buffer.from([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02,
+  0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20,
+  0x01, 0x6a, 0x0b,
+]);
+
+// (module (import "./does-not-exist.js" "f" (func)) (func unreachable) (start 1))
+const IMPORTING_WASM = Buffer.from([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x19, 0x01, 0x13, 0x2e,
+  0x2f, 0x64, 0x6f, 0x65, 0x73, 0x2d, 0x6e, 0x6f, 0x74, 0x2d, 0x65, 0x78, 0x69, 0x73, 0x74, 0x2e, 0x6a, 0x73, 0x01,
+  0x66, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x01, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b,
+]);
+
+// The magic number and the version of a module, then bytes that are no section.
+const INVALID_WASM = Buffer.concat([
+  Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+  Buffer.from("garbage"),
+]);
+
+async function run(files: DirectoryTree, entry = "main.js", args: string[] = []) {
   using dir = tempDir("import-defer", files);
   await using proc = Bun.spawn({
-    cmd: [bunExe(), entry],
+    cmd: [bunExe(), ...args, entry],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -380,5 +402,597 @@ describe.concurrent("import defer", () => {
       expect(exitCode).not.toBe(0);
       expect(stderr.toLowerCase()).toContain("error");
     });
+  });
+});
+
+describe.concurrent("import.defer()", () => {
+  test("resolves to a deferred namespace and runs the module on the first read of an export", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        const ns = await import.defer("./dep.js");
+        console.log(Object.prototype.toString.call(ns));
+        console.log("before access");
+        console.log("value:", ns.value);
+        console.log("same:", (await import.defer("./dep.js")) === ns);
+      `,
+      "dep.js": `
+        console.log("dep evaluated");
+        export const value = 42;
+      `,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "[object Deferred Module]",
+      "before access",
+      "dep evaluated",
+      "value: 42",
+      "same: true",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("transpiler preserves 'import.defer()' in output", () => {
+    const out = new Bun.Transpiler({ loader: "js" }).transformSync(`const ns = await import.defer("./x");\n`);
+    expect(out).toBe(`const ns = await import.defer("./x");\n`);
+  });
+});
+
+describe.concurrent("import source", () => {
+  test("binds the WebAssembly.Module of the file", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source mod from "./add.wasm";
+        console.log("module:", mod instanceof WebAssembly.Module);
+        console.log("add:", new WebAssembly.Instance(mod).exports.add(2, 3));
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["module: true", "add: 5"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("import.source() resolves to the object that the static form binds", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source mod from "./add.wasm";
+        import { fromOtherModule, load } from "./other.js";
+        const first = await import.source("./add.wasm");
+        const computed = await import.source("./add" + ".wasm");
+        const several = await Promise.all([import.source("./add.wasm"), import.source("./add.wasm"), load()]);
+        console.log("same:", [fromOtherModule, first, computed, ...several].map(other => other === mod).join());
+      `,
+      "other.js": `
+        import source fromOtherModule from "./add.wasm";
+        export { fromOtherModule };
+        export const load = () => import.source("./add.wasm");
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["same: true,true,true,true,true,true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  // At the evaluation phase Bun loads a .wasm file as a file: the default export is its path.
+  test.each([
+    ["source phase first", `import source mod from "./add.wasm";\nimport file from "./add.wasm";`],
+    ["evaluation phase first", `import file from "./add.wasm";\nimport source mod from "./add.wasm";`],
+    [
+      "import.source() first",
+      `const mod = await import.source("./add.wasm");\nconst { default: file } = await import("./add.wasm");`,
+    ],
+    [
+      "import() first",
+      `const { default: file } = await import("./add.wasm");\nconst mod = await import.source("./add.wasm");`,
+    ],
+  ])("an evaluation phase import of the same file is still its path (%s)", async (_, imports) => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import path from "node:path";
+        ${imports}
+        console.log("file:", file === path.join(import.meta.dir, "add.wasm"));
+        console.log("module:", mod instanceof WebAssembly.Module);
+        console.log("again:", (await import("./add.wasm")).default === file, (await import.source("./add.wasm")) === mod);
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["file: true", "module: true", "again: true true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("import.source() of a module that is not WebAssembly rejects and does not evaluate it", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import path from "node:path";
+        for (const specifier of ["./dep.js", "./dep.cjs", "./data.json", "node:fs", "bun", "bun:sqlite"]) {
+          const error = await import.source(specifier).catch(error => error);
+          const message = error.message.replace(import.meta.dir + path.sep, "<dir>/");
+          console.log(specifier, "->", error instanceof SyntaxError, error.code, message);
+        }
+        console.log("evaluated:", globalThis.esm ?? 0, globalThis.cjs ?? 0);
+        await import("./dep.js");
+        await import("./dep.js");
+        require("./dep.cjs");
+        await import("./dep.cjs");
+        console.log("evaluated:", globalThis.esm, globalThis.cjs);
+      `,
+      "dep.js": `globalThis.esm = (globalThis.esm ?? 0) + 1;`,
+      "dep.cjs": `globalThis.cjs = (globalThis.cjs ?? 0) + 1;`,
+      "data.json": `{}`,
+    });
+    const message = (key: string) => `Source phase import object is not defined for module '${key}'`;
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      `./dep.js -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("<dir>/dep.js")}`,
+      `./dep.cjs -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("<dir>/dep.cjs")}`,
+      `./data.json -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("<dir>/data.json")}`,
+      `node:fs -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("node:fs")}`,
+      `bun -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("bun")}`,
+      `bun:sqlite -> true ERR_SOURCE_PHASE_NOT_DEFINED ${message("bun:sqlite")}`,
+      "evaluated: 0 0",
+      "evaluated: 1 1",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["./dep.js", "dep.js'"],
+    ["./dep.cjs", "dep.cjs'"],
+    ["./data.json", "data.json'"],
+    ["node:fs", "module 'node:fs'"],
+    ["bun", "module 'bun'"],
+    ["bun:sqlite", "module 'bun:sqlite'"],
+  ])("a static source import of %j fails before the importing module runs", async (specifier, key) => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        console.log("main evaluated");
+        import source mod from ${JSON.stringify(specifier)};
+      `,
+      "dep.js": `console.log("dep evaluated");`,
+      "dep.cjs": `console.log("dep evaluated");`,
+      "data.json": `{}`,
+    });
+    expect(stderr).toContain("SyntaxError: Source phase import object is not defined for module '");
+    expect(stderr).toContain(key);
+    expect(stderr).toContain('code: "ERR_SOURCE_PHASE_NOT_DEFINED"');
+    expect(stdout).toBe("");
+    expect(exitCode).toBe(1);
+  });
+
+  test("a file with invalid bytes rejects with WebAssembly.CompileError on every attempt", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import path from "node:path";
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const error = await import.source("./invalid.wasm").catch(error => error);
+          console.log("rejected:", error instanceof WebAssembly.CompileError);
+        }
+        console.log("file:", (await import("./invalid.wasm")).default === path.join(import.meta.dir, "invalid.wasm"));
+      `,
+      "invalid.wasm": INVALID_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["rejected: true", "rejected: true", "file: true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a file that is removed before the first source phase read rejects until it is back", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import fs from "node:fs";
+        import path from "node:path";
+        const file = path.join(import.meta.dir, "add.wasm");
+        // The evaluation phase import resolves the file and does not read it.
+        console.log("file:", (await import("./add.wasm")).default === file);
+        fs.renameSync(file, file + ".moved");
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const error = await import.source("./add.wasm").catch(error => error);
+          console.log("rejected:", error.code);
+        }
+        fs.renameSync(file + ".moved", file);
+        const mod = await import.source("./add.wasm");
+        console.log("add:", new WebAssembly.Instance(mod).exports.add(2, 3));
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "file: true",
+      "rejected: ENOENT",
+      "rejected: ENOENT",
+      "add: 5",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("does not load what the WebAssembly module imports and does not instantiate it", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source mod from "./importing.wasm";
+        console.log("imports:", JSON.stringify(WebAssembly.Module.imports(mod)));
+        console.log("same:", (await import.source("./importing.wasm")) === mod);
+        // The start function of the module traps.
+        try {
+          new WebAssembly.Instance(mod, { "./does-not-exist.js": { f() {} } });
+        } catch (error) {
+          console.log("start function traps:", error instanceof WebAssembly.RuntimeError);
+        }
+      `,
+      "importing.wasm": IMPORTING_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      'imports: [{"module":"./does-not-exist.js","name":"f","kind":"function"}]',
+      "same: true",
+      "start function traps: true",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a query string makes another module of the same file", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source plain from "./add.wasm";
+        import source query from "./add.wasm?x";
+        console.log("modules:", plain instanceof WebAssembly.Module, query instanceof WebAssembly.Module);
+        console.log("distinct:", plain !== query);
+        console.log("same:", (await import.source("./add.wasm")) === plain, (await import.source("./add.wasm?x")) === query);
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["modules: true true", "distinct: true", "same: true true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a re-exported source binding is the same object through every kind of import", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source mod from "./add.wasm";
+        import { mod as named } from "./reexport.js";
+        import { mod as viaStar } from "./star.js";
+        import * as ns from "./reexport.js";
+        import defer * as deferred from "./reexport.js";
+        console.log("same:", [named, viaStar, ns.mod, deferred.mod].map(other => other === mod).join());
+      `,
+      "reexport.js": `
+        import source mod from "./add.wasm";
+        export { mod };
+      `,
+      "star.js": `export * from "./reexport.js";`,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["same: true,true,true,true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a source binding is immutable", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source mod from "./add.wasm";
+        import { mod as reexported } from "./reexport.js";
+        try {
+          mod = 1;
+        } catch (error) {
+          console.log("own:", error instanceof TypeError);
+        }
+        try {
+          reexported = 1;
+        } catch (error) {
+          console.log("re-exported:", error instanceof TypeError);
+        }
+        console.log("module:", mod === reexported, mod instanceof WebAssembly.Module);
+      `,
+      "reexport.js": `
+        import source mod from "./add.wasm";
+        export { mod };
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["own: true", "re-exported: true", "module: true true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a source binding is set before any module of a cycle runs", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import source mod from "./add.wasm";
+        import { seen } from "./cycle.js";
+        export { mod };
+        console.log("seen:", seen);
+      `,
+      // This module runs first.
+      "cycle.js": `
+        import { mod } from "./main.js";
+        export const seen = mod instanceof WebAssembly.Module;
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["seen: true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("WebAssembly.Module inherits from %AbstractModuleSource%", () => {
+    const AbstractModuleSource = Object.getPrototypeOf(WebAssembly.Module);
+    expect(AbstractModuleSource.name).toBe("AbstractModuleSource");
+    expect(() => AbstractModuleSource()).toThrow(TypeError);
+    expect(() => new AbstractModuleSource()).toThrow(TypeError);
+    expect(Object.getPrototypeOf(WebAssembly.Module.prototype)).toBe(AbstractModuleSource.prototype);
+    const toStringTag = Object.getOwnPropertyDescriptor(AbstractModuleSource.prototype, Symbol.toStringTag)!.get!;
+    expect(toStringTag.call(new WebAssembly.Module(ADD_WASM))).toBe("WebAssembly.Module");
+    expect(toStringTag.call({})).toBeUndefined();
+    expect("AbstractModuleSource" in globalThis).toBe(false);
+  });
+
+  test("require() of an ES module that has a source import", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.cjs": `
+          const { mod, sum } = require("./esm.mjs");
+          console.log("module:", mod instanceof WebAssembly.Module);
+          console.log("sum:", sum);
+        `,
+        "esm.mjs": `
+          import source mod from "./add.wasm";
+          export const sum = new WebAssembly.Instance(mod).exports.add(2, 3);
+          export { mod };
+        `,
+        "add.wasm": ADD_WASM,
+      },
+      "main.cjs",
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["module: true", "sum: 5"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("require() of the file still gives its path after a source import", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.cjs": `
+          const path = require("node:path");
+          const file = require("./add.wasm");
+          console.log("before:", file === path.join(__dirname, "add.wasm"));
+          console.log("module:", require("./esm.mjs").mod instanceof WebAssembly.Module);
+          console.log("after:", require("./add.wasm") === file);
+        `,
+        "esm.mjs": `
+          import source mod from "./add.wasm";
+          export { mod };
+        `,
+        "add.wasm": ADD_WASM,
+      },
+      "main.cjs",
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual(["before: true", "module: true", "after: true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("works in a Worker", async () => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        const worker = new Worker(new URL("./worker.js", import.meta.url).href);
+        const { promise, resolve, reject } = Promise.withResolvers();
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = event => reject(new Error(event.message));
+        console.log(JSON.stringify(await promise));
+        worker.terminate();
+      `,
+      "worker.js": `
+        import source mod from "./add.wasm";
+        postMessage({
+          module: mod instanceof WebAssembly.Module,
+          same: (await import.source("./add.wasm")) === mod,
+          add: new WebAssembly.Instance(mod).exports.add(20, 22),
+        });
+      `,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({ module: true, same: true, add: 42 });
+    expect(exitCode).toBe(0);
+  });
+
+  test("a module that mock.module() replaces has no module source", async () => {
+    const { stderr, exitCode } = await run(
+      {
+        "mock.test.js": `
+          import { expect, mock, test } from "bun:test";
+          import path from "node:path";
+          test("the mock is what import() gives", async () => {
+            const file = path.join(import.meta.dir, "add.wasm");
+            mock.module(file, () => ({ default: "mocked" }));
+            const error = await import.source(file).catch(error => error);
+            expect(error.code).toBe("ERR_SOURCE_PHASE_NOT_DEFINED");
+            expect((await import(file)).default).toBe("mocked");
+          });
+        `,
+        "add.wasm": ADD_WASM,
+      },
+      "mock.test.js",
+      ["test"],
+    );
+    expect(stderr).toContain(" 1 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  describe("in TypeScript", () => {
+    test("works in .ts files", async () => {
+      const { stdout, stderr, exitCode } = await run(
+        {
+          "main.ts": `
+            import source mod from "./add.wasm";
+            const add = new WebAssembly.Instance(mod).exports.add as (a: number, b: number) => number;
+            console.log("add:", add(40, 2));
+            const dynamic: WebAssembly.Module = await import.source("./add.wasm");
+            console.log("same:", dynamic === mod);
+          `,
+          "add.wasm": ADD_WASM,
+        },
+        "main.ts",
+      );
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual(["add: 42", "same: true"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("an unused source import is removed from a .ts file and kept in a .js file", async () => {
+      const code = `
+        import source mod from "./missing.wasm";
+        console.log("main evaluated");
+      `;
+      const [ts, js] = await Promise.all([run({ "main.ts": code }, "main.ts"), run({ "main.js": code })]);
+      expect(ts).toEqual({ stdout: "main evaluated\n", stderr: "", exitCode: 0 });
+      expect(js).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("Cannot find module './missing.wasm'"),
+        exitCode: 1,
+      });
+    });
+  });
+
+  describe("'source' remains a valid identifier", () => {
+    // These were imports before source phase imports too: the binding is named "source".
+    test("as the name of a default, named or namespace import", async () => {
+      const { stdout, stderr, exitCode } = await run({
+        "main.js": `
+          import { source as viaDefault } from "./default.js";
+          import { source as viaDefaultAndNamed, a } from "./default-and-named.js";
+          import { source as viaNamed } from "./named.js";
+          import { source as viaNamespace } from "./namespace.js";
+          console.log(viaDefault, viaDefaultAndNamed, a, viaNamed, viaNamespace.a);
+        `,
+        "default.js": `import source from "./dep.js"; export { source };`,
+        "default-and-named.js": `import source, { a } from "./dep.js"; export { source, a };`,
+        "named.js": `import { source } from "./dep.js"; export { source };`,
+        "namespace.js": `import * as source from "./dep.js"; export { source };`,
+        "dep.js": `
+          export default "D";
+          export const a = "A";
+          export const source = "S";
+        `,
+      });
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual(["D D A S A"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("as the binding of a source import, and so does 'from'", async () => {
+      const { stdout, stderr, exitCode } = await run({
+        "main.js": `
+          import { source } from "./source.js";
+          import { from } from "./from.js";
+          console.log("same:", source instanceof WebAssembly.Module, source === from);
+        `,
+        "source.js": `import source source from "./add.wasm"; export { source };`,
+        "from.js": `import source from from "./add.wasm"; export { from };`,
+        "add.wasm": ADD_WASM,
+      });
+      expect(stderr).toBe("");
+      expect(stdout.split("\n").filter(Boolean)).toEqual(["same: true true"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test.each(["main.js", "main.cjs"])("import.source() and import.defer() do not make %s an ES module", async entry => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        // An octal literal is a syntax error in a module.
+        [entry]: `
+            console.log("sloppy:", 010, this === module.exports, typeof require);
+            import.source("./add.wasm").then(async mod => {
+              console.log("source:", mod instanceof WebAssembly.Module);
+              const ns = await import.defer("./dep.js");
+              console.log("defer:", Object.prototype.toString.call(ns));
+            });
+          `,
+        "dep.js": `export const value = 1;`,
+        "add.wasm": ADD_WASM,
+      },
+      entry,
+    );
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "sloppy: 8 true function",
+      "source: true",
+      "defer: [object Deferred Module]",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("syntax errors", async () => {
+    const accepted = [
+      ["js", `import source x from "./add.wasm";`],
+      ["ts", `import source x from "./add.wasm"; export const y: unknown = x;`],
+    ];
+    const rejected = [
+      ["js", `import source { a } from "./dep.js";`],
+      ["js", `import source * as ns from "./dep.js";`],
+      ["js", `import source x, { a } from "./dep.js";`],
+      ["js", `import source x;`],
+      // An escaped keyword is a name, so this is a default import followed by a name.
+      ["js", `import sourc\\u0065 x from "./add.wasm";`],
+      ["js", `import.source();`],
+      ["js", `new import.source("./dep.js");`],
+      ["js", `import.sources("./dep.js");`],
+      ["js", `export import source x from "./dep.js";`],
+      ["ts", `namespace X { import source x from "./dep.js"; }`],
+      ["ts", `export import source x from "./dep.js";`],
+    ];
+    const cases = [...accepted, ...rejected].map(([extension, code], index) => ({
+      file: `case-${index}.${extension}`,
+      code,
+    }));
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        import cases from "./cases.json";
+        // Bun rejects an import of a file that it cannot parse with a BuildMessage, or with an AggregateError of several.
+        const isSyntaxError = error => error.name === "BuildMessage" || error.name === "AggregateError";
+        for (const { file, code } of cases) {
+          const outcome = await import("./" + file).then(
+            () => "ok",
+            error => (isSyntaxError(error) ? "syntax error" : String(error)),
+          );
+          console.log(code, "=>", outcome);
+        }
+      `,
+      "cases.json": JSON.stringify(cases),
+      ...Object.fromEntries(cases.map(({ file, code }) => [file, code])),
+      "dep.js": `export default 1; export const a = 2;`,
+      "add.wasm": ADD_WASM,
+    });
+    expect(stderr).toBe("");
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      ...accepted.map(([, code]) => `${code} => ok`),
+      ...rejected.map(([, code]) => `${code} => syntax error`),
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["a macro", `import source x from "./macro.ts" with { type: "macro" };`],
+    ["a macro: specifier", `import source x from "macro:./macro.ts";`],
+    ["a specifier that bunfig.toml remaps to a macro", `import source x from "remapped";`],
+    ["bun:bundle", `import source x from "bun:bundle";`],
+  ])("%s cannot be imported at the source phase", async (_, statement) => {
+    const { stdout, stderr, exitCode } = await run({
+      "main.js": `
+        ${statement}
+        console.log("main evaluated");
+      `,
+      "macro.ts": `export default () => 1;`,
+      "bunfig.toml": `[macros]\n"remapped" = { "default" = "./macro.ts" }\n`,
+      "node_modules/remapped/package.json": `{ "name": "remapped", "main": "index.js" }`,
+      "node_modules/remapped/index.js": `module.exports.default = 1;`,
+    });
+    expect(stderr).toContain('cannot be imported with "import source"');
+    expect(stdout).toBe("");
+    expect(exitCode).toBe(1);
   });
 });

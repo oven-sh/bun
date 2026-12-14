@@ -1,6 +1,6 @@
 import { Glob } from "bun";
 import { describe, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isBroken, isLinux, nodeExe } from "harness";
+import { bunEnv, bunExe, isASAN, isBroken, isLinux, nodeExe, tempDir } from "harness";
 import { basename, join } from "path";
 
 describe.concurrent("AsyncLocalStorage passes context to callbacks", () => {
@@ -16,9 +16,11 @@ describe.concurrent("AsyncLocalStorage passes context to callbacks", () => {
   for (const filepath of files) {
     const file = basename(filepath).replaceAll("async-context-", "").replaceAll(".js", "");
     test(file, async () => {
+      using dir = tempDir("async-context", {});
       async function run(exe) {
         const { exited } = Bun.spawn({
           cmd: [exe, filepath],
+          cwd: String(dir),
           stdout: "inherit",
           stderr: "inherit",
           env: bunEnv,

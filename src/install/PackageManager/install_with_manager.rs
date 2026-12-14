@@ -23,7 +23,7 @@ use crate::lockfile_real::{Printer, printer as LockfilePrinter};
 use crate::package_install::Summary as PackageInstallSummary;
 use crate::package_manager::Options::Enable;
 use crate::package_manager::{Importer, Options, WorkspaceFilter};
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::resolvers::folder_resolver::FolderResolution;
 use crate::update_transitive::{
     DirectDependencies, TransitiveUpdate, enqueue_peer_rows, moved_targets_after_clean,
@@ -1981,13 +1981,10 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
                 continue;
             }
             let original_resolution: Resolution = resolutions[package_id as usize];
-            if original_resolution.tag != ResolutionTag::Npm {
+            let ResolutionKind::Npm(npm) = original_resolution.kind() else {
                 continue;
-            }
-            entry_ptr.set_original_version(
-                original_resolution.npm().version,
-                &lockfile.buffers.string_bytes,
-            );
+            };
+            entry_ptr.set_original_version(npm.version, &lockfile.buffers.string_bytes);
         }
     }
     PackageJSONEditor::record_catalog_originals(manager).unwrap_or_oom();
@@ -2315,7 +2312,7 @@ fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: 
     // A dropped registry package that is appended again asks for its tarball like a new package.
     let resolutions = before_first_clean.packages.items_resolution();
     for (id, resolution) in resolutions.iter().enumerate() {
-        if resolution.tag == ResolutionTag::Npm
+        if let ResolutionKind::Npm(npm) = resolution.kind()
             && package_after_clean(before_first_clean, cleaned, id as PackageID).is_none()
         {
             let name = before_first_clean.packages.items_name()[id];
@@ -2323,7 +2320,7 @@ fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: 
                 .network_dedupe_map
                 .remove(&Task::Id::for_npm_package(
                     before_first_clean.str(&name),
-                    resolution.npm().version,
+                    npm.version,
                 ));
         }
     }

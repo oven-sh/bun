@@ -3,6 +3,8 @@ import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { totalmem } from "node:os";
 import { join } from "node:path";
+import { locksEnvironment } from "../../../aot/hardened";
+import { withoutCoreDump } from "../../../aot/harness/without-core-dump";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 
 const run = (...cmd: string[]) => runWith({}, ...cmd);
@@ -774,6 +776,94 @@ test.concurrent.each(["mine[0] + mine.length !== 3", "seen.has(mine) || (i < 3 &
   },
   120_000,
 );
+
+describe("proof checks of the length of a typed array that another thread changes during a loop", () => {
+  const views = ["new Uint8Array(6)", "new Float64Array(6)", "Buffer.alloc(6)"];
+  const program = (change: string, afterLoop = "") => `
+    let view;
+    const rounds = new Int32Array(2);
+    ${views
+      .map(
+        (make, index) => `
+        const views${index} = [0, 1, 2].map(() => ${make});
+        function count${index}(round) {
+          const own = (view = views${index}[round]);
+          let turns = 0;
+          for (let i = 0; i < own.length; i++) {
+            turns += own[i] + 1;
+            if (i !== 2) continue;
+            Atomics.store(rounds, 0, round);
+            while (Atomics.load(rounds, 1) < round);
+          }
+          return turns ${afterLoop};
+        }`,
+      )
+      .join("")}
+    new Thread(() => {
+      try {
+        for (let round = 1; round <= 2; round++) {
+          while (Atomics.load(rounds, 0) !== round);
+          ${change};
+          Atomics.store(rounds, 1, round);
+        }
+      } finally {
+        Atomics.store(rounds, 1, 2);
+      }
+    });
+    for (let round = 1; round <= 2; round++) {
+      ${views.map((_, index) => `if (process.argv[2] === "${index}") console.log(count${index}(round));`).join("\n")}
+    }
+  `;
+
+  async function runForEachView(text: string, ...flags: string[]) {
+    using dir = await dirForExecutable("threads-length-of-view", { "views.js": text });
+    const executable = join(String(dir), isWindows ? "views.exe" : "views");
+    const args = ["--aot-harden=proof-checks", ...flags, join(String(dir), "views.js"), "--outfile", executable];
+    expect(await run(bunExe(), "compile", ...args)).toMatchObject({ exitCode: 0 });
+    const env = { BUN_ENABLE_CRASH_REPORTING: "0", ...(!locksEnvironment && { BUN_CRASH_REPORT_URL: "" }) };
+    // Without the flag, a debug or ASAN build writes the backtrace of a failed check to stdout.
+    const command = (index: number) => [executable, String(index), "--debug-crash-handler-use-trace-string"];
+    return await Promise.all(views.map((_, index) => runWith(env, ...withoutCoreDump(command(index)))));
+  }
+
+  const printingTwice = (turns: number) =>
+    views.map(() => ({ stdout: `${turns}\n`.repeat(2), stderr: "", exitCode: 0 }));
+
+  test.concurrent.each([
+    ["no shared memory grows", ""],
+    ["shared memory can grow", "new SharedArrayBuffer(0, { maxByteLength: 8 }).grow(1);"],
+  ])(
+    "allow it to hide a method where %s",
+    async (_, start) => {
+      expect(await runForEachView(start + program("view.at = () => 100", "+ own.at(0)"))).toEqual(printingTwice(106));
+    },
+    120_000,
+  );
+
+  describe.each([`Object.defineProperty(view, "length", { value: 4 })`, "Object.setPrototypeOf(view, { length: 4 })"])(
+    "%s",
+    change => {
+      test.concurrent(
+        "ends the loop early",
+        async () => {
+          expect(await runForEachView(program(change))).toEqual(printingTwice(4));
+        },
+        120_000,
+      );
+
+      test.concurrent(
+        "fails the check if the compiler overlooks it",
+        async () => {
+          const results = await runForEachView(program(change), "--aot-testing=AssumeSharedViewsKeepLength");
+          const stderr = expect.stringContaining("redundancy elimination check failed");
+          expect(results).toMatchObject(views.map(() => ({ stdout: "", stderr })));
+          expect(results.map(result => result.exitCode)).not.toContain(0);
+        },
+        120_000,
+      );
+    },
+  );
+});
 
 test.concurrent(
   "proof checks allow a reader to settle a striped table that a loop is searching",

@@ -343,6 +343,19 @@ const cases: Record<string, () => unknown> = {
     );
   },
 
+  "a mock is constructed while its records are emptied"() {
+    const Class: any = mock(class {} as any);
+    const { contexts, instances } = Class.mock;
+    const state = { isDone: false };
+    race(thread => {
+      if (thread) while (!state.isDone) contexts.length = instances.length = 0;
+      else for (let step = 0; step < 100 * STEPS; step++) new Class();
+      state.isDone = true;
+    });
+    contexts.length = instances.length = 0;
+    assert.deepEqual([Object.keys(contexts), Object.keys(instances)], [[], []]);
+  },
+
   "the prototype of a mock is made once"() {
     const mocks = Array.from({ length: 3 * STEPS }, () => mock(function () {}));
     agreeOnFirstReads(mocks, it => Object.getOwnPropertyDescriptors(it).prototype.value);

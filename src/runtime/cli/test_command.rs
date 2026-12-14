@@ -3482,9 +3482,10 @@ impl TestCommand {
             }
             for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
                 pretty_error!(
-                    "  <d>{} is part of your program, not your tests: {} imports it.<r>\n",
+                    "  <d>{} is part of your program, not your tests: {} imports it. If your program doesn't need that import, remove it, and tests can load any file through {}.<r>\n",
                     bstr::BStr::new(&asker),
-                    bstr::BStr::new(&importer)
+                    bstr::BStr::new(&importer),
+                    bstr::BStr::new(&asker)
                 );
             }
         }

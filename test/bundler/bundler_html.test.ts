@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test";
-import { isWindows } from "harness";
+import { bunEnv, bunExe, isWindows } from "harness";
 import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
@@ -1380,6 +1380,85 @@ body {
         between: "",
         tail: "</body></html>",
       });
+    },
+  });
+
+  // A script that is CommonJS, or that another script calls `require()` on, is bundled in a function. Nothing on the
+  // page imports it, so the page's chunk has to call that function, ahead of the scripts that follow.
+  const wrappedScripts = {
+    "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<script type="module" src="./plain.js"></script>
+<script type="module" src="./esm.js"></script>
+<script type="module" src="./requires.js"></script>
+<script type="module" src="./last.js"></script>`,
+    "/common.js": `module.exports = 1; globalThis.order = ["common"];`,
+    "/plain.js": `import "./dependency.js"; order.push("plain"); export {};`,
+    "/dependency.js": `order.push("dependency"); export {};`,
+    "/last.js": `console.log(order.join()); export {};`,
+    "/esm.js": `export const x = 2; order.push("esm");`,
+    "/requires.js": `const { x } = require("./esm.js"); order.push("requires " + x);`,
+  };
+  for (const format of ["esm", "iife"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`html/wrapped-scripts-run-${format}${minify ? "-minified" : ""}`, {
+        outdir: "out/",
+        files: wrappedScripts,
+        entryPoints: ["/index.html"],
+        format,
+        chunkNaming: "[name].[ext]",
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        minifySyntax: minify,
+        run: { file: "out/index.js", stdout: "common,dependency,plain,esm,requires 2" },
+      });
+    }
+  }
+  itBundled("html/wrapped-script-with-top-level-await-runs", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./first.js"></script>
+<script type="module" src="./second.js"></script>`,
+      "/first.js": `export const x = await Promise.resolve(1); console.log("first");`,
+      "/second.js": `const { x } = await import("./first.js"); console.log("second", x);`,
+    },
+    entryPoints: ["/index.html"],
+    format: "esm",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "first\nsecond 1" },
+  });
+  itBundled("html/wrapped-scripts-run-from-a-shared-chunk", {
+    outdir: "out/",
+    files: {
+      ...wrappedScripts,
+      "/other.html": `<script type="module" src="./common.js"></script>
+<script type="module" src="./end.js"></script>`,
+      "/end.js": `console.log("other", order.join()); export {};`,
+    },
+    entryPoints: ["/index.html", "/other.html"],
+    format: "esm",
+    splitting: true,
+    async onAfterBundle(api) {
+      const run = async (page: string) => {
+        const script = api.readFile(`out/${page}`).match(/src="([^"]+)"/)![1];
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), api.join("out", script)],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      expect(await run("index.html")).toEqual({
+        stdout: "common,dependency,plain,esm,requires 2\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(await run("other.html")).toEqual({ stdout: "other common\n", stderr: "", exitCode: 0 });
     },
   });
 });

@@ -942,6 +942,10 @@ impl<'a> Build<'a> {
             platform: self.platform,
             in_parallel: &in_parallel,
         });
+        if options.load.runs_tests() {
+            // The search for what imports the tests' files parses files outside the run, such as bundles of many megabytes.
+            self.caches.drop_parser_caches();
+        }
         steps.end("contents of the program");
         (self.importers).extend_from_slice(&contents.run.importers);
         self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {

@@ -82,7 +82,11 @@ console.log(sum(1000), far(3), Object.keys(whole).join(), [lib, late].length);
 `,
     },
     // A built-in is read for the first time behind the \`await\`.
-    moreInTestRun: { "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed 1"] },
+    // In a test run lib.ts is listed in require.cache, where it may be found before LIMIT has its value.
+    moreInTestRun: {
+      "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed"],
+      "main.ts:199 far Body": ["CheckInitialized Open", "GetModuleVariable Open", "Unbox Open"],
+    },
   },
   "a namespace object that goes somewhere, and a spy on some object under a name that nothing exports": {
     files: {
@@ -97,7 +101,10 @@ const late = await import("./lib.ts");
 console.log(sum(1000), far(3), Object.keys(whole).join(), [lib, late].length);
 `,
     },
-    moreInTestRun: { "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed 1"] },
+    moreInTestRun: {
+      "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed"],
+      "main.ts:199 far Body": ["CheckInitialized Open", "GetModuleVariable Open", "Unbox Open"],
+    },
     testFile: `
 import { expect, spyOn, test } from "bun:test";
 import "./main.ts";
@@ -145,7 +152,7 @@ console.log([...new Row([1, 2, 3])].join(), String(new Row([])), own({ a: 1 }, "
 `,
     },
     // `Map.prototype` is read behind calls that run the program's own code.
-    moreInTestRun: { "main.ts:0  Body": ["InitializeBuiltin Closed 1"] },
+    moreInTestRun: { "main.ts:0  Body": ["InitializeBuiltin Closed"] },
   },
   "CommonJS files that require each other": {
     files: {
@@ -205,7 +212,7 @@ console.log(name("a/b", "c.ts"), name("d", "e.ts"));
   },
 };
 
-/** `position name form bytes` of each function of the program's own files. Of a function in `byOperations`: `position name form` and its operations, `name form count` each, in the place of its bytes. */
+/** `position name form bytes` of each function of the program's own files. Of a function in `byOperations`: `position name form` and each of its operations, `name form`, in the place of its bytes. */
 function ownFunctions(mapPath: string, files: string[], byOperations: string[]): string[] {
   const rows = readFileSync(mapPath, "latin1")
     .split("\n")
@@ -217,8 +224,10 @@ function ownFunctions(mapPath: string, files: string[], byOperations: string[]):
       const name = `${file}:${columns[11]} ${columns[7]} ${columns[8]}`;
       if (!byOperations.includes(name)) return [`${name} ${columns[3]}`];
       const words = rows[at + 1]?.[0] === "FO" ? rows[at + 1].slice(1) : [];
-      const operations = Array.from({ length: words.length / 3 }, (_, i) => words.slice(3 * i, 3 * i + 3).join(" "));
-      return operations.map(operation => `${name}: ${operation}`);
+      const operations = Array.from({ length: words.length / 3 }, (_, i) => words.slice(3 * i, 3 * i + 3));
+      return operations.flatMap(([operation, form, count]) =>
+        Array<string>(Number(count)).fill(`${name}: ${operation} ${form}`),
+      );
     })
     .sort();
 }

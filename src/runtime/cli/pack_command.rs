@@ -574,7 +574,7 @@ struct BundledFile {
     path: ZBox,
     source: ZBox,
     /// If set, archived instead of the contents of `source`. It is a workspace's package.json,
-    /// edited the same way as for the workspace's own tarball.
+    /// with its `workspace:` and `catalog:` versions as in the workspace's own tarball.
     edited: Option<Box<[u8]>>,
 }
 
@@ -1545,6 +1545,10 @@ pub(crate) fn package_json_entry<'a>(
     }
 }
 
+fn property_key(property: &bun_ast::G::Property) -> Option<&[u8]> {
+    property.key.as_ref().and_then(Expr::as_utf8_string_literal)
+}
+
 /// When an object has several properties with the same key, `JSON.parse` keeps the last one. This
 /// removes the earlier ones in place, so that all readers of the package.json agree.
 pub(crate) fn drop_shadowed_properties(json: Expr) {
@@ -1555,8 +1559,8 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
     // Built from the last property to the first, so that `pop` returns the flags in property order.
     let mut is_last: Vec<bool> = (object.properties.slice().iter().rev())
         .map(|property| {
-            let key = property.key.as_ref().and_then(Expr::as_utf8_string_literal);
-            key.is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
+            property_key(property)
+                .is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
         })
         .collect();
     object.properties.retain(|_| is_last.pop().unwrap_or(true));
@@ -1565,6 +1569,90 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
             drop_shadowed_properties(value);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishConfigField {
+    /// Names files of the package, or says how they are loaded.
+    EntryPoint,
+    /// Says where the package can be installed.
+    Requirement,
+}
+
+/// The fields of `publishConfig` that replace the package's own in the published package.json, as
+/// in pnpm. Not `name`: the tarball's filename and the registry path come from the package's name.
+const PUBLISH_CONFIG_FIELDS: [(&[u8], PublishConfigField); 18] = [
+    (b"bin", PublishConfigField::EntryPoint),
+    (b"browser", PublishConfigField::EntryPoint),
+    (b"cpu", PublishConfigField::Requirement),
+    (b"engines", PublishConfigField::Requirement),
+    (b"es2015", PublishConfigField::EntryPoint),
+    (b"esnext", PublishConfigField::EntryPoint),
+    (b"exports", PublishConfigField::EntryPoint),
+    (b"imports", PublishConfigField::EntryPoint),
+    (b"libc", PublishConfigField::Requirement),
+    (b"main", PublishConfigField::EntryPoint),
+    (b"module", PublishConfigField::EntryPoint),
+    (b"os", PublishConfigField::Requirement),
+    (b"type", PublishConfigField::EntryPoint),
+    (b"types", PublishConfigField::EntryPoint),
+    (b"typesVersions", PublishConfigField::EntryPoint),
+    (b"typings", PublishConfigField::EntryPoint),
+    (b"umd:main", PublishConfigField::EntryPoint),
+    (b"unpkg", PublishConfigField::EntryPoint),
+];
+
+/// The entry of `PUBLISH_CONFIG_FIELDS` for a property of `publishConfig`, if it has one.
+pub(crate) fn publish_config_field(
+    property: &bun_ast::G::Property,
+) -> Option<(&'static [u8], PublishConfigField)> {
+    let key = property_key(property)?;
+    (PUBLISH_CONFIG_FIELDS.iter().copied()).find(|(field, _)| *field == key)
+}
+
+/// Moves the `PUBLISH_CONFIG_FIELDS` of `publishConfig` to the top level of `json`, and removes a
+/// `publishConfig` that this empties. Returns whether it moved any. `json` is left as it is
+/// otherwise.
+///
+/// With `publishConfig.directory`, pnpm publishes the package.json of that directory, and the
+/// fields beside it are not for this one. Bun packs this directory, so they stay where they are.
+pub(crate) fn hoist_publish_config_fields(
+    json: Expr,
+    bump: &bun_alloc::Arena,
+) -> Result<bool, AllocError> {
+    let ExprData::EObject(mut root) = json.data else {
+        return Ok(false);
+    };
+    let Some(ExprData::EObject(mut publish_config)) = json.get(b"publishConfig").map(|it| it.data)
+    else {
+        return Ok(false);
+    };
+    if publish_config.has_property(b"directory") {
+        return Ok(false);
+    }
+    let replacement = |property: &bun_ast::G::Property| {
+        Some((publish_config_field(property)?.0, property.value?))
+    };
+    let replacements: Vec<(&'static [u8], Expr)> = (publish_config.properties.slice().iter())
+        .filter_map(replacement)
+        .collect();
+    if replacements.is_empty() {
+        return Ok(false);
+    }
+    // `pack()` bundles after this, which can reset the parse arena. The property lists that grow
+    // here must not be in it, as `deep_clone` keeps the rest of the copy out of it.
+    let _detach = bun_alloc::ast_alloc::DetachAstHeap::new();
+    publish_config
+        .properties
+        .retain(|property| replacement(property).is_none());
+    for (field, value) in replacements {
+        root.put(bump, field, value)?;
+    }
+    if publish_config.properties.is_empty() {
+        root.properties
+            .retain(|property| property_key(property) != Some(b"publishConfig"));
+    }
+    Ok(true)
 }
 
 /// Also rejects a private package.
@@ -1714,12 +1802,18 @@ pub(crate) fn pack(
         Publish::PublishCommand::refuse_tag(ctx.manager, package_version);
     }
 
-    ctx.bundled_deps = get_bundled_deps(&json, "bundledDependencies")
-        .or_else(|| get_bundled_deps(&json, "bundleDependencies"))
+    // The package.json that is packed and sent to the registry, so the bins it lists are the ones
+    // packed. It is a copy, because the next workspace of `bun publish -r` still reads the cached
+    // tree.
+    let mut root = json.deep_clone(bump).map_err(|_| PackError::OutOfMemory)?;
+    hoist_publish_config_fields(root, bump)?;
+
+    ctx.bundled_deps = get_bundled_deps(&root, "bundledDependencies")
+        .or_else(|| get_bundled_deps(&root, "bundleDependencies"))
         .unwrap_or_default();
 
     let mut workspace_manifests =
-        needs_workspace_manifests(json).then(|| WorkspaceManifests::load(ctx.manager));
+        needs_workspace_manifests(root).then(|| WorkspaceManifests::load(ctx.manager));
 
     let root_dir: Dir = match Dir::cwd().open_dir(abs_workspace_path, ITERABLE) {
         Ok(d) => d,
@@ -1739,11 +1833,11 @@ pub(crate) fn pack(
         .flatten();
 
     let (mut pack_queue, bins) =
-        published_files(&root_dir, abs_workspace_path, &json, bump, log_level)?;
+        published_files(&root_dir, abs_workspace_path, &root, bump, log_level)?;
 
     let bundled_files = iterate_bundled_deps(
         &mut ctx.bundled_deps,
-        json,
+        root,
         &mut ctx.stats,
         ctx.manager,
         &mut workspace_manifests,
@@ -1751,11 +1845,8 @@ pub(crate) fn pack(
         log_level,
     )?;
 
+    // The cache entry can move when the workspace manifests are loaded.
     let json = package_json_entry(ctx.manager, abs_package_json_path);
-    // Edit a copy. The edits add `Store` nodes, and the next workspace of `bun publish -r` still
-    // reads the cached tree.
-    let root = json.root.deep_clone(bump);
-    let mut root = root.map_err(|_| PackError::OutOfMemory)?;
     let edited_package_json = edit_root_package_json(
         workspace_manifests.as_ref(),
         abs_workspace_path,
@@ -2623,13 +2714,30 @@ fn edit_root_package_json(
         ));
     });
 
+    print_package_json(root, source, indentation).map_err(|err| {
+        if err == bun_js_printer::Error::Alloc(bun_alloc::AllocError) {
+            return AllocError;
+        }
+        Output::err_generic(
+            "failed to print edited package.json: {}",
+            format_args!("{}", err.name()),
+        );
+        Global::crash();
+    })
+}
+
+/// Prints `root` the way `bun pm pack` writes a package.json it read from `source`.
+pub(crate) fn print_package_json(
+    root: Expr,
+    source: &bun_ast::Source,
+    indentation: bun_ast::Indentation,
+) -> Result<Box<[u8]>, bun_js_printer::Error> {
     let mut buffer_writer = js_printer::BufferWriter::init();
     let contents = &source.contents;
     buffer_writer.buffer.list.reserve(contents.len() + 1);
     buffer_writer.append_newline = contents.ends_with(b"\n");
     let mut package_json_writer = js_printer::BufferPrinter::init(buffer_writer);
-
-    if let Err(err) = js_printer::print_json(
+    js_printer::print_json(
         &mut package_json_writer,
         root,
         // shouldn't be used
@@ -2639,17 +2747,7 @@ fn edit_root_package_json(
             mangled_props: None,
             ..Default::default()
         },
-    ) {
-        if err == bun_js_printer::Error::Alloc(bun_alloc::AllocError) {
-            return Err(AllocError);
-        }
-        Output::err_generic(
-            "failed to print edited package.json: {}",
-            format_args!("{}", err.name()),
-        );
-        Global::crash();
-    }
-
+    )?;
     Ok(package_json_writer
         .ctx
         .written_without_trailing_zero()

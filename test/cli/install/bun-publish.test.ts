@@ -2057,6 +2057,86 @@ describe.concurrent("`private` that is not a boolean", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/19205
+describe.concurrent("the fields of publishConfig that replace the package's own", () => {
+  test("are in their place in the tarball and in what the registry gets", async () => {
+    using mock = mockRegistry();
+    using dir = tempDir("publish-config-fields", {
+      "package.json": JSON.stringify({
+        name: "publish-config-fields",
+        version: "1.0.0",
+        main: "./src/index.ts",
+        exports: { ".": "./src/index.ts" },
+        files: ["dist/index.js"],
+        bin: "./src/cli.ts",
+        publishConfig: {
+          tag: "next",
+          main: "./dist/index.js",
+          exports: { ".": "./dist/index.js" },
+          bin: "./dist/cli.js",
+        },
+      }),
+      "src/cli.ts": "#!/usr/bin/env bun\n",
+      "dist/index.js": "module.exports = 1;",
+      "dist/cli.js": "#!/usr/bin/env node\n",
+      "bunfig.toml": mockBunfig(mock),
+    });
+
+    const { err, exitCode } = await publish(env, String(dir));
+    // The bin the registry gets is in the tarball.
+    expect(err).toBe("");
+    expect(mock.requests).toEqual([request("PUT", "/publish-config-fields")]);
+    const [{ manifest }] = mock.requests;
+    // The rest of it is still read.
+    expect(manifest["dist-tags"]).toEqual({ next: "1.0.0" });
+    expect(manifest.versions["1.0.0"]).toMatchObject({
+      main: "./dist/index.js",
+      exports: { ".": "./dist/index.js" },
+      bin: { "publish-config-fields": "dist/cli.js" },
+      publishConfig: { tag: "next" },
+    });
+    const tarball = Buffer.from(manifest._attachments["publish-config-fields-1.0.0.tgz"].data, "base64");
+    const files = await new Bun.Archive(tarball).files();
+    expect([...files.keys()].sort()).toEqual(["package/dist/cli.js", "package/dist/index.js", "package/package.json"]);
+    expect(JSON.parse(await files.get("package/package.json")!.text())).toEqual({
+      name: "publish-config-fields",
+      version: "1.0.0",
+      main: "./dist/index.js",
+      exports: { ".": "./dist/index.js" },
+      files: ["dist/index.js"],
+      bin: "./dist/cli.js",
+      publishConfig: { tag: "next" },
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // A tarball is published as it is. The fields were put in place when it was packed.
+  test("stay where they are in a tarball", async () => {
+    using mock = mockRegistry();
+    const pkg = {
+      name: "publish-config-tarball",
+      version: "1.0.0",
+      main: "./src/index.js",
+      publishConfig: { main: "./dist/index.js" },
+    };
+    using dir = tempDir("publish-config-tarball", {
+      "package.json": JSON.stringify(pkg),
+      "bunfig.toml": mockBunfig(mock),
+    });
+    const tarball = await new Bun.Archive({
+      "package/package.json": JSON.stringify(pkg),
+      "package/src/index.js": "module.exports = 1;",
+    }).bytes("gzip");
+    await write(join(String(dir), "packed.tgz"), tarball);
+
+    const { err, exitCode } = await publish(env, String(dir), "./packed.tgz");
+    expect(err).toBe("");
+    expect(mock.requests).toEqual([request("PUT", "/publish-config-tarball")]);
+    expect(mock.requests[0].manifest.versions["1.0.0"]).toMatchObject(pkg);
+    expect(exitCode).toBe(0);
+  });
+});
+
 // Same as `JSON.parse`, which is how every other tool reads the package.json in the tarball.
 describe.concurrent("the last of two equal keys in package.json wins", () => {
   const equalKeys = `{
@@ -4064,6 +4144,30 @@ describe.concurrent("--recursive and --filter", () => {
       "package/bins/tool.js",
       "package/package.json",
     ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // https://github.com/oven-sh/bun/issues/19205
+  test("each member takes the fields of its own publishConfig", async () => {
+    using registry = workspaceRegistry();
+    using dir = workspace(registry.mock, {
+      a: { name: "rec-a", version: "1.0.0", main: "./src/a.ts", publishConfig: { main: "./dist/a.js" } },
+      b: { name: "rec-b", version: "1.0.0", main: "./src/b.ts", dependencies: { "rec-a": "workspace:*" } },
+      c: { name: "rec-c", version: "1.0.0", main: "./src/c.ts", publishConfig: { types: "./dist/c.d.ts" } },
+    });
+
+    const { exitCode } = await publish(env, String(dir), "--recursive");
+    const published = (name: string) => {
+      const { main, types, publishConfig, dependencies } = registry.manifests[name].versions["1.0.0"];
+      return { main, types, publishConfig, dependencies };
+    };
+    expect(published("rec-a")).toEqual({ main: "./dist/a.js" });
+    expect(published("rec-b")).toEqual({ main: "./src/b.ts", dependencies: { "rec-a": "1.0.0" } });
+    expect(published("rec-c")).toEqual({
+      main: "./src/c.ts",
+      types: "./dist/c.d.ts",
+      dependencies: { "rec-b": "^1.0.0" },
+    });
     expect(exitCode).toBe(0);
   });
 

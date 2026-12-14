@@ -370,6 +370,40 @@ const scenarios: Record<string, () => unknown> = {
     return results;
   },
 
+  async "Bun.Transpiler after the proxy variables have changed"() {
+    using origin = serve(() => new Response("direct"));
+    using proxy = serve(() => new Response("proxied"));
+    const url = origin.url.href;
+    process.env.http_proxy = proxy.url.href;
+    delete process.env.no_proxy;
+    const ofThread = await onThread(() => {
+      new Bun.Transpiler();
+      // This hands the thread's copy of all of them to the others.
+      process.env.https_proxy = "";
+      return get(url);
+    });
+    return [ofThread, await get(url)];
+  },
+
+  "spawn while the environment changes"() {
+    const junk = Buffer.alloc(Buffer.byteLength(process.env.PATH!), "x");
+    const blobs: Blob[] = [];
+    const spawnDuring = (change: () => unknown) =>
+      Bun.spawnSync([process.env.TEST_COMMAND!, "--version"], {
+        get cwd() {
+          change();
+          for (let i = 0; i < 500; i++) blobs.push(new Blob([junk]));
+          return undefined;
+        },
+      }).exitCode;
+    return onThread(() => [
+      // This gives the thread its own copy of the environment.
+      spawnDuring(() => (process.env.no_proxy = "a")),
+      spawnDuring(() => new Bun.Transpiler()),
+      spawnDuring(() => delete process.env.no_proxy),
+    ]);
+  },
+
   async "proxy variables"() {
     using origin = serve(() => new Response("direct"));
     using proxy = serve(() => new Response("proxied"));

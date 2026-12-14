@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
-import { join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 // LeakSanitizer takes what a live VM owns for leaked.
 const withoutLeakCheck = { ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
@@ -120,6 +120,20 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       ...success([500, "still serving"]),
       stderr: expect.stringContaining("error: not handled"),
     });
+  });
+
+  test("Bun.Transpiler does not bring back the proxy variables that the process started with", async () => {
+    const options = { env: { ...env, no_proxy: "*" } };
+    const result = await run("Bun.Transpiler after the proxy variables have changed", options);
+    expect(result).toEqual(success(["proxied", "proxied"]));
+  });
+
+  test("spawn keeps its PATH while the environment changes", async () => {
+    const rest = Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "PATH"));
+    // Little else has this size, so if it is freed, a blob takes its place.
+    const PATH = (dirname(bunExe()) + delimiter + process.env.PATH).padEnd(20_000, delimiter);
+    const options = { env: { ...rest, PATH, TEST_COMMAND: basename(bunExe()) } };
+    expect(await run("spawn while the environment changes", options)).toEqual(success([0, 0, 0]));
   });
 
   test.each(["json", "advanced"])("process.send with %s serialization", async serialization => {

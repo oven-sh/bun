@@ -81,6 +81,7 @@ fn is_quiet_body(
         decisions: &analysis.decisions,
         builtins: &source.builtins,
         allows_reads_of_open_globals: false,
+        exports_parameter: None,
         runs_nothing: &|_| false,
     };
     let required: Vec<CallId> = required

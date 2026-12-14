@@ -5,7 +5,7 @@ use super::quiet::{
     is_in_statement_of_file, plain_member,
 };
 use super::table::{Signatures, Table, TableEntry, signature_of};
-use super::wrappers::{find_wrapper, may_wrap_modules};
+use super::wrappers::{WrapperArgument, WrapperKind, find_wrapper, may_wrap_modules};
 use super::{Helper, Reference, Shape, find_by_key};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -19,7 +19,8 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Decision, Decisions};
 use bun_sema::hir::{
-    self, BinOp, ExprId, ExprKind, Flags, FnBody, FnId, ImportPhase, MemberKey, StmtId, StmtKind,
+    self, BinOp, ExprId, ExprKind, Flags, FnBody, FnId, ImportPhase, MemberKey, PatKind, StmtId,
+    StmtKind,
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ModuleFormat;
@@ -444,6 +445,7 @@ impl<'a, 's> Finder<'a, 's> {
             decisions: self.file.decisions,
             builtins: self.file.builtins,
             allows_reads_of_open_globals: false,
+            exports_parameter: None,
             runs_nothing: &is_call_that_runs_nothing,
         }
     }
@@ -778,8 +780,13 @@ impl<'a, 's> Finder<'a, 's> {
         let Some(statement) = definition.statement else {
             return false;
         };
-        if self.file.bound.parent_of_stmt(statement) != Parent::File {
-            return false;
+        match self.file.bound.parent_of_stmt(statement) {
+            Parent::File => {}
+            Parent::FnBody(body) => {
+                return matches!(hir[statement].kind, StmtKind::Var(_))
+                    && self.is_in_head_of_wrapped_body(body, definition.value);
+            }
+            _ => return false,
         }
         match hir[statement].kind {
             StmtKind::Var(_) => hir[definition.value].pos < self.end_of_head(),
@@ -788,6 +795,118 @@ impl<'a, 's> Finder<'a, 's> {
                     && self.ask_quiet_of_head(|quiet| quiet.is_quiet_expression(definition.value))
             }
         }
+    }
+
+    /// The variable that holds the new exports of a module when a wrapper enters `body`, which is all of the module.
+    fn find_exports_of_wrapped_body(&self, body: FnId) -> Option<SymbolId> {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let outermost = |mut expression: ExprId| {
+            while let Parent::Expr(user) = bound.parent_of_expr(expression)
+                && hir.type_assertion_operand(user) == Some(expression)
+            {
+                expression = user;
+            }
+            expression
+        };
+        let FnOwner::Expr(written) = bound.fns[body.idx()].owner else {
+            return None;
+        };
+        let mut argument = outermost(written);
+        let mut lies_in_literal = false;
+        if let Parent::Prop(property) = bound.parent_of_expr(argument) {
+            let literal = bound.prop_owner[property.idx()];
+            let ExprKind::Object(properties) = hir[literal].kind else {
+                return None;
+            };
+            if properties.len() != 1 {
+                return None;
+            }
+            argument = outermost(literal);
+            lies_in_literal = true;
+        }
+        let Parent::Expr(user) = bound.parent_of_expr(argument) else {
+            return None;
+        };
+        let ExprKind::Call(call) = hir[user.some()?].kind else {
+            return None;
+        };
+        let call = hir[call];
+        if call.args.len() != 1 || hir.id_at::<ExprId>(call.args, 0) != argument {
+            return None;
+        }
+        let Binding::Symbol(wrapper) = bound.binding(hir.skip_type_assertions(call.callee)) else {
+            return None;
+        };
+        let function = match bound.binding_initializer(hir, wrapper) {
+            BindingInitializer::Function(function) => function,
+            BindingInitializer::Expression(value) => {
+                match hir[hir.skip_type_assertions(value)].kind {
+                    ExprKind::Fn(function) => function,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let Shape::Wrapper(shape) = self.matched.get(&function)?.entry.shape else {
+            return None;
+        };
+        let mut arguments = shape.arguments.iter();
+        let place = arguments.position(|&argument| argument == WrapperArgument::Exports)?;
+        let parameter = hir[hir[body].params.iter().nth(place)?];
+        let exports = bound.declared_symbol(Decl::Param(parameter.pat)).some()?;
+        (shape.kind == WrapperKind::CommonJs
+            && shape.takes_literal == lies_in_literal
+            && bound.is_stable_binding(wrapper)
+            && matches!(hir[parameter.pat].kind, PatKind::Ident(_))
+            && parameter.default.is_none()
+            && !parameter.flags.contains(Flags::REST)
+            && bound.is_stable_binding(exports)
+            && !bound.is_visible_to_eval(exports))
+        .then_some(exports)
+    }
+
+    fn is_in_head_of_wrapped_body(&self, body: FnId, expression: ExprId) -> bool {
+        let Some(exports) = self.find_exports_of_wrapped_body(body) else {
+            return false;
+        };
+        let FnBody::Block(statements) = self.file.hir[body].body else {
+            return false;
+        };
+        let quiet = Quiet {
+            exports_parameter: Some(exports),
+            ..self.quiet()
+        };
+        self.file.hir[expression].pos < quiet.find_end_of_head_in(statements)
+    }
+
+    /// The `exports && exports.__exportStar` at the head of a module in a wrapper.
+    fn reads_untouched_exports_of_wrapped_body(&self, tested: ExprId, member: ExprId) -> bool {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let tested = hir.skip_type_assertions(tested);
+        let member = hir.skip_type_assertions(member);
+        let Some((object, name)) = plain_member(hir, member) else {
+            return false;
+        };
+        let object = hir.skip_type_assertions(object);
+        let is_name = |it: ExprId| matches!(hir[it].kind, ExprKind::Ident(_));
+        let Some(statement) = bound.statement_of_expr(member) else {
+            return false;
+        };
+        let Parent::FnBody(body) = bound.parent_of_stmt(statement) else {
+            return false;
+        };
+        is_name(tested)
+            && is_name(object)
+            && bound.binding(tested) == bound.binding(object)
+            && is_absent_from_object_prototype(
+                self.file.atoms,
+                self.file.names_added_to_builtins,
+                name,
+            )
+            && self.is_in_head_of_wrapped_body(body, member)
+            && self
+                .find_exports_of_wrapped_body(body)
+                .is_some_and(|exports| bound.binding(object) == Binding::Symbol(exports))
     }
 
     fn is_in_silent_head(&self, expression: ExprId) -> bool {
@@ -856,7 +975,8 @@ impl<'a, 's> Finder<'a, 's> {
                 left,
                 right,
             } if self.is_undefined_this(hir.skip_type_assertions(left))
-                || self.reads_untouched_exports(left, right) =>
+                || self.reads_untouched_exports(left, right)
+                || self.reads_untouched_exports_of_wrapped_body(left, right) =>
             {
                 if !drops_undefined {
                     alternatives.push(Alternative::Undefined);

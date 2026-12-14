@@ -100,6 +100,7 @@ pub(super) struct FileRow {
     pub members: Vec<(ExprId, ImportBinding)>,
     pub accessed: Vec<(ExprId, AccessedModule)>,
     pub fixed_members: Vec<(ExprId, (ModuleRef, Member))>,
+    pub namespaces_spread: Vec<(ExprId, Vec<(Atom, SymbolId)>)>,
     pub named_members: Vec<((ModuleRef, Atom), NamedMember<ImportBinding>)>,
     pub jsx: Vec<(JsxImport, ImportBinding)>,
     pub namespace_values: Vec<ModuleRef>,

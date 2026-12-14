@@ -44,7 +44,8 @@ pub(super) enum StoredName {
     },
     AllOf {
         statement: StmtId,
-        site: u32,
+        /// Not of a module in a wrapper.
+        site: Option<u32>,
     },
 }
 
@@ -349,6 +350,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             decisions: self.decisions(),
             builtins: self.builtins,
             allows_reads_of_open_globals: false,
+            exports_parameter: None,
             runs_nothing: &is_call_that_runs_nothing,
         }
     }
@@ -912,7 +914,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         }
         self.summary.names.push(StoredName::AllOf {
             statement,
-            site: site as u32,
+            site: Some(site as u32),
         });
         self.note_origin_of_new_names(star.call, OriginKind::Call);
         true
@@ -1020,12 +1022,36 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
                         ..
                     }
                 ));
-                if !is_deleted {
+                if !is_deleted && !self.reads_untouched_exports(outermost, parent) {
                     self.summary.names_read_by_own_text.push(name);
                 }
                 !is_deleted
             }
         }
+    }
+
+    /// `exports && exports.__exportStar` in front of everything that the body of a module in a wrapper runs.
+    fn reads_untouched_exports(&self, access: ExprId, parent: Parent) -> bool {
+        let Some(inner) = self.inner else {
+            return false;
+        };
+        let (hir, bound) = (self.hir, self.bound);
+        let Parent::Expr(test) = parent else {
+            return false;
+        };
+        let FnBody::Block(statements) = hir[inner.callback].body else {
+            return false;
+        };
+        let is_tested = test.is_some()
+            && matches!(hir[test].kind, ExprKind::Binary { op: BinOp::And, right, .. } if right == access);
+        let is_in_body = bound.statement_of_expr(access).is_some_and(|statement| {
+            bound.parent_of_stmt(statement) == Parent::FnBody(inner.callback)
+        });
+        let quiet = Quiet {
+            exports_parameter: inner.exports_parameter,
+            ..self.quiet()
+        };
+        is_tested && is_in_body && hir[access].pos < quiet.find_end_of_head_in(statements)
     }
 
     fn note_origin_of_new_names(&mut self, node: ExprId, kind: OriginKind) {
@@ -1177,9 +1203,10 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         if !is_plain {
             return false;
         }
-        let all_of = calls
-            .into_iter()
-            .map(|site| StoredName::AllOf { statement, site });
+        let all_of = calls.into_iter().map(|site| StoredName::AllOf {
+            statement,
+            site: Some(site),
+        });
         self.summary.names.extend(all_of);
         for id in properties() {
             if let PropKey::Name(name) = hir.runtime_property_key(id) {
@@ -1189,9 +1216,10 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
                     value: hir[id].value,
                 });
             } else if let Some(site) = self.site_of_require(hir[id].value) {
-                self.summary
-                    .names
-                    .push(StoredName::AllOf { statement, site });
+                self.summary.names.push(StoredName::AllOf {
+                    statement,
+                    site: Some(site),
+                });
             }
         }
         true

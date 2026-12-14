@@ -1964,10 +1964,7 @@ impl Scan<'_, '_, '_> {
             return None;
         };
         let call = hir[call];
-        if self.body.callback.is_some()
-            || call.chain != Chain::No
-            || !self.is_statement_in_order(call_node)
-        {
+        if call.chain != Chain::No || !self.is_statement_in_order(call_node) {
             return None;
         }
         let arguments: Vec<ExprId> = hir.ids(call.args).collect();
@@ -2619,6 +2616,7 @@ impl Scan<'_, '_, '_> {
             decisions: text.decisions,
             builtins: text.builtins,
             allows_reads_of_open_globals: false,
+            exports_parameter: None,
             runs_nothing: &is_definition,
         };
         let statements = match self.body.callback.map(|callback| text.hir[callback].body) {
@@ -3637,9 +3635,15 @@ impl CommonJsTexts {
     }
 
     pub(super) fn is_required_by_star(&self, file: FileId, required: ExprId) -> bool {
-        let number = self.index.find(ModuleRef::File(file));
-        let text = number.map(|number| &self.modules[number]);
-        text.is_some_and(|text| {
+        let own = self.index.find(ModuleRef::File(file));
+        let inner_modules = &self.index.inner_modules;
+        let first = inner_modules.partition_point(|entry| entry.0.0 < file);
+        let inner_modules = inner_modules[first..].iter();
+        let inner_modules = inner_modules.take_while(|entry| entry.0.0 == file);
+        let numbers = inner_modules.map(|entry| entry.1 as usize);
+        let mut texts = own.into_iter().chain(numbers);
+        texts.any(|number| {
+            let text = &self.modules[number];
             let mut stars = text.stars.iter();
             let mut spreads = text.spreads.iter();
             let star = stars.find(|star| star.required() == Some(required));
@@ -3826,6 +3830,7 @@ pub struct CommonJsExports {
     index: ModuleIndex,
     accesses_of_inner_modules: Vec<((FileId, ExprId), u32)>,
     statements_of_inner_modules: Vec<((FileId, StmtId), u32)>,
+    stars_of_inner_modules: Vec<((FileId, ExprId), u32)>,
     has_object: Vec<bool>,
     dependents: Vec<Vec<ModuleRef>>,
     name_sources: Vec<Vec<ModuleRef>>,
@@ -3886,12 +3891,17 @@ impl CommonJsExports {
                 let statements = text.erased.iter().chain(&text.evaluated_at_store);
                 let statements = statements.map(|&statement| ((file, statement), number));
                 exports.statements_of_inner_modules.extend(statements);
+                let stars = text.stars.iter();
+                let stars = stars.map(|star| ((file, star.call), number));
+                exports.stars_of_inner_modules.extend(stars);
             }
         }
         let accesses = &mut exports.accesses_of_inner_modules;
         accesses.shared_sort_unstable_by_key(|entry| entry.0);
         let statements = &mut exports.statements_of_inner_modules;
         statements.shared_sort_unstable_by_key(|entry| entry.0);
+        let stars = &mut exports.stars_of_inner_modules;
+        stars.shared_sort_unstable_by_key(|entry| entry.0);
         exports.modules = modules;
         exports.exported_bindings.sort_numbers();
         exports.exported_bindings.dedup();
@@ -4518,7 +4528,12 @@ impl CommonJsExports {
 
     /// The call that loads the module of a star which only has to be loaded.
     pub fn find_require_of_star(&self, file: FileId, call: ExprId) -> Option<ExprId> {
-        let number = self.number_of(ModuleRef::File(file))?;
+        let stars = &self.stars_of_inner_modules;
+        let of_inner_module = match stars.is_empty() {
+            true => None,
+            false => find(stars, (file, call)).map(|number| number as usize),
+        };
+        let number = of_inner_module.or_else(|| self.number_of(ModuleRef::File(file)))?;
         let text = &self.modules[number];
         let mut stars = text.stars.iter().filter(|star| star.call == call);
         let (star, required) = stars.find_map(|star| Some((star, star.required()?)))?;

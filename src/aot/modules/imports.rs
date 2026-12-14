@@ -70,6 +70,7 @@ pub(super) struct FileImports {
     pub members: Vec<(ExprId, PendingBinding)>,
     pub accessed: Vec<(ExprId, AccessedModule)>,
     pub fixed_members: Vec<(ExprId, (ModuleRef, Member))>,
+    pub namespaces_spread: Vec<(ExprId, Vec<(Atom, SymbolId)>)>,
     pub named_members: Vec<((ModuleRef, Atom), NamedMember)>,
     pub called_members: Vec<(ModuleRef, ModuleRef, Atom)>,
     pub called_namespace_members: Vec<(ModuleRef, Atom)>,

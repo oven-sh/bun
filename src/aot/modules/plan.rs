@@ -1275,11 +1275,25 @@ impl ModuleGraph {
 
     /// `limit` of `__export(lib, { limit: () => limit }); lib.limit`: the variables of the file that members name.
     pub fn bindings_read_as_members(&self, file: FileId) -> impl Iterator<Item = SymbolId> + '_ {
-        let members = self.row(file).fixed_members.iter();
-        members.filter_map(move |&(_, (_, member))| match member {
+        let row = self.row(file);
+        let members = row.fixed_members.iter();
+        let members = members.filter_map(move |&(_, (_, member))| match member {
             Member::Binding(symbol) if symbol.file == file => Some(symbol.id),
             _ => None,
-        })
+        });
+        let spread = row.namespaces_spread.iter().flat_map(|it| &it.1);
+        members.chain(spread.map(|it| it.1))
+    }
+
+    /// The `{ ...lib }` of `__export(lib, { limit: () => limit })`: the names and the variables behind their getters.
+    pub fn names_of_namespace_spread(
+        &self,
+        file: FileId,
+        spread: ExprId,
+    ) -> Option<&[(Atom, SymbolId)]> {
+        let spreads = &self.row(file).namespaces_spread;
+        let place = spreads.binary_search_by_key(&spread, |it| it.0).ok()?;
+        (self.runs_body_once(ModuleRef::File(file))).then_some(&spreads[place].1[..])
     }
 
     fn stores_what_variable_holds(

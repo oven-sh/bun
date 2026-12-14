@@ -394,6 +394,7 @@ struct FileScan<'a, 's> {
     module: u32,
     known_members: KnownMemberValues,
     units_reached_together: Vec<(u32, u32)>,
+    fills_of_namespaces: FxHashMap<SymbolId, u32>,
     units_placed_by_text: Vec<(u32, u32)>,
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
@@ -423,6 +424,7 @@ impl<'a, 's> FileScan<'a, 's> {
             module: 0,
             known_members: KnownMemberValues::default(),
             units_reached_together: Vec::new(),
+            fills_of_namespaces: FxHashMap::default(),
             units_placed_by_text: Vec::new(),
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
@@ -658,6 +660,87 @@ impl<'a, 's> FileScan<'a, 's> {
             .push(unit);
     }
 
+    /// The `ns` of `ns.name`, where the member is read off the variable behind a getter: it only has to be an object.
+    fn stands_in_front_of_variable(&self, reference: ExprId) -> bool {
+        let graph = self.input.graph;
+        let member = self.find_member_read_from(reference);
+        member.is_some_and(|(member, _)| {
+            !self.is_called(member)
+                && graph.member_binding(self.file, member).is_none()
+                && matches!(graph.member(self.file, member), Some(Member::Binding(_)))
+        })
+    }
+
+    fn begins_as_empty_object(&self, object: SymbolId) -> bool {
+        let hir = self.hir;
+        let BindingInitializer::Expression(value) = self.bound.binding_initializer(hir, object)
+        else {
+            return false;
+        };
+        matches!(
+            hir[hir.skip_type_assertions(value)].kind,
+            ExprKind::Object(properties) if properties.is_empty()
+        )
+    }
+
+    /// `__export(ns, { name: () => name })`: whoever reads the getters of the object reaches the statement that fills it.
+    fn add_fill_of_namespace(&mut self, removable: &Removable<'_, '_>, statement: StmtId) -> bool {
+        let Some(namespace) = self.find_namespace_filled_by(removable, statement) else {
+            return false;
+        };
+        let written_at = self.hir[statement].loc;
+        let fill = self.add_part(
+            Part::Statement(statement),
+            written_at.pos..written_at.end,
+            &[],
+        );
+        let is_exported = self.bound.is_named_by_export(namespace)
+            || !self.bound.symbol(namespace).export_symbol.is_none();
+        let unit = self.units.unit_of_symbol[&namespace];
+        let others = self.fills_of_namespaces.insert(namespace, fill);
+        if is_exported || others.is_some() {
+            let fills = [Some(fill), others].into_iter().flatten();
+            self.units_reached_together
+                .extend(fills.map(|fill| (unit, fill)));
+        }
+        true
+    }
+
+    fn find_namespace_filled_by(
+        &self,
+        removable: &Removable<'_, '_>,
+        statement: StmtId,
+    ) -> Option<SymbolId> {
+        let (hir, bound) = (self.hir, self.bound);
+        let StmtKind::Expr(expression) = hir[statement].kind else {
+            return None;
+        };
+        let ExprKind::Call(call) = hir[hir.skip_type_assertions(expression)].kind else {
+            return None;
+        };
+        let call = hir[call];
+        if call.chain != hir::Chain::No || call.args.len() != 2 {
+            return None;
+        }
+        let helpers = self.input.known_helpers;
+        let known = helpers.certain_callee_of_any_file(self.input.files, self.file, call.callee)?;
+        let object = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 0));
+        let getters = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 1));
+        let (ExprKind::Ident(_), ExprKind::Object(_), Binding::Symbol(namespace)) =
+            (hir[object].kind, hir[getters].kind, bound.binding(object))
+        else {
+            return None;
+        };
+        let unit = *self.units.unit_of_symbol.get(&namespace)?;
+        let declared = &self.units.units[unit as usize];
+        (known.shape.helper() == Helper::Export
+            && self.begins_as_empty_object(namespace)
+            && matches!(declared.part, Part::Declarator(_))
+            && declared.region_around == self.region
+            && removable.stored_value(getters))
+        .then_some(namespace)
+    }
+
     fn add_stored_name(&self, node: ExprId, names: &mut SmallVec<[Atom; 1]>) -> bool {
         let graph = self.input.graph;
         match graph.member(self.file, node) {
@@ -868,7 +951,9 @@ impl<'a, 's> FileScan<'a, 's> {
                     };
                     if removable.is_some_and(is_removable) {
                         self.add_statement_part(statement);
-                    } else if let Some(removable) = removable {
+                    } else if let Some(removable) = removable
+                        && !self.add_fill_of_namespace(removable, statement)
+                    {
                         self.add_export_store_part(removable, statement);
                     }
                 }
@@ -1450,6 +1535,20 @@ impl<'a, 's> FileScan<'a, 's> {
             if bound.is_in_type_query(reference) {
                 continue;
             }
+            let names_spread = graph.names_of_namespace_spread(self.file, reference);
+            for &(_, read) in names_spread.into_iter().flatten() {
+                let use_of_import = self.find_use_of_import(read);
+                let interest = self.interest_in_symbol(read, None);
+                for interest in use_of_import.into_iter().chain(interest) {
+                    self.add_interest(reference, interest);
+                }
+            }
+            if let Some(&fill) = self.fills_of_namespaces.get(&symbol)
+                && names_spread.is_none()
+                && !self.stands_in_front_of_variable(reference)
+            {
+                self.add_interest(reference, Interest::Piece(fill));
+            }
             if let Parent::Expr(parent) = bound.parent_of_expr(reference)
                 && let Some(read) = decisions.length_of_named_text(hir, parent)
                 && read.name == reference
@@ -1545,6 +1644,9 @@ impl<'a, 's> FileScan<'a, 's> {
         let read_without_expression = analysis.bindings_read_without_expression(hir, bound);
         for binding in read_without_expression {
             if let Binding::Symbol(symbol) = binding {
+                if let Some(&fill) = self.fills_of_namespaces.get(&symbol) {
+                    self.units.interests[TOP_LEVEL as usize].push(Interest::Piece(fill));
+                }
                 self.add_name_that_is_no_expression(symbol);
             }
         }

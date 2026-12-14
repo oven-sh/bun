@@ -744,6 +744,7 @@ impl Finder<'_, '_> {
             builtins: self.builtins,
             allows_reads_of_open_globals: helpers
                 .is_some_and(|helpers| helpers.head_allows_reads_of_open_globals()),
+            exports_parameter: None,
             runs_nothing: &|call| self.runs_nothing(call),
         };
         quiet.find_end_of_head()

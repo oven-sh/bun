@@ -791,6 +791,7 @@ fn bind_scanned_modules(
             members: finish_bindings(imports.members, &synthetic),
             accessed: imports.accessed,
             fixed_members: imports.fixed_members,
+            namespaces_spread: imports.namespaces_spread,
             named_members: finish_named_members(imports.named_members, &synthetic),
             jsx: finish_bindings(
                 (imports.jsx.into_iter())

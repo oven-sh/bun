@@ -162,7 +162,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(first) = properties.iter().next().map(|first| hir[first]) else {
             return false;
         };
-        if first.kind != PropKind::Spread {
+        if first.kind != PropKind::Spread
+            || self.find_names_of_namespace_spread(first.value).is_some()
+        {
             return false;
         }
         let named = properties.iter().filter(|&property| {
@@ -455,6 +457,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         position: u32,
     ) {
         let hir = self.file.hir;
+        if let Some(names) = self.file.find_names_of_namespace_spread(source) {
+            for (name, variable) in names {
+                self.set_position(position);
+                let variable_name = self.file.bound.symbol(variable).name;
+                let value = self.get_binding(Binding::Symbol(variable), variable_name);
+                let key = PropertyName::Constant(self.file.name_key(name));
+                self.add_property(object, key, value, None);
+            }
+            return;
+        }
         if !ends_in_literal_of_plain_members(self.file, source) {
             let value = self.lower_expression(source);
             self.set_position(position);

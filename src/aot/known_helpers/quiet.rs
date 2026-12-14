@@ -2,7 +2,7 @@ use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, BuiltinFlags, BuiltinKind, MemberLookup, Mutability, Origin};
 use bun_sema::atom::{Atom, Interner, known};
-use bun_sema::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Parent};
+use bun_sema::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Parent, SymbolId};
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData, PatKind,
@@ -16,6 +16,8 @@ pub struct Quiet<'a, 's> {
     pub decisions: &'a Decisions<'s>,
     pub builtins: &'a ResolvedBuiltins,
     pub allows_reads_of_open_globals: bool,
+    /// The exports of a module in a wrapper, whose body begins with the head.
+    pub exports_parameter: Option<SymbolId>,
     pub runs_nothing: &'a dyn Fn(hir::CallId) -> bool,
 }
 
@@ -196,8 +198,13 @@ impl Quiet<'_, '_> {
 
     fn is_untouched_exports(&self, expression: ExprId) -> bool {
         let expression = self.hir.skip_type_assertions(expression);
+        let names_exports = match self.bound.binding(expression) {
+            Binding::CommonJs(variable) => variable == CommonJsVariable::Exports,
+            Binding::Symbol(symbol) => self.exports_parameter == Some(symbol),
+            Binding::Arguments(_) | Binding::Free => false,
+        };
         let is_exports_variable = matches!(self.hir[expression].kind, ExprKind::Ident(_))
-            && self.bound.binding(expression) == Binding::CommonJs(CommonJsVariable::Exports)
+            && names_exports
             && has_fixed_binding(self.bound, expression);
         is_exports_variable || self.is_this_of_file(expression)
     }

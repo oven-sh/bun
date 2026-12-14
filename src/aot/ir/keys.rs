@@ -43,6 +43,11 @@ pub enum FunctionKey {
     },
     /// Constructs what Object.create() makes below the literal that the variable holds.
     PrototypeMaker(Sym),
+    /// The setter without any effect that a helper of a bundler lays beside its getters.
+    ExportSetter {
+        file: FileId,
+        call: ExprId,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -137,7 +142,8 @@ impl FunctionKey {
             | FunctionKey::AccessorSetter { file, .. }
             | FunctionKey::PrivateNameTest { file, .. }
             | FunctionKey::ModuleRequest { file, .. }
-            | FunctionKey::CopiedGetter { file, .. } => file,
+            | FunctionKey::CopiedGetter { file, .. }
+            | FunctionKey::ExportSetter { file, .. } => file,
             FunctionKey::PrototypeMaker(variable) => variable.file,
             FunctionKey::Source(function) | FunctionKey::Signature(function) => function.file,
             FunctionKey::ClassSignature(class)
@@ -294,6 +300,10 @@ mod tests {
                 file: FILE,
                 helper: FnId(1),
                 getter: FnId(2),
+            },
+            FunctionKey::ExportSetter {
+                file: FILE,
+                call: ExprId(3),
             },
         ];
         for key in keys {

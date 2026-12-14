@@ -27,4 +27,5 @@ bun_ptr.workspace = true
 bun_removable_features.workspace = true
 bun_resolver.workspace = true
 bun_threading.workspace = true
+bun_watcher.workspace = true
 thiserror.workspace = true

@@ -1,8 +1,9 @@
 //! Every macro runs on one thread, in a VM of its own. The thread that parses sleeps until it answers.
+//! Under `--watch`, the macros of the program's own modules run on a second such thread, whose VM has the watcher.
 
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
@@ -16,6 +17,7 @@ use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
 use bun_js_parser::Macro::MacroContext;
+use bun_watcher::Watcher;
 
 use crate::expr_jsc::ExprJsc;
 use crate::generated_bindgen::macros::Bun__Macro__onSettled;
@@ -154,12 +156,23 @@ fn call_macro(
 
     Output::flush();
 
+    // SAFETY: the contract of `MacroContext::new`.
+    let transpiler = unsafe { &*transpiler };
+    let watcher = (transpiler.resolver.watcher.as_ref())
+        .filter(|watcher| jsc::hot_reloader::watches_macros(watcher));
+
+    // `Bun.build()` in the program must not share a VM that has the watcher. If it did, a program that builds and then
+    // writes a file that a macro reads would restart forever.
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        // SAFETY: the contract of `MacroContext::new`.
-        let transpiler = unsafe { &*transpiler };
+    static WATCHED_THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
+    let thread = if watcher.is_some() {
+        &WATCHED_THREAD
+    } else {
+        &THREAD
+    };
+    let thread = thread.get_or_init(|| {
         let cli_args = TransformOptions::clone(transpiler.options.cli_args());
-        start_thread(transpiler.env().clone_loaded()?, cli_args)
+        start_thread(transpiler.env().clone_loaded()?, cli_args, watcher.cloned())
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
@@ -253,7 +266,11 @@ enum Failure {
     Message(String),
 }
 
-fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
+fn start_thread(
+    mut env: DotEnvLoader,
+    cli_args: TransformOptions,
+    watcher: Option<Arc<Watcher>>,
+) -> crate::Result<VmHandle> {
     let (started, has_started) = sync_channel(1);
     let thread = std::thread::Builder::new()
         .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
@@ -263,6 +280,7 @@ fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Res
             Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
             Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {
                 Ok(vm) => {
+                    vm.transpiler.with_mut(|t| t.resolver.watcher = watcher);
                     let _ = started.send(Ok(vm.handle()));
                     vm.run_with_api_lock(|| {
                         loop {

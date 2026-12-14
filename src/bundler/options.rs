@@ -1352,9 +1352,7 @@ pub struct BundleOptions<'a> {
     pub metafile_markdown_path: Box<[u8]>,
 
     /// Set when bake.DevServer is bundling.
-    // SAFETY: erased bun_runtime::bake::DevServer (T6). bundler never dereferences fields
-    // directly — all access goes through crate::dispatch::DevServerVTable.
-    pub dev_server: *const (),
+    pub has_dev_server: bool,
     /// Set when Bake is bundling. Affects module resolution.
     pub framework: Option<std::sync::Arc<crate::bake_types::Framework>>,
 
@@ -1554,7 +1552,7 @@ impl<'a> BundleOptions<'a> {
             metafile: self.metafile,
             metafile_json_path: self.metafile_json_path.clone(),
             metafile_markdown_path: self.metafile_markdown_path.clone(),
-            dev_server: self.dev_server,
+            has_dev_server: self.has_dev_server,
             framework: self.framework.clone(),
             serve_plugins: self.serve_plugins.clone(),
             bunfig_path: self.bunfig_path.clone(),
@@ -1607,7 +1605,7 @@ impl<'a> BundleOptions<'a> {
 
     /// Whether the code goes to the dev server or into an executable.
     fn is_only_run(&self) -> bool {
-        self.has_dev_server() || self.compile_mode.is_executable()
+        self.has_dev_server || self.compile_mode.is_executable()
     }
 
     pub(crate) fn legal_comments(&self) -> LegalComments {
@@ -1636,14 +1634,6 @@ impl<'a> BundleOptions<'a> {
             legal_comments: self.legal_comments(),
             magic_comments: !self.minify_whitespace && !self.is_only_run(),
         }
-    }
-
-    /// Whether `bake.DevServer` is driving this bundle. The stored pointer is
-    /// erased (`*const ()` — runtime type lives behind `dispatch::DevServerVTable`),
-    /// so no `&T` accessor is possible; bundler code only ever tests presence.
-    #[inline]
-    pub(crate) fn has_dev_server(&self) -> bool {
-        !self.dev_server.is_null()
     }
 
     pub(crate) const DEFAULT_UNWRAP_COMMONJS_PACKAGES: &'static [&'static [u8]] = &[
@@ -1855,7 +1845,7 @@ impl<'a> BundleOptions<'a> {
             metafile: false,
             metafile_json_path: Box::default(),
             metafile_markdown_path: Box::default(),
-            dev_server: core::ptr::null(),
+            has_dev_server: false,
             framework: None,
             serve_plugins: None,
             bunfig_path: Box::default(),

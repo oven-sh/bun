@@ -221,7 +221,7 @@ impl<'a> Graph<'a> {
     /// Forgets every file. The workers stay, and with them the arenas that the log points into.
     #[optimize(size)]
     pub(crate) fn clear(&mut self) {
-        let unused = ThreadPool::init(Some(self.pool.worker_pool().into()));
+        let unused = ThreadPool::init(Some(self.pool.worker_pool()));
         let mut old = core::mem::replace(self, Self::new(self.heap, unused));
         core::mem::swap(&mut self.pool, &mut old.pool);
         self.defer_epoch = old.defer_epoch;

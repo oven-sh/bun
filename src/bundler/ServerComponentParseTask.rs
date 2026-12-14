@@ -216,7 +216,7 @@ fn generate_client_reference_proxy(
         // In production, the path here must be the final chunk path, but
         // that information is not yet available since chunks are not
         // computed. The unique_key replacement system is used here.
-        if ctx.transpiler().options.has_dev_server() {
+        if ctx.transpiler().options.has_dev_server {
             b.bump.alloc_slice_copy(data.other_source.path.pretty)
         } else {
             let mut buf = bun_alloc::ArenaString::new_in(b.bump);

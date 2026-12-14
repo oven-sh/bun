@@ -132,7 +132,7 @@ fn resolve_without_suffix<'a>(
     }
 
     // The modules of the dev server, pages and style sheets are known by their path alone.
-    if options.has_dev_server() {
+    if options.has_dev_server {
         if strings::contains_char(suffix, b'#') {
             return None;
         }

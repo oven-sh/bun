@@ -19,7 +19,7 @@ pub use bv2_impl::bake_types;
 pub use bv2_impl::dispatch;
 pub(crate) use bv2_impl::write_metafile_output;
 pub use bv2_impl::{
-    CompileResult, ContentHasher, EventLoop, ImportTracker, PartRange, StableRef, WrapKind,
+    CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
     generic_path_with_pretty_initialized, target_from_hashbang,
 };
 pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, ImportTrackerStatus};
@@ -63,7 +63,8 @@ pub struct BundleV2<'a> {
     pub graph: Graph<'a>,
     /// When Bun Bake is used, the resolved framework is passed here.
     pub(crate) framework: Option<std::sync::Arc<bake::Framework>>,
-    pub(crate) r#loop: EventLoop,
+    /// The loop that runs this bundle pass. Other threads only post to it.
+    pub(crate) r#loop: &'a bun_event_loop::AnyEventLoop,
     pub(crate) has_any_css_locals: AtomicU32,
     /// The order files of `--bytecode-order` / `compile.bytecodeOrder`, read and merged when the bundle started.
     pub(crate) bytecode_order: Option<crate::bytecode_order::BytecodeOrder>,
@@ -253,12 +254,9 @@ impl<'a> BundleV2<'a> {
         &*self.transpiler
     }
 
-    /// The loop that runs this bundle pass. Other threads only post to it.
     #[inline]
     pub fn any_loop(&self) -> &bun_event_loop::AnyEventLoop {
-        let any_loop = self.r#loop.expect("BundleV2.loop must be set to parse");
-        // SAFETY: BACKREF — set once in `init` from a loop that outlives the bundle pass.
-        unsafe { any_loop.as_ref() }
+        self.r#loop
     }
 
     #[inline]
@@ -275,20 +273,10 @@ impl<'a> BundleV2<'a> {
     /// Set once in `init` from `BakeOptions` / completion config; live for the
     /// bundle pass.
     #[inline]
-    pub(crate) fn plugins_ref(&self) -> Option<&JSBundlerPlugin> {
+    pub(crate) fn plugins(&self) -> Option<&JSBundlerPlugin> {
         // SAFETY: BACKREF — opaque C++ object owned by the completion task /
-        // bake DevServer, outlives the bundle pass. All `&self` methods on it
-        // are FFI calls that take `*const`.
+        // bake DevServer, outlives the bundle pass.
         self.plugins.map(|p| unsafe { p.as_ref() })
-    }
-
-    /// Mutable projection of the `plugins` backref for FFI calls that take
-    /// `*mut`. The pointee is disjoint from `self` storage.
-    #[inline]
-    pub(crate) fn plugins_mut(&mut self) -> Option<&mut JSBundlerPlugin> {
-        // SAFETY: BACKREF — see `plugins_ref`. `&mut self` ensures no other
-        // `&JSBundlerPlugin` projection from this `BundleV2` overlaps.
-        self.plugins.map(|mut p| unsafe { p.as_mut() })
     }
 
     #[inline]
@@ -799,7 +787,7 @@ pub mod bv2_impl {
                 #[allow(improper_ctypes)] // C++ only hands `request` back, with its one answer.
                 #[link_name = "JSBundlerPlugin__matchOnLoad"]
                 safe fn JSBundlerPlugin__matchOnLoad(
-                    this: &mut Plugin,
+                    this: &Plugin,
                     namespace_string: &mut BunString,
                     path: &mut BunString,
                     request: Box<Load<'_>>,
@@ -809,7 +797,7 @@ pub mod bv2_impl {
                 #[allow(improper_ctypes)] // As above.
                 #[link_name = "JSBundlerPlugin__matchOnResolve"]
                 safe fn JSBundlerPlugin__matchOnResolve(
-                    this: &mut Plugin,
+                    this: &Plugin,
                     namespace_string: &mut BunString,
                     path: &mut BunString,
                     importer: &mut BunString,
@@ -910,7 +898,7 @@ pub mod bv2_impl {
                     )
                 }
 
-                fn match_on_load(&mut self, load: Box<Load<'_>>) {
+                fn match_on_load(&self, load: Box<Load<'_>>) {
                     let _tracer = bun_core::perf::trace("JSBundler.matchOnLoad");
                     let path = load.owner.path();
                     let mut namespace_string = match path.namespace {
@@ -930,7 +918,7 @@ pub mod bv2_impl {
                     );
                 }
 
-                fn match_on_resolve(&mut self, resolve: Box<Resolve<'_>>) {
+                fn match_on_resolve(&self, resolve: Box<Resolve<'_>>) {
                     let _tracer = bun_core::perf::trace("JSBundler.matchOnResolve");
                     let record = &resolve.import_record;
                     let mut namespace_string =
@@ -1196,7 +1184,7 @@ pub mod bv2_impl {
                 }
                 pub fn run_on_js_thread(self: Box<Self>) {
                     // SAFETY: `bv2` is a valid backref set by `init`.
-                    let plugins = unsafe { &mut *self.bv2 }.plugins_mut();
+                    let plugins = unsafe { &*self.bv2 }.plugins();
                     plugins.expect("plugins").match_on_resolve(self);
                 }
             }
@@ -1310,7 +1298,7 @@ pub mod bv2_impl {
                 }
                 pub fn run_on_js_thread(self: Box<Self>) {
                     // SAFETY: `bv2` is a valid backref set by `init`.
-                    let plugins = unsafe { &mut *self.bv2 }.plugins_mut();
+                    let plugins = unsafe { &*self.bv2 }.plugins();
                     plugins.expect("plugins").match_on_load(self);
                 }
             }
@@ -1718,10 +1706,6 @@ pub mod bv2_impl {
             fn answer_taken(&self);
         }
     }
-
-    /// `bun.jsc.AnyEventLoop` — re-export the linker's alias
-    /// (`Option<NonNull<bun_event_loop::AnyEventLoop>>`).
-    pub use crate::linker_context_mod::EventLoop;
 
     /// Logs resolver errors that `resolve()` returns without writing to any
     /// log so `has_errors()` actually fires. Returns `true` when `err` is one
@@ -2265,9 +2249,7 @@ pub mod bv2_impl {
         }
 
         pub(crate) fn wait_for_parse(&mut self) {
-            let any_loop = (self.r#loop).expect("event loop not initialized for waitForParse");
-            // SAFETY: the loop outlives the bundle pass, and it is not part of `*self`.
-            let any_loop = unsafe { any_loop.as_ref() };
+            let any_loop = self.r#loop;
             while !self.is_done() {
                 let graph = &self.graph;
                 if graph.plugin_requests == graph.pending_items + graph.deferred_pending
@@ -2735,8 +2717,8 @@ pub mod bv2_impl {
             transpiler: &'a mut Transpiler<'a>,
             bake_options: Option<BakeOptions<'a>>,
             alloc: &bun_alloc::Arena,
-            event_loop: EventLoop,
-            thread_pool: Option<NonNull<ThreadPoolLib>>,
+            event_loop: &'a bun_event_loop::AnyEventLoop,
+            thread_pool: Option<&'a ThreadPoolLib>,
             heap: &'a ThreadLocalArena,
         ) -> Box<BundleV2<'a>> {
             let this = Self::init_without_starting_threads(
@@ -2756,8 +2738,8 @@ pub mod bv2_impl {
             transpiler: &'a mut Transpiler<'a>,
             bake_options: Option<BakeOptions<'a>>,
             _alloc: &bun_alloc::Arena,
-            event_loop: EventLoop,
-            thread_pool: Option<NonNull<ThreadPoolLib>>,
+            event_loop: &'a bun_event_loop::AnyEventLoop,
+            thread_pool: Option<&'a ThreadPoolLib>,
             heap: &'a ThreadLocalArena,
         ) -> Box<BundleV2<'a>> {
             // The Box is heap-owned and dropped by the caller.
@@ -2779,9 +2761,7 @@ pub mod bv2_impl {
                 bun_watcher: None,
                 plugins: None,
                 completion: None,
-                // SAFETY: `event_loop`, when set, points at the caller's live loop
-                // (owning thread == this thread).
-                js_poster: event_loop.and_then(|l| unsafe { l.as_ref() }.js_poster()),
+                js_poster: event_loop.js_poster(),
                 plugin_context: bun_event_loop::ContextId::NONE,
                 dev_server: None,
                 file_map: None,
@@ -2817,7 +2797,7 @@ pub mod bv2_impl {
                 };
                 this.framework = Some(bo.framework);
                 this.plugins = bo.plugins;
-                if let Some(plugins) = this.plugins_ref() {
+                if let Some(plugins) = this.plugins() {
                     plugins.freeze_filters();
                 }
             }
@@ -3833,7 +3813,7 @@ pub mod bv2_impl {
         pub fn generate_from_cli(
             transpiler: &'a mut Transpiler<'a>,
             alloc: &'a bun_alloc::Arena,
-            event_loop: EventLoop,
+            event_loop: &'a bun_event_loop::AnyEventLoop,
             reachable_files_count: &mut usize,
             minify_duration: &mut u64,
             source_code_size: &mut u64,
@@ -3841,6 +3821,9 @@ pub mod bv2_impl {
                 impl FnOnce(&mut DependenciesScannerResult<'_, '_>) -> Result<(), Error>,
             >,
         ) -> Result<BuildResult, Error> {
+            let entry_points = core::mem::take(&mut transpiler.options.entry_points);
+            // The linker's `destination_dir` reads the first one.
+            transpiler.options.entry_points = entry_points.iter().take(1).cloned().collect();
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
             this.unique_key = generate_unique_key();
             this.bun_watcher
@@ -3850,11 +3833,7 @@ pub mod bv2_impl {
                 return Err(crate::Error::BuildFailed);
             }
 
-            let entry_points: *const [Box<[u8]>] = &raw const *this.transpiler.options.entry_points;
-            // SAFETY: `transpiler.options.entry_points` is borrowed only for the duration
-            // of `enqueue_entry_points_normal`, which never frees/reallocates it; raw-ptr
-            // sidestep for the `&mut self` overlap.
-            this.scan(&|this| this.enqueue_entry_points_normal(unsafe { &*entry_points }))?;
+            this.scan(&|this| this.enqueue_entry_points_normal(&entry_points))?;
             this.dump_pool_stats("parse");
 
             *minify_duration = (((bun_core::time::nano_timestamp() as i64)
@@ -3953,7 +3932,7 @@ pub mod bv2_impl {
         pub fn scan_module_graph_from_cli(
             transpiler: &'a mut Transpiler<'a>,
             alloc: &'a bun_alloc::Arena,
-            event_loop: EventLoop,
+            event_loop: &'a bun_event_loop::AnyEventLoop,
             entry_points: &[&[u8]],
         ) -> Result<Box<BundleV2<'a>>, Error> {
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
@@ -3984,7 +3963,7 @@ pub mod bv2_impl {
             server_transpiler: &'a mut Transpiler<'a>,
             bake_options: BakeOptions<'a>,
             alloc: &'a bun_alloc::Arena,
-            event_loop: EventLoop,
+            event_loop: &'a bun_event_loop::AnyEventLoop,
         ) -> Result<Vec<options::OutputFile>, Error> {
             let mut this = BundleV2::init(
                 server_transpiler,
@@ -5444,7 +5423,7 @@ pub mod bv2_impl {
             original_target: options::Target,
             plugin_answer: &PluginAnswer,
         ) -> bool {
-            if let Some(plugins) = self.plugins_ref() {
+            if let Some(plugins) = self.plugins() {
                 // The plugins get each record once.
                 if !matches!(plugin_answer, PluginAnswer::NotAsked) {
                     return false;
@@ -5510,7 +5489,7 @@ pub mod bv2_impl {
             loader: Option<Loader>,
             slot: Option<usize>,
         ) -> bool {
-            if let Some(plugins) = self.plugins_ref() {
+            if let Some(plugins) = self.plugins() {
                 let mut temp_path = Fs::Path::init(entry_point);
                 temp_path.namespace = b"file";
                 if plugins.has_any_matches(&temp_path, PluginHook::OnResolve) {
@@ -5550,7 +5529,7 @@ pub mod bv2_impl {
         ) -> bool {
             !matches!(plugin_answer, PluginAnswer::NotAsked)
                 && self
-                    .plugins_ref()
+                    .plugins()
                     .is_some_and(|plugins| plugins.has_any_matches(path, PluginHook::OnLoad))
         }
 
@@ -5570,7 +5549,7 @@ pub mod bv2_impl {
             &mut self,
             mut parse: Box<ParseTask<'a>>,
         ) -> Option<Box<ParseTask<'a>>> {
-            if let Some(plugins) = self.plugins_ref()
+            if let Some(plugins) = self.plugins()
                 && plugins.has_any_matches(&parse.path, PluginHook::OnLoad)
             {
                 // This is where onLoad plugins are enqueued

@@ -71,6 +71,22 @@ test.concurrent.each([
   120_000,
 );
 
+test("the main thread races with the report of a rejection, if a joined thread made the promise", async () => {
+  const result = await compileAndRun(`
+    const { reject } = new Thread(() => Promise.withResolvers()).join();
+    const arrived = new Int32Array(1), count = 100000;
+    function main() {
+      const list = [];
+      const meet = total => { Atomics.add(arrived, 0, 1); while (Atomics.load(arrived, 0) < total); };
+      const fill = () => { meet(2); for (let i = 0; i < count; i++) list.push(i); meet(4); };
+      reject({ get message() { if (!Atomics.load(arrived, 0)) fill(); return 2 * count - list.length + " lost"; } });
+      const poll = () => (Atomics.load(arrived, 0) ? fill() : setImmediate(poll));
+      poll();
+    }
+    main();`);
+  expect(result).toMatchObject({ stderr: expect.stringContaining("error: 0 lost"), exitCode: 1 });
+}, 120_000);
+
 describe("rare paths of owners and bursts", () => {
   const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });
 

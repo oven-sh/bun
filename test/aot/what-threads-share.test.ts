@@ -519,6 +519,19 @@ inBothModes("an error that nothing handles is printed", flags => {
       list.push(1); // shared
       box.isRejected = true;
       thread.join();`,
+    "beside the main thread, if a joined thread made the promise": `
+      const { reject } = new Thread(() => Promise.withResolvers()).join();
+      const reason = {};
+      reject({ reason });
+      setInterval(() => (reason.added = 1), 1); // shared`,
+    "beside the main thread, if a joined thread made a promise that depends on another": `
+      const { resolve, reason } = new Thread(() => {
+        const { promise, resolve } = Promise.withResolvers(), reason = {};
+        promise.then(() => { throw reason; });
+        return { resolve, reason };
+      }).join();
+      resolve();
+      setInterval(() => (reason.added = 1), 1); // shared`,
     "with what a thread has added to an error of the engine": `
       new Thread(() => {
         try {

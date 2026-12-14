@@ -367,36 +367,45 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner(), phase));
 }
 
-// What Node does with the `module` that importModuleDynamically() gives for `import.source()`: it always throws, as no vm.Module has a module source object.
+// Whether `object` is a vm.Module, as isModule() of node:vm tells: its constructor gives it its native module as an own property.
+static bool isVMModule(VM& vm, JSObject* object)
+{
+    bool found = false;
+    object->structure()->forEachProperty(vm, [&](const auto& entry) {
+        auto* native = entry.key()->isSymbol() ? dynamicDowncast<NodeVMModule>(object->getDirect(entry.offset())) : nullptr;
+        found = native && native->moduleWrapper() == object;
+        return !found;
+    });
+    return found;
+}
+
+// What importModuleDynamicallyWrap() of node:vm does with the `module` that importModuleDynamically() gives for `import.source()`: it always throws, as no vm.Module has a module source object.
 static JSC::EncodedJSValue throwModuleSourceIsNotDefined(JSGlobalObject* globalObject, JSValue module)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSObject* object = module.getObject();
-    bool isNamespace = object && (object->inherits(JSModuleNamespaceObject::info()) || JSC::AOT::isModuleNamespace(object));
-    JSValue status;
-    JSValue identifier;
-    if (object && !isNamespace) {
-        status = object->get(globalObject, JSC::Identifier::fromString(vm, "status"_s));
-        RETURN_IF_EXCEPTION(scope, {});
-        identifier = object->get(globalObject, JSC::Identifier::fromString(vm, "identifier"_s));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-    if (!status || !status.isString() || !identifier.isString()) {
+    if (!object || !isVMModule(vm, object)) {
         throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
         return {};
     }
 
-    String statusString = status.toWTFString(globalObject);
+    JSValue status = object->get(globalObject, JSC::Identifier::fromString(vm, "status"_s));
     RETURN_IF_EXCEPTION(scope, {});
-    if (statusString == "errored"_s) {
-        JSValue error = object->get(globalObject, JSC::Identifier::fromString(vm, "error"_s));
+    if (status.isString()) {
+        String statusString = status.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        throwException(globalObject, scope, error);
-        return {};
+        if (statusString == "errored"_s) {
+            JSValue error = object->get(globalObject, JSC::Identifier::fromString(vm, "error"_s));
+            RETURN_IF_EXCEPTION(scope, {});
+            throwException(globalObject, scope, error);
+            return {};
+        }
     }
 
+    JSValue identifier = object->get(globalObject, JSC::Identifier::fromString(vm, "identifier"_s));
+    RETURN_IF_EXCEPTION(scope, {});
     String identifierString = identifier.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     // The identifier comes from JS.
@@ -443,7 +452,10 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
         return callbackPromise;
     }
 
-    auto* promise = callbackPromise ? callbackPromise : JSPromise::create(vm, globalObject->promiseStructure());
+    auto* promise = callbackPromise;
+    // importModuleDynamicallyWrap() of node:vm awaits what the callback gives, so for `import.source()` a thenable stands for what it resolves to.
+    if (!promise)
+        promise = isSourcePhase ? JSPromise::resolvedPromise(globalObject, result) : JSPromise::create(vm, globalObject->promiseStructure());
 
     RETURN_IF_EXCEPTION(scope, nullptr);
 
@@ -473,7 +485,7 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
 
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    if (!callbackPromise) {
+    if (!callbackPromise && !isSourcePhase) {
         promise->fulfill(vm, result);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }

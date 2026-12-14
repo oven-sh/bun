@@ -362,13 +362,22 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
     if (length != 0) {
         const auto& requested = record->requestedModules();
 
-        // As in Node, the requests of one specifier and type are given the same module, whatever their phases.
+        // As in Node, a source phase request and the other requests of its specifier and type are given the same module; without one they are not compared, and the module that is given last is linked.
+        constexpr unsigned noRequest = std::numeric_limits<unsigned>::max();
         JSC::ModuleMap<unsigned> firstRequestOf;
         for (unsigned i = 0; i < length && i < requested.size(); i++) {
-            auto added = firstRequestOf.add(JSC::ModuleMapKey { requested[i].m_specifier.impl(), requested[i].type() }, i);
-            if (added.isNewEntry)
+            if (requested[i].m_phase == JSC::ModulePhase::Source)
+                firstRequestOf.add(JSC::ModuleMapKey { requested[i].m_specifier.impl(), requested[i].type() }, noRequest);
+        }
+        for (unsigned i = 0; !firstRequestOf.isEmpty() && i < length && i < requested.size(); i++) {
+            auto entry = firstRequestOf.find(JSC::ModuleMapKey { requested[i].m_specifier.impl(), requested[i].type() });
+            if (entry == firstRequestOf.end())
                 continue;
-            unsigned first = added.iterator->value;
+            unsigned first = entry->value;
+            if (first == noRequest) {
+                entry->value = i;
+                continue;
+            }
             JSValue moduleNativeValue = moduleNatives->getDirectIndex(globalObject, i);
             RETURN_IF_EXCEPTION(scope, {});
             JSValue firstModuleNativeValue = moduleNatives->getDirectIndex(globalObject, first);

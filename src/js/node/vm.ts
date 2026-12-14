@@ -756,15 +756,15 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     attributes: object,
     phase?: string,
   ) => {
-    // The 4th argument is the name of the phase: "source" for `import.source()`, "evaluation" for any other dynamic import.
-    const isSourcePhase = phase === "source";
+    // The 4th argument is the name of the phase: "source" for `import.source()`, "defer" for `import.defer()`, "evaluation" for `import()`.
     const m: unknown = await importModuleDynamically.$call(
       this,
       specifier,
       referrer,
       attributes,
-      isSourcePhase ? "source" : "evaluation",
+      phase ?? "evaluation",
     );
+    const isSourcePhase = phase === "source";
     if (isModuleNamespaceObject(m)) {
       // Only a module has a source, and a namespace does not say which module it is of.
       if (isSourcePhase) {

@@ -865,6 +865,25 @@ const cases = {
     assert.deepStrictEqual(heard, [1, 2]);
   },
 
+  async "process.finalization keeps what each thread registers and drops what it unregisters"() {
+    const all = await race(id => {
+      const own = { kept: [], ran: [] };
+      const register = id % 2 ? process.finalization.register : process.finalization.registerBeforeExit;
+      for (let i = 0; i < 100; i++) {
+        const stays = {},
+          goes = {};
+        own.kept.push(stays, goes);
+        register(stays, () => own.ran.push(i));
+        register(goes, () => own.ran.push("unregistered"));
+        process.finalization.unregister(goes);
+      }
+      return own;
+    });
+    process.on("exit", () => {
+      for (const { ran } of all) assert.deepStrictEqual(ran, [...Array(100).keys()]);
+    });
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

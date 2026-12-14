@@ -1,7 +1,7 @@
 /** How scripts/import-jsc-stress-tests.ts picks fixtures for test/js/bun/jsc-stress from a range of WebKit commits. */
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { autoInstallTempDir, bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { importStressTests } from "../../scripts/import-jsc-stress-tests.ts";
 
@@ -187,28 +187,68 @@ test.concurrent.skipIf(isWindows)("a file that a signal ends fails with the name
   expect(failed).toEqual([["killed.js", "SIGKILL: nothing on stderr"]]);
 });
 
+test.concurrent("a file that git cannot read ends the import after the runs of the other files", async () => {
+  using dir = tempDir("import-jsc-stress-tests", { "WebKit/JSTests/stress/before.js": "" });
+  const ran = join(String(dir), "ran");
+  const commits = await webkit(String(dir), {
+    "JSTests/stress/a-runs.js": `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(ran)}, "");\n`,
+    "JSTests/stress/b-is-lost.js": "// git has the name of this file and not its text\n",
+  });
+  const lost = await run(["git", "rev-parse", `${commits.to}:JSTests/stress/b-is-lost.js`], commits.webkit);
+  const object = join(commits.webkit, ".git", "objects", lost.stdout.slice(0, 2), lost.stdout.trim().slice(2));
+  chmodSync(object, 0o666);
+  rmSync(object);
+  const fixturesDir = join(String(dir), "fixtures");
+
+  const result = importStressTests({ ...commits, execPath: bunExe(), fixturesDir });
+  await expect(result).rejects.toThrow("JSTests/stress/b-is-lost.js failed");
+  expect({ ran: existsSync(ran), copied: existsSync(fixturesDir) }).toEqual({ ran: true, copied: false });
+});
+
 test.concurrent("the command prints what became of each file", async () => {
   using dir = tempDir("import-jsc-stress-tests", { "WebKit/JSTests/stress/before.js": "" });
+  // No folder above this one has node_modules: there Bun asks the registry for a package that a file imports.
+  using temporary = autoInstallTempDir("import-jsc-stress-tests", {});
+  const asked: string[] = [];
+  await using registry = Bun.serve({
+    port: 0,
+    fetch(request) {
+      asked.push(request.url);
+      return new Response("{}", { status: 404 });
+    },
+  });
   const commits = await webkit(String(dir), {
     "JSTests/stress/fails.js": fails,
+    "JSTests/stress/imports-a-package.js": 'await import("a-package-that-no-test-installs").catch(() => {});\n',
     "JSTests/stress/marked.js": marked,
     "JSTests/stress/passes.js": passes,
   });
   const out = join(String(dir), "out");
   // The command gives the files the time zone of a fixture, and no colors around the line it prints.
-  const env = { ...bunEnv, BUN_WEBKIT_PATH: commits.webkit, TZ: "America/New_York", FORCE_COLOR: "1" };
+  const env = {
+    ...bunEnv,
+    BUN_WEBKIT_PATH: commits.webkit,
+    TZ: "America/New_York",
+    FORCE_COLOR: "1",
+    BUN_CONFIG_REGISTRY: registry.url.href,
+    TMPDIR: String(temporary),
+    TEMP: String(temporary),
+    TMP: String(temporary),
+  };
   const cmd = [bunExe(), script, "--out", out, commits.from, commits.to];
   const { stdout, stderr, exitCode } = await run(cmd, undefined, env);
 
   expect(stderr).toBe("");
   expect(stdout.split(/\r?\n/)).toEqual([
+    "kept     imports-a-package.js",
     "kept     passes.js",
     'skipped  marked.js: the run of a fixture does not apply "//@ slow!"',
     "failed   fails.js: error: bad value: 1",
     "",
-    `WebKit ${commits.range} adds 3 tests to JSTests/stress: 1 kept, 0 already a fixture, 1 skipped, 1 failed.`,
+    `WebKit ${commits.range} adds 4 tests to JSTests/stress: 2 kept, 0 already a fixture, 1 skipped, 1 failed.`,
     "",
   ]);
-  expect(filesOf(out)).toEqual({ "passes.js": "// @bun\n" + passes });
+  expect(asked).toEqual([]);
+  expect(Object.keys(filesOf(out))).toEqual(["imports-a-package.js", "passes.js"]);
   expect(exitCode).toBe(0);
 });

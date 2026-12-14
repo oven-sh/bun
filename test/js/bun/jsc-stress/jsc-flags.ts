@@ -8,6 +8,12 @@ import path from "path";
  */
 export const canHaveBunPragma = (text: string) => !/[^\x00-\x7f]/.test(text);
 
+// These are JIT stress tests; under a debug build they are dramatically
+// slower and run concurrently, so give each fixture more headroom there.
+// For non-debug builds, leave the timeout undefined so the runner-supplied
+// `--timeout` (90s in CI, 5s locally) stays in effect.
+export const fixtureTimeout = Bun.version.includes("debug") ? 180_000 : undefined;
+
 const modes = "runDefault|runFTLNoCJIT|runDefaultWasm|requireOptions";
 const flag = String.raw`"--(\w+)=([^"]+)"`;
 const modeWithFlags = new RegExp(String.raw`^//@ (${modes})\((.*)\)`);
@@ -21,7 +27,10 @@ const applied = new RegExp(
 export interface JSCDirectives {
   /** BUN_JSC_flag=value for each --flag=value of the `//@` lines. */
   env: Record<string, string>;
-  /** The `//@` lines that change how upstream's runner runs the file and that `env` does not hold. */
+  /**
+   * The `//@` lines that change how upstream's runner runs the file and that `env` does not hold: a form that is
+   * not read, or a line below the first line of another kind.
+   */
   notApplied: string[];
 }
 

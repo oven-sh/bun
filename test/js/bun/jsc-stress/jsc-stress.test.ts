@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isDebug } from "harness";
+import { bunEnv, bunExe } from "harness";
 import path from "path";
-import { parseJSCFlags } from "./jsc-flags";
+import { fixtureTimeout, parseJSCFlags } from "./jsc-flags";
 
 const fixturesDir = path.join(import.meta.dir, "fixtures");
 const wasmFixturesDir = path.join(fixturesDir, "wasm");
@@ -227,12 +227,6 @@ const fixtureEnv = {
   ...bunEnv,
   ASAN_OPTIONS: bunEnv.ASAN_OPTIONS ?? "allow_user_segv_handler=1:disable_coredump=0",
 };
-
-// These are JIT stress tests; under a debug build they are dramatically
-// slower and run concurrently, so give each fixture more headroom there.
-// For non-debug builds, leave the timeout undefined so the runner-supplied
-// `--timeout` (90s in CI, 5s locally) stays in effect.
-const fixtureTimeout = isDebug ? 180_000 : undefined;
 
 describe.concurrent("JSC JIT Stress Tests", () => {
   // scripts/import-jsc-stress-tests.ts takes a file of the directory for a fixture. In no list, it would never run.

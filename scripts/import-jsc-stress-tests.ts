@@ -10,7 +10,8 @@
  *
  *   failed    the first line that the file wrote to stderr. A fixture is a strict module that has what preload.js
  *             defines. Upstream runs a sloppy script in the `jsc` shell, so a file can fail for that alone.
- *   skipped   the file has a `//@` line that the run of a fixture does not apply, or a license notice of its own.
+ *   skipped   the file has a license notice of its own, or a `//@` line that the run of a fixture does not apply:
+ *             parseJSCFlags() does not read that form, or the line is below the first line of another kind.
  *   changed, removed   upstream edited or deleted the file that a fixture is a copy of. The fixture stays as it is.
  *
  * Three runs find a file that fails often, not one that fails one time in a hundred. Tests of JSTests/wasm/stress
@@ -22,7 +23,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { canHaveBunPragma, parseJSCDirectives } from "../test/js/bun/jsc-stress/jsc-flags.ts";
+import { withoutInstallingPackages } from "../test/aot/harness/without-installing-packages.ts";
+import { canHaveBunPragma, fixtureTimeout, parseJSCDirectives } from "../test/js/bun/jsc-stress/jsc-flags.ts";
 
 const bunRepo = dirname(import.meta.dir);
 const suite = join(bunRepo, "test", "js", "bun", "jsc-stress");
@@ -51,7 +53,7 @@ export interface ImportOptions {
   fixturesDir: string;
   /** The test file whose `jsFixtures` array gets their names. */
   testFile?: string;
-  /** How long one run of a file may take. */
+  /** How long one run of a file may take. Without it, as long as jsc-stress.test.ts gives a fixture. */
   timeoutSeconds?: number;
 }
 
@@ -117,7 +119,9 @@ function listJsFixtures(testFile: string, names: string[], comment: string): str
 }
 
 export async function importStressTests(options: ImportOptions): Promise<ImportResult> {
-  const { webkit, from, to, execPath, fixturesDir, testFile, timeoutSeconds = 60 } = options;
+  const { webkit, from, to, execPath, fixturesDir, testFile } = options;
+  // CI gives a test 90 seconds on a build that is not a debug build.
+  const timeoutSeconds = options.timeoutSeconds ?? (fixtureTimeout ?? 90_000) / 1000;
   const range = [from, to]
     .map(commit => git(webkit, "rev-parse", "--short=12", `${commit}^{commit}`).toString().trim())
     .join("..");
@@ -142,8 +146,9 @@ export async function importStressTests(options: ImportOptions): Promise<ImportR
   };
   const candidates = names.A.filter(name => !isFixture(name)).sort();
 
-  // A run of this script that is killed leaves nothing in the directory of the fixtures.
-  const candidatesDir = mkdtempSync(join(tmpdir(), "jsc-stress-candidates-"));
+  // Not below the fixtures: a run of this script that is killed would leave files there. Bun asks the registry for a
+  // package that a file imports unless a folder above the file has node_modules, as every fixture has.
+  const candidatesDir = withoutInstallingPackages(mkdtempSync(join(tmpdir(), "jsc-stress-candidates-")));
   try {
     const verdicts: ({ skipped: string } | { failed: string } | undefined)[] = [];
     const judge = async (name: string) => {
@@ -171,7 +176,13 @@ export async function importStressTests(options: ImportOptions): Promise<ImportR
         verdicts[index] = await judge(candidates[index]);
       }
     };
-    await Promise.all(Array.from({ length: availableParallelism() }, worker));
+    // When a worker throws, the others end the file that they run and take no other: no process outlives this call.
+    const workers = Array.from({ length: availableParallelism() }, () =>
+      worker().finally(() => {
+        next = candidates.length;
+      }),
+    );
+    for (const end of await Promise.allSettled(workers)) if (end.status === "rejected") throw end.reason;
 
     for (const [index, name] of candidates.entries()) {
       const verdict = verdicts[index];

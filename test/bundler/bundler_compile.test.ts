@@ -184,15 +184,18 @@ describe("bundler", () => {
       },
     });
   }
-  // The executable embeds add.wasm. Its source phase is read from there: the file is gone when the executable runs.
+  // The executable embeds add.wasm as a .wasm import and subtract.wasm as a file. Both are gone from disk when it runs.
   itBundled("compile/SourcePhaseImportOfEmbeddedWasm", {
     compile: true,
     files: {
       "/entry.ts": /* js */ `
         import file from "./add.wasm";
-        const mod = await import.source(file);
-        const { add } = new WebAssembly.Instance(mod).exports;
-        console.log(typeof file, mod instanceof WebAssembly.Module, (add as Function)(2, 3));
+        import asFile from "./subtract.wasm" with { type: "file" };
+        for (const key of [file, asFile]) {
+          const mod = await import.source(key);
+          const { add } = new WebAssembly.Instance(mod).exports;
+          console.log(typeof key, mod instanceof WebAssembly.Module, (add as Function)(2, 3), (await import(key)).default === key);
+        }
       `,
       // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
       "/add.wasm": Buffer.from([
@@ -200,11 +203,18 @@ describe("bundler", () => {
         0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
         0x00, 0x20, 0x01, 0x6a, 0x0b,
       ]),
+      // The same with i32.sub for i32.add.
+      "/subtract.wasm": Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x6b, 0x0b,
+      ]),
     },
     onAfterBundle(api) {
       rmSync(api.join("add.wasm"));
+      rmSync(api.join("subtract.wasm"));
     },
-    run: { stdout: "string true 5", stderr: "" },
+    run: { stdout: "string true 5 true\nstring true -1 true", stderr: "" },
   });
   // --bytecode selects cjs output. A wrapped CommonJS file that starts with "use strict"
   // keeps the directive in its wrapper, so the embedded bytecode runs it as strict code.

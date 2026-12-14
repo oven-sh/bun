@@ -955,14 +955,14 @@ impl BlobExt for Blob {
                 if let Some(create_directory) =
                     options_object.get_truthy(global_this, "createPath")?
                 {
-                    if !create_directory.is_boolean() {
+                    let Some(create_directory) = create_directory.get_boolean() else {
                         return Err(global_this.throw_invalid_argument_type(
                             "write",
                             "options.createPath",
                             "boolean",
                         ));
-                    }
-                    mkdirp_if_not_exists = Some(create_directory.to_boolean());
+                    };
+                    mkdirp_if_not_exists = Some(create_directory);
                 }
                 if let Some(content_type) = options_object.get_truthy(global_this, "type")? {
                     // override the content type

@@ -20,15 +20,18 @@ impl Files<'_> {
         let undeclared: Vec<Atom> = (locals.iter().map(|&(name, _)| name))
             .filter(|&name| !self.globals.contains_key(name))
             .collect();
-        let names_one = |&code: &FileId| {
-            let hir = self.hir(code);
-            (self.bound(code).free_idents.iter()).any(|&(expr, _)| {
-                matches!(hir[expr].kind, ExprKind::Ident(name) if undeclared.contains(&name))
+        let compiled = self.compiled_files();
+        let names_one_of = |names: &[Atom]| {
+            compiled.iter().any(|&code| {
+                let hir = self.hir(code);
+                (self.bound(code).free_idents.iter()).any(|&(expr, _)| {
+                    matches!(hir[expr].kind, ExprKind::Ident(name) if names.contains(&name))
+                })
             })
         };
+        let is_needed = names_one_of(&undeclared) && names_one_of(&[self.atoms.intern(b"Thread")]);
         // A check that compiles nothing has the file only if it is to count.
-        let compiled = self.compiled_files();
-        if !compiled.is_empty() && !compiled.iter().any(names_one) {
+        if !compiled.is_empty() && !is_needed {
             return;
         }
         self.has_thread_declarations = true;

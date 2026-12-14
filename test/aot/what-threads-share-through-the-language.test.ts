@@ -582,7 +582,9 @@ inBothModes("it is found to be shared", flags => {
     ),
   };
   test.each(Object.keys(programs))("%s", async name => {
-    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
+    const hidesThread = ["a thread that evaluated text starts", "a thread that is started under a computed name"];
+    const asksForThreads = hidesThread.includes(name) ? ["--compile-exec-argv=--useJSThreads"] : [];
+    expect(await analyze(programs[name], ...flags, ...asksForThreads)).toMatchObject({ missed: [], run: passed });
   });
 });
 

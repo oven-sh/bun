@@ -53,11 +53,15 @@ const hasThreads = async (main: string, options?: Options) =>
 describe("has threads", () => {
   test.concurrent.each([
     `new Thread(() => {}).join();`,
-    `new Lock().hold(() => {});`,
-    `new (class extends Lock {})();`,
-    `new globalThis.ThreadLocal();`,
+    `import "pool"; new Lock().hold(() => {});`,
+    `import "pool"; new (class extends Lock {})();`,
+    `import "pool"; new globalThis.ThreadLocal();`,
     `const { Thread: T } = globalThis; T.current;`,
     `if (typeof Thread === "function") new Thread(() => {}).join();`,
+    `Thread.current; Object.getOwnPropertyDescriptor(globalThis, "Thread"); Reflect.set(globalThis, "Thread", Map, {});`,
+    `globalThis.Thread.current; Object.assign({}, { Thread: Map }); (root => { root.Thread = Map; })({});`,
+    `Thread ??= Map; globalThis.Thread &&= Thread; Object.defineProperty(globalThis, "Thread", { enumerable: false });`,
+    `globalThis.Lock ??= Map; new Thread(() => {}).join();`,
     `import { Pool } from "pool"; new Pool().run(() => {});`,
     `import { count } from "pool"; count({ n: 0 });`,
     `import "pool"; const A = Atomics; A.add({ n: 0 }, "n", 1);`,
@@ -75,6 +79,8 @@ describe("has no threads", () => {
     `globalThis.found = [typeof Thread, globalThis.Lock, Atomics.load(new Int32Array(1), 0)];`,
     `class Thread {} new Thread(); new ({ Lock: Map }).Lock();`,
     `globalThis.Condition = class {}; new Condition();`,
+    `for (const name of ["Lock", "Condition"]) globalThis[name] ??= Map; new Lock().has(1); new Condition().has(1);`,
+    `if (typeof Lock === "function") new Lock(); if (globalThis.ThreadLocal) new ThreadLocal(); const { Condition: C } = globalThis;`,
     `if (false) new Thread(() => {});`,
     `export {}; function unused() { new Thread(() => {}); }`,
     `import { double } from "pool"; import { Readable } from "node:stream"; await Readable.from([double(1)]).toArray();`,
@@ -92,6 +98,42 @@ describe("has no threads", () => {
       expect(await hasThreads("", { envOfBuild: withOption, envOfRun: withOption })).toBe(false);
     },
   );
+});
+
+describe("a program with a global of its own", () => {
+  const filesOf = (store: string) => ({
+    "main.js": `import "./own.js"; console.log(new Thread(() => {}).isOwn, new Lock().isOwn, "ThreadLocal" in globalThis);`,
+    "own.js": `class Own { isOwn = true; } ${store.replaceAll("NAME", "Thread")} ${store.replaceAll("NAME", "Lock")}`,
+  });
+  const fallback = `if (typeof NAME === "undefined") globalThis.NAME = Own;`;
+
+  test.concurrent.each([
+    fallback,
+    `globalThis.NAME ??= Own;`,
+    `global.NAME ||= Own;`,
+    `if (!globalThis.NAME) globalThis.NAME = Own;`,
+    `(function (root) { if (!root.NAME) root.NAME = Own; })(globalThis);`,
+    `{ const root = typeof window !== "undefined" ? window : globalThis; root.NAME ??= Own; }`,
+    `if (!("NAME" in globalThis)) Object.defineProperty(globalThis, "NAME", { value: Own });`,
+    `Object.defineProperty(globalThis, "NAME", Object.getOwnPropertyDescriptor([Own], 0));`,
+    `Object.defineProperties(globalThis, { NAME: { value: Own } });`,
+    `Reflect.defineProperty(globalThis, "NAME", { get: () => Own });`,
+    `Reflect.set(globalThis, "NAME", Own);`,
+    `Object.assign(globalThis, { NAME: Own });`,
+  ])("keeps it: %s", async store => expect(await outputOf(filesOf(store))).toBe("true true false"));
+
+  test.concurrent("does not get the built-in's type", async () => {
+    const files = {
+      "main.ts": `import { condition } from "./own.js"; console.log(condition.test());`,
+      "own.js": `globalThis.Condition ??= class { test() { return "own"; } }; export const condition = new Condition();`,
+    };
+    expect(await outputOf(files)).toBe("own");
+  });
+
+  test.concurrent("does not use its fallback if it is built with threads", async () => {
+    const flags = ["--compile-exec-argv=--useJSThreads"];
+    expect(await outputOf(filesOf(fallback), { flags })).toBe("undefined undefined true");
+  });
 });
 
 test.concurrent.each([
@@ -182,6 +224,7 @@ describe("types", () => {
   test.concurrent.each([
     ["need no reference", uses, []],
     ["are added to the Lock of the DOM", `/// <reference lib="dom" />` + uses, []],
+    ["are not there without Thread", `export const local = new ThreadLocal();`, ["TS2304"]],
     ["are checked", uses + `export const wrong: string = thread.join();`, ["TS2322"]],
     [
       "give way to the program's own",

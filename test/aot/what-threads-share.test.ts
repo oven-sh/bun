@@ -669,7 +669,7 @@ describe.concurrent("threads that are started out of sight", () => {
       `${byEvent}(fill, list)`,
       [],
     ],
-    ["the program names only Lock", "new Lock().hold(() => {});", `${byEvent}(fill, list)`, []],
+    ["the program names only Lock", "new Lock().hold(() => {});", `${byEvent}(fill, list)`, asksForThreads],
     ["another function is started in sight", "new Thread(() => 1).join();", `${byEvent}(fill.bind(null, list))`, []],
     ["another bound function is", "new Thread((() => 1).bind(null)).join();", `${byEvent}(fill, list)`, []],
   ])("are refused if %s", async (_, inSight, start, flags) => {

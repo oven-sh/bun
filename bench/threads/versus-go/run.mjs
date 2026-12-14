@@ -175,7 +175,7 @@ function executable(program, variant) {
 
 async function compile(program, variant) {
   const defines = [`--define=VARIANT="${variant}"`, `--define=WORKER="../${program}.mjs"`];
-  // Naming one of these turns threads on, even in a function that nothing calls.
+  // Naming Thread turns threads on, even in a function that nothing calls.
   if (variant !== "threads") defines.push(...["Thread", "Lock", "Condition"].map(name => `--define=${name}=undefined`));
   const cmd = [
     bun,

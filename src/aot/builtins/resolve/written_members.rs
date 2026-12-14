@@ -1957,7 +1957,56 @@ impl Resolver<'_, '_> {
             && self.global_object_flows_to(object)
     }
 
-    fn global_object_flows_to(&self, object: ExprId) -> bool {
+    /// `Object.defineProperty(globalThis, "name", ..)`, `Object.assign(globalThis, { name })` and their like.
+    pub(super) fn is_call_that_may_define_global(&self, expr: ExprId, name: Atom) -> bool {
+        let hir = self.input.hir;
+        let ExprKind::Call(call) = hir[expr].kind else {
+            return false;
+        };
+        let callee = self.state(hir.skip_type_assertions(hir[call].callee));
+        let function = mentioned_id(callee).map(table::canonical_id);
+        let Some(function) = function.filter(|&it| find_writer(it).is_some()) else {
+            return false;
+        };
+        let mut operands = hir.ids(hir[call].args);
+        let object = operands.next();
+        if !object.is_some_and(|it| self.global_object_flows_to(it)) {
+            return false;
+        }
+        let operands: SmallVec<[ExprId; 4]> = operands
+            .map(|operand: ExprId| hir.skip_type_assertions(operand))
+            .collect();
+        let keys_of = |objects: &[ExprId]| {
+            let mut walk = WalkOverKeys::default();
+            walk.pending
+                .extend(objects.iter().copied().map(PlaceOfKeys::Object));
+            let mut knows_all = true;
+            while let Some(place) = walk.pending.pop() {
+                knows_all &= self.step_to_keys(place, &mut walk);
+            }
+            (walk.keys, knows_all)
+        };
+        let may_give_value = |descriptor| {
+            let (keys, knows_all) = keys_of(&[descriptor]);
+            let gives_value = |key| matches!(key, WrittenKey::Text(known::value | known::get));
+            !knows_all || keys.into_iter().any(gives_value)
+        };
+        let keys = match (function, &operands[..]) {
+            (
+                BuiltinId::ObjectDefineProperty | BuiltinId::ReflectDefineProperty,
+                &[key, descriptor],
+            ) if may_give_value(descriptor) => self.find_written_keys(key),
+            (BuiltinId::ReflectSet, &[key, _]) => self.find_written_keys(key),
+            (BuiltinId::ObjectAssign | BuiltinId::ObjectDefineProperties, sources) => {
+                Some(keys_of(sources).0)
+            }
+            _ => None,
+        };
+        let mut keys = keys.into_iter().flatten();
+        keys.any(|key| matches!(key, WrittenKey::Text(text) if text == name))
+    }
+
+    pub(super) fn global_object_flows_to(&self, object: ExprId) -> bool {
         let (hir, bound, decisions) = (self.input.hir, self.input.bound, self.input.decisions);
         let mut followed = FxHashSet::default();
         let mut pending = vec![object];

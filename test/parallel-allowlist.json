@@ -1994,6 +1994,7 @@
     "aot/code-import-with-type-by-computed-name.test.ts",
     "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts",
     "aot/sorts-that-a-timeout-ends.test.ts",
-    "aot/perf/patterns-with-back-references.test.ts"
+    "aot/perf/patterns-with-back-references.test.ts",
+    "aot/objects-created-below-one-prototype.test.ts"
   ]
 }

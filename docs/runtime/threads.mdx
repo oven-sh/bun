@@ -63,6 +63,7 @@ Those APIs could add a property to any built-in prototype, so an operation that 
 - Reading a property that isn't built in, such as `id`, from what may be an array, a function, an error or a primitive. The result of `JSON.parse()` is one example.
 - Using a static field or method of a class, or calling a method of a number, such as `toFixed()`. After a thread read a static field, a loop of `push()` and `pop()` on the array it returned took 10 to 24 times as long.
 - Calling a method of a value that shares a pair, or a timer's arguments, with a number or a function, as in `for (const [i, row] of rows.entries()) row.push(i)`.
+- Reading `Thread.current`.
 - Using a property of what `lock.asyncHold()` resolves to.
 - Calling a built-in that the program may replace. That includes the methods of `console` or `performance` once the program passes that object around.
 - Using an entry of a plain object that serves as a dictionary, such as `entries[name].index`.

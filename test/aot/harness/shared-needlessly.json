@@ -11,6 +11,26 @@
     ],
     "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:1:80"]
   },
+  "Thread.current in sight": {
+    "needless": ["list.length = 2;"],
+    "untracked": [
+      "aot: sharing: untracked code may start a thread",
+      "aot: sharing: a thread may run untracked code at main.mjs:5:15",
+      "aot: sharing: a thread may run untracked code at main.mjs:6:23",
+      "aot: sharing: a thread may run untracked code at main.mjs:6:61"
+    ]
+  },
+  "Thread.current.id": {
+    "needless": [
+      "const list = new Thread(() => [Thread.current.id]).join();",
+      "list.push(1);",
+      "console.log(list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:2:38",
+      "aot: sharing: a thread may run untracked code at main.mjs:2:45"
+    ]
+  },
   "a class whose instances the main thread hands to the library": {
     "needless": [
       "class Counter {",
@@ -25,6 +45,14 @@
     "untracked": [
       "aot: sharing: a thread may run untracked code at main.mjs:3:13",
       "aot: sharing: a thread may run untracked code at main.mjs:12:20"
+    ]
+  },
+  "a continuation on the thread that settles": {
+    "needless": ["thread.join();"],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:9:18",
+      "aot: sharing: a thread may run untracked code at main.mjs:9:25",
+      "aot: sharing: a thread may run untracked code"
     ]
   },
   "apart: Bun.file, the console and the process": {

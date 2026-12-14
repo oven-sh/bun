@@ -3,7 +3,17 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { slot, spawned } from "./harness/commands";
-import { analyze, analyzeAsIs, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import {
+  analyze,
+  analyzeAsIs,
+  expectAsListed,
+  inBothModes,
+  lose,
+  nothingAdded,
+  passed,
+  withLog,
+  type HeadsAndBodies,
+} from "./harness/sharing";
 import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -262,21 +272,43 @@ describe.concurrent("a member that is replaced out of sight", () => {
     const root = event.target, get = (object, key) => root.Atomics.load(object, key), list = [];`;
 
   test.each([
-    ["Thread.current", `get(root, "Thread"), "current"`, `Thread.current`],
-    ["Date.prototype.toLocaleString", `get(root.Date, "prototype"), "toLocaleString"`, `Date.prototype.toLocaleString`],
-  ])("cannot be %s, which the analysis has followed", async (name, place, use) => {
-    const result = await analyze(`${head}
+    ["Thread.current", `get(root, "Thread"), "current"`, `Thread.current`, [nothingAdded]],
+    [
+      "Date.prototype.toLocaleString",
+      `get(root.Date, "prototype"), "toLocaleString"`,
+      `Date.prototype.toLocaleString`,
+      [],
+    ],
+  ])("cannot be %s, which the analysis has followed", async (name, place, use, flags) => {
+    const result = await analyze(
+      `${head}
       const found = new Thread(() => ${use}).join();
       try { get(root.Object, "defineProperty")(${place}, { value: list }); }
-      catch (error) { console.log(found !== list && error.message.startsWith("Cannot assign to ${name} ")); }`);
+      catch (error) { console.log(found !== list && error.message.startsWith("Cannot assign to ${name} ")); }`,
+      ...flags,
+    );
     expect(result).toMatchObject({ run: passed });
   });
 
   test("cannot be deleted from a constructor, to uncover what that inherits", async () => {
-    const result = await analyze(`${head}
+    const result = await analyze(
+      `${head}
       const found = new Thread(() => Thread.current).join();
-      console.log(!get(get(root, "Reflect"), "deleteProperty")(get(root, "Thread"), "current") && found !== list);`);
+      console.log(!get(get(root, "Reflect"), "deleteProperty")(get(root, "Thread"), "current") && found !== list);`,
+      nothingAdded,
+    );
     expect(result).toMatchObject({ run: passed });
+  });
+
+  test("is untracked code if it is Thread.current", async () => {
+    const result = await analyzeAsIs(`${head}
+      get(root.Object, "defineProperty")(get(root, "Thread"), "current", { value: { join: value => value } });
+      const same = Thread.current.join(list);
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
   });
 
   test("cannot be a method of a timer that the analysis has followed", async () => {
@@ -329,11 +361,11 @@ describe.concurrent("a member that is replaced out of sight", () => {
       `class Bag {} for (const [key, value] of Object.entries({ MODE: "fast" })) process.env[key] = value;`,
     ],
   ])("is not expected in %s after %s", async (value, before) => {
-    const result = await analyze(`${before}
+    const program = `${before}
       const list = new Thread(() => [${value}]).join();
       list.push(1);
-      console.log(list.length === 2);`);
-    expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+      console.log(list.length === 2);`;
+    await expectAsListed(value, program);
   });
 });
 

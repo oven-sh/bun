@@ -42,6 +42,31 @@ function serveMessages(atEnd, answer, greeting) {
   return `${host}:${server.port}`;
 }
 
+row("bun:sqlite", 1000, id => {
+  const db = new (require("bun:sqlite").Database)(":memory:");
+  db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, word)");
+  const insert = db.prepare("INSERT INTO t VALUES (?, ?)");
+  return (word, number) => {
+    same(insert.run(number, word), { changes: 1, lastInsertRowid: number });
+    same(db.run("DELETE FROM t WHERE id = 0"), { changes: 0, lastInsertRowid: number });
+    same(db.query(`SELECT word AS c${id} FROM t WHERE id = ?`).get(number)["c" + id], word);
+  };
+});
+
+row("node:sqlite", 500, () => {
+  const db = new (require("node:sqlite").DatabaseSync)(":memory:");
+  db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, word)");
+  const insert = db.prepare("INSERT INTO t VALUES (?, ?)");
+  return (word, number) => same(insert.run(number, word).lastInsertRowid, number);
+});
+
+row("Bun.SQL with SQLite", 300, async (_, atEnd) => {
+  const sql = new Bun.SQL(":memory:");
+  atEnd(() => sql.close());
+  await sql`CREATE TABLE t (id INTEGER PRIMARY KEY, word)`;
+  return async (word, number) => same((await sql`INSERT INTO t VALUES (${number}, ${word})`).lastInsertRowid, number);
+});
+
 row("Bun.SQL with PostgreSQL", 50, (id, atEnd) => {
   const int32 = n => [n >> 24, n >> 16, n >> 8, n];
   const message = (type, ...parts) => bytes(type, int32(bytes(...parts).length + 4), ...parts);

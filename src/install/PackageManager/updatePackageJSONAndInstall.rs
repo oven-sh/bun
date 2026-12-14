@@ -585,13 +585,15 @@ pub fn update_package_json_and_install_and_cli(
                         }
                         Subcommand::Remove => {
                             print_no_package_json(cli, "remove");
+                            // Without a package name, only usage is due.
+                            let names_package = cli.positionals.len() > 1;
                             // What clears `Do::WRITE_PACKAGE_JSON` when the options load. On
                             // Windows, `init` has loaded the whole config before this error.
                             let writes = !cli.dry_run
                                 && !cli.no_save
                                 && ctx.install.as_deref().and_then(|config| config.dry_run)
                                     != Some(true);
-                            if cli.global && writes {
+                            if cli.global && names_package && writes {
                                 remove_leftover_global_bins_in(
                                     None,
                                     ctx,

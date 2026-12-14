@@ -4577,7 +4577,13 @@ describe("-g and a package.json above the global directory", () => {
       ["has a package.json that is not an object", { [manifest]: "[]" }, "is not an Object", 1],
       ["has a package.json of {}", { [manifest]: "{}" }, "package.json is empty {}", 1],
       ["has no dependencies", { [manifest]: '{"name":"g"}' }, "doesn't have dependencies", 0],
-      ["has other dependencies", { [manifest]: '{"dependencies":{"other":"file:../../../other"}}' }, "", 0],
+      // The install of `other` runs first.
+      [
+        "has other dependencies",
+        { [manifest]: '{"dependencies":{"other":"file:../../../other"}}' },
+        "Saved lockfile",
+        0,
+      ],
     ] as const)(
       "`bun remove -g` removes them on Windows when the global directory %s",
       async (_, files, message, code) => {
@@ -4636,6 +4642,7 @@ describe("-g and a package.json above the global directory", () => {
       [["remove", "leftover", "-g"], { [globalFile(".npmrc")]: "dry-run=true\n" }, "nothing to remove", 1],
       // Only usage is printed.
       [["remove", "-g"], noDependencies, "no package specified to remove", 0],
+      [["remove", "-g"], {}, "nothing to remove", 1],
       [["add", "-g"], noDependencies, "no package specified to add", 0],
       // Not a `remove`.
       [["update", "-g"], { [manifest]: "" }, "file is empty", 1],

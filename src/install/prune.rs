@@ -2887,8 +2887,9 @@ pub(crate) fn prune_leftover_global_bins(
 }
 
 /// Removes each `.bunx` and `.exe` pair whose target `should_remove` accepts, and returns the names
-/// of the pairs. A target is relative to the parent of `bin`, or absolute. For the `.bunx` layout,
-/// see windows-shim/BinLinkingShim.rs. Only Bun writes these files, including in the global folder.
+/// of the removed pairs. A target is relative to the parent of `bin`, or absolute. For the `.bunx`
+/// layout, see windows-shim/BinLinkingShim.rs. Only Bun writes these files, including in the global
+/// folder.
 #[cfg(windows)]
 fn remove_shims(bin: &Dir, should_remove: &dyn Fn(&[u8]) -> bool) -> Vec<Box<[u8]>> {
     let mut shims: Vec<Box<[u8]>> = Vec::new();
@@ -2915,11 +2916,16 @@ fn remove_shims(bin: &Dir, should_remove: &dyn Fn(&[u8]) -> bool) -> Vec<Box<[u8
         if !should_remove(&target) {
             return false;
         }
-        let mut removed = remove_link(bin, &file_name).is_ok();
+        // A running `.exe` can't be deleted. Its `.bunx` then stays too, because an `.exe` without
+        // one is taken for a program that Bun didn't create, and `bun add -g` refuses its name.
         file_name.truncate(stem.len());
         file_name.extend_from_slice(b".exe");
-        removed |= remove_link(bin, &file_name).is_ok();
-        removed
+        if remove_link(bin, &file_name).is_err() && !is_dangling(bin, &file_name) {
+            return false;
+        }
+        file_name.truncate(stem.len());
+        file_name.extend_from_slice(b".bunx");
+        remove_link(bin, &file_name).is_ok()
     });
     shims
 }

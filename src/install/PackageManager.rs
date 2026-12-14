@@ -2285,9 +2285,13 @@ pub fn init(
                 no_project = true;
                 break 'child None;
             }
-            // On Windows this command then removes leftover global bins, unless the config that
-            // is loaded below makes it a dry run.
-            if cfg!(windows) && cli.global && subcommand == Subcommand::Remove {
+            // On Windows `bun remove -g <package>` then removes leftover global bins, unless the
+            // config that is loaded below makes it a dry run.
+            if cfg!(windows)
+                && cli.global
+                && subcommand == Subcommand::Remove
+                && cli.positionals.len() > 1
+            {
                 this_cwd = original_cwd;
                 no_project = true;
                 missing_package_json = true;

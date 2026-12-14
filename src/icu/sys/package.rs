@@ -8,8 +8,13 @@ unsafe extern "C" {
     /// A `DataHeader`, `uint32_t count`, `{ uint32_t nameOffset, dataOffset; }[count]` from `count` on, the sorted names, the items. The tests fill theirs in.
     static mut icudt79_dat: u8;
 
-    /// Returns `item`, or what it decompresses to, with its `length`. Ends the process if `--trim` removed the item.
-    fn bun_icu_maybe_decompress(item: *const c_void, length: &mut i32) -> *const c_void;
+    /// Returns `item`, or what it decompresses to, with its `length`. Ends the process if `--trim` removed the item, and says its name.
+    fn bun_icu_maybe_decompress(
+        item: *const c_void,
+        length: &mut i32,
+        name: *const u8,
+        name_length: usize,
+    ) -> *const c_void;
 }
 
 /// `DataHeader { uint16_t headerSize; uint8_t magic1, magic2; UDataInfo info; }`
@@ -46,7 +51,8 @@ pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
     };
     // SAFETY: `item` is an item of the package. What replaces it has `length` bytes for good.
     unsafe {
-        let result = bun_icu_maybe_decompress(item.cast(), &mut length).cast::<u8>();
+        let result = bun_icu_maybe_decompress(item.cast(), &mut length, name.as_ptr(), name.len())
+            .cast::<u8>();
         let length = if result != item {
             length as usize
         } else if bytes_at(item) == ZSTD_MAGIC {
@@ -65,7 +71,8 @@ pub(crate) fn decompress(item: &'static [u8]) -> &'static [u8] {
     match i32::try_from(item.len()) {
         // SAFETY: `item` has `length` bytes, at least the four of the magic number. So has what replaces it, for good.
         Ok(mut length) if item.starts_with(&ZSTD_MAGIC) => unsafe {
-            let result = bun_icu_maybe_decompress(item.as_ptr().cast(), &mut length);
+            let result =
+                bun_icu_maybe_decompress(item.as_ptr().cast(), &mut length, b"".as_ptr(), 0);
             std::slice::from_raw_parts(result.cast(), length as usize)
         },
         _ => item,

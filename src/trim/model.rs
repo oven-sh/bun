@@ -309,10 +309,22 @@ pub(crate) struct RefusedEntryPoint {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct RemovedIcuItems {
+    pub(crate) items: Range<u32>,
+    pub(crate) reason: IcuRemovalReason,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum IcuRemovalReason {
+    UnwantedLanguage,
+    UnusedFeature(Feature),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PlannedIcuPackage {
     pub(crate) range: AddressRange,
-    pub(crate) removed_items: Vec<Range<u32>>,
-    pub(crate) tombstoned_items: Vec<Range<u32>>,
+    /// Ascending and disjoint.
+    pub(crate) removed_items: Vec<RemovedIcuItems>,
 }
 
 #[derive(Clone, Debug)]

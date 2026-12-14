@@ -40,7 +40,7 @@ const TEST_RUNNER_RETAINED_BY_NAME: Feature = Feature::Test;
 const LOADS_FILES_FROM_DISK: Feature = Feature::DataFileLoaders;
 
 // What is made with the first is guarded by the second as well, where the trim table has no edge that says so.
-const NEEDED_ALONG_WITH: [(Feature, Feature); 5] = [
+pub const NEEDED_ALONG_WITH: [(Feature, Feature); 5] = [
     // The engine parses the JSON files itself.
     (LOADS_FILES_FROM_DISK, Feature::JsonParse),
     // These hand out a Date.
@@ -111,7 +111,6 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     }
     close(&mut retained, edges);
     retain_what_its_executables_enter(&mut retained);
-    retain_what_is_needed_along_with(&mut retained);
     close(&mut retained, edges);
 
     let mut unretained = FeatureSet::EMPTY;
@@ -241,18 +240,6 @@ fn retain_what_its_executables_enter(retained: &mut RetainedFeatures) {
     }
 }
 
-fn retain_what_is_needed_along_with(retained: &mut RetainedFeatures) {
-    for (feature, needed) in NEEDED_ALONG_WITH {
-        if retained.set.contains(feature) {
-            let reason = RetainReason::NeededBy {
-                feature,
-                strength: EdgeStrength::AbortingGuard,
-            };
-            retained.insert(needed, reason);
-        }
-    }
-}
-
 fn retain_all_a_program_can_enter(retained: &mut RetainedFeatures, input: &TrimInput<'_>) {
     let builds_executables =
         retained.set.contains(Feature::Bundler) && may_enter_all_of_bundler(input);
@@ -348,6 +335,18 @@ fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges) {
             };
             if retained.insert(edge.to, reason) {
                 worklist.push_back(edge.to);
+            }
+        }
+        for (_, needed) in NEEDED_ALONG_WITH
+            .iter()
+            .filter(|(first, _)| *first == feature)
+        {
+            let reason = RetainReason::NeededBy {
+                feature,
+                strength: EdgeStrength::AbortingGuard,
+            };
+            if retained.insert(*needed, reason) {
+                worklist.push_back(*needed);
             }
         }
     }

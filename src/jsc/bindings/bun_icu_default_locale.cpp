@@ -26,7 +26,7 @@ U_CAPI void U_EXPORT2 uloc_setDefault(const char* localeID, UErrorCode* status);
 U_CAPI const char* U_EXPORT2 uloc_getDefault(void);
 extern "C" const unsigned char U_ICUDATA_ENTRY_POINT[];
 
-// `--trim` leaves 16 bytes in the place of the items of a language that the program does not name, and whoever opens one ends the process.
+// `--trim` leaves 16 bytes in the place of the items that it removes, and whoever opens one ends the process.
 static bool isBundleOfLocaleRemoved(std::string_view locale)
 {
     const unsigned char* package = U_ICUDATA_ENTRY_POINT;
@@ -68,7 +68,7 @@ static bool isBundleOfLocaleRemoved(std::string_view locale)
     locale = locale.substr(0, locale.find('@'));
     while (!locale.empty()) {
         if (const unsigned char* item = findItem(locale))
-            return !std::memcmp(item, "BUNICUREMOVED\0\0\0", 16);
+            return !std::memcmp(item, "BUNICUREMOVED", 13);
         size_t underscore = locale.rfind('_');
         locale = locale.substr(0, underscore == std::string_view::npos ? 0 : underscore);
     }

@@ -1,5 +1,4 @@
 use bun_sort::SharedSort;
-use core::ops::Range;
 
 use core::mem::offset_of;
 
@@ -16,9 +15,10 @@ use crate::decide::{CREATES_REALMS, STARTS_WORKERS, decide};
 use crate::error::{TrimError, TrimInternalError, TrimRequestError};
 use crate::locales::resolve_wanted_groups;
 use crate::model::{
-    Decision, EntryPointNeeds, FeatureEdges, IcuPackage, ModuleText, OptionRequirement,
-    PlannedIcuPackage, PlannedRange, RefusedEntryPoint, RemovableRange, RetainReason, SetIndex,
-    TrimInput, TrimPlan, TrimTable, UnrequestedCut, UsedFeatures, UsedLocales, WantedLocaleGroups,
+    Decision, EntryPointNeeds, FeatureEdges, IcuPackage, IcuRemovalReason, ModuleText,
+    OptionRequirement, PlannedIcuPackage, PlannedRange, RefusedEntryPoint, RemovableRange,
+    RemovedIcuItems, RetainReason, SetIndex, TrimInput, TrimPlan, TrimTable, UnrequestedCut,
+    UsedFeatures, UsedLocales, WantedLocaleGroups,
 };
 use crate::table::read_trim_table;
 
@@ -191,7 +191,7 @@ pub(crate) fn plan_table(
     let icu_packages = table
         .icu_packages
         .iter()
-        .filter_map(|package| plan_icu_package(package, &removed_sets, wanted))
+        .filter_map(|package| plan_icu_package(package, table, &removed_sets, wanted))
         .collect();
     TrimPlan {
         decision,
@@ -278,41 +278,48 @@ fn find_named_feature(set: &FeatureSet) -> Option<Feature> {
 
 fn plan_icu_package(
     package: &IcuPackage,
+    table: &TrimTable,
     removed_sets: &[bool],
     wanted: &WantedLocaleGroups,
 ) -> Option<PlannedIcuPackage> {
-    let mut removed_items: Vec<Range<u32>> = Vec::new();
-    let mut tombstoned_items: Vec<Range<u32>> = Vec::new();
+    let mut removed_items: Vec<RemovedIcuItems> = Vec::new();
     for run in &package.runs {
-        let items = if is_set_removed(removed_sets, run.set) {
-            &mut removed_items
+        let reason = if is_set_removed(removed_sets, run.set) {
+            let feature = find_named_feature(&table.sets[usize::from(run.set.0)])?;
+            IcuRemovalReason::UnusedFeature(feature)
         } else if run
             .locale_group
             .is_some_and(|group| !wanted.contains(group))
         {
-            &mut tombstoned_items
+            IcuRemovalReason::UnwantedLanguage
         } else {
             continue;
         };
         let end = run.first_item.saturating_add(run.item_count);
-        match items.last_mut() {
-            Some(previous) if previous.end == run.first_item => previous.end = end,
-            Some(_) | None => items.push(run.first_item..end),
+        match removed_items.last_mut() {
+            Some(previous) if previous.items.end == run.first_item && previous.reason == reason => {
+                previous.items.end = end;
+            }
+            Some(_) | None => removed_items.push(RemovedIcuItems {
+                items: run.first_item..end,
+                reason,
+            }),
         }
     }
-    if removed_items.is_empty() && tombstoned_items.is_empty() {
+    if removed_items.is_empty() {
         return None;
     }
     Some(PlannedIcuPackage {
         range: package.range,
         removed_items,
-        tombstoned_items,
     })
 }
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
+    use core::ops::Range;
+
     use bun_exe_format::cut_model::Contents;
     use bun_exe_format::image::AddressRange;
     use bun_options_types::trim::TrimRequest;
@@ -486,14 +493,17 @@ mod tests {
         }
     }
 
-    fn planned_icu_items(
-        removed_items: Vec<Range<u32>>,
-        tombstoned_items: Vec<Range<u32>>,
-    ) -> Vec<PlannedIcuPackage> {
+    const UNWANTED: IcuRemovalReason = IcuRemovalReason::UnwantedLanguage;
+    const WITHOUT_JIT: IcuRemovalReason = IcuRemovalReason::UnusedFeature(Feature::Jit);
+
+    fn planned_icu_items(items: &[(Range<u32>, IcuRemovalReason)]) -> Vec<PlannedIcuPackage> {
+        let removed_items = items.iter().map(|(items, reason)| RemovedIcuItems {
+            items: items.clone(),
+            reason: *reason,
+        });
         vec![PlannedIcuPackage {
             range: address_range(0x8000, 0x100),
-            removed_items,
-            tombstoned_items,
+            removed_items: removed_items.collect(),
         }]
     }
 
@@ -792,12 +802,10 @@ mod tests {
             ..table_with_sets(&[&[Feature::Jit], &[Feature::Ffi]])
         };
         let planned = plan_encoded_table(&table, &removing_internal(&[Feature::Jit]));
-        let expected = PlannedIcuPackage {
-            range,
-            removed_items: vec![0..5, 6..7],
-            tombstoned_items: Vec::new(),
-        };
-        assert_eq!(planned.icu_packages, vec![expected]);
+        assert_eq!(
+            planned.icu_packages,
+            planned_icu_items(&[(0..5, WITHOUT_JIT), (6..7, WITHOUT_JIT)])
+        );
 
         assert!(
             plan_encoded_table(&table, &removing_internal(&[Feature::Sql]))
@@ -820,7 +828,7 @@ mod tests {
         );
         assert_eq!(
             planned.icu_packages,
-            planned_icu_items(Vec::new(), vec![0..2, 3..4])
+            planned_icu_items(&[(0..2, UNWANTED), (3..4, UNWANTED)])
         );
 
         let every_language = wanting(&["fr", "de", "en"], removing_internal(&[Feature::Jit]));
@@ -844,7 +852,7 @@ mod tests {
         );
         assert_eq!(
             planned.icu_packages,
-            planned_icu_items(vec![0..2], vec![2..3])
+            planned_icu_items(&[(0..2, WITHOUT_JIT), (2..3, UNWANTED)])
         );
     }
 
@@ -858,13 +866,13 @@ mod tests {
         );
         assert_eq!(
             planned.icu_packages,
-            planned_icu_items(vec![1..2], vec![2..3])
+            planned_icu_items(&[(1..2, WITHOUT_JIT), (2..3, UNWANTED)])
         );
 
         let nothing_wanted = wanting(&[], removing_internal(&[Feature::Sql]));
         assert_eq!(
             plan_encoded_table(&table, &nothing_wanted).icu_packages,
-            planned_icu_items(Vec::new(), vec![2..3])
+            planned_icu_items(&[(2..3, UNWANTED)])
         );
     }
 
@@ -878,7 +886,7 @@ mod tests {
         let planned = plan_encoded_input(&table_with_three_languages(), &input);
         assert_eq!(
             planned.icu_packages,
-            planned_icu_items(Vec::new(), vec![0..1, 2..3])
+            planned_icu_items(&[(0..1, UNWANTED), (2..3, UNWANTED)])
         );
     }
 
@@ -959,10 +967,7 @@ mod tests {
             request: &request,
         };
         let planned = plan_encoded_input(&table_with_three_languages(), &input);
-        assert_eq!(
-            planned.icu_packages,
-            planned_icu_items(Vec::new(), vec![1..3])
-        );
+        assert_eq!(planned.icu_packages, planned_icu_items(&[(1..3, UNWANTED)]));
     }
 
     #[test]
@@ -975,10 +980,7 @@ mod tests {
         };
         let planned = plan_encoded_input(&table_with_three_languages(), &input);
         assert!(planned.removed().is_empty());
-        assert_eq!(
-            planned.icu_packages,
-            planned_icu_items(Vec::new(), vec![1..3])
-        );
+        assert_eq!(planned.icu_packages, planned_icu_items(&[(1..3, UNWANTED)]));
     }
 
     #[test]

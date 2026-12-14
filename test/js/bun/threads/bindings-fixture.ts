@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { subscribe } from "node:diagnostics_channel";
 import { openSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -614,6 +615,17 @@ const cases: Record<string, () => unknown> = {
   "the console of a node:vm context"() {
     const context = vm.createContext({});
     race(() => vm.runInContext("console.log(1), console.count()", context));
+  },
+
+  async "threads run a vm.Script that imports with the default loader"() {
+    const importModuleDynamically = vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+    const script = new vm.Script(`import("node:path")`, { filename: resolve("script.js"), importModuleDynamically });
+    const run = async () => (await script.runInNewContext()).resolve;
+    const imports = race(run);
+    // From source, this is called inside of the main thread's import().
+    subscribe("tracing:module.import:start", () => void (Thread.current.id || imports.push(...race(run))));
+    assert.equal(await run(), resolve);
+    assert.deepEqual([...new Set(await Promise.all(imports))], [resolve]);
   },
 
   "node:vm"() {

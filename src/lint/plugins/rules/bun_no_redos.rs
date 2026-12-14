@@ -2,7 +2,7 @@ use crate::redos::{self, Attack, Complexity, LINEAR, Part, Verdict};
 use bstr::ByteSlice;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
-use bun_lint::utils::eslint_utils::{StaticValue, get_static_value};
+use bun_lint::utils::eslint_utils::{StaticValue, find_variable_of, get_static_value, get_static_value_if_unmodified};
 use bun_lint_oxlint::regex_flags::is_regexp_callee;
 use std::ops::Range;
 
@@ -65,8 +65,14 @@ fn is_only_source(e: Expr) -> bool {
     matches!(e.parent(), Node::Expr(parent) if ast_utils::is_specific_member_access(parent, None, Some("source")))
 }
 
-fn is_shadowed(e: Expr) -> bool {
-    matches!(e.kind(), ExprKind::Call(call) | ExprKind::New(call) if !is_regexp_callee(call.callee()))
+/// Whether `RegExp` is shadowed, or a variable in the arguments is modified. That can take the references of the whole
+/// file, which cost more than most analyses, so it is asked last.
+fn is_something_else(e: Expr) -> bool {
+    let (ExprKind::Call(call) | ExprKind::New(call)) = e.kind() else { return false };
+    let callee = call.callee();
+    let is_undeclared = callee.is_ident("RegExp") && !callee.is_parenthesized() && find_variable_of(callee).is_none();
+    !(is_undeclared || is_regexp_callee(callee))
+        || call.args().iter().take(2).any(|it| get_static_value(it, Some(e.file().scope())).is_none())
 }
 
 impl NoRedos {
@@ -80,7 +86,7 @@ impl NoRedos {
 
     fn check<'a>(&self, e: Expr<'a>, pattern: &[u8], flags: &[u8], cx: &Cx<'a, Self>) {
         let verdict = redos::check(pattern, flags, self.allowed);
-        if !self.is_reported(&verdict) || is_only_source(e) || is_shadowed(e) {
+        if !self.is_reported(&verdict) || is_only_source(e) || is_something_else(e) {
             return;
         }
         let Verdict::Vulnerable(attack) = &*verdict else {
@@ -95,10 +101,8 @@ impl NoRedos {
     }
 
     fn check_call<'a>(&self, e: Expr<'a>, call: Call<'a>, cx: &Cx<'a, Self>) -> Option<()> {
-        // Resolving the names of a file costs more than most analyses.
-        let value_of = |it| get_static_value(it, None).or_else(|| get_static_value(it, Some(cx.file().scope())));
-        let pattern = value_of(call.args().first()?)?;
-        let flags = call.args().get(1).map_or(Some(StaticValue::Undefined), value_of)?;
+        let pattern = get_static_value_if_unmodified(call.args().first()?)?;
+        let flags = call.args().get(1).map_or(Some(StaticValue::Undefined), get_static_value_if_unmodified)?;
         match (pattern.as_regex(), &flags) {
             // A copy is only reported for what its new flags cause.
             (Some((pattern, old_flags)), _) => {

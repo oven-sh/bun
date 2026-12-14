@@ -30,6 +30,24 @@ use std::borrow::Cow;
 /// Upstream's `optional`, which marks the value as the `undefined` of a `?.` that short-circuited, is only used
 /// internally. No rule reads it.
 pub fn get_static_value<'a>(expr: Expr<'a>, scope: Option<Scope<'a>>) -> Option<StaticValue<'a>> {
+    evaluate(expr, scope.map_or(Names::Unknown, |_| Names::Constant))
+}
+
+/// [`get_static_value`] with a scope, but it may assume that no variable is modified, which doesn't need the file's
+/// references. Where that has a value, this has the same.
+pub fn get_static_value_if_unmodified(expr: Expr<'_>) -> Option<StaticValue<'_>> {
+    evaluate(expr, Names::Initialized)
+}
+
+/// Which identifiers have a value.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Names {
+    Unknown,
+    Constant,
+    Initialized,
+}
+
+fn evaluate(expr: Expr<'_>, names: Names) -> Option<StaticValue<'_>> {
     match expr.tag() {
         // ESTree has a pattern there, which has no value.
         ExprTag::Array | ExprTag::Object | ExprTag::Assign if is_assignment_target(expr) => {
@@ -47,15 +65,24 @@ pub fn get_static_value<'a>(expr: Expr<'a>, scope: Option<Scope<'a>>) -> Option<
         _ => {}
     }
     let mut evaluator = Evaluator {
-        resolves: scope.is_some(),
+        names,
+        assumptions: 0,
         symbols: SmallVec::new(),
     };
-    evaluator.eval(expr).ok()
+    let value = evaluator.eval(expr).ok();
+    if evaluator.assumptions > MAX_ASSUMPTIONS {
+        return evaluate(expr, Names::Constant);
+    }
+    value
 }
 
+/// `b = a + a, c = b + b, ..` takes exponential time, unless it's seen that `a` is modified.
+const MAX_ASSUMPTIONS: u32 = 1024;
+
 struct Evaluator<'a> {
-    /// True if identifiers are resolved.
-    resolves: bool,
+    names: Names,
+    /// How many times a variable was assumed to be unmodified.
+    assumptions: u32,
     /// The variables currently being evaluated.
     symbols: SmallVec<[Symbol<'a>; 4]>,
 }
@@ -196,7 +223,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn identifier(&mut self, e: Expr<'a>) -> Eval<StaticValue<'a>> {
-        if !self.resolves {
+        if self.names == Names::Unknown {
             return Err(Stop::NotStatic);
         }
         let Some(symbol) = find_variable_of(e) else {
@@ -216,11 +243,17 @@ impl<'a> Evaluator<'a> {
         if !matches!(
             declaration.parent().as_stmt().map(Stmt::kind),
             Some(StmtKind::Var(_))
-        ) || (declaration.var_kind() != VarKind::Const && !is_effectively_const(symbol))
+        ) || (self.names == Names::Constant
+            && declaration.var_kind() != VarKind::Const
+            && !is_effectively_const(symbol))
         {
             return Err(Stop::NotStatic);
         }
         let init = declaration.init().ok_or(Stop::NotStatic)?;
+        self.assumptions += u32::from(self.names == Names::Initialized);
+        if self.assumptions > MAX_ASSUMPTIONS {
+            return Err(Stop::Abort);
+        }
         // Upstream recurses until the stack overflows, and catches that.
         if self.symbols.contains(&symbol) {
             return Err(Stop::Abort);
@@ -229,6 +262,7 @@ impl<'a> Evaluator<'a> {
         let result = self.eval(init).and_then(|value| {
             match value.type_of() == "object"
                 && value != StaticValue::Null
+                && self.names == Names::Constant
                 && self.has_mutation_in_property(symbol)?
             {
                 true => Err(Stop::NotStatic),

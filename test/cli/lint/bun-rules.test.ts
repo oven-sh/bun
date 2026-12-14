@@ -2534,9 +2534,29 @@ describe.concurrent("bun/no-redos", () => {
       "O(n^6)": [new RegExp(`^${Array(10).fill("(?:\\w|-){1,9}").join("")}$`)],
       "exponential": [/^(?=.{7}-)(\w+-?)+$/, /^(?=.{8}-)(\w+-?)+$/],
     },
+    "a large look-ahead DFA": {
+      exponential: [/^(\w)\1(a+)+.{0,100}$/s],
+    },
+    "only the letters of the first witness fit in the budget": {
+      "O(n^5)": [
+        /\W[^"]*(?:(?:b+ü{2,}[ab])b*s){2}(?:[^é]){2,}(?:(?:.\S{2}[^é]{0}){2,}\S*a+|[^"]0)|A(?!(?:..b+|).+)[\w=].+a{2}/iu,
+      ],
+    },
+    "around 64 different characters": {
+      "exponential": [62, 63, 64, 65, 200].map(length => {
+        const text = String.fromCharCode(...Array.from({ length }, (_, i) => 0x4e00 + i));
+        return new RegExp(`^${text}(?=${text.at(-1)}{2})(${text.at(-1)}+)+$`);
+      }),
+    },
+    "a quantifier after a bracket or a backslash": {
+      "linear": [/(?<!(\+)\1)/, /(?<!([*])\1)/],
+      "O(n^2)": [/\[+$/, /\\+$/, /[[]+$/, /[\]]+$/, /[\\]+$/, /[^]+a/, /[[a]b]+$/v],
+    },
+    "too much work in a loop": {
+      unknown: [/(?:(?:a{1000}){1000}b*)+$/],
+    },
     "too much work": {
       unknown: [
-        /(?:(?:a{1000}){1000}b*)+$/,
         /(?:a{1000}){1000}b/,
         /(a\2)(b\1)*$/,
         new RegExp(Array.from({ length: 200 }).reduce<string>(it => `(?:${it})*`, "a") + "$"),
@@ -2561,6 +2581,28 @@ describe.concurrent("bun/no-redos", () => {
     };
     const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js", "b.js"]);
     expect([reported(stdout), reported(stdout, "b.js")]).toEqual([["1 bun/no-redos", "2 bun/no-redos"], []]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a variable that is modified has no value", async () => {
+    const doubled = (name: string, length: number) =>
+      Array.from({ length }, (_, i) => `const ${name}${i + 1} = ${name}${i} + ${name}${i};`).join(" ");
+    const code = [
+      `var a = "a+$"; RegExp(a);`,
+      `var b = "a+$"; b = "b"; RegExp(b);`,
+      `let c = ""; c += "y"; RegExp("a+$", c);`,
+      `const d = { source: "a+$" }; RegExp(d.source);`,
+      `const e = { source: "a+$" }; e.source = "e"; RegExp(e.source);`,
+      `const f = b + "$"; RegExp(f);`,
+      `let g0 = ""; g0 = "g"; ${doubled("g", 40)} RegExp(g40 + "a+$");`,
+      `let h0 = ""; ${doubled("h", 10)} RegExp(h10 + "a+$");`,
+    ].join("\n");
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules: { "bun/no-redos": 2 } }),
+      "a.js": code,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual(["1 bun/no-redos", "4 bun/no-redos", "8 bun/no-redos"]);
     expect(exitCode).toBe(1);
   });
 

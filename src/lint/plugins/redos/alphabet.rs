@@ -33,22 +33,29 @@ pub(super) fn complement(ranges: &[(u32, u32)], end: u32) -> Ranges {
 pub(super) type Letter = u8;
 pub(super) type Word = Vec<Letter>;
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) struct Letters([u64; 4]);
+/// How many words any alphabet fits in. Nearly all fit in one, which halves the size of an edge.
+pub(super) const WIDE: usize = 4;
 
-impl Letters {
-    pub(super) const NONE: Letters = Letters([0; 4]);
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct Letters<const N: usize>([u64; N]);
+
+impl<const N: usize> Letters<N> {
+    pub(super) const NONE: Self = Letters([0; N]);
 
     pub(super) fn insert(&mut self, letter: Letter) {
         self.0[usize::from(letter / 64)] |= 1 << (letter % 64);
     }
 
-    pub(super) fn has(self, letter: Letter) -> bool {
+    pub(super) fn has(&self, letter: Letter) -> bool {
         self.0[usize::from(letter / 64)] & (1 << (letter % 64)) != 0
     }
 
     pub(super) fn is_empty(self) -> bool {
-        self.0[0] | self.0[1] | self.0[2] | self.0[3] == 0
+        self == Self::NONE
+    }
+
+    pub(super) fn count(self) -> u32 {
+        self.0.iter().map(|it| it.count_ones()).sum()
     }
 
     pub(super) fn first(self) -> Option<Letter> {
@@ -56,31 +63,49 @@ impl Letters {
         Some((word as u32 * 64 + self.0[word].trailing_zeros()) as Letter)
     }
 
+    /// Whether this has some of `other`, but not all.
+    pub(super) fn splits(self, other: Self) -> bool {
+        let both = self & other;
+        if N == 1 {
+            // One comparison, since which of the two fails cannot be predicted.
+            return both.0[0].wrapping_sub(1) < other.0[0].wrapping_sub(1);
+        }
+        !both.is_empty() && both != other
+    }
+
+    /// The eight letters from `index * 8` on.
+    pub(super) fn byte(&self, index: usize) -> u8 {
+        (self.0[index / 8] >> (index % 8 * 8)) as u8
+    }
+
     /// `yes` where this has the letter, otherwise `no`.
-    pub(super) fn select(self, yes: Letters, no: Letters) -> Letters {
+    pub(super) fn select(self, yes: Self, no: Self) -> Self {
         (self & yes) | (!self & no)
     }
-}
 
-impl BitAnd for Letters {
-    type Output = Letters;
-    fn bitand(self, Letters(b): Letters) -> Letters {
-        let a = self.0;
-        Letters([a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]])
+    /// Without a branch.
+    pub(super) fn only_if(self, condition: bool) -> Self {
+        self & Letters([u64::from(condition).wrapping_neg(); N])
     }
 }
 
-impl BitOr for Letters {
-    type Output = Letters;
-    fn bitor(self, Letters(b): Letters) -> Letters {
-        let a = self.0;
-        Letters([a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]])
+impl<const N: usize> BitAnd for Letters<N> {
+    type Output = Self;
+    fn bitand(self, other: Self) -> Self {
+        Letters(std::array::from_fn(|it| self.0[it] & other.0[it]))
     }
 }
 
-impl Not for Letters {
-    type Output = Letters;
-    fn not(self) -> Letters {
+impl<const N: usize> BitOr for Letters<N> {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Letters(std::array::from_fn(|it| self.0[it] | other.0[it]))
+    }
+}
+
+impl<const N: usize> Not for Letters<N> {
+    type Output = Self;
+    fn not(self) -> Self {
         Letters(self.0.map(|bits| !bits))
     }
 }
@@ -108,10 +133,15 @@ pub(super) struct Alphabet {
     /// A character of each letter, the most readable first.
     pub(super) characters: Vec<u32>,
     /// The letters of each set that it was made from.
-    pub(super) sets: Vec<Letters>,
+    pub(super) sets: Vec<Letters<WIDE>>,
 }
 
 impl Alphabet {
+    /// The alphabet fits in `N` words.
+    pub(super) fn set<const N: usize>(&self, set: u32) -> Letters<N> {
+        Letters(std::array::from_fn(|it| self.sets[set as usize].0[it]))
+    }
+
     /// The letters, those that are in the fewest sets first. They are the likeliest to make a match fail.
     pub(super) fn rarest_first(&self) -> Word {
         let mut letters: Word = (0..self.characters.len()).map(|it| it as Letter).collect();
@@ -160,10 +190,13 @@ impl Alphabet {
         ranked.sort_numbers();
         Letter::try_from(ranked.len() - 1).ok()?;
 
+        for rank in &mut best {
+            *rank = ranked.partition_point(|it| it < rank) as u32;
+        }
         let letters_of = |set: &Ranges| {
             let mut letters = Letters::NONE;
             for piece in set.iter().flat_map(pieces) {
-                letters.insert(ranked.partition_point(|it| *it < best[group_of[piece]]) as Letter);
+                letters.insert(best[group_of[piece]] as Letter);
             }
             letters
         };

@@ -24,17 +24,17 @@ fn insert(states: &mut States, state: u32) -> bool {
 }
 
 /// A DFA that is built on demand. It has no edge for a letter before which a state of the set is certain to succeed.
-pub(super) struct Failing<'a> {
-    paths: &'a Paths,
+pub(super) struct Failing<'a, const N: usize> {
+    paths: &'a Paths<N>,
     sets: Interner<States>,
-    edges: Vec<(Letters, u32)>,
+    edges: Vec<(Letters<N>, u32)>,
     edges_of: Vec<Option<Range<usize>>>,
 }
 
-impl<'a> Failing<'a> {
+impl<'a, const N: usize> Failing<'a, N> {
     pub(super) const EMPTY: u32 = 0;
 
-    pub(super) fn new(paths: &'a Paths) -> Failing<'a> {
+    pub(super) fn new(paths: &'a Paths<N>) -> Failing<'a, N> {
         let mut sets = Interner::new();
         sets.intern(States::new());
         Failing {
@@ -45,7 +45,7 @@ impl<'a> Failing<'a> {
         }
     }
 
-    fn can_fail_before(&self, states: &[u32]) -> Letters {
+    fn can_fail_before(&self, states: &[u32]) -> Letters<N> {
         states.iter().fold(self.paths.letters, |left, it| {
             left & !self.paths.outcomes[*it as usize].succeeds_before
         })
@@ -55,10 +55,10 @@ impl<'a> Failing<'a> {
     pub(super) fn follow(
         &mut self,
         set: u32,
-        edge: &Edge,
-        on: Letters,
+        edge: &Edge<N>,
+        on: Letters<N>,
         budget: &Budget,
-        mut visit: impl FnMut(Letters, u32),
+        mut visit: impl FnMut(Letters<N>, u32),
     ) -> Option<()> {
         // A lookahead can succeed any number of times.
         let has_to_fail = edge.reach != Reach::Lookahead;
@@ -91,7 +91,7 @@ impl<'a> Failing<'a> {
             return Some(known.clone());
         }
         let states = &self.sets.items[set as usize];
-        let mut parts: Parts<States> = smallvec![(self.can_fail_before(states), States::new())];
+        let mut parts: Parts<N, States> = smallvec![(self.can_fail_before(states), States::new())];
         for edge in states.iter().flat_map(|it| self.paths.graph.edges(*it)) {
             budget.spend(1 + parts.len())?;
             if edge.reach == Reach::Certain {
@@ -110,7 +110,12 @@ impl<'a> Failing<'a> {
 }
 
 /// The states after `word`. `None` if the match can succeed on the way, or depends on a lookahead.
-fn after(paths: &Paths, states: &[u32], word: &[Letter], budget: &Budget) -> Option<States> {
+fn after<const N: usize>(
+    paths: &Paths<N>,
+    states: &[u32],
+    word: &[Letter],
+    budget: &Budget,
+) -> Option<States> {
     let mut states = States::from_slice(states);
     for &letter in word {
         let mut next = States::new();
@@ -140,8 +145,8 @@ fn after(paths: &Paths, states: &[u32], word: &[Letter], budget: &Budget) -> Opt
 }
 
 /// A suffix with which the match fails however often the pumps of `witness` repeat.
-pub(super) fn confirm(
-    paths: &Paths,
+pub(super) fn confirm<const N: usize>(
+    paths: &Paths<N>,
     witness: &Witness,
     letter_count: usize,
     budget: &Budget,

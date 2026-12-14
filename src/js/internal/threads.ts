@@ -148,6 +148,38 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
   return true;
 }
 
+/** A function that any thread may call, and that calls `fn` on this one. */
+function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void {
+  const kept = (argument?: unknown) => void (leavesCallToItsThread(kept, argument) || fn(argument));
+  markAsOfThisThread(kept);
+  return kept;
+}
+
+/** Like `then`, but the handlers run on the thread that adds them. */
+function withHandlersOnThisThread<Then extends Function>(then: Then): Then {
+  return function (this: unknown, onFulfilled: () => unknown, onRejected: () => unknown) {
+    return then.$call(this, onThisThread(onFulfilled), onThisThread(onRejected));
+  } as Function as Then;
+}
+
+/** To await. A promise could be settled before the `await`, which would then go on where it is. */
+function returnToThreadOf(marked: object) {
+  return { then: (resolve: () => void) => callOnThreadOf(marked, resolve) };
+}
+
+/** Whether it has an `$owningThread` for which `checkOwner` would throw. */
+function refusesThisThread(stream: any): boolean {
+  const owner = stream.$owningThread;
+  if (owner === undefined || owner === currentThread().owner) return false;
+  return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+}
+
+/** Of two threads that each write, call this and read, at least one sees the other's write. */
+function synchronize(object: object): void {
+  lock(object);
+  unlock(object);
+}
+
 /** For what goes on working from an event loop, where no Lock of the program can cover it. */
 function checkOwner(object: any, what: string): void {
   const owner = object?.$owningThread;
@@ -201,6 +233,11 @@ export default {
   isOfAnotherThread,
   callOnThreadOf,
   leavesCallToItsThread,
+  onThisThread,
+  withHandlersOnThisThread,
+  returnToThreadOf,
+  refusesThisThread,
+  synchronize,
   mainThread,
   asyncContextOfMainThread,
   currentThread,

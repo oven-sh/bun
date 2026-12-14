@@ -787,6 +787,7 @@ class Http2ServerResponse extends Stream {
     this[kTrailers] = Object.create(null);
     this[kStream] = stream;
     stream[kResponse] = this;
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.writable = true;
     this.req = stream[kRequest];
     stream.on("drain", onStreamDrain);

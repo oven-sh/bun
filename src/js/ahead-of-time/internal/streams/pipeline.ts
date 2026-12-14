@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4784329fc7ac9f4f897c23db296bc710e369c37013154250e2e09b682e23c854.
+// Written against that file with the SHA-256 4091e45d4f0c1378048d9fea34a383fba2c62addb5953b37091da2d1b97211f4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -28,6 +28,8 @@ const { isReadableState } = require("internal/streams/state");
 
 const SymbolAsyncIterator: typeof Symbol.asyncIterator = Symbol.asyncIterator;
 const ArrayIsArray = Array.isArray;
+const isOfAnotherThread = USES_THREADS ? require("internal/threads").isOfAnotherThread : (undefined as never);
+const refusesThisThread = USES_THREADS ? require("internal/threads").refusesThisThread : (undefined as never);
 const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const SymbolDispose: typeof Symbol.dispose = Symbol.dispose;
 
@@ -190,12 +192,14 @@ async function pumpToNode(
     }
 
     for await (const chunk of iterable) {
+      if (USES_THREADS && refusesThisThread(writable)) await require("internal/threads").returnToThreadOf(resume);
       if (!writable.write!(chunk)) {
         await wait();
       }
     }
 
     if (end) {
+      if (USES_THREADS && refusesThisThread(writable)) await require("internal/threads").returnToThreadOf(resume);
       writable.end!();
       await wait();
     }
@@ -222,10 +226,12 @@ async function pumpToWeb(
   const writer = writable.getWriter();
   try {
     for await (const chunk of readable) {
+      if (USES_THREADS && isOfAnotherThread(finish)) await require("internal/threads").returnToThreadOf(finish);
       await writer.ready;
       writer.write(chunk).catch(() => {});
     }
 
+    if (USES_THREADS && isOfAnotherThread(finish)) await require("internal/threads").returnToThreadOf(finish);
     await writer.ready;
 
     if (end) {
@@ -234,6 +240,7 @@ async function pumpToWeb(
 
     finish();
   } catch (err) {
+    if (USES_THREADS && isOfAnotherThread(finish)) await require("internal/threads").returnToThreadOf(finish);
     try {
       await writer.abort(err);
       finish(err as Error);
@@ -413,7 +420,7 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
         const then: Then = ret?.then;
         if (typeof then === "function") {
           finishCount++;
-          then.$call(
+          (USES_THREADS ? require("internal/threads").withHandlersOnThisThread(then) : then).$call(
             ret,
             val => {
               value = val;

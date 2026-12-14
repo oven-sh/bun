@@ -366,14 +366,14 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
         self.get_index(key).is_some()
     }
 
-    /// Grow-on-demand insert-or-lookup probe. Returns
-    /// the slot index and whether it was already occupied; the slot is left
-    /// `None` on miss so the caller can write the (K, V) pair.
-    fn get_or_put_slot(&mut self, key: &K) -> (usize, bool) {
+    /// std `entry`, in one probe. Makes room for one more entry first, even if `key` is there.
+    // Out of line, the entry is returned through memory, which makes every `insert` slower.
+    #[inline(always)]
+    pub fn entry(&mut self, key: K) -> MapEntry<'_, K, V, C> {
         self.grow_if_needed(1);
 
         let cap = self.metadata.len();
-        let hash = C::ctx_hash(key);
+        let hash = C::ctx_hash(&key);
         let mask = cap - 1;
         let fp = take_fingerprint(hash);
         let mut limit = cap;
@@ -382,9 +382,9 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
 
         while !meta_is_free(self.metadata[idx]) && limit != 0 {
             if meta_is_used(self.metadata[idx]) && meta_fingerprint(self.metadata[idx]) == fp {
-                if let Some((k, _)) = &self.slots[idx] {
-                    if C::ctx_eql(key, k) {
-                        return (idx, true);
+                if let Some((k, value)) = &mut self.slots[idx] {
+                    if C::ctx_eql(&key, k) {
+                        return MapEntry::Occupied(OccupiedEntry { value });
                     }
                 }
             } else if first_tombstone_idx == cap && meta_is_tombstone(self.metadata[idx]) {
@@ -397,10 +397,12 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
         if first_tombstone_idx < cap {
             idx = first_tombstone_idx;
         }
-        self.available -= 1;
-        self.metadata[idx] = meta_fill(fp);
-        self.size += 1;
-        (idx, false)
+        MapEntry::Vacant(VacantEntry {
+            map: self,
+            key,
+            idx,
+            fp,
+        })
     }
 
     /// Single-probe insert-or-lookup. Uninit values cannot be exposed through
@@ -413,26 +415,21 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
     where
         V: Default,
     {
-        let (idx, found_existing) = self.get_or_put_slot(&key);
-        if !found_existing {
-            self.slots[idx] = Some((key, V::default()));
-        }
-        let value_ptr = &mut self.slots[idx].as_mut().unwrap().1;
+        let entry = self.entry(key);
         Ok(crate::hash_map::GetOrPutResult {
-            found_existing,
-            value_ptr,
+            found_existing: matches!(entry, MapEntry::Occupied(_)),
+            value_ptr: entry.or_default(),
         })
     }
 
     /// std `insert` — returns the previous value if any.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let (idx, found_existing) = self.get_or_put_slot(&key);
-        if found_existing {
-            let slot = self.slots[idx].as_mut().unwrap();
-            Some(core::mem::replace(&mut slot.1, value))
-        } else {
-            self.slots[idx] = Some((key, value));
-            None
+        match self.entry(key) {
+            MapEntry::Occupied(o) => Some(core::mem::replace(o.into_mut(), value)),
+            MapEntry::Vacant(v) => {
+                v.insert(value);
+                None
+            }
         }
     }
 
@@ -493,15 +490,6 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
             {
                 let _ = self.remove_by_index(idx);
             }
-        }
-    }
-
-    /// std `entry` API. `VacantEntry::insert` does a second probe (re-runs
-    /// `get_or_put_slot`); acceptable for the few callers that use it.
-    pub fn entry(&mut self, key: K) -> MapEntry<'_, K, V, C> {
-        match self.get_mut(&key) {
-            Some(value) => MapEntry::Occupied(OccupiedEntry { value }),
-            None => MapEntry::Vacant(VacantEntry { map: self, key }),
         }
     }
 }
@@ -638,12 +626,29 @@ pub struct OccupiedEntry<'a, V> {
 pub struct VacantEntry<'a, K, V, C> {
     map: &'a mut HashMap<K, V, C>,
     key: K,
+    idx: usize,
+    fp: u8,
 }
 
 impl<'a, K, V, C> MapEntry<'a, K, V, C>
 where
     C: HashContext<K>,
 {
+    /// Insert or overwrite.
+    #[inline]
+    pub fn insert(self, value: V) -> &'a mut V {
+        match self {
+            MapEntry::Occupied(o) => {
+                *o.value = value;
+                o.value
+            }
+            MapEntry::Vacant(v) => v.insert(value),
+        }
+    }
+    #[inline]
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        self.or_insert_with(|| value)
+    }
     pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &'a mut V {
         match self {
             MapEntry::Occupied(o) => o.into_mut(),
@@ -671,9 +676,10 @@ impl<'a, V> OccupiedEntry<'a, V> {
 
 impl<'a, K, V, C: HashContext<K>> VacantEntry<'a, K, V, C> {
     pub fn insert(self, value: V) -> &'a mut V {
-        let (idx, found) = self.map.get_or_put_slot(&self.key);
-        debug_assert!(!found);
-        &mut self.map.slots[idx].insert((self.key, value)).1
+        self.map.available -= 1;
+        self.map.metadata[self.idx] = meta_fill(self.fp);
+        self.map.size += 1;
+        &mut self.map.slots[self.idx].insert((self.key, value)).1
     }
 }
 

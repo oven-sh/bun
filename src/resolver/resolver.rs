@@ -472,6 +472,17 @@ impl HasDebugLogs for Resolver<'_> {
     }
 }
 
+/// The module of `CompiledProgram::entry_point_from_working_directory`.
+pub fn entry_point_from_working_directory(
+    graph: &'static dyn StandaloneModuleGraph,
+    specifier: &[u8],
+) -> Option<&'static [u8]> {
+    let public_root = graph.base_public_path_with_default_suffix();
+    let program = graph.compiled_program()?;
+    let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
+    Some(entry_point.module_path)
+}
+
 impl<'a> Resolver<'a> {
     /// Per-worker constructor — replaces the bundler's prior bitwise
     /// copy-from-`from` for the resolver
@@ -1055,11 +1066,7 @@ impl<'a> Resolver<'a> {
         &self,
         specifier: &[u8],
     ) -> Option<&'static [u8]> {
-        let graph = self.standalone_module_graph?;
-        let public_root = graph.base_public_path_with_default_suffix();
-        let program = graph.compiled_program()?;
-        let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
-        Some(entry_point.module_path)
+        entry_point_from_working_directory(self.standalone_module_graph?, specifier)
     }
 
     /// What an executable compiled in place holds under the path that `specifier` names from `source_dir`: a compiled module, then a file that `--asset` gave it.

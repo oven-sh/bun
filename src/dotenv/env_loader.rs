@@ -645,8 +645,15 @@ impl Loader {
         Ok(())
     }
 
+    /// Does what `Transpiler::run_env_loader` does when there is no `.env` file to load, or returns false.
+    pub fn load_without_files(&mut self, skips_default_files: bool) -> bool {
+        self.load_process().is_ok()
+            && self.get(b"BUN_DISABLE_TRANSPILER") != Some(b"1".as_slice())
+            && (skips_default_files || !Self::has_default_file())
+    }
+
     /// Whether [`Loader::load`] could find one of its default files in the working directory.
-    pub fn has_default_file() -> bool {
+    fn has_default_file() -> bool {
         [
             zstr!(".env"),
             zstr!(".env.local"),

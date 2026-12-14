@@ -4033,7 +4033,7 @@ impl Follower<'_, '_, '_> {
                 return None;
             };
             for key in &keys {
-                if self.values_under_key(literal, key)?.is_empty() {
+                if !self.has_value_under_key(literal, key)? {
                     return None;
                 }
                 let key = self.inputs.atoms.intern(key);
@@ -6035,6 +6035,24 @@ impl Follower<'_, '_, '_> {
 
     /// What `properties_of` has under `key`, or `None` if that lists nothing. Only keys that aren't constants are followed again.
     fn values_under_key(&mut self, literal: ExprId, key: &[u8]) -> Option<Vec<ExprId>> {
+        let written = self.find_value_written(literal, key)?;
+        let stored = self.find_values_stored(literal, key);
+        Some(written.into_iter().chain(stored.iter().copied()).collect())
+    }
+
+    /// Whether `values_under_key` has any, which may be very many: every read of the property asks.
+    fn has_value_under_key(&mut self, literal: ExprId, key: &[u8]) -> Option<bool> {
+        let written = self.find_value_written(literal, key)?;
+        Some(written.is_some() || !self.find_values_stored(literal, key).is_empty())
+    }
+
+    fn find_values_stored(&self, literal: ExprId, key: &[u8]) -> &[ExprId] {
+        let stored = self.findings.stored_under_keys.get(&literal);
+        let stored = stored.and_then(|it| it.by_key.get(key));
+        stored.map_or(&[], |it| &it[..])
+    }
+
+    fn find_value_written(&mut self, literal: ExprId, key: &[u8]) -> Option<Option<ExprId>> {
         let written = self.list_written(literal)?;
         let mut last = written.by_key.get(key).copied();
         for &(place, computed, value) in &written.computed {
@@ -6049,18 +6067,12 @@ impl Follower<'_, '_, '_> {
                 last = Some((place, value));
             }
         }
-        let stored = self.findings.stored_under_keys.get(&literal);
-        let stored = stored.and_then(|it| it.by_key.get(key));
-        Some(
-            (last.map(|it| it.1).into_iter())
-                .chain(stored.into_iter().flatten().copied())
-                .collect(),
-        )
+        Some(last.map(|it| it.1))
     }
 
     fn lists_what_it_writes(&mut self, literal: ExprId) -> bool {
         self.list_written(literal).is_some_and(|written| {
-            written.computed.is_empty() || self.values_under_key(literal, b"").is_some()
+            written.computed.is_empty() || self.find_value_written(literal, b"").is_some()
         })
     }
 
@@ -6130,14 +6142,14 @@ impl Follower<'_, '_, '_> {
         };
         let written = self.list_written(literal)?;
         if keys.is_empty() && !written.computed.is_empty() {
-            self.values_under_key(literal, b"")?;
+            self.find_value_written(literal, b"")?;
         }
         let may_have_others =
             !written.computed.is_empty() || self.findings.stored_under_keys.contains_key(&literal);
         let mut values = Distinct::new();
         for key in keys {
             let may_be_there = may_have_others || written.by_key.contains_key(key);
-            match may_be_there && !self.values_under_key(literal, key)?.is_empty() {
+            match may_be_there && self.has_value_under_key(literal, key)? {
                 true => {
                     let key = self.inputs.atoms.intern(key);
                     for value in self.values_of_property_once(literal, key)? {

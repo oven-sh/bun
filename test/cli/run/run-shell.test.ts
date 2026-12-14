@@ -80,3 +80,22 @@ test.skipIf(isWindows)(
     expect(exitCode).toBe(0);
   },
 );
+
+test("an escaped tilde is text, in a script file and in bun exec", async () => {
+  const script = 'HOME=/home/user USERPROFILE=/home/user\necho \\~ "\\~" ~\n';
+  using dir = tempDir("run-shell-escaped-tilde", { "tilde.sh": script });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+  const expected = { stdout: "~ \\~ /home/user\n", stderr: "", exitCode: 0 };
+  expect(await run("tilde.sh")).toEqual(expected);
+  expect(await run("exec", script)).toEqual(expected);
+});

@@ -654,7 +654,7 @@ impl JSValkeyClient {
                 seconds_value,
             ));
         }
-        if seconds_value.is_number() && seconds_value.as_number().is_nan() {
+        if seconds_value.get_number().is_some_and(f64::is_nan) {
             return Err(global.throw_invalid_property_type_value(
                 b"seconds",
                 b"integer",

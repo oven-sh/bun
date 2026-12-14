@@ -265,8 +265,7 @@ impl All {
     const MAX_ID: u64 = bun_jsc::MAX_SAFE_INTEGER as u64;
 
     /// The id a JS number names, whether JSC holds it as an int32 or as a double.
-    fn timer_id_from_number(value: JSValue) -> Option<u64> {
-        let number = value.as_number();
+    fn timer_id_from_number(number: f64) -> Option<u64> {
         // `as` saturates and maps NaN to 0. The range check and the round trip reject those and fractions.
         let id = number as i64;
         ((1..=Self::MAX_ID as i64).contains(&id) && id as f64 == number).then_some(id as u64)
@@ -288,8 +287,8 @@ impl All {
     /// `clearTimeout()` and `clearInterval()`.
     fn clear_timeout(global: &JSGlobalObject, timer: JSValue) -> JsResult<JSValue> {
         bun_jsc::mark_binding!();
-        let id = if timer.is_number() {
-            Self::timer_id_from_number(timer)
+        let id = if let Some(number) = timer.get_number() {
+            Self::timer_id_from_number(number)
         } else if timer.is_string_literal() {
             let string = timer.to_bun_string(global)?;
             if string.is_utf16() {

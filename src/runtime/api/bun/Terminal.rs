@@ -23,9 +23,9 @@ use bun_io::{
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, MarkedArrayBuffer, SysErrorJsc,
-};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, SysErrorJsc};
+#[cfg(unix)]
+use bun_ptr::CellExt as _;
 use bun_ptr::OptionCellExt as _;
 #[cfg(unix)]
 use bun_sys::Fd;
@@ -50,11 +50,11 @@ pub(crate) struct Terminal {
 
     /// The master side of the PTY (original fd, used for ioctl operations)
     #[cfg(unix)]
-    master: JsCell<Option<File>>,
+    master: Cell<Option<File>>,
 
     /// The slave side of the PTY (used by child processes).
     #[cfg(unix)]
-    slave: JsCell<Option<File>>,
+    slave: Cell<Option<File>>,
 
     /// Windows ConPTY handle. Used for resize and passed to spawn.
     #[cfg(windows)]
@@ -299,9 +299,9 @@ impl Terminal {
         let terminal = bun_ptr::RefPtr::new(Terminal {
             ref_count: bun_ptr::RefCount::init(),
             #[cfg(unix)]
-            master: JsCell::new(Some(pty_result.master)),
+            master: Cell::new(Some(pty_result.master)),
             #[cfg(unix)]
-            slave: JsCell::new(Some(pty_result.slave)),
+            slave: Cell::new(Some(pty_result.slave)),
             #[cfg(windows)]
             hpcon: JsCell::new(Some(pty_result.hpcon)),
             cols: Cell::new(granted_size(options.cols)),
@@ -463,12 +463,14 @@ impl Terminal {
     /// Get the slave fd for subprocess to use
     #[cfg(unix)]
     pub(crate) fn get_slave_fd(&self) -> Fd {
-        self.slave.get().as_ref().map_or(Fd::INVALID, File::fd)
+        self.slave
+            .read(|slave| slave.as_ref().map_or(Fd::INVALID, File::fd))
     }
 
     #[cfg(unix)]
     fn master_fd(&self) -> Fd {
-        self.master.get().as_ref().map_or(Fd::INVALID, File::fd)
+        self.master
+            .read(|master| master.as_ref().map_or(Fd::INVALID, File::fd))
     }
 
     /// `flags.closed` — read by `Bun.spawn` arg validation.
@@ -927,7 +929,7 @@ impl Terminal {
         }
         #[cfg(unix)]
         {
-            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
+            if self.flags.get().contains(Flags::CLOSED) || self.master.is_none() {
                 return bindgen::to_js::f64(heap, 0.0);
             }
             let Some(termios_data) = get_termios(self.master_fd()) else {
@@ -955,7 +957,7 @@ impl Terminal {
         }
         #[cfg(unix)]
         {
-            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
+            if self.flags.get().contains(Flags::CLOSED) || self.master.is_none() {
                 return Ok(());
             }
             let num = value.to_js().coerce_f64(cx.global())?;
@@ -1427,13 +1429,10 @@ impl Terminal {
             return;
         }
         v.extend_from_slice(chunk);
-        let bytes = v.into_boxed_slice();
         // This is the pipe reader's landing frame: a buffer that cannot be
         // built (allocation failure, a terminating VM) is folded here and
         // reading goes on.
-        let data = match MarkedArrayBuffer::from_bytes(bytes, jsc::JSType::Uint8Array)
-            .to_node_buffer(global_this)
-        {
+        let data = match JSValue::create_buffer(global_this, v) {
             Ok(data) => data,
             Err(err) => {
                 crate::dispatch::fold(Err(err));

@@ -22,7 +22,95 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 // is structurally equivalent (growable ring buffer); swap once the re-export lands.
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
-use js_ast::Macro::MacroContext;
+/// The parts of a transpiler that the parser calls into.
+pub struct ParserHost<'host, 'a> {
+    pub resolver: &'host mut Resolver<'a>,
+    /// Replaces `resolver` for globs.
+    glob_resolver: Option<&'host mut Resolver<'a>>,
+    /// Receives the messages of the resolvers.
+    pub resolver_log: &'host bun_ast::Log,
+    /// [`Transpiler::env`] of a transpiler that is borrowed for `'host`.
+    env: *const dot_env::Loader,
+    /// Also for the caller of `new`, whose transpiler stays borrowed.
+    pub options: &'host options::BundleOptions<'a>,
+    /// A structured clone, for every macro call.
+    pub macro_last_argument: Option<&'host [u8]>,
+}
+
+impl<'host, 'a> ParserHost<'host, 'a> {
+    pub fn new(
+        transpiler: &'host mut Transpiler<'a>,
+        glob_resolver: Option<&'host mut Resolver<'a>>,
+        resolver_log: &'host bun_ast::Log,
+        macro_last_argument: Option<&'host [u8]>,
+    ) -> Self {
+        Self {
+            resolver: &mut transpiler.resolver,
+            glob_resolver,
+            resolver_log,
+            env: transpiler.env,
+            options: &transpiler.options,
+            macro_last_argument,
+        }
+    }
+
+    pub fn env(&self) -> &dot_env::Loader {
+        // SAFETY: as for `Transpiler::env`.
+        unsafe { &*self.env }
+    }
+}
+
+// Defined in `bun_js_parser_jsc::Macro`.
+bun_core::declare_linked! {
+    fn __bun_call_macro(
+        host: &mut ParserHost<'_, '_>,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error>;
+}
+
+impl js_ast::Host for ParserHost<'_, '_> {
+    fn call_macro(
+        &mut self,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: bun_ast::Expr,
+        function_name: &[u8],
+    ) -> Result<bun_ast::Expr, js_ast::Error> {
+        __bun_call_macro(
+            self,
+            arena,
+            import_record_path,
+            source_dir,
+            log,
+            source,
+            import_range,
+            caller,
+            function_name,
+        )
+    }
+
+    fn resolve_glob_alias(
+        &mut self,
+        importer_dir: &[u8],
+        glob: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let resolver = self.glob_resolver.as_deref_mut().unwrap_or(self.resolver);
+        resolver.log.redirect_to(self.resolver_log, || {
+            resolver.import_meta_glob_alias(importer_dir, glob)
+        })
+    }
+}
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
 /// now acts mostly as a configuration object, but it also contains stateful
@@ -133,17 +221,6 @@ impl<'a> Transpiler<'a> {
             .load_defines(self.resolver.log, self.arena, Some(env))
     }
 
-    /// # Safety
-    /// The contract of [`MacroContext::new`].
-    pub unsafe fn macro_context<'p>(
-        this: *mut Self,
-        resolver_log: &'p bun_ast::Log,
-        last_argument: Option<&'p [u8]>,
-    ) -> MacroContext<'p> {
-        // SAFETY: the caller's contract.
-        unsafe { MacroContext::new(this.cast(), resolver_log, last_argument) }
-    }
-
     /// Returns the resolver's auto-install package-manager handle. Errs when
     /// the one-time init fails (e.g. unreadable top-level directory).
     #[inline]
@@ -162,7 +239,7 @@ impl<'a> Transpiler<'a> {
         // `E::Object`) — same lifetime as the block-store. Only the bundler
         // resets it; install/`--define` (which also use the block-store) hold
         // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's early-return gate (`memory_allocator() != null`,
+        // the block-store's early-return gate (`has_node_arena()`,
         // Stmt.rs `Store::reset`):
         // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
         // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
@@ -172,7 +249,7 @@ impl<'a> Transpiler<'a> {
         // transpiles left while `--define`/install still hold `StoreRef`s
         // into them (and the side module's debug assert that *its* state is
         // the installed one would fire).
-        if bun_ast::stmt::data::Store::memory_allocator().is_null() {
+        if !bun_ast::ast_memory_allocator::has_node_arena() {
             bun_ast::store_ast_alloc_heap::reset();
         }
     }
@@ -847,13 +924,13 @@ impl<'a> Transpiler<'a> {
         // `from_api` → `defines_from_transform_options` always materialises at
         // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
         // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which `expect()`s the store exists). So there is no
+        // resets it — which asserts that the store exists). So there is no
         // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `Store::init()` only allocates the small `Store` header — the first
+        // `create()` only marks the store — the first
         // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
         // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
         // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) costs nothing beyond that header.
+        // `E::String` expression nodes) allocates nothing.
         // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
         // object-literal JSON is parsed below (during option setup) and the
         // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
@@ -1092,7 +1169,7 @@ impl<'a> Transpiler<'a> {
                 let _ = &this_parse.macro_remappings;
 
                 use js_ast::parser::options as p_opts;
-                let mut opts = js_ast::ParserOptions::<'_> {
+                let mut opts = js_ast::ParserOptions {
                     ts: loader.is_typescript(),
                     jsx: to_parser_jsx_pragma(jsx),
                     keep_names: true,
@@ -1106,7 +1183,6 @@ impl<'a> Transpiler<'a> {
                     bundle: false,
                     code_splitting: false,
                     package_version: b"",
-                    macro_context: None,
                     macro_remap: None,
                     warn_about_unbundled_modules: !target.is_bun(),
                     allow_unresolved: &p_opts::AllowUnresolved::DEFAULT,
@@ -1114,7 +1190,8 @@ impl<'a> Transpiler<'a> {
                     jsc_builtin_syntax: false,
                     output_format: p_opts::Format::Esm,
                     transform_only: self.options.transform_only,
-                    import_meta_glob: None,
+                    // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
+                    expand_import_meta_glob: this_parse.allow_commonjs,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1198,30 +1275,19 @@ impl<'a> Transpiler<'a> {
                     entries: this_parse.replace_exports,
                 };
 
+                let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
                 // `bun_js_parser::defines::Define`. Hand the parser the real
                 // table so user `--define` values apply at parse time.
-                let define: &'p js_ast::defines::Define;
-                let transpiler = core::ptr::from_mut(self);
-                // SAFETY: `self` is not used again until the parser returns, and neither table is
-                // replaced before the returned `Ast` is printed. Erased to `'p` so that `Ast<'p>`
-                // is not pinned to the `&mut self` borrow.
-                unsafe {
-                    define = &*(*transpiler).options.define;
-                    opts.macro_remap = Some(&(*transpiler).options.macro_remap);
-                    opts.macro_context = Some(Self::macro_context(
-                        transpiler,
-                        log,
-                        this_parse.macro_last_argument,
-                    ));
-                }
-                // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                if this_parse.allow_commonjs {
-                    // SAFETY: the resolver outlives the parse, which only calls it from this thread.
-                    opts.import_meta_glob = Some(unsafe {
-                        Resolver::import_meta_glob_host(&raw mut (*transpiler).resolver, log)
-                    });
-                }
+                // SAFETY: neither table is replaced while the returned `Ast<'p>`, which borrows names
+                // from them, is alive.
+                let (define, macro_remap) = unsafe {
+                    (
+                        bun_ptr::detach_lifetime_ref(&*host.options.define),
+                        bun_ptr::detach_lifetime_ref(&host.options.macro_remap),
+                    )
+                };
+                opts.macro_remap = Some(macro_remap);
 
                 // spec calls `transpiler.resolver.caches.js.parse`.
                 // The resolver-side `cache::JavaScript` is a fieldless
@@ -1235,12 +1301,13 @@ impl<'a> Transpiler<'a> {
                     define,
                     log,
                     source,
+                    &mut host,
                     this_parse.runtime_transpiler_cache,
                 ) {
                     Ok(Some(r)) => r,
                     Ok(None) | Err(_) => return None,
                 };
-                return Some(match parsed {
+                Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
                         source: source.clone(),
@@ -1314,49 +1381,19 @@ impl<'a> Transpiler<'a> {
                         loader,
                         empty: false,
                     },
-                });
+                })
             }
-            // TODO: use lazy export AST
-            options::Loader::Toml
-            | options::Loader::Yaml
-            | options::Loader::Json
-            | options::Loader::Jsonc
-            | options::Loader::Json5
-            | options::Loader::Xml => {
-                return parse_data_loader(
-                    source,
-                    loader,
-                    arena,
-                    log,
-                    this_parse.keep_json_and_toml_as_one_statement,
-                );
-            }
-            options::Loader::Text => {
-                return parse_text_loader(source, loader, arena);
-            }
-            options::Loader::Md if !DATA_ONLY => {
-                return parse_md_loader(source, loader, arena, log);
-            }
-            options::Loader::Wasm => {
-                return parse_wasm_loader(source, loader, arena, &path, self.options.target, log);
-            }
-            options::Loader::Css => {}
-            options::Loader::Js
-            | options::Loader::Jsx
-            | options::Loader::Ts
-            | options::Loader::Tsx
-            | options::Loader::Md
-            | options::Loader::File
-            | options::Loader::Napi
-            | options::Loader::Base64
-            | options::Loader::Dataurl
-            | options::Loader::Bunsh
-            | options::Loader::Sqlite
-            | options::Loader::SqliteEmbedded
-            | options::Loader::Html => parse_unsupported_loader(loader, &path),
+            options::Loader::Md if !DATA_ONLY => parse_md_loader(source, loader, arena, log),
+            _ => parse_other_loader(
+                source,
+                loader,
+                arena,
+                &path,
+                self.options.target,
+                log,
+                this_parse.keep_json_and_toml_as_one_statement,
+            ),
         }
-
-        None
     }
 }
 
@@ -1369,10 +1406,12 @@ impl<'a> Transpiler<'a> {
 
 #[cold]
 #[inline(never)]
-fn parse_data_loader<'a>(
+fn parse_other_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
     arena: &'a Arena,
+    path: &bun_paths::fs::Path<'_>,
+    target: options::Target,
     log: &bun_ast::Log,
     keep_json_and_toml_as_one_statement: bool,
 ) -> Option<ParseResult<'a>> {
@@ -1425,9 +1464,26 @@ fn parse_data_loader<'a>(
                 Err(_) => return None,
             }
         }
-        // SAFETY: outer match arm guarantees one of the six.
-        _ => unsafe { core::hint::unreachable_unchecked() },
+        options::Loader::Text => return parse_text_loader(source, loader, arena),
+        options::Loader::Wasm => {
+            return parse_wasm_loader(source, loader, arena, path, target, log);
+        }
+        options::Loader::Css => return None,
+        options::Loader::Js
+        | options::Loader::Jsx
+        | options::Loader::Ts
+        | options::Loader::Tsx
+        | options::Loader::Md
+        | options::Loader::File
+        | options::Loader::Napi
+        | options::Loader::Base64
+        | options::Loader::Dataurl
+        | options::Loader::Bunsh
+        | options::Loader::Sqlite
+        | options::Loader::SqliteEmbedded
+        | options::Loader::Html => parse_unsupported_loader(loader, path),
     };
+    // TODO: use lazy export AST
     let mut expr = value_expr;
 
     if !keep_json_and_toml_as_one_statement

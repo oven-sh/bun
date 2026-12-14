@@ -43,3 +43,28 @@ for (const box of [n => n, n => n + 0.25, n => `${n}`]) {
         }
     });
 }
+
+// So is a typed array that is made from one.
+for (const List of [Array, class extends Array { }]) {
+    for (const fraction of [0, 0.25]) {
+        const contents = [2, 8].map(n => new Array(n).fill(n + fraction));
+        const array = List.from(contents[0]);
+        const state = { isDone: false };
+        inParallel(2, t => {
+            if (!t) {
+                for (let i = 0; !Atomics.load(state, "isDone"); ++i)
+                    array.splice(0, Infinity, ...contents[i & 1]);
+                return;
+            }
+            try {
+                for (let i = 0; i < 2000; ++i) {
+                    const copy = new Int32Array(array);
+                    if (copy.some(value => value !== copy.length))
+                        throw new Error(`the constructor gave ${copy}`);
+                }
+            } finally {
+                Atomics.store(state, "isDone", true);
+            }
+        });
+    }
+}

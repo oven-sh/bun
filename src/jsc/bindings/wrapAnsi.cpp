@@ -10,6 +10,7 @@
 #include <wtf/text/StringBuilder.h>
 #include <wtf/Vector.h>
 #include <wtf/MathExtras.h>
+#include <array>
 #include <cmath>
 #include <optional>
 
@@ -229,44 +230,35 @@ template<typename Char>
 // Word Wrapping Core Logic
 // ============================================================================
 
-// A codepoint of a 16-bit word: its length in code units, its width as a
-// grapheme cluster by itself, and whether it can share a cluster with a
-// neighbour.
-struct WordCodepoint {
-    size_t length;
-    uint8_t width;
-    bool canJoin;
-};
-
-static inline WordCodepoint classifyAt(const UChar* it, const UChar* wordEnd, bool ambiguousIsWide)
-{
-    size_t length;
-    const char32_t cp = decodeUTF16(it, wordEnd - it, length);
-    const auto [width, canJoin] = StringWidth::classifyCodepoint(cp, ambiguousIsWide);
-    return { length, width, canJoin };
-}
-
 template<typename Char>
 [[nodiscard]] static bool wrapWord(Vector<Row<Char>>& rows, const Char* wordStart, const Char* wordEnd, size_t columns, const WrapAnsiOptions& options)
 {
     size_t vis = rows.last().width(options.ambiguousIsNarrow);
     const bool ambiguousIsWide = !options.ambiguousIsNarrow;
-    // The codepoint at `peekedAt`, classified when it came after a grapheme cluster.
-    [[maybe_unused]] const Char* peekedAt = nullptr;
-    [[maybe_unused]] WordCodepoint peeked {};
+    // 16-bit: the grapheme clusters from `it` on that are one codepoint each (StringWidth::leadingCodepointClusters).
+    [[maybe_unused]] std::array<StringWidth::CodepointCluster, 64> measured;
+    [[maybe_unused]] size_t measuredCount = 0;
+    [[maybe_unused]] size_t measuredIndex = 0;
 
     const Char* it = wordStart;
+    // The last row gets the text from here to `it` when the row ends.
+    const Char* rowText = wordStart;
+    const auto startRow = [&] {
+        if (!rows.last().append(rowText, it) || !appendRow(rows))
+            return false;
+        rowText = it;
+        vis = 0;
+        return true;
+    };
+
     while (it < wordEnd) {
         // An escape sequence is zero-width and never split across rows.
-        if (ANSI::isEscapeCharacter(*it)) {
-            const Char* seqEnd = ANSI::consumeANSI(it, wordEnd);
-            if (!rows.last().append(it, seqEnd))
-                return false;
-            it = seqEnd;
+        if (measuredIndex == measuredCount && ANSI::isEscapeCharacter(*it)) {
+            it = ANSI::consumeANSI(it, wordEnd);
             continue;
         }
 
-        // One grapheme cluster is never split across rows either.
+        // A grapheme cluster is never split across rows either.
         const Char* clusterEnd;
         size_t clusterWidth;
         if constexpr (sizeof(Char) == 1) {
@@ -274,41 +266,35 @@ template<typename Char>
             clusterEnd = it + 1;
             clusterWidth = getVisibleWidth(static_cast<uint8_t>(*it), ambiguousIsWide);
         } else {
-            const WordCodepoint current = peekedAt == it ? peeked : classifyAt(it, wordEnd, ambiguousIsWide);
-            clusterEnd = it + current.length;
-            clusterWidth = current.width;
-            // A codepoint is a cluster by itself when the next one follows it directly and neither can join.
-            bool isCluster = !current.canJoin && (clusterEnd == wordEnd || !ANSI::isEscapeCharacter(*clusterEnd));
-            if (isCluster && clusterEnd < wordEnd) {
-                peekedAt = clusterEnd;
-                peeked = classifyAt(clusterEnd, wordEnd, ambiguousIsWide);
-                isCluster = !peeked.canJoin;
+            if (measuredIndex == measuredCount) {
+                measuredCount = StringWidth::leadingCodepointClusters({ it, static_cast<size_t>(wordEnd - it) }, measured, ambiguousIsWide);
+                measuredIndex = 0;
             }
-            if (!isCluster) {
-                // An escape sequence between two codepoints of the cluster moves with it.
+            if (measuredIndex < measuredCount) {
+                const auto cluster = measured[measuredIndex++];
+                clusterEnd = it + cluster.length;
+                clusterWidth = cluster.width;
+            } else {
+                // Several codepoints. An escape sequence between two of them moves with the cluster.
                 const auto cluster = StringWidth::firstCluster({ it, static_cast<size_t>(wordEnd - it) }, ambiguousIsWide);
                 clusterEnd = it + cluster.length;
                 clusterWidth = cluster.width;
             }
         }
 
-        // A cluster that has width starts a new row when it does not fit in a row that has text (wrap-ansi 10).
-        if (vis + clusterWidth > columns && vis > 0 && clusterWidth > 0) {
-            if (!appendRow(rows))
+        if (vis + clusterWidth > columns) [[unlikely]] {
+            // wrap-ansi 10: a cluster without width stays in the row, and a row without text takes any cluster.
+            if (vis > 0 && clusterWidth > 0 && !startRow())
                 return false;
-            vis = 0;
         }
-        if (!rows.last().append(it, clusterEnd))
-            return false;
         vis += clusterWidth;
         it = clusterEnd;
 
-        if (vis == columns && it < wordEnd) {
-            if (!appendRow(rows))
-                return false;
-            vis = 0;
-        }
+        if (vis == columns && it < wordEnd && !startRow())
+            return false;
     }
+    if (!rows.last().append(rowText, wordEnd))
+        return false;
 
     // Handle edge case: last row is only ANSI escape codes
     if (vis == 0 && !rows.last().m_data.isEmpty() && rows.size() > 1) {

@@ -13,15 +13,6 @@ namespace StringWidth {
 // Terminal column width of a single codepoint (0, 1 or 2).
 uint8_t visibleCodepointWidth(char32_t cp, bool ambiguousAsWide);
 
-// The width of `cp` as a grapheme cluster by itself, and whether it can share
-// a cluster with a neighbour. Two adjacent codepoints that cannot are two
-// clusters.
-struct CodepointCluster {
-    uint8_t width;
-    bool canJoin;
-};
-CodepointCluster classifyCodepoint(char32_t cp, bool ambiguousAsWide);
-
 // Grapheme break test between two consecutive codepoints. `state` must be
 // zero-initialized and carried between sequential calls.
 bool graphemeBreak(char32_t cp1, char32_t cp2, uint8_t& state);
@@ -52,6 +43,19 @@ struct Cluster {
     size_t width;
 };
 Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide);
+
+// A grapheme cluster of one codepoint: its length in UTF-16 code units, and
+// its width, which is visibleCodepointWidth().
+struct CodepointCluster {
+    uint8_t length;
+    uint8_t width;
+};
+
+// Measures the grapheme clusters at the start of UTF-16 `text` for as long as
+// each is one codepoint that no neighbour can join in visibleUTF16Width(). It
+// also stops at an escape sequence and when `clusters` is full. Returns how
+// many it measured: 0 where the first cluster takes firstCluster().
+size_t leadingCodepointClusters(std::span<const char16_t> text, std::span<CodepointCluster> clusters, bool ambiguousAsWide);
 
 // Visible width of UTF-8 text (grapheme-cluster aware: the width
 // visibleUTF16Width() gives the same text), treating ANSI escape sequences as

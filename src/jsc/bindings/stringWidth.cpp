@@ -20,8 +20,9 @@
 //
 // Rust callers (console.table column sizing, the markdown ANSI renderer, the
 // CLI's tables and source excerpts) and sliceAnsi.cpp/wrapAnsi.cpp consume the
-// `Bun__*` C exports at the bottom of this file. wrapAnsi.cpp also steps
-// through clusters with firstCluster().
+// `Bun__*` C exports at the bottom of this file. wrapAnsi.cpp also takes the
+// grapheme clusters of a word from firstCluster() and
+// leadingCodepointClusters().
 
 #include "root.h"
 #include "stringWidth.h"
@@ -446,14 +447,6 @@ static_assert([]() constexpr {
     return true;
 }());
 
-CodepointCluster classifyCodepoint(char32_t cp, bool ambiguousAsWide)
-{
-    ASSERT(cp <= 0x10FFFF);
-    const uint8_t packed = fusedClassify(cp);
-    // The cluster walk skips a lone surrogate, so its neighbours can join across it.
-    return { widthFromFused(packed, ambiguousAsWide), canJoinCluster(packed) || U_IS_SURROGATE(cp) };
-}
-
 // ============================================================================
 // Grapheme cluster width accumulator
 // ============================================================================
@@ -482,11 +475,11 @@ struct GraphemeState {
     static constexpr bool isVS15(char32_t cp) { return cp == 0xFE0E; }
     static constexpr bool isVS16(char32_t cp) { return cp == 0xFE0F; }
 
-    // The codepoints that set a flag width() reads. A cluster without one is
-    // as wide as the sum of its codepoints.
+    // The codepoints that set a flag width() reads, none below U+200D. A
+    // cluster without one is as wide as the sum of its codepoints.
     static constexpr bool changesWidth(char32_t cp)
     {
-        return isKeycap(cp) || isRegionalIndicator(cp) || isSkinToneModifier(cp) || isZWJ(cp) || isVS15(cp) || isVS16(cp);
+        return cp >= 0x200D && (isZWJ(cp) || isKeycap(cp) || isVS15(cp) || isVS16(cp) || isRegionalIndicator(cp) || isSkinToneModifier(cp));
     }
 
     void reset(char32_t cp, uint8_t packed, bool ambiguousAsWide)
@@ -708,26 +701,6 @@ static char32_t decodeWTF8RuneMultibyte(const std::array<uint8_t, 4>& p, uint8_t
     return cp;
 }
 
-struct WTF8Decoded {
-    char32_t codePoint;
-    uint8_t length;
-};
-
-// Decodes the codepoint at the start of `bytes`, whose first byte is not
-// ASCII. `length` is at most bytes.size().
-static WTF8Decoded decodeWTF8Multibyte(std::span<const uint8_t> bytes)
-{
-    const uint8_t byte = bytes[0];
-    const uint8_t skip = wtf8SequenceLength(byte);
-
-    std::array<uint8_t, 4> cpBytes { byte, 0, 0, 0 };
-    const size_t available = std::min<size_t>(skip, bytes.size());
-    for (size_t k = 1; k < available; k++)
-        cpBytes[k] = bytes[k];
-
-    return { (skip > 1) ? decodeWTF8RuneMultibyte(cpBytes, skip) : 0xFFFD, static_cast<uint8_t>(available) };
-}
-
 // UTF-8 width of a run with no escape sequences in it: ASCII runs are counted
 // in bulk, non-ASCII codepoints are decoded and summed individually. With
 // `kClusters` the walk stops and sets `needsClusters` at a codepoint that can
@@ -746,17 +719,25 @@ static size_t visibleUTF8Width(std::span<const uint8_t> input, bool& needsCluste
             break;
         len += visibleLatin1Width(bytes.first(i));
 
-        const WTF8Decoded decoded = decodeWTF8Multibyte(bytes.subspan(i));
-        const uint8_t packed = fusedClassify(decoded.codePoint);
+        const auto thisChunk = bytes.subspan(i);
+        const uint8_t byte = thisChunk[0];
+        const uint8_t skip = wtf8SequenceLength(byte);
+
+        std::array<uint8_t, 4> cpBytes { byte, 0, 0, 0 };
+        const size_t available = std::min<size_t>(skip, thisChunk.size());
+        for (size_t k = 1; k < available; k++)
+            cpBytes[k] = thisChunk[k];
+
+        const char32_t cp = (skip > 1) ? decodeWTF8RuneMultibyte(cpBytes, skip) : 0xFFFD;
         if constexpr (kClusters) {
-            if (canJoinCluster(packed) && GraphemeState::changesWidth(decoded.codePoint)) {
+            if (canJoinCluster(fusedClassify(cp)) && GraphemeState::changesWidth(cp)) {
                 needsClusters = true;
                 return len;
             }
         }
-        len += widthFromFused(packed, false);
+        len += visibleCodepointWidth(cp, false);
 
-        bytes = bytes.subspan(i + decoded.length);
+        bytes = bytes.subspan(std::min<size_t>(i + skip, bytes.size()));
     }
 
     len += visibleLatin1Width(bytes);
@@ -820,8 +801,8 @@ size_t visibleUTF8WidthPerCodePointExcludeANSI(std::span<const uint8_t> input)
 // Walk `len` bytes of `input` starting at `start`, accumulating visible width
 // into `w`. Returns the absolute byte index at which adding the next codepoint
 // would exceed `maxWidth`, or nullopt if the whole run fits. With `kClusters`
-// the walk stops and sets `needsClusters` at a codepoint that can join a
-// neighbour: the index has to be the start of a grapheme cluster.
+// the walk ends at a codepoint that can join a neighbour, with `needsClusters`
+// set and no index: a cut there can be inside a grapheme cluster.
 template<bool kClusters>
 static std::optional<size_t> utf8WalkRun(std::span<const uint8_t> input, size_t start, size_t len, size_t maxWidth, size_t& w, bool& needsClusters)
 {
@@ -840,20 +821,28 @@ static std::optional<size_t> utf8WalkRun(std::span<const uint8_t> input, size_t 
             w += cw;
         }
 
-        const WTF8Decoded decoded = decodeWTF8Multibyte(bytes.subspan(i));
-        const uint8_t packed = fusedClassify(decoded.codePoint);
+        const auto thisChunk = bytes.subspan(i);
+        const uint8_t byte = thisChunk[0];
+        const uint8_t skip = wtf8SequenceLength(byte);
+
+        std::array<uint8_t, 4> cpBytes { byte, 0, 0, 0 };
+        const size_t available = std::min<size_t>(skip, thisChunk.size());
+        for (size_t k = 1; k < available; k++)
+            cpBytes[k] = thisChunk[k];
+
+        const char32_t cp = (skip > 1) ? decodeWTF8RuneMultibyte(cpBytes, skip) : 0xFFFD;
         if constexpr (kClusters) {
-            if (canJoinCluster(packed)) {
+            if (canJoinCluster(fusedClassify(cp))) {
                 needsClusters = true;
                 return input.size();
             }
         }
-        const size_t cw = widthFromFused(packed, false);
+        const size_t cw = visibleCodepointWidth(cp, false);
         if (w + cw > maxWidth)
             return static_cast<size_t>(bytes.data() - input.data()) + i;
         w += cw;
 
-        bytes = bytes.subspan(i + decoded.length);
+        bytes = bytes.subspan(std::min<size_t>(i + skip, bytes.size()));
     }
 
     for (size_t k = 0; k < bytes.size(); k++) {
@@ -1144,7 +1133,9 @@ struct ClusterStepper {
     size_t width() const { return accumulator.finish(); }
 };
 
-Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide)
+// Not inlined: the caller steps over the clusters of one codepoint in a loop
+// that stays small.
+NEVER_INLINE Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide)
 {
     ClusterStepper stepper { ambiguousAsWide };
     const char16_t* const begin = text.data();
@@ -1169,6 +1160,58 @@ Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide)
     return { static_cast<size_t>(clusterEnd - begin), stepper.width() };
 }
 
+size_t leadingCodepointClusters(std::span<const char16_t> text, std::span<CodepointCluster> clusters, bool ambiguousAsWide)
+{
+    const char16_t* p = text.data();
+    const char16_t* const end = p + text.size();
+    size_t count = 0;
+    // The codepoint at `p`, unless it can join a neighbour. The cluster walk
+    // skips a lone surrogate, so the codepoints around one can join too.
+    const auto alone = [&]() -> std::optional<CodepointCluster> {
+        const UTF16Decoded decoded = decodeUTF16Codepoint({ p, static_cast<size_t>(end - p) });
+        const uint8_t packed = fusedClassify(decoded.codePoint);
+        if (decoded.skip || canJoinCluster(packed))
+            return std::nullopt;
+        return CodepointCluster { decoded.lengthInUnits, widthFromFused(packed, ambiguousAsWide) };
+    };
+
+    while (p != end && count < clusters.size() && !ANSI::isEscapeCharacter(*p)) {
+        const auto cluster = alone();
+        if (!cluster)
+            break;
+        clusters[count++] = *cluster;
+        p += cluster->length;
+    }
+    // The codepoint after the last cluster can join it, also from behind escape sequences.
+    while (p != end && ANSI::isEscapeCharacter(*p))
+        p = ANSI::consumeANSI(p, end); // always makes progress
+    return !count || p == end || alone() ? count : count - 1;
+}
+
+struct WTF8Decoded {
+    char32_t codePoint;
+    uint8_t length;
+};
+
+// The codepoint at `p`, as visibleUTF8Width() decodes it: a sequence that
+// `end` cuts short is U+FFFD.
+static WTF8Decoded decodeWTF8(const uint8_t* p, const uint8_t* end)
+{
+    const uint8_t skip = wtf8SequenceLength(*p);
+    if (skip == 1)
+        return { *p <= 0x7F ? char32_t { *p } : char32_t { 0xFFFD }, 1 };
+
+    std::array<uint8_t, 4> cpBytes { *p, 0, 0, 0 };
+    const size_t available = std::min<size_t>(skip, static_cast<size_t>(end - p));
+    for (size_t k = 1; k < available; k++)
+        cpBytes[k] = p[k];
+    return { decodeWTF8RuneMultibyte(cpBytes, skip), static_cast<uint8_t>(available) };
+}
+
+// A walk that stops after a few clusters looks for the next escape sequence
+// in a window of the text, not in all of a long text.
+static constexpr size_t kEscapeScanWindow = 256;
+
 // Walks UTF-8 `input` one grapheme cluster at a time. Escape sequences are
 // zero-width and do not end a cluster. `onCluster(offset, closedWidth)` runs
 // at the first codepoint of each cluster, with the width of the clusters
@@ -1182,16 +1225,23 @@ static size_t walkUTF8Clusters(std::span<const uint8_t> input, const OnCluster& 
     const uint8_t* p = begin;
 
     while (p != end) {
-        const uint8_t* const esc = findEscapeIntroducerUTF8(p, end);
-        const uint8_t* const runEnd = esc ? esc : end;
+        const uint8_t* windowEnd = end;
+        if (static_cast<size_t>(end - p) > kEscapeScanWindow) {
+            // Not between the bytes of a codepoint: they can be the two of a C1 introducer.
+            windowEnd = p + kEscapeScanWindow;
+            while (windowEnd != p + 1 && (*windowEnd & 0xC0) == 0x80)
+                windowEnd--;
+        }
+        const uint8_t* const esc = findEscapeIntroducerUTF8(p, windowEnd);
+        const uint8_t* const runEnd = esc ? esc : windowEnd;
         while (p != runEnd) {
-            const WTF8Decoded decoded = *p <= 0x7F ? WTF8Decoded { *p, 1 } : decodeWTF8Multibyte({ p, static_cast<size_t>(runEnd - p) });
+            const WTF8Decoded decoded = decodeWTF8(p, runEnd);
             if (stepper.add(decoded.codePoint) && !onCluster(static_cast<size_t>(p - begin), stepper.closedWidth()))
                 return stepper.closedWidth();
             p += decoded.length;
         }
         if (!esc)
-            break;
+            continue;
         // *esc is an introducer, so consumeANSI() always makes progress.
         p = ANSI::consumeANSI<true>(esc, end);
     }

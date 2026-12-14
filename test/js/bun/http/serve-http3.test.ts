@@ -1,6 +1,6 @@
 import type { ServerWebSocket } from "bun";
-import { socketFaultInjection } from "bun:internal-for-testing";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { socketFaultInjection, sweepSocketTimers } from "bun:internal-for-testing";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir, tls } from "harness";
@@ -3639,7 +3639,7 @@ describe("Bun.serve HTTP/3 response body that fails after its first chunk", () =
     release();
     const results = await Promise.all(responses.map(res => res.text().catch(e => e.code)));
     expect(results).toEqual(Array(4).fill("HTTP3StreamReset"));
-    // A stream whose final size never arrives holds the connection until its idle timeout.
+    // A stream whose final size never arrives holds the connection, and this stop() with it.
     await server.stop();
   });
 });
@@ -3649,7 +3649,7 @@ describe("Bun.serve HTTP/3 response body that fails after its first chunk", () =
 describe("Bun.serve HTTP/3 response that the client stopped while its request is still open", () => {
   const taskHop = () => new Promise<void>(resolve => setImmediate(resolve));
 
-  // Resolves to `late` if `event` doesn't settle before the connection's idle timeout ends every stream anyway.
+  // Resolves to `late` if `event` doesn't settle before the request's idle timeout resets the stream anyway.
   async function settledWithin<T>(ms: number, event: Promise<T>, late: T): Promise<T> {
     let settled: { value: T } | undefined;
     event.then(value => (settled = { value }));
@@ -3968,5 +3968,868 @@ describe("Bun.serve HTTP/3 writes to another connection's stream from a handler"
       },
     );
     expect(events).toEqual(["second chunk", "marker"]);
+  });
+});
+
+// Over HTTP/3 `idleTimeout` and `server.timeout()` are for one request: a request that makes no
+// progress for that long has its stream reset, and the connection keeps its other requests. The
+// deadline is counted in the loop's socket timeout sweeps, and sweepSocketTimers() runs one
+// without the 4 seconds before it, so these tests wait for no time.
+describe("Bun.serve HTTP/3 idle timeout", () => {
+  type Session = Awaited<ReturnType<typeof connect>>;
+  type Sent = Awaited<ReturnType<typeof send>>;
+  const piece = Buffer.alloc(16 * 1024, "abcdefghijklmnop");
+  // More than a client takes of a response that it does not read.
+  const megabytes = Buffer.alloc(4 * 1024 * 1024, "abcdefghijklmnop");
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  // A sweep puts the loop's own next one 4 seconds away: none comes between the sweeps of a test.
+  beforeEach(() => sweepSocketTimers(1));
+
+  /**
+   * `window` is how much of a response body the client takes before it reads. The end of its `await using` scope
+   * destroys it: the close of a session waits for its streams, and these tests leave some open.
+   */
+  async function dial(port: number, window?: number, more: Partial<SessionOptions> = {}) {
+    const endpoint = new QuicEndpoint();
+    const client = await connect(`127.0.0.1:${port}`, {
+      endpoint,
+      servername: "localhost",
+      verifyPeer: "manual",
+      transportParams: { maxIdleTimeout: 30, ...(window && { initialMaxStreamDataBidiLocal: window }) },
+      onerror() {},
+      ...more,
+    } as SessionOptions);
+    client.closed.catch(() => {});
+    await client.opened;
+    return Object.assign(client, {
+      async [Symbol.asyncDispose]() {
+        client.destroy();
+        await endpoint.close();
+      },
+    });
+  }
+
+  /** A request on `client`, a POST without its body if `upload`. `reset` is the error code that ended the stream. */
+  async function send(client: Session, path: string, upload = false, fields: Record<string, string> = {}) {
+    let status = "";
+    const stream = await client.createBidirectionalStream({
+      headers: upload ? undefined : requestHeaders(path),
+      onheaders(received: Record<string, string>) {
+        status = received[":status"];
+      },
+    });
+    if (upload) stream.sendHeaders(requestHeaders(path, { ":method": "POST", ...fields }));
+    const reset = stream.closed.then(
+      () => undefined,
+      (e: { errorCode?: bigint }) => e.errorCode,
+    );
+    let batches: AsyncIterator<Uint8Array[]> | undefined;
+    /** `length` bytes of the response body or more, or all that is left of it. */
+    const read = async (length = Infinity) => {
+      batches ??= (stream as AsyncIterable<Uint8Array[]>)[Symbol.asyncIterator]();
+      let body = "";
+      while (body.length < length) {
+        const { done, value } = await batches.next();
+        if (done) break;
+        for (const chunk of value) body += Buffer.from(chunk).toString("latin1");
+      }
+      return body;
+    };
+    /** The status and the whole body. */
+    const text = async () => {
+      const body = await read();
+      return `${status} ${body}`;
+    };
+    return { stream, writer: stream.writer, reset, read, text };
+  }
+
+  /** A request that `client` sends now. Its answer comes after the server has taken what `client` sent before it. */
+  async function roundTrip(client: Session) {
+    expect(await (await send(client, "/hello")).text()).toBe("200 hello");
+  }
+
+  /** Waits until the server has all that `sent` can send for now. */
+  async function settle(client: Session, sent: Sent) {
+    let bytes;
+    do {
+      bytes = sent.stream.stats.bytesSent;
+      await roundTrip(client);
+      await roundTrip(client);
+    } while (bytes !== sent.stream.stats.bytesSent);
+  }
+
+  /** Uploads `pieces` of the body of `sent`, one at a time: a burst can overflow the loopback socket, and the transport sends a lost datagram again in its own time. */
+  async function upload(client: Session, sent: Sent, pieces: number) {
+    for (let i = 0; i < pieces; i++) {
+      expect(sent.writer.writeSync(piece)).toBe(true);
+      await settle(client, sent);
+    }
+  }
+
+  /** Waits until `client` takes no more of the response `sent`, which it does not read. */
+  async function stall(client: Session, sent: Sent) {
+    let bytes;
+    do {
+      bytes = sent.stream.stats.bytesReceived;
+      await roundTrip(client);
+      await roundTrip(client);
+    } while (bytes !== sent.stream.stats.bytesReceived);
+  }
+
+  /** One timeout sweep of the loop, as if 4 seconds had passed. The turn of the loop after it reports what timed out. */
+  async function sweep() {
+    await turn();
+    sweepSocketTimers(1);
+    await turn();
+  }
+
+  /** Sweeps until `done()`, `limit` times at most. Returns whether it got there. */
+  async function sweepUntil(done: () => boolean, limit: number) {
+    for (let i = 0; i < limit && !done(); i++) await sweep();
+    return done();
+  }
+
+  async function until(done: () => boolean) {
+    while (!done()) await turn();
+  }
+
+  const options = { port: 0, hostname: "127.0.0.1", tls, http3: true, http1: false, development: false } as const;
+
+  /** A server whose "/hang/<name>" requests wait for release(name). `onRequest` runs first, and can change the timeout. */
+  function serve(idleTimeout: number | undefined, onRequest?: (req: Request, server: Bun.Server) => unknown) {
+    const aborted = new Set<string>();
+    const started = new Map<string, PromiseWithResolvers<void>>();
+    const gates = new Map<string, PromiseWithResolvers<void>>();
+    const named = (map: typeof gates, name: string) =>
+      map.get(name) ?? map.set(name, Promise.withResolvers<void>()).get(name)!;
+    const server = Bun.serve({
+      ...options,
+      idleTimeout,
+      async fetch(req, server) {
+        const { pathname } = new URL(req.url);
+        if (!pathname.startsWith("/hang/")) return new Response("hello");
+        const name = pathname.slice("/hang/".length);
+        req.signal.addEventListener("abort", () => aborted.add(name));
+        await onRequest?.(req, server);
+        named(started, name).resolve();
+        await named(gates, name).promise;
+        return new Response("released " + name);
+      },
+    });
+    return {
+      server,
+      port: server.port!,
+      aborted,
+      started: (name: string) => named(started, name).promise,
+      release: (name: string) => named(gates, name).resolve(),
+    };
+  }
+
+  /** A server with one request that `respond` answers, or that waits forever. `aborted()` is whether that request was. */
+  function serveOne(
+    idleTimeout: number,
+    respond: (req: Request) => Response | Promise<Response> = () => new Promise(() => {}),
+  ) {
+    let aborted = false;
+    const called = Promise.withResolvers<void>();
+    const server = Bun.serve({
+      ...options,
+      idleTimeout,
+      fetch(req) {
+        if (req.url.endsWith("/hello")) return new Response("hello");
+        req.signal.addEventListener("abort", () => (aborted = true));
+        called.resolve();
+        return respond(req);
+      },
+    });
+    return { server, port: server.port!, called: called.promise, aborted: () => aborted };
+  }
+
+  test("idleTimeout resets the stream of a request that the handler does not answer, and keeps the connection", async () => {
+    const fx = serve(4);
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const hung = await send(client, "/hang/a");
+    await fx.started("a");
+    // A request that the client resets is gone before the sweeps.
+    const gone = await send(client, "/hang/b", true);
+    await fx.started("b");
+    gone.stream.resetStream(0x10cn);
+    await until(() => fx.aborted.has("b"));
+
+    // Four seconds are over at the second sweep.
+    await sweep();
+    expect(fx.aborted.has("a")).toBe(false);
+    expect(await sweepUntil(() => fx.aborted.has("a"), 2)).toBe(true);
+    expect(await hung.reset).toBe(0x102n);
+    await roundTrip(client);
+  });
+
+  test("the default idleTimeout is 10 seconds", async () => {
+    const fx = serve(undefined);
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const hung = await send(client, "/hang/a");
+    await fx.started("a");
+
+    await sweep();
+    await sweep();
+    expect(fx.aborted.has("a")).toBe(false);
+    expect(await sweepUntil(() => fx.aborted.has("a"), 3)).toBe(true);
+    expect(await hung.reset).toBe(0x102n);
+  });
+
+  test("idleTimeout: 0 is no timeout", async () => {
+    const fx = serve(0);
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const kept = await send(client, "/hang/a");
+    await fx.started("a");
+
+    expect(await sweepUntil(() => fx.aborted.has("a"), 8)).toBe(false);
+    fx.release("a");
+    expect(await kept.text()).toBe("200 released a");
+  });
+
+  describe("server.timeout(req, seconds)", () => {
+    test.each([
+      ["1 under idleTimeout: 60", 60, (req, server) => server.timeout(req, 1)],
+      [
+        "1 after an await under idleTimeout: 60",
+        60,
+        async (req, server) => {
+          await Bun.sleep(0);
+          server.timeout(req, 1);
+        },
+      ],
+      ["1 under idleTimeout: 0", 0, (req, server) => server.timeout(req, 1)],
+      [
+        "0 and then 1 under idleTimeout: 60",
+        60,
+        (req, server) => {
+          server.timeout(req, 0);
+          server.timeout(req, 1);
+        },
+      ],
+    ] as [string, number, (req: Request, server: Bun.Server) => unknown][])(
+      "%s ends the request",
+      async (_, idleTimeout, onRequest) => {
+        const fx = serve(idleTimeout, onRequest);
+        await using server = fx.server;
+        await using client = await dial(fx.port);
+        const hung = await send(client, "/hang/a");
+        await fx.started("a");
+
+        expect(await sweepUntil(() => fx.aborted.has("a"), 3)).toBe(true);
+        expect(await hung.reset).toBe(0x102n);
+      },
+    );
+
+    test.each([60, 0])("%d under idleTimeout: 4 keeps the request", async seconds => {
+      const fx = serve(4, (req, server) => server.timeout(req, seconds));
+      await using server = fx.server;
+      await using client = await dial(fx.port);
+      const kept = await send(client, "/hang/a");
+      await fx.started("a");
+      // Its connection has a request for as long, also after another one on it has ended.
+      await roundTrip(client);
+
+      expect(await sweepUntil(() => fx.aborted.has("a"), 8)).toBe(false);
+      fx.release("a");
+      expect(await kept.text()).toBe("200 released a");
+    });
+
+    test("is for one request: the others on its connection keep their own", async () => {
+      const fx = serve(60, (req, server) => {
+        if (req.url.endsWith("/short")) server.timeout(req, 1);
+      });
+      await using server = fx.server;
+      await using client = await dial(fx.port);
+      const long = await send(client, "/hang/long");
+      const short = await send(client, "/hang/short");
+      await Promise.all([fx.started("long"), fx.started("short")]);
+
+      expect(await sweepUntil(() => fx.aborted.has("short"), 3)).toBe(true);
+      expect(await short.reset).toBe(0x102n);
+      expect(await sweepUntil(() => fx.aborted.has("long"), 4)).toBe(false);
+      fx.release("long");
+      expect(await long.text()).toBe("200 released long");
+    });
+  });
+
+  test("a graceful stop() ends when the idle timeout resets the request that it waits for", async () => {
+    const fx = serve(4);
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const hung = await send(client, "/hang/a");
+    await fx.started("a");
+
+    const stopped = server.stop();
+    await sweep();
+    expect({ aborted: fx.aborted.has("a"), stopped: Bun.peek.status(stopped) }).toEqual({
+      aborted: false,
+      stopped: "pending",
+    });
+    expect(await sweepUntil(() => fx.aborted.has("a"), 2)).toBe(true);
+    expect(await hung.reset).toBe(0x102n);
+    await stopped;
+  });
+
+  test("a response times out when it goes quiet, and not while it starts or a chunk of it goes out", async () => {
+    const chunk = Buffer.alloc(1024, "chunk");
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const begin = Promise.withResolvers<void>();
+    const begun = Promise.withResolvers<void>();
+    const fx = serveOne(12, async () => {
+      await begin.promise;
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            controller = c;
+            c.enqueue(chunk);
+            begun.resolve();
+          },
+        }),
+      );
+    });
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const stream = await send(client, "/");
+    await fx.called;
+
+    // Twelve seconds are over at the fourth sweep. The response starts after the second one, which is progress.
+    await sweep();
+    await sweep();
+    begin.resolve();
+    await begun.promise;
+    await sweep();
+    await sweep();
+    expect(fx.aborted()).toBe(false);
+    // So is each chunk that goes out.
+    for (let i = 0; i < 4; i++) {
+      controller.enqueue(chunk);
+      await sweep();
+      expect(fx.aborted()).toBe(false);
+    }
+    expect(await sweepUntil(fx.aborted, 5)).toBe(true);
+    expect(await stream.reset).toBe(0x102n);
+  });
+
+  test.each([
+    ["has ended", () => new Response(megabytes)],
+    [
+      "has more to come",
+      () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(megabytes);
+            },
+          }),
+        ),
+    ],
+  ])(
+    "a response that %s stays while the client takes it slowly, and times out when the client stops",
+    async (_, respond) => {
+      const fx = serveOne(8, respond);
+      await using server = fx.server;
+      await using client = await dial(fx.port, 64 * 1024);
+      const response = await send(client, "/");
+      await fx.called;
+
+      // A sweep after each part of the body that the client reads: four times the timeout.
+      for (let i = 0; i < 8; i++) {
+        expect((await response.read(256 * 1024)).length).toBeGreaterThanOrEqual(256 * 1024);
+        await stall(client, response);
+        await sweep();
+        expect(fx.aborted()).toBe(false);
+      }
+      expect(await sweepUntil(fx.aborted, 4)).toBe(true);
+      expect(await response.reset).toBe(0x102n);
+      await roundTrip(client);
+    },
+  );
+
+  test("what the handler writes is no progress while the client takes nothing", async () => {
+    let controller!: ReadableStreamDirectController;
+    const fx = serveOne(
+      4,
+      () =>
+        new Response(
+          new ReadableStream({
+            type: "direct",
+            async pull(c) {
+              controller = c;
+              c.write(megabytes);
+              await new Promise<never>(() => {});
+            },
+          }),
+        ),
+    );
+    await using server = fx.server;
+    await using client = await dial(fx.port, 64 * 1024);
+    const response = await send(client, "/");
+    await fx.called;
+    await stall(client, response);
+
+    // A write that the response buffers, ahead of each sweep, like a timer-driven event stream.
+    let sweeps = 0;
+    for (; sweeps < 8 && !fx.aborted(); sweeps++) {
+      controller.write("event\n");
+      await sweep();
+    }
+    expect(sweeps).toBeLessThan(8);
+    expect(await response.reset).toBe(0x102n);
+  });
+
+  test("an upload does not time out while it arrives, and does when it stops", async () => {
+    let received = 0;
+    const fx = serveOne(8, async req => {
+      try {
+        for await (const chunk of req.body!) received += chunk.length;
+      } catch {}
+      return new Response();
+    });
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const request = await send(client, "/", true);
+    await fx.called;
+
+    // A piece ahead of each sweep: four times the timeout.
+    for (let i = 0; i < 8; i++) {
+      expect(request.writer.writeSync(piece)).toBe(true);
+      await settle(client, request);
+      await sweep();
+      expect(fx.aborted()).toBe(false);
+    }
+    expect(received).toBe(8 * piece.length);
+    expect(await sweepUntil(fx.aborted, 4)).toBe(true);
+    expect(await request.reset).toBe(0x102n);
+  });
+
+  test("an upload that the handler does not read times out, also when Bun.serve holds it back", async () => {
+    const fx = serve(4);
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const request = await send(client, "/hang/a", true);
+    // 320 KiB, which is more than Bun.serve buffers of a body that nobody asked for: it pauses the stream.
+    await upload(client, request, 20);
+    await fx.started("a");
+
+    expect(await sweepUntil(() => fx.aborted.has("a"), 3)).toBe(true);
+    expect(await request.reset).toBe(0x102n);
+  });
+
+  test("an upload that Bun.serve holds back has its whole timeout again when the handler asks for it", async () => {
+    const ask = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>();
+    const fx = serveOne(8, async req => {
+      await ask.promise;
+      const body = req.text();
+      asked.resolve();
+      await body.catch(() => {});
+      return new Response();
+    });
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const request = await send(client, "/", true);
+    await fx.called;
+    // 320 KiB, which is more than Bun.serve buffers of a body that nobody asked for: it pauses the stream.
+    await upload(client, request, 20);
+
+    // Eight seconds are over at the third sweep. The handler asks for the body after the second one, which resumes the stream.
+    await turn();
+    sweepSocketTimers(2);
+    ask.resolve();
+    await asked.promise;
+    sweepSocketTimers(1);
+    await turn();
+    expect(fx.aborted()).toBe(false);
+    // No more of the upload comes.
+    expect(await sweepUntil(fx.aborted, 4)).toBe(true);
+    expect(await request.reset).toBe(0x102n);
+  });
+
+  test("a connection without a request is closed when idleTimeout is over", async () => {
+    // 30 seconds, so that the transport's own idle timer stays out of this.
+    const fx = serve(30);
+    await using server = fx.server;
+    const settled = (client: Session) =>
+      client.closed.then(
+        () => "closed",
+        () => "closed",
+      );
+    await using fresh = await dial(fx.port);
+    await using used = await dial(fx.port);
+    const closed = [settled(fresh), settled(used)];
+    await roundTrip(used);
+
+    // The server does not read the clock here: the ninth sweep is the first that is 30 seconds later for sure.
+    for (let i = 0; i < 8; i++) await sweep();
+    expect(closed.map(Bun.peek.status)).toEqual(["pending", "pending"]);
+    await sweep();
+    expect(await Promise.all(closed)).toEqual(["closed", "closed"]);
+  });
+
+  test("an answer that waits behind a 100 Continue times out when the client gives the connection no credit", async () => {
+    const called = Promise.withResolvers<void>();
+    await using server = Bun.serve({
+      ...options,
+      idleTimeout: 4,
+      fetch(req, server) {
+        if (req.url.endsWith("/fill")) {
+          server.timeout(req, 0);
+          return new Response(megabytes);
+        }
+        called.resolve();
+        return new Response(null, { status: 204 });
+      },
+    });
+    using relay = await tamperingRelay(server.port!);
+    // 16 KiB for all streams of the connection. The relay keeps the server's packets, so the client never gives more.
+    await using client = await dial(relay.port, undefined, {
+      keylog: true,
+      onkeylog: relay.keylog,
+      transportParams: { maxIdleTimeout: 30, initialMaxData: 16 * 1024 },
+    });
+    const fromServer = relay.isolateClient();
+    const sent = (...frame: number[]) => fromServer.some(packet => packet.includes(Buffer.from(frame)));
+    await send(client, "/fill");
+    // DATA_BLOCKED at 16384: one response has used the credit up.
+    await until(() => sent(0x14, 0x80, 0x00, 0x40, 0x00));
+
+    // The 100 Continue cannot leave, and the answer is a header block that waits behind it.
+    await send(client, "/", true, { expect: "100-continue" });
+    await called.promise;
+    await sweep();
+    await sweep();
+    // RESET_STREAM of stream 4 with H3_INTERNAL_ERROR.
+    await until(() => sent(0x04, 0x04, 0x41, 0x02));
+  });
+
+  describe("a stream that the test writes itself", () => {
+    /** A POST that waits forever. The relay writes its stream, and `sent(frame)` is whether the server has sent `frame`. */
+    async function serveRelayed(idleTimeout: number) {
+      const fx = serveOne(idleTimeout);
+      const relay = await tamperingRelay(fx.port);
+      const client = await dial(relay.port, undefined, { keylog: true, onkeylog: relay.keylog });
+      const fromServer = relay.isolateClient();
+      return {
+        ...fx,
+        relay,
+        sent: (...frame: number[]) => fromServer.some(packet => packet.includes(Buffer.from(frame))),
+        /** A packet of the server that starts with CONNECTION_CLOSE. */
+        closed: () => fromServer.some(packet => packet[0] === 0x1c),
+        async [Symbol.asyncDispose]() {
+          await client[Symbol.asyncDispose]();
+          relay[Symbol.dispose]();
+          await fx.server.stop(true);
+        },
+      };
+    }
+    // ACK frames for packet 1024, the first of the relay's own, and for the two after it.
+    const acknowledged = [0x02, 0x44, 0x00];
+    const acknowledgedNext = [0x02, 0x44, 0x01];
+    const acknowledgedThird = [0x02, 0x44, 0x02];
+    // RESET_STREAM of stream 0 with H3_REQUEST_REJECTED. A GOAWAY frame that names request stream 4.
+    const rejected = [0x04, 0x00, 0x41, 0x0b];
+    const goaway = [0x07, 0x01, 0x04];
+
+    test("without its header block it times out as a request that was not processed, and not at the first sweep", async () => {
+      await using fx = await serveRelayed(4);
+      // The start of a HEADERS frame of 16 bytes, and nothing after it.
+      fx.relay.sendStream0("server", Buffer.from(frames.post.slice(0, 5)), false);
+      await until(() => fx.sent(...acknowledged));
+
+      // Four seconds from a moment that the clock was not read at are over at the second sweep at the earliest.
+      await sweep();
+      // One more byte of the header block, which is no progress. Its ACK comes after a reset that the sweep caused.
+      fx.relay.sendStream0("server", Buffer.from(frames.post.slice(5, 6)), false);
+      await until(() => fx.sent(...acknowledgedNext));
+      expect(fx.sent(...rejected)).toBe(false);
+      await sweep();
+      await until(() => fx.sent(...rejected));
+      expect(await Promise.race([fx.called, "not called"])).toBe("not called");
+
+      // The relay never sends the final size of the stream, so lsquic keeps the stream and pings for it. The connection
+      // has no request: when idleTimeout is over again the server sends GOAWAY, and one idleTimeout later it closes.
+      await sweep();
+      await sweep();
+      await until(() => fx.sent(...goaway));
+      fx.relay.sendStream0("server", Buffer.from(frames.post.slice(6, 7)), false);
+      await until(() => fx.sent(...acknowledgedThird));
+      expect(fx.closed()).toBe(false);
+      await sweep();
+      await sweep();
+      await until(fx.closed);
+    });
+
+    test("a header block that comes late leaves the handler its whole timeout", async () => {
+      await using fx = await serveRelayed(8);
+      fx.relay.sendStream0("server", Buffer.from(frames.post.slice(0, 5)), false);
+      await until(() => fx.sent(...acknowledged));
+
+      // Eight seconds are over at the third sweep. The rest of the header block comes after the second one.
+      await sweep();
+      await sweep();
+      fx.relay.sendStream0("server", Buffer.from(frames.post.slice(5)), false);
+      await fx.called;
+      await sweep();
+      await sweep();
+      expect(fx.aborted()).toBe(false);
+      expect(await sweepUntil(fx.aborted, 3)).toBe(true);
+    });
+
+    // Needs a loopback that delivers inside send(), so that one poll reports both datagrams: macOS and Windows
+    // can deliver one of them later. The order that this tests is in code that every platform shares.
+    test.skipIf(!isLinux)("what the loop has read when a sweep runs is progress", async () => {
+      await using fx = await serveRelayed(4);
+      // The loop reports this socket's datagram and the next one of stream 0 in the same turn, and the sweep runs from there.
+      let swept = Promise.withResolvers<void>();
+      const poke = await Bun.udpSocket({
+        hostname: "127.0.0.1",
+        socket: {
+          data() {
+            sweepSocketTimers(2);
+            swept.resolve();
+          },
+        },
+      });
+      try {
+        fx.relay.sendStream0("server", Buffer.from(frames.post), false);
+        await fx.called;
+
+        // Four seconds are over at the second sweep, and a part of the body is there ahead of each pair of them.
+        for (let i = 0; i < 4; i++) {
+          swept = Promise.withResolvers();
+          fx.relay.sendStream0("server", Buffer.from(frames.wholeData), false);
+          poke.send("sweep", poke.port, "127.0.0.1");
+          await swept.promise;
+          await turn();
+          await turn();
+          expect(fx.aborted()).toBe(false);
+        }
+        expect(await sweepUntil(fx.aborted, 3)).toBe(true);
+      } finally {
+        poke.close();
+      }
+    });
+  });
+
+  // The tests above run each sweep themselves. The loop runs them while a QUIC connection holds its sweep timer, as it did before requests had a timeout.
+  test("a QUIC connection keeps the loop's timeout sweep running, and only while it is open", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { getEventLoopStats } from "bun:internal-for-testing";
+        const started = Promise.withResolvers();
+        const server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls: ${JSON.stringify(tls)},
+          http3: true,
+          http1: false,
+          fetch() {
+            started.resolve();
+            return new Promise(() => {});
+          },
+        });
+        const before = getEventLoopStats().sweepTimerCount;
+        // fetch() has its connection on another thread's loop, so the server's side is all that this loop gets.
+        fetch("https://127.0.0.1:" + server.port, { protocol: "http3", tls: { rejectUnauthorized: false } }).catch(() => {});
+        await started.promise;
+        const { sweepTimerCount, sweepDeadline } = getEventLoopStats();
+        await server.stop(true);
+        await new Promise(setImmediate);
+        const left = getEventLoopStats().sweepTimerCount - before;
+        console.log(JSON.stringify({ holders: sweepTimerCount - before, armed: sweepDeadline !== -1, left }));
+        process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({
+      stdout: JSON.stringify({ holders: 1, armed: true, left: 0 }) + "\n",
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // The idle timeout of the connection is the transport's, which does not count sweeps: this takes a second.
+  test("the server pings a client that sends nothing while a request is open", async () => {
+    const fx = serve(2, (req, server) => server.timeout(req, 0));
+    await using server = fx.server;
+    await using client = await dial(fx.port);
+    const kept = await send(client, "/hang/a");
+    await fx.started("a");
+
+    // At half of idleTimeout. Without it the connection, and the request with it, ends at idleTimeout.
+    await until(() => client.stats.pingRecv > 0n || fx.aborted.has("a"));
+    expect(fx.aborted.has("a")).toBe(false);
+    fx.release("a");
+    expect(await kept.text()).toBe("200 released a");
+  });
+
+  test("a response that the handler ends or fails has no timeout left, also while the end of its stream waits to go out", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { sweepSocketTimers } from "bun:internal-for-testing";
+        import { connect, QuicEndpoint } from "node:quic";
+        import { tamperingRelay } from ${JSON.stringify(join(import.meta.dir, "../../node/quic/tampering-relay.ts"))};
+        const turns = async count => {
+          for (let i = 0; i < count; i++) await new Promise(setImmediate);
+        };
+        let filling = false;
+        const streams = {};
+        // Development mode warns about a request that times out, which is how this test sees one.
+        const server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          development: true,
+          tls: ${JSON.stringify(tls)},
+          http3: true,
+          http1: false,
+          fetch(req, server) {
+            if (req.url.endsWith("/fill")) {
+              filling = true;
+              server.timeout(req, 0);
+              return new Response(Buffer.alloc(4 * 1024 * 1024, "abcdefghijklmnop"));
+            }
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode("chunk"));
+                  streams[new URL(req.url).pathname] = controller;
+                },
+              }),
+            );
+          },
+        });
+        const relay = await tamperingRelay(server.port);
+        const client = await connect("127.0.0.1:" + relay.port, {
+          endpoint: new QuicEndpoint(),
+          servername: "localhost",
+          verifyPeer: "manual",
+          transportParams: { maxIdleTimeout: 30 },
+          onerror() {},
+          keylog: true,
+          onkeylog: relay.keylog,
+        });
+        client.closed.catch(() => {});
+        await client.opened;
+        const get = async path => {
+          const stream = await client.createBidirectionalStream({
+            headers: { ":method": "GET", ":path": path, ":scheme": "https", ":authority": "localhost" },
+            onheaders() {},
+          });
+          stream.closed.catch(() => {});
+        };
+
+        // The client acknowledges nothing from here on. One response fills the congestion window, and the server cannot send.
+        relay.isolateClient();
+        await get("/fill");
+        while (!filling) await turns(1);
+        await turns(4);
+        await get("/fail");
+        await get("/end");
+        while (!streams["/fail"] || !streams["/end"]) await turns(1);
+        await turns(4);
+        // So the reset of the response that fails now, and the FIN of the one that ends, stay in the server with their streams.
+        streams["/fail"].error();
+        streams["/end"].close();
+        await turns(4);
+        console.log("pending requests:", server.pendingRequests);
+        for (let i = 0; i < 5; i++) {
+          sweepSocketTimers(1);
+          await turns(2);
+        }
+        await server.stop(true);
+        process.exit(0);
+        `,
+      ],
+      env: { ...bunEnv, NODE_NO_WARNINGS: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // The request that fills the window is the one that is left, and it has no timeout.
+    expect({ stdout, stderr }).toEqual({ stdout: "pending requests: 1\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["HTTP/3", "HTTP/1.1"],
+    ["HTTP/1.1", "HTTP/3"],
+  ])("development mode warns about the idle timeout once, whether %s or %s times out first", async (...order) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { sweepSocketTimers } from "bun:internal-for-testing";
+        import { connect } from "node:tls";
+        let started = Promise.withResolvers();
+        let aborted = false;
+        const server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          development: true,
+          tls: ${JSON.stringify(tls)},
+          http3: true,
+          fetch(req) {
+            req.signal.addEventListener("abort", () => (aborted = true));
+            started.resolve();
+            return new Promise(() => {});
+          },
+        });
+        const sweep = async () => {
+          await new Promise(setImmediate);
+          sweepSocketTimers(1);
+          await new Promise(setImmediate);
+        };
+        for (const protocol of ${JSON.stringify(order)}) {
+          let client;
+          if (protocol === "HTTP/3") {
+            // A POST, which fetch() does not send again when its stream is reset.
+            fetch("https://127.0.0.1:" + server.port, {
+              protocol: "http3",
+              tls: { rejectUnauthorized: false },
+              method: "POST",
+              body: "body",
+            }).catch(() => {});
+          } else {
+            client = connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] });
+            client.on("error", () => {});
+            client.write("POST / HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 0\\r\\n\\r\\n");
+          }
+          await started.promise;
+          // The default 10 seconds are over at the fourth sweep.
+          for (let i = 0; i < 5 && !aborted; i++) await sweep();
+          console.log(protocol, aborted ? "timed out" : "did not time out");
+          client?.destroy();
+          started = Promise.withResolvers();
+          aborted = false;
+        }
+        await server.stop(true);
+        process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("warn: Bun.serve() timed out a request after 10 seconds. Pass `idleTimeout` to configure.\n");
+    expect(stdout).toBe(order.map(protocol => protocol + " timed out\n").join(""));
+    expect(exitCode).toBe(0);
   });
 });

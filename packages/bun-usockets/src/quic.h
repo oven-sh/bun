@@ -181,6 +181,11 @@ void us_quic_socket_context_on_close(us_quic_socket_context_t *ctx,
  * with this hook closes its connections if its last UDP socket goes first. */
 void us_quic_socket_context_on_released(us_quic_socket_context_t *ctx,
     void (*on_released)(us_quic_socket_context_t *));
+/* The loop ran a socket timeout sweep (us_internal_timer_sweep): what the owner keeps due at
+ * loop->data.sweep_tick has timed out. It runs outside the engine, from the context's next pass, and
+ * must not free the context. */
+void us_quic_socket_context_on_sweep(us_quic_socket_context_t *ctx,
+    void (*on_sweep)(us_quic_socket_context_t *));
 
 /* Stream-level callbacks */
 void us_quic_socket_context_on_stream_open(us_quic_socket_context_t *ctx,

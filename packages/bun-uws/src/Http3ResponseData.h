@@ -4,6 +4,7 @@
 #include "AsyncSocketData.h"
 #include "Utilities.h"
 #include "quic.h"
+#include "bun-usockets/src/internal/internal.h"
 
 #include <wtf/Vector.h>
 #include <cstdint>
@@ -62,6 +63,11 @@ struct Http3ResponseData {
     /* lsquic refused the block in hdrBuf/hdrs because the 100 Continue block is
      * still unsent. drain() sends it, and body bytes wait behind it. */
     bool headersDeferred = false;
+    /* Between pause() and resume(). */
+    bool paused = false;
+    /* The loop's sweep_tick at which the request has made no progress for idleTimeout seconds.
+     * Http3Response::setTimeout() has the rules. */
+    uint32_t timeoutTick = LIBUS_NO_TIMEOUT;
 
     uint64_t offset = 0;
     /* See HttpResponseData::requestBodyBudget. */
@@ -70,6 +76,12 @@ struct Http3ResponseData {
     uint64_t receivedBodyBytes = 0;
     uint8_t state = 0;
     bool statusWithoutBody = false;
+    /* Http3ContextData::idleTimeout, until Http3Response::setTimeout() overrides it for this request. */
+    uint8_t idleTimeout = 0;
+    /* Linked in Http3ContextData::timeoutHead: the stream is open, and its response is not complete or reset. */
+    bool inTimeoutList = false;
+    Http3Response *timeoutPrev = nullptr;
+    Http3Response *timeoutNext = nullptr;
 
     void appendHeader(const char *name, unsigned nlen, const char *value, unsigned vlen) {
         size_t off = hdrBuf.size();

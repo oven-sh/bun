@@ -839,12 +839,13 @@ impl<'a> AnyResponse<'a> {
         any_dispatch!(self, |r| r.reset_timeout())
     }
 
-    /// Disarms an HTTP/1 connection's idle timer until the next write, for a response that waits on the server's own work (a bundle build).
+    /// Disarms the idle timer of an HTTP/1 connection or an HTTP/3 request until the next write, for a response that waits on the server's own work (a bundle build).
     pub fn suspend_timeout(self) {
         match self {
             AnyResponse::SSL(r) => r.suspend_timeout(),
             AnyResponse::TCP(r) => r.suspend_timeout(),
-            AnyResponse::H3(_) | AnyResponse::H2(_) => {}
+            AnyResponse::H3(r) => r.suspend_timeout(),
+            AnyResponse::H2(_) => {}
         }
     }
 

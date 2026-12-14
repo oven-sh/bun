@@ -54,19 +54,23 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     return array;
 }
 
-void NodeVMModule::reconcileEvaluationState(JSC::VM& vm)
+NodeVMModule::Status NodeVMModule::reconcileEvaluationState(JSC::VM& vm)
 {
     if (m_status != Status::Evaluating)
-        return;
+        return m_status;
 
     auto* sourceTextThis = dynamicDowncast<NodeVMSourceTextModule>(this);
     if (!sourceTextThis)
-        return;
+        return m_status;
 
     // JSModuleRecord is a CyclicModuleRecord; no downcast machinery needed.
     JSC::JSModuleRecord* cyclic = sourceTextThis->moduleRecordIfExists();
     if (!cyclic || cyclic->status() != JSC::CyclicModuleRecord::Status::Evaluated)
-        return;
+        return m_status;
+
+    subscriptionFence();
+    if (belongsToAnotherThread(this)) [[unlikely]]
+        return cyclic->evaluationError() ? Status::Errored : Status::Evaluated;
 
     if (JSValue error = cyclic->evaluationError(); error && !error.isEmpty()) {
         status(Status::Errored);
@@ -74,6 +78,7 @@ void NodeVMModule::reconcileEvaluationState(JSC::VM& vm)
     } else {
         status(Status::Evaluated);
     }
+    return m_status;
 }
 
 JSValue NodeVMModule::evaluate(JSGlobalObject* globalObject, uint32_t timeout, bool breakOnSigint)
@@ -463,8 +468,7 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatusCode, (JSC::JSGlobalObject * glo
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (auto* thisObject = dynamicDowncast<NodeVMModule>(callFrame->thisValue())) {
-        thisObject->reconcileEvaluationState(vm);
-        return JSValue::encode(JSC::jsNumber(static_cast<uint32_t>(thisObject->status())));
+        return JSValue::encode(JSC::jsNumber(static_cast<uint32_t>(thisObject->reconcileEvaluationState(vm))));
     }
 
     throwTypeError(globalObject, scope, "This function must be called on a SourceTextModule or SyntheticModule"_s);
@@ -482,10 +486,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatus, (JSC::JSGlobalObject * globalO
         return {};
     }
 
-    thisObject->reconcileEvaluationState(vm);
-
     using enum NodeVMModule::Status;
-    switch (thisObject->status()) {
+    switch (thisObject->reconcileEvaluationState(vm)) {
     case Unlinked:
         return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("unlinked"_s)));
     case Linking:

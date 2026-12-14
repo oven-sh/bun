@@ -610,6 +610,36 @@ const cases: Record<string, () => unknown> = {
     assert.equal(settings(), before);
   },
 
+  async "the status of a vm.Module is read on another thread"() {
+    async function linked(source: string) {
+      const module = new vm.SourceTextModule(source);
+      await module.link(() => module);
+      return module;
+    }
+    for (const [source, status] of Object.entries({ "await 0": "evaluated", "await 0; throw 7": "errored" })) {
+      const module = await linked(source);
+      await module.evaluate().catch(() => {});
+      assert.deepEqual([new Thread(() => module.status).join(), module.status], [status, status]);
+    }
+
+    const watched: { module?: vm.Module } = { module: await linked("") };
+    const reader = new Thread(() => {
+      for (let module; (module = Atomics.load(watched, "module"));) assert.notEqual(module.status, "evaluated");
+    });
+    try {
+      for (let step = 0; step < 5 * STEPS; step++) {
+        const module = await linked("await 0; throw 7");
+        Atomics.store(watched, "module", module);
+        module.evaluate().catch(() => {});
+        while (module.status === "evaluating") await 0;
+        assert.equal(module.error, 7);
+      }
+    } finally {
+      Atomics.store(watched, "module", undefined);
+      reader.join();
+    }
+  },
+
   "the console of a node:vm context"() {
     const context = vm.createContext({});
     race(() => vm.runInContext("console.log(1), console.count()", context));

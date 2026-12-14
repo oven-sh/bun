@@ -135,7 +135,8 @@ describe.concurrent("bun build --compile --disallow-code-generation-from-strings
 
   test("Bun.build refuses another value", async () => {
     using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
-    expect(
+    // Where a build settles late the matcher is a promise. The folder is read behind it.
+    await expect(
       async () =>
         await Bun.build({
           entrypoints: [join(String(dir), "app.ts")],

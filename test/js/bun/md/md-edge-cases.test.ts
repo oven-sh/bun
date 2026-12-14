@@ -1469,6 +1469,63 @@ describe("ansi renderer line wrapping", () => {
     expect(first).toEndWith("some bold\x1b[39m\x1b[49m");
     expect(second).toContain("\x1b[1m");
   });
+
+  // A grapheme cluster is several codepoints that a terminal draws in one place: an emoji with a variation selector,
+  // a keycap, a flag, an emoji with a skin tone, a ZWJ sequence. Each of these is 2 columns wide.
+  describe("grapheme clusters", () => {
+    const heart = "\u2764\uFE0F";
+    const keycap = "1\uFE0F\u20E3";
+    const flag = "\u{1F1F8}\u{1F1EA}";
+    const thumb = "\u{1F44D}\u{1F3FD}";
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+    const clusters = { heart, keycap, flag, thumb, family };
+    const lines = (source: string, columns: number) =>
+      Markdown.ansi(source, { colors: false, columns }).trimEnd().split("\n");
+
+    test.each(Object.entries(clusters))("a word of %s wraps between two clusters", (_, cluster) => {
+      const wrapped = [cluster.repeat(3), cluster.repeat(3), cluster.repeat(2)];
+      expect(lines(`${cluster.repeat(8)}\n`, 6)).toEqual(wrapped);
+      expect(lines(`\`${cluster.repeat(8)}\`\n`, 6)).toEqual(wrapped);
+      // A cluster that is wider than the line stays in one piece.
+      expect(lines(`${cluster.repeat(2)}\n`, 1)).toEqual([cluster, cluster]);
+      expect(lines(`\`${cluster.repeat(2)}\`\n`, 1)).toEqual([cluster, cluster]);
+    });
+
+    test.each(Object.entries(clusters))("a word of %s takes the columns that Bun.stringWidth gives it", (_, cluster) => {
+      // Three clusters are 6 columns.
+      const word = cluster.repeat(3);
+      expect(lines(`aaa ${word} bbb\n`, 9)).toEqual(["aaa", word, "bbb"]);
+      expect(lines(`aaa ${word} bbb\n`, 13)).toEqual([`aaa ${word}`, "bbb"]);
+      expect(lines(`aaa ${word} bbb\n`, 14)).toEqual([`aaa ${word} bbb`]);
+      // The line under a heading is as wide as the heading.
+      expect(lines(`# ${word}\n`, 0)).toEqual([word, "======"]);
+    });
+
+    test("a table column is as wide as the clusters in its cells", () => {
+      const rows = Object.values(clusters).map(cluster => `| ${cluster} | ${cluster.repeat(2)}a |`);
+      const table = lines(["| a | b |", "|---|---|", ...rows, ""].join("\n"), 80);
+      expect(table).toEqual([
+        "+-----+-------+",
+        "| a   | b     |",
+        "+-----+-------+",
+        ...Object.values(clusters).map(cluster => `| ${cluster}  | ${cluster.repeat(2)}a |`),
+        "+-----+-------+",
+      ]);
+      expect(table.map(line => Bun.stringWidth(line))).toEqual(table.map(() => 15));
+      // A cell that is wider than its column wraps between two clusters.
+      const narrow = lines(["| a | b |", "|---|---|", `| ${flag.repeat(6)} | ${heart.repeat(6)} |`, ""].join("\n"), 19);
+      expect(narrow.slice(3, -1)).toEqual([
+        `| ${flag.repeat(3)} | ${heart.repeat(3)} |`,
+        `| ${flag.repeat(3)} | ${heart.repeat(3)} |`,
+      ]);
+    });
+
+    test("a wide character that does not fit at the end of a line starts the next line", () => {
+      expect(lines("xxxx 安安安安\n", 6)).toEqual(["xxxx", "安安安", "安"]);
+      expect(lines(`xxxx ${heart.repeat(4)}\n`, 6)).toEqual(["xxxx", heart.repeat(3), heart]);
+      expect(lines("aa `cd`安安安安\n", 6)).toEqual(["aa", "cd安安", "安安"]);
+    });
+  });
 });
 
 // ============================================================================

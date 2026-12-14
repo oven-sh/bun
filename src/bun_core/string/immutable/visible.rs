@@ -3,8 +3,10 @@
 //! The implementation (ANSI-escape handling, grapheme clustering, East Asian
 //! Width and the SIMD ASCII fast paths) lives in C++:
 //! `src/jsc/bindings/stringWidth.cpp`. This module is the thin FFI surface
-//! for the remaining Rust callers — console.table column sizing
-//! (`ConsoleObject.rs`) and the markdown ANSI renderer (`md/ansi_renderer.rs`).
+//! for the Rust callers. The unit is the grapheme cluster, as in
+//! `Bun.stringWidth`: a flag, a keycap or an emoji with a variation selector is
+//! measured and cut as one. The `_per_code_point` functions measure every
+//! codepoint alone.
 
 pub mod visible {
     pub mod width {
@@ -25,6 +27,19 @@ pub mod visible {
                     ptr: *const u8,
                     len: usize,
                     max_width: usize,
+                ) -> usize;
+                fn Bun__visibleWidthExcludeANSI_utf8PerCodePoint(
+                    ptr: *const u8,
+                    len: usize,
+                ) -> usize;
+                fn Bun__visibleWidthExcludeANSI_utf8IndexAtWidthPerCodePoint(
+                    ptr: *const u8,
+                    len: usize,
+                    max_width: usize,
+                ) -> usize;
+                fn Bun__visibleWidthExcludeANSI_utf8FirstClusterEnd(
+                    ptr: *const u8,
+                    len: usize,
                 ) -> usize;
             }
 
@@ -64,7 +79,7 @@ pub mod visible {
             /// Byte index of the longest prefix of `input` whose visible
             /// width is <= `max_width`. ANSI escapes count as zero-width
             /// and are always included in the prefix. Never splits a
-            /// multi-byte UTF-8 codepoint.
+            /// grapheme cluster.
             pub fn utf8_index_at_width(input: &[u8], max_width: usize) -> usize {
                 // SAFETY: `input` is a live slice for the duration of the call.
                 unsafe {
@@ -73,6 +88,39 @@ pub mod visible {
                         input.len(),
                         max_width,
                     )
+                }
+            }
+
+            /// [`utf8`] with every codepoint measured alone, as Node.js sizes
+            /// a `console.table` cell.
+            pub fn utf8_per_code_point(input: &[u8]) -> usize {
+                // SAFETY: `input` is a live slice for the duration of the call.
+                unsafe {
+                    Bun__visibleWidthExcludeANSI_utf8PerCodePoint(input.as_ptr(), input.len())
+                }
+            }
+
+            /// [`utf8_index_at_width`] in the unit of [`utf8_per_code_point`].
+            /// Never splits a multi-byte UTF-8 codepoint.
+            pub fn utf8_index_at_width_per_code_point(input: &[u8], max_width: usize) -> usize {
+                // SAFETY: `input` is a live slice for the duration of the call.
+                unsafe {
+                    Bun__visibleWidthExcludeANSI_utf8IndexAtWidthPerCodePoint(
+                        input.as_ptr(),
+                        input.len(),
+                        max_width,
+                    )
+                }
+            }
+
+            /// Byte length of the first grapheme cluster of `input`, with the
+            /// ANSI escapes around it: what a caller writes when
+            /// [`utf8_index_at_width`] is 0 and it has to make progress. 0
+            /// only for empty input.
+            pub fn utf8_first_cluster_end(input: &[u8]) -> usize {
+                // SAFETY: `input` is a live slice for the duration of the call.
+                unsafe {
+                    Bun__visibleWidthExcludeANSI_utf8FirstClusterEnd(input.as_ptr(), input.len())
                 }
             }
         }

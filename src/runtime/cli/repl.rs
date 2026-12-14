@@ -836,12 +836,15 @@ struct Layout {
 
 impl Layout {
     /// Lays out `text` and returns the cell its first glyph went to, or `next` for empty text.
+    /// Measures each codepoint alone: `text` is a piece of the line, and the cursor can cut a grapheme cluster.
     fn advance(&mut self, mut text: &[u8]) -> ScreenPos {
+        use strings::visible::width::exclude_ansi_colors::{
+            utf8_index_at_width_per_code_point, utf8_per_code_point,
+        };
         let mut first: Option<ScreenPos> = None;
         while !text.is_empty() {
             let room = self.width.saturating_sub(self.pos.col);
-            let mut fits =
-                strings::visible::width::exclude_ansi_colors::utf8_index_at_width(text, room);
+            let mut fits = utf8_index_at_width_per_code_point(text, room);
             if fits == 0 {
                 // Like the terminal, a glyph that does not fit (a wide one) starts the next row.
                 if self.pos.col > 0 {
@@ -852,7 +855,7 @@ impl Layout {
                 fits = text.len();
             }
             let (chunk, rest) = text.split_at(fits);
-            let columns = strings::visible::width::exclude_ansi_colors::utf8(chunk);
+            let columns = utf8_per_code_point(chunk);
             if columns > 0 {
                 first.get_or_insert(self.pos);
             }

@@ -760,7 +760,8 @@ impl<'a> TablePrinter<'a> {
         Ok(CellRef {
             offset,
             len: text.len(),
-            width: strings::visible::width::exclude_ansi_colors::utf8(text) as u32,
+            // Node.js pads a cell by the sum of the widths of its codepoints.
+            width: strings::visible::width::exclude_ansi_colors::utf8_per_code_point(text) as u32,
         })
     }
 

@@ -18,9 +18,10 @@
 // highway_first_non_ascii*) so throughput does not depend on the compiler's
 // autovectorizer.
 //
-// Rust callers (console.table column sizing, the markdown ANSI renderer)
-// and sliceAnsi.cpp/wrapAnsi.cpp consume the `Bun__*` C exports at the bottom
-// of this file.
+// Rust callers (console.table column sizing, the markdown ANSI renderer, the
+// CLI's tables and source excerpts) and sliceAnsi.cpp/wrapAnsi.cpp consume the
+// `Bun__*` C exports at the bottom of this file. wrapAnsi.cpp also steps
+// through clusters with firstCluster().
 
 #include "root.h"
 #include "stringWidth.h"
@@ -33,6 +34,7 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <utility>
 #include <wtf/text/WTFString.h>
 #include <unicode/utf16.h>
 
@@ -401,6 +403,57 @@ bool graphemeBreak(char32_t cp1, char32_t cp2, uint8_t& state)
     return result;
 }
 
+// Break classes that can put two codepoints in one cluster. Two adjacent
+// codepoints without one are two clusters, so a walk over text that has none
+// can step by codepoint.
+static constexpr uint32_t kJoiningClasses = (1u << static_cast<uint8_t>(GraphemeBreakClass::Prepend))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::RegionalIndicator))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::SpacingMark))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::L))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::V))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::T))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::Zwj))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::Zwnj))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::EmojiModifier))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::IndicConjunctBreakExtend))
+    | (1u << static_cast<uint8_t>(GraphemeBreakClass::IndicConjunctBreakLinker));
+
+static constexpr bool canJoinCluster(uint8_t packed)
+{
+    return (kJoiningClasses >> (packed & kFusedClassMask)) & 1;
+}
+
+static_assert([]() constexpr {
+    for (size_t i1 = 0; i1 < kGraphemeBreakClassCount; i1++) {
+        for (size_t i2 = 0; i2 < kGraphemeBreakClassCount; i2++) {
+            if (((kJoiningClasses >> i1) | (kJoiningClasses >> i2)) & 1)
+                continue;
+            for (size_t state = 0; state < kGraphemeBreakStateCount; state++) {
+                const size_t key = graphemeBreakKey(static_cast<GraphemeBreakClass>(i1), static_cast<GraphemeBreakClass>(i2), static_cast<GraphemeBreakState>(state));
+                if (!(kGraphemeBreakDecisions[key] & 1))
+                    return false;
+            }
+        }
+    }
+    return true;
+}());
+// The ASCII loops of the UTF-8 walkers do not look for a joining class.
+static_assert([]() constexpr {
+    for (char32_t cp = 0; cp < 0x80; cp++) {
+        if (canJoinCluster(fusedClassify(cp)))
+            return false;
+    }
+    return true;
+}());
+
+CodepointCluster classifyCodepoint(char32_t cp, bool ambiguousAsWide)
+{
+    ASSERT(cp <= 0x10FFFF);
+    const uint8_t packed = fusedClassify(cp);
+    // The cluster walk skips a lone surrogate, so its neighbours can join across it.
+    return { widthFromFused(packed, ambiguousAsWide), canJoinCluster(packed) || U_IS_SURROGATE(cp) };
+}
+
 // ============================================================================
 // Grapheme cluster width accumulator
 // ============================================================================
@@ -422,8 +475,19 @@ struct GraphemeState {
     bool vs15 = false;
     bool vs16 = false;
 
-    static bool isRegionalIndicator(char32_t cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
-    static bool isSkinToneModifier(char32_t cp) { return cp >= 0x1F3FB && cp <= 0x1F3FF; }
+    static constexpr bool isRegionalIndicator(char32_t cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
+    static constexpr bool isSkinToneModifier(char32_t cp) { return cp >= 0x1F3FB && cp <= 0x1F3FF; }
+    static constexpr bool isKeycap(char32_t cp) { return cp == 0x20E3; }
+    static constexpr bool isZWJ(char32_t cp) { return cp == 0x200D; }
+    static constexpr bool isVS15(char32_t cp) { return cp == 0xFE0E; }
+    static constexpr bool isVS16(char32_t cp) { return cp == 0xFE0F; }
+
+    // The codepoints that set a flag width() reads. A cluster without one is
+    // as wide as the sum of its codepoints.
+    static constexpr bool changesWidth(char32_t cp)
+    {
+        return isKeycap(cp) || isRegionalIndicator(cp) || isSkinToneModifier(cp) || isZWJ(cp) || isVS15(cp) || isVS16(cp);
+    }
 
     void reset(char32_t cp, uint8_t packed, bool ambiguousAsWide)
     {
@@ -445,10 +509,10 @@ struct GraphemeState {
         baseWidth = w;
         nonEmojiWidth = w;
         emojiBase = packed & kFusedEmojiBit;
-        keycap = (cp == 0x20E3);
+        keycap = isKeycap(cp);
         regionalIndicator = isRegionalIndicator(cp);
         skinTone = isSkinToneModifier(cp);
-        zwj = (cp == 0x200D);
+        zwj = isZWJ(cp);
         vs15 = false;
         vs16 = false;
     }
@@ -457,12 +521,12 @@ struct GraphemeState {
     {
         if (count < UINT8_MAX)
             count++;
-        keycap = keycap || (cp == 0x20E3);
+        keycap = keycap || isKeycap(cp);
         regionalIndicator = regionalIndicator || isRegionalIndicator(cp);
         skinTone = skinTone || isSkinToneModifier(cp);
-        zwj = zwj || (cp == 0x200D);
-        vs15 = vs15 || (cp == 0xFE0E);
-        vs16 = vs16 || (cp == 0xFE0F);
+        zwj = zwj || isZWJ(cp);
+        vs15 = vs15 || isVS15(cp);
+        vs16 = vs16 || isVS16(cp);
 
         // Zero-width codepoints contribute nothing here.
         const uint32_t newWidth = static_cast<uint32_t>(nonEmojiWidth) + widthFromFused(packed, ambiguousAsWide);
@@ -500,6 +564,20 @@ struct GraphemeState {
         return nonEmojiWidth;
     }
 };
+
+// A codepoint that changes a cluster's width has a joining class. So a walk
+// can test the class first, and a codepoint without one is as wide by itself
+// as visibleCodepointWidth() says.
+static_assert([]() constexpr {
+    constexpr std::array<std::pair<char32_t, char32_t>, 5> ranges { { { 0x200D, 0x200D }, { 0x20E3, 0x20E3 }, { 0xFE0E, 0xFE0F }, { 0x1F1E6, 0x1F1FF }, { 0x1F3FB, 0x1F3FF } } };
+    for (const auto& [first, last] : ranges) {
+        for (char32_t cp = first; cp <= last; cp++) {
+            if (!GraphemeState::changesWidth(cp) || !canJoinCluster(fusedClassify(cp)))
+                return false;
+        }
+    }
+    return true;
+}());
 
 // ============================================================================
 // Latin-1 width
@@ -630,11 +708,32 @@ static char32_t decodeWTF8RuneMultibyte(const std::array<uint8_t, 4>& p, uint8_t
     return cp;
 }
 
+struct WTF8Decoded {
+    char32_t codePoint;
+    uint8_t length;
+};
+
+// Decodes the codepoint at the start of `bytes`, whose first byte is not
+// ASCII. `length` is at most bytes.size().
+static WTF8Decoded decodeWTF8Multibyte(std::span<const uint8_t> bytes)
+{
+    const uint8_t byte = bytes[0];
+    const uint8_t skip = wtf8SequenceLength(byte);
+
+    std::array<uint8_t, 4> cpBytes { byte, 0, 0, 0 };
+    const size_t available = std::min<size_t>(skip, bytes.size());
+    for (size_t k = 1; k < available; k++)
+        cpBytes[k] = bytes[k];
+
+    return { (skip > 1) ? decodeWTF8RuneMultibyte(cpBytes, skip) : 0xFFFD, static_cast<uint8_t>(available) };
+}
+
 // UTF-8 width of a run with no escape sequences in it: ASCII runs are counted
-// in bulk, non-ASCII codepoints are decoded and summed individually (no
-// grapheme clustering — keeps the historical behavior of the console.table /
-// markdown renderer callers).
-static size_t visibleUTF8Width(std::span<const uint8_t> input)
+// in bulk, non-ASCII codepoints are decoded and summed individually. With
+// `kClusters` the walk stops and sets `needsClusters` at a codepoint that can
+// make the width of its grapheme cluster differ from that sum.
+template<bool kClusters>
+static size_t visibleUTF8Width(std::span<const uint8_t> input, bool& needsClusters)
 {
     std::span<const uint8_t> bytes = input;
     size_t len = 0;
@@ -647,19 +746,17 @@ static size_t visibleUTF8Width(std::span<const uint8_t> input)
             break;
         len += visibleLatin1Width(bytes.first(i));
 
-        const auto thisChunk = bytes.subspan(i);
-        const uint8_t byte = thisChunk[0];
-        const uint8_t skip = wtf8SequenceLength(byte);
+        const WTF8Decoded decoded = decodeWTF8Multibyte(bytes.subspan(i));
+        const uint8_t packed = fusedClassify(decoded.codePoint);
+        if constexpr (kClusters) {
+            if (canJoinCluster(packed) && GraphemeState::changesWidth(decoded.codePoint)) {
+                needsClusters = true;
+                return len;
+            }
+        }
+        len += widthFromFused(packed, false);
 
-        std::array<uint8_t, 4> cpBytes { byte, 0, 0, 0 };
-        const size_t available = std::min<size_t>(skip, thisChunk.size());
-        for (size_t k = 1; k < available; k++)
-            cpBytes[k] = thisChunk[k];
-
-        const char32_t cp = (skip > 1) ? decodeWTF8RuneMultibyte(cpBytes, skip) : 0xFFFD;
-        len += visibleCodepointWidth(cp, false);
-
-        bytes = bytes.subspan(std::min<size_t>(i + skip, bytes.size()));
+        bytes = bytes.subspan(i + decoded.length);
     }
 
     len += visibleLatin1Width(bytes);
@@ -680,7 +777,8 @@ static const uint8_t* findEscapeIntroducerUTF8(const uint8_t* p, const uint8_t* 
     }
 }
 
-size_t visibleUTF8WidthExcludeANSI(std::span<const uint8_t> input)
+template<bool kClusters>
+static size_t sumUTF8Width(std::span<const uint8_t> input, bool& needsClusters)
 {
     const uint8_t* p = input.data();
     const uint8_t* const end = p + input.size();
@@ -688,7 +786,11 @@ size_t visibleUTF8WidthExcludeANSI(std::span<const uint8_t> input)
 
     while (p != end) {
         const uint8_t* const esc = findEscapeIntroducerUTF8(p, end);
-        width += visibleUTF8Width({ p, static_cast<size_t>((esc ? esc : end) - p) });
+        width += visibleUTF8Width<kClusters>({ p, static_cast<size_t>((esc ? esc : end) - p) }, needsClusters);
+        if constexpr (kClusters) {
+            if (needsClusters)
+                break;
+        }
         if (!esc)
             break;
         // *esc is an introducer, so consumeANSI() always makes progress.
@@ -697,10 +799,31 @@ size_t visibleUTF8WidthExcludeANSI(std::span<const uint8_t> input)
     return width;
 }
 
+// The grapheme cluster walks, for text that the codepoint walks cannot measure
+// or cut. They step with UTF16WidthAccumulator, defined below.
+static size_t visibleUTF8ClusterWidth(std::span<const uint8_t> input);
+static size_t utf8ClusterIndexAtWidth(std::span<const uint8_t> input, size_t maxWidth);
+
+size_t visibleUTF8WidthExcludeANSI(std::span<const uint8_t> input)
+{
+    bool needsClusters = false;
+    const size_t width = sumUTF8Width<true>(input, needsClusters);
+    return needsClusters ? visibleUTF8ClusterWidth(input) : width;
+}
+
+size_t visibleUTF8WidthPerCodePointExcludeANSI(std::span<const uint8_t> input)
+{
+    bool needsClusters = false;
+    return sumUTF8Width<false>(input, needsClusters);
+}
+
 // Walk `len` bytes of `input` starting at `start`, accumulating visible width
 // into `w`. Returns the absolute byte index at which adding the next codepoint
-// would exceed `maxWidth`, or nullopt if the whole run fits.
-static std::optional<size_t> utf8WalkRun(std::span<const uint8_t> input, size_t start, size_t len, size_t maxWidth, size_t& w)
+// would exceed `maxWidth`, or nullopt if the whole run fits. With `kClusters`
+// the walk stops and sets `needsClusters` at a codepoint that can join a
+// neighbour: the index has to be the start of a grapheme cluster.
+template<bool kClusters>
+static std::optional<size_t> utf8WalkRun(std::span<const uint8_t> input, size_t start, size_t len, size_t maxWidth, size_t& w, bool& needsClusters)
 {
     std::span<const uint8_t> bytes = input.subspan(start, len);
 
@@ -717,22 +840,20 @@ static std::optional<size_t> utf8WalkRun(std::span<const uint8_t> input, size_t 
             w += cw;
         }
 
-        const auto thisChunk = bytes.subspan(i);
-        const uint8_t byte = thisChunk[0];
-        const uint8_t skip = wtf8SequenceLength(byte);
-
-        std::array<uint8_t, 4> cpBytes { byte, 0, 0, 0 };
-        const size_t available = std::min<size_t>(skip, thisChunk.size());
-        for (size_t k = 1; k < available; k++)
-            cpBytes[k] = thisChunk[k];
-
-        const char32_t cp = (skip > 1) ? decodeWTF8RuneMultibyte(cpBytes, skip) : 0xFFFD;
-        const size_t cw = visibleCodepointWidth(cp, false);
+        const WTF8Decoded decoded = decodeWTF8Multibyte(bytes.subspan(i));
+        const uint8_t packed = fusedClassify(decoded.codePoint);
+        if constexpr (kClusters) {
+            if (canJoinCluster(packed)) {
+                needsClusters = true;
+                return input.size();
+            }
+        }
+        const size_t cw = widthFromFused(packed, false);
         if (w + cw > maxWidth)
             return static_cast<size_t>(bytes.data() - input.data()) + i;
         w += cw;
 
-        bytes = bytes.subspan(std::min<size_t>(i + skip, bytes.size()));
+        bytes = bytes.subspan(i + decoded.length);
     }
 
     for (size_t k = 0; k < bytes.size(); k++) {
@@ -744,7 +865,8 @@ static std::optional<size_t> utf8WalkRun(std::span<const uint8_t> input, size_t 
     return std::nullopt;
 }
 
-size_t utf8IndexAtWidthExcludeANSI(std::span<const uint8_t> input, size_t maxWidth)
+template<bool kClusters>
+static size_t utf8IndexAtWidth(std::span<const uint8_t> input, size_t maxWidth, bool& needsClusters)
 {
     const uint8_t* const begin = input.data();
     const uint8_t* const end = begin + input.size();
@@ -756,7 +878,7 @@ size_t utf8IndexAtWidthExcludeANSI(std::span<const uint8_t> input, size_t maxWid
         // Walk the visible run before the introducer.
         const size_t runStart = static_cast<size_t>(p - begin);
         const size_t runLen = static_cast<size_t>((esc ? esc : end) - p);
-        if (const auto stop = utf8WalkRun(input, runStart, runLen, maxWidth, w))
+        if (const auto stop = utf8WalkRun<kClusters>(input, runStart, runLen, maxWidth, w, needsClusters))
             return *stop;
         if (!esc)
             break;
@@ -766,6 +888,19 @@ size_t utf8IndexAtWidthExcludeANSI(std::span<const uint8_t> input, size_t maxWid
         p = ANSI::consumeANSI<true>(esc, end);
     }
     return input.size();
+}
+
+size_t utf8IndexAtWidthExcludeANSI(std::span<const uint8_t> input, size_t maxWidth)
+{
+    bool needsClusters = false;
+    const size_t index = utf8IndexAtWidth<true>(input, maxWidth, needsClusters);
+    return needsClusters ? utf8ClusterIndexAtWidth(input, maxWidth) : index;
+}
+
+size_t utf8IndexAtWidthPerCodePointExcludeANSI(std::span<const uint8_t> input, size_t maxWidth)
+{
+    bool needsClusters = false;
+    return utf8IndexAtWidth<false>(input, maxWidth, needsClusters);
 }
 
 // ============================================================================
@@ -969,6 +1104,132 @@ size_t visibleUTF16Width(std::span<const char16_t> input, bool excludeAnsiColors
     return accumulator.finish();
 }
 
+// ============================================================================
+// Grapheme cluster step
+// ============================================================================
+
+// Feeds UTF16WidthAccumulator one codepoint at a time, so a walk that places
+// or cuts grapheme clusters gets the clusters and the widths that measure
+// gives a whole string: addRun() still decides when a bulk kernel counts the
+// codepoint and when the break table does.
+struct ClusterStepper {
+    UTF16WidthAccumulator accumulator;
+
+    explicit ClusterStepper(bool ambiguousAsWide)
+        : accumulator(ambiguousAsWide)
+    {
+    }
+
+    // `units` is one codepoint that decodeUTF16Codepoint() does not skip.
+    // True when it starts a cluster, false when it joins the open one.
+    bool add(std::span<const char16_t> units)
+    {
+        accumulator.addRun(units);
+        return accumulator.graphemeState.count == 1;
+    }
+
+    bool add(char32_t cp)
+    {
+        // A lone surrogate has no width and no part in a cluster: addRun() skips it.
+        if (U_IS_SURROGATE(cp))
+            return false;
+        std::array<char16_t, 2> units;
+        size_t length = 0;
+        U16_APPEND_UNSAFE(units, length, cp);
+        return add({ units.data(), length });
+    }
+
+    // Width of the clusters before the open one.
+    size_t closedWidth() const { return accumulator.len; }
+    size_t width() const { return accumulator.finish(); }
+};
+
+Cluster firstCluster(std::span<const char16_t> text, bool ambiguousAsWide)
+{
+    ClusterStepper stepper { ambiguousAsWide };
+    const char16_t* const begin = text.data();
+    const char16_t* const end = begin + text.size();
+    const char16_t* clusterEnd = begin;
+    bool isOpen = false;
+
+    for (const char16_t* p = begin; p != end;) {
+        if (ANSI::isEscapeCharacter(*p)) {
+            p = ANSI::consumeANSI(p, end); // always makes progress
+            continue;
+        }
+        const UTF16Decoded decoded = decodeUTF16Codepoint({ p, static_cast<size_t>(end - p) });
+        if (!decoded.skip && stepper.add({ p, decoded.lengthInUnits })) {
+            if (isOpen)
+                return { static_cast<size_t>(clusterEnd - begin), stepper.closedWidth() };
+            isOpen = true;
+        }
+        p += decoded.lengthInUnits;
+        clusterEnd = p;
+    }
+    return { static_cast<size_t>(clusterEnd - begin), stepper.width() };
+}
+
+// Walks UTF-8 `input` one grapheme cluster at a time. Escape sequences are
+// zero-width and do not end a cluster. `onCluster(offset, closedWidth)` runs
+// at the first codepoint of each cluster, with the width of the clusters
+// before it, and returns false to stop there. Returns the width walked.
+template<typename OnCluster>
+static size_t walkUTF8Clusters(std::span<const uint8_t> input, const OnCluster& onCluster)
+{
+    ClusterStepper stepper { /* ambiguousAsWide */ false };
+    const uint8_t* const begin = input.data();
+    const uint8_t* const end = begin + input.size();
+    const uint8_t* p = begin;
+
+    while (p != end) {
+        const uint8_t* const esc = findEscapeIntroducerUTF8(p, end);
+        const uint8_t* const runEnd = esc ? esc : end;
+        while (p != runEnd) {
+            const WTF8Decoded decoded = *p <= 0x7F ? WTF8Decoded { *p, 1 } : decodeWTF8Multibyte({ p, static_cast<size_t>(runEnd - p) });
+            if (stepper.add(decoded.codePoint) && !onCluster(static_cast<size_t>(p - begin), stepper.closedWidth()))
+                return stepper.closedWidth();
+            p += decoded.length;
+        }
+        if (!esc)
+            break;
+        // *esc is an introducer, so consumeANSI() always makes progress.
+        p = ANSI::consumeANSI<true>(esc, end);
+    }
+    return stepper.width();
+}
+
+static size_t visibleUTF8ClusterWidth(std::span<const uint8_t> input)
+{
+    return walkUTF8Clusters(input, [](size_t, size_t) { return true; });
+}
+
+static size_t utf8ClusterIndexAtWidth(std::span<const uint8_t> input, size_t maxWidth)
+{
+    size_t clusterStart = 0;
+    const size_t width = walkUTF8Clusters(input, [&](size_t offset, size_t closedWidth) {
+        if (closedWidth > maxWidth)
+            return false;
+        clusterStart = offset;
+        return true;
+    });
+    return width > maxWidth ? clusterStart : input.size();
+}
+
+size_t utf8FirstClusterEndExcludeANSI(std::span<const uint8_t> input)
+{
+    size_t clusterEnd = input.size();
+    bool isOpen = false;
+    walkUTF8Clusters(input, [&](size_t offset, size_t) {
+        if (!isOpen) {
+            isOpen = true;
+            return true;
+        }
+        clusterEnd = offset;
+        return false;
+    });
+    return clusterEnd;
+}
+
 } // namespace StringWidth
 
 // ============================================================================
@@ -996,6 +1257,21 @@ extern "C" size_t Bun__visibleWidthExcludeANSI_utf8(const uint8_t* ptr, size_t l
 extern "C" size_t Bun__visibleWidthExcludeANSI_utf8IndexAtWidth(const uint8_t* ptr, size_t len, size_t max_width)
 {
     return StringWidth::utf8IndexAtWidthExcludeANSI({ ptr, len }, max_width);
+}
+
+extern "C" size_t Bun__visibleWidthExcludeANSI_utf8PerCodePoint(const uint8_t* ptr, size_t len)
+{
+    return StringWidth::visibleUTF8WidthPerCodePointExcludeANSI({ ptr, len });
+}
+
+extern "C" size_t Bun__visibleWidthExcludeANSI_utf8IndexAtWidthPerCodePoint(const uint8_t* ptr, size_t len, size_t max_width)
+{
+    return StringWidth::utf8IndexAtWidthPerCodePointExcludeANSI({ ptr, len }, max_width);
+}
+
+extern "C" size_t Bun__visibleWidthExcludeANSI_utf8FirstClusterEnd(const uint8_t* ptr, size_t len)
+{
+    return StringWidth::utf8FirstClusterEndExcludeANSI({ ptr, len });
 }
 
 extern "C" uint8_t Bun__codepointWidth(uint32_t cp, bool ambiguous_as_wide)

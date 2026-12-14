@@ -786,7 +786,9 @@ impl UpdateInteractiveCommand {
 
     /// `text` as a cell of at most `max_width` terminal columns prints it.
     fn truncate_with_ellipsis(text: &[u8], max_width: usize, only_end: bool) -> String {
-        use strings::visible::width::exclude_ansi_colors::utf8_index_at_width;
+        use strings::visible::width::exclude_ansi_colors::{
+            utf8_first_cluster_end, utf8_index_at_width,
+        };
 
         let text = printed(text);
         if printed_width(&text) <= max_width {
@@ -810,8 +812,8 @@ impl UpdateInteractiveCommand {
         let excess = printed_width(rest).saturating_sub(end_width);
         let mut cut = utf8_index_at_width(rest.as_bytes(), excess);
         if printed_width(&rest[..cut]) < excess {
-            // A 2-column character straddles the cut.
-            cut = utf8_index_at_width(rest.as_bytes(), excess + 1);
+            // A grapheme cluster of 2 or more columns straddles the cut.
+            cut += utf8_first_cluster_end(rest[cut..].as_bytes());
         }
 
         [start, "…", &rest[cut..]].concat()

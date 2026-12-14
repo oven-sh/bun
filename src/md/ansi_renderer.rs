@@ -815,15 +815,16 @@ impl<'a> AnsiRenderer<'a> {
                 let mut rest = word;
                 while !rest.is_empty() {
                     let r = max.saturating_sub(self.col);
-                    if r == 0 {
-                        self.wrap_break();
-                        continue;
-                    }
-                    let mut cut = visible_index_at(rest, r);
+                    let mut cut = if r == 0 { 0 } else { visible_index_at(rest, r) };
                     if cut == 0 {
-                        cut = rest.len().min(usize::from(
-                            strings::wtf8_byte_sequence_length_with_invalid(rest[0]),
-                        ));
+                        // Not even one grapheme cluster fits in the rest of
+                        // the line. A fresh line has the most room there is.
+                        let one = first_cluster_end(rest);
+                        if self.col > indent {
+                            self.break_before(visible_width(&rest[0..one]));
+                            continue;
+                        }
+                        cut = one;
                     }
                     self.write_raw(&rest[0..cut]);
                     self.col += visible_width(&rest[0..cut]);
@@ -1007,21 +1008,14 @@ impl<'a> AnsiRenderer<'a> {
                 self.last_was_newline = false;
                 return;
             }
-            // cut == 0 happens when the first codepoint is wider than
-            // `room` (e.g. one column left, next char is width-2 CJK).
+            // cut == 0 happens when the first grapheme cluster is wider
+            // than `room` (e.g. one column left, next char is width-2 CJK).
             // Wrap to a fresh line; the next iteration has full room.
             if cut == 0 {
                 if self.col <= self.current_indent() {
-                    // Even a fresh line can't hold one codepoint —
-                    // emit one codepoint to make progress.
-                    let adv = visible_index_at(rest, 2);
-                    let one = if adv == 0 {
-                        rest.len().min(usize::from(
-                            strings::wtf8_byte_sequence_length_with_invalid(rest[0]),
-                        ))
-                    } else {
-                        adv
-                    };
+                    // Even a fresh line can't hold one cluster —
+                    // emit one cluster to make progress.
+                    let one = first_cluster_end(rest);
                     self.emit_inline(&rest[0..one]);
                     self.col += visible_width(&rest[0..one]);
                     self.last_was_newline = false;
@@ -1715,9 +1709,7 @@ impl<'a> AnsiRenderer<'a> {
                     }
                 }
                 if cut == 0 {
-                    cut = rest.len().min(usize::from(
-                        strings::wtf8_byte_sequence_length_with_invalid(rest[0]),
-                    ));
+                    cut = first_cluster_end(rest);
                 }
                 state_at[i].push(state);
                 segments[i].push(&rest[0..cut]);
@@ -2351,15 +2343,23 @@ fn code_span_open(light: bool) -> &'static [u8] {
 }
 
 /// Visible printable width of a UTF-8 byte slice, excluding ANSI escape
-/// sequences. Correctly handles multi-width graphemes (CJK, emoji).
+/// sequences: the sum of the widths of its grapheme clusters, as
+/// `Bun.stringWidth` measures them (CJK, emoji sequences).
 fn visible_width(s: &[u8]) -> usize {
     strings::visible::width::exclude_ansi_colors::utf8(s)
 }
 
 /// Byte index of the longest prefix of `s` whose visible width is <=
-/// `max_cols`. ANSI escapes are zero-width and always included.
+/// `max_cols`. ANSI escapes are zero-width and always included. The prefix
+/// ends between two grapheme clusters.
 fn visible_index_at(s: &[u8], max_cols: usize) -> usize {
     strings::visible::width::exclude_ansi_colors::utf8_index_at_width(s, max_cols)
+}
+
+/// Byte length of the first grapheme cluster of `s`, with the ANSI escapes
+/// around it: what to write when `visible_index_at` is 0 on a fresh line.
+fn first_cluster_end(s: &[u8]) -> usize {
+    strings::visible::width::exclude_ansi_colors::utf8_first_cluster_end(s)
 }
 
 fn sanitize_source_text<'b>(bytes: &'b [u8], scratch: &'b mut Vec<u8>) -> &'b [u8] {

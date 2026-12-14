@@ -2294,15 +2294,6 @@ export function computeTargetLinkFlags(cfg: Config): string[] {
   return out;
 }
 
-/** `jsc` and `testaot` are each another ThinLTO of all of JavaScriptCore. Code generation alone is 40% of that. */
-export function computeTestProgramLtoFlags(cfg: Config): string[] {
-  // A local `jsc` is what people benchmark.
-  if (!cfg.ci || !cfg.lto || !linksWithLld(cfg)) return [];
-  // Importing may hide a miscompiled weak reference (verify-binary.ts), and nothing scans these programs for one.
-  if (cfg.windows && cfg.arm64) return [];
-  return cfg.windows ? ["/opt:lldlto=0", "/opt:lldltocgo=2"] : ["-Wl,--lto-O0", "-Wl,--lto-CGO2"];
-}
-
 export function computeHardeningFlags(cfg: Config): string[] {
   if (!cfg.hardened) return [];
   return hardeningFlags.filter(flag => (cfg.release && !cfg.asan) || !flag.startsWith("-D_FORTIFY_SOURCE"));

@@ -197,6 +197,8 @@ Most npm packages assume one thread. Hold a `Lock` while you use one that keeps 
 
 In a compiled executable, `Atomics.load(module, "exports")` and the like throw a `TypeError`. They work on the properties of `module.exports`.
 
+They throw a `TypeError` for a `Proxy`, and for the `globalThis` of a `node:vm` context unless the context was created with `vm.constants.DONT_CONTEXTIFY`. Use the object that you passed to `vm.createContext()` instead.
+
 ### Lock
 
 ```ts

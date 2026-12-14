@@ -1915,7 +1915,19 @@ describe.concurrent("what is counted", () => {
   });
 
   test("a file that runs though TypeScript reports a syntax error", () => {
-    const programs = { "statements/lib.jsx": `/** @jsxRuntime classic */\n/** @jsx Object */\n«1»<p>></p>;` };
+    const programs = {
+      "statements/1084.ts": `/// <reference />\n«1»Map;`,
+      "statements/1381.jsx": `/** @jsxRuntime classic */\n/** @jsx Object */\n«1»<p>}</p>;`,
+      "statements/1382.jsx": `/** @jsxRuntime classic */\n/** @jsx Object */\n«1»<p>></p>;`,
+      "statements/1385.ts": `let a: 1 | () => 1 = «1»1;`,
+      "statements/1386.ts": `let a: 1 | new () => 1 = «1»1;`,
+      "statements/1387.ts": `let a: 1 & () => 1 = «1»1;`,
+      "statements/1388.ts": `let a: 1 & new () => 1 = «1»1;`,
+      "statements/1453.ts": `/// <reference types="a" resolution-mode="esm" />\n«1»Map;`,
+      "statements/1477.ts": `«1»Array<1>.of(() => «0»1);`,
+      "statements/2880.ts": `let a: import("a", { assert: { "resolution-mode": "import" } }).A = «1»1;`,
+      "statements/18030.ts": `«1»class A { static #a = «1»A; static b = «1»A?.#a?.b?.c.#a(() => «0»1); }`,
+    };
     return check(programs, { "a.test.ts": imports(programs) });
   });
 

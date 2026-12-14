@@ -883,11 +883,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         new_stmt
     }
 
+    #[cold]
+    #[inline(never)]
+    fn visit_counted_stmt(&mut self, stmts: &mut [Stmt], kind: StmtsKind) {
+        if let [_, body] = stmts {
+            *body = self.visit_single_stmt(*body, kind);
+        }
+    }
+
     pub(crate) fn visit_single_stmt(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {
         if let Some(counted) = stmt.as_counted() {
-            if let [_, body] = counted.stmts.slice_mut() {
-                *body = self.visit_single_stmt(*body, kind);
-            }
+            self.visit_counted_stmt(counted.stmts.slice_mut(), kind);
             return stmt;
         }
 

@@ -86,6 +86,7 @@ As in Istanbul, the report doesn't show these gaps:
 
 - `a && b` is covered once `b` is evaluated, even if `a` is never falsy. The same goes for `||`, `??`, their assignments and defaults.
 - `a?.b(c())` has no branches. It is covered even if `a` is always `null` and `c()` never runs.
+- A loop has no branches. `do … while (a())` and `for (;; a())` are covered even if `a()` never runs.
 
 ### Differences from Istanbul
 

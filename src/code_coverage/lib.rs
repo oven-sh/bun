@@ -32,6 +32,16 @@ fn language(loader: Loader) -> ScriptKind {
     }
 }
 
+/// Only TypeScript refuses these, and the tree is complete.
+const HARMLESS_ERRORS: [u32; 11] = [
+    1084, 1453, // `/// <reference />`
+    1381, 1382, // `<a>}></a>`
+    1385, 1386, 1387, 1388,  // `A | () => B`
+    1477,  // `a<B>.c`
+    2880,  // `import("a", { assert: {} }).A`
+    18030, // `a?.#b`
+];
+
 /// `None` if it has a syntax error.
 fn with_tree<R>(
     loader: Loader,
@@ -39,8 +49,7 @@ fn with_tree<R>(
     then: impl FnOnce(&mut FileBuilder, &dyn Intern) -> R,
 ) -> Option<R> {
     bun_sema_parser::with_file_as_written(language(loader), text, |hir, atoms| {
-        // `>` and `}` in JSX text are text.
-        let is_valid = hir.syntax_errors().all(|it| matches!(it.code, 1381 | 1382));
+        let is_valid = (hir.syntax_errors()).all(|it| HARMLESS_ERRORS.contains(&it.code));
         (!hir.has_errors && is_valid).then(|| then(hir, atoms))
     })
 }

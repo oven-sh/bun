@@ -81,6 +81,7 @@
 #include "GeneratedResponse.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedURLPattern.h"
+#include "BunModuleSource.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
 #include "BunSecureContextCache.h"
@@ -394,6 +395,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
             JSC::Options::useImportDefer() = true;
+        JSC::Options::useSourcePhaseImports() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
@@ -1412,6 +1414,8 @@ const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
         &trustedScriptStructure, // trustedScriptStructure
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1452,6 +1456,8 @@ const JSC::GlobalObjectMethodTable& EvalGlobalObject::globalObjectMethodTable()
         &trustedScriptStructure, // trustedScriptStructure
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1493,6 +1499,7 @@ const JSC::GlobalObjectMethodTable& StandaloneGlobalObject::globalObjectMethodTa
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
         &Bun::compiledModuleHost,
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -4110,7 +4117,9 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
-    if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
+    // A compiled module is imported without the loader, and that import has no phase. A build with --aot refuses
+    // `import.defer()` and `import.source()`, so only code that the program loads uncompiled has them.
+    if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader) && phase == JSC::ModulePhase::Evaluation) [[unlikely]] {
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);

@@ -62,6 +62,7 @@
 #include "JavaScriptCore/ProgramCodeBlock.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "NodeVMScriptFetcher.h"
+#include "BunModuleSource.h"
 #include "ZigSourceProvider.h"
 #include "wtf/FileHandle.h"
 
@@ -994,6 +995,8 @@ const JSC::GlobalObjectMethodTable& NodeVMGlobalObject::globalObjectMethodTable(
         &trustedScriptStructure,
         nullptr, // requireBuiltinModule
         nullptr, // nativeBinding
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }

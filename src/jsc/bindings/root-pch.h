@@ -18,3 +18,6 @@
 // depfiles, so precompiling them costs nothing extra incrementally.
 #include "BunClientData.h"
 #include "ZigGlobalObject.h"
+
+// Most of what each file that bindgen generates would parse, by way of JSDOMConvert.h.
+#include <JavaScriptCore/IteratorOperations.h>

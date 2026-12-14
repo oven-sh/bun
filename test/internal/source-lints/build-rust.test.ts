@@ -28,7 +28,7 @@ import {
   type PartialConfig,
   type Toolchain,
 } from "../../../scripts/build/config.ts";
-import { computeDepFlags, computeFlags } from "../../../scripts/build/flags.ts";
+import { computeDepFlags, computeFlags, computeTestProgramLtoFlags } from "../../../scripts/build/flags.ts";
 import { allRustTargets, cargoBuildInvocation, cargoBuildStdArg, rustTriple } from "../../../scripts/build/rust.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
@@ -258,6 +258,39 @@ describe("ASAN stack-use-after-return instrumentation", () => {
       expect(rustflags(cfg)).not.toContain("-Zsanitizer=address");
       expect(rustflags(cfg)).not.toContain(rustFlag);
     }
+  });
+});
+
+describe("what shortens a CI build", () => {
+  const linux = (partial: PartialConfig = {}) =>
+    resolve({ os: "linux", arch: "x64", abi: "gnu", linuxSysroot: "/fake", ci: true, ...partial });
+
+  test("rustc's frontend is parallel in every build but a versioned release", () => {
+    expect(cargoBuildInvocation(linux()).rustflags).toContain("-Zthreads=8");
+    expect(cargoBuildInvocation(linux({ ci: false, canary: false })).rustflags).toContain("-Zthreads=8");
+    expect(cargoBuildInvocation(linux({ canary: false })).rustflags).not.toContain("-Zthreads=8");
+  });
+
+  test("bun_sema is split unless the build has its own number of codegen units", () => {
+    const split = "profile.release.package.bun_sema.codegen-units=4";
+    expect(cargoBuildInvocation(linux()).args).toContain(split);
+    expect(cargoBuildInvocation(linux({ canary: false })).args).toContain(split);
+    expect(cargoBuildInvocation(linux({ asan: true })).args).not.toContain(split);
+    expect(cargoBuildInvocation(linux({ rustCodegenUnits: 16 })).args).not.toContain(split);
+  });
+
+  test("only CI's jsc and testaot skip the link's optimisation", () => {
+    const windows = (arch: Arch) => resolve({ os: "windows", arch, winsysroot: "/fake", ci: true });
+    expect(computeTestProgramLtoFlags(linux())).toEqual(["-Wl,--lto-O0", "-Wl,--lto-CGO2"]);
+    expect(computeTestProgramLtoFlags({ ...windows("x64"), lto: true })).toEqual(["/opt:lldlto=0", "/opt:lldltocgo=2"]);
+    expect(computeTestProgramLtoFlags({ ...windows("aarch64"), lto: true })).toEqual([]);
+    const darwin = { ...resolve({ os: "darwin", arch: "aarch64" }), ci: true, lto: true };
+    const darwinCross = { ...darwin, crossTarget: "arm64-apple-macosx" };
+    expect(computeTestProgramLtoFlags(darwinCross)).toEqual(["-Wl,--lto-O0", "-Wl,--lto-CGO2"]);
+    expect(computeTestProgramLtoFlags({ ...darwin, crossTarget: undefined })).toEqual([]);
+    expect(computeTestProgramLtoFlags(linux({ asan: true }))).toEqual([]);
+    expect(computeTestProgramLtoFlags(linux({ ci: false }))).toEqual([]);
+    expect(computeFlags(linux()).ldflags.filter(flag => flag.includes("--lto-O"))).toEqual(["-Wl,--lto-O2"]);
   });
 });
 

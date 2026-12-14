@@ -7,7 +7,7 @@
  * whichever of them wrote them.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { isBuildkite, markBuildkiteStepReported, reportAnnotationToBuildkite } from "../buildkite.ts";
 import { formatAnnotationToHtml, parseAnnotations } from "./annotations.ts";
 import { bunExeName, shouldStrip, type BunOutput } from "./bun.ts";
@@ -202,7 +203,7 @@ export function computeBunTriplet(cfg: Config): string {
  * Generates features.json, packages into zips,
  * uploads. Contract with test steps: see block comment above.
  */
-export function packageAndUpload(cfg: Config, output: BunOutput): void {
+export async function packageAndUpload(cfg: Config, output: BunOutput): Promise<void> {
   if (!isBuildkite) return;
 
   const exe = output.exe;
@@ -228,7 +229,7 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
     });
   }
 
-  const zipPaths: string[] = [];
+  const zips: Promise<string>[] = [];
 
   // ─── Profile/variant zip ───
   // cmake's bunPath: string(REPLACE bun ${bunTriplet} bunPath ${bun})
@@ -290,21 +291,22 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
     files.push(basename(orderFilePath(cfg)));
   }
   if (cfg.trimmable) files.push(`${basename(exe)}.trim`);
-  zipPaths.push(makeZip(cfg, bunPath, files));
+  zips.push(makeZip(cfg, bunPath, files));
   // runner.node.ts takes any bun*.zip for a Bun, and bun-pr any zip with "profile" in its name.
   const testToolsZip = `test-tools-${bunPath.replace("-profile", "")}.zip`;
-  if (testTools.length) zipPaths.push(makeZip(cfg, bunPath, testTools, testToolsZip));
+  if (testTools.length) zips.push(makeZip(cfg, bunPath, testTools, testToolsZip));
 
   // ─── Stripped zip ───
   // Only for plain release (shouldStrip). Just the stripped `bun` binary.
   // cmake: bunStripPath = string(REPLACE bun ${bunTriplet} bunStripPath bun) = bunTriplet.
   if (shouldStrip(cfg) && output.strippedExe !== undefined) {
-    zipPaths.push(makeZip(cfg, bunTriplet, [basename(output.strippedExe)]));
+    zips.push(makeZip(cfg, bunTriplet, [basename(output.strippedExe)]));
     const bytes = statSync(output.strippedExe).size;
     run(["buildkite-agent", "meta-data", "set", `binary-size:${bunTriplet}`, String(bytes)], buildDir);
   }
 
   // ─── Upload ───
+  const zipPaths = await Promise.all(zips);
   console.log(`Uploading ${zipPaths.length} zips...`);
   upload(zipPaths, buildDir);
 }
@@ -322,13 +324,15 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
  * Files that don't exist are silently skipped (e.g., .pdb on a clean build).
  * Returns the zip path relative to buildDir (for the upload call).
  */
-function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`): string {
+export async function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`): Promise<string> {
   assert(cfg.cmake !== undefined, "cmake, which writes the zips, is not in PATH");
   const buildDir = cfg.buildDir;
-  const stageDir = resolve(buildDir, name);
+  // The zips are made at the same time, and two of them have the same `name`.
+  const stageRoot = resolve(buildDir, `${zip}.stage`);
+  const stageDir = resolve(stageRoot, name);
 
   // Clean previous run (idempotent).
-  rmSync(stageDir, { recursive: true, force: true });
+  rmSync(stageRoot, { recursive: true, force: true });
   rmSync(resolve(buildDir, zip), { force: true });
   mkdirSync(stageDir, { recursive: true });
 
@@ -349,10 +353,14 @@ function makeZip(cfg: Config, name: string, files: string[], zip = `${name}.zip`
   console.log(`Creating ${zip} (${copied} files)...`);
   // Relative path `name` puts `name/` prefix inside the zip — what test
   // steps expect: they extract → `chmod +x ${triplet}/bun`.
-  run([cfg.cmake, "-E", "tar", "cf", zip, "--format=zip", name], buildDir);
+  const args = ["-E", "tar", "cf", resolve(buildDir, zip), "--format=zip", name];
+  const { stderr } = await promisify(execFile)(cfg.cmake, args, { cwd: stageRoot }).catch(cause => {
+    throw new BuildError(`Failed to create ${zip}`, { cause });
+  });
+  process.stderr.write(stderr);
 
   // Clean up the staging dir.
-  rmSync(stageDir, { recursive: true, force: true });
+  rmSync(stageRoot, { recursive: true, force: true });
 
   return zip;
 }

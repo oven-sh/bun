@@ -28,6 +28,7 @@ import {
   bunIncludes,
   computeFlags,
   computeTargetLinkFlags,
+  computeTestProgramLtoFlags,
   exportListPath,
   extraFlagsFor,
   linkDepends,
@@ -460,7 +461,12 @@ function emitJscPrograms(
     const exe = link(n, cfg, program.name, [...objects, ...builtinTableObjects, ...depLink.eager], {
       lazyObjects: depLink.lazy,
       libs: [...(program.libs ?? []), ...rust.rlibsFor(rustCrates), ...webkit.libs],
-      flags: [...computeTargetLinkFlags(cfg), ...program.ldflags, ...systemLibs(cfg)],
+      flags: [
+        ...computeTargetLinkFlags(cfg),
+        ...computeTestProgramLtoFlags(cfg),
+        ...program.ldflags,
+        ...systemLibs(cfg),
+      ],
       nice: 19,
     });
     // The file is `<name>[.exe]` at the build root, so `--target=<name>` already

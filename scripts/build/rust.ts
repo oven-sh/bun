@@ -333,6 +333,12 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     // crash traces out of process, so nothing reads it.
     args.push("-Zbuild-std-features=panic-unwind,default");
   }
+  if (rustLtoInLink(cfg) && cfg.rustCodegenUnits === undefined) {
+    // The link optimises a codegen unit on one thread, and bun_sema as one unit outlasts all the rest of the LTO.
+    // Not bun_runtime, the next largest: split, it fails the trimmable link's check of its guards.
+    // Not in Cargo.toml, where it would also override CARGO_PROFILE_RELEASE_CODEGEN_UNITS below.
+    args.push("--config", "profile.release.package.bun_sema.codegen-units=4");
+  }
 
   // ─── rustflags ───
   // CARGO_ENCODED_RUSTFLAGS: U+001F-separated so multi-arg flags survive.
@@ -379,10 +385,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // 8 is also the upstream proposal for the eventual default
   // (rust-lang/compiler-team#681).
   //
-  // Local-only: CI/release builds want byte-identical output across runs, and
-  // the parallel frontend can reorder diagnostics (and is still nightly
-  // `-Z`-gated). The shipped binaries stay on the serial path.
-  if (!cfg.ci) {
+  // A versioned release stays serial: the rlibs were measured to be byte-identical, but rustc does not promise it.
+  if (!cfg.ci || cfg.canary) {
     rustflags.push("-Zthreads=8");
   }
   // rustc does not emit `.llvm_addrsig` by default on *any* target (verified

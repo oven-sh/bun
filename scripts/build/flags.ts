@@ -1724,7 +1724,7 @@ function ltoLevel(c: Config): 2 | 3 {
 /**
  * Identical-code folding. `safe` folds only functions whose address is never taken, which it reads from the
  * address-significance table the release objects carry (`-faddrsig`, `-Cllvm-args=-addrsig` for Rust): the crates are
- * one ThinLTO module each, so the copies of a function several of them instantiate are merged only here. Off outside
+ * separate ThinLTO modules, so the copies of a function several of them instantiate are merged only here. Off outside
  * release and under ASan and valgrind, where every function should stay what the source says.
  */
 function icfMode(c: Config): "safe" | "none" {
@@ -2292,6 +2292,15 @@ export function computeTargetLinkFlags(cfg: Config): string[] {
   }
   if (!cfg.windows) out.push(cfg.darwin ? "-Wl,-dead_strip" : "-Wl,--gc-sections");
   return out;
+}
+
+/** `jsc` and `testaot` are each another ThinLTO of all of JavaScriptCore. Code generation alone is 40% of that. */
+export function computeTestProgramLtoFlags(cfg: Config): string[] {
+  // A local `jsc` is what people benchmark.
+  if (!cfg.ci || !cfg.lto || !linksWithLld(cfg)) return [];
+  // Importing may hide a miscompiled weak reference (verify-binary.ts), and nothing scans these programs for one.
+  if (cfg.windows && cfg.arm64) return [];
+  return cfg.windows ? ["/opt:lldlto=0", "/opt:lldltocgo=2"] : ["-Wl,--lto-O0", "-Wl,--lto-CGO2"];
 }
 
 export function computeHardeningFlags(cfg: Config): string[] {

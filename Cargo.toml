@@ -165,7 +165,8 @@ edition = "2024"
 # all of them (`scripts/build/rust.ts` adds `-C linker-plugin-lto`), together
 # with the C/C++ where that is LTO too. rustc runs no LTO of its own: it links
 # nothing of bun, so `lto = "off"`, which also leaves each crate's bitcode
-# with the summary a ThinLTO link imports through.
+# with the summary a ThinLTO link imports through. (`rust.ts` splits one
+# crate, `bun_sema`.)
 #
 # `panic = "abort"` — the `std::panic` hook in `bun_crash_handler` aborts,
 # so `catch_unwind` is unreachable for Rust panics regardless, and no landing

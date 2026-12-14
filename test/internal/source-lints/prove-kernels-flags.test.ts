@@ -29,7 +29,7 @@ const harmless = new RegExp(
   f(no-)?whole-program-vtables fno-semantic-interposition fno-(asynchronous-)?unwind-tables fno-stack-protector
   fstack-clash-protection fno-c\\+\\+-static-destructors mno-omit-leaf-frame-pointer mbranches-within-32B-boundaries
   fwrapv A -check-cfg= -cfg=bun_codegen_embed -remap-path-prefix= Clink Cembed-bitcode= Cforce-unwind-tables=
-  Cllvm-args=-addrsig Ctarget-cpu=generic Zshare-generics=`.replace(/\s+/g, "|")})`,
+  Cllvm-args=-addrsig Ctarget-cpu=generic Zshare-generics= Zthreads=`.replace(/\s+/g, "|")})`,
 );
 
 test.each([

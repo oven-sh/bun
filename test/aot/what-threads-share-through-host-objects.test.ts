@@ -131,3 +131,60 @@ inBothModes("the library on a thread", flags => {
     expect(await analyze(withLog(wide[name]), ...flags)).toMatchObject({ missed: [], run: passed });
   });
 });
+
+const disposes = (method: string) => `(async function* () {})()[Symbol.asyncDispose].call({ ${method} })`;
+test.concurrent.each([
+  ["its argument throws", `Bun.resolve({ toString() { throw map; } }, ".")`],
+  ["its receiver throws", disposes(`return() { throw map; }`)],
+  ["its receiver rejects with", disposes(`async return() { throw map; }`)],
+  ["a thenable of its receiver rejects with", disposes(`return: () => ({ then: (_, reject) => reject(map) })`)],
+])("the promise of a built-in is rejected with what %s", async (_, call) => {
+  const result = await analyze(`const map = new Map();
+    const same = await ${call}.catch(error => error);
+    const thread = new Thread(() => void same.set(1, 1)); // shared
+    map.set(0, 0); // shared
+    thread.join();
+    console.log(map.size === 2);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});
+
+test.concurrent.each([
+  ["what is stored on a built-in", `{ math: Object.assign(Math, { failure: new Failure() }) }`],
+  ["what a built-in inherits", `{ intl: Object.setPrototypeOf(Intl, { [Symbol()]: new Failure() }) }`],
+  [
+    "what it inherits from a built-in",
+    `(new CustomEvent("", { detail: Math }).detail.failure = new Failure(), { a: { __proto__: Math } })`,
+  ],
+  ["what it inherits", `{ __proto__: { failure: new Failure() } }`],
+  [
+    "what the props of an element inherit",
+    `{ $$typeof: Symbol.for("react.element"), type: "a", props: new (class extends Error { a = 1; static { this.prototype.children = [new Failure()]; } })() }`,
+  ],
+  [
+    "the iterator of a WeakMap with a size",
+    `new (class extends WeakMap { get size() { return 1; } *[Symbol.iterator]() { note(); } })()`,
+  ],
+  [
+    "what toJSON() of a Date returns",
+    `{ date: new (class extends Date { toJSON() { return { a: { toJSON: note } }; } })() }`,
+  ],
+  ["the length of an arguments object", `(function () { arguments.length = { valueOf: note }; return arguments; })(1)`],
+])("a thread that prints an unhandled reason reads %s", async (_, reason) => {
+  const result = await analyze(`const list = [];
+    const note = () => (console.log("noted"), list.push(1), 1); // shared
+    class Failure extends Error { get message() { return "at " + note(); } }
+    const reason = ${reason};
+    const thread = new Thread(() => void Promise.reject(reason));
+    list.push(0); // shared
+    thread.join();`);
+  expect(result).toMatchObject({ missed: [], run: { stdout: expect.stringContaining("noted"), exitCode: 1 } });
+});
+
+test.concurrent("a thread that may print an instance does not read the statics of its class", async () => {
+  const result = await analyze(`class Job { static cache = new Map(); run() {} }
+    const thread = new Thread(() => { if (Date.now() < 0) throw new Error("failed", { cause: new Job() }); });
+    Job.cache.set(0, 0);
+    thread.join();
+    console.log(Job.cache.size === 1);`);
+  expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+});

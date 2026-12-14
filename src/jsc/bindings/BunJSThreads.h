@@ -52,6 +52,12 @@ ALWAYS_INLINE ThreadState* threadState(JSC::VM& vm)
     return nullptr;
 }
 
+// Outside compiled programs, Thread.restrict() gives an array DerivedArrayType.
+ALWAYS_INLINE bool isJSArrayEvenIfRestricted(JSC::JSValue value)
+{
+    return JSC::isJSArray(value) || (value.isCell() && value.asCell()->type() == JSC::DerivedArrayType && JSC::isRestrictedToThread(value.asCell()));
+}
+
 // Waits while another thread of the realm is exiting, which ends with this one's termination: check for an exception.
 class TurnToExit {
     WTF_MAKE_NONCOPYABLE(TurnToExit);

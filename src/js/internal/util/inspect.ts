@@ -1606,6 +1606,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
         "special",
       );
     }
+    if (USES_THREADS && (err as Error)?.name === "ConcurrentAccessError") throw err;
     throw new AssertionError("handleMaxCallStackSize assertion failed: " + String(err), true);
   }
   const circular = ctx.circular;
@@ -1973,7 +1974,11 @@ function formatError(err, constructor: string | null, tag: string, ctx: Context,
   }
 
   // Print errors aggregated into AggregateError
-  if ($isJSArray(err.errors) && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))) {
+  const errors = err.errors;
+  if (
+    (USES_THREADS ? !$isProxyObject(errors) && $isArray(errors) : $isJSArray(errors)) &&
+    (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))
+  ) {
     ArrayPrototypePush.$call(keys, "errors");
   }
 

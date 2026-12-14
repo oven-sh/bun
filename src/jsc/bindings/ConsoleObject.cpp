@@ -2,6 +2,7 @@
 
 #include "JavaScriptCore/ArgList.h"
 #include "headers.h"
+#include "BunJSThreads.h"
 #include "ConsoleObject.h"
 #include "NodeDiagnosticsChannel.h"
 #include "ZigGlobalObject.h"
@@ -59,7 +60,7 @@ void ConsoleObject::messageWithTypeAndLevel(MessageType type, MessageLevel level
         jsArgs[i] = JSC::JSValue::encode(val);
     }
 
-    if (type == MessageType::Table && count >= 2 && !args->argumentAt(1).isUndefined() && (!args->argumentAt(1).isCell() || args->argumentAt(1).asCell()->type() != JSC::JSType::ArrayType)) [[unlikely]] {
+    if (type == MessageType::Table && count >= 2 && !args->argumentAt(1).isUndefined() && !Bun::isJSArrayEvenIfRestricted(args->argumentAt(1))) [[unlikely]] {
         JSC::throwTypeError(globalObject, scope, "The \"properties\" argument must be an instance of Array."_s);
         return;
     }

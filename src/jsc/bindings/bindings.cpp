@@ -3267,7 +3267,7 @@ static JSObject* shallowCopyForDeepMatch(JSGlobalObject* globalObject, ThrowScop
 {
     auto& vm = JSC::getVM(globalObject);
     JSObject* copy = nullptr;
-    if (isJSArray(object)) {
+    if (Bun::isJSArrayEvenIfRestricted(object)) {
         copy = constructEmptyArray(globalObject, nullptr, 0);
         RETURN_IF_EXCEPTION(scope, nullptr);
     } else if (object->type() == FinalObjectType || JSC::AOT::PropertyWalk::isCompiledObject(object)) {
@@ -6965,7 +6965,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (!value.isCell() || !JSC::isJSArray(value.asCell()))
+    if (!Bun::isJSArrayEvenIfRestricted(value))
         return 1;
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(value.asCell());
 

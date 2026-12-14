@@ -871,7 +871,8 @@ export function createConsoleConstructor(console: Console) {
   const indexKey = "(index)";
   const iterKey = "(iteration index)";
 
-  const isArray = (v: unknown) => $isJSArray(v) || $isTypedArrayView(v);
+  const isArray = (v: unknown) =>
+    $isJSArray(v) || $isTypedArrayView(v) || (USES_THREADS && !$isProxyObject(v) && $isArray(v));
 
   function noop() {}
 

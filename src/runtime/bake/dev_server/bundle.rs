@@ -430,7 +430,7 @@ impl DevServer {
         // End the AST scope and move its state into the bundle so the small
         // `AstVec`s built during setup stay alive until the bundle completes.
         drop(ast_scope);
-        let ast_alloc_state = ast_memory_store.take_ast_state();
+        let ast_alloc_state = ast_memory_store.into_ast_state();
         self.current_bundle = Some(CurrentBundle {
             _bv2: bv2,
             _heap: heap,

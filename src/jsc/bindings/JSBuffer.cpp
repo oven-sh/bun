@@ -591,21 +591,9 @@ extern "C" JSC::EncodedJSValue JSBuffer__bufferFromLength(JSC::JSGlobalObject* l
 }
 
 // With an ArrayBuffer from the start, so the bytes never move.
-extern "C" EncodedJSValue JSBuffer__createUninitializedWithArrayBuffer(JSGlobalObject* globalObject, size_t length, void*& start)
+extern "C" EncodedJSValue JSBuffer__createWithArrayBuffer(JSGlobalObject* globalObject, ArrayBuffer& contents)
 {
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSUint8Array* buffer;
-    if (!length)
-        buffer = WebCore::createEmptyBuffer(globalObject);
-    else if (RefPtr contents = ArrayBuffer::tryCreateUninitialized(length, 1))
-        buffer = WebCore::createBuffer(globalObject, contents.releaseNonNull());
-    else {
-        throwOutOfMemoryError(globalObject, scope);
-        return {};
-    }
-    RETURN_IF_EXCEPTION(scope, {});
-    start = buffer->vector();
-    return JSValue::encode(buffer);
+    return JSValue::encode(WebCore::createBuffer(globalObject, Ref { contents }));
 }
 
 // https://github.com/nodejs/node/blob/v22.9.0/lib/buffer.js#L404

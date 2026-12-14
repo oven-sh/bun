@@ -1,13 +1,13 @@
 use core::mem::MaybeUninit;
 
-use bun_core::RacyBytes;
 use bun_core::ffi::FfiSlice;
 use bun_core::strings::{self, CodeUnits, EncodeIntoResult};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+use bun_core::{AllocError, ExternalShared, RacyBytes};
 
 use crate::array_buffer::Bun__allocUint8ArrayForCopy;
 use crate::bindgen::{self, BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
-use crate::{JSGlobalObject, JSStringView, JSType, JsResult};
+use crate::{JSCArrayBuffer, JSGlobalObject, JSStringView, JSType, JsResult};
 
 bun_opaque::opaque_handle! {
     /// An `ArrayBuffer` or a `SharedArrayBuffer`.
@@ -129,10 +129,13 @@ unsafe extern "C" {
         capacity: usize,
     ) -> usize;
     fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
-    fn JSBuffer__createUninitializedWithArrayBuffer<'a>(
-        heap: &JsHeap<'a>,
+    fn JSC__ArrayBuffer__tryCreateUninitialized(
         length: usize,
         start: &mut *mut u8,
+    ) -> Option<ExternalShared<JSCArrayBuffer>>;
+    safe fn JSBuffer__createWithArrayBuffer<'a>(
+        heap: &JsHeap<'a>,
+        contents: &JSCArrayBuffer,
     ) -> Maybe<'a, BufferSource>;
     fn JSC__JSArrayBufferView__bytes(view: View<'_>, length: &mut usize) -> *mut u8;
     fn JSC__JSArrayBuffer__adoptAsShared<'a>(
@@ -478,25 +481,30 @@ impl<'a> JsHeap<'a> {
         capacity: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
     ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
+        if capacity == 0 {
+            let ok = fill(BorrowedBuf::from(&mut [0; 0][..]).unfilled());
+            return ok.then(|| self.create_buffer(&[])).transpose();
+        }
         let mut start = core::ptr::null_mut();
-        // SAFETY: the buffer has `capacity` bytes, and is only returned if all are written.
-        let (buffer, bytes) = unsafe {
-            let buffer = self.empty_is_throw(|| {
-                JSBuffer__createUninitializedWithArrayBuffer(self, capacity, &mut start)
-            })?;
+        // SAFETY: it has `capacity` bytes, and JavaScript only gets it if all are written.
+        let (contents, bytes) = unsafe {
+            let contents = JSC__ArrayBuffer__tryCreateUninitialized(capacity, &mut start);
+            let contents = contents.ok_or(AllocError)?;
             let bytes = bun_core::ffi::slice_mut(start.cast::<MaybeUninit<u8>>(), capacity);
-            (buffer, bytes)
+            (contents, bytes)
         };
         let mut bytes = BorrowedBuf::from(bytes);
         let ok = fill(bytes.unfilled());
         let result = if ok && bytes.len() == capacity {
-            Ok(Some(buffer))
+            // Only now, so that the next call gets what a collection frees before the allocator returns it to the system.
+            match self.empty_is_throw(|| JSBuffer__createWithArrayBuffer(self, &contents)) {
+                Ok(buffer) => return Ok(Some(buffer)),
+                Err(error) => Err(error.into()),
+            }
         } else {
-            let truncated = ok.then(|| self.create_sensitive_buffer(bytes.filled()));
-            bun_core::secure_zero(bytes.filled_mut());
-            truncated.transpose()
+            (ok.then(|| self.create_sensitive_buffer(bytes.filled()))).transpose()
         };
-        buffer.keep_alive();
+        bun_core::secure_zero(bytes.filled_mut());
         result
     }
 

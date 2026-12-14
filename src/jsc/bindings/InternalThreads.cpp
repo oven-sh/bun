@@ -45,10 +45,10 @@ extern "C" NEVER_INLINE void Bun__JSThreads__excuseError(JSGlobalObject* globalO
         slot = errors;
     }
     CellLocker locker { errors };
-    errors->set(vm, error, jsBoolean(true));
+    errors->set(vm, error, jsNumber(Bindgen::becomeOwnerThatMayMove(vm)));
 }
 
-extern "C" NEVER_INLINE bool Bun__JSThreads__isExcusedError(EncodedJSValue errorOrException)
+extern "C" NEVER_INLINE bool Bun__JSThreads__isExcusedError(EncodedJSValue errorOrException, uint64_t failedThreadID)
 {
     JSValue value = JSValue::decode(errorOrException);
     if (!value)
@@ -58,7 +58,11 @@ extern "C" NEVER_INLINE bool Bun__JSThreads__isExcusedError(EncodedJSValue error
     if (!error || !error->owningVM().isThreadVM())
         return false;
     JSWeakMap* errors = threadState(error->owningVM())->excusedErrors;
-    return errors && errors->get(error).isTrue();
+    JSValue ending = errors ? errors->get(error) : jsUndefined();
+    if (!ending.isNumber())
+        return false;
+    uint64_t id = static_cast<uint64_t>(ending.asNumber());
+    return failedThreadID ? id == failedThreadID : Bindgen::isCurrentThread(error->vm(), { error->owningVM(), id });
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsExcuseError, (JSGlobalObject * globalObject, CallFrame* callFrame))

@@ -4,7 +4,7 @@
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
 /** While it closes what did not keep it alive. */
 const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
-/** No Thread reports it as uncaught or unhandled. It must be new. */
+/** This Thread does not report it as uncaught or unhandled. It must be new. */
 const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
@@ -194,19 +194,49 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
 
 const socketsCutOff = new SafeWeakMap<object, boolean>();
 
-/** Whether the reads of a socket are over because its thread is ending, and not because its peer has finished. */
-function cutsOff(socket: object, isUnrefed: boolean): boolean {
-  if (!isThreadEnding()) return false;
-  WeakMapPrototypeSet.$call(socketsCutOff, socket, isUnrefed);
-  return true;
+function warnOfCutOff(): void {
+  process.emitWarning("A connection was cut off because its thread has ended", { code: "ECONNRESET" });
+}
+
+/** The reads of the socket are over because its thread is ending, and not because its peer has finished. */
+function cutOff(socket: any, isUnrefed: boolean, onlyWarns: boolean): void {
+  if (wasCutOff(socket)) return;
+  WeakMapPrototypeSet.$call(socketsCutOff, socket, isUnrefed || onlyWarns);
+  if (!isUnrefed && onlyWarns && !socket.destroyed) warnOfCutOff();
+}
+
+function failCutOff(socket: any, error: Error, isBeingRead: boolean): void {
+  const isQuiet = excuseIfQuiet(socket, error);
+  // A stream around the socket passes the error on.
+  WeakMapPrototypeSet.$call(socketsCutOff, error, isQuiet);
+  if (socket._httpMessage) {
+    // node:http reports a 'close' itself. finished() passes this on in place of an error of its own.
+    socket._readableState.errored ??= error;
+    socket._writableState.errored ??= error;
+    return void socket.destroy();
+  }
+  if (isQuiet || !(isBeingRead || socket.listenerCount("data") + socket.listenerCount("readable") !== 0)) {
+    if (!isQuiet) warnOfCutOff();
+    socket.once("error", () => {});
+  }
+  socket.destroy(error);
+}
+
+/** A response emits no 'error' without a listener, so pipe() would just stop. */
+function reportCutOffResponse(request: any, response: any, error: Error): void {
+  if (response.destroyed || response.listenerCount("error") + response.listenerCount("aborted") !== 0) return;
+  if (request.listenerCount("error") === 0) return process.nextTick(() => request.emit("error", error));
+  // That listener is often the `reject` of a promise for the response.
+  warnOfCutOff();
+  request.emit("error", error);
 }
 
 function wasCutOff(socket: unknown): boolean {
   return WeakMapPrototypeGet.$call(socketsCutOff, socket as object) !== undefined;
 }
 
-/** For an error about the closing of `socket`. True if that was unref'd when its thread ended. */
-function excuseIfUnrefed(socket: unknown, error: object): boolean {
+/** For an error about the closing of `socket`. True if that was unref'd when its thread ended, or has warned. */
+function excuseIfQuiet(socket: unknown, error: object): boolean {
   if (WeakMapPrototypeGet.$call(socketsCutOff, socket as object) !== true) return false;
   excuseError(error);
   return true;
@@ -242,9 +272,12 @@ export default {
   checkOwner,
   exemptFromOwnerCheck,
   guardListen,
-  cutsOff,
+  isThreadEnding,
+  cutOff,
+  reportCutOffResponse,
+  failCutOff,
   wasCutOff,
-  excuseIfUnrefed,
+  excuseIfQuiet,
   excuseIfThreadIsEnding,
   checkNotSpawned,
   captureCallSites,

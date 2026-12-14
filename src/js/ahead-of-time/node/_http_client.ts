@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e5b217d724dd89d154c87d15da492e2060551a152f1994e3b5b52cb856085f7d.
+// Written against that file with the SHA-256 8a40c8fa80aea2d9942c58f4ab8bd7ffdb82cff5d365e6c38ad85b4523ffd63d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -717,7 +717,9 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
     if (!res.complete) {
       if (USES_THREADS) {
         const error = new ConnResetException("aborted");
-        require("internal/threads").excuseIfUnrefed(socket, error);
+        const threads = require("internal/threads");
+        if (!threads.excuseIfQuiet(socket, error) && threads.wasCutOff(socket) && threads.wasCutOff(socket.errored))
+          threads.reportCutOffResponse(req, res, error);
         res.destroy(error);
       } else res.destroy(new ConnResetException("aborted"));
     }
@@ -734,7 +736,7 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
       if (USES_THREADS) {
         const error = new ConnResetException("socket hang up");
         // A throw would skip the rest.
-        if (require("internal/threads").excuseIfUnrefed(socket, error)) req.once("error", () => {});
+        if (require("internal/threads").excuseIfQuiet(socket, error)) req.once("error", () => {});
         emitErrorEvent(req, error);
       } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
@@ -748,7 +750,8 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
   if (outputData) outputData.length = 0;
 
   if (parser) {
-    parser.finish();
+    // It completes a response that has no length.
+    if (!USES_THREADS || !require("internal/threads").wasCutOff(socket)) parser.finish();
     freeParser(parser, req, socket);
   }
 }
@@ -771,7 +774,8 @@ function socketErrorListenerInner(this: $Node.HttpClientSocket, err: Error) {
 
   const parser = socket.parser;
   if (parser) {
-    parser.finish();
+    if (!USES_THREADS || !(require("internal/threads").wasCutOff(socket) || require("internal/threads").wasCutOff(err)))
+      parser.finish();
     freeParser(parser, req, socket);
   }
 

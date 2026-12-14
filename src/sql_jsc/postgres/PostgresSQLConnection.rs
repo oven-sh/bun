@@ -79,7 +79,7 @@ pub struct PostgresSQLConnection {
     pipeline: JsCell<Pipeline>,
 
     write_buffer: JsCell<OffsetByteList>,
-    read_buffer: JsCell<OffsetByteList>,
+    read_buffer: Cell<OffsetByteList>,
     writer: Cell<Writer>,
 
     pub(crate) poll_ref: KeepAlive,
@@ -394,8 +394,7 @@ impl PostgresSQLConnection {
             )
         });
         debug!("flushData: wrote {}/{} bytes", wrote, chunk.len());
-        if wrote > 0 {
-            let wrote = usize::try_from(wrote).expect("int cast");
+        if let Ok(wrote @ 1..) = usize::try_from(wrote) {
             SocketMonitor::write(&chunk[..wrote]);
             self.write_buffer.with_mut(|b| b.consume(wrote));
         }
@@ -826,7 +825,7 @@ fn open(
                 && BUN_FEATURE_FLAG_DISABLE_SQL_AUTO_PIPELINING.get() != Some(true),
         )),
         write_buffer: JsCell::new(OffsetByteList::default()),
-        read_buffer: JsCell::new(OffsetByteList::default()),
+        read_buffer: Cell::new(OffsetByteList::default()),
         writer: Cell::new(Writer::Idle),
         poll_ref: KeepAlive::default(),
         global_object: BackRef::new(global_object),

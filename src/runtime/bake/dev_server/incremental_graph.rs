@@ -122,7 +122,7 @@ pub(crate) struct File {
     pub(crate) is_rsc: bool,
     pub(crate) is_ssr: bool,
     pub(crate) is_client_component_boundary: bool,
-    pub(crate) is_route: bool,
+    pub(crate) route: RouteKind,
     // ── client-side ────────────────────────────────────────────────────
     pub(crate) is_hmr_root: bool,
     pub(crate) is_special_framework_file: bool,
@@ -173,7 +173,7 @@ impl Default for File {
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
-            is_route: false,
+            route: RouteKind::NotRoute,
             is_hmr_root: false,
             is_special_framework_file: false,
             html_route_bundle_index: None,
@@ -606,7 +606,7 @@ impl DevServer {
                 is_rsc: server_graph == ServerGraph::Rsc,
                 is_ssr: server_graph == ServerGraph::Ssr,
                 is_client_component_boundary: scb,
-                is_route: false,
+                route: RouteKind::NotRoute,
                 ..Default::default()
             };
             if scb {
@@ -657,12 +657,12 @@ impl DevServer {
             graph.current_chunk_len += code_len;
 
             let packed = match source_map {
-                Some(mut sm) if sm.chunk.buffer.len() > 0 && sm.escaped_source.is_some() => {
-                    packed_map::Shared::Some(packed_map::PackedMap::new_non_empty(
-                        &mut sm.chunk,
-                        sm.escaped_source.take().unwrap(),
-                    ))
-                }
+                Some(ReceiveChunkSourceMap {
+                    mut chunk,
+                    escaped_source: Some(escaped_source),
+                }) if chunk.buffer.len() > 0 => packed_map::Shared::Some(
+                    packed_map::PackedMap::new_non_empty(&mut chunk, escaped_source),
+                ),
                 _ => packed_map::Shared::LineCount(packed_map::LineCount::init(line_count)),
             };
             graph
@@ -746,7 +746,7 @@ impl DevServer {
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
-            is_route: false,
+            route: RouteKind::NotRoute,
             is_hmr_root: ctx.server_to_client_bitset.is_set(index.get() as usize),
             is_special_framework_file,
             html_route_bundle_index,
@@ -1013,6 +1013,14 @@ impl Graphs {
         let graph = self.as_mut();
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
 
+        // Only a root is bundled again with the files that `@import` it, and can be linked then.
+        if ir_flags.contains(bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET) {
+            let file = &graph.bundled_files.values()[imported_file_index.get() as usize];
+            if !(file.failed && matches!(file.content, Content::CssRoot(_))) {
+                return Ok(EdgeAttachmentResult::Continue);
+            }
+        }
+
         let gop = quick_lookup.get_or_put(imported_file_index)?;
         if gop.found_existing {
             // Ends the walk of circular `@import`s. Each css root walks on its own, because two roots
@@ -1146,11 +1154,11 @@ impl Graphs {
     }
 
     fn visit_server_dependency(&mut self, file_index: ServerFileIndex) {
-        let (is_route, is_scb) = {
+        let (route, is_scb) = {
             let file = &self.server.bundled_files.values()[file_index.get() as usize];
-            (file.is_route, file.is_client_component_boundary)
+            (file.route, file.is_client_component_boundary)
         };
-        if is_route {
+        if route == RouteKind::Route {
             let route_index = self
                 .route_lookup
                 .get(&file_index)
@@ -1374,7 +1382,7 @@ impl Graphs {
         let found_existing = gop.found_existing;
         if found_existing {
             if matches!(SIDE, Side::Server) && route == RouteKind::Route {
-                gop.value_ptr.is_route = true;
+                gop.value_ptr.route = RouteKind::Route;
             }
         } else {
             *gop.key_ptr = Box::<[u8]>::from(abs_path);
@@ -1400,7 +1408,7 @@ impl Graphs {
                         failed: false,
                         is_rsc: !is_ssr_graph,
                         is_ssr: is_ssr_graph,
-                        is_route: route == RouteKind::Route,
+                        route,
                         is_client_component_boundary: false,
                         ..Default::default()
                     };

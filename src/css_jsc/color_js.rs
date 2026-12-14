@@ -22,10 +22,10 @@ fn color_int_from_js(
     input: JSValue,
     property: &'static str,
 ) -> JsResult<u8> {
-    if input.is_empty() || input.is_undefined() || !input.is_number() {
+    let Some(number) = input.get_number() else {
         return Err(global.throw_invalid_argument_type("color", property, "integer"));
-    }
-    Ok(clamp_to_u8(input.as_number()))
+    };
+    Ok(clamp_to_u8(number))
 }
 
 /// `list` is an array, a typed array or an `ArrayBuffer`.
@@ -59,6 +59,8 @@ fn rgba_from_channels(channels: &ColorChannels) -> RGBA {
 pub(crate) mod ansi256 {
     use std::io::Write as _;
 
+    use bun_core::LosslessFrom;
+
     const Q2C: [u32; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
 
     fn sqdist(r_: u32, g_: u32, b_: u32, r: u32, g: u32, b: u32) -> u32 {
@@ -80,11 +82,11 @@ pub(crate) mod ansi256 {
 
     fn get(r: u32, g: u32, b: u32) -> u32 {
         let qr = to_6_cube(r);
-        let cr = Q2C[usize::try_from(qr).expect("int cast")];
+        let cr = Q2C[usize::lossless_from(qr)];
         let qg = to_6_cube(g);
-        let cg = Q2C[usize::try_from(qg).expect("int cast")];
+        let cg = Q2C[usize::lossless_from(qg)];
         let qb = to_6_cube(b);
-        let cb = Q2C[usize::try_from(qb).expect("int cast")];
+        let cb = Q2C[usize::lossless_from(qb)];
 
         if cr == r && cg == g && cb == b {
             return 16u32

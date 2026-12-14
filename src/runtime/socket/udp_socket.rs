@@ -285,11 +285,11 @@ impl UDPSocketConfig {
         options: JSValue,
         this_value: JSValue,
     ) -> JsResult<Self> {
-        if options.is_empty_or_undefined_or_null() || !options.is_object() {
+        let Some(object) = options.get_object() else {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Bun.udpSocket() expects an options object"
             )));
-        }
+        };
 
         let port: u16 = 'brk: {
             if let Some(value) = options.get_truthy(global_this, "port")? {
@@ -341,7 +341,7 @@ impl UDPSocketConfig {
             }
         };
 
-        let shared_fd = options
+        let shared_fd = object
             .fast_get(global_this, bun_jsc::BuiltinName::sharedFd)?
             .is_some_and(|v| v.to_boolean());
 
@@ -1155,8 +1155,7 @@ impl UDPSocket {
                     break 'brk array_buffer.slice();
                 }
                 // Phase 1 stored the primitive JSString, so this runs no user JS.
-                string_slices.push(val.to_utf8(global_this)?);
-                break 'brk string_slices.last().unwrap().slice();
+                break 'brk string_slices.push_mut(val.to_utf8(global_this)?).slice();
             };
             // SAFETY: the bytes are not stored inline in the view or the `Utf8Bytes`. `payload_roots` and
             // `string_slices` keep them alive, and no script runs until `socket.send` has returned.

@@ -1,5 +1,5 @@
 use bun_sema::atom::known;
-use bun_sema::hir::{ExprId, ExprKind, TemplatePart};
+use bun_sema::hir::{CallId, ExprId, ExprKind, TemplatePart};
 use smallvec::SmallVec;
 
 use super::FunctionLowering;
@@ -34,12 +34,10 @@ pub(in crate::lower) fn lower_template_literal(
 pub(in crate::lower) fn lower_tagged_template(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    tagged: CallId,
     tail: Tail<'_>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::TaggedTemplate(tagged) = hir[expression].kind else {
-        unreachable!("lower_tagged_template takes a TaggedTemplate expression");
-    };
     let site = hir[tagged];
     let callee = lowering.lower_callee(site.callee, None, None);
     let template = hir.template_of(tagged);

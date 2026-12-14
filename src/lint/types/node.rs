@@ -1,7 +1,7 @@
 //! `ts.Node` and `ts.SourceFile`: the syntax of any file in the program.
 
 use super::{ModifierFlags, NodeFlags, Signature, TsSymbol, Type};
-use crate::ast::{self, File};
+use crate::ast::{self, File, FileKind};
 use crate::span::Span;
 use bun_sema::check::services::{Child, FileInfo, NodeRef};
 use bun_sema::node::{Node as RawNode, NodeData};
@@ -376,7 +376,7 @@ impl<'a> SourceFile<'a> {
 
     /// `sourceFile.isDeclarationFile`
     pub fn is_declaration_file(self) -> bool {
-        self.info().is_declaration_file
+        self.info().kind == FileKind::Declaration
     }
 
     /// `program.isSourceFileFromExternalLibrary(sourceFile)`: the file was found in `node_modules`.

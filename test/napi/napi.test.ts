@@ -547,7 +547,8 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     // The JS thread parks without heap access during an idle collection, so its end phase runs on the collector thread.
     it("an idle collection on the collector thread runs the finalizers on the JS thread", async () => {
       const result = await runOn(bunExe(), "test_external_buffer_finalized_by_idle_collection", [], {
-        BUN_IDLE_GC_SECONDS: "1",
+        // Not the last of the series: that one waits for a collection under way, which gets no turn to finish here.
+        BUN_IDLE_GC_SECONDS: "1,60",
         BUN_GC_TIMER_DISABLE: undefined,
         BUN_GC_TIMER_INTERVAL: undefined,
         BUN_GC_RUNS_UNTIL_SKIP_RELEASE_ACCESS: "0",
@@ -578,6 +579,18 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
         ].join("\n"),
       );
     });
+  });
+
+  it.each(["has", "delete"])("napi_%s_property keeps the key while a Proxy runs code", async operation => {
+    const output = await checkSameOutput(
+      "test_property_key_outlives_user_code",
+      [`perform_${operation}`],
+      // AddressSanitizer sees WTF's allocations only with Malloc set.
+      isASAN ? { Malloc: "1", ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0` } : {},
+    );
+    expect(output.split(/\r?\n/)).toEqual(
+      [0, 1].flatMap(i => [`10000000000000000000${i}`, `string-${i}`, `Symbol(${i})`]),
+    );
   });
 
   describe("pending-exception gate", () => {

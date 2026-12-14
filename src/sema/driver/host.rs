@@ -1109,7 +1109,7 @@ fn list(path: &[u8]) -> Directory {
         };
         let name = entry.name.slice_u8();
         // The entry kind from the directory listing avoids a system call per file.
-        let is_link = match entry.kind {
+        let is_link = match entry.kind() {
             EntryKind::SymLink => true,
             EntryKind::Unknown => match bun_sys::lstatat(directory.fd(), entry.name.as_zstr()) {
                 Ok(found) => bun_sys::kind_from_mode(found.st_mode as _) == EntryKind::SymLink,
@@ -1117,14 +1117,11 @@ fn list(path: &[u8]) -> Directory {
             },
             _ => false,
         };
-        let kind = match entry.kind {
+        let kind = match entry.kind() {
             EntryKind::Directory => ExistsAtType::Directory,
             // A symlink has to be followed, unless the listing already tells what it points to. It may be dangling.
             EntryKind::SymLink | EntryKind::Unknown => {
-                let known = entry.link_is_directory().map(|it| match it {
-                    true => ExistsAtType::Directory,
-                    false => ExistsAtType::File,
-                });
+                let known = entry.kind_behind_link();
                 match known.or_else(|| kind_at(directory.fd(), name)) {
                     Some(kind) => kind,
                     None => continue,
@@ -1351,24 +1348,23 @@ fn unmarshal_map(
     value: &mut Vec<(Vec<u8>, Json)>,
 ) -> Option<Json> {
     let properties = object.properties();
-    let existing_len = value.len();
-    for (i, property) in properties.iter().enumerate() {
+    let existing: FxHashMap<Vec<u8>, usize> = (value.iter().enumerate().rev())
+        .map(|(index, known)| (known.0.clone(), index))
+        .collect();
+    let mut seen = FxHashSet::default();
+    for property in properties {
         let name = property.key.slice();
         let text = match &property.value {
             JsonValue::String(text) => Some(text.slice()),
             JsonValue::Null => Some(&b""[..]),
             _ => None,
         };
-        let is_repeated =
-            has_duplicates && properties[..i].iter().any(|seen| seen.key.slice() == name);
+        let is_repeated = has_duplicates && !seen.insert(name);
         if !is_repeated {
-            match value[..existing_len]
-                .iter_mut()
-                .find(|known| known.0 == name)
-            {
-                Some(known) => {
+            match existing.get(name) {
+                Some(&known) => {
                     if let Some(text) = text {
-                        known.1 = Json::String(text.to_vec());
+                        value[known].1 = Json::String(text.to_vec());
                     }
                 }
                 None => {
@@ -1467,12 +1463,13 @@ fn unmarshal_json_value(value: &JsonValue, has_duplicates: bool) -> Option<Json>
         JsonValue::Object(object) => {
             let properties = object.get().properties();
             let mut entries: Vec<(Vec<u8>, Json)> = Vec::with_capacity(properties.len());
+            let mut indices: FxHashMap<&[u8], usize> = FxHashMap::default();
             for property in properties {
                 let key = property.key.slice();
                 let value = unmarshal_json_value(&property.value, has_duplicates)?;
                 // `OrderedMap.Set`: the last value, at the first one's position.
-                let known = has_duplicates.then(|| entries.iter_mut().find(|it| it.0 == key));
-                match known.flatten() {
+                let known = has_duplicates.then(|| *indices.entry(key).or_insert(entries.len()));
+                match known.and_then(|it| entries.get_mut(it)) {
                     Some(known) => known.1 = value,
                     None => entries.push((key.to_vec(), value)),
                 }

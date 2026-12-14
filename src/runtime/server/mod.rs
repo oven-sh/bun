@@ -11,6 +11,7 @@ use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_http_types::Method::Method;
 use bun_io::KeepAlive;
 use bun_removable_features::{Feature, is_removed};
+use bun_url::HttpScheme;
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::{Address, AppBuilder};
@@ -226,7 +227,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// Held from `listen()` until the server is drained: uWS and in-flight requests hold raw pointers to it.
     open_ref: Cell<Option<bun_ptr::RefPtr<Self>>>,
     /// `config.development` when the server was made: `reload()` doesn't change it.
-    pub(crate) is_development: bool,
+    pub(crate) development: server_config::DevelopmentOption,
     app: OnceCell<uws_sys::NewApp<SSL>>,
     listener: JsCell<Option<uws_sys::OwnedListenSocket>>,
     /// Only dropped if `HAS_H3`, so that a server without TLS does not link the code of the HTTP/3 app.
@@ -461,6 +462,11 @@ impl DispatchedRequest<'_> {
 
 impl<const SSL: bool> NewServer<SSL> {
     pub(crate) const HAS_H3: bool = SSL;
+    pub(crate) const SCHEME: HttpScheme = if SSL {
+        HttpScheme::Https
+    } else {
+        HttpScheme::Http
+    };
 
     // ── raw-field accessors ──────────────────────────────────────────────────
 
@@ -1201,7 +1207,6 @@ impl<const SSL: bool> NewServer<SSL> {
             self.base_url_string_for_joining
                 .set(self.config.get().base_url_string_for_joining(Some(port)));
         }
-        self.vm().event_loop_handle.set(Some(bun_uws::Loop::get()));
         if !SSL {
             self.vm().add_listening_socket_for_watch_mode(listener.fd());
         }
@@ -1269,7 +1274,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let mut owner = bun_ptr::AliasableBox::new(Self {
             ref_count: bun_ptr::RefCount::init(),
             open_ref: Cell::new(None),
-            is_development: config.is_development(),
+            development: config.development,
             global_this: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
@@ -1364,14 +1369,13 @@ impl<const SSL: bool> NewServer<SSL> {
     fn register_static_route<'r, T: server_config::StaticRouteLike>(
         &'r self,
         router: Router<'r, Self>,
+        app: &'r uws_sys::NewApp<SSL>,
         route: &'r bun_ptr::RefPtr<T>,
         entry: &server_config::StaticRouteEntry,
         path_has_user_head_route: bool,
     ) {
         let server = AnyServer::from(std::ptr::from_ref(self));
         let (path, method) = (&entry.path[..], entry.method);
-        // `listen()` set it.
-        let app = self.app().unwrap();
         server_config::apply_static_route(
             server,
             router.for_app(app),
@@ -1423,7 +1427,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
         // Only enable this when we're using the dev server.
-        let mut should_add_chrome_devtools_json_route = self.is_development
+        let mut should_add_chrome_devtools_json_route = self.development.is_development()
             && self.config.get().allow_hot
             && dev_server.is_some()
             && self
@@ -1582,16 +1586,16 @@ impl<const SSL: bool> NewServer<SSL> {
 
             match &entry.route {
                 AnyRoute::Static(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                 }
                 AnyRoute::File(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                 }
                 AnyRoute::Directory(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                 }
                 AnyRoute::Html(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(router, h1_app, r, entry, path_has_user_head_route);
                     if let Some(dev) = dev_server {
                         // SAFETY: `dev` is the live `*mut DevServer` snapshotted
                         // from `self.dev_server` above; no other `&mut` to it
@@ -1620,13 +1624,13 @@ impl<const SSL: bool> NewServer<SSL> {
                 .clone()
                 .unwrap_or_default();
             // `load_and_resolve_plugins` adds the plugins of `bake.config.ts`.
-            if !names.is_empty() || vm.bake_config_plugins.get().has() {
+            if !names.is_empty() || vm.bake_config_plugins.has() {
                 let _ = self.plugins.set(ServePlugins::init(names));
             }
         }
 
         // --- 7. Development-only routes ---
-        if self.is_development {
+        if self.development.is_development() {
             app.route(Some(Method::GET), b"/bun:info", self, |this, req, resp| {
                 if is_removed(Feature::BunInfo) {
                     return req.set_yield(true);
@@ -2028,11 +2032,6 @@ impl<const SSL: bool> NewServer<SSL> {
                                         "Failed to listen on UDP port {h3_port} for HTTP/3"
                                     ));
                                 }
-                            }
-                            if !tcp {
-                                jsc::VirtualMachine::get()
-                                    .event_loop_handle
-                                    .set(Some(bun_uws::Loop::get()));
                             }
                         }
                     }

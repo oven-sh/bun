@@ -39,13 +39,13 @@ U_CAPI UBool U_EXPORT2 U_ICU_ENTRY_POINT_RENAME(bun_isLanguageRemoved)(const cha
 static TriState isLanguageRemoved(const WTF::String& language)
 {
     // What JSC::defaultLocale makes of it: "yi" of "ji", and the default of ICU of what is no language tag.
-    auto tag = JSC::canonicalizeUnicodeLocaleID(language.ascii());
+    auto tag = JSC::canonicalizeUnicodeLocaleID(makeLossyASCIICString(language));
     if (tag.isEmpty())
         tag = JSC::languageTagForLocaleID(uloc_getDefault());
     if (tag.isEmpty())
         return TriState::Indeterminate;
     UErrorCode status = U_ZERO_ERROR;
-    bool result = U_ICU_ENTRY_POINT_RENAME(bun_isLanguageRemoved)(tag.ascii().data(), &status);
+    bool result = U_ICU_ENTRY_POINT_RENAME(bun_isLanguageRemoved)(makeLossyASCIICString(tag).data(), &status);
     return U_SUCCESS(status) ? triState(result) : TriState::Indeterminate;
 }
 

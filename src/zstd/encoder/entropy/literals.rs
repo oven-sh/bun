@@ -6,7 +6,7 @@ use bun_zstd_decoder::{Error, Result};
 
 use super::Reuse;
 use super::histogram::Histogram;
-use super::huffman::{Description, Streams, Table};
+use super::huffman::{DESCRIPTION_LEN_MAX, Streams, Table};
 use crate::bytes::{is_one_byte_repeated, put};
 use crate::parameters::{Strategy, Tuning};
 
@@ -81,29 +81,47 @@ pub(crate) fn looks_random(literals: &[u8]) -> bool {
 }
 
 /// How literals are going to be encoded.
-pub(crate) struct LiteralsPlan {
-    pub(crate) encoding: Encoding,
-    description: Description,
-    /// Of the streams, if there are any.
-    estimated_len: usize,
+pub(crate) enum LiteralsPlan<'a> {
+    Basic,
+    Rle,
+    Compressed {
+        /// Of the streams and the description.
+        estimated_len: usize,
+        /// Of the table, until a block has it.
+        description: Option<&'a [u8]>,
+    },
+    Repeat {
+        estimated_len: usize,
+    },
 }
 
-impl LiteralsPlan {
-    fn plain(encoding: Encoding) -> Self {
-        Self {
-            encoding,
-            description: Description::EMPTY,
-            estimated_len: 0,
+impl LiteralsPlan<'_> {
+    /// For the `len` literals that it was made for, given what headers add to compressed ones.
+    pub(crate) fn estimated_len(&self, len: usize, overhead: usize) -> usize {
+        match *self {
+            Self::Basic => len,
+            Self::Rle => 1,
+            Self::Compressed { estimated_len, .. } | Self::Repeat { estimated_len } => {
+                estimated_len + overhead
+            }
         }
     }
 
-    /// For the `len` literals that it was made for, given what headers add to compressed ones.
-    pub(crate) fn estimated_len(&self, len: usize, overhead: usize) -> usize {
-        match self.encoding {
-            Encoding::Basic => len,
-            Encoding::Rle => 1,
-            _ => self.estimated_len + self.description.len + overhead,
+    /// Later parts repeat the table.
+    pub(crate) fn drop_description(&mut self) {
+        if let Self::Compressed { description, .. } = self {
+            *description = None;
         }
+    }
+
+    pub(crate) fn has_written_new_table(&self) -> bool {
+        matches!(
+            self,
+            Self::Compressed {
+                description: None,
+                ..
+            }
+        )
     }
 }
 
@@ -259,73 +277,74 @@ impl LiteralTables {
         Ok(written.map(|written| (description_len + written, Encoding::Compressed)))
     }
 
-    /// `None` if there is a gain, but the table for it cannot be described.
-    pub(crate) fn plan(
+    /// `None` if there is a gain, but the table for it cannot be described. `room` is for the description.
+    pub(crate) fn plan<'a>(
         &mut self,
         literals: &[u8],
         tuning: &Tuning,
-    ) -> Result<Option<LiteralsPlan>> {
+        room: &'a mut [u8; DESCRIPTION_LEN_MAX],
+    ) -> Result<Option<LiteralsPlan<'a>>> {
         let len = literals.len();
-        let plain = |encoding| Ok(Some(LiteralsPlan::plain(encoding)));
         let too_few = if self.reuse == Reuse::Always { 6 } else { 63 };
         if !tuning.compresses_literals() || len <= too_few {
-            return plain(Encoding::Basic);
+            return Ok(Some(LiteralsPlan::Basic));
         }
         let histogram = Histogram::of(literals);
         if histogram.largest_count == len {
-            return plain(Encoding::Rle);
+            return Ok(Some(LiteralsPlan::Rle));
         }
         if is_too_even(histogram.largest_count, len) {
-            return plain(Encoding::Basic);
+            return Ok(Some(LiteralsPlan::Basic));
         }
 
         let counts = histogram.used();
         let candidate = get_or_allocate(&mut self.candidate, || Table::EMPTY)?;
         candidate.build(counts, len, tuning.strategy >= Strategy::Ultra);
-        let estimated_len = candidate.compressed_len(counts);
-        let description = Description::of(candidate).ok();
+        let streams_len = candidate.compressed_len(counts);
+        let description = (candidate.describe(room).ok()).and_then(|len| room.get(..len));
         // Without one, the other choices are weighed against a byte less.
-        let description_len = description.as_ref().map_or(usize::MAX, |it| it.len);
-        let new_len = estimated_len.wrapping_add(description_len);
+        let description_len = description.map_or(usize::MAX, <[u8]>::len);
+        let new_len = streams_len.wrapping_add(description_len);
 
         if let Some(current) = reusable(&self.current, self.reuse, counts) {
             let old_len = current.compressed_len(counts);
             if old_len < len && (old_len <= new_len || description_len.wrapping_add(12) >= len) {
-                return Ok(Some(LiteralsPlan {
+                return Ok(Some(LiteralsPlan::Repeat {
                     estimated_len: old_len,
-                    ..LiteralsPlan::plain(Encoding::Repeat)
                 }));
             }
         }
         if new_len >= len {
-            return plain(Encoding::Basic);
+            return Ok(Some(LiteralsPlan::Basic));
         }
-        Ok(description.map(|description| LiteralsPlan {
-            encoding: Encoding::Compressed,
-            description,
-            estimated_len,
+        Ok(description.map(|description| LiteralsPlan::Compressed {
+            estimated_len: new_len,
+            description: Some(description),
         }))
     }
 
     /// For a part of the literals of `plan`. Also tells whether later parts can repeat its table.
     pub(crate) fn write_part(
         &self,
-        plan: &LiteralsPlan,
+        plan: &LiteralsPlan<'_>,
         literals: &[u8],
-        describes_table: bool,
         out: &mut [u8],
     ) -> Result<Option<(usize, bool)>> {
         let len = literals.len();
-        let table = match plan.encoding {
-            Encoding::Rle if len != 0 => return Ok(Some((write_repeated(literals, out)?, false))),
-            Encoding::Compressed if len != 0 => &self.candidate,
-            Encoding::Repeat if len != 0 => &self.current,
+        let (table, description) = match *plan {
+            LiteralsPlan::Rle if len != 0 => {
+                return Ok(Some((write_repeated(literals, out)?, false)));
+            }
+            LiteralsPlan::Compressed { description, .. } if len != 0 => {
+                (&self.candidate, description)
+            }
+            LiteralsPlan::Repeat { .. } if len != 0 => (&self.current, None),
             _ => return Ok(Some((write_raw(literals, out)?, false))),
         };
         let table = table.as_ref().ok_or(Error::Internal)?;
 
         // The header comes first, so it has room for the description as well.
-        let header_len = compressed_header_len(len + if describes_table { 200 } else { 0 });
+        let header_len = compressed_header_len(len + description.map_or(0, |_| 200));
         let streams = if header_len == 3 {
             Streams::One
         } else {
@@ -335,16 +354,17 @@ impl LiteralTables {
             .split_at_mut_checked(header_len)
             .ok_or(Error::DstSizeTooSmall)?;
         let (mut encoding, mut written) = (Encoding::Repeat, 0);
-        if describes_table {
-            plan.description.write(rest).ok_or(Error::DstSizeTooSmall)?;
-            (encoding, written) = (Encoding::Compressed, plan.description.len);
+        if let Some(description) = description {
+            put(rest, description).ok_or(Error::DstSizeTooSmall)?;
+            (encoding, written) = (Encoding::Compressed, description.len());
             rest = rest.get_mut(written..).unwrap_or_default();
         }
         let Some(streams_len) = table.compress(literals, rest, streams) else {
             return Ok(None);
         };
         written += streams_len;
-        if (!describes_table && written >= len) || header_len < compressed_header_len(written) {
+        if (description.is_none() && written >= len) || header_len < compressed_header_len(written)
+        {
             return Ok(Some((write_raw(literals, out)?, false)));
         }
         write_compressed_header(header, encoding, streams, len, written);
@@ -354,9 +374,8 @@ impl LiteralTables {
 
 #[test]
 fn a_part_without_literals_is_raw() -> Result<()> {
-    let plan = LiteralsPlan::plain(Encoding::Rle);
     let mut out = [0xFF; 2];
-    let written = LiteralTables::EMPTY.write_part(&plan, &[], false, &mut out)?;
+    let written = LiteralTables::EMPTY.write_part(&LiteralsPlan::Rle, &[], &mut out)?;
     assert_eq!((written, out), (Some((1, false)), [0, 0xFF]));
     Ok(())
 }

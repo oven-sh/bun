@@ -476,7 +476,7 @@ impl Token {
         let version = &parsed.version;
         // Only read for `Wildcard::Major`, which is valid only when it is a written `x`, `X` or `*`.
         let wildcard_is_written = parsed.is_valid();
-        match self.tag {
+        let op = match self.tag {
             // Allows changes that do not modify the left-most non-zero element in the [major, minor, patch] tuple
             TokenTag::Caret => {
                 // https://github.com/npm/node-semver/blob/3a8a4309ae986c1967b3073ba88c9e69433d44cb/classes/range.js#L302-L353
@@ -565,17 +565,13 @@ impl Token {
                     ..Default::default()
                 };
             }
-            _ => {}
-        }
-
-        // node-semver's `replaceXRange`
-        let op = match self.tag {
             TokenTag::Gt => RangeOp::Gt,
             TokenTag::Gte => RangeOp::Gte,
             TokenTag::Lt => RangeOp::Lt,
             TokenTag::Lte => RangeOp::Lte,
-            _ => unreachable!(),
         };
+
+        // node-semver's `replaceXRange`
         let (major, minor) = (version.major.unwrap_or(0), version.minor.unwrap_or(0));
         let first_of_partial = |tag: Tag| Comparator {
             op,

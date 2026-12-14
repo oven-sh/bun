@@ -118,7 +118,7 @@ pub use signature::{IndexInfo, Signature, SignatureIter, SignatureList, TypePred
 pub use symbol::{SymbolIter, SymbolList, TsSymbol};
 pub use ty::{Literal, TupleTarget, Type, TypeIter, TypeList, TypeStructure};
 
-use crate::ast::File;
+use crate::ast::{File, FileKind};
 use bun_sema::check::services::{
     Child, FileInfo, IndexInfoData, LiteralValue, Location, NodeRef, Relation, SignatureInfo,
     Structure, SymbolInfo, SymbolOp, SymbolRef, SymbolTable, TupleInfo, TypeOp, TypePredicateData,
@@ -178,8 +178,7 @@ absent! {
         file_name: b"",
         is_default_library: false,
         is_from_external_library: false,
-        is_declaration_file: false,
-        is_javascript: false,
+        kind: FileKind::default(),
         package_name: None,
     },
 }
@@ -535,7 +534,7 @@ pub fn with_file_and_modules<R>(
 ) -> Option<R> {
     let module = checker.p.files.module(file);
     let (hir, bound) = (checker.hir(file), checker.bound(file));
-    if module.is_lib || hir.ran_out_of_stack || bound.ran_out_of_stack {
+    if module.is_lib() || hir.ran_out_of_stack || bound.ran_out_of_stack {
         return None;
     }
     let path = path.unwrap_or_else(|| module.file_name());

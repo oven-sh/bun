@@ -336,7 +336,7 @@ impl<'s> Folder<'_, 's> {
         bound.parent_of_stmt(enumeration) == bound.parent_of_stmt(constant)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(super) fn is_truthy_in_bun_run(&self, e: ExprId) -> Option<bool> {
         self.condition(e)
             .filter(|_| self.is_folded_by_bun_run(e) || self.is_condition_told_by_shape(e))

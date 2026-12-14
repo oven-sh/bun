@@ -6,7 +6,7 @@ use core::ptr::NonNull;
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::jsc::{
     self as jsc, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject, JSPromise, JSValue,
-    JsResult, SystemError, VirtualMachine, webcore::URLSearchParams,
+    JsResult, SystemError, webcore::URLSearchParams,
 };
 use crate::webcore::{
     self, AnyBlob, Blob, BlobExt as _, ByteStream, DrainResult, FetchHeaders, Lifetime,
@@ -91,30 +91,20 @@ impl Body {
             )
             .map_err(|_| core::fmt::Error)?;
 
+        let mut write_size = |size: usize| {
+            formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
+            writer.write_str("\n")?;
+            formatter.write_indent(writer)?;
+            blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(BlobInterface::Blob, size, writer)
+        };
         match self.value_mut() {
+            Value::InternalBlob(b) => write_size(b.slice_const().len())?,
+            Value::WTFStringImpl(s) => write_size(s.utf8_byte_length())?,
             Value::Blob(blob) => {
                 formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
                 writer.write_str("\n")?;
                 formatter.write_indent(writer)?;
                 blob.write_format::<F, W, ENABLE_ANSI_COLORS>(formatter, writer)?;
-            }
-            v @ (Value::InternalBlob(_) | Value::WTFStringImpl(_)) => {
-                // Do not hoist a generic `self.value.size()` call out of this arm:
-                // for `.Blob` it would stat the file, for `.Locked` it would deref the
-                // global. Compute the size from the matched payload directly.
-                let size = match v {
-                    Value::InternalBlob(b) => b.slice_const().len(),
-                    Value::WTFStringImpl(s) => s.utf8_byte_length(),
-                    _ => unreachable!(),
-                };
-                formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
-                writer.write_str("\n")?;
-                formatter.write_indent(writer)?;
-                blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(
-                    BlobInterface::Blob,
-                    size,
-                    writer,
-                )?;
             }
             Value::Locked(locked) => {
                 if let Some(stream) = locked.readable.get() {
@@ -645,7 +635,7 @@ impl Value {
             return;
         }
         if let Value::InternalBlob(internal) = self {
-            *self = Value::Blob(internal.to_blob(VirtualMachine::get().global()));
+            *self = Value::Blob(internal.to_blob());
         }
         if let Value::Blob(blob) = self {
             blob.content_type.set(content_type);
@@ -902,7 +892,7 @@ impl Value {
 
         if let Some(params) = value.as_class_ref::<URLSearchParams>() {
             let bytes = params.serialize_to_vec()?;
-            return Ok(Value::Blob(Blob::from_url_encoded_form(global_this, bytes)));
+            return Ok(Value::Blob(Blob::from_url_encoded_form(bytes)));
         }
 
         if js_type == jsc::JSType::DOMWrapper {
@@ -918,7 +908,7 @@ impl Value {
                 // with the right MIME type. The off-thread path is still
                 // available via `await image.blob()`.
                 let (encoded, mime) = image.encode_for_body(global_this, value)?;
-                let blob = Blob::init(encoded, global_this);
+                let blob = Blob::init(encoded);
                 blob.content_type
                     .set(blob::BlobContentType::Static(mime.as_bytes()));
                 blob.content_type_was_set.set(true);
@@ -1017,22 +1007,17 @@ impl Value {
                 new_blob
             }
             Value::InternalBlob(ib) => {
-                // SAFETY: VirtualMachine::get() returns the live per-thread VM.
-                let global = VirtualMachine::get().global();
-                let new_blob = ib.to_blob(global);
+                let new_blob = ib.to_blob();
                 *self = Value::Used;
                 new_blob
             }
             Value::WTFStringImpl(wtf) => {
-                let global = VirtualMachine::get().global();
-                let new_blob = Blob::init(wtf.to_utf8().into_vec(), global);
+                let new_blob = Blob::init(wtf.to_utf8().into_vec());
                 new_blob.body_facts.set(BodyFacts::STRING);
                 *self = Value::Used;
                 new_blob
             }
             // A zero-length body is spent by a read like any other (`use_as_any_blob` agrees).
-            // `Blob::default()` leaves `global_this` `None` which matches the
-            // don't-care contract here.
             Value::Empty => {
                 *self = Value::Used;
                 Blob::default()
@@ -1176,7 +1161,7 @@ impl Value {
         self.to_blob_if_possible();
 
         if let Value::InternalBlob(internal_blob) = self {
-            *self = Value::Blob(internal_blob.to_blob(cx.global()));
+            *self = Value::Blob(internal_blob.to_blob());
         }
 
         if let Value::Blob(b) = self {
@@ -1358,11 +1343,15 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         &self,
         global_this: &JSGlobalObject,
         action: Action,
-        owned_readable: Option<ReadableStream>,
+        content_type: blob::BlobContentType,
     ) -> JsResult<JSValue> {
+        let owned_readable = self.get_body_readable_stream();
         let Value::Locked(locked) = self.get_body_value() else {
             unreachable!("read_locked_body on non-Locked Value");
         };
+        if matches!(action, Action::GetBlob) {
+            locked.set_content_type(content_type);
+        }
         locked.action = action;
         let Some(readable) = owned_readable.or_else(|| locked.readable.get()) else {
             let promise = JSPromise::create(global_this).to_js();
@@ -1469,14 +1458,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             self.ensure_headers(global_object)?;
         }
         if matches!(self.get_body_value(), Value::Locked(_)) {
-            let readable = self.get_body_readable_stream();
-            let Value::Locked(locked) = self.get_body_value() else {
-                unreachable!()
-            };
-            if matches!(action, Action::GetBlob) {
-                locked.set_content_type(content_type);
-            }
-            return self.read_locked_body(global_object, action, readable);
+            return self.read_locked_body(global_object, action, content_type);
         }
         JSPromise::wrap(global_object, |_| {
             action.convert(self.get_body_value(), content_type, cx)

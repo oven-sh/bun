@@ -1,6 +1,6 @@
 //! https://developer.mozilla.org/en-US/docs/Web/API/Request
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use std::borrow::Cow;
 
 use bun_jsc::JsCell;
@@ -23,6 +23,7 @@ use bun_http_jsc::method_jsc::{self, MethodJsc as _};
 use bun_http_types::FetchCacheMode::FetchCacheMode;
 use bun_http_types::FetchRedirect::FetchRedirect;
 use bun_http_types::FetchRequestMode::FetchRequestMode;
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::{Method, OwnedMethod};
 use bun_jsc::AbortSignalRef;
 use bun_jsc::EncodedSliceJsc as _;
@@ -53,8 +54,7 @@ impl bun_jsc::JsClass for Request {
 /// Every JS-facing member takes `&Request` (not
 /// `&mut Request`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are wrapped in `Cell` (Copy scalars)
-/// or `JsCell` (Drop types). Both are `#[repr(transparent)]`, so `#[repr(C)]`
-/// field layout is unchanged. `method`/`flags`/`body` are only written during construction or via raw-ptr
+/// or `OnceCell`/`JsCell` (Drop types). `method`/`flags`/`body` are only written during construction or via raw-ptr
 /// `destroy`, so stay plain.
 #[repr(C)]
 #[derive(bun_ptr::CellRefCounted)]
@@ -67,7 +67,7 @@ pub(crate) struct Request {
     // `Arc` of an opaque ZST is meaningless (its payload address is not the
     // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
     // Clone/Drop to the C++ ref/unref.
-    signal: JsCell<Option<AbortSignalRef>>,
+    signal: OnceCell<AbortSignalRef>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
     /// hold their own `+1` on the same slot.
@@ -94,10 +94,10 @@ pub(crate) struct Flags {
     pub(crate) redirect: FetchRedirect,
     pub(crate) cache: FetchCacheMode,
     pub(crate) mode: FetchRequestMode,
-    pub(crate) https: bool,
+    pub(crate) scheme: HttpScheme,
 }
 
-bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3);
+bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, scheme @ 3);
 
 impl Default for Flags {
     fn default() -> Self {
@@ -105,7 +105,7 @@ impl Default for Flags {
             redirect: FetchRedirect::Follow,
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
-            https: false,
+            scheme: HttpScheme::Http,
         }
     }
 }
@@ -303,7 +303,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: JsCell::new(headers),
-            signal: JsCell::new(None),
+            signal: OnceCell::new(),
             body,
             js_ref: JsCell::new(JsRef::empty()),
             method,
@@ -450,7 +450,7 @@ impl Request {
                     formatter.write_indent(writer)?;
                     let size = self.body_value_mut().size();
                     if size == 0 {
-                        let empty = Blob::init_empty(formatter.global_this());
+                        let empty = Blob::default();
                         empty.write_format::<F, W, ENABLE_ANSI_COLORS>(&mut formatter, writer)?;
                     } else {
                         crate::webcore::blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(
@@ -502,7 +502,7 @@ impl Request {
     /// The `AbortSignal` this request was constructed with or lazily created
     /// for its `signal` getter, if any.
     pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
-        self.signal.get().as_ref()
+        self.signal.get()
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -516,7 +516,8 @@ impl Request {
         js_signal.ensure_still_alive();
         if let Some(signal) = AbortSignal::ref_from_js(js_signal) {
             // `ref_from_js` already bumped the C++ refcount.
-            self.signal.set(Some(signal));
+            let set = self.signal.set(signal);
+            debug_assert!(set.is_ok());
         }
         js_signal
     }
@@ -579,11 +580,7 @@ impl Request {
     }
 
     pub(crate) fn get_protocol(&self) -> &'static [u8] {
-        if self.flags.https {
-            return b"https://";
-        }
-
-        b"http://"
+        self.flags.scheme.url_prefix()
     }
 
     fn request_target_path(target: &[u8]) -> Cow<'_, [u8]> {
@@ -779,7 +776,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: JsCell::new(headers),
-            signal: JsCell::new(signal),
+            signal: signal.map_or_default(OnceCell::from),
             body: body::hive_alloc(body),
             js_ref: JsCell::new(JsRef::empty()),
             method,
@@ -999,7 +996,7 @@ impl Request {
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
-            self.signal.get().clone(),
+            self.signal.get().cloned(),
             body,
             self.flags,
         ))
@@ -1014,19 +1011,19 @@ impl Request {
     pub(crate) fn init(
         method: Method,
         request_context: AnyRequestContext,
-        https: bool,
+        scheme: HttpScheme,
         signal: Option<AbortSignalRef>,
         body: BodyHiveHandle,
     ) -> Request {
         Request {
             url: JsCell::new(BunString::EMPTY),
             headers: JsCell::new(None),
-            signal: JsCell::new(signal),
+            signal: signal.map_or_default(OnceCell::from),
             body,
             js_ref: JsCell::new(JsRef::empty()),
             method: method.into(),
             flags: Flags {
-                https,
+                scheme,
                 ..Flags::default()
             },
             request_context: Cell::new(request_context),

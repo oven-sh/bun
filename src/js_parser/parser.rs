@@ -893,11 +893,9 @@ impl AsyncPrefixExpression {
     /// branch with no hashing.
     #[inline]
     pub(crate) fn find(ident: &[u8]) -> AsyncPrefixExpression {
-        if ident.len() != 5 {
+        let Ok(arr) = <&[u8; 5]>::try_from(ident) else {
             return AsyncPrefixExpression::None;
-        }
-        // `try_into().unwrap()` folds away — len just checked.
-        let arr: &[u8; 5] = ident.try_into().unwrap();
+        };
         match arr {
             b"async" => AsyncPrefixExpression::IsAsync,
             b"await" => AsyncPrefixExpression::IsAwait,
@@ -1291,9 +1289,15 @@ pub(crate) enum TypeArgumentsIn {
 pub(crate) enum Placement {
     /// An object literal.
     Object,
-    /// The instances of a class.
+    Class {
+        side: ClassSide,
+        is_ts_abstract: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassSide {
     Instance,
-    /// A class itself.
     Static,
 }
 
@@ -1306,7 +1310,6 @@ pub struct PropertyOpts {
     // Class-related options
     pub(crate) class_has_extends: bool,
     pub(crate) allow_ts_decorators: bool,
-    pub(crate) is_ts_abstract: bool,
     pub(crate) ts_decorators: js_ast::StoreSlice<Expr>,
     pub(crate) has_argument_decorators: bool,
     pub(crate) has_class_decorators: bool,
@@ -1321,7 +1324,6 @@ impl Default for PropertyOpts {
             placement: Placement::Object,
             class_has_extends: false,
             allow_ts_decorators: false,
-            is_ts_abstract: false,
             ts_decorators: js_ast::StoreSlice::EMPTY,
             has_argument_decorators: false,
             has_class_decorators: false,
@@ -1337,7 +1339,13 @@ impl PropertyOpts {
 
     #[inline]
     pub(crate) fn is_static(&self) -> bool {
-        self.placement == Placement::Static
+        matches!(
+            self.placement,
+            Placement::Class {
+                side: ClassSide::Static,
+                ..
+            }
+        )
     }
 }
 
@@ -1675,8 +1683,8 @@ impl Default for DeferredArrowArgErrors {
 
 pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1696,8 +1704,8 @@ pub fn new_lazy_export_ast<'bump>(
 
 pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
@@ -1712,8 +1720,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
         runtime_api_call,
         symbols,
     );
-    let result = match result {
-        Ok(r) => r,
+    let mut ast = match result {
+        Ok(ast) => ast,
         Err(err) => {
             if temp_log.errors.get() == 0 {
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
@@ -1724,14 +1732,8 @@ pub fn new_lazy_export_ast_impl<'bump>(
     };
 
     temp_log.append_to(log_to_copy_into);
-    match result {
-        crate::Result::Ast(mut ast) => {
-            ast.has_lazy_export = true;
-            Ok(Some(*ast))
-        }
-        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("lazy_export_ast returns Result::Ast"),
-    }
+    ast.has_lazy_export = true;
+    Ok(Some(*ast))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

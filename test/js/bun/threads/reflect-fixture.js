@@ -223,7 +223,7 @@ const cases = {
     ];
     const [early, late] = [0, 98];
     for (const box of [n => n, n => n + 0.5, n => "" + n]) {
-      const objects = range(steps / 2).map(round => {
+      const objects = range(steps * 2).map(round => {
         const object = makers[round % makers.length]();
         for (let i = early + 1; i <= late + 1; i++) if (i !== late) object[i] = box(i);
         return object;

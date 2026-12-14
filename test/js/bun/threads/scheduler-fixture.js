@@ -636,6 +636,24 @@ const cases = {
     assert.ok(state.failed > 0 && state.failed < 300);
   },
 
+  async "a rewrite goes on when its Thread has ended and later Threads are blocked"() {
+    const { promise, resolve } = Promise.withResolvers();
+    const { text } = new Thread(() => {
+      const own = new EventTarget();
+      const rewriter = new HTMLRewriter()
+        .on("a", { element: () => promise })
+        .on("b", { element: () => void own.dispatchEvent(new Event("x")) });
+      return { text: rewriter.transform(new Response("<a></a><b></b>")).text() };
+    }).join();
+    const [haveStarted, isDone] = [barrier(13), barrier(13)];
+    const threads = many(12, () => (haveStarted(), isDone()));
+    haveStarted();
+    resolve();
+    assert.strictEqual(await text, "<a></a><b></b>");
+    isDone();
+    joinAll(threads);
+  },
+
   async "a Thread has the rest of its turn to handle what another has rejected"() {
     const handleLate = count => async () => {
       await Bun.sleep(1);

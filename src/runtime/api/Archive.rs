@@ -1719,7 +1719,6 @@ struct Task {
     outcome: Fallible<Outcome>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 struct TaskJs {
     promise: JSPromiseStrong,
     /// Of a write to S3.

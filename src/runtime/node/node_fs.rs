@@ -1411,7 +1411,6 @@ mod _async_tasks {
     }
 
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
-    #[derive(bun_jsc::JsAffine)]
     pub(crate) enum FsCompletion {
         Promise(JSPromiseStrong),
         Callback(bun_jsc::Strong),
@@ -1524,7 +1523,6 @@ mod _async_tasks {
     }
 
     /// The JS-thread half of an async fs operation.
-    #[derive(bun_jsc::JsAffine)]
     pub(crate) struct AsyncFSJs {
         pub(crate) completion: FsCompletion,
         pub(crate) tracker: AsyncTaskTracker,
@@ -2304,13 +2302,10 @@ mod _async_tasks {
         pub task: WorkPoolTask,
     }
 
-    bun_threading::owned_task!(ReaddirSubtask, task);
+    bun_threading::intrusive_work_task!(ReaddirSubtask, task);
 
-    impl ReaddirSubtask {
-        // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local
-        // is a false positive on this macro contract.
-        #[allow(clippy::boxed_local)]
-        fn run_owned(self: Box<Self>) {
+    impl OwnedTask for ReaddirSubtask {
+        fn run(self: Box<Self>) {
             let scan = self.readdir_task;
             scan.perform_work(Some(&self.basename));
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.

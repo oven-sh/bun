@@ -23,6 +23,7 @@
 static_assert(sizeof(ACCESS_DESCRIPTION) == 16 && offsetof(ACCESS_DESCRIPTION, method) == 0 && offsetof(ACCESS_DESCRIPTION, location) == 8);
 static_assert(sizeof(AES_KEY) == 244 && alignof(AES_KEY) == 4);
 static_assert(sizeof(ASN1_STRING) == 24 && offsetof(ASN1_STRING, length) == 0 && offsetof(ASN1_STRING, type) == 4 && offsetof(ASN1_STRING, data) == 8);
+static_assert(sizeof(ASN1_TYPE) == 16 && alignof(ASN1_TYPE) == 8 && offsetof(ASN1_TYPE, type) == 0 && offsetof(ASN1_TYPE, value) == 8);
 static_assert(sizeof(BN_GENCB) == 16 && alignof(BN_GENCB) == 8 && offsetof(BN_GENCB, arg) == 0 && offsetof(BN_GENCB, callback) == 8);
 static_assert(sizeof(CBB) == 48 && alignof(CBB) == 8);
 static_assert(sizeof(CBS) == 16 && alignof(CBS) == 8 && offsetof(CBS, data) == 0 && offsetof(CBS, len) == 8);
@@ -38,11 +39,9 @@ static_assert(ERR_LIB_SYS == 2 && ERR_LIB_BN == 3 && ERR_LIB_RSA == 4 && ERR_LIB
 static_assert(ERR_LIB_PEM == 9 && ERR_LIB_DSA == 10 && ERR_LIB_X509 == 11 && ERR_LIB_ASN1 == 12 && ERR_LIB_CONF == 13 && ERR_LIB_CRYPTO == 14 && ERR_LIB_EC == 15);
 static_assert(ERR_LIB_SSL == 16 && ERR_LIB_BIO == 17 && ERR_LIB_PKCS7 == 18 && ERR_LIB_X509V3 == 20 && ERR_LIB_RAND == 21 && ERR_LIB_ENGINE == 22 && ERR_LIB_OCSP == 23);
 static_assert(ERR_LIB_UI == 24 && ERR_LIB_COMP == 25 && ERR_LIB_ECDSA == 26 && ERR_LIB_ECDH == 27 && ERR_LIB_HMAC == 28 && ERR_LIB_CMS == 33 && ERR_LIB_USER == 34);
-static_assert(V_ASN1_CONSTRUCTED == 0x20 && V_ASN1_INTEGER == 2 && V_ASN1_BIT_STRING == 3 && V_ASN1_OBJECT == 6 && V_ASN1_UTF8STRING == 12 && V_ASN1_SEQUENCE == 16);
-static_assert(V_ASN1_NUMERICSTRING == 18 && V_ASN1_PRINTABLESTRING == 19 && V_ASN1_T61STRING == 20 && V_ASN1_IA5STRING == 22 && V_ASN1_UTCTIME == 23);
-static_assert(V_ASN1_GENERALIZEDTIME == 24 && V_ASN1_VISIBLESTRING == 26 && V_ASN1_UNIVERSALSTRING == 28 && V_ASN1_BMPSTRING == 30 && ASN1_STRFLGS_ESC_2253 == 1);
-static_assert(ASN1_STRFLGS_ESC_CTRL == 2 && ASN1_STRFLGS_UTF8_CONVERT == 0x10 && ASN1_STRFLGS_DUMP_ALL == 0x80 && ASN1_STRFLGS_DUMP_UNKNOWN == 0x100);
-static_assert(ASN1_STRFLGS_DUMP_DER == 0x200);
+static_assert(V_ASN1_CONSTRUCTED == 0x20 && V_ASN1_INTEGER == 2 && V_ASN1_BIT_STRING == 3 && V_ASN1_OBJECT == 6 && V_ASN1_SEQUENCE == 16);
+static_assert(ASN1_STRFLGS_ESC_2253 == 1 && ASN1_STRFLGS_ESC_CTRL == 2 && ASN1_STRFLGS_ESC_MSB == 4 && ASN1_STRFLGS_UTF8_CONVERT == 0x10);
+static_assert(XN_FLAG_SEP_MULTILINE == 4 << 16 && XN_FLAG_FN_SN == 0 && XN_FLAG_RFC2253 == 0x01110317);
 static_assert(BN_prime_checks_for_validation == 64);
 static_assert(BN_R_BITS_TOO_SMALL == 103 && DH_R_BAD_GENERATOR == 100 && EVP_R_UNSUPPORTED_ALGORITHM == 128);
 static_assert(EVP_R_NOT_XOF_OR_INVALID_LENGTH == 135 && PEM_R_BAD_PASSWORD_READ == 104 && PEM_R_NO_START_LINE == 110);

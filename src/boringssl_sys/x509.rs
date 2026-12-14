@@ -19,6 +19,9 @@ use crate::{
 };
 
 pub const EXFLAG_BCONS: u32 = 0x1;
+pub const XN_FLAG_SEP_MULTILINE: c_ulong = 4 << 16;
+pub const XN_FLAG_FN_SN: c_ulong = 0;
+pub const XN_FLAG_RFC2253: c_ulong = 0x0111_0317;
 const X509_V_OK: c_int = 0;
 const NID_ext_key_usage: c_int = 126;
 const NID_info_access: c_int = 177;
@@ -102,10 +105,10 @@ unsafe extern "C" {
     safe fn X509_verify(x509: &X509, pkey: &EVP_PKEY) -> c_int;
     fn X509_check_email(x509: &X509, chk: *const c_char, chklen: usize, flags: c_uint) -> c_int;
     fn X509_check_ip(x509: &X509, chk: *const u8, chklen: usize, flags: c_uint) -> c_int;
-    fn ASN1_STRING_print_ex(bio: *mut BIO, string: *const ASN1_STRING, flags: c_ulong) -> c_int;
+    safe fn X509_NAME_print_ex(bio: &BIO, name: &X509_NAME, indent: c_int, flags: c_ulong)
+    -> c_int;
     safe fn X509_NAME_entry_count(name: &X509_NAME) -> c_int;
     safe fn X509_NAME_ENTRY_get_object(entry: &X509_NAME_ENTRY) -> &ASN1_OBJECT;
-    safe fn X509_NAME_ENTRY_set(entry: &X509_NAME_ENTRY) -> c_int;
     fn ASN1_TIME_print(bio: &BIO, time: *const ASN1_STRING) -> c_int;
     fn ASN1_TIME_to_posix(time: *const ASN1_STRING, out: &mut i64) -> c_int;
     fn ASN1_INTEGER_to_BN(integer: *const ASN1_STRING, bn: *mut BIGNUM) -> Option<OwnedBignum>;
@@ -119,10 +122,14 @@ unsafe extern "C" {
 }
 
 impl X509_NAME {
-    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &X509_NAME_ENTRY> {
+    pub fn entries(&self) -> impl Iterator<Item = &X509_NAME_ENTRY> {
         // SAFETY: the name owns its entries.
         (0..X509_NAME_entry_count(self))
             .filter_map(|index| unsafe { X509_NAME_get_entry(self, index).as_ref() })
+    }
+
+    pub fn print(&self, flags: c_ulong) -> Option<BioBytes> {
+        BioBytes::new_with(|bio| X509_NAME_print_ex(bio, self, 0, flags) >= 0)
     }
 }
 
@@ -131,24 +138,13 @@ impl X509_NAME_ENTRY {
         X509_NAME_ENTRY_get_object(self)
     }
 
-    /// `X509_NAME_ENTRY_set`
-    pub fn rdn_index(&self) -> c_int {
-        X509_NAME_ENTRY_set(self)
-    }
-
-    pub fn print_value(&self, out: &mut BioBytes, flags: c_ulong) -> Option<()> {
-        // SAFETY: the entry owns the string, which is only read.
-        let len = unsafe {
-            ASN1_STRING_print_ex(out.as_mut_ptr(), X509_NAME_ENTRY_get_data(self), flags)
-        };
-        (len >= 0).then_some(())
-    }
-
-    /// The tag, and the contents.
-    pub fn value(&self) -> (c_int, &[u8]) {
-        // SAFETY: the entry owns the string.
-        let value = unsafe { &*X509_NAME_ENTRY_get_data(self) };
-        (value.r#type, value.as_bytes())
+    pub fn value_to_utf8(&self) -> Option<OpensslBytes> {
+        let mut utf8 = null_mut();
+        // SAFETY: the entry owns the string. The call allocates `len` bytes, or leaves `utf8` as it is.
+        unsafe {
+            let len = ASN1_STRING_to_UTF8(&raw mut utf8, X509_NAME_ENTRY_get_data(self));
+            OpensslBytes::from_raw(utf8, len as usize)
+        }
     }
 }
 

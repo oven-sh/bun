@@ -306,8 +306,8 @@ impl X509Certificate {
     pub(crate) fn get_signature_algorithm_oid<'a>(
         &self,
         heap: &JsHeap<'a>,
-    ) -> Result<'a, Text<'a>> {
-        heap.try_create_latin1_string(&x509::oid_to_text(self.x509.signature_algorithm()))
+    ) -> Result<'a, Option<Text<'a>>> {
+        create_optional_string(heap, x509::signature_algorithm_oid(&self.x509).as_deref())
     }
 
     pub(crate) fn get_subject_alt_name<'a>(

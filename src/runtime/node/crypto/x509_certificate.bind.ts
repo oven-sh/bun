@@ -36,7 +36,7 @@ export const X509Certificate = b.class({
     raw: { getter: b.bufferSource, ...cached },
     serialNumber: { getter: text, ...cached },
     signatureAlgorithm: { getter: text.optional, ...heapMember, throws: false },
-    signatureAlgorithmOid: { getter: text, ...heapMember },
+    signatureAlgorithmOid: { getter: text.optional, ...heapMember },
     subject: { getter: text.optional, ...cached },
     subjectAltName: { getter: text.optional, ...cached },
     toJSON: toPem,

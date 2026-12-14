@@ -46,14 +46,6 @@ impl NamedCurve {
         }
     }
 
-    pub(crate) fn oid(self) -> &'static [u8] {
-        match self {
-            Self::P256 => b"\x2a\x86\x48\xce\x3d\x03\x01\x07",
-            Self::P384 => b"\x2b\x81\x04\x00\x22",
-            Self::P521 => b"\x2b\x81\x04\x00\x23",
-        }
-    }
-
     /// `alg` of a JWK for ECDSA.
     pub(crate) fn jwk_alg(self) -> &'static str {
         match self {

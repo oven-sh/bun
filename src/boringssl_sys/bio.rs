@@ -25,32 +25,17 @@ type WritePrivateKeyFn<T> = unsafe extern "C" fn(
 unsafe extern "C" {
     safe fn BIO_s_mem() -> &'static BIO_METHOD;
     fn BIO_mem_contents(bio: *const BIO, out: &mut *const u8, out_len: &mut usize) -> c_int;
-    fn BIO_write_all(bio: *mut BIO, data: *const c_void, len: usize) -> c_int;
 }
 
 /// A memory BIO that is zeroed before it is freed.
 pub struct BioBytes(NonNull<BIO>);
 
 impl BioBytes {
-    pub fn new() -> Option<Self> {
-        BIO_new(BIO_s_mem()).map(Self)
-    }
-
     /// `None` unless `write` returns `true`.
     pub(crate) fn new_with(write: impl FnOnce(&BIO) -> bool) -> Option<Self> {
-        let this = Self::new()?;
+        let this = Self(BIO_new(BIO_s_mem())?);
         // SAFETY: it is alive, and nothing borrows the bytes yet.
         write(unsafe { this.0.as_ref() }).then_some(this)
-    }
-
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut BIO {
-        self.0.as_ptr()
-    }
-
-    pub fn append(&mut self, bytes: &[u8]) -> Option<()> {
-        // SAFETY: BoringSSL copies `bytes.len()` bytes.
-        let ok = unsafe { BIO_write_all(self.as_mut_ptr(), bytes.as_ptr().cast(), bytes.len()) };
-        (ok == 1).then_some(())
     }
 }
 
@@ -58,7 +43,7 @@ impl core::ops::Deref for BioBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         let (mut bytes, mut len) = (null(), 0);
-        // SAFETY: the `BIO` owns the bytes, and writing to it takes `&mut self`.
+        // SAFETY: the `BIO` owns the bytes, and only `new_with` writes to it.
         unsafe {
             BIO_mem_contents(self.0.as_ptr(), &mut bytes, &mut len);
             bun_core::ffi::slice(bytes, len)

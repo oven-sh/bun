@@ -1,19 +1,16 @@
 //! Certificates, as Node.js prints them.
 
-use core::ffi::{c_int, c_ulong};
 use std::borrow::Cow;
 use std::io::Write;
 
 use bun_alloc::AllocError;
 use bun_boringssl_sys::{
-    ASN1_OBJECT, ASN1_STRFLGS_DUMP_ALL, ASN1_STRFLGS_DUMP_DER, ASN1_STRFLGS_DUMP_UNKNOWN,
-    ASN1_STRFLGS_ESC_2253, ASN1_STRFLGS_ESC_CTRL, ASN1_STRFLGS_UTF8_CONVERT, BIGNUM, BioBytes,
-    ClearErrorOnReturn, ERR_LIB_PEM, ERR_PACK, ERR_get_error, ERR_peek_last_error, EXFLAG_BCONS,
-    GENERAL_NAME, GeneralName, MarkPopErrorOnReturn, MemBio, OBJ_nid2ln, OBJ_nid2sn, OpensslBytes,
-    OwnedX509, PEM_R_NO_START_LINE, SanLookup, V_ASN1_BMPSTRING, V_ASN1_GENERALIZEDTIME,
-    V_ASN1_IA5STRING, V_ASN1_NUMERICSTRING, V_ASN1_PRINTABLESTRING, V_ASN1_T61STRING,
-    V_ASN1_UNIVERSALSTRING, V_ASN1_UTCTIME, V_ASN1_UTF8STRING, V_ASN1_VISIBLESTRING, X509,
-    X509_NAME, X509_NAME_ENTRY,
+    ASN1_OBJECT, ASN1_STRFLGS_ESC_2253, ASN1_STRFLGS_ESC_CTRL, ASN1_STRFLGS_ESC_MSB,
+    ASN1_STRFLGS_UTF8_CONVERT, BIGNUM, BioBytes, ClearErrorOnReturn, ERR_LIB_PEM, ERR_PACK,
+    ERR_get_error, ERR_peek_last_error, EXFLAG_BCONS, GENERAL_NAME, GeneralName,
+    MarkPopErrorOnReturn, MemBio, OBJ_nid2sn, ObjectFormat, OpensslBytes, OwnedX509,
+    PEM_R_NO_START_LINE, SanLookup, X509, X509_NAME, X509_NAME_ENTRY, XN_FLAG_FN_SN,
+    XN_FLAG_RFC2253, XN_FLAG_SEP_MULTILINE,
 };
 use bun_core::RacyBytes;
 use bun_core::vec::{try_concat, try_extend};
@@ -57,150 +54,45 @@ pub fn parse_all(
     ))
 }
 
-/// `digits` are base 128. Takes quadratic time.
-fn write_large_component(digits: &[u8], mut offset: u64, text: &mut Vec<u8>) {
-    /// The largest power of 10 with `BASE * 128 <= u64::MAX`.
-    const BASE: u64 = 10u64.pow(17);
-    let mut limbs = Vec::new();
-    for &digit in digits {
-        let mut carry = u64::from(digit & 0x7f);
-        for limb in &mut limbs {
-            let value = *limb * 128 + carry;
-            (*limb, carry) = (value % BASE, value / BASE);
-        }
-        if carry != 0 {
-            limbs.push(carry);
-        }
-    }
-    for limb in &mut limbs {
-        let borrow = *limb < offset;
-        *limb = *limb + if borrow { BASE } else { 0 } - offset;
-        offset = borrow.into();
-    }
-    let mut limbs = limbs.iter().rev().skip_while(|&&it| it == 0);
-    _ = write!(text, ".{}", limbs.next().unwrap_or(&0));
-    limbs.for_each(|limb| _ = write!(text, "{limb:017}"));
+/// In dotted decimals, truncated to 255 bytes.
+pub fn oid_to_text(object: &ASN1_OBJECT) -> Option<Vec<u8>> {
+    (object.to_text(&mut [0; 256], ObjectFormat::Oid)).map(<[u8]>::to_vec)
 }
 
-/// In dotted decimals. `OBJ_obj2txt` gives up on a component of more than 64 bits, like a UUID.
-pub fn oid_to_text(object: &ASN1_OBJECT) -> Cow<'static, [u8]> {
-    /// OpenSSL's limit: 128 components of 32 bits (RFC 2578, 3.5).
-    const MAX_LENGTH: usize = (128 * 32usize).div_ceil(7);
-    const MAX_DIGITS_IN_U64: usize = 64 / 7;
-    if object.as_bytes().len() > MAX_LENGTH {
-        return UNSUPPORTED.into();
-    }
-    let mut text = Vec::new();
-    for digits in object.as_bytes().split_inclusive(|&it| it < 0x80) {
-        let value = (digits.len() <= MAX_DIGITS_IN_U64)
-            .then(|| (digits.iter()).fold(0, |acc, &it| acc << 7 | u64::from(it & 0x7f)));
-        let mut offset = 0;
-        // The first two components share their digits (X.690, 8.19.4).
-        if text.is_empty() {
-            let first = value.map_or(2, |it| (it / 40).min(2));
-            text.push(b'0' + first as u8);
-            offset = first * 40;
-        }
-        match value {
-            Some(component) => _ = write!(text, ".{}", component - offset),
-            None => write_large_component(digits, offset, &mut text),
-        }
-    }
-    text.into()
+/// `None` if it is longer than 127 bytes.
+pub fn signature_algorithm_oid(cert: &X509) -> Option<Vec<u8>> {
+    let _pop = MarkPopErrorOnReturn::new();
+    oid_to_text(cert.signature_algorithm()).filter(|it| it.len() < 128)
 }
 
-fn name_or_oid(
-    object: &ASN1_OBJECT,
-    nid_to_name: impl Fn(c_int) -> Option<bun_core::CStrRef<'static>>,
-) -> Cow<'static, [u8]> {
-    match object.nid().and_then(nid_to_name) {
-        Some(name) => name.to_cstr().to_bytes().into(),
-        None => oid_to_text(object),
+/// Like `CN`, or the object identifier, truncated to 79 bytes, if it has no name.
+pub fn attribute_type(entry: &X509_NAME_ENTRY) -> Option<Cow<'static, [u8]>> {
+    let object = entry.object();
+    match object.nid().and_then(OBJ_nid2sn) {
+        Some(name) => Some(name.to_cstr().to_bytes().into()),
+        None => Some(
+            object
+                .to_text(&mut [0; 80], ObjectFormat::Oid)?
+                .to_vec()
+                .into(),
+        ),
     }
-}
-
-/// Like `CN`, or the object identifier if it has no name.
-pub fn attribute_type(entry: &X509_NAME_ENTRY) -> Cow<'static, [u8]> {
-    name_or_oid(entry.object(), OBJ_nid2sn)
-}
-
-/// `None` if it is not text. `ASN1_STRING_to_UTF8` refuses a byte order mark, which the parser takes.
-pub fn attribute_value(
-    entry: &X509_NAME_ENTRY,
-) -> Result<Option<(Cow<'_, [u8]>, Charset)>, AllocError> {
-    fn encode_utf8(
-        code_points: impl ExactSizeIterator<Item = u32>,
-    ) -> Result<(Cow<'static, [u8]>, Charset), AllocError> {
-        let mut text = String::new();
-        (text.try_reserve_exact(4 * code_points.len())).map_err(|_| AllocError)?;
-        text.extend(
-            code_points.map(|it| char::from_u32(it).unwrap_or(char::REPLACEMENT_CHARACTER)),
-        );
-        Ok((text.into_bytes().into(), Charset::Utf8))
-    }
-    Ok(Some(match entry.value() {
-        (V_ASN1_UTF8STRING, text) => (text.into(), Charset::Utf8),
-        (
-            V_ASN1_NUMERICSTRING
-            | V_ASN1_PRINTABLESTRING
-            | V_ASN1_T61STRING
-            | V_ASN1_IA5STRING
-            | V_ASN1_UTCTIME
-            | V_ASN1_GENERALIZEDTIME
-            | V_ASN1_VISIBLESTRING,
-            text,
-        ) => (text.into(), Charset::Latin1),
-        (V_ASN1_UNIVERSALSTRING, text) => {
-            encode_utf8((text.as_chunks().0.iter()).map(|&it| u32::from_be_bytes(it)))?
-        }
-        (V_ASN1_BMPSTRING, text) => {
-            encode_utf8((text.as_chunks().0.iter()).map(|&it| u16::from_be_bytes(it).into()))?
-        }
-        _ => return Ok(None),
-    }))
-}
-
-/// `X509_NAME_print_ex`, without truncating or omitting long OIDs.
-fn print_name<'a>(
-    entries: impl Iterator<Item = &'a X509_NAME_ENTRY>,
-    multi_value_separator: &[u8],
-    rdn_separator: &[u8],
-    flags: impl Fn(&X509_NAME_ENTRY) -> c_ulong,
-) -> Option<BioBytes> {
-    let mut out = BioBytes::new()?;
-    let mut previous = None;
-    for entry in entries {
-        let rdn = entry.rdn_index();
-        match previous.replace(rdn) {
-            None => {}
-            Some(previous) if previous == rdn => out.append(multi_value_separator)?,
-            Some(_) => out.append(rdn_separator)?,
-        }
-        out.append(&attribute_type(entry))?;
-        out.append(b"=")?;
-        entry.print_value(&mut out, flags(entry))?;
-    }
-    Some(out)
 }
 
 pub fn print_name_multiline(name: &X509_NAME) -> Option<BioBytes> {
     let _pop = MarkPopErrorOnReturn::new();
-    print_name(name.entries(), b" + ", b"\n", |_| {
-        ASN1_STRFLGS_ESC_2253 | ASN1_STRFLGS_ESC_CTRL | ASN1_STRFLGS_UTF8_CONVERT
-    })
+    name.print(
+        ASN1_STRFLGS_ESC_2253
+            | ASN1_STRFLGS_ESC_CTRL
+            | ASN1_STRFLGS_UTF8_CONVERT
+            | XN_FLAG_SEP_MULTILINE
+            | XN_FLAG_FN_SN,
+    )
 }
 
-/// `XN_FLAG_RFC2253` minus the escapes that JSON quoting adds later.
+/// Without the escapes that JSON quoting adds later.
 fn print_name_rfc2253_within_json(name: &X509_NAME) -> Option<BioBytes> {
-    print_name(name.entries().rev(), b"+", b",", |entry| {
-        ASN1_STRFLGS_ESC_2253
-            | ASN1_STRFLGS_UTF8_CONVERT
-            | ASN1_STRFLGS_DUMP_DER
-            | match entry.object().nid() {
-                None => ASN1_STRFLGS_DUMP_ALL,
-                Some(_) => ASN1_STRFLGS_DUMP_UNKNOWN,
-            }
-    })
+    name.print(XN_FLAG_RFC2253 & !ASN1_STRFLGS_ESC_MSB & !ASN1_STRFLGS_ESC_CTRL)
 }
 
 pub struct AltName<'a> {
@@ -225,7 +117,9 @@ impl<'a> AltName<'a> {
                     charset: Charset::Utf8,
                 }));
             }
-            GeneralName::RegisteredId(id) => ("Registered ID", oid_to_text(id)),
+            GeneralName::RegisteredId(id) => {
+                ("Registered ID", oid_to_text(id).unwrap_or_default().into())
+            }
             GeneralName::Ip(octets) => ("IP Address", ip_to_text(octets)),
             GeneralName::OtherName => ("othername", unsupported),
             GeneralName::X400 => ("X400Name", unsupported),
@@ -309,8 +203,9 @@ pub fn for_each_info_access(
         let Some(location) = AltName::from_general_name(location)? else {
             return Ok(false);
         };
-        let nid_to_name = |nid| OBJ_nid2ln(nid).or_else(|| OBJ_nid2sn(nid));
-        f(&name_or_oid(method, nid_to_name), location)?;
+        let mut buf = [0; 80];
+        let method = method.to_text(&mut buf, ObjectFormat::NameOrOid);
+        f(method.unwrap_or_default(), location)?;
         has_any = true;
     }
     Ok(has_any)

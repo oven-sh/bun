@@ -46,14 +46,13 @@ fn create_text<'a>(heap: &JsHeap<'a>, text: &[u8], charset: Charset) -> Result<'
 fn create_x509_name<'a>(heap: &JsHeap<'a>, name: &X509_NAME) -> Result<'a, JsLocal<'a, JSObject>> {
     let mut attributes = StringArrayHashMap::<Vec<_>>::default();
     for entry in name.entries() {
-        if let Some(value) = x509::attribute_value(entry)? {
-            let key = x509::attribute_type(entry);
+        if let (Some(key), Some(value)) = (x509::attribute_type(entry), entry.value_to_utf8()) {
             attributes.get_or_put(&key)?.value_ptr.push(value);
         }
     }
     create_record(heap, &attributes, |values| match values {
-        [(text, charset)] => create_text(heap, text, *charset),
-        _ => (heap.create_array(values, |heap, it| create_text(heap, &it.0, it.1)))
+        [text] => create_text(heap, text, Charset::Utf8),
+        _ => (heap.create_array(values, |heap, it| create_text(heap, it, Charset::Utf8)))
             .map(JsLocal::as_value),
     })
 }
@@ -83,8 +82,8 @@ impl<'a> JsHeap<'a> {
         let Some(usages) = cert.extended_key_usage() else {
             return Ok(JsLocal::UNDEFINED);
         };
-        let array = self.create_array(usages.iter(), |heap, it| {
-            create_text(heap, &x509::oid_to_text(it), Charset::Latin1)
+        let array = self.create_array(usages.iter().filter_map(x509::oid_to_text), |heap, it| {
+            create_text(heap, &it, Charset::Latin1)
         });
         array.map(JsLocal::as_value)
     }

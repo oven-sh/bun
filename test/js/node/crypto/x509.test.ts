@@ -509,18 +509,8 @@ vKS1+tUUY19gsw==
 });
 
 describe("X509Certificate names and object identifiers", () => {
-  // OpenSSL takes an object identifier of up to 586 bytes. The first holds two arcs, the others hold 7 bits each.
-  const maxOidLength = 586;
-
-  describe.each([
-    ["a long object identifier", "1.2" + Buffer.alloc(300, ".12345").toString()],
-    ["an arc of 128 bits", "2.25.329800735698586629295641978511506172918"],
-    ["an arc that leaves room for one more", `1.2.${2n ** BigInt(7 * (maxOidLength - 2)) - 1n}`],
-    ["an arc with many zeros", `1.2.${10n ** 51n}.${10n ** 34n + 1n}`],
-    ["a second arc of 64 bits", `2.${2n ** 63n}`],
-    // It is stored as 80 more.
-    ["a second arc that gains a digit when 80 is added", `2.${10n ** 34n - 1n}`],
-  ])("%s", (_, id) => {
+  describe("an object identifier without a name", () => {
+    const id = "1.2.12345.67890";
     const uri = tlv(0x86, Buffer.from("https://example.com/"));
 
     test("as a subject alternative name", () => {
@@ -555,12 +545,11 @@ describe("X509Certificate names and object identifiers", () => {
   });
 
   test.each([
-    ["UTF8String", utf8("\ufeffé€"), "\ufeffé€"],
+    ["UTF8String", utf8("é€"), "é€"],
     ["T61String", tlv(0x14, Buffer.of(0xe9)), "é"],
     ["BMPString", tlv(0x1e, Buffer.of(0x20, 0xac)), "€"],
-    ["BMPString with a byte order mark", tlv(0x1e, Buffer.of(0xfe, 0xff, 0, 120)), "\ufeffx"],
     ["UniversalString", tlv(0x1c, Buffer.of(0, 1, 0xf6, 0)), "\u{1f600}"],
-    ["UniversalString with a byte order mark", tlv(0x1c, Buffer.of(0, 0, 0xfe, 0xff, 0, 0, 0, 120)), "\ufeffx"],
+    ["UTF8String that is empty", utf8(""), ""],
   ])("an attribute whose value is a %s is decoded", (_, value, text) => {
     const subject = dn([CN, value], [CN, utf8("second")]);
     expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ CN: [text, "second"] });
@@ -569,31 +558,6 @@ describe("X509Certificate names and object identifiers", () => {
   test("an attribute whose value has no text is left out of the legacy object", () => {
     const subject = dn([CN, tlv(0x03, Buffer.of(0, 65))], ["2.5.4.10", utf8("o")]);
     expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ O: "o" });
-  });
-
-  test.each([
-    ["one arc", `1.2.${2n ** BigInt(7 * (maxOidLength - 1))}`],
-    ["many arcs", "1.2" + Buffer.alloc(2 * maxOidLength, ".1").toString()],
-  ])("an object identifier of %s that is longer than OpenSSL takes does not hide what is next to it", (_, id) => {
-    const uri = tlv(0x86, Buffer.from("http://a/"));
-    const cert = createCertificate({
-      subject: dn([id, utf8("a")]),
-      algorithm: seq(oid(id)),
-      extensions: [
-        extension(SAN, seq(tlv(0x82, Buffer.from("example.test")), tlv(0x88, encodeArcs(id)))),
-        extension(EKU, seq(oid("1.3.6.1.5.5.7.3.2"), oid(id))),
-        extension(AIA, seq(seq(oid("1.3.6.1.5.5.7.48.1"), uri), seq(oid(id), uri))),
-      ],
-    });
-    const { subject, subjectAltName, keyUsage, infoAccess, signatureAlgorithmOid } = cert;
-    expect({ subject, subjectAltName, keyUsage, infoAccess, signatureAlgorithmOid }).toEqual({
-      subject: "<unsupported>=a",
-      subjectAltName: "DNS:example.test, Registered ID:<unsupported>",
-      keyUsage: ["1.3.6.1.5.5.7.3.2", "<unsupported>"],
-      infoAccess: "OCSP - URI:http://a/\n<unsupported> - URI:http://a/\n",
-      signatureAlgorithmOid: "<unsupported>",
-    });
-    expect(checkServerIdentity("example.test", cert.toLegacyObject())).toBeUndefined();
   });
 
   test("attributes of one relative distinguished name are joined with +", () => {

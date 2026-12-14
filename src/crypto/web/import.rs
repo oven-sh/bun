@@ -1,8 +1,10 @@
 //! `importKey()`, `getPublicKey()`, `toCryptoKey()` and structured clone.
 
+use core::ffi::c_int;
+
 use bun_boringssl_sys::{
-    CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, EC_KEY, EVP_PKEY, OwnedEvpPkey, RSA,
-    RsaPrivateComponents,
+    Asn1Value, CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, EC_KEY, EVP_PKEY, EVP_PKEY_EC,
+    MarkPopErrorOnReturn, OwnedAsn1Sequence, OwnedEvpPkey, RSA, RsaPrivateComponents,
 };
 use bun_core::{RacyBytes, SensitiveBytes};
 
@@ -12,8 +14,8 @@ use super::{
     KeyUsages, NormalizedAlgorithm, Params, Result, extract_public_key, named_curve,
 };
 use crate::ec::{self, NamedCurve};
+use crate::jwk;
 use crate::key::{AsymmetricAlgorithm, Key, KeyType, OKP_PRIVATE_KEY_LENGTH};
-use crate::{der, jwk};
 
 #[derive(Clone, Copy)]
 pub enum KeyData<'a> {
@@ -23,21 +25,22 @@ pub enum KeyData<'a> {
     KeyObject(&'a Key),
 }
 
-/// The OID of the curve, and the point. `EVP_parse_public_key` does not know `id-ecDH` (RFC 5480, 2.1.2).
-fn parse_ec_spki(mut spki: &[u8], algorithm: Algorithm) -> Option<(&[u8], &[u8])> {
-    const ID_EC_PUBLIC_KEY: &[u8] = b"\x2a\x86\x48\xce\x3d\x02\x01";
+/// The NID of the curve, and the point. `EVP_parse_public_key` does not know `id-ecDH` (RFC 5480, 2.1.2).
+fn parse_ec_spki(mut spki: &[u8], algorithm: Algorithm) -> Option<(Option<c_int>, Vec<u8>)> {
+    use Asn1Value::{BitString, Object, Sequence};
     const ID_EC_DH: &[u8] = b"\x2b\x81\x04\x01\x0c";
-    let mut info = der::take_contents(&mut spki, der::SEQUENCE)?;
-    let mut identifier = der::take_contents(&mut info, der::SEQUENCE)?;
-    let oid = der::take_contents(&mut identifier, der::OBJECT)?;
-    let curve = der::take_contents(&mut identifier, der::OBJECT)?;
-    let (&unused_bits, point) = der::take_contents(&mut info, der::BIT_STRING)?.split_first()?;
-    let is_valid = spki.is_empty()
-        && u32::from(unused_bits) <= point.last()?.trailing_zeros().min(7)
-        && info.is_empty()
-        && identifier.is_empty()
-        && (oid == ID_EC_PUBLIC_KEY || (oid == ID_EC_DH && algorithm == Algorithm::Ecdh));
-    is_valid.then_some((curve, point))
+    let _pop = MarkPopErrorOnReturn::new();
+    let info = OwnedAsn1Sequence::parse(&mut spki).filter(|_| spki.is_empty())?;
+    let [Sequence(mut identifier), BitString(point)] = info.elements()? else {
+        return None;
+    };
+    let identifier = OwnedAsn1Sequence::parse(&mut identifier)?;
+    let [Object(oid), Object(curve)] = identifier.elements()? else {
+        return None;
+    };
+    let is_supported = oid.nid() == Some(EVP_PKEY_EC)
+        || (oid.as_bytes() == ID_EC_DH && algorithm == Algorithm::Ecdh);
+    is_supported.then(|| (curve.nid(), point.to_vec()))
 }
 
 /// What follows an RSA key is ignored.
@@ -173,14 +176,14 @@ fn import_asymmetric(
             Key::Private(check_parsed_key(parse_pkcs8(&bytes, class)?, normalized)?)
         }
         (KeyData::Bytes(KeyFormat::Spki, _), _, &Params::NamedCurve(Some(curve)))
-            if let Some((oid, point)) = parse_ec_spki(&bytes, algorithm) =>
+            if let Some((nid, point)) = parse_ec_spki(&bytes, algorithm) =>
         {
             ensure(
-                oid == curve.oid(),
+                nid == Some(curve.nid()),
                 ErrorKind::DataError,
                 NAMED_CURVE_MISMATCH,
             )?;
-            Key::Public(ec::import_raw_public(curve.nid(), point).ok_or_else(|| {
+            Key::Public(ec::import_raw_public(curve.nid(), &point).ok_or_else(|| {
                 Error::invalid_key_data(Cause::from_error_queue(READ_SPKI_FAILED))
             })?)
         }

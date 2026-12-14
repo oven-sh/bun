@@ -12,6 +12,7 @@ use bun_sema::program::Sym;
 
 use super::{FunctionLowering, parameters};
 use crate::builtins::id::BuiltinId;
+use crate::builtins::table;
 use crate::diagnostic_codes::Code;
 use crate::ir::generated::{BlockFrequency, ECMAMode, ModuleKind};
 use crate::ir::{BlockId, FunctionKey, PropertyKeyId, StringId, TypeTable, ValueId, VariableKey};
@@ -380,8 +381,10 @@ pub(in crate::lower) fn lower_member(
     if lowering.file.inputs.options.uses_threads
         && let (ExprKind::Ident(holder), MemberKey::Name(key)) = (hir[object].kind, member)
         && matches!(lowering.file.bound.binding(object), Binding::Free)
-        && lowering.file.queries.atom_bytes(holder) == b"Thread"
-        && lowering.file.queries.atom_bytes(key) == b"current"
+        && let Some(holder) = lowering.file.inputs.builtin_names.get(holder)
+        && let Some(key) = lowering.file.inputs.builtin_names.get(key)
+        && table::global(holder) == Some(BuiltinId::Thread)
+        && table::own_member(BuiltinId::Thread, key) == Some(BuiltinId::ThreadCurrent)
     {
         return lowering.emit_builtin_call(BuiltinId::PrivateGlobalsThreadBehindStandIn, &[value]);
     }

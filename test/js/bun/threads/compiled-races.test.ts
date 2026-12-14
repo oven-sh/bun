@@ -4,6 +4,7 @@ import { statSync } from "node:fs";
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
+import { expectCompiledRaceToPrint } from "./schedules";
 
 const run = (...cmd: string[]) => runWith({}, ...cmd);
 
@@ -1303,6 +1304,31 @@ test("a row that is only read becomes a prototype while a loop caches its places
     console.log(reader.join(), heir.p);
   `;
   expect(await compileAndRun(text)).toEqual({ stdout: "0 2\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+// With a store under a name out of a table, such a key is looked for in Object.prototype, which only a context can change.
+test("a function is used as a key while another thread changes Object.prototype", async () => {
+  const text = `
+    import { runInNewContext } from "node:vm";
+    const names = { a: "x", b: "y" };
+    class Point { x = 0; y = 0; set(key, value) { this[names[key]] = value; } }
+    new Point().set(process.argv[9] ?? "a", 1);
+    const [read, change] = runInNewContext(\`
+      const key = Object.assign(() => {}, { toString: () => "key" }), holder = { key: 1 };
+      [() => holder[key], round => {
+        for (let i = 0; i < 300; i++) Object.prototype["p" + round + i] = i;
+        for (let i = 0; i < 300; i++) delete Object.prototype["p" + round + i];
+      }]\`);
+    const end = Date.now() + 500;
+    const readers = [1, 2, 3].map(() => new Thread(() => {
+      let wrong = 0;
+      do wrong += read() !== 1; while (Date.now() < end);
+      return wrong;
+    }));
+    for (let round = 0; Date.now() < end; round++) change(round);
+    console.log(readers.map(reader => reader.join()).join());
+  `;
+  await expectCompiledRaceToPrint({ "main.mjs": text }, "0,0,0\n");
 }, 120_000);
 
 test("Threads of a node:vm context that share a VM each have their own RegExp.$1", async () => {

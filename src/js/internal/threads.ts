@@ -156,7 +156,7 @@ function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void
 }
 
 /** Like `then`, but the handlers run on the thread that adds them. */
-function withHandlersOnThisThread<Then extends Function>(then: Then): Then {
+function withHandlersOnThisThread<Then extends (...args: any[]) => unknown>(then: Then): Then {
   return function (this: unknown, onFulfilled: () => unknown, onRejected: () => unknown) {
     return then.$call(this, onThisThread(onFulfilled), onThisThread(onRejected));
   } as Function as Then;

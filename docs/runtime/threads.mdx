@@ -599,6 +599,8 @@ createServer(async (req, res) => {
 });
 ```
 
+Make a new server object for each thread that listens, also if the one before it has closed its own. An `http2.createSecureServer({ allowHTTP1: true })` that has served HTTP/1 on one thread throws a `ConcurrentAccessError` on the next, from `close()` and from the timer that checks for slow requests.
+
 A histogram from `monitorEventLoopDelay()` measures the event loop of the thread that enabled it, and stops when that thread ends.
 
 A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.

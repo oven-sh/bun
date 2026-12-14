@@ -1767,9 +1767,6 @@ impl<'a, T> JsLocal<'a, T> {
 /// A [`JsWrapper`] that outlives its call, as a GC root. The accessors panic once the VM is closed: the rest of its teardown destroys rooted cells too.
 pub struct StrongWrapper<T>(Strong, PhantomData<*const T>);
 
-// SAFETY: a `Strong`.
-unsafe impl<T> crate::job::JsAffine for StrongWrapper<T> {}
-
 fn rooted_value(root: &Strong) -> JSValue {
     assert!(VirtualMachine::get_or_null().is_some_and(|vm| !vm.closed()));
     root.get()

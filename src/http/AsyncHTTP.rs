@@ -55,7 +55,7 @@ struct OriginalClientState<'a> {
 
 bun_core::intrusive_field!(AsyncHTTP<'static>, next: bun_threading::Link<Self>);
 
-// SAFETY: the fields that only the HTTP thread may use are `None` outside a request attempt, `signals` points
+// SAFETY: the fields that only the HTTP thread may use are `None` or empty outside a request attempt, `signals` points
 // to atomics, and the owner is `Send`.
 unsafe impl Send for AsyncHTTP<'static> {}
 

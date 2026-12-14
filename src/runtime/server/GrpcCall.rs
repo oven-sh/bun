@@ -124,7 +124,7 @@ impl Stream {
 pub(crate) struct GrpcCall {
     ref_count: Cell<u32>,
     /// Strong while there is a `stream`.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     global: GlobalRef,
     context: ContextId,
     /// `None` once the call has ended.
@@ -199,7 +199,7 @@ impl GrpcCall {
         let (global, config) = (server.global_this(), server.config());
         let call = RefPtr::new(GrpcCall {
             ref_count: Cell::new(1),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             global: GlobalRef::new(global),
             context: server.context_id(),
             stream: JsCell::new(None),
@@ -270,7 +270,7 @@ impl GrpcCall {
     }
 
     fn start(&self, request: JSValue) {
-        let Some(this) = self.this_value.get().try_get() else {
+        let Some(this) = self.this_value.try_get() else {
             return;
         };
         let Some(start) = js::start_take_cached(this, &self.global) else {
@@ -319,7 +319,7 @@ impl GrpcCall {
         });
         if self.waits_for_request.get() && (is_last || self.has_next()) {
             self.waits_for_request.set(false);
-            self.notify(self.this_value.get().try_get(), Event::Readable);
+            self.notify(self.this_value.try_get(), Event::Readable);
         }
         self.control_flow();
     }
@@ -441,7 +441,7 @@ impl GrpcCall {
     }
 
     fn on_aborted(&self) {
-        let this = self.this_value.get().try_get();
+        let this = self.this_value.try_get();
         let _stream = self.detach();
         let failure = Failure::new(status::CANCELLED, "The call was cancelled");
         self.interruption.set(Some(failure));
@@ -454,7 +454,7 @@ impl GrpcCall {
     }
 
     fn interrupt(&self, failure: Failure) {
-        let this = self.this_value.get().try_get();
+        let this = self.this_value.try_get();
         if self.finish(failure.code, failure.message.as_bytes(), None) {
             self.interruption.set(Some(failure));
             self.notify(this, Event::Interrupted);
@@ -475,13 +475,13 @@ impl GrpcCall {
         }
         self.received.set(Vec::new());
         self.consumed.set(0);
-        self.this_value.with_mut(JsRef::downgrade);
+        self.this_value.downgrade();
         Some(stream)
     }
 
     /// False if the call had ended already.
     fn finish(&self, code: u8, message: &[u8], frame: Option<&[u8]>) -> bool {
-        let this = self.this_value.get().try_get();
+        let this = self.this_value.try_get();
         let Some(stream) = self.detach() else {
             return false;
         };
@@ -619,7 +619,7 @@ impl GrpcCall {
         let Some(stream) = self.stream.get() else {
             return false;
         };
-        let this = self.this_value.get().try_get();
+        let this = self.this_value.try_get();
         self.write_headers(this, stream.response());
         let response = stream.response.get();
         if let WriteResult::WantMore(_) = response.write(frame) {
@@ -632,7 +632,7 @@ impl GrpcCall {
                 let call = unsafe { RefPtr::init_ref(call) };
                 // Or else the handler writes again before uWS returns to the event loop.
                 let _entered = (call.global.bun_vm()).enter_event_loop_scope_without_checkpoint();
-                call.notify(call.this_value.get().try_get(), Event::Writable);
+                call.notify(call.this_value.try_get(), Event::Writable);
                 true
             },
             self.as_ptr(),

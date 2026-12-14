@@ -45,13 +45,6 @@ use crate::{
     LinkerGraph, MangledProps, StableRef, WrapKind,
 };
 
-/// `bun_event_loop` is a
-/// lower-tier crate, so the bundler can name the real enum (the `Js` arm
-/// holds an erased `*mut jsc::EventLoop` driven through a vtable). Stored as
-/// a pointer because the bundle borrows the loop owned by the
-/// runtime.
-pub type EventLoop = Option<core::ptr::NonNull<bun_event_loop::AnyEventLoop>>;
-
 bun_core::declare_scope!(LinkerCtx, visible);
 bun_core::declare_scope!(TreeShake, hidden);
 
@@ -124,7 +117,7 @@ pub(crate) struct LinkerContext<'l, 'a> {
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
 // framework, and get their `Worker` from the pool, which locks its map. What the rows of
 // `bundle.graph.ast` point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
-// Workers do not access the transpilers' log.
+// Workers do not access the transpilers' log, and only test whether `dev_server` is `Some`.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
 impl<'l, 'a> LinkerContext<'l, 'a> {

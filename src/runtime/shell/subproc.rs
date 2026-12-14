@@ -299,8 +299,7 @@ impl ShellSubprocess {
         shellio: &ShellIO,
         mut spawn_args: SpawnArgs<'_>,
         cmd: NodeId,
-        notify_caller_process_already_exited: &mut bool,
-    ) -> sh::Result<AliasableBox<Self>> {
+    ) -> sh::Result<(AliasableBox<Self>, Spawned)> {
         let event_loop = interp.event_loop;
         let cmd_parent = CmdHandle {
             interp: ShellInterpreterPtr::new(interp),
@@ -326,7 +325,11 @@ impl ShellSubprocess {
             #[cfg(unix)]
             no_sigpipe,
             #[cfg(windows)]
-            inherits_all_handles: matches!(event_loop, EventLoopHandle::Mini(_)),
+            inherited_handles: if matches!(event_loop, EventLoopHandle::Mini(_)) {
+                bun_sys::windows::process::InheritedHandles::All
+            } else {
+                bun_sys::windows::process::InheritedHandles::Explicit(None)
+            },
             ..Default::default()
         };
 
@@ -403,9 +406,10 @@ impl ShellSubprocess {
             }
         }
 
-        if this.process.watch().is_err() {
-            *notify_caller_process_already_exited = true;
-        }
+        let spawned = match this.process.watch() {
+            Ok(()) => Spawned::Watched,
+            Err(_) => Spawned::Unwatched,
+        };
 
         match this.stdin.as_ref().map(|stdin| stdin.start(event_loop)) {
             None | Some(Ok(PipeState::Open)) => {}
@@ -418,8 +422,15 @@ impl ShellSubprocess {
 
         log!("returning");
 
-        Ok(this)
+        Ok((this, spawned))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spawned {
+    Watched,
+    /// No exit event will come, so the caller has to [reap](ShellSubprocess::reap) it.
+    Unwatched,
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -450,8 +461,18 @@ pub(crate) struct SpawnArgs<'a> {
 impl<'a> SpawnArgs<'a> {
     pub(crate) fn default<const IS_SYNC: bool>(
         arena: &'a Arena,
-        event_loop: EventLoopHandle,
+        interp: &'a ShellInterpreter,
     ) -> SpawnArgs<'a> {
+        let path = match interp.event_loop {
+            EventLoopHandle::Js { .. } => jsc::virtual_machine::VirtualMachine::get()
+                .env_loader()
+                .get(b"PATH"),
+            #[cfg(windows)]
+            EventLoopHandle::Mini(_) => interp.inherited_path(),
+            // `fill_env` reads `PATH` from `export_env`.
+            #[cfg(not(windows))]
+            EventLoopHandle::Mini(_) => None,
+        };
         let mut out = SpawnArgs {
             arena,
             argv: Vec::new(),
@@ -466,16 +487,10 @@ impl<'a> SpawnArgs<'a> {
             // has no PATH). PATH="" (explicit empty) is preserved — that's a
             // deliberate "search nothing" and substituting a default would
             // change argv[0] resolution on existing platforms.
-            // SAFETY: `event_loop.env()` returns the long-lived `*mut Loader`
-            // owned by the VM (valid for the lifetime of the spawn args).
-            path: unsafe {
-                if let Some(p) = (*event_loop.env()).get(b"PATH") {
-                    p
-                } else if cfg!(unix) {
-                    BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes()
-                } else {
-                    b""
-                }
+            path: match path {
+                Some(path) => path,
+                None if cfg!(unix) => BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes(),
+                None => b"",
             },
             // .ipc_mode = IPCMode.none,
             // .ipc_callback = .zero,

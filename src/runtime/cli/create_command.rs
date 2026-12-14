@@ -7,7 +7,7 @@ use bun_archive::{Archiver, archiver};
 use bun_clap as clap;
 use bun_core::Progress::{NodeId, Progress};
 use bun_core::{Global, Output, pretty_error, pretty_errorln};
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_dotenv as DotEnv;
 use bun_http as HTTP;
 use bun_js_printer as JSPrinter;
@@ -302,7 +302,7 @@ impl CreateCommand {
 
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();
-        // Process-lifetime: every mini event loop (the tasks', a Windows spawn's) keeps a pointer to it.
+        // Leaked: `set_instance` stores the pointer for the lifetime of the process.
         let env_loader: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
         DotEnv::set_instance(std::ptr::from_mut::<DotEnv::Loader>(env_loader));
 
@@ -471,22 +471,10 @@ impl CreateCommand {
                 };
 
                 {
-                    // The overwrite list boxes its keys itself: a view of the path is enough.
-                    struct OverwriteListAppender {
-                        buf: Vec<u8>,
-                    }
-                    impl bun_archive::ArchiveAppender for OverwriteListAppender {
-                        fn append(&mut self, path: &[u8]) -> Result<&[u8], bun_archive::Error> {
-                            self.buf.clear();
-                            self.buf.extend_from_slice(path);
-                            Ok(&self.buf)
-                        }
-                    }
-                    Archiver::get_overwriting_file_list::<OverwriteListAppender, 1>(
+                    Archiver::get_overwriting_file_list::<1>(
                         &tarball_buf_list,
                         destination,
                         &mut archive_context,
-                        &mut OverwriteListAppender { buf: Vec::new() },
                         &mut |path: &[u8]| {
                             template_has_dot_gitignore |= path == b".gitignore";
                             leaves_destination(destination, path, create_options.overwrite)
@@ -655,8 +643,7 @@ impl CreateCommand {
                             }
                         };
 
-                        package_json_contents =
-                            MutableString::init(usize::try_from(size).expect("int cast"))?;
+                        package_json_contents = MutableString::init(usize::lossless_from(size))?;
                         // Set len to capacity so the buffer is readable.
                         let cap = package_json_contents.list.capacity();
                         package_json_contents.list.resize(cap, 0);
@@ -765,11 +752,11 @@ impl CreateCommand {
                     }
                 };
                 let indentation = parsed.indentation;
-                let mut package_json_expr = parsed.root;
+                let package_json_expr = parsed.root;
 
-                if package_json_expr.data.e_object().is_none() {
+                let Some(mut root_object) = package_json_expr.data.e_object() else {
                     break 'process_package_json;
-                }
+                };
 
                 if log.has_errors() {
                     let _ = log.print(Output::error_writer());
@@ -793,21 +780,13 @@ impl CreateCommand {
                     }
                 }
 
-                package_json_expr
-                    .data
-                    .e_object_mut()
-                    .expect("infallible: variant checked")
-                    .is_single_line = false;
+                root_object.is_single_line = false;
 
                 {
                     use bun_ast::ExprData as LExprData;
                     let mut i: usize = 0;
                     let mut property_i: usize = 0;
-                    let props = &mut package_json_expr
-                        .data
-                        .e_object_mut()
-                        .expect("infallible: variant checked")
-                        .properties;
+                    let props = &mut root_object.properties;
                     while i < props.len_u32() as usize {
                         let key_expr = props.slice()[i].key.unwrap();
                         let key = key_expr
@@ -1251,43 +1230,42 @@ fn file_copier_copy(
         {
             use bun_sys::windows::Win32ErrorExt as _;
 
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
-                continue;
-            }
+            let is_directory = match entry.kind {
+                bun_sys::FileKind::Directory => true,
+                bun_sys::FileKind::File => false,
+                _ => continue,
+            };
 
             let dst: &bun_core::WStr = &destination.push_scoped(entry.path);
             let src: &bun_core::WStr = &template.push_scoped(entry.path);
 
-            match entry.kind {
-                bun_sys::FileKind::Directory => {
-                    if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
-                        let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
-                    }
+            if is_directory {
+                if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
+                    let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
                 }
-                bun_sys::FileKind::File => {
-                    scopeguard::defer! { progress.complete_one(NodeId::Root) }
-                    let mut result = bun_sys::windows::CopyFileW(src, dst, false);
-                    if result.is_err()
-                        && let Some(entry_dirname) = bun_paths::dirname(entry.path)
-                    {
-                        let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
-                        result = bun_sys::windows::CopyFileW(src, dst, false);
-                    }
-                    if let Err(err) = result {
-                        Output::err(
-                            err.to_e(),
-                            "failed to copy file {}",
-                            format_args!(
-                                "{}",
-                                bun_core::fmt::fmt_os_path(entry.path, Default::default())
-                            ),
-                        );
-                        progress.end();
-                        progress.refresh();
-                        Global::crash();
-                    }
-                }
-                _ => unreachable!(),
+                continue;
+            }
+
+            scopeguard::defer! { progress.complete_one(NodeId::Root) }
+            let mut result = bun_sys::windows::CopyFileW(src, dst, false);
+            if result.is_err()
+                && let Some(entry_dirname) = bun_paths::dirname(entry.path)
+            {
+                let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
+                result = bun_sys::windows::CopyFileW(src, dst, false);
+            }
+            if let Err(err) = result {
+                Output::err(
+                    err.to_e(),
+                    "failed to copy file {}",
+                    format_args!(
+                        "{}",
+                        bun_core::fmt::fmt_os_path(entry.path, Default::default())
+                    ),
+                );
+                progress.end();
+                progress.refresh();
+                Global::crash();
             }
 
             continue;
@@ -1346,41 +1324,20 @@ fn exit_copy_failed(err: bun_sys::Error, path: &[u8], progress: &Progress) -> ! 
     Global::crash();
 }
 
-struct Analyzer<'a> {
-    overwrite: bool,
-    entry_point: &'a [u8],
-    progress: &'a Progress,
-}
-
-impl bun_bundler::bundle_v2::OnDependenciesAnalyze for Analyzer<'_> {
-    fn on_analyze(
-        &mut self,
-        result: &mut bun_bundler::bundle_v2::DependenciesScannerResult<'_, '_>,
-    ) -> Result<(), bun_bundler::Error> {
-        self.progress.end();
-
-        SourceFileProjectGenerator::generate(self.overwrite, self.entry_point, result)
-            .map_err(Into::into)
-    }
-}
-
 fn run_on_entry_point(
     ctx: Command::Context<'_>,
     overwrite: bool,
     entry_point: &[u8],
     progress: &Progress,
 ) -> crate::Result<()> {
-    let mut analyzer = Analyzer {
-        overwrite,
-        entry_point,
-        progress,
-    };
-
-    let mut fetcher = bun_bundler::bundle_v2::DependenciesScanner {
-        analyzer: &mut analyzer,
+    let fetcher = crate::cli::build_command::DependenciesScanner {
+        analyze: &mut |_, result| {
+            progress.end();
+            SourceFileProjectGenerator::generate(overwrite, entry_point, result).map_err(Into::into)
+        },
         entry_points: vec![Box::<[u8]>::from(entry_point)].into_boxed_slice(),
     };
-    crate::cli::build_command::BuildCommand::exec(ctx, Some(&mut fetcher))
+    crate::cli::build_command::BuildCommand::exec(ctx, Some(fetcher))
 }
 
 pub(crate) struct Example {
@@ -1460,7 +1417,7 @@ impl Example {
             let mut iter = bun_sys::dir_iterator::iterate(folder.fd());
 
             while let Ok(Some(entry)) = iter.next() {
-                if entry.kind != bun_sys::FileKind::Directory
+                if entry.kind() != bun_sys::FileKind::Directory
                     || SKIP_DIRS.contains(&entry.name.slice())
                 {
                     continue;
@@ -1556,7 +1513,6 @@ impl Example {
             })?;
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
         let mut mutable = MutableString::default();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1565,7 +1521,6 @@ impl Example {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1638,17 +1593,12 @@ impl Example {
             &url_buf[..written]
         });
 
-        let mut http_proxy: Option<URL<'static>> = env_loader
-            .get_http_proxy_for(&api_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         let mut async_http = HTTP::AsyncHTTP::init_sync(
             HTTP::Method::GET,
             api_url,
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1721,10 +1671,6 @@ impl Example {
 
         let parsed_tarball_url = URL::parse(tarball_url);
 
-        http_proxy = env_loader
-            .get_http_proxy_for(&parsed_tarball_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         refresher.maybe_refresh();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1733,7 +1679,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1765,8 +1710,6 @@ impl Example {
         progress: Option<&mut Progress>,
     ) -> crate::Result<Vec<Example>> {
         let url = URL::parse(Self::EXAMPLES_URL);
-        let http_proxy = env_loader.get_http_proxy_for(&url);
-
         // Never freed because the returned `Example` names borrow from the body.
         let mutable: &'static mut MutableString =
             crate::cli::cli_arena().alloc(MutableString::default());
@@ -1781,7 +1724,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );

@@ -10,14 +10,15 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::api::h2::connection::{Connection, FeedEnd, Role, Sink, lib_error};
+use crate::api::h2::field_checks::Section;
 use crate::api::h2::inbound_fields::InboundFields;
-use crate::api::h2::outbound_fields::{BlockRole, collect_fields, header_value_bytes};
+use crate::api::h2::outbound_fields::{BlockRole, Staging, collect_fields, header_value_bytes};
 use crate::api::h2::stream::{
     OpenedBy, PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
 };
 use crate::api::socket::{TCPSocket, TLSSocket};
 use crate::node::{Encoding, StringOrBuffer};
-use crate::socket::{NativeCallbacks, NewSocket};
+use crate::socket::NewSocket;
 use bstr::BStr;
 use bun_collections::{ByteVecExt, HiveArrayFallback, VecExt, recycle_vec};
 use bun_core::scoped::ScopedFlag as _;
@@ -39,7 +40,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws_sys::UsIoVec;
 
 use crate::generated_bindgen::h2_frame_parser::{
@@ -67,7 +68,7 @@ enum BunSocket {
 
 /// What ties the parser to a socket.
 enum Link<const SSL: bool> {
-    /// The parser is the socket's native callback: the socket detaches it before it is freed.
+    /// The parser is the socket's `h2`: the socket detaches it before it is freed.
     Callback(bun_ptr::BackRef<NewSocket<SSL>>),
     /// That slot was taken, so the parser only writes.
     WriteOnly(RefPtr<NewSocket<SSL>>),
@@ -75,7 +76,7 @@ enum Link<const SSL: bool> {
 
 impl<const SSL: bool> Link<SSL> {
     fn new(socket: &NewSocket<SSL>, h2: RefPtr<H2FrameParser>) -> Self {
-        if socket.attach_native_callback(NativeCallbacks::H2(h2)) {
+        if socket.attach_h2(h2) {
             Self::Callback(bun_ptr::BackRef::new(socket))
         } else {
             Self::WriteOnly(socket.ref_guard())
@@ -93,7 +94,7 @@ impl<const SSL: bool> Link<SSL> {
 impl<const SSL: bool> Drop for Link<SSL> {
     fn drop(&mut self) {
         if let Self::Callback(socket) = self {
-            socket.detach_native_callback();
+            socket.detach_h2();
         }
     }
 }
@@ -548,7 +549,7 @@ impl Drop for Keepalive {
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// interior mutability via `Cell` / `JsCell`.
 #[derive(bun_ptr::RefCounted)]
 #[ref_count(destroy = Self::release)]
 pub(crate) struct H2FrameParser {
@@ -622,14 +623,14 @@ pub(crate) struct H2FrameParser {
     native_keepalives: Cell<u32>,
 
     /// Held while the deferred flush is registered.
-    auto_flush_ref: JsCell<Option<RefPtr<Self>>>,
+    auto_flush_ref: Cell<Option<RefPtr<Self>>>,
 
     engine: Connection,
     /// Frames written, for the perf_hooks session entry.
     frames_sent: Cell<u64>,
     /// Unconsumed inbound tail (the engine holds no reassembly buffer — design B): bytes after the
     /// last complete frame are kept here and prepended to the next read().
-    inbound_tail: JsCell<Vec<u8>>,
+    inbound_tail: Cell<Vec<u8>>,
     /// Read cursor into `inbound_tail` while a batch has its remainder parked there, otherwise 0.
     inbound_tail_pos: Cell<usize>,
     /// `DeferredTaskQueue::passes` at the last `hold_answers_until_caller_returns`.
@@ -1319,14 +1320,12 @@ impl H2FrameParser {
         result: i32,
     ) -> (usize, usize) {
         let total = pending.len() - offset;
-        let written: usize = if result < 0 {
+        let written = usize::try_from(result).unwrap_or_else(|_| {
             if Self::is_transport_fatal_write_result(result) {
                 self.note_transport_write_fatal();
             }
             0
-        } else {
-            usize::try_from(result).expect("int cast")
-        };
+        });
         if written < total {
             // The rest goes back in front of whatever a re-entrant write buffered meanwhile.
             let reentrant_offset = self.write_buffer_offset.replace(offset + written);
@@ -1352,14 +1351,12 @@ impl H2FrameParser {
             let result: i32 = socket.write_maybe_corked(
                 &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
             );
-            let written: u32 = if result < 0 {
+            let written = u32::try_from(result).unwrap_or_else(|_| {
                 if Self::is_transport_fatal_write_result(result) {
                     self.note_transport_write_fatal();
                 }
                 0
-            } else {
-                u32::try_from(result).expect("int cast")
-            };
+            });
 
             if (written as usize) < buffer_len {
                 self.write_buffer_offset
@@ -1398,14 +1395,12 @@ impl H2FrameParser {
                 let result: i32 = socket.write_maybe_corked(
                     &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
                 );
-                let written: u32 = if result < 0 {
+                let written = u32::try_from(result).unwrap_or_else(|_| {
                     if Self::is_transport_fatal_write_result(result) {
                         self.note_transport_write_fatal();
                     }
                     0
-                } else {
-                    u32::try_from(result).expect("int cast")
-                };
+                });
                 if (written as usize) < buffered_len {
                     self.write_buffer_offset
                         .set(self.write_buffer_offset.get() + written as usize);
@@ -1428,14 +1423,12 @@ impl H2FrameParser {
             self.write_buffer.with_mut(|wb| wb.clear());
             {
                 let result: i32 = socket.write_maybe_corked(bytes);
-                let written: u32 = if result < 0 {
+                let written = u32::try_from(result).unwrap_or_else(|_| {
                     if Self::is_transport_fatal_write_result(result) {
                         self.note_transport_write_fatal();
                     }
                     0
-                } else {
-                    u32::try_from(result).expect("int cast")
-                };
+                });
                 if (written as usize) < bytes.len() {
                     let pending = &bytes[written as usize..];
                     // ops not all data was sent, lets buffer again
@@ -1459,14 +1452,12 @@ impl H2FrameParser {
             return true;
         }
         let result: i32 = socket.write_maybe_corked(bytes);
-        let written: u32 = if result < 0 {
+        let written = u32::try_from(result).unwrap_or_else(|_| {
             if Self::is_transport_fatal_write_result(result) {
                 self.note_transport_write_fatal();
             }
             0
-        } else {
-            u32::try_from(result).expect("int cast")
-        };
+        });
         if (written as usize) < bytes.len() {
             let pending = &bytes[written as usize..];
             // ops not all data was sent, lets buffer again
@@ -1729,7 +1720,7 @@ impl H2FrameParser {
     }
 
     fn register_auto_flush(&self) {
-        if self.auto_flush_ref.get().is_some() {
+        if self.auto_flush_ref.is_some() {
             return;
         }
         self.auto_flush_ref.set(Some(self.ref_guard()));
@@ -1744,7 +1735,7 @@ impl H2FrameParser {
     }
 
     fn unregister_auto_flush(&self) {
-        if self.auto_flush_ref.get().is_none() {
+        if self.auto_flush_ref.is_none() {
             return;
         }
         // A write that drains the buffer must not cancel the deferred tick that a pending session
@@ -1798,7 +1789,7 @@ impl H2FrameParser {
     }
 
     /// Runs from the deferred tick (never under a write): closes the native socket so the
-    /// normal socket-close teardown runs (native callback detach, JS 'close', session
+    /// normal socket-close teardown runs (`detach_h2`, JS 'close', session
     /// destroy) - the same path a peer disconnect takes. Closes WITHOUT detaching: a
     /// close_and_detach here severed the JS wrapper before on_close could dispatch, so
     /// the session saw neither 'error' nor 'close' and callers waiting on the failure
@@ -2237,7 +2228,7 @@ impl H2FrameParser {
         }
         // A JS transport can push bytes back while receive() is on the stack. The running batch picks them up.
         if self.receiving.get() {
-            self.inbound_tail.with_mut(|t| t.extend_from_slice(bytes));
+            self.inbound_tail.extend_from_slice(bytes);
             return;
         }
         // `inbound_tail` is either an incomplete frame or the bytes an outer batch parked before running callbacks.
@@ -2574,9 +2565,9 @@ impl Sink for H2FrameParser {
         (self.inbound_fields).with_mut(|it| it.push(name, value, never_index));
     }
 
-    fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool) {
+    fn on_headers_complete(&self, stream_id: u32, flags: u8, section: Section) {
         // Like node, maxSessionRejectedStreams counts rejections in a row.
-        if is_request || self.engine.role.get() == Role::Client {
+        if section.opens_stream() || self.engine.role.get() == Role::Client {
             self.rejected_streams.set(0);
         }
         let g = self.global();
@@ -3455,7 +3446,6 @@ impl H2FrameParser {
         collect_fields(
             cx.global(),
             headers.to_js(),
-            JSValue::UNDEFINED,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
             None,
@@ -3480,10 +3470,12 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Trailers,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         // node submits an empty END_STREAM DATA frame when the trailers have no fields.
@@ -3672,10 +3664,12 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         self.cork();
@@ -3719,7 +3713,7 @@ impl H2FrameParser {
         self.engine
             .streams
             .get(stream_id)
-            .and_then(|stream| stream.js_context.get().get())
+            .and_then(|stream| stream.js_context.get())
             .unwrap_or(JSValue::UNDEFINED)
     }
 
@@ -3769,7 +3763,7 @@ impl H2FrameParser {
         }
         for stream in streams.snapshot() {
             if !stream.close_delivered.get()
-                && let Some(value) = stream.js_context.get().get()
+                && let Some(value) = stream.js_context.get()
             {
                 call(value, stream.is_closed());
             }
@@ -3826,14 +3820,16 @@ impl H2FrameParser {
             collect_fields(
                 global_object,
                 headers,
-                sensitive_headers,
                 if self.engine.role.get() == Role::Server {
                     BlockRole::Response
                 } else {
                     BlockRole::Request
                 },
                 self.strict_single_value_fields.get(),
-                Some(&mut scratch.block),
+                Some(Staging {
+                    block: &mut scratch.block,
+                    sensitive: sensitive_headers,
+                }),
             )?;
             if !options.is_object() {
                 return Ok(());
@@ -3994,7 +3990,7 @@ impl H2FrameParser {
     }
 
     fn hold_input(&self, data: &[u8]) {
-        self.inbound_tail.with_mut(|t| t.extend_from_slice(data));
+        self.inbound_tail.extend_from_slice(data);
         if self.holds_input.replace(true) {
             return;
         }
@@ -4178,10 +4174,10 @@ impl H2FrameParser {
             draining: Cell::new(Draining::No),
             pending_header_compression_error: Cell::new(false),
             tx_tracker: Cell::new(TxFrameTracker::default()),
-            auto_flush_ref: JsCell::new(None),
+            auto_flush_ref: Cell::new(None),
             engine: Connection::default(),
             frames_sent: Cell::new(0),
-            inbound_tail: JsCell::new(Vec::new()),
+            inbound_tail: Cell::new(Vec::new()),
             inbound_tail_pos: Cell::new(0),
             asked_in_pass: Cell::new(None),
             holds_input: Cell::new(false),
@@ -4434,7 +4430,7 @@ impl H2FrameParser {
     ///
     /// Called from `finalize` only while the VM is shutting down: the event loop is dead, no JS
     /// (and no stranded frame) can run again, so releasing those refs cannot make anything
-    /// observe a freed parser. The socket's `+1` (`attach_native_callback`) is deliberately left
+    /// observe a freed parser. The socket's `+1` (`attach_h2`) is deliberately left
     /// alone — it has a live owner that releases it in `NewSocket::finalize`.
     fn release_refs_stranded_by_exit(&self) {
         // `uncork()` would `_write()` the corked bytes, which re-enters JS on a non-native
@@ -4483,7 +4479,7 @@ impl H2FrameParser {
     /// What the session's own buffers hold, used or not.
     pub(crate) fn memory_cost(&self) -> usize {
         self.write_buffer.get().capacity()
-            + self.inbound_tail.get().capacity()
+            + self.inbound_tail.capacity()
             + self.inbound_fields.get().memory_cost()
             + self.engine.header_block_capacity()
     }

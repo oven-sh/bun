@@ -13,7 +13,7 @@ use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
-use bun_ptr::OptionCellExt as _;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_uws as uws;
 use bun_uws::TlsRole;
 use bun_uws::quic::PassPoint;
@@ -166,7 +166,7 @@ pub(crate) struct QuicEndpoint {
     vtable_ptr: *const lsquic::NqVtable,
     /// The vtable storage itself; `vtable_ptr` and `ea_stream_if_ctx` point
     /// into this box, so it must outlive both engines.
-    vtable: JsCell<Option<Box<lsquic::NqVtable<QuicEndpoint, QuicSession, QuicStream>>>>,
+    vtable: Cell<Option<Box<lsquic::NqVtable<QuicEndpoint, QuicSession, QuicStream>>>>,
     /// Borrowed views into JSC-owned ArrayBuffers (the wrapper owns both the
     /// ArrayBuffer and this struct, so the pointers are valid for our life).
     state: *mut EndpointState,
@@ -189,7 +189,7 @@ pub(crate) struct QuicEndpoint {
     sni_contexts: JsCell<Vec<(Vec<u8>, TlsContext)>>,
     server_alpn_wire: JsCell<Vec<u8>>,
     pub(super) server_verify_client: Cell<bool>,
-    server_session_options: JsCell<Option<bun_jsc::Strong>>,
+    server_session_options: bun_jsc::StrongOptional,
     disable_stateless_reset: Cell<bool>,
     stateless_reset_burst: Cell<u32>,
     stateless_reset_rate: Cell<f64>,
@@ -204,9 +204,7 @@ pub(crate) struct QuicEndpoint {
     sessions: JsCell<Vec<*mut QuicSession>>,
     pending_new_sessions: JsCell<Vec<*mut QuicSession>>,
     pending_verneg: JsCell<Vec<(*mut QuicSession, [u8; VERNEG_PROBE_CID_LEN], u64)>>,
-    block_list: Cell<Option<*mut crate::node::net::block_list::BlockList>>,
-    /// Keeps `block_list` alive.
-    _block_list_js: Option<bun_jsc::Strong>,
+    block_list: Option<RefPtr<crate::node::net::block_list::BlockList>>,
     block_list_allow: Cell<bool>,
     pending_endpoint_close: Cell<bool>,
     /// Set while the pass runs from the microtask drain: session Closed events
@@ -508,7 +506,7 @@ impl QuicEndpoint {
         this: Option<&Self>,
         _local: *const c_void,
         sni: Option<bun_core::CStrRef<'_>>,
-    ) -> *mut lsquic::SSL_CTX {
+    ) -> *mut bun_boringssl_sys::SSL_CTX {
         let Some(this) = this else {
             return null_mut();
         };
@@ -516,13 +514,13 @@ impl QuicEndpoint {
             let host = sni.to_cstr().to_bytes();
             let entries = this.sni_contexts.get();
             if let Some(ctx) = match_sni(entries, host) {
-                return ctx.raw().cast();
+                return ctx.raw();
             }
         }
         this.server_tls
             .get()
             .as_ref()
-            .map_or(null_mut(), |tls| tls.raw().cast())
+            .map_or(null_mut(), TlsContext::raw)
     }
 }
 
@@ -730,7 +728,6 @@ impl QuicEndpoint {
 
         let mut bind_config = BindConfig::default();
         let mut block_list = None;
-        let mut block_list_js = None;
         let mut block_list_allow = false;
         let mut disable_stateless_reset = false;
         let mut stateless_reset_burst = 0;
@@ -781,14 +778,8 @@ impl QuicEndpoint {
             bind_config.receive_buffer_size = read_i32("udpReceiveBufferSize")?;
             bind_config.send_buffer_size = read_i32("udpSendBufferSize")?;
             bind_config.ttl = read_i32("udpTTL")?;
-            if let Some(bl_js) = options.get(global, "blockList")?.filter(|v| v.is_object()) {
-                if let Some(bl) =
-                    crate::generated_bindgen::block_list::js_BlockList::from_js(&bl_js)
-                {
-                    block_list = Some(bl.as_ptr());
-                    block_list_js = Some(bun_jsc::Strong::create(bl_js, global));
-                }
-            }
+            block_list = (options.get(global, "blockList")?)
+                .and_then(crate::generated_bindgen::block_list::js_BlockList::ref_from_js);
             if let Some(policy) = options.get(global, "blockListPolicy")? {
                 let policy = bun_core::String::from_js(policy, global)?.to_owned_slice();
                 block_list_allow = policy == b"allow";
@@ -809,7 +800,7 @@ impl QuicEndpoint {
 
         let this = QuicEndpoint {
             vtable_ptr: null(),
-            vtable: JsCell::new(None),
+            vtable: Cell::new(None),
             state: null_mut(),
             stats: null_mut(),
             closing: Cell::new(false),
@@ -825,7 +816,7 @@ impl QuicEndpoint {
             sni_contexts: JsCell::new(Vec::new()),
             server_alpn_wire: JsCell::new(Vec::new()),
             server_verify_client: Cell::new(false),
-            server_session_options: JsCell::new(None),
+            server_session_options: bun_jsc::StrongOptional::empty(),
             disable_stateless_reset: Cell::new(disable_stateless_reset),
             origin_blob: JsCell::new(Vec::new()),
             stateless_reset_burst: Cell::new(stateless_reset_burst),
@@ -835,8 +826,7 @@ impl QuicEndpoint {
             sessions: JsCell::new(Vec::new()),
             pending_new_sessions: JsCell::new(Vec::new()),
             pending_verneg: JsCell::new(Vec::new()),
-            block_list: Cell::new(block_list),
-            _block_list_js: block_list_js,
+            block_list,
             block_list_allow: Cell::new(block_list_allow),
             pending_endpoint_close: Cell::new(false),
             defer_closes: Cell::new(false),
@@ -850,7 +840,7 @@ impl QuicEndpoint {
 
         let vt = Box::new(lsquic::NqVtable {
             owner: raw,
-            on_new_conn: session::on_new_conn,
+            on_new_conn: Self::on_new_conn,
             on_hsk_done: QuicSession::on_hsk_done,
             on_hsk_confirmed: QuicSession::on_hsk_confirmed,
             on_goaway_received: QuicSession::on_goaway_received,
@@ -870,7 +860,7 @@ impl QuicEndpoint {
             on_path_switch: QuicSession::on_path_switch,
             on_origin: QuicSession::on_origin,
             lookup_cert: Self::lookup_cert,
-            on_new_mini_conn: session::on_new_mini_conn,
+            on_new_mini_conn: Self::on_new_mini_conn,
             on_mini_conn_failed: QuicSession::on_mini_conn_failed,
         });
         // SAFETY: `raw` was just created and nothing else has the wrapper.
@@ -968,12 +958,10 @@ impl QuicEndpoint {
     }
 
     fn peer_blocked(&self, peer: &crate::socket::socket_address::sockaddr) -> bool {
-        let Some(bl) = self.block_list.get() else {
+        let Some(block_list) = &self.block_list else {
             return false;
         };
-        // SAFETY: the Strong in `_block_list_js` keeps the wrapper (and
-        // native object) alive for the endpoint's lifetime.
-        let blocked = unsafe { (*bl).check_sockaddr(peer) } != self.block_list_allow.get();
+        let blocked = block_list.check_sockaddr(peer) != self.block_list_allow.get();
         if blocked {
             self.add_stat(IDX_STATS_PACKETS_BLOCKED, 1);
         }
@@ -1280,13 +1268,15 @@ impl QuicEndpoint {
     }
 
     /// Makes a new mini conn skip its TLS handshake and answer with CONNECTION_REFUSED.
-    fn refuse_mini_conn(conn: lsquic::MiniConn) -> *mut QuicSession {
+    fn refuse_mini_conn(conn: &lsquic::MiniConn) -> *mut QuicSession {
         conn.refuse(QUIC_TRANSPORT_CONNECTION_REFUSED);
         null_mut()
     }
 
     /// Creates the session that lsquic keeps as a new mini conn's ctx, or refuses the conn.
-    pub(super) fn on_new_mini_conn(&self, conn: lsquic::MiniConn) -> *mut QuicSession {
+    /// SAFETY: lsquic stores the result as the ctx of `conn`, and promotes `conn` or calls `on_mini_conn_failed`
+    /// before it frees `conn`.
+    unsafe extern "C" fn on_new_mini_conn(&self, conn: &lsquic::MiniConn) -> *mut QuicSession {
         let global_ptr = self.global.get();
         // A session accepted during close() would keep `sessions` non-empty, and the close would never finish.
         if global_ptr.is_null() || self.closing.get() {
@@ -1294,7 +1284,7 @@ impl QuicEndpoint {
         }
         // SAFETY: as in `on_data`.
         let global = unsafe { &*global_ptr };
-        let (_, peer) = conn.sockaddrs();
+        let (local, peer) = conn.sockaddrs();
         // As Node.js does: https://github.com/nodejs/node/blob/v26.3.0/src/quic/endpoint.cc#L1503
         if self.refuses_new_session(&peer) {
             self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
@@ -1311,7 +1301,10 @@ impl QuicEndpoint {
                 if let Err(err) = self.apply_server_session_options(global, session) {
                     crate::dispatch::fold(Err(err));
                 }
-                session.bind_mini_conn(conn);
+                // SAFETY: `on_promoted` or an `on_mini_conn_failed` callback clears `mini_conn`. `refuse` and `detach`
+                // pass the handle to one call that does not drive the engine. Other readers only check `is_some`.
+                unsafe { session.mini_conn.set(conn) };
+                session.cache_sockaddrs((local, peer));
                 let session_ptr = core::ptr::from_ref(session).cast_mut();
                 self.sessions.with_mut(|v| v.push(session_ptr));
                 session_ptr
@@ -1330,7 +1323,12 @@ impl QuicEndpoint {
     }
 
     /// Binds a promoted server conn to its mini conn's session, or drops the conn if that session was destroyed.
-    pub(super) fn on_new_conn(&self, new_conn: lsquic::Conn, session: Option<&QuicSession>) {
+    /// SAFETY: `session` is the ctx of `new_conn`. lsquic calls `on_conn_closed` before it frees `new_conn`.
+    unsafe extern "C" fn on_new_conn(
+        &self,
+        new_conn: &lsquic::Conn,
+        session: Option<&QuicSession>,
+    ) {
         let Some(session) = session else {
             if self.closing.get() {
                 // A code-0 close wouldn't make the client of a closing endpoint reject.
@@ -1345,7 +1343,10 @@ impl QuicEndpoint {
         if session.is_server() {
             // The host's other handshakes can have finished since this one started.
             let refused = self.host_is_at_limit(&session.remote_addr.get());
-            session.bind_conn(new_conn);
+            debug_assert!(session.conn.get().is_none());
+            // SAFETY: an `on_conn_closed` callback clears `conn`. Unchecked invariant: see `QuicSession::conn`.
+            unsafe { session.conn.set(new_conn) };
+            session.on_promoted(new_conn);
             if refused {
                 self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
                 new_conn.abort_error(ErrorKind::Transport, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
@@ -1398,7 +1399,7 @@ impl QuicEndpoint {
                 )
                 .throw());
         };
-        let mut settings = lsquic::Settings::new(role == TlsRole::Server, is_http);
+        let mut settings = lsquic::Settings::new(role, is_http);
         // Node always advertises datagram support.
         settings.datagrams(1);
         // Delayed ACKs send ACK_FREQUENCY, and an lsquic server closes the connection on one in a 0-RTT packet.
@@ -1502,7 +1503,7 @@ impl QuicEndpoint {
         }
         self.server_tls.set(None);
         self.sni_contexts.with_mut(Vec::clear);
-        self.server_session_options.set(None);
+        self.server_session_options.clear();
         self.with_state(|s| {
             s.closing = 1;
             s.bound = 0;
@@ -1528,12 +1529,7 @@ impl QuicEndpoint {
         global: &JSGlobalObject,
         session: &QuicSession,
     ) -> JsResult<()> {
-        if let Some(options) = self
-            .server_session_options
-            .get()
-            .as_ref()
-            .map(bun_jsc::Strong::get)
-        {
+        if let Some(options) = self.server_session_options.get() {
             session.apply_options(global, options)?;
         }
         Ok(())
@@ -1581,8 +1577,7 @@ impl QuicEndpoint {
         if self.server_engine().is_none() {
             let options = options.to_js();
             if options.is_object() {
-                self.server_session_options
-                    .set(Some(bun_jsc::Strong::create(options, global)));
+                self.server_session_options.set(global, options);
             }
             let tls = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
             // Authoritative origins for the HTTP/3 ORIGIN frame (RFC 9412
@@ -1706,15 +1701,15 @@ impl QuicEndpoint {
                 config.servername.as_ptr().cast(),
                 &resume_blob,
             );
-            let conn = conn.cast::<lsquic::lsquic_conn>().as_ref();
-            conn.map(|conn| lsquic::Conn::from_ref(conn))
+            conn.cast::<lsquic::Conn>().as_ref()
         };
         drop(send_scope);
         let Some(conn) = conn else {
             session.teardown(global);
             return Ok(JSValue::UNDEFINED);
         };
-        session.conn.set(Some(conn));
+        // SAFETY: as in `on_new_conn`.
+        unsafe { session.conn.set(conn) };
         session.cache_sockaddrs(conn.sockaddrs());
         // `conn` is set above, so teardown clears its ctx and no late callback reaches the session.
         if let Err(e) = session.apply_options(global, options) {
@@ -1933,18 +1928,16 @@ impl QuicEndpoint {
     /// `lsquic_engine_destroy` can call back for a session or stream that's already freed.
     /// `Drop` nulls a freed object's lsquic ctx, and for a live one these callbacks
     /// don't dereference session or endpoint pointers.
-    fn detach_for_finalize(&self) {
+    fn detach_for_finalize(&mut self) {
         self.sessions.with_mut(Vec::clear);
         self.pending_new_sessions.with_mut(Vec::clear);
         self.pending_verneg.with_mut(Vec::clear);
-        self.vtable.with_mut(|vt| {
-            if let Some(vt) = vt.as_mut() {
-                vt.owner = null_mut();
-                vt.on_stream_close = QuicStream::on_close_detached;
-                vt.on_conn_closed = QuicSession::on_closed_detached;
-                vt.on_mini_conn_failed = QuicSession::on_mini_conn_failed_detached;
-            }
-        });
+        if let Some(vt) = self.vtable.get_mut() {
+            vt.owner = null_mut();
+            vt.on_stream_close = QuicStream::on_close_detached;
+            vt.on_conn_closed = QuicSession::on_closed_detached;
+            vt.on_mini_conn_failed = QuicSession::on_mini_conn_failed_detached;
+        }
     }
 }
 

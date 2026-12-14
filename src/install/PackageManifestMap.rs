@@ -20,8 +20,6 @@ pub enum Value {
 }
 
 impl Value {
-    bun_core::enum_unwrap!(pub Value, Manifest => fn manifest / manifest_mut -> npm::PackageManifest);
-
     fn with_freshness(&mut self) -> Option<(&mut npm::PackageManifest, Freshness)> {
         match self {
             Value::Manifest(m) => Some((m, Freshness::Fresh)),
@@ -54,11 +52,9 @@ type ManifestHashMap =
 /// Construct via `PackageManager::manifest_disk_cache_ctx`.
 #[derive(Clone, Copy)]
 pub struct DiskCacheCtx {
-    pub(crate) enable_manifest_cache: bool,
     pub(crate) enable_manifest_cache_control: bool,
     /// `pm.getCacheDirectory()` — pre-opened so the lookup never needs `&mut
-    /// PackageManager`. `None` iff `enable_manifest_cache` is false (the only
-    /// branch that reads it is gated on that flag).
+    /// PackageManager`. `None` when the manifest cache is off.
     pub(crate) cache_directory: Option<Fd>,
     pub(crate) timestamp_for_manifest_cache_control: u32,
     /// `--prefer-offline` / `--offline`: a cached manifest counts as fresh regardless of
@@ -180,10 +176,7 @@ impl PackageManifestMap {
                 value_ptr.with_freshness()
             }
             Entry::Vacant(vac) => {
-                if ctx.enable_manifest_cache {
-                    // `ctx.cache_directory` is `Some` iff `enable_manifest_cache`
-                    // (see `manifest_disk_cache_ctx`).
-                    let cache_fd = ctx.cache_directory.expect("cache_directory");
+                if let Some(cache_fd) = ctx.cache_directory {
                     if let Some(manifest) = npm::package_manifest::Serializer::load_by_file_id(
                         scope, cache_fd, name, name_hash,
                     ) {

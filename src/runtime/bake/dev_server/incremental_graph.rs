@@ -122,7 +122,7 @@ pub(crate) struct File {
     pub(crate) is_rsc: bool,
     pub(crate) is_ssr: bool,
     pub(crate) is_client_component_boundary: bool,
-    pub(crate) is_route: bool,
+    pub(crate) route: RouteKind,
     // ── client-side ────────────────────────────────────────────────────
     pub(crate) is_hmr_root: bool,
     pub(crate) is_special_framework_file: bool,
@@ -173,7 +173,7 @@ impl Default for File {
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
-            is_route: false,
+            route: RouteKind::NotRoute,
             is_hmr_root: false,
             is_special_framework_file: false,
             html_route_bundle_index: None,
@@ -249,31 +249,25 @@ pub(crate) enum ReceiveChunkContent {
 }
 
 pub(crate) struct TakeJSBundleOptionsClient<'a> {
-    pub(crate) kind: ChunkKind,
+    pub(crate) chunk: ClientChunk<'a>,
     pub(crate) script_id: source_map_store::Key,
-    /// `Graphs::root`. Only read for `ChunkKind::InitialResponse`.
+}
+
+pub(crate) enum ClientChunk<'a> {
+    InitialResponse(InitialResponse<'a>),
+    HmrChunk,
+}
+
+pub(crate) struct InitialResponse<'a> {
+    /// `Graphs::root`
     pub(crate) root: &'a [u8],
-    /// `DevServer::configuration_hash_key`. Only read for `ChunkKind::InitialResponse`.
+    /// `DevServer::configuration_hash_key`
     pub(crate) configuration_hash_key: &'a [u8; 16],
-    pub(crate) initial_response_entry_point: &'a [u8],
+    pub(crate) entry_point: &'a [u8],
     pub(crate) react_refresh_entry_point: &'a [u8],
     pub(crate) console_log: bool,
     /// The page and layouts of a route whose pages also run in the browser: `config.route`.
     pub(crate) route_page_files: Option<&'a super::router_glue::ClientPageFiles>,
-}
-impl Default for TakeJSBundleOptionsClient<'_> {
-    fn default() -> Self {
-        Self {
-            kind: ChunkKind::InitialResponse,
-            script_id: source_map_store::Key::init(0),
-            root: b"",
-            configuration_hash_key: &[0; 16],
-            initial_response_entry_point: b"",
-            react_refresh_entry_point: b"",
-            route_page_files: None,
-            console_log: false,
-        }
-    }
 }
 
 pub(crate) struct TakeJSBundleOptionsServer {
@@ -612,7 +606,7 @@ impl DevServer {
                 is_rsc: server_graph == ServerGraph::Rsc,
                 is_ssr: server_graph == ServerGraph::Ssr,
                 is_client_component_boundary: scb,
-                is_route: false,
+                route: RouteKind::NotRoute,
                 ..Default::default()
             };
             if scb {
@@ -663,12 +657,12 @@ impl DevServer {
             graph.current_chunk_len += code_len;
 
             let packed = match source_map {
-                Some(mut sm) if sm.chunk.buffer.len() > 0 && sm.escaped_source.is_some() => {
-                    packed_map::Shared::Some(packed_map::PackedMap::new_non_empty(
-                        &mut sm.chunk,
-                        sm.escaped_source.take().unwrap(),
-                    ))
-                }
+                Some(ReceiveChunkSourceMap {
+                    mut chunk,
+                    escaped_source: Some(escaped_source),
+                }) if chunk.buffer.len() > 0 => packed_map::Shared::Some(
+                    packed_map::PackedMap::new_non_empty(&mut chunk, escaped_source),
+                ),
                 _ => packed_map::Shared::LineCount(packed_map::LineCount::init(line_count)),
             };
             graph
@@ -752,7 +746,7 @@ impl DevServer {
             is_rsc: false,
             is_ssr: false,
             is_client_component_boundary: false,
-            is_route: false,
+            route: RouteKind::NotRoute,
             is_hmr_root: ctx.server_to_client_bitset.is_set(index.get() as usize),
             is_special_framework_file,
             html_route_bundle_index,
@@ -1019,6 +1013,14 @@ impl Graphs {
         let graph = self.as_mut();
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
 
+        // Only a root is bundled again with the files that `@import` it, and can be linked then.
+        if ir_flags.contains(bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET) {
+            let file = &graph.bundled_files.values()[imported_file_index.get() as usize];
+            if !(file.failed && matches!(file.content, Content::CssRoot(_))) {
+                return Ok(EdgeAttachmentResult::Continue);
+            }
+        }
+
         let gop = quick_lookup.get_or_put(imported_file_index)?;
         if gop.found_existing {
             // Ends the walk of circular `@import`s. Each css root walks on its own, because two roots
@@ -1152,11 +1154,11 @@ impl Graphs {
     }
 
     fn visit_server_dependency(&mut self, file_index: ServerFileIndex) {
-        let (is_route, is_scb) = {
+        let (route, is_scb) = {
             let file = &self.server.bundled_files.values()[file_index.get() as usize];
-            (file.is_route, file.is_client_component_boundary)
+            (file.route, file.is_client_component_boundary)
         };
-        if is_route {
+        if route == RouteKind::Route {
             let route_index = self
                 .route_lookup
                 .get(&file_index)
@@ -1380,7 +1382,7 @@ impl Graphs {
         let found_existing = gop.found_existing;
         if found_existing {
             if matches!(SIDE, Side::Server) && route == RouteKind::Route {
-                gop.value_ptr.is_route = true;
+                gop.value_ptr.route = RouteKind::Route;
             }
         } else {
             *gop.key_ptr = Box::<[u8]>::from(abs_path);
@@ -1406,7 +1408,7 @@ impl Graphs {
                         failed: false,
                         is_rsc: !is_ssr_graph,
                         is_ssr: is_ssr_graph,
-                        is_route: route == RouteKind::Route,
+                        route,
                         is_client_component_boundary: false,
                         ..Default::default()
                     };
@@ -1779,24 +1781,22 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     ) -> Result<(), crate::Error> {
         debug_assert!(matches!(SIDE, Side::Client));
         debug_assert!(self.current_chunk_len > 0);
-        let kind = options.kind;
 
-        let runtime: bake::HmrRuntime = match kind {
-            ChunkKind::InitialResponse => bake::get_hmr_runtime(Side::Client),
-            ChunkKind::HmrChunk => bake::HmrRuntime {
+        let runtime: bake::HmrRuntime = match options.chunk {
+            ClientChunk::InitialResponse(_) => bake::get_hmr_runtime(Side::Client),
+            ClientChunk::HmrChunk => bake::HmrRuntime {
                 code: bun_core::zstr!("self[Symbol.for(\"bun:hmr\")]({\n"),
                 line_count: 1,
             },
         };
 
         let mut end_list: Vec<u8> = Vec::with_capacity(256);
-        match kind {
-            ChunkKind::InitialResponse => {
+        match &options.chunk {
+            ClientChunk::InitialResponse(initial) => {
                 end_list.extend_from_slice(b"}, {\n  main: ");
-                if !options.initial_response_entry_point.is_empty() {
+                if !initial.entry_point.is_empty() {
                     let mut buf = bun_paths::Path::new();
-                    let rel =
-                        relative_path(options.root, &mut buf, options.initial_response_entry_point);
+                    let rel = relative_path(initial.root, &mut buf, initial.entry_point);
                     bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
                         rel,
                         &mut end_list,
@@ -1817,26 +1817,26 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                     bun_core::fmt::hex_lower(&generation.to_ne_bytes())
                 );
                 end_list.extend_from_slice(b"\",\n  version: \"");
-                end_list.extend_from_slice(options.configuration_hash_key);
-                if options.console_log {
+                end_list.extend_from_slice(initial.configuration_hash_key);
+                if initial.console_log {
                     end_list.extend_from_slice(b"\",\n  console: true");
                 } else {
                     end_list.extend_from_slice(b"\",\n  console: false");
                 }
-                if !options.react_refresh_entry_point.is_empty() {
+                if !initial.react_refresh_entry_point.is_empty() {
                     end_list.extend_from_slice(b",\n  refresh: ");
                     let mut buf = bun_paths::Path::new();
                     let rel =
-                        relative_path(options.root, &mut buf, options.react_refresh_entry_point);
+                        relative_path(initial.root, &mut buf, initial.react_refresh_entry_point);
                     bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
                         rel,
                         &mut end_list,
                     )?;
                 }
-                if let Some(files) = options.route_page_files {
+                if let Some(files) = initial.route_page_files {
                     let write_id = |end_list: &mut Vec<u8>, abs: &[u8]| -> crate::Result<()> {
                         let mut buf = bun_paths::Path::new();
-                        let rel = relative_path(options.root, &mut buf, abs);
+                        let rel = relative_path(initial.root, &mut buf, abs);
                         bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
                             rel, end_list,
                         )?;
@@ -1858,7 +1858,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                 }
                 end_list.extend_from_slice(b"\n})");
             }
-            ChunkKind::HmrChunk => {
+            ClientChunk::HmrChunk => {
                 end_list.extend_from_slice(b"}, \"");
                 let _ = write!(
                     end_list,

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use crate::Origin;
 use crate::lockfile_real::package::meta::HasInstallScript;
 use crate::lockfile_real::package::{
-    Meta as PackageMeta, Package as LockfilePackage, PackageColumns as _,
+    Meta as PackageMeta, Package as LockfilePackage, PackageColumns as _, PackageKind,
 };
 use crate::lockfile_real::{self as lockfile, LoadResult, Lockfile};
 use crate::migration::{sbuf, string_hash};
@@ -441,18 +441,17 @@ impl<'a> YarnLock<'a> {
 
 /// Parses `<workspace_path>/package.json` (the root's for `None`) the way `bun install` does.
 fn append_package_json(
-    this: &mut Lockfile,
     manager: &mut PackageManager,
     log: &bun_ast::Log,
     workspace_path: Option<SemverString>,
 ) -> Result<LockfilePackage, Error> {
+    let (this, root_ctx, ctx) = manager.parse_context_split();
     let mut path = Path::from_top_level_dir();
     if let Some(workspace_path) = &workspace_path {
         path.push(workspace_path.slice(this.buffers.string_bytes.as_slice()));
     }
     path.push(b"package.json");
-    let cache = &mut manager.workspace_package_json_cache;
-    let (source, json) = match cache.get_with_path(log, &path, Default::default()) {
+    let (source, json) = match (root_ctx.json_cache).get_with_path(log, &path, Default::default()) {
         // Cloned because parsing the root's `workspaces` grows the cache holding this entry.
         GetJsonResult::Entry(entry) => (entry.source.clone(), entry.root),
         GetJsonResult::ReadErr(err) => {
@@ -473,8 +472,11 @@ fn append_package_json(
         GetJsonResult::ParseErr(_) => return Err(crate::Error::InvalidPackageJSON),
     };
     let mut package = LockfilePackage::default();
-    let features = workspace_path.map_or(Features::main(), |_| Features::WORKSPACE);
-    package.parse_with_json(this, manager, log, &source, json, &mut (), features)?;
+    let (kind, features) = match workspace_path {
+        Some(_) => (PackageKind::Workspace, Features::WORKSPACE),
+        None => (PackageKind::Main(root_ctx), Features::main()),
+    };
+    package.parse_with_json(this, ctx, log, &source, json, &mut (), kind, features)?;
     if let Some(workspace_path) = workspace_path {
         package.resolution = Resolution::init(ResolutionValue::Workspace(workspace_path));
     }
@@ -588,10 +590,10 @@ fn bind_importer_dependencies(
 }
 
 pub(crate) fn migrate_yarn_lockfile(
-    this: &mut Lockfile,
     manager: &mut PackageManager,
     log: &bun_ast::Log,
     data: &[u8],
+    manifest_source: crate::migration::ManifestSource,
 ) -> Result<LoadResult, Error> {
     // Yarn reads a file as v1 only when the marker is in the comment lines at its top.
     let is_berry = strings::contains(data, b"\n__metadata:") || data.starts_with(b"__metadata:");
@@ -603,7 +605,7 @@ pub(crate) fn migrate_yarn_lockfile(
     };
     if !has_v1_marker {
         if is_berry {
-            return crate::yarn_berry::migrate_yarn_berry_lockfile(this, manager, log, data);
+            return crate::yarn_berry::migrate_yarn_berry_lockfile(manager, log, data);
         }
         return Err(crate::Error::UnsupportedYarnLockfileVersion);
     }
@@ -611,28 +613,26 @@ pub(crate) fn migrate_yarn_lockfile(
     let mut yarn_lock = YarnLock::default();
     yarn_lock.parse(data)?;
 
-    this.init_empty();
+    manager.lockfile.init_empty();
     install::initialize_store();
     bun_core::analytics::Features::yarn_migration_inc(1);
 
-    let root = append_package_json(this, manager, log, None)?;
+    let root = append_package_json(manager, log, None)?;
     debug_assert_eq!(root.meta.id, 0);
 
     let mut workspace_id_by_path: StringHashMap<PackageID> = StringHashMap::new();
     for dep_id in root.dependencies.begin()..root.dependencies.end() {
-        let dep = &this.buffers.dependencies[dep_id as usize];
+        let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
         if !dep.behavior.is_workspace() {
             continue;
         }
         let dependency::Value::Workspace(workspace_path) = dep.version.value else {
             continue;
         };
-        let workspace = append_package_json(this, manager, log, Some(workspace_path))?;
-        workspace_id_by_path.put(
-            workspace_path.slice(this.buffers.string_bytes.as_slice()),
-            workspace.meta.id,
-        )?;
+        let workspace = append_package_json(manager, log, Some(workspace_path))?;
+        workspace_id_by_path.put(manager.lockfile.str(&workspace_path), workspace.meta.id)?;
     }
+    let this = &mut *manager.lockfile;
     let importer_count = this.packages.len();
 
     // An entry whose resolution cannot be built keeps `INVALID_PACKAGE_ID`. Its specs are then
@@ -727,7 +727,7 @@ pub(crate) fn migrate_yarn_lockfile(
                 let version = sbuf!(this).append(entry.version)?;
                 let result =
                     Semver::Version::parse(version.sliced(this.buffers.string_bytes.as_slice()));
-                if !result.valid {
+                if !result.is_valid() {
                     // An off-registry tarball (codeload and the like) installs from its URL.
                     if let Some(resolved) = resolved_url
                         && Entry::is_remote_tarball(resolved)
@@ -764,7 +764,7 @@ pub(crate) fn migrate_yarn_lockfile(
             if verbose {
                 let reason: Cow<str> = if entry.version.is_empty() {
                     "missing \"version\" field".into()
-                } else if !Semver::Version::parse_utf8(entry.version).valid {
+                } else if !Semver::Version::parse_utf8(entry.version).is_valid() {
                     format!(
                         "invalid version \"{}\"",
                         bun_core::fmt::escape_control_chars(entry.version)
@@ -921,15 +921,17 @@ pub(crate) fn migrate_yarn_lockfile(
             lockfile::DependencyIDSlice::new(deps_off, dep_count);
     }
 
-    crate::migration::warn_unlocked_dependencies(this, manager, "yarn.lock", &unlocked);
+    crate::migration::warn_unlocked_dependencies(manager, "yarn.lock", &unlocked);
+    let this = &mut *manager.lockfile;
 
     this.tag_workspace_links(manager.options.link_workspace_packages);
     if this.resolve(log).is_err() {
         return Err(crate::Error::LockfileResolveFailed);
     }
 
-    this.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
-        manager, true,  // update_os_cpu
+    manager.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
+        manifest_source,
+        true,  // update_os_cpu
         false, // fill_integrity
         None,
     )?;

@@ -12,8 +12,7 @@
 pub const CONFIG_ENV: &str = "MORDANT_TOML";
 
 /// Passed alone, asks `mordant-driver` to print every lint, one per line
-/// under a `mordant` heading, indented and as `name  level  description`,
-/// which is the shape `mordant-action` parses.
+/// under a `mordant` heading, indented and as `name  level  description`.
 pub const LIST_ARG: &str = "--mordant-list";
 
 /// The directory where each compilation under `cargo mordant` records the

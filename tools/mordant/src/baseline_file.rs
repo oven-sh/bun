@@ -29,6 +29,27 @@ pub fn entry(lint: &str, file: &str) -> String {
     format!("{lint}:{file}")
 }
 
+/// The old and the new name.
+pub const RENAMED: &[(&str, &str)] = &[("parallel_bools", "bool_cluster")];
+
+pub fn current_name(lint: &str) -> &str {
+    RENAMED
+        .iter()
+        .find(|it| it.0 == lint)
+        .map_or(lint, |it| it.1)
+}
+
+/// The lint of an [`entry`].
+pub fn lint_of(entry: &str) -> &str {
+    current_name(entry.split(':').next().unwrap_or(entry))
+}
+
+/// The lints that `cargo mordant` reports once the run is built.
+pub fn workspace_lints() -> impl Iterator<Item = &'static str> {
+    let world = mordant_world::LINTS.iter().map(|it| it.name);
+    world.chain(["unused_pub"])
+}
+
 /// `file` as a baseline names it: without `dir`, the directory the baseline
 /// file is in, when the path starts with it.
 pub fn relative(dir: &Path, file: &Path) -> String {
@@ -65,7 +86,7 @@ pub fn recorded(path: &Path) -> HashMap<(String, String), usize> {
         for (key, n) in section {
             if let Some((lint, file)) = key.split_once(':') {
                 *counts
-                    .entry((lint.to_string(), file.to_string()))
+                    .entry((current_name(lint).to_string(), file.to_string()))
                     .or_default() += *n as usize;
             }
         }

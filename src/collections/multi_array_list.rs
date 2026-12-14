@@ -115,42 +115,16 @@ macro_rules! multi_array_columns {
                 pub __mal: ::core::marker::PhantomData<&'__mal mut $elem>,
             }
 
-            /// Raw `*mut [T]` view of every column. Returned by
-            /// [`split_raw`]($trait::split_raw). Unlike [`split_mut`], the
-            /// pointers are derived directly from the SoA buffer's raw `bytes`
-            /// base (root/SharedRW provenance) with **no `&mut` intermediate**,
-            /// so they remain valid under Stacked Borrows even when interleaved
-            /// with other column accessors on the same list — the use case
-            /// `split_mut` cannot serve. Dereferencing is the caller's
-            /// responsibility (per-site `unsafe`); columns are physically
-            /// disjoint by `COLUMN_OFFSET_PER_CAP`, so distinct-column derefs
-            /// never alias. Invalidated by any reallocation of the list.
-            #[allow(non_snake_case)]
-            $vis struct [<$trait Raw>] <$($decl)*> {
-                $( pub $field: *mut [$ty], )*
-                #[doc(hidden)]
-                pub __mal: ::core::marker::PhantomData<*mut $elem>,
-            }
-            #[allow(non_snake_case)]
-            impl <$($decl)*> ::core::marker::Copy for [<$trait Raw>] <$($use)*> {}
-            #[allow(non_snake_case)]
-            impl <$($decl)*> ::core::clone::Clone for [<$trait Raw>] <$($use)*> {
-                #[inline] fn clone(&self) -> Self { *self }
-            }
-
             #[allow(non_snake_case)]
             $vis trait $trait <$($decl)*> {
                 $( $crate::__mal_column_sig!($field : $ty); )*
                 /// Split-borrow every column at once.
                 fn split_mut(&mut self) -> [<$trait Mut>]<'_, $($use)*>;
-                /// Raw column pointers (root provenance, no `&mut` intermediate).
-                fn split_raw(&self) -> [<$trait Raw>]<$($use)*>;
             }
             #[allow(non_snake_case)]
             impl <$($decl)*> $trait <$($use)*> for $crate::MultiArrayList<$elem> {
                 $( $crate::__mal_column_impl!($elem, $field : $ty); )*
                 $crate::__mal_split_mut_impl!([<$trait Mut>] [$($use)*] { $( $field : $ty, )* });
-                $crate::__mal_split_raw_impl!([<$trait Raw>] [$($use)*] { $( $field : $ty, )* });
             }
         }
     };
@@ -194,24 +168,6 @@ macro_rules! __mal_split_mut_impl {
 
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __mal_split_raw_impl {
-    ($struct:ident [$($use:tt)*] { $( $field:ident : $ty:ty, )* }) => {
-        #[inline]
-        fn split_raw(&self) -> $struct<$($use)*> {
-            let __len = self.len();
-            $struct {
-                $( $field: ::core::ptr::slice_from_raw_parts_mut(
-                    self.items_raw::<{ ::core::stringify!($field) }, $ty>(),
-                    __len,
-                ), )*
-                __mal: ::core::marker::PhantomData,
-            }
-        }
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
 macro_rules! __mal_column_impl {
     ($elem:ty, $field:ident : $ty:ty) => {
         $crate::__mal_paste! {
@@ -237,7 +193,7 @@ const MAX_FIELDS: usize = 32;
 
 // ──────────────────────── const-eval reflection helpers ───────────────────
 
-use crate::const_str_eq;
+use crate::{const_str_eq, index_sort};
 
 // The reflection methods on `TypeId` are compile-time-only functions: they can
 // be called from a `const` item or an inline `const { }` block, not from a
@@ -972,18 +928,27 @@ impl<T, A: Allocator> MultiArrayList<T, A> {
         Ok(result)
     }
 
-    /// Stable insertion sort by field `NAME`.
+    /// Stable sort by field `NAME`.
     pub fn sort_by_column<const NAME: &'static str, F>(
         &mut self,
         cmp: impl Fn(&F, &F) -> Ordering,
     ) {
+        let column = self.items::<NAME, F>();
+        let mut order = index_sort::identity(self.len);
+        // Little more than one pass over what is nearly sorted.
+        index_sort::merge_sort_indices(&mut order, &mut |a, b| {
+            cmp(&column[a as usize], &column[b as usize])
+        });
         let mut columns = self.columns();
-        for i in 1..self.len {
-            let mut j = i;
-            while j > 0 && cmp(&self.items::<NAME, F>()[j], &self.items::<NAME, F>()[j - 1]).is_lt()
-            {
-                columns.swap_rows(j, j - 1);
-                j -= 1;
+        for start in 0..order.len() {
+            let mut place = start;
+            loop {
+                let from = core::mem::replace(&mut order[place], place as u32) as usize;
+                if from == start {
+                    break;
+                }
+                columns.swap_rows(place, from);
+                place = from;
             }
         }
     }
@@ -1247,5 +1212,39 @@ mod tests {
         list.sort_by_column::<"a", u32>(u32::cmp);
         assert_eq!(list.items::<"a", u32>(), &[0, 1, 2, 3, 4]);
         assert_eq!(list.items::<"c", u64>(), &[0, 10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn sort_is_stable() {
+        for len in [0, 1, 2, 21, 300u32] {
+            let mut list = MultiArrayList::<Foo>::default();
+            let mut expected: Vec<(u32, u64)> =
+                (0..len).map(|i| (i * 7919 % 31, i.into())).collect();
+            for &(a, c) in &expected {
+                list.push(Foo { a, b: a as u8, c }).unwrap();
+            }
+            list.sort_by_column::<"a", u32>(u32::cmp);
+            expected.sort_by_key(|it| it.0);
+            for (i, &(a, c)) in expected.iter().enumerate() {
+                let row = list.get(i);
+                assert_eq!((row.a, row.b, row.c), (a, a as u8, c));
+            }
+        }
+    }
+
+    #[test]
+    fn sort_of_reversed_rows_asks_few_questions() {
+        let mut list = MultiArrayList::<Foo>::default();
+        for a in (0..1000u32).rev() {
+            list.push(Foo { a, b: 0, c: 0 }).unwrap();
+        }
+        let asked = core::cell::Cell::new(0);
+        list.sort_by_column::<"a", u32>(|a, b| {
+            asked.set(asked.get() + 1);
+            a.cmp(b)
+        });
+        assert!(list.items::<"a", u32>().is_sorted());
+        // An insertion sort asks 499,500.
+        assert!(asked.get() < 25_000, "{}", asked.get());
     }
 }

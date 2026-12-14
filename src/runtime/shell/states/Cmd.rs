@@ -14,7 +14,7 @@ use crate::shell::io::{IO, OutKind as IoOutKind};
 use crate::shell::states::assigns::{AssignCtx, Assigns};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
-use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, StdioKind};
+use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioKind};
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
 use bun_core::strings::trim_suffix;
@@ -456,7 +456,7 @@ impl<'a> Cmd<'a> {
             (core::mem::take(&mut me.args), js_redirect)
         });
         let arena = bun_alloc::Arena::new();
-        let mut spawn_args = SpawnArgs::default::<false>(&arena, interp.event_loop);
+        let mut spawn_args = SpawnArgs::default::<false>(&arena, interp);
         let mut shellio = ShellIO::default();
         let mut redirection_fd = None;
         if let Some(y) = interp.with_mut(|interp| {
@@ -478,16 +478,9 @@ impl<'a> Cmd<'a> {
             spawn_args.argv.push(Some(arg));
         }
 
-        let mut did_exit_immediately = false;
-        let spawn_result = ShellSubprocess::spawn_async(
-            interp,
-            &shellio,
-            spawn_args,
-            this,
-            &mut did_exit_immediately,
-        );
-        let child = match spawn_result {
-            Ok(child) => child,
+        let spawn_result = ShellSubprocess::spawn_async(interp, &shellio, spawn_args, this);
+        let (child, spawned) = match spawn_result {
+            Ok(result) => result,
             Err(e) => {
                 drop((shellio, redirection_fd));
                 drop(arena);
@@ -516,7 +509,7 @@ impl<'a> Cmd<'a> {
         interp.with_mut(|interp| Self::subprocess(interp, this).r#ref());
         drop(arena);
 
-        if did_exit_immediately {
+        if spawned == Spawned::Unwatched {
             ShellSubprocess::reap(interp, this);
         }
 

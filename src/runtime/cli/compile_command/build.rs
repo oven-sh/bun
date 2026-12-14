@@ -818,7 +818,7 @@ fn list_in(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = entries.next().ok()? {
         let name = entry.name.slice_u8().to_vec();
-        match entry.kind {
+        match entry.kind() {
             bun_sys::EntryKind::File => files.push(name),
             bun_sys::EntryKind::Directory => folders.push(name),
             _ => return None,

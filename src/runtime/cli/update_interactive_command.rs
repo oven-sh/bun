@@ -509,10 +509,9 @@ impl UpdateInteractiveCommand {
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let workspace_resolution =
                 manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id as usize];
-            let workspace_path: &[u8] = if workspace_resolution.tag == resolution::Tag::Workspace {
-                workspace_resolution.workspace().slice(string_buf)
-            } else {
-                b"" // Root workspace
+            let workspace_path: &[u8] = match workspace_resolution.kind() {
+                resolution::Kind::Workspace(workspace) => workspace.slice(string_buf),
+                _ => b"", // Root workspace
             };
 
             package_updates.push(PackageUpdate {
@@ -1402,7 +1401,7 @@ fn print_spaces(count: usize) {
 
 fn min_of_valid(version: &[u8]) -> Option<semver::Version> {
     let parsed = semver::Version::parse(SlicedString::init(version, version));
-    parsed.valid.then(|| parsed.version.min())
+    parsed.is_valid().then(|| parsed.version.min())
 }
 
 fn dep_type_priority(dep_type: &[u8]) -> u8 {

@@ -353,7 +353,7 @@ impl Lowest {
     fn parse(text: Vec<u8>) -> Option<Lowest> {
         let parsed = Version::parse_utf8(&text);
         let version = parsed.version.min();
-        parsed.valid.then_some(Lowest { text, version })
+        parsed.is_valid().then_some(Lowest { text, version })
     }
 
     fn order(&self, other: &Lowest) -> Ordering {

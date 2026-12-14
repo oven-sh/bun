@@ -72,26 +72,11 @@ pub struct Chunk<'a> {
 
     pub entry_point: EntryPoint,
 
-    pub(crate) output_source_map: source_map::SourceMapPieces,
-
-    pub intermediate_output: IntermediateOutput,
-    pub(crate) isolated_hash: u64,
-
-    /// The printer reads it through `LinkerContext::renamer_for_chunk`.
-    pub(crate) renamer: bun_renamer::ChunkRenamer<'a>,
-    /// The nested scopes still to name after `rename_symbols_in_chunk`
-    /// (number renamer only), `(source_index, module-scope child)` grouped by
-    /// file, `None` for the module scope; each file becomes a `NestedRenamer` task.
-    pub(crate) nested_scopes_to_rename: Vec<(u32, Option<u32>)>,
-
-    pub compile_results_for_chunk: Box<[CompileResult]>,
-
     /// Byte length of the output emitted for this chunk: what `code()` returned plus
     /// the source map comment. The metafile reports it as `outputs[..].bytes`.
     pub(crate) final_output_size: usize,
 
     /// Pack boolean flags to reduce padding overhead.
-    /// Previously 3 separate bool fields caused ~21 bytes of padding waste.
     pub(crate) flags: Flags,
 }
 
@@ -101,7 +86,6 @@ bitflags::bitflags! {
         const IS_EXECUTABLE = 1 << 0;
         const HAS_HTML_CHUNK = 1 << 1;
         const IS_BROWSER_CHUNK_FROM_SERVER_BUILD = 1 << 2;
-        // _padding: u5 = 0
     }
 }
 
@@ -123,12 +107,6 @@ impl Default for Chunk<'_> {
             cross_chunk_imports: Vec::new(),
             content: Content::default(),
             entry_point: EntryPoint::default(),
-            output_source_map: source_map::SourceMapPieces::default(),
-            intermediate_output: IntermediateOutput::default(),
-            isolated_hash: u64::MAX,
-            renamer: bun_renamer::ChunkRenamer::default(),
-            nested_scopes_to_rename: Vec::new(),
-            compile_results_for_chunk: Box::default(),
             final_output_size: 0,
             flags: Flags::default(),
         }
@@ -150,10 +128,8 @@ impl<'a> Chunk<'a> {
 
     /// Stable short name for this chunk in generated code: its final content hash, as `[hash]` prints it.
     pub(crate) fn id(&self) -> bun_core::fmt::ContentHash {
-        self.template
-            .placeholder
-            .hash
-            .unwrap_or_else(|| bun_core::fmt::ContentHash::short(self.isolated_hash))
+        let hash = self.template.placeholder.hash;
+        hash.expect("infallible: set before any output refers to a chunk")
     }
 
     /// The chunks reachable from chunk `start` through cross-chunk imports of the given kinds, `start` first.
@@ -246,12 +222,41 @@ impl<'a> Chunk<'a> {
     }
 }
 
+/// What renaming, printing and post-processing produce for one chunk.
+#[derive(Default)]
+pub struct ChunkOutput<'r, 'a> {
+    /// The printer reads it through `LinkerContext::renamer`.
+    pub(crate) renamer: bun_renamer::ChunkRenamer<'a>,
+    /// `(source_index, module-scope child)` still to name, grouped by file. `None` is the module scope.
+    pub(crate) nested_scopes_to_rename: Vec<(u32, Option<u32>)>,
+    pub compile_results: &'r [CompileResult],
+    pub intermediate_output: IntermediateOutput<'r>,
+    pub(crate) source_map: source_map::SourceMapPieces,
+    pub(crate) isolated_hash: u64,
+    /// Unserialized ModuleInfo for deferred serialization (after chunk paths are resolved)
+    pub(crate) module_info: Option<Box<analyze_transpiled_module::ModuleInfo>>,
+}
+
+impl<'r> ChunkOutput<'r, '_> {
+    /// `compile_results` is in chunk order.
+    pub(crate) fn assign_compile_results(
+        outputs: &mut [Self],
+        chunks: &[Chunk],
+        mut compile_results: &'r [CompileResult],
+    ) {
+        for (output, chunk) in outputs.iter_mut().zip(chunks) {
+            let count = chunk.content.compile_result_count();
+            output.compile_results = compile_results.split_off(..count).unwrap();
+        }
+    }
+}
+
 /// TODO: rewrite this
 /// This implementation is just slow.
 /// Can we make the JSPrinter itself track this without increasing
 /// complexity a lot?
 #[derive(Default)]
-pub enum IntermediateOutput {
+pub enum IntermediateOutput<'r> {
     /// If the chunk has references to other chunks, then "pieces" contains
     /// the contents of the chunk. Another joiner will have to be
     /// constructed later when merging the pieces together.
@@ -262,40 +267,30 @@ pub enum IntermediateOutput {
     /// If the chunk doesn't have any references to other chunks, then
     /// `joiner` contains the contents of the chunk. This is more efficient
     /// because it avoids doing a join operation twice.
-    Joiner(StringJoiner<'static>),
+    Joiner(StringJoiner<'r>),
 
     #[default]
     Empty,
 }
 
-/// Owns the joined output buffer alongside the `OutputPiece` slices that
-/// point into it.
-///
-/// Note: `StringJoiner::done()`
-/// returns a `Box<[u8]>`; if that box is dropped at the end of
-/// `break_output_into_pieces`, every piece's `data` slice dangles (ASAN
-/// use-after-poison in `generate_isolated_hash`). Keep the box alive next to
-/// the pieces so their raw-pointer slices remain valid for the chunk's
-/// lifetime.
 pub struct OutputPieces {
     pieces: Vec<OutputPiece>,
-    /// Backing storage for every `OutputPiece::data` in `pieces`.
-    /// Never read directly — only pins the allocation.
-    _buffer: Box<[u8]>,
+    buffer: Box<[u8]>,
 }
 
 impl OutputPieces {
     #[inline]
     pub(crate) fn new(pieces: Vec<OutputPiece>, buffer: Box<[u8]>) -> Self {
-        OutputPieces {
-            pieces,
-            _buffer: buffer,
-        }
+        OutputPieces { pieces, buffer }
     }
 
     #[inline]
     pub(crate) fn slice(&self) -> &[OutputPiece] {
         &self.pieces
+    }
+
+    pub(crate) fn data(&self, piece: &OutputPiece) -> &[u8] {
+        &self.buffer[piece.range.clone()]
     }
 
     #[inline]
@@ -383,7 +378,7 @@ fn additional_output_file_index(f: &AdditionalFile) -> usize {
     }
 }
 
-impl IntermediateOutput {
+impl ChunkOutput<'_, '_> {
     pub(crate) fn allocator_for_size(_size: usize) -> &'static DynAlloc {
         // mimalloc serves large allocations via mmap already, so the global
         // allocator suffices (see `alloc_buf`).
@@ -440,9 +435,6 @@ impl IntermediateOutput {
         bundle: &BundleV2<'_>,
         linker_graph: &LinkerGraph<'_>,
         import_prefix: &[u8],
-        // Note: `chunk` aliases `&chunks[i]`. The body only reads both, so
-        // take `&` to avoid
-        // overlapping `&mut Chunk` + `&mut [Chunk]` UB at every call site.
         chunk: &Chunk,
         chunks: &[Chunk],
         // Accept both `&mut usize` and
@@ -477,7 +469,6 @@ impl IntermediateOutput {
         bundle: &BundleV2<'_>,
         linker_graph: &LinkerGraph<'_>,
         import_prefix: &[u8],
-        // See `code()` note — `chunk` aliases `chunks[i]`; body is read-only.
         chunk: &Chunk,
         chunks: &[Chunk],
         // Accept both `&mut usize` and
@@ -509,7 +500,6 @@ impl IntermediateOutput {
         bundle: &BundleV2<'_>,
         linker_graph: &LinkerGraph<'_>,
         import_prefix: &[u8],
-        // See `code()` note — `chunk` aliases `chunks[i]`; body is read-only.
         chunk: &Chunk,
         chunks: &[Chunk],
         display_size: Option<&mut usize>,
@@ -526,7 +516,7 @@ impl IntermediateOutput {
         let additional_files = graph.input_files.items_additional_files();
         let unique_key_for_additional_files =
             graph.input_files.items_unique_key_for_additional_file();
-        match self {
+        match &mut self.intermediate_output {
             IntermediateOutput::Pieces(pieces) => {
                 let entry_point_chunks_for_scb = linker_graph.files.items_entry_point_chunk_index();
 
@@ -575,7 +565,7 @@ impl IntermediateOutput {
                 };
 
                 for piece in pieces.slice() {
-                    count += piece.data.len();
+                    count += piece.range.len();
 
                     match piece.query.kind() {
                         QueryKind::ChunkId => {
@@ -667,7 +657,7 @@ impl IntermediateOutput {
                     bun_core::fmt::count(format_args!(
                         "\n//# debugId={}\n",
                         source_map::DebugIDFormatter {
-                            id: chunk.isolated_hash
+                            id: self.isolated_hash
                         }
                     ))
                 } else {
@@ -679,7 +669,7 @@ impl IntermediateOutput {
                 let mut total_buf = alloc_buf(*arena, total_len)?;
 
                 for piece in pieces.slice() {
-                    let data = piece.data();
+                    let data = pieces.data(piece);
 
                     if enable_source_map_shifts {
                         let mut data_offset = source_map::LineColumnOffset::default();
@@ -844,7 +834,7 @@ impl IntermediateOutput {
                         &mut total_buf,
                         "\n//# debugId={}\n",
                         source_map::DebugIDFormatter {
-                            id: chunk.isolated_hash
+                            id: self.isolated_hash
                         }
                     );
                 }
@@ -876,7 +866,7 @@ impl IntermediateOutput {
                             &mut debug_id_fmt,
                             "\n//# debugId={}\n",
                             source_map::DebugIDFormatter {
-                                id: chunk.isolated_hash
+                                id: self.isolated_hash
                             }
                         );
 
@@ -916,64 +906,33 @@ impl IntermediateOutput {
 ///
 /// An output piece is the concatenation of source code text and an output
 /// path, in that order. An array of pieces makes up an entire file.
-///
-/// Note: stores a
-/// `RawSlice` (encapsulates the unsafe re-borrow) — the per-chunk piece count
-/// is bounded by the number of unique-key boundaries, so the extra word per
-/// piece is negligible against the safety win.
 pub(crate) struct OutputPiece {
-    /// Borrows `OutputPieces::_buffer`; `RawSlice` invariant (backing outlives
-    /// holder) is upheld by `OutputPieces` keeping the box alongside `pieces`.
-    data: bun_ptr::RawSlice<u8>,
+    /// In `OutputPieces::buffer`.
+    pub range: core::ops::Range<usize>,
     pub query: Query,
 }
 
-impl OutputPiece {
-    pub(crate) fn data(&self) -> &[u8] {
-        self.data.slice()
-    }
-
-    pub(crate) fn init(data_slice: &[u8], query: Query) -> OutputPiece {
-        OutputPiece {
-            data: bun_ptr::RawSlice::new(data_slice),
-            query,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Query {
+    index: u32,
+    kind: QueryKind,
 }
 
-/// packed struct(u32) { index: u29, kind: Kind(u3) }
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Query(u32);
-
 impl Query {
-    const INDEX_MASK: u32 = (1 << 29) - 1;
+    pub(crate) const NONE: Query = Query::new(0, QueryKind::None);
 
-    pub(crate) const NONE: Query = Query(0);
-
-    pub(crate) fn new(index: u32, kind: QueryKind) -> Query {
-        debug_assert!(index <= Self::INDEX_MASK);
-        Query((index & Self::INDEX_MASK) | ((kind as u32) << 29))
+    pub(crate) const fn new(index: u32, kind: QueryKind) -> Query {
+        Query { index, kind }
     }
 
     #[inline]
     pub(crate) fn index(self) -> u32 {
-        self.0 & Self::INDEX_MASK
+        self.index
     }
 
     #[inline]
     pub(crate) fn kind(self) -> QueryKind {
-        // Tags 5..=7 are never assigned; match exhaustively
-        // (an out-of-range tag would be a bug, not UB).
-        match (self.0 >> 29) as u8 {
-            0 => QueryKind::None,
-            1 => QueryKind::Asset,
-            2 => QueryKind::Chunk,
-            3 => QueryKind::Scb,
-            4 => QueryKind::HtmlImport,
-            5 => QueryKind::ChunkId,
-            _ => unreachable!("Query: invalid kind tag"),
-        }
+        self.kind
     }
 }
 
@@ -1052,52 +1011,53 @@ impl fmt::Display for UniqueKey {
     }
 }
 
-/// packed struct(u64) { source_index: u32, entry_point_id: u30, is_entry_point: bool, _: u1 }
-#[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct EntryPoint(u64);
+pub struct EntryPoint {
+    source_index: u32,
+    entry_point_id: EntryPointId,
+    is_entry_point: bool,
+}
 
-/// so `EntryPoint` can be a u64
 pub(crate) type EntryPointId = u32;
 
 impl EntryPoint {
-    const ENTRY_POINT_ID_MASK: u64 = (1 << 30) - 1;
-    const IS_ENTRY_POINT_BIT: u64 = 1 << 62;
-
     /// The chunk that entry point `entry_point_id` itself produces.
     pub(crate) fn entry_point(source_index: u32, entry_point_id: EntryPointId) -> Self {
-        EntryPoint(Self::non_entry_point(source_index, entry_point_id).0 | Self::IS_ENTRY_POINT_BIT)
+        EntryPoint {
+            source_index,
+            entry_point_id,
+            is_entry_point: true,
+        }
     }
 
     /// A chunk generated on behalf of `entry_point_id` (code-split, dev-server
     /// CSS/HTML) that is not itself an entry point.
     pub(crate) fn non_entry_point(source_index: u32, entry_point_id: EntryPointId) -> Self {
-        debug_assert!((entry_point_id as u64) <= Self::ENTRY_POINT_ID_MASK);
-        EntryPoint(
-            (source_index as u64) | (((entry_point_id as u64) & Self::ENTRY_POINT_ID_MASK) << 32),
-        )
+        EntryPoint {
+            source_index,
+            entry_point_id,
+            is_entry_point: false,
+        }
     }
 
     #[inline]
     pub fn source_index(self) -> u32 {
-        self.0 as u32
+        self.source_index
     }
 
     #[inline]
     pub fn entry_point_id(self) -> u32 {
-        ((self.0 >> 32) & Self::ENTRY_POINT_ID_MASK) as u32
+        self.entry_point_id
     }
 
     #[inline]
     pub(crate) fn is_entry_point(self) -> bool {
-        self.0 & Self::IS_ENTRY_POINT_BIT != 0
+        self.is_entry_point
     }
 
     #[inline]
     pub fn set_entry_point_id(&mut self, v: EntryPointId) {
-        debug_assert!((v as u64) <= Self::ENTRY_POINT_ID_MASK);
-        self.0 = (self.0 & !(Self::ENTRY_POINT_ID_MASK << 32))
-            | (((v as u64) & Self::ENTRY_POINT_ID_MASK) << 32);
+        self.entry_point_id = v;
     }
 }
 
@@ -1128,8 +1088,6 @@ pub struct JavaScriptChunk {
 
     /// Serialized ModuleInfo for ESM bytecode (--compile --bytecode --format=esm)
     pub(crate) module_info_bytes: Option<Box<[u8]>>,
-    /// Unserialized ModuleInfo for deferred serialization (after chunk paths are resolved)
-    pub(crate) module_info: Option<Box<analyze_transpiled_module::ModuleInfo>>,
 }
 
 pub struct CssChunk<'a> {
@@ -1390,6 +1348,14 @@ impl<'a> Content<'a> {
         matches!(self, Content::Javascript(_))
     }
     bun_core::enum_unwrap!(pub Content, Javascript => fn javascript / javascript_mut -> JavaScriptChunk);
+
+    pub(crate) fn compile_result_count(&self) -> usize {
+        match self {
+            Content::Javascript(js) => js.parts_in_chunk_in_order.len(),
+            Content::Css(css) => css.imports_in_chunk_in_order.len(),
+            Content::Html => 1,
+        }
+    }
 
     pub(crate) fn sourcemap(&self, default: options::SourceMapOption) -> options::SourceMapOption {
         match self {

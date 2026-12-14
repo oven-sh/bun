@@ -74,7 +74,6 @@ macro_rules! parser_options {
         parser_options!(
             $given;
             tables,
-            strikethrough,
             tasklists,
             hard_soft_breaks,
             wiki_links,
@@ -121,6 +120,9 @@ macro_rules! parser_options {
                 }
                 None => {}
             }
+            if given.strikethrough == Some(false) {
+                options.strikethrough = md::Strikethrough::Off;
+            }
             $(
                 if let Some(value) = given.$flag {
                     options.$flag = value;
@@ -131,15 +133,32 @@ macro_rules! parser_options {
     }};
 }
 
+/// Ahead of everything that copies a buffer.
+fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<()> {
+    match input.as_array_buffer(global) {
+        Some(buffer) if buffer.byte_len > MAX_INPUT_LEN => Err(parser_err_to_js(
+            global,
+            ParserError::InputTooLarge,
+            buffer.byte_len,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Pins a buffer input for the render, which can re-enter JS; `None` for a string.
 fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<PinnedArrayBuffer>> {
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    match PinnedArrayBuffer::pin(global, buffer.buffer.value) {
-        Some(pinned) => Ok(Some(pinned)),
-        None => Err(global.throw_out_of_memory()),
+    let value = buffer.value;
+    // A view without an `ArrayBuffer` has nothing to pin.
+    if value.materialize_array_buffer_view_buffer()
+        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
+        && pinned.copy_for_call_if_freeable_while_pinned()
+    {
+        return Ok(Some(pinned));
     }
+    Err(global.throw_out_of_memory())
 }
 
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:
@@ -211,6 +230,7 @@ pub(crate) fn render<'a>(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     }
 
+    reject_oversized_buffer(global_this, input_value)?;
     let Some(buffer) = StringOrBuffer::from_js_stable(global_this, input_value)? else {
         return Err(global_this
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
@@ -295,6 +315,7 @@ fn render_ast(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     }
 
+    reject_oversized_buffer(global_this, input_value)?;
     let Some(buffer) = StringOrBuffer::from_js_stable(global_this, input_value)? else {
         return Err(global_this
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
@@ -887,11 +908,9 @@ impl<'a> ParseRenderer<'a> {
         // Track plain text for slug generation when inside a heading
         self.heading_tracker.track_text(text_type, content);
 
-        if self.stack.is_empty() {
+        let Some(parent_children) = self.stack.last().map(|parent| parent.children) else {
             return Ok(());
-        }
-        // Note: reshaped for borrowck — capture parent.children (Copy JSValue) instead of holding &mut into self.stack.
-        let parent_children = self.stack.last().unwrap().children;
+        };
 
         match text_type {
             md::TextType::Br => {
@@ -1193,8 +1212,9 @@ impl<'a> JsCallbackRenderer<'a> {
         // For li: record its 0-based index within the parent list, then
         // increment the parent's counter so the next sibling gets index+1.
         let mut child_index: u32 = 0;
-        if block_type == md::BlockType::Li && !self.stack.is_empty() {
-            let parent = self.stack.last_mut().unwrap();
+        if block_type == md::BlockType::Li
+            && let Some(parent) = self.stack.last_mut()
+        {
             child_index = parent.child_index;
             parent.child_index += 1;
         }
@@ -1463,16 +1483,17 @@ impl<'a> JsCallbackRenderer<'a> {
                 } else {
                     0
                 };
-                let parent = self.parent_list();
-                let is_ordered =
-                    parent.is_some() && parent.unwrap().block_type == md::BlockType::Ol;
+                let ordered_parent = self
+                    .parent_list()
+                    .filter(|parent| parent.block_type == md::BlockType::Ol);
+                let is_ordered = ordered_parent.is_some();
                 // `list_depth` includes the immediate parent list; subtract it
                 // so that items in a top-level list report depth 0.
                 let depth = self.list_depth.saturating_sub(1);
                 let task_mark = md::types::task_mark_from_data(data);
 
-                let start_js = if is_ordered {
-                    JSValue::js_number(parent.unwrap().data as f64)
+                let start_js = if let Some(parent) = ordered_parent {
+                    JSValue::js_number(parent.data as f64)
                 } else {
                     JSValue::UNDEFINED
                 };

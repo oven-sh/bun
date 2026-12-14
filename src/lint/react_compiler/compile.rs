@@ -12,7 +12,7 @@ use bun_react_compiler::diagnostics::{
     CompilerSuggestion, ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
-use bun_react_compiler::hir::environment_config::ExhaustiveEffectDepsMode;
+use bun_react_compiler::hir::environment_config::ExhaustiveDepsReportMode;
 use bun_react_compiler::lowering::FunctionNode;
 use bun_react_compiler::{Categories, EnvironmentConfig};
 
@@ -67,10 +67,8 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         validate_no_derived_computations_in_effects: true,
         validate_exhaustive_memoization_dependencies: true,
         // The plugin keeps this behind a flag that's off, so its `exhaustive-effect-dependencies` never reports.
-        validate_exhaustive_effect_dependencies: match is_oxlint || has_no_foreign_config {
-            true => ExhaustiveEffectDepsMode::All,
-            false => ExhaustiveEffectDepsMode::Off,
-        },
+        validate_exhaustive_effect_dependencies: (is_oxlint || has_no_foreign_config)
+            .then_some(ExhaustiveDepsReportMode::All),
         ..EnvironmentConfig::default()
     }
 }
@@ -289,10 +287,8 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
         let start = converted.span_of(u32::try_from(it.range.0).ok()?)?;
         let end = converted.span_of(u32::try_from(it.range.1).ok()?)?;
         Some(Suggestion {
-            op: it.op,
             range: Span::new(start.start, end.end.max(start.start)),
-            description: it.description,
-            text: it.text,
+            kind: it.kind,
         })
     };
     all.into_iter().flatten().filter_map(converted).collect()

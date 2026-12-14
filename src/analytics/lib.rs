@@ -452,7 +452,7 @@ pub mod generate_header {
         fn detect_use_msgx_on_macos_15_6_or_later() -> bool {
             let parsed = semver::Version::parse_utf8(for_os().version);
             let version = parsed.version.min();
-            parsed.valid && (version.major, version.minor) >= (15, 6)
+            parsed.is_valid() && (version.major, version.minor) >= (15, 6)
         }
 
         #[unsafe(no_mangle)]

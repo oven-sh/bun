@@ -348,7 +348,6 @@ impl Debugger {
                 .map_err(|_| crate::CrateError::ThreadSpawnFailed)?;
             // The `JoinHandle` is dropped here, detaching the thread.
         }
-        this.event_loop().ensure_waker();
 
         if dbg.wait_for_connection.get() != Wait::Off {
             dbg.poll_ref.ref_(js_vm_ctx());
@@ -387,7 +386,6 @@ impl Debugger {
         };
         let vm = VirtualMachine::init(log, options)
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
-        vm.event_loop().ensure_waker();
 
         vm.run_with_api_lock(|| Debugger::start(init))
     }

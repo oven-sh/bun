@@ -167,7 +167,6 @@ pub(crate) fn run_as_coordinator(
 
     let abort_guard = abort_handler::install();
 
-    vm.event_loop().ensure_waker();
     crate::cli::run_compiled::log_step_of_test_run(format_args!("the coordinator is set up"));
     vm.run_with_api_lock(|| coord.drive(&abort_guard));
     reporter.timings.set(coord.timings.take());
@@ -376,6 +375,9 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--dns-result-order",
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
     );
+    opts.flags_for_workers
+        .iter()
+        .for_each(|flag| argv.push(flag));
     argv.flag("--no-addons", args.allow_addons == Some(false));
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
@@ -736,8 +738,6 @@ pub(crate) fn run_as_worker(
         .shares_global
         .set(crate::cli::run_compiled::test_files_share_global(ctx));
     vm.auto_killer.enabled.set(ctx.test_options.isolate);
-
-    vm.event_loop().ensure_waker();
 
     let link = reporter.worker.get_or_init(CoordinatorLink::default);
     let files_run = vm.run_with_api_lock(|| run_files(reporter, vm, link));

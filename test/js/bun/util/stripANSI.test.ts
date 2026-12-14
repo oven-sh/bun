@@ -1,20 +1,29 @@
-import { heapStats } from "bun:jsc";
+import { generateHeapSnapshotForDebugging } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 import { totalmem } from "node:os";
 import stripAnsi from "strip-ansi";
 
+/** How many cells `strings` are. `===` and `toBe` compare strings by value. */
+function cellsOf(...strings: string[]) {
+  const name = crypto.randomUUID();
+  // The snapshot has one edge for each pair of cells.
+  const holders = strings.map(string => ({ [name]: string }));
+  const { edges, edgeNames, edgeTypes } = generateHeapSnapshotForDebugging() as any;
+  const cells: number[] = [];
+  for (let i = 0; i < edges.length; i += 4)
+    if (edgeTypes[edges[i + 2]] === "Property" && edgeNames[edges[i + 3]] === name) cells.push(edges[i + 1]);
+  expect(cells).toHaveLength(holders.length);
+  return new Set(cells).size;
+}
+
 describe("Bun.stripANSI", () => {
   test("returns same string object when no ANSI sequences present", () => {
-    var input = "hello world";
-    const stripANSI = Bun.stripANSI;
-    const liveStrings = () => (Bun.gc(true), heapStats().objectTypeCounts.string);
-    const before = liveStrings();
-    const results = Array.from({ length: 20_000 }, () => stripANSI(input));
-    // Verify it's the same object, not a copy
-    expect(liveStrings() - before).toBeLessThan(results.length / 2);
-    // Make sure the string wasn't modified
-    expect(new Set(results)).toEqual(new Set([input]));
+    const input = "hello world";
+    const result = Bun.stripANSI(input);
+    expect(result).toBe("hello world");
+    const copy = Buffer.from(input).toString();
+    expect(cellsOf(input, result, copy)).toBe(2);
   });
 
   test("returns new string when ANSI sequences are removed", () => {
@@ -515,21 +524,12 @@ describe("Bun.stripANSI", () => {
 
   describe("large-input escape scan", () => {
     // The regressing benchmark case: a 16 KB string with no escapes must scan
-    // clean and return the *same* object (zero copy). toBe compares strings by
-    // value, so the heap-count delta is what actually proves no new string was
-    // allocated. Warm up once so the measured call has a settled baseline.
+    // clean and return the *same* object (zero copy).
     test("large no-ANSI string returns the same object", () => {
       const input = Buffer.alloc(16 * 1024, "a").toString();
-      Bun.stripANSI(input);
-      const strings = () => (Bun.gc(true), heapStats().objectTypeCounts.string);
-      // About a thousand strings of the other tests only go with the second collection.
-      strings();
-
-      const before = strings();
-      const results = Array.from({ length: 1000 }, () => Bun.stripANSI(input));
-      const after = strings();
-      expect(new Set(results)).toEqual(new Set([input]));
-      expect(Math.abs(after - before)).toBeLessThan(100); // copies would add 1000
+      const result = Bun.stripANSI(input);
+      expect(result).toBe(input);
+      expect(cellsOf(input, result)).toBe(1);
     });
 
     // A standalone C1 ST (0x9C) stops the escape scan but introduces
@@ -545,17 +545,9 @@ describe("Bun.stripANSI", () => {
       ["mid-string, past the dispatch threshold", bigA + "\x9c" + bigB],
     ] as const) {
       test(`standalone C1 ST is not stripped (${label}): returns the same object`, () => {
-        Bun.stripANSI(input);
-        Bun.gc(true);
-
-        const before = heapStats().objectTypeCounts.string;
         const result = Bun.stripANSI(input);
-        const after = heapStats().objectTypeCounts.string;
         expect(result).toBe(input);
-        // A copy would hold `after` above `before` (the copy is rooted by
-        // `result`). The reverse — GC collecting something between the two
-        // heapStats() calls — is fine, so the check is one-sided.
-        expect(after).toBeLessThanOrEqual(before);
+        expect(cellsOf(input, result)).toBe(1);
       });
     }
 

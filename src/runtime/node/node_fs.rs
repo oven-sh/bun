@@ -80,7 +80,7 @@ use bun_jsc::PendingAbortSignal;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
-use super::stat::Stats;
+use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
@@ -595,7 +595,7 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
     if bun_standalone_graph::has_descriptors() {
         return fstat_with_descriptors(args);
     }
-    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
+    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind))
 }
 
 #[cfg(not(windows))]
@@ -603,15 +603,14 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
 #[inline(never)]
 fn fstat_with_descriptors(args: &args::Fstat) -> Maybe<ret::Fstat> {
     match compiled_program_graph() {
-        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.big_int)),
-        None => {
-            sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
-        }
+        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.stats_kind)),
+        None => sys::fstat(args.fd)
+            .map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind)),
     }
 }
 
-fn stats_of(result: &sys::Stat, big_int: bool) -> StatOrNotFound {
-    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), big_int)))
+fn stats_of(result: &sys::Stat, kind: StatsKind) -> StatOrNotFound {
+    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), kind)))
 }
 
 /// `Graph::may_answer_for`: asked once in front of the lookups behind the disk, each of which normalizes the path again.
@@ -625,10 +624,10 @@ fn stat_failure(err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOr
     let written = args.path.slice();
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
-            return Ok(stats_of(&result, args.big_int));
+            return Ok(stats_of(&result, args.stats_kind));
         }
         if err.get_errno() == E::ENOENT
-            && let Some(stats) = source_path_stats(written, args.big_int)
+            && let Some(stats) = source_path_stats(written, args.stats_kind)
         {
             return Ok(stats);
         }
@@ -660,17 +659,14 @@ fn access_in_graph(
 }
 
 /// A writable copy of `contents`.
-fn embedded_file_buffer(graph: &bun_standalone_graph::Graph, contents: &[u8]) -> Buffer {
+fn embedded_file_bytes(graph: &bun_standalone_graph::Graph, contents: &[u8]) -> OwnedBytes {
     if graph.compiled_program.is_some()
         && contents.len() >= sys::private_copy::MIN_MAPPED_BYTES
         && let Some(copy) = sys::private_copy::map(contents)
     {
-        return Buffer::from_private_copy(copy);
+        return OwnedBytes::Mapped(copy);
     }
-    Buffer::from_bytes(
-        contents.to_vec().into_boxed_slice(),
-        bun_jsc::JSType::Uint8Array,
-    )
+    OwnedBytes::Heap(contents.into())
 }
 
 /// `readFile` of what `graph` holds at `path`; `None` if it holds nothing there.
@@ -683,7 +679,7 @@ fn read_file_in_graph(
     if let Some(file) = graph.find_data(path) {
         let contents: &[u8] = file.utf8_contents();
         return Some(if encoding == Encoding::Buffer {
-            Ok(ret::ReadFileWithOptions::Buffer(embedded_file_buffer(
+            Ok(ret::ReadFileWithOptions::Bytes(embedded_file_bytes(
                 graph, contents,
             )))
         } else if string_type == ReadFileStringType::Default {
@@ -713,9 +709,9 @@ fn is_source_path(path: &[u8]) -> bool {
     standalone_module_graph().is_some_and(|graph| graph.source_path_kind(path).is_some())
 }
 
-fn source_path_stats(path: &[u8], big_int: bool) -> Option<StatOrNotFound> {
+fn source_path_stats(path: &[u8], kind: StatsKind) -> Option<StatOrNotFound> {
     let result = standalone_module_graph()?.source_path_stat(path)?;
-    Some(stats_of(&result, big_int))
+    Some(stats_of(&result, kind))
 }
 
 /// A read-only descriptor of an unnamed file that holds `contents`.
@@ -934,7 +930,6 @@ fn directory_exists_at_os_path(dir: FD, path: &OSPathSliceZ) -> Maybe<bool> {
 }
 
 type ReadPosition = i64;
-type Buffer = super::types::Buffer;
 
 pub(crate) const DEFAULT_PERMISSION: Mode = 0o666;
 
@@ -1112,7 +1107,9 @@ mod _async_tasks {
             ctx: &JSGlobalObject,
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<ThreadIsolated<Self>> {
-            arguments.will_be_async = true;
+            arguments.call = bun_jsc::CallKind::Async {
+                deferred_error: None,
+            };
             let args = Self::from_js(ctx, arguments)?;
             // SAFETY: parsed with `will_be_async`.
             Ok(unsafe { ThreadIsolated::new(args) })
@@ -1297,8 +1294,7 @@ mod _async_tasks {
         }
     }
 
-    /// Convert an async-FS result payload to a `JSValue`.
-    /// Each `ret::*` type implements this by forwarding to its inherent method.
+    /// Converts the result of an fs operation to a `JSValue`.
     pub(crate) trait FsReturn {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue>;
         /// Returns how many bytes the job wrote into the caller's buffer.
@@ -1343,10 +1339,25 @@ mod _async_tasks {
             Ok(crate::node::types::FdJsc::to_js(self.into_raw(), global))
         }
     }
-    impl FsReturn for StringOrBuffer<'_> {
-        #[inline]
+    impl FsReturn for StringOrBytes {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-            self.into_js(global)
+            match self {
+                Self::String(string) => bun_jsc::Utf8WithStringJsc::into_js(string, global),
+                Self::Bytes(OwnedBytes::Heap(bytes)) => {
+                    JSValue::create_buffer_from_box(global, bytes)
+                }
+                Self::Bytes(OwnedBytes::Mapped(copy)) => {
+                    JSValue::create_buffer_from_private_copy(global, copy)
+                }
+            }
+        }
+    }
+    impl FsReturn for ret::ReadFileSync {
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Self::JsBuffer(buffer) => Ok(buffer),
+                Self::Owned(result) => result.fs_to_js(global),
+            }
         }
     }
     impl FsReturn for StringOrUndefined {
@@ -1395,12 +1406,6 @@ mod _async_tasks {
     pub(crate) struct AsyncFSTask<R, A, const F: NodeFSFunctionEnum> {
         pub(crate) result: Maybe<R>,
         pub args: ThreadIsolated<A>,
-    }
-    // SAFETY: results are plain data / owned buffers / WTF strings built off
-    // thread for hand-off (`ret::*`); `ThreadIsolated<A>` is Send by its contract.
-    unsafe impl<R: FsReturn, A: ThreadIsolatedArg, const F: NodeFSFunctionEnum> Send
-        for AsyncFSTask<R, A, F>
-    {
     }
 
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
@@ -1523,8 +1528,8 @@ mod _async_tasks {
         pub(crate) tracker: AsyncTaskTracker,
     }
 
-    impl<R: FsReturn + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum> OwnedJob
-        for AsyncFSTask<R, A, F>
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+        OwnedJob for AsyncFSTask<R, A, F>
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
     {
@@ -1590,7 +1595,7 @@ mod _async_tasks {
         }
     }
 
-    impl<R: FsReturn + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
         AsyncFSTask<R, A, F>
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
@@ -2205,7 +2210,7 @@ mod _async_tasks {
                     Ok(None) => break,
                 };
                 let cname = current.name.slice();
-                if current.kind == crate::node::dirent::Kind::Directory {
+                if current.kind() == crate::node::dirent::Kind::Directory {
                     pending.push(src_path, dest_path, cname);
                     continue;
                 }
@@ -2263,11 +2268,6 @@ mod _async_tasks {
         result_list: ResultListEntryValue,
     }
 
-    // SAFETY: shared by the pool subtasks through atomics / the lock-free
-    // queue / the mutex; results are owned buffers and WTF strings built
-    // off-thread for hand-off.
-    unsafe impl Send for AsyncReaddirRecursiveTask {}
-
     impl bun_jsc::JobContext for AsyncReaddirRecursiveTask {
         type OffThread = Self;
         type Js = AsyncFSJs;
@@ -2324,7 +2324,7 @@ mod _async_tasks {
 
     pub(crate) enum ResultListEntryValue {
         WithFileTypes(Vec<Dirent>),
-        Buffers(Vec<Buffer>),
+        Buffers(Vec<Box<[u8]>>),
         Files(Vec<BunString>),
     }
 
@@ -2463,7 +2463,7 @@ mod _async_tasks {
             match self.tag {
                 ret::ReaddirTag::Files => impl_tag!(BunString, Files),
                 ret::ReaddirTag::WithFileTypes => impl_tag!(Dirent, WithFileTypes),
-                ret::ReaddirTag::Buffers => impl_tag!(Buffer, Buffers),
+                ret::ReaddirTag::Buffers => impl_tag!(Box<[u8]>, Buffers),
             }
         }
 
@@ -2514,7 +2514,7 @@ mod _async_tasks {
             ResultListEntryValue::WithFileTypes(v)
         }
     }
-    impl IntoResultListEntry for Buffer {
+    impl IntoResultListEntry for Box<[u8]> {
         fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
             ResultListEntryValue::Buffers(v)
         }
@@ -2608,7 +2608,13 @@ pub(crate) mod args {
             let len: u64 = if len_value.is_undefined() {
                 0
             } else {
-                validators::validate_integer(ctx, len_value, "len", None, None)?.max(0) as u64
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    bun_jsc::MIN_SAFE_INTEGER..=bun_jsc::MAX_SAFE_INTEGER,
+                )?
+                .max(0) as u64
             };
             Ok(Truncate {
                 path,
@@ -2637,7 +2643,7 @@ pub(crate) mod args {
                 })?,
                 // The iovec pointers outlive this call on the async path; root
                 // each element and pin its backing store until completion.
-                arguments.will_be_async,
+                arguments.will_be_async(),
                 READ,
             )?;
             let position: Option<u64> = arguments
@@ -2669,17 +2675,14 @@ pub(crate) mod args {
             let len: BlobSizeType = if len_value.is_undefined() {
                 0
             } else {
-                BlobSizeType::try_from(
-                    validators::validate_integer(
-                        ctx,
-                        len_value,
-                        "len",
-                        Some(i52::MIN),
-                        Some(BLOB_SIZE_MAX as i64),
-                    )?
-                    .max(0),
-                )
-                .expect("infallible: validated range")
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    i52::MIN..=BLOB_SIZE_MAX as i64,
+                )?
+                .max(0)
+                .unsigned_abs()
             };
             Ok(FTruncate { fd, len: Some(len) })
         }
@@ -2707,8 +2710,7 @@ pub(crate) mod args {
                     ctx,
                     uid_value,
                     "uid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             let gid: u32 = 'brk: {
@@ -2720,8 +2722,7 @@ pub(crate) mod args {
                     ctx,
                     gid_value,
                     "gid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             Ok(Chown { path, uid, gid })
@@ -2748,8 +2749,7 @@ pub(crate) mod args {
                     ctx,
                     uid_value,
                     "uid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             let gid: u32 = 'brk: {
@@ -2761,8 +2761,7 @@ pub(crate) mod args {
                     ctx,
                     gid_value,
                     "gid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             Ok(Fchown { fd, uid, gid })
@@ -2866,7 +2865,7 @@ pub(crate) mod args {
     /// `\a` names the drive that is current at the call.
     fn add_current_drive(path: &PathLike<'_>, arguments: &ArgumentsSlice) -> Option<Path> {
         let is_rooted = bun_paths::has_leading_sep(path.slice());
-        (cfg!(windows) && arguments.will_be_async && is_rooted).then(|| {
+        (cfg!(windows) && arguments.will_be_async() && is_rooted).then(|| {
             let mut path = Path::from(path.slice());
             path.add_current_drive();
             path
@@ -2876,7 +2875,7 @@ pub(crate) mod args {
     pub(crate) struct StatFS<'a> {
         pub path: PathLike<'a>,
         pub(crate) path_with_drive: Option<Path>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl StatFS<'static> {
         pub(crate) fn from_js(
@@ -2884,33 +2883,31 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Self> {
             // `Drop for PathLike` covers the
-            // `get_boolean_strict` throw below.
+            // error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(StatFS {
                 path_with_drive: add_current_drive(&path, arguments),
                 path,
-                big_int,
+                stats_kind,
             })
         }
     }
 
     pub(crate) struct Stat<'a> {
         pub path: PathLike<'a>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
         pub(crate) throw_if_no_entry: bool,
     }
     impl Stat<'static> {
@@ -2921,26 +2918,24 @@ pub(crate) mod args {
             // `Drop for PathLike` covers the error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
             let mut throw_if_no_entry = true;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
                         if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
                             throw_if_no_entry = v;
                         }
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(Stat {
                 path,
-                big_int,
+                stats_kind,
                 throw_if_no_entry,
             })
         }
@@ -2955,7 +2950,7 @@ pub(crate) mod args {
             unsafe {
                 ThreadIsolated::new(Stat {
                     path: path.owned_copy(),
-                    big_int: false,
+                    stats_kind: StatsKind::Small,
                     throw_if_no_entry: true,
                 })
             }
@@ -2964,7 +2959,7 @@ pub(crate) mod args {
 
     pub(crate) struct Fstat {
         pub(crate) fd: FD,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl Fstat {
         pub(crate) fn from_js(
@@ -2972,27 +2967,26 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Fstat> {
             let fd = FD::from_js_required(ctx, arguments)?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
-            Ok(Fstat { fd, big_int })
+            Ok(Fstat { fd, stats_kind })
         }
 
         /// `fs.fstat(fd)`, for a work-pool job.
         pub(crate) fn for_fd(fd: FD) -> ThreadIsolated<Self> {
+            let stats_kind = StatsKind::Small;
             // SAFETY: no JS-backed fields.
-            unsafe { ThreadIsolated::new(Fstat { fd, big_int: false }) }
+            unsafe { ThreadIsolated::new(Fstat { fd, stats_kind }) }
         }
     }
 
@@ -3263,8 +3257,7 @@ pub(crate) mod args {
                             ctx,
                             delay,
                             "options.retryDelay",
-                            Some(0),
-                            Some(c_uint::MAX as i64),
+                            0..=c_uint::MAX as i64,
                         )?)
                         .expect("infallible: validated range");
                     }
@@ -3273,8 +3266,7 @@ pub(crate) mod args {
                             ctx,
                             retries,
                             "options.maxRetries",
-                            Some(0),
-                            Some(u32::MAX as i64),
+                            0..=u32::MAX as i64,
                         )?)
                         .expect("infallible: validated range");
                     }
@@ -3579,7 +3571,7 @@ pub(crate) mod args {
             let buffer_value = arguments.next();
             let bv = buffer_value
                 .ok_or_else(|| ctx.throw_invalid_arguments(format_args!("data is required")))?;
-            let flavor = if arguments.will_be_async {
+            let flavor = if arguments.will_be_async() {
                 Flavor::Async
             } else {
                 Flavor::Sync
@@ -3633,8 +3625,7 @@ pub(crate) mod args {
                             ctx,
                             current,
                             "offset",
-                            Some(0),
-                            Some(9007199254740991),
+                            0..=9007199254740991,
                         )?)
                         .expect("infallible: validated range");
                         arguments.eat();
@@ -3661,18 +3652,20 @@ pub(crate) mod args {
                         }
                         let length = current.to_int64();
                         let max_len = ((buf_len as u64 - args.offset) as i64).min(i32::MAX as i64);
-                        if length > max_len || length < 0 {
-                            return Err(ctx.throw_range_error(
-                                length as f64,
-                                bun_jsc::RangeErrorOptions {
-                                    field_name: b"length",
-                                    min: 0,
-                                    max: max_len,
-                                    ..Default::default()
-                                },
-                            ));
-                        }
-                        args.length = u64::try_from(length).expect("int cast");
+                        args.length = match u64::try_from(length) {
+                            Ok(valid) if length <= max_len => valid,
+                            _ => {
+                                return Err(ctx.throw_range_error(
+                                    length as f64,
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name: b"length",
+                                        min: 0,
+                                        max: max_len,
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        };
                         arguments.eat();
                         let Some(next) = arguments.next() else {
                             break 'parse;
@@ -3792,8 +3785,7 @@ pub(crate) mod args {
                     ctx,
                     offset_value,
                     "offset",
-                    Some(0),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                    0..=bun_jsc::MAX_SAFE_INTEGER,
                 )?)
                 .expect("infallible: validated range")
             };
@@ -3805,7 +3797,7 @@ pub(crate) mod args {
                 0.0
             };
             // `to_number` can run JS that detaches the buffer, so the view is read after it.
-            let mut buffer = if arguments.will_be_async {
+            let mut buffer = if arguments.will_be_async() {
                 ReadBuffer::PinnedBuffer(
                     PinnedArrayBuffer::root(ctx, buffer_value)
                         .ok_or_else(|| ctx.throw_out_of_memory())?,
@@ -3866,11 +3858,7 @@ pub(crate) mod args {
                     },
                 ));
             }
-            if i64::try_from(offset)
-                .expect("int cast")
-                .saturating_add(length_int)
-                > buf_len as i64
-            {
+            if offset.saturating_add_signed(length_int) > buf_len as u64 {
                 return Err(ctx.throw_range_error(
                     length_float,
                     bun_jsc::RangeErrorOptions {
@@ -3905,8 +3893,7 @@ pub(crate) mod args {
                     ctx,
                     position_value,
                     "position",
-                    Some(-1),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                    -1..=bun_jsc::MAX_SAFE_INTEGER,
                 )?
             } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
                 // const maxPosition = 2n ** 63n - 1n - BigInt(length)
@@ -4114,7 +4101,7 @@ pub(crate) mod args {
                     }
                 }
             }
-            let flavor = if arguments.will_be_async {
+            let flavor = if arguments.will_be_async() {
                 Flavor::Async
             } else {
                 Flavor::Sync
@@ -4285,9 +4272,6 @@ pub(crate) mod args {
     }
 
     pub(crate) type Watch<'a> = super::Watcher::Arguments<'a>;
-    // `StatWatcher::Arguments` owns its `PathLike` (no borrowed slice), so it
-    // has no lifetime parameter — unlike `Watcher::Arguments<'a>` above.
-    pub(crate) type WatchFile = super::StatWatcher::Arguments;
 
     pub(crate) struct Fsync {
         pub(crate) fd: FD,
@@ -4333,6 +4317,26 @@ impl StringOrUndefined {
     }
 }
 
+pub(crate) enum OwnedBytes {
+    Heap(Box<[u8]>),
+    Mapped(sys::private_copy::PrivateCopy),
+}
+
+pub(crate) enum StringOrBytes {
+    String(Utf8WithString),
+    Bytes(OwnedBytes),
+}
+
+impl StringOrBytes {
+    pub(crate) fn slice(&self) -> &[u8] {
+        match self {
+            Self::String(string) => string.slice(),
+            Self::Bytes(OwnedBytes::Heap(bytes)) => bytes,
+            Self::Bytes(OwnedBytes::Mapped(copy)) => copy.as_slice(),
+        }
+    }
+}
+
 /// For use in `Return`'s definitions to act as `void` while returning `null` to JavaScript
 pub(crate) struct Null;
 
@@ -4359,7 +4363,7 @@ pub(crate) mod ret {
     pub(crate) type Link = ();
     pub(crate) type Lstat = StatOrNotFound;
     pub(crate) type Mkdir = StringOrUndefined;
-    pub(crate) type Mkdtemp = StringOrBuffer<'static>;
+    pub(crate) type Mkdtemp = StringOrBytes;
     pub(crate) type Open = sys::File;
     pub(crate) type WriteFile = ();
     pub(crate) type Readv = Read;
@@ -4393,7 +4397,7 @@ pub(crate) mod ret {
 
     pub(crate) enum Readdir {
         WithFileTypes(Box<[Dirent]>),
-        Buffers(Box<[Buffer]>),
+        Buffers(Box<[Box<[u8]>]>),
         Files(Box<[BunString]>),
     }
     impl Readdir {
@@ -4408,14 +4412,11 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Buffers(mut items) => {
-                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not
-                    // `Uint8Array[]`. Ownership of every `Buffer`'s bytes
-                    // transfers to JSC via `to_node_buffer`; the boxed slice
-                    // itself is freed when `items` drops.
+                Readdir::Buffers(items) => {
+                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not `Uint8Array[]`.
                     let array = JSValue::create_empty_array(global_object, items.len())?;
-                    for (i, item) in items.iter_mut().enumerate() {
-                        let res = item.to_node_buffer(global_object)?;
+                    for (i, item) in items.into_iter().enumerate() {
+                        let res = JSValue::create_buffer_from_box(global_object, item)?;
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)
@@ -4430,12 +4431,18 @@ pub(crate) mod ret {
         }
     }
 
-    pub(crate) type ReadFile = StringOrBuffer<'static>;
+    pub(crate) type ReadFile = StringOrBytes;
+
+    pub(crate) enum ReadFileSync {
+        JsBuffer(JSValue),
+        Owned(ReadFile),
+    }
 
     pub(crate) enum ReadFileWithOptions {
         String(Box<[u8]>),
         TranscodedString(BunString),
-        Buffer(Buffer),
+        Bytes(OwnedBytes),
+        JsBuffer(JSValue),
         /// `None` if the file is empty.
         NullTerminated(Option<bun_core::SensitiveCString>),
     }
@@ -4446,10 +4453,27 @@ pub(crate) mod ret {
                 (!bytes.is_empty()).then(|| bun_core::SensitiveCString::new(bytes)),
             )
         }
+
+        pub(super) fn into_read_file(self, args: &args::ReadFile) -> Maybe<ReadFile> {
+            let str = match self {
+                Self::Bytes(bytes) => return Ok(StringOrBytes::Bytes(bytes)),
+                Self::TranscodedString(str) => str,
+                Self::String(s) if s.is_empty() => BunString::EMPTY,
+                Self::String(s) => {
+                    webcore::encoding::to_bun_string_from_owned_slice(s.into_vec(), args.encoding)
+                }
+                Self::JsBuffer(_) | Self::NullTerminated(_) => unreachable!(),
+            };
+            if str.is_dead() {
+                let err = sys::Error::from_code(E::ENOMEM, sys::Tag::read);
+                return Err(with_path_like(err, &args.path));
+            }
+            Ok(StringOrBytes::String(Utf8WithString::js_only(str)))
+        }
     }
 
-    pub(crate) type Readlink = StringOrBuffer<'static>;
-    pub(crate) type Realpath = StringOrBuffer<'static>;
+    pub(crate) type Readlink = StringOrBytes;
+    pub(crate) type Realpath = StringOrBytes;
     pub(crate) type Rename = ();
     pub(crate) type Rmdir = ();
     pub(crate) type Stat = StatOrNotFound;
@@ -4457,7 +4481,6 @@ pub(crate) mod ret {
     pub(crate) type Truncate = ();
     pub(crate) type Unlink = ();
     pub(crate) type Watch = JSValue;
-    pub(crate) type WatchFile = JSValue;
     pub(crate) type Utimes = ();
     pub(crate) type Chown = ();
     pub(crate) type Lutimes = ();
@@ -4488,15 +4511,13 @@ impl Default for NodeFS {
 /// Encode a path returned by the OS (`mkdtemp`/`readlink`/`realpath`) using the
 /// caller's `encoding` option, matching Node.js: `"buffer"` yields a `Buffer`
 /// of the raw bytes, any other encoding is `Buffer.from(bytes).toString(enc)`.
-fn encode_path_result(bytes: &[u8], encoding: Encoding) -> StringOrBuffer<'static> {
+fn encode_path_result(bytes: &[u8], encoding: Encoding) -> StringOrBytes {
     match encoding {
-        Encoding::Buffer => {
-            StringOrBuffer::Buffer(Buffer::from_string(bytes).expect("unreachable"))
-        }
+        Encoding::Buffer => StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into())),
         Encoding::Utf8 => {
-            StringOrBuffer::String(Utf8WithString::js_only(BunString::clone_utf8(bytes)))
+            StringOrBytes::String(Utf8WithString::js_only(BunString::clone_utf8(bytes)))
         }
-        enc => StringOrBuffer::String(Utf8WithString::js_only(webcore::encoding::to_bun_string(
+        enc => StringOrBytes::String(Utf8WithString::js_only(webcore::encoding::to_bun_string(
             bytes, enc,
         ))),
     }
@@ -5056,8 +5077,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -5077,9 +5097,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -5109,9 +5128,8 @@ impl NodeFS {
                 while size > 0 {
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -5163,7 +5181,7 @@ impl NodeFS {
             target_os = "android",
             windows
         )))]
-        unreachable!()
+        compile_error!("unsupported platform for copy_file_inner");
     }
 
     pub(crate) fn exists(&mut self, args: &args::Exists, _: Flavor) -> Maybe<ret::Exists> {
@@ -5219,7 +5237,7 @@ impl NodeFS {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if sys::IS_FSTATX_DIRECT.load(Ordering::Relaxed) {
             return match sys::fstatx(args.fd, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(Stats::init(&result, args.big_int)),
+                Ok(result) => Ok(Stats::init(&result, args.stats_kind)),
                 Err(err) => Err(err),
             };
         }
@@ -5309,7 +5327,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -5318,7 +5336,7 @@ impl NodeFS {
             return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -5326,7 +5344,7 @@ impl NodeFS {
         match sys::lstat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -5602,7 +5620,7 @@ impl NodeFS {
         }
     }
 
-    fn pread_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
+    fn pread_inner(&mut self, args: &args::Read, position: i64) -> Maybe<ret::Read> {
         // See `read_inner` — copy the `ArrayBuffer` descriptor and use its safe accessor.
         let mut view = *args.buffer;
         let mut buf = view.byte_slice_mut();
@@ -5610,7 +5628,7 @@ impl NodeFS {
         buf = &mut buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &mut buf[..l];
-        match sys::pread(args.fd, buf, args.position.unwrap()) {
+        match sys::pread(args.fd, buf, position) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -5629,8 +5647,8 @@ impl NodeFS {
         if len1 == 0 || len2 == 0 {
             return Ok(ret::Read { bytes_read: 0 });
         }
-        if args.position.is_some() {
-            self.pread_inner(args)
+        if let Some(position) = args.position {
+            self.pread_inner(args, position)
         } else {
             self.read_inner(args)
         }
@@ -5640,8 +5658,8 @@ impl NodeFS {
         if args.buffers.writable().is_empty() {
             return Ok(ret::Readv { bytes_read: 0 });
         }
-        if args.position.is_some() {
-            self.preadv_inner(args)
+        if let Some(position) = args.position {
+            self.preadv_inner(args, position)
         } else {
             self.readv_inner(args)
         }
@@ -5651,16 +5669,16 @@ impl NodeFS {
         if args.buffers.readable().is_empty() {
             return Ok(ret::Writev { bytes_written: 0 });
         }
-        if args.position.is_some() {
-            self.pwritev_inner(args)
+        if let Some(position) = args.position {
+            self.pwritev_inner(args, position)
         } else {
             self.writev_inner(args)
         }
     }
 
     pub(crate) fn write(&mut self, args: &args::Write, _: Flavor) -> Maybe<ret::Write> {
-        if args.position.is_some() {
-            self.pwrite_inner(args)
+        if let Some(position) = args.position {
+            self.pwrite_inner(args, position)
         } else {
             self.write_inner(args)
         }
@@ -5680,8 +5698,7 @@ impl NodeFS {
         }
     }
 
-    fn pwrite_inner(&mut self, args: &args::Write) -> Maybe<ret::Write> {
-        let position = args.position.unwrap();
+    fn pwrite_inner(&mut self, args: &args::Write, position: i64) -> Maybe<ret::Write> {
         let mut buf = args.buffer.slice();
         let off = (args.offset as usize).min(buf.len());
         buf = &buf[off..];
@@ -5700,8 +5717,7 @@ impl NodeFS {
         }
     }
 
-    fn preadv_inner(&mut self, args: &args::Readv) -> Maybe<ret::Readv> {
-        let position = args.position.unwrap();
+    fn preadv_inner(&mut self, args: &args::Readv, position: u64) -> Maybe<ret::Readv> {
         let bufs = args.buffers.writable();
         // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
         let bufs = &bufs[..bufs.len().min(IOV_MAX)];
@@ -5729,8 +5745,8 @@ impl NodeFS {
         }
     }
 
-    fn pwritev_inner(&mut self, args: &args::Writev) -> Maybe<ret::Write> {
-        let mut position = args.position.unwrap() as i64;
+    fn pwritev_inner(&mut self, args: &args::Writev, position: u64) -> Maybe<ret::Write> {
+        let mut position = position as i64;
         // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
         // buffer is written; an error after the first batch returns the
         // accumulated total instead of the error.
@@ -5796,7 +5812,7 @@ impl NodeFS {
             );
         }
         let maybe = match args.tag() {
-            ret::ReaddirTag::Buffers => Self::readdir_inner::<Buffer>(
+            ret::ReaddirTag::Buffers => Self::readdir_inner::<Box<[u8]>>(
                 &mut self.sync_error_buf,
                 args,
                 args.recursive,
@@ -5861,13 +5877,13 @@ impl NodeFS {
             let utf8_name = current.name.slice_u8();
             // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
             // fall back to lstat to determine the real file kind.
-            let kind = if T::IS_DIRENT && current.kind == sys::FileKind::Unknown {
+            let kind = if T::IS_DIRENT && current.kind() == sys::FileKind::Unknown {
                 match sys::lstatat(fd, current.name.as_zstr()) {
                     Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
-                    Err(_) => current.kind,
+                    Err(_) => current.kind(),
                 }
             } else {
-                current.kind
+                current.kind()
             };
             T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
         }
@@ -5903,13 +5919,13 @@ impl NodeFS {
             }
 
             let utf16_name = current.name.slice();
-            // The u16 Dirent arm uses `current.kind`
+            // The u16 Dirent arm uses `current.kind()`
             // directly — no lstatat fallback (NTFS never returns DT_UNKNOWN).
             T::append_entry_w(
                 entries,
                 utf16_name,
                 &dirent_path,
-                current.kind,
+                current.kind(),
                 args.encoding,
             );
         }
@@ -5985,10 +6001,10 @@ impl NodeFS {
             let name_to_copy = name_to_copy_z.as_bytes();
 
             // Track effective kind - may be resolved from .unknown via stat
-            let mut effective_kind = current.kind;
+            let mut effective_kind = current.kind();
 
             'enqueue: {
-                match current.kind {
+                match current.kind() {
                     // a symlink might be a directory or might not be
                     // if it's not a directory, the task will fail at that point.
                     sys::FileKind::SymLink |
@@ -6099,10 +6115,10 @@ impl NodeFS {
                 let name_to_copy: &[u8] = &entry_path.push_scoped(utf8_name);
 
                 // Track effective kind - may be resolved from .unknown via stat
-                let mut effective_kind = current.kind;
+                let mut effective_kind = current.kind();
 
                 'enqueue: {
-                    match current.kind {
+                    match current.kind() {
                         // a symlink might be a directory or might not be
                         // if it's not a directory, the task will fail at that point.
                         sys::FileKind::SymLink |
@@ -6297,44 +6313,16 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn read_file(
-        &mut self,
-        args: &args::ReadFile,
-        flavor: Flavor,
-    ) -> Maybe<ret::ReadFile> {
-        let result = self.read_file_with_options(args, flavor, ReadFileStringType::Default);
-        match result {
-            Err(err) => Err(err),
-            Ok(result) => match result {
-                ret::ReadFileWithOptions::Buffer(buffer) => Ok(StringOrBuffer::Buffer(buffer)),
-                ret::ReadFileWithOptions::TranscodedString(str) => {
-                    if str.is_dead() {
-                        return Err(with_path_like(
-                            sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                            &args.path,
-                        ));
-                    }
-                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)))
-                }
-                ret::ReadFileWithOptions::String(s) => {
-                    let str = if s.is_empty() {
-                        bun_core::String::EMPTY
-                    } else {
-                        webcore::encoding::to_bun_string_from_owned_slice(
-                            s.into_vec(),
-                            args.encoding,
-                        )
-                    };
-                    if str.is_dead() {
-                        return Err(with_path_like(
-                            sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                            &args.path,
-                        ));
-                    }
-                    Ok(StringOrBuffer::String(Utf8WithString::js_only(str)))
-                }
-                _ => unreachable!(),
-            },
+    /// Never creates a JS value, whatever the flavor.
+    pub(crate) fn read_file(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFile> {
+        self.read_file_with_options(args, Flavor::Async, ReadFileStringType::Default)?
+            .into_read_file(args)
+    }
+
+    fn read_file_sync(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFileSync> {
+        match self.read_file_with_options(args, Flavor::Sync, ReadFileStringType::Default)? {
+            ret::ReadFileWithOptions::JsBuffer(buffer) => Ok(ret::ReadFileSync::JsBuffer(buffer)),
+            read => read.into_read_file(args).map(ret::ReadFileSync::Owned),
         }
     }
 
@@ -6450,27 +6438,11 @@ impl NodeFS {
                                     &args.path,
                                 ));
                             };
-                            array_buffer.ensure_still_alive();
-                            return match array_buffer.as_array_buffer(global) {
-                                Some(buffer) => Ok(ret::ReadFileWithOptions::Buffer(
-                                    bun_jsc::MarkedArrayBuffer {
-                                        buffer,
-                                        backing: bun_jsc::array_buffer::Backing::Borrowed,
-                                    },
-                                )),
-                                // This case shouldn't really happen.
-                                None => Err(with_path_like(
-                                    sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                                    &args.path,
-                                )),
-                            };
+                            return Ok(ret::ReadFileWithOptions::JsBuffer(array_buffer));
                         }
                     }
-                    Ok(ret::ReadFileWithOptions::Buffer(Buffer::from_bytes(
-                        temporary_read_buffer_before_stat_call
-                            .to_vec()
-                            .into_boxed_slice(),
-                        bun_jsc::JSType::Uint8Array,
+                    Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                        temporary_read_buffer_before_stat_call.into(),
                     )))
                 }
                 _ => {
@@ -6592,7 +6564,9 @@ impl NodeFS {
         if buf.is_empty() {
             drop(buf);
             return match args.encoding {
-                Encoding::Buffer => Ok(ret::ReadFileWithOptions::Buffer(Buffer::EMPTY)),
+                Encoding::Buffer => Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                    Box::default(),
+                ))),
                 _ => {
                     if string_type == ReadFileStringType::Default {
                         Ok(ret::ReadFileWithOptions::String(Box::<[u8]>::default()))
@@ -6604,9 +6578,8 @@ impl NodeFS {
         }
 
         match args.encoding {
-            Encoding::Buffer => Ok(ret::ReadFileWithOptions::Buffer(Buffer::from_bytes(
+            Encoding::Buffer => Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
                 buf.into_boxed_slice(),
-                bun_jsc::JSType::Uint8Array,
             ))),
             _ => {
                 if string_type == ReadFileStringType::Default {
@@ -6767,7 +6740,7 @@ impl NodeFS {
         if args.encoding == Encoding::Utf8 {
             if let PathLike::String(s) = &args.path {
                 if strings::eql_long(s.slice(), link_path) {
-                    return Ok(StringOrBuffer::String(s.clone()));
+                    return Ok(StringOrBytes::String(s.clone()));
                 }
             }
         }
@@ -6830,7 +6803,7 @@ impl NodeFS {
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
                     if strings::eql_long(s.slice(), buf) {
-                        return Ok(StringOrBuffer::String(s.clone()));
+                        return Ok(StringOrBytes::String(s.clone()));
                     }
                 }
             }
@@ -6846,7 +6819,7 @@ impl NodeFS {
                 RealpathVariant::Native => args.path.slice_z(inbuf),
                 RealpathVariant::Emulated => {
                     let parts = [args.path.slice()];
-                    let len = bun_node_path::resolve_buf_len(false, &parts);
+                    let len = bun_node_path::resolve_buf_len(bun_node_path::Style::Posix, &parts);
                     let mut bufs = vec![0u8; 2 * len];
                     let (buf, buf2) = bufs.split_at_mut(len);
                     let resolved = bun_node_path::resolve_posix_t(&parts, buf, buf2);
@@ -6901,7 +6874,7 @@ impl NodeFS {
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
                     if strings::eql_long(s.slice(), buf) {
-                        return Ok(StringOrBuffer::String(s.clone()));
+                        return Ok(StringOrBytes::String(s.clone()));
                     }
                 }
             }
@@ -7040,7 +7013,7 @@ impl NodeFS {
 
     pub(crate) fn statfs(&mut self, args: &args::StatFS, _: Flavor) -> Maybe<ret::StatFS> {
         match sys::statfs(path_for_statfs(args, &mut self.sync_error_buf)) {
-            Ok(result) => Ok(ret::StatFS::init(&result, args.big_int)),
+            Ok(result) => Ok(ret::StatFS::init(&result, args.stats_kind)),
             Err(err) => Err(err.with_path(args.path.slice())),
         }
     }
@@ -7051,7 +7024,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -7060,7 +7033,7 @@ impl NodeFS {
             return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -7068,7 +7041,7 @@ impl NodeFS {
         match sys::stat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -7168,15 +7141,12 @@ impl NodeFS {
                 sys::O::WRONLY | flags,
                 0o644,
             );
-            let Ok(fd) = file else {
-                let Err(e) = file else { unreachable!() };
-                return Err(sys::Error {
-                    errno: e.errno,
-                    path: path.slice().into(),
-                    syscall: sys::Tag::truncate,
-                    ..Default::default()
-                });
-            };
+            let fd = file.map_err(|e| sys::Error {
+                errno: e.errno,
+                path: path.slice().into(),
+                syscall: sys::Tag::truncate,
+                ..Default::default()
+            })?;
             let file = sys::File::from_fd(fd);
             return match sys::ftruncate(file.fd(), len_i64) {
                 Ok(r) => Ok(r),
@@ -7221,41 +7191,6 @@ impl NodeFS {
         }
         sys::unlink(args.path.slice_z(&mut self.sync_error_buf))
             .map_err(|err| err.with_path(args.path.slice()))
-    }
-
-    pub(crate) fn watch_file(
-        &mut self,
-        args: args::WatchFile,
-        flavor: Flavor,
-    ) -> Maybe<ret::WatchFile> {
-        debug_assert!(flavor == Flavor::Sync);
-        // `create_stat_watcher` consumes `args` (the `PathLike` is moved into
-        // the new `StatWatcher`); capture what the error path needs first.
-        // `BackRef` is `Copy` — copy out so the borrow detaches from `args`.
-        let global_this = args.global_this;
-        let path: Vec<u8> = args.path.slice().to_vec();
-        match args.create_stat_watcher() {
-            Ok(watcher) => Ok(watcher),
-            Err(err) => {
-                let mut buf = Vec::new();
-                use std::io::Write as _;
-                let _ = write!(
-                    &mut buf,
-                    "Failed to watch file {}",
-                    bun_core::fmt::QuotedFormatter { text: &path }
-                );
-                let _ = global_this.throw_value(
-                    bun_jsc::SystemError {
-                        message: BunString::clone_utf8(&buf[..]),
-                        code: BunString::static_(err.name()),
-                        path: BunString::clone_utf8(path.as_slice()),
-                        ..Default::default()
-                    }
-                    .to_error_instance(&global_this),
-                );
-                Ok(JSValue::UNDEFINED)
-            }
-        }
     }
 
     pub(crate) fn utimes(&mut self, args: &args::Utimes, _: Flavor) -> Maybe<ret::Utimes> {
@@ -7471,7 +7406,7 @@ impl NodeFS {
                 Ok(Some(ent)) => ent,
             };
             let name_slice = current.name.slice();
-            if current.kind == sys::FileKind::Directory {
+            if current.kind() == sys::FileKind::Directory {
                 pending.push(src_path, dest_path, name_slice);
                 continue;
             }
@@ -7736,8 +7671,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -7757,9 +7691,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -7794,9 +7727,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -8058,7 +7990,7 @@ impl NodeFS {
     /// `NodeFS::<method>`.
     ///
     /// The `(R, A, F)` triple is bound by [`NodeFSDispatch`] impls (one per
-    /// `NodeFSFunctionEnum` variant); the `where Op<{F}>: NodeFSDispatch<R, A>`
+    /// `NodeFSFunctionEnum` variant, two for `ReadFile`); the `where Op<{F}>: NodeFSDispatch<R, A>`
     /// bound proves `R == ret::*` / `A == args::*` for this `F` so no identity
     /// cast is needed.
     #[inline]
@@ -8129,6 +8061,7 @@ node_fs_ops! {
     Read => read, args::Read, ret::Read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
     ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
+    ReadFile => read_file_sync, args::ReadFile<'static>, ret::ReadFileSync;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
     Readv => readv, args::Readv, ret::Readv;
     Realpath => realpath, args::Realpath<'static>, ret::Realpath;
@@ -8322,7 +8255,7 @@ impl ReaddirEntry for Dirent {
         });
     }
 }
-impl ReaddirEntry for Buffer {
+impl ReaddirEntry for Box<[u8]> {
     const IS_DIRENT: bool = false;
     #[cfg(windows)]
     const IS_U16: bool = false;
@@ -8336,7 +8269,7 @@ impl ReaddirEntry for Buffer {
         _kind: sys::FileKind,
         _encoding: Encoding,
     ) {
-        entries.push(Buffer::from_string(utf8_name).expect("oom"));
+        entries.push(utf8_name.into());
     }
     #[cfg(windows)]
     fn append_entry_w(_: &mut Vec<Self>, _: &[u16], _: &BunString, _: sys::FileKind, _: Encoding) {
@@ -8352,7 +8285,7 @@ impl ReaddirEntry for Buffer {
         _encoding: Encoding,
         _apply_encoding: bool,
     ) {
-        entries.push(Buffer::from_string(name_to_copy).expect("oom"));
+        entries.push(name_to_copy.into());
     }
 }
 
@@ -8601,7 +8534,7 @@ pub(crate) fn zig_delete_tree(
                 Err(err) => return Err(dt_err(err.get_errno())),
             };
             let entry_name = entry.name.as_zstr();
-            let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
             // Windows refuses to open a directory whose deletion is pending.
             let is_deleted = || {
                 cfg!(windows)
@@ -8654,7 +8587,7 @@ pub(crate) fn zig_delete_tree(
                         match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
-                            entry.kind,
+                            entry.kind(),
                         ) {
                             Ok(()) => break 'handle_entry false,
                             Err(crate::Error::FileNotFound) => break 'handle_entry true,
@@ -8850,7 +8783,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                     Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
                 };
                 let entry_name = entry.name.as_zstr();
-                let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
                 'handle_entry: loop {
                     if treat_as_dir {
                         match dt_open_dir(&dir, entry_name) {

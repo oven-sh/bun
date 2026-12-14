@@ -26,15 +26,8 @@ pub(super) fn is_marked(set: &[bool], module: ModuleRef) -> bool {
     }
 }
 
-pub(super) fn is_among(leaving: &[ModuleRef], module: ModuleRef) -> bool {
-    let ModuleRef::File(file) = module else {
-        return false;
-    };
-    let compare = |listed: &ModuleRef| match *listed {
-        ModuleRef::File(listed) => listed.cmp(&file),
-        _ => unreachable!("only files leave"),
-    };
-    leaving.binary_search_by(compare).is_ok()
+pub(super) fn is_among(leaving: &[FileId], module: ModuleRef) -> bool {
+    matches!(module, ModuleRef::File(file) if leaving.binary_search(&file).is_ok())
 }
 
 fn find_forms<'a>(input: &BindInput<'a, '_>, scans: &Scans) -> Vec<(&'a [u8], FileId)> {
@@ -752,7 +745,7 @@ pub(super) fn fill_plan_of_reloads(
     );
 }
 
-pub(super) fn find_files_that_leave(input: &BindInput<'_, '_>, scans: &Scans) -> Vec<ModuleRef> {
+pub(super) fn find_files_that_leave(input: &BindInput<'_, '_>, scans: &Scans) -> Vec<FileId> {
     let loads = &input.run.loads;
     if !input.runner_starts_entry_points
         || (input.any_module_loads_again && loads.is_any_file_taken_out())
@@ -781,26 +774,17 @@ pub(super) fn find_files_that_leave(input: &BindInput<'_, '_>, scans: &Scans) ->
         to_follow.extend(importers_of_file.map(|import| import.1));
     }
     let files = (0..leaves.len() as u32).map(FileId);
-    files
-        .filter(|file| leaves[file.idx()])
-        .map(ModuleRef::File)
-        .collect()
+    files.filter(|file| leaves[file.idx()]).collect()
 }
 
-pub(super) fn fill_plan_of_loads(
-    input: &BindInput<'_, '_>,
-    leaving: &[ModuleRef],
-    plan: &mut Plan,
-) {
+pub(super) fn fill_plan_of_loads(input: &BindInput<'_, '_>, leaving: &[FileId], plan: &mut Plan) {
     if !input.runner_starts_entry_points {
         return;
     }
     let file_count = input.files.modules.len();
     let mut may_be_evicted = vec![false; file_count];
-    for &module in leaving {
-        if let ModuleRef::File(file) = module {
-            may_be_evicted[file.idx()] = true;
-        }
+    for file in leaving {
+        may_be_evicted[file.idx()] = true;
     }
     let mut is_changed_on_disk_by_run = vec![false; file_count];
     for &file in &input.run.loads.files_changed_on_disk {
@@ -904,9 +888,9 @@ pub(super) fn fill_plan_of_copies(
     } else {
         find_mocked_import_cycles(input, scans, mocked)
     };
-    let copies = evicted.modules().iter().chain(mocked.iter());
-    let copies = copies.chain(&copied_under_queries).chain(&in_cycles);
-    for &module in copies.chain(&asked_of_test_runner) {
+    let leaving = evicted.modules().iter().map(|&file| ModuleRef::File(file));
+    let copies = mocked.iter().chain(&copied_under_queries).chain(&in_cycles);
+    for module in leaving.chain(copies.chain(&asked_of_test_runner).copied()) {
         let ModuleRef::File(file) = module else {
             continue;
         };

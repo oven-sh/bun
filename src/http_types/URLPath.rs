@@ -28,66 +28,49 @@ pub fn parse(mut decoded_pathname: &[u8]) -> URLPath<'_> {
         decoded_pathname = b"/";
     }
 
-    let mut question_mark_i: i32 = -1;
-    let mut period_i: i32 = -1;
+    let mut question_mark_i: Option<usize> = None;
+    let mut period_i: Option<usize> = None;
 
-    let mut last_slash: i32 = -1;
+    let mut last_slash: Option<usize> = None;
 
-    let mut i: i32 = i32::try_from(decoded_pathname.len()).expect("int cast") - 1;
-
-    while i >= 0 {
-        let c = decoded_pathname[usize::try_from(i).expect("int cast")];
-
+    for (i, &c) in decoded_pathname.iter().enumerate().rev() {
         match c {
             b'?' => {
-                question_mark_i = question_mark_i.max(i);
+                question_mark_i = question_mark_i.max(Some(i));
                 if question_mark_i < period_i {
-                    period_i = -1;
+                    period_i = None;
                 }
 
                 if last_slash > question_mark_i {
-                    last_slash = -1;
+                    last_slash = None;
                 }
             }
             b'.' => {
-                period_i = period_i.max(i);
+                period_i = period_i.max(Some(i));
             }
             b'/' => {
-                last_slash = last_slash.max(i);
+                last_slash = last_slash.max(Some(i));
             }
             _ => {}
         }
-
-        i -= 1;
     }
 
     if last_slash > period_i {
-        period_i = -1;
+        period_i = None;
     }
+
+    let path_end = question_mark_i.unwrap_or(decoded_pathname.len());
 
     // .js.map
     //    ^
-    let extname: &[u8] = 'brk: {
-        if question_mark_i > -1 && period_i > -1 {
-            period_i += 1;
-            break 'brk &decoded_pathname[usize::try_from(period_i).expect("int cast")
-                ..usize::try_from(question_mark_i).expect("int cast")];
-        } else if period_i > -1 {
-            period_i += 1;
-            break 'brk &decoded_pathname[usize::try_from(period_i).expect("int cast")..];
-        } else {
-            break 'brk &[];
-        }
+    let extname: &[u8] = match period_i {
+        Some(period_i) => &decoded_pathname[period_i + 1..path_end],
+        None => &[],
     };
 
     // `path` is the pathname without the leading byte and without the query
     // string. When the input begins with '?' the end index is 0, so clamp the
     // start to avoid a 1..0 slice.
-    let path_end: usize = if question_mark_i < 0 {
-        decoded_pathname.len()
-    } else {
-        usize::try_from(question_mark_i).expect("int cast")
-    };
     let mut path: &[u8] = &decoded_pathname[1.min(path_end)..path_end];
 
     // For a source map (`foo.js.map`), strip the trailing `.map` so the path

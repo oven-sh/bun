@@ -3,7 +3,7 @@
 // happened to be running when it was opened.
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isCI, isWindows, tempDir, tls as tlsCertificate } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, reservePids, tempDir, tls as tlsCertificate } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
@@ -67,10 +67,14 @@ const dir = String(
       // What the graph had already queued runs once; nothing that starts settles, so the loop takes
       // no step after that.
       const before = state.ticks;
-      await hostTurnsPass(100);
+      await hostTurnsPass(50);
+      const soonAfter = state.ticks;
+      await hostTurnsPass(50);
       // The next step of a loop that went on would take about as long as that one.
       if (state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
-      const quiet = state.ticks <= before + 1;
+      // An import() that had not finished may still reject, once its file has been read.
+      const mayBeLate = name.startsWith("import()");
+      const quiet = state.ticks <= before + 1 && (mayBeLate || state.ticks === soonAfter);
       writeSync(1, quiet ? "stops\\n" : "keeps running\\n");
       process.exit(0);
     `,
@@ -176,9 +180,15 @@ const dir = String(
       console.log(JSON.stringify({ requests, kept: objects() - before }));
       server.close();
     `,
-    "pipes-of-a-disposed-graph.mjs": `
+    "descriptors.mjs": `
       import fs from "node:fs";
-      const descriptors = () => fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+      // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+      const lasts = fd => { try { return !fs.readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
+      export const descriptors = () =>
+        process.platform === "linux" ? fs.readdirSync("/proc/self/fd").filter(lasts).length : process.platform === "win32" ? 0 : fs.readdirSync("/dev/fd").length;
+    `,
+    "pipes-of-a-disposed-graph.mjs": `
+      import { descriptors } from "./descriptors.mjs";
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
       const before = descriptors();
@@ -927,7 +937,7 @@ const dir = String(
     `,
     "closes-its-files-before-it-is-disposed.mjs": `
       import fs from "node:fs";
-      const descriptors = () => fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+      import { descriptors } from "./descriptors.mjs";
       const dir = fs.mkdtempSync(import.meta.dir + "/managed-files-");
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/manages-its-files.mjs");
@@ -1222,7 +1232,7 @@ const dir = String(
     `,
     "open-files-of-a-disposed-graph.mjs": `
       import fs from "node:fs";
-      const descriptors = () => (process.platform === "win32" ? 0 : fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length);
+      import { descriptors } from "./descriptors.mjs";
       const dir = fs.mkdtempSync(import.meta.dir + "/open-files-");
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
@@ -1337,7 +1347,7 @@ const dir = String(
           state.close = () => server.stop(true);
         },
         netServer(state) {
-          const server = net.createServer(socket => { socket.on("error", () => {}); socket.write(state.tag); });
+          const server = net.createServer(socket => { socket.on("error", () => {}).resume(); socket.write(state.tag); });
           return new Promise(resolve => server.listen(0, "127.0.0.1", () => {
             state.port = server.address().port;
             state.close = () => server.close();
@@ -2016,6 +2026,8 @@ async function greets(port: number, tag: string): Promise<boolean> {
       hostname: "127.0.0.1",
       port,
       socket: {
+        // An HTTP server has TCP_DEFER_ACCEPT: Linux tells a client that has sent nothing neither hello nor goodbye.
+        open: socket => void socket.write("?\r\n\r\n"),
         data(socket, data) {
           resolve(data.toString() === tag);
           socket.end();
@@ -2374,6 +2386,8 @@ async function newGraph(options: ConstructorParameters<typeof ModuleGraph>[0] = 
 async function openIn(run: (fn: () => unknown) => unknown, app: any, kind: string, state: State) {
   await run(() => app.open[kind](state, ...(kinds[kind].args?.(state) ?? [])));
   await until(() => kinds[kind].alive(state));
+  if (kind === "spawn") reservePids(state.pid!);
+  if (kind === "shell") reservePids(Number(readFileSync(state.file, "utf8")));
 }
 const runInHost = (fn: () => unknown) => fn();
 
@@ -4261,11 +4275,13 @@ test("ModuleGraph isolation: a Bun.$ script of a disposed graph stops: the runni
     b.graph.run(() => b.app.open.shellScript(ofB, bunExe()));
     // Both are on their second command (spawned from a process-exit callback, not from the graph's code).
     await until(() => running(ofA.file) && running(ofB.file));
+    reservePids(pidOf(ofA.file), pidOf(ofB.file));
     a.graph.dispose();
     await until(() => !running(ofA.file));
     // B's goes on when its long-running command ends; A's does not.
     process.kill(pidOf(ofB.file));
     await until(() => running(ofB.file + ".second"));
+    reservePids(pidOf(ofB.file + ".second"));
     expect({ a: existsSync(ofA.file + ".after"), b: existsSync(ofB.file + ".after") }).toEqual({ a: false, b: true });
     expect({ a: pidOf(ofA.file + ".second"), settled: ofA.settled }).toEqual({ a: 0, settled: undefined });
     b.graph.dispose();

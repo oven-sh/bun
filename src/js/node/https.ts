@@ -622,7 +622,7 @@ const { shouldUseEnvProxy } = require("node:_http_agent");
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L82-L97
 function Server(options, requestListener): void {
   if (!(this instanceof Server)) return new Server(options, requestListener);
-  if (!serverClassLinked) linkServerClass();
+  if (USES_THREADS || !serverClassLinked) linkServerClass();
   if (typeof options === "function") {
     requestListener = options;
     options = {};
@@ -661,10 +661,13 @@ Server.prototype[isTlsSymbol] = true;
 
 let serverClassLinked = false;
 function linkServerClass() {
+  // A plain flag does not publish the links to another thread.
+  if (USES_THREADS && require("internal/threads").exclusively(() => serverClassLinked)) return;
   const TLSServer = require("node:tls").Server;
   ObjectSetPrototypeOf(Server.prototype, TLSServer.prototype);
   ObjectSetPrototypeOf(Server, TLSServer);
-  serverClassLinked = true;
+  if (USES_THREADS) require("internal/threads").exclusively(() => (serverClassLinked = true));
+  else serverClassLinked = true;
 }
 
 // Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
@@ -716,7 +719,7 @@ var https = {
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
   get Server() {
-    if (!serverClassLinked) linkServerClass();
+    if (USES_THREADS || !serverClassLinked) linkServerClass();
     return materializeServerExport(Server);
   },
   set Server(value) {

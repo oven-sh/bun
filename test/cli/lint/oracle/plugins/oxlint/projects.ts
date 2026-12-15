@@ -13651,6 +13651,8 @@ const hand: Project[] = [
         `export class k5<T> extends Base<T[]> {}`,
         `export class k6<T> extends Base<{ a: T }> {}`,
         `export class k7<T> extends Base<Base<T>> {}`,
+        `export class k8<T> extends Missing<{ a: T }> {}`,
+        `export class k9<T> extends (Base as any)<T[]> {}`,
         `export class m1<T> extends Base<number> {}`,
         `export class m2<T> extends Base<T> { m(p: T): void { void p; } }`,
         `export class m3<T extends string = string> extends Base<T> {}`,

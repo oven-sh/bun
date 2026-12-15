@@ -9,7 +9,7 @@ use bstr::BStr;
 use bun_ast::{E, ExprData, Loc, Log, Source};
 use bun_core::{StackCheck, strings};
 use bun_errno::SystemErrno;
-use bun_options_types::tsconfig::TSJSX;
+use bun_options_types::tsconfig::{ConfigOrigin, TSJSX};
 use bun_parsers::json_parser::ParsedJson;
 use bun_paths::Path;
 use bun_paths::portable::from_portable_rooted;
@@ -42,8 +42,8 @@ pub struct TSConfigLoader<'a> {
     visited: Vec<Box<[u8]>>,
     /// One of `visited` was found by the name of a package.
     is_in_package: bool,
-    /// Each of `visited` is the only base of the one before, which is outside of node_modules and has its exact path.
-    pub(crate) is_plain_chain: bool,
+    /// Of the last of `visited`.
+    pub(crate) origin: ConfigOrigin,
     /// The latest "jsx" of a plain chain. Projects rely on "preserve" keeping this one and no other.
     pub(crate) jsx_of_project: TSJSX,
     base_count: usize,
@@ -66,7 +66,7 @@ impl<'a> TSConfigLoader<'a> {
             warns: false,
             visited: Vec::new(),
             is_in_package: false,
-            is_plain_chain: true,
+            origin: ConfigOrigin::Project,
             jsx_of_project: TSJSX::Preserve,
             base_count: 0,
         }
@@ -142,11 +142,12 @@ impl<'a> TSConfigLoader<'a> {
             Ok(contents) => {
                 self.log.append_to(self.callers_log);
                 let was_in_package = core::mem::replace(&mut self.is_in_package, is_in_package);
-                let was_plain_chain = self.is_plain_chain;
-                self.is_plain_chain &=
-                    exact_path.is_some_and(|it| it.as_bytes() == file.as_bytes());
+                let outer_origin = self.origin;
+                if exact_path.is_none_or(|it| it.as_bytes() != file.as_bytes()) {
+                    self.origin = ConfigOrigin::SharedBase;
+                }
                 let base = self.parse_tsconfig_from_source(&file, &contents);
-                self.is_plain_chain = was_plain_chain;
+                self.origin = outer_origin;
                 self.is_in_package = was_in_package;
                 if is_in_package && self.log.has_errors() {
                     self.log.reset();
@@ -158,9 +159,7 @@ impl<'a> TSConfigLoader<'a> {
                     return None;
                 }
                 self.log.append_to(self.callers_log);
-                let mut base = base?;
-                base.is_base_url_from_package |= is_in_package;
-                return Some(base);
+                return base;
             }
             Err(crate::Error::Sys(SystemErrno::ENOENT | SystemErrno::ENOTDIR)) => {
                 self.warn(

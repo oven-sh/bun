@@ -2,6 +2,16 @@
 
 use crate::jsx::{MemberList, Pragma, RuntimeDevelopmentPair};
 
+/// Where in an "extends" chain an option is stated.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ConfigOrigin {
+    /// The first file, and each one that is the only base of the one before, which is outside of node_modules and has its exact path.
+    #[default]
+    Project,
+    /// Any other base. Bun 1.4 ignores these, so working projects contradict their options.
+    SharedBase,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TSConfig {
     pub emit_decorator_metadata: Option<bool>,

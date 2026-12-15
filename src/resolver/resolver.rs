@@ -139,6 +139,7 @@ use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
 use crate::tsconfig_json::TSConfigJSON;
 use crate::tsconfig_loader::{FollowedExtends, TSConfigLoader};
+use bun_options_types::tsconfig::ConfigOrigin;
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -764,8 +765,13 @@ impl<'a> Resolver<'a> {
             return MatchStatus::NotFound;
         };
         match self.match_paths_of_dir(dir_info, import_path, kind, out) {
-            Some(_) => MatchStatus::Success,
-            None => MatchStatus::NotFound,
+            Some(it)
+                if !Self::is_catch_all_of_shared_base(&it, it.paths_origin, import_path, out)
+                    || !self.is_installed(import_path, kind, dir_info, WrittenIn::Code) =>
+            {
+                MatchStatus::Success
+            }
+            _ => MatchStatus::NotFound,
         }
     }
 
@@ -2396,10 +2402,10 @@ impl<'a> Resolver<'a> {
         for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
             if let Some(dir) = dir
                 && let Some(tsconfig) = self.enclosing_tsconfig_json(dir)
-                && (self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out))
-                    .is_success()
+                && let Some(origin) =
+                    self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out)
             {
-                if !Self::tsconfig_yields_to_packages(&tsconfig, dir, import_path, out)
+                if !Self::tsconfig_yields_to_packages(&tsconfig, origin, dir, import_path, out)
                     || !self.is_installed(import_path, kind, dir_info, written_in)
                 {
                     self.keep_behind_preserved_link(dir_info, out);
@@ -2422,6 +2428,7 @@ impl<'a> Resolver<'a> {
         (self.load_package(import_path, kind, dir_info, no_install, written_in, out)).is_success()
     }
 
+    /// Where the option that led to `out` is stated.
     fn load_via_tsconfig(
         &mut self,
         tsconfig: &TSConfigJSON,
@@ -2429,13 +2436,13 @@ impl<'a> Resolver<'a> {
         kind: ast::ImportKind,
         as_written: bool,
         out: &mut MatchResult,
-    ) -> MatchStatus {
+    ) -> Option<ConfigOrigin> {
         // Try path substitutions first
         if tsconfig.paths.count() > 0
             && (self.match_tsconfig_paths(tsconfig, import_path, kind, as_written, out))
                 .is_success()
         {
-            return MatchStatus::Success;
+            return Some(tsconfig.paths_origin);
         }
 
         // Try looking up the path relative to the base URL
@@ -2449,23 +2456,32 @@ impl<'a> Resolver<'a> {
             )
             && self.load_as_file_or_directory(abs, kind, out).is_success()
         {
-            return MatchStatus::Success;
+            return Some(tsconfig.base_url_origin);
         }
-        MatchStatus::NotFound
+        None
+    }
+
+    /// A shared config's `"baseUrl": "."` leads "react" to the "react.json" beside it, which tsc passes over.
+    fn is_catch_all_of_shared_base(
+        tsconfig: &TSConfigJSON,
+        origin: ConfigOrigin,
+        import_path: &[u8],
+        found: &MatchResult,
+    ) -> bool {
+        origin == ConfigOrigin::SharedBase
+            && !is_typescript_path(found.path_pair.primary.text())
+            && !tsconfig.has_paths_key_for(import_path)
     }
 
     /// Whether the package that Node.js would load goes before what `tsconfig` has `found`.
     fn tsconfig_yields_to_packages(
         tsconfig: &TSConfigRef,
+        origin: ConfigOrigin,
         dir_info: DirInfoRef,
         import_path: &[u8],
         found: &MatchResult,
     ) -> bool {
-        // A shared config's `"baseUrl": "."` leads "react" to the "react.json" beside it, which tsc passes over.
-        if tsconfig.is_base_url_from_package
-            && !is_typescript_path(found.path_pair.primary.text())
-            && !tsconfig.has_paths_key_for(import_path)
-        {
+        if Self::is_catch_all_of_shared_base(tsconfig, origin, import_path, found) {
             return true;
         }
         // esbuild has no tsconfig.json inside node_modules at all, but Bun programs rely on it there.

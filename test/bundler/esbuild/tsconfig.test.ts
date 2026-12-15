@@ -1339,6 +1339,28 @@ describe("bundler", () => {
       expect(await bun(dir, "./out.js")).toEqual({ stdout: bundled, stderr: "", exitCode: 0 });
     });
 
+    test.each([
+      [["./base.json"], { baseUrl: "." }],
+      ["./base", { baseUrl: "." }],
+      ["./base", { paths: { "*": ["./*"] } }],
+      ["shared", { paths: { "*": ["../*", "${configDir}/*"] } }],
+    ])("the catch-all of %j with %j goes after an installed package", async (name, base) => {
+      const files = {
+        "entry.ts": `import pkg from "pkg"; import local from "local"; console.log(pkg, local);`,
+        "tsconfig.json": { extends: name },
+        "base.json": options(base),
+        "node_modules/shared/tsconfig.json": options(base),
+        "local.js": `export default "local";`,
+        "pkg.json": `"settings"`,
+        "node_modules/pkg/package.json": { exports: "./exported.js" },
+        "node_modules/pkg/exported.js": `export default "exported";`,
+        "node_modules/pkg/index.js": `export default "hidden";`,
+      };
+      await expectOutput(files, ["exported local"]);
+      using dir = createProject(files);
+      expect((await bun(dir, "build", "./entry.ts", "--packages=external")).stdout).toContain(`from "pkg"`);
+    });
+
     test("only a build warns about a base, and not about one behind a symlink", async () => {
       const files = {
         "entry.ts": `import "./link/a.ts";`,

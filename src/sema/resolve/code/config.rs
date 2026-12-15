@@ -297,7 +297,7 @@ struct ConfigLoader<'a> {
     config_dir: &'a [u8],
     /// The files that are being parsed, each extending the next.
     visited: Vec<Vec<u8>>,
-    /// See `TSConfigLoader::is_plain_chain` of `bun_resolver`.
+    /// See `ConfigOrigin::Project` of `bun_options_types`.
     is_plain_chain: bool,
     /// The latest "jsx" of a plain chain, which "preserve" keeps.
     jsx_of_project: (Option<JsxRuntime>, Option<bool>),

@@ -4,7 +4,7 @@ use bun_ast::E::{JsonValue, ObjectJSON, PropertyJSON};
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
-use bun_options_types::tsconfig::{TSConfig, TSConfigJSX, TSJSX};
+use bun_options_types::tsconfig::{ConfigOrigin, TSConfig, TSConfigJSX, TSJSX};
 use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
@@ -128,8 +128,7 @@ pub struct TSConfigJSON {
 
     /// The absolute path of "compilerOptions.baseUrl"
     pub(crate) base_url: Box<[u8]>,
-    /// "baseUrl" is inherited through an "extends" that names a package.
-    pub(crate) is_base_url_from_package: bool,
+    pub(crate) base_url_origin: ConfigOrigin,
 
     /// The directory of the file that has "paths", and empty if none has. This
     /// is to implement the "paths without baseUrl" feature from TypeScript 4.1.
@@ -144,6 +143,7 @@ pub struct TSConfigJSON {
     /// module-style path names and the fallback paths are relative to the
     /// "baseUrl" value in the "tsconfig.json" file.
     pub(crate) paths: PathsMap,
+    pub(crate) paths_origin: ConfigOrigin,
 
     pub jsx_settings: TSConfigJSX,
     pub settings: TSConfig,
@@ -245,10 +245,11 @@ impl TSConfigJSON {
         use core::mem::take;
         if base.has_base_url() {
             self.base_url = take(&mut base.base_url);
-            self.is_base_url_from_package = base.is_base_url_from_package;
+            self.base_url_origin = base.base_url_origin;
         }
         if !base.base_url_for_paths.is_empty() {
             self.paths = take(&mut base.paths);
+            self.paths_origin = base.paths_origin;
             self.base_url_for_paths = take(&mut base.base_url_for_paths);
         }
         (self.jsx_settings).apply_extended_config(take(&mut base.jsx_settings));
@@ -336,7 +337,7 @@ impl TSConfigJSON {
             self.base_url = (base_url.as_str())
                 .map(|it| absolute_path(file_dir, &substitute_config_dir(it, loader.config_dir)))
                 .unwrap_or_default();
-            self.is_base_url_from_package = false;
+            self.base_url_origin = loader.origin;
         }
 
         let jsx = &mut self.jsx_settings;
@@ -358,7 +359,7 @@ impl TSConfigJSON {
                 return Some(loader.jsx_of_project);
             }
             let value = TSJSX::Transform(*options::jsx::RUNTIME_MAP.get(&name[..])?);
-            if loader.is_plain_chain {
+            if loader.origin == ConfigOrigin::Project {
                 loader.jsx_of_project = value;
             }
             Some(value)
@@ -422,6 +423,7 @@ impl TSConfigJSON {
         if let Some(paths @ (JsonValue::Object(_) | JsonValue::Null)) = json.get(b"paths") {
             self.base_url_for_paths = absolute_path(file_dir, b"");
             self.paths = PathsMap::default();
+            self.paths_origin = loader.origin;
             loader.warnings_without_base_url.reset();
             if let Some(paths) = paths.as_object() {
                 self.parse_paths(loader, log, source, paths);

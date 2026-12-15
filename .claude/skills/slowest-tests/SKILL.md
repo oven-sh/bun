@@ -21,7 +21,7 @@ bun run ci:slowest --json > /tmp/slow.json
 
 A table can still lack times. A job that never started has an empty log, and the log of a job that was killed mid-run stops early. The script reads both as logs.
 
-Allow the command 3 minutes, and give that limit to the tool that runs it. A build has up to 190 logs and Buildkite allows 200 requests per minute, so a 429 is routine. The script asks again for a log that gets a 429, a 5xx or a dropped connection (4 requests at most), and it starts no wait that ends later than 150 seconds after its start.
+Allow the command 3 minutes, and give that limit to the tool that runs it. A build has up to 190 logs and Buildkite allows 200 requests per minute, so a 429 is routine. The script asks again for a log that gets a 429, a 5xx or a dropped connection (4 requests at most), and it starts no wait that ends later than 150 seconds after its start. A request that stalls has no time limit. If the tool ends the command, run it again with the build number from stderr (`build #<N>:`): the logs that came down are in the cache.
 
 The script (`scripts/ci-slowest-tests.ts`) does the heavy lifting:
 

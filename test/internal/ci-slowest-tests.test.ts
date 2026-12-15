@@ -295,7 +295,9 @@ describe("scripts/ci-slowest-tests.ts fetchLog", () => {
     using dir = tempDir("ci-slowest-cache", files);
     const cache = join(String(dir), cacheDir);
     const lines: string[] = [];
-    using stderr = spyOn(console, "error").mockImplementation(line => void lines.push(line.replace(url, "<url>")));
+    using stderr = spyOn(console, "error").mockImplementation(
+      line => void lines.push(line.replaceAll(url, "<url>").replaceAll(cache, "<cache>")),
+    );
     jest.useFakeTimers();
     try {
       const start = Date.now();
@@ -396,10 +398,16 @@ describe("scripts/ci-slowest-tests.ts fetchLog", () => {
 
   test("does not start a wait that ends after the deadline", async () => {
     // Each wait is 60 s. The third would end 180 s after the start.
-    expect(await download([refused(59)], { deadlineMs: 179_999 })).toMatchObject({
+    expect(await download([refused(59)], { deadlineMs: 179_999 })).toEqual({
       error: "429 <url>",
       requests: 3,
       waitedMs: 120_000,
+      waits: [
+        "  waiting 60s to ask again for a: 429 <url>",
+        "  waiting 60s to ask again for a: 429 <url>",
+        "  no time left to wait 60s for a",
+      ],
+      cached: {},
     });
     expect(await download([refused(59), refused(59), refused(59), theLog], { deadlineMs: 180_000 })).toMatchObject({
       log: "the log",
@@ -418,12 +426,12 @@ describe("scripts/ci-slowest-tests.ts fetchLog", () => {
     });
   });
 
-  test("does not ask again when the cache cannot be written", async () => {
+  test("a cache that cannot be written costs a warning, not the log", async () => {
     expect(await download([theLog], { cacheDir: "no-such-folder" })).toEqual({
-      error: "ENOENT",
+      log: "the log",
       requests: 1,
       waitedMs: 0,
-      waits: [],
+      waits: [expect.stringMatching(/^  failed to cache <cache>[\\/]a\.log: ENOENT\b/)],
       cached: {},
     });
   });
@@ -516,8 +524,9 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts", () => {
         // What the script says about the logs, sorted: the order of the jobs changes from run to run.
         stderr: stderr
           .replaceAll(String(server.url), "<api>/")
+          .replaceAll(String(dir), "<tmp>")
           .split("\n")
-          .filter(line => /^(error|note|  failed|  waiting|  \d+\/\d+ logs)/.test(line))
+          .filter(line => /^(error|note|  failed|  waiting|  no time left|  \d+\/\d+ logs)/.test(line))
           .sort(),
         exitCode,
         requested: requested.splice(0).sort(),
@@ -629,6 +638,7 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts", () => {
         stdout: "",
         stderr: [
           "  failed b: 429 <api>/b",
+          "  no time left to wait 151s for b",
           ...errorAndNote(1234, "1 of 2 job logs missing (darwin 14 aarch64)", "1234 --json"),
         ],
         exitCode: 1,
@@ -661,6 +671,7 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts", () => {
       stdout: "",
       stderr: [
         "  failed z: 429 <api>/z",
+        "  no time left to wait 100s for z",
         "  waiting 100s to ask again for a: 429 <api>/a",
         ...errorAndNote(1234, "1 of 17 job logs missing (darwin 13 x64)", "1234"),
       ],
@@ -670,27 +681,29 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts", () => {
     });
   });
 
-  test.concurrent("a log that the cache cannot hold is not left there cut short", async () => {
-    // With a limit of 16 blocks the write of the second log stops after 8 KB (or 16 KB, by the shell).
-    const padding = Buffer.alloc(64 * 1024, "x").toString();
-    await using build1234 = build(1234, twoJobs, job => logOf(job, job === "b" ? padding : ""));
+  test.concurrent(
+    "a log that the cache cannot hold is in the table, and is not left in the cache cut short",
+    async () => {
+      // With a limit of 16 blocks the write of the second log stops after 8 KB (or 16 KB, by the shell).
+      const padding = Buffer.alloc(64 * 1024, "x").toString();
+      await using build1234 = build(1234, twoJobs, job => logOf(job, job === "b" ? padding : ""));
+      const table =
+        "rank\tseconds\tfile\tslowest_platform\n1\t3.00\ttest/b.test.ts\tdarwin 14 aarch64\n2\t2.00\ttest/a.test.ts\tdebian 13 x64\n";
 
-    expect(await build1234.run(["1234"], { fileBlocks: 16 })).toEqual({
-      stdout: "",
-      stderr: [
-        expect.stringMatching(/^  failed b: EFBIG\b/),
-        ...errorAndNote(1234, "1 of 2 job logs missing (darwin 14 aarch64)", "1234"),
-      ],
-      exitCode: 1,
-      requested: ["a", "b"],
-      cached: ["a.log"],
-    });
-    expect(await build1234.run(["1234"])).toMatchObject({
-      stdout:
-        "rank\tseconds\tfile\tslowest_platform\n1\t3.00\ttest/b.test.ts\tdarwin 14 aarch64\n2\t2.00\ttest/a.test.ts\tdebian 13 x64\n",
-      exitCode: 0,
-      requested: ["b"],
-      cached: ["a.log", "b.log"],
-    });
-  });
+      expect(await build1234.run(["1234"], { fileBlocks: 16 })).toEqual({
+        stdout: table,
+        stderr: ["  2/2 logs", expect.stringMatching(/^  failed to cache <tmp>\/bun-ci-logs-1234\/b\.log: EFBIG\b/)],
+        exitCode: 0,
+        requested: ["a", "b"],
+        cached: ["a.log"],
+      });
+      expect(await build1234.run(["1234"])).toEqual({
+        stdout: table,
+        stderr: ["  2/2 logs"],
+        exitCode: 0,
+        requested: ["b"],
+        cached: ["a.log", "b.log"],
+      });
+    },
+  );
 });

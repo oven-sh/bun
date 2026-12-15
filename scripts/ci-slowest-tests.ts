@@ -132,26 +132,31 @@ export async function fetchLog(
     }
     // `reset` counts whole seconds, so one more. Without it: 1 s, 2 s, 4 s.
     const waitSeconds = reset === undefined ? 2 ** (attempt - 1) : reset + 1;
-    if (attempt === 4 || Date.now() + waitSeconds * 1000 > deadline) throw failure;
+    if (attempt === 4) throw failure;
+    if (Date.now() + waitSeconds * 1000 > deadline) {
+      console.error(`  no time left to wait ${waitSeconds}s for ${job.id}`);
+      throw failure;
+    }
     console.error(`  waiting ${waitSeconds}s to ask again for ${job.id}: ${(failure as Error).message}`);
     await Bun.sleep(waitSeconds * 1000);
   }
-  // A later run takes a file with this name for the whole log, so it gets the name last.
+  // The cache only saves a later run the download, so a failed write is not a failed log. A later
+  // run takes a file with this name for the whole log, so the file gets the name last.
   const partial = `${path}.${process.pid}.partial`;
   try {
     writeFileSync(partial, log);
     renameSync(partial, path);
   } catch (error) {
     rmSync(partial, { force: true });
-    throw error;
+    console.error(`  failed to cache ${path}: ${(error as Error).message}`);
   }
   return log;
 }
 
 if (import.meta.main) {
-  // No wait for Buildkite ends later than this. The requests that are left
-  // then take seconds, so a caller that allows 3 minutes gets the error and
-  // not a kill.
+  // No wait for Buildkite ends later than this, so a run under a rate limit
+  // ends inside the 3 minutes that SKILL.md tells a caller to allow. A request
+  // has no time limit of its own.
   const deadline = Date.now() + 150_000;
   const args = process.argv.slice(2);
   const json = args.includes("--json");

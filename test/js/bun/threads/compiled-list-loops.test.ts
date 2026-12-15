@@ -195,6 +195,63 @@ describe("a preempted loop", () => {
   });
 });
 
+describe("the locks that stores to a long old list take", () => {
+  // By chance alone, a list of this length takes 1.9 locks per element until it gets the tag that ends the locking.
+  // If the draws of paysToRemember() or the sizes of vectors change, pick another length that takes more than 1.6.
+  const length = 135_000;
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-old-lists", {
+      "main.js": `
+        const [where, name, ...words] = process.argv.slice(2);
+        const length = ${length};
+        const first = new Array(length).fill("old"), second = new Array(length).fill("old");
+        const rows = Array.from({ length: 4096 }, () => new Array(2).fill("old"));
+        function store(list, count, withRows) {
+          for (let i = 0; i < count; i++) {
+            // The comparison is a call, so the loop does not hold the list.
+            const word = words[i & 1] < words[2] ? "new" : "wrong";
+            list[i % length] = word;
+            if (withRows && i % 32 === 0) rows[(i >> 5) % rows.length][0] = word;
+          }
+        }
+        function work() {
+          for (let round = name === "collections" ? 4 : 1; round--; ) {
+            Bun.gc(true);
+            store(first, name === "collections" ? 0.4 * length : 3 * length, name === "short lists");
+          }
+          if (name === "two lists") store(second, 3 * length, false);
+        }
+        if (where === "its own thread") work();
+        new Thread(() => where === "another thread" && work()).join();
+        console.log(first[0]);`,
+    });
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const source = join(String(dir), "main.js");
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  const env = { BUN_JSC_logJSThreadScheduler: "1", BUN_JSC_useJSThreadInlineJoin: "0" };
+
+  describe.each(["its own thread", "another thread"])("on %s", where => {
+    test.concurrent.each([
+      ["end once they have paid for the list", "one list", 0.5],
+      ["end although short lists are locked in between", "short lists", 0.6],
+      ["pay for one list only", "two lists", 1],
+      ["do not add up over collections", "collections", 1.6],
+    ])("%s", async (_, name, perElement) => {
+      const result = await runWith(env, executable, where, name, "a", "b", "c");
+      expect(result).toEqual({ stdout: "new\n", stderr: expect.stringContaining("locks by stubs"), exitCode: 0 });
+      const locks = Number(/(\d+) locks by stubs/.exec(result.stderr)![1]);
+      expect(locks / length).toBeWithin(perElement - 0.15, perElement + 0.15);
+    });
+  });
+});
+
 test("a call of a method that is assigned to a prototype is compiled once", async () => {
   const source = (calls: number) => `
     function Counter() {

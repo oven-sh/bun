@@ -4138,8 +4138,8 @@ fn peer_provided_from_above(
             for (parent, list) in lists.iter().enumerate() {
                 if seen.is_set(parent)
                     || !(list.begin() as usize..list.end() as usize).any(|id| {
-                        (follows_peers || !deps[id].behavior.is_peer() || is_project(parent))
-                            && level.is_set_allow_out_of_bound(resolutions[id] as usize, false)
+                        level.is_set_allow_out_of_bound(resolutions[id] as usize, false)
+                            && (follows_peers || !deps[id].behavior.is_peer() || is_project(parent))
                     })
                 {
                     continue;

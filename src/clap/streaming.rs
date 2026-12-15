@@ -21,10 +21,10 @@ pub struct Chaining<'a> {
     pub(crate) index: usize,
 }
 
-pub enum State<'a> {
+pub enum State<'p, 'a, Id> {
     Normal,
     Chaining(Chaining<'a>),
-    RestArePositional,
+    RestArePositional(&'p clap::Param<Id>),
 }
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, PartialEq, Eq)]
@@ -59,7 +59,7 @@ struct ArgInfo<'a> {
 pub struct StreamingClap<'p, 'a, Id, ArgIterator> {
     pub params: &'p [clap::Param<Id>],
     pub(crate) iter: &'p mut ArgIterator,
-    pub(crate) state: State<'a>,
+    pub(crate) state: State<'p, 'a, Id>,
     pub(crate) positional: Option<&'p clap::Param<Id>>,
     pub(crate) diagnostic: Option<&'p mut clap::Diagnostic>,
     pub(crate) short_aliases: &'static [(&'static [u8], &'static [u8])],
@@ -80,8 +80,7 @@ where
         match self.state {
             State::Normal => self.normal(),
             State::Chaining(state) => self.chainging(state),
-            State::RestArePositional => {
-                let param = self.positional_param().unwrap_or_else(|| unreachable!());
+            State::RestArePositional(param) => {
                 let Some(value) = self.iter.next() else {
                     return Ok(None);
                 };
@@ -160,7 +159,7 @@ where
                 }
 
                 if self.unknown_long_flags_are_errors && !self.iter.last_is_from_bun_options() {
-                    let next = self.iter.remain().first().copied().unwrap_or_default();
+                    let next = self.iter.remain().next().unwrap_or_default();
                     let is_own_flag =
                         |name: &[u8]| params.iter().any(|param| param.names.matches_long(name));
                     let Some(value_is_next_arg) =
@@ -214,7 +213,7 @@ where
                     // interpret the rest of the arguments as positional
                     // arguments.
                     if arg == b"--" {
-                        self.state = State::RestArePositional;
+                        self.state = State::RestArePositional(param);
                         // return null to terminate arg parsing
                         let Some(value) = self.iter.next() else {
                             return Ok(None);
@@ -344,7 +343,7 @@ where
                 let value_is_next_arg = from
                     .strip_prefix(full_arg)
                     .and_then(|rest| rest.strip_prefix(b"="))
-                    .is_some_and(|value| self.iter.remain().first() == Some(&value));
+                    .is_some_and(|value| self.iter.remain().next() == Some(value));
                 if value_is_next_arg {
                     let _ = self.iter.next();
                 }
@@ -383,9 +382,9 @@ where
                 kind: ArgKind::Long,
             }));
         }
-        if full_arg.starts_with(b"-") {
+        if let Some(rest) = full_arg.strip_prefix(b"-") {
             return Ok(Some(ArgInfo {
-                arg: &full_arg[1..],
+                arg: rest,
                 kind: ArgKind::Short,
             }));
         }
@@ -1228,8 +1227,8 @@ mod tests {
             self.args.next()
         }
 
-        fn remain(&self) -> &[&'a [u8]] {
-            self.args.remain
+        fn remain(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+            self.args.remain()
         }
 
         fn last_is_from_bun_options(&self) -> bool {

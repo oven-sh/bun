@@ -217,6 +217,13 @@ enum Number {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum Time {
+    Modified,
+    /// Only whether it parses matters.
+    Unused,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Text {
     Path,
     PathOverride,
@@ -231,8 +238,7 @@ enum Collect {
     LongLink,
     PaxGlobal,
     Number(Number),
-    /// `true` for `mtime`. Of the others only whether they parse matters.
-    Time(bool),
+    Time(Time),
     Text(Text),
     HeaderCharset,
     SymlinkType,
@@ -1182,11 +1188,11 @@ impl Reader {
             }
             Ok(Take(Collect::Number(which)))
         };
-        let time = |is_mtime: bool| -> Result<Value> {
+        let time = |which: Time| -> Result<Value> {
             if length > TIME_LIMIT {
                 return Err(Error::MalformedPaxAttribute);
             }
-            Ok(Take(Collect::Time(is_mtime)))
+            Ok(Take(Collect::Time(which)))
         };
         let warn_unless = |ok: bool| Skip(Status::warn_unless(ok));
 
@@ -1231,7 +1237,7 @@ impl Reader {
                 _ => Skip(Status::Ok),
             }
         } else if is(b"LIBARCHIVE.creationtime") || is(b"atime") || is(b"ctime") {
-            time(false)?
+            time(Time::Unused)?
         } else if is(b"LIBARCHIVE.symlinktype") {
             if length < SYMLINK_TYPE_LIMIT {
                 Take(Collect::SymlinkType)
@@ -1287,7 +1293,7 @@ impl Reader {
                 Take(Collect::Text(Text::LinkPath))
             }
         } else if is(b"mtime") {
-            time(true)?
+            time(Time::Modified)?
         } else if is(b"size") {
             number(Number::Size)?
         } else {
@@ -1400,9 +1406,9 @@ impl Reader {
                 }
                 Status::warn_unless(valid)
             }
-            Collect::Time(is_mtime) => {
+            Collect::Time(which) => {
                 let seconds = parse_pax_time(value);
-                if is_mtime && seconds.is_some() {
+                if matches!(which, Time::Modified) && seconds.is_some() {
                     self.entry.mtime = seconds;
                 }
                 Status::warn_unless(seconds.is_some())

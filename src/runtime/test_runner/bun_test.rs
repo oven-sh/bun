@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 use bun_core::{Output, Timespec};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_ptr::{CellExt as _, RefPtr};
 use bun_sema::util::SmallLocalVec;
@@ -230,18 +230,18 @@ pub(crate) mod js_fns {
             };
 
             let Some(bun_test) = &bun_test_root.clone_active_file_unless_in_preload(global_this.bun_vm()) else {
-                if tag.deferred().is_some() {
+                let Some(hook_tag) = tag.as_hook_tag() else {
                     return Err(global_this.throw(format_args!(
                         "Cannot call {}() in preload. It can only be called inside a test.",
                         tag_name
                     )));
-                }
+                };
                 bun_core::scoped_log!(bun_test_group, "genericHook in preload");
 
                 let preload = bun_test_root.preload();
                 preload.scope.append_hook(
                     &preload.entries,
-                    tag.as_hook_tag().unwrap(),
+                    hook_tag,
                     args.callback,
                     cfg,
                     BaseScopeCfg::default(),
@@ -252,18 +252,18 @@ pub(crate) mod js_fns {
 
             match bun_test.phase.get() {
                 Phase::Collection => {
-                    if tag.deferred().is_some() {
+                    let Some(hook_tag) = tag.as_hook_tag() else {
                         return Err(global_this.throw(format_args!(
                             "Cannot call {}() outside of a test. It can only be called inside a test.",
                             tag_name
                         )));
-                    }
+                    };
                     if fixtures.is_some() {
                         bun_test.expect_file_scoped_fixtures();
                     }
                     bun_test.active_scope().append_hook(
                         &bun_test.entries,
-                        tag.as_hook_tag().unwrap(),
+                        hook_tag,
                         args.callback,
                         cfg,
                         BaseScopeCfg::default(),
@@ -641,6 +641,13 @@ enum RecordingTarget {
     Unhandled,
 }
 
+/// How the promise of a test callback settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settlement {
+    Fulfilled,
+    Rejected,
+}
+
 impl BunTest {
     fn init(
         preload: Rc<Preload>,
@@ -889,7 +896,7 @@ impl BunTest {
         global_this: &JSGlobalObject,
         result: JSValue,
         key: *const RefData,
-        is_catch: bool,
+        settlement: Settlement,
     ) -> JsResult<()> {
         let _g = group_begin!();
 
@@ -902,14 +909,14 @@ impl BunTest {
             return Ok(());
         };
 
-        if is_catch && !refdata.timed_out.get() {
+        if settlement == Settlement::Rejected && !refdata.timed_out.get() {
             this.on_uncaught_exception(global_this, Some(result), true, &refdata.phase);
         }
-        if !has_one_ref && !is_catch {
+        if !has_one_ref && settlement == Settlement::Fulfilled {
             bun_core::scoped_log!(bun_test_group, "bunTestThenOrCatch -> refdata has multiple refs; don't add result until the last ref");
             return Ok(());
         }
-        if !is_catch {
+        if settlement == Settlement::Fulfilled {
             this.adopt_teardown(&refdata.phase, result);
         }
 
@@ -923,7 +930,7 @@ impl BunTest {
         value: JsLocal<'_>,
         context: *mut RefData,
     ) -> JsResult<()> {
-        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, false)
+        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Fulfilled)
     }
 
     pub(crate) fn bun_test_catch(
@@ -931,7 +938,7 @@ impl BunTest {
         value: JsLocal<'_>,
         context: *mut RefData,
     ) -> JsResult<()> {
-        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, true)
+        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Rejected)
     }
 
     fn on_done_error(global_this: &JSGlobalObject, done: &DoneCallback, error: JSValue) {
@@ -950,7 +957,7 @@ impl BunTest {
                 return;
             }
         }
-        let _ = global_this.bun_vm().uncaught_exception(global_this, error, false);
+        let _ = global_this.bun_vm().uncaught_exception(global_this, error, ErrorOrigin::UncaughtException);
     }
 
     pub(crate) fn bun_test_done_callback(

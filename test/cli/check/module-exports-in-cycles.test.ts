@@ -1,6 +1,6 @@
 // `load` and `make` call each other, so `...alerts.make()` is `any` when `load` is checked. After a read of `module.exports`, TS2783 was reported for the
-// property in front of it, because `make` had the type that it has after the cycle. With `noImplicitAny`, TypeScript doesn't find the cycle if `module.exports`
-// is read after the call.
+// property in front of it, because `make` had the type that it has after the cycle. With `noImplicitAny`, TypeScript 7.1 finds the cycle at `make`, and at
+// `load` too unless `module.exports` is read after the call.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -60,14 +60,17 @@ const programs: Record<string, { files: Record<string, string>; noImplicitAny?: 
   "module.exports, noImplicitAny": {
     files: modules("ok: true, ...alerts.make(), v: module.exports"),
     noImplicitAny: true,
+    errors: [`alerts.js(1,10): error TS7023: ${implicitly("make")}`],
   },
   "a property of module.exports, noImplicitAny": {
     files: modules("ok: true, ...alerts.make(), v: module.exports.load"),
     noImplicitAny: true,
+    errors: [`alerts.js(1,10): error TS7023: ${implicitly("make")}`],
   },
   "an object in an object, noImplicitAny": {
     files: modules("x: { ok: true, ...alerts.make(), v: module.exports }"),
     noImplicitAny: true,
+    errors: [`alerts.js(1,10): error TS7023: ${implicitly("make")}`],
   },
   "exports, noImplicitAny": {
     files: modules("ok: true, ...alerts.make(), v: exports"),
@@ -107,6 +110,25 @@ const programs: Record<string, { files: Record<string, string>; noImplicitAny?: 
   },
   "a property in another module that has a spread": {
     files: usedInAnotherModule("{ x: 1, ...make() }"),
+    noImplicitAny: true,
+  },
+  // main.js reads `module.exports` of admin.js too, outside of a cycle. TypeScript still reads it first in orders.js.
+  "a later module that calls the function": {
+    files: { ...usedInAnotherModule("make()"), "main.js": "require('./admin').load();\n" },
+    noImplicitAny: true,
+  },
+  // admin.js calls `take`, which calls `load`. TypeScript resolves `take` in orders.js, where it reads `module.exports`.
+  "a function that the other module calls": {
+    files: {
+      "admin.js": `const orders = require('./orders');
+exports.load = load; function load() { return module.exports; }
+orders.take();
+`,
+      "orders.js": `function make() { return { v: make(), w: take() }; }
+function take() { return require('./admin').load(); }
+module.exports = { make, take };
+`,
+    },
     noImplicitAny: true,
   },
 };

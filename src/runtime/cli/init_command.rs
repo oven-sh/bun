@@ -2,10 +2,9 @@
 //! (package.json, tsconfig.json, entry file, README, .gitignore).
 
 use crate::Error;
-use bun_ast::StoreRef;
 use bun_collections::IntegerBitSet;
 use bun_core::{self as bun, Environment, Global, Output, env_var, fmt as bun_fmt};
-use bun_core::{MutableString, ZStr, strings};
+use bun_core::{LosslessFrom, MutableString, ZStr, strings};
 use bun_js_printer as js_printer;
 use bun_parsers::json;
 use bun_resolver::fs as Fs;
@@ -299,7 +298,7 @@ impl InitCommand {
         let mut ca_store_flags: Vec<&[u8]> = Vec::new();
         for arg_ in init_args {
             let arg = arg_.as_bytes();
-            if parse_flags && !arg.is_empty() && arg[0] == b'-' {
+            if parse_flags && arg.first() == Some(&b'-') {
                 if arg == b"--help" || arg == b"-h" {
                     CLI::command::tag_print_help(CLI::Command::Tag::InitCommand, true);
                     Global::exit(0);
@@ -380,7 +379,7 @@ impl InitCommand {
             }
         }
 
-        let _ = Fs::FileSystem::init(None)?;
+        Fs::FileSystem::init(None)?;
         let pathname =
             Fs::PathName::init(Fs::FileSystem::get().top_level_dir_without_trailing_slash());
         let destination_dir = Fd::cwd();
@@ -420,11 +419,10 @@ impl InitCommand {
                     }
                 };
 
-                package_json_contents =
-                    MutableString::init(usize::try_from(size).expect("int cast"))?;
+                package_json_contents = MutableString::init(usize::lossless_from(size))?;
                 package_json_contents
                     .list
-                    .resize(usize::try_from(size).expect("int cast"), 0);
+                    .resize(usize::lossless_from(size), 0);
 
                 #[cfg(windows)]
                 let prev_file_pos = pkg.get_pos()?;
@@ -452,7 +450,7 @@ impl InitCommand {
             }
             b"project".to_vec()
         };
-        let mut did_load_package_json = false;
+        let mut loaded_package_json = None;
         if !package_json_contents.list.is_empty() {
             'process_package_json: {
                 let source = bun_ast::Source::init_path_string(
@@ -469,12 +467,11 @@ impl InitCommand {
                         }
                     };
 
-                if !package_json_expr.data.is_e_object() {
+                loaded_package_json = package_json_expr.data.e_object();
+                if loaded_package_json.is_none() {
                     package_json_file = None;
                     break 'process_package_json;
                 }
-
-                fields.object = package_json_expr.data.e_object();
 
                 if let Some(name) = package_json_expr.get(b"name") {
                     if let Some(str) = name.as_utf8_string_literal() {
@@ -490,8 +487,6 @@ impl InitCommand {
                         fields.entry_point = str_.to_vec();
                     }
                 }
-
-                did_load_package_json = true;
             }
         }
 
@@ -527,7 +522,7 @@ impl InitCommand {
                 };
                 let mut it = bun_sys::iterate_dir(dir.fd());
                 while let Some(file) = it.next().map_err(crate::Error::from)? {
-                    if file.kind != bun_sys::FileKind::File {
+                    if file.kind() != bun_sys::FileKind::File {
                         continue;
                     }
                     let ext = bun_paths::extension(file.name.slice_u8());
@@ -545,14 +540,8 @@ impl InitCommand {
             }
         }
 
-        if !did_load_package_json {
-            fields.object = bun_ast::Expr::init(bun_ast::E::Object::default(), bun_ast::Loc::EMPTY)
-                .data
-                .e_object();
-        }
-
         if !auto_yes {
-            if !did_load_package_json {
+            if loaded_package_json.is_none() {
                 bun_core::pretty!("\n");
 
                 let selected = Self::radio::<ProjectTemplateChoice>(b"Select a project template")?;
@@ -638,8 +627,9 @@ impl InitCommand {
             true
         };
 
-        let mut object = fields.object.unwrap();
-        let object = &mut *object;
+        let mut package_json = loaded_package_json
+            .unwrap_or_else(|| bun_ast::expr::data::Store::append(bun_ast::E::Object::default()));
+        let object = &mut *package_json;
 
         if !minimal {
             if !fields.name.is_empty() {
@@ -782,7 +772,7 @@ impl InitCommand {
         }
 
         if template.is_react() {
-            template.write_to_package_json(&mut fields, &bump)?;
+            template.write_to_package_json(&mut fields, object, &bump)?;
         }
 
         'write_package_json: {
@@ -801,7 +791,7 @@ impl InitCommand {
             let print_result = js_printer::print_json(
                 &mut package_json_writer,
                 bun_ast::Expr {
-                    data: bun_ast::ExprData::EObject(fields.object.unwrap()),
+                    data: bun_ast::ExprData::EObject(package_json),
                     loc: bun_ast::Loc::EMPTY,
                 },
                 &bun_ast::Source::init_empty_file(b"package.json"),
@@ -851,7 +841,7 @@ impl InitCommand {
                     Template::create_agent_rule();
                 }
 
-                if package_json_file.is_some() && !did_load_package_json {
+                if package_json_file.is_some() && loaded_package_json.is_none() {
                     bun_core::prettyln!(" + <r><d>package.json<r>");
                     Output::flush();
                 }
@@ -904,7 +894,7 @@ impl InitCommand {
                     // suppressed
                 }
 
-                if !fields.entry_point.is_empty() && !did_load_package_json {
+                if !fields.entry_point.is_empty() && loaded_package_json.is_none() {
                     bun_core::pretty!("\nTo get started, run:\n\n    ");
 
                     if strings::index_of_any(&fields.entry_point, b" \"'").is_some() {
@@ -966,8 +956,7 @@ impl Assets {
         asset: &'static [u8],
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_inner(asset, asset_name, "", is_template, args)
+        Self::create_full(asset, asset_name, "", args)
     }
 
     pub(crate) fn create_with_contents(
@@ -975,8 +964,7 @@ impl Assets {
         contents: &'static [u8],
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_with_contents(asset_name, contents, "", is_template, args)
+        Self::create_full_with_contents(asset_name, contents, "", args)
     }
 
     fn create_new(filename: &ZStr, contents: &[u8]) -> Result<(), Error> {
@@ -1009,17 +997,6 @@ impl Assets {
         message_suffix: &'static str,
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_inner(asset, filename, message_suffix, is_template, args)
-    }
-
-    fn create_full_inner(
-        asset: &'static [u8],
-        filename: &[u8],
-        message_suffix: &'static str,
-        is_template: bool,
-        args: &[(&[u8], &[u8])],
-    ) -> Result<(), Error> {
         let file = bun_sys::File::openat(
             Fd::cwd(),
             filename,
@@ -1028,7 +1005,7 @@ impl Assets {
         )?;
 
         // Write contents of known assets to the new file. Template assets get formatted.
-        if is_template {
+        if !args.is_empty() {
             let buf = bun_fmt::substitute_named(asset, args);
             file.write_all(&buf)?;
         } else {
@@ -1049,9 +1026,7 @@ impl Assets {
         contents: &'static [u8],
         // optionally add a suffix to the end of the `+ filename` message. Must have a leading space.
         message_suffix: &'static str,
-        // Treat the asset as a format string, using `args` to populate it. Only applies to known assets.
-        is_template: bool,
-        // Format arguments
+        // Unless empty, `contents` is a format string that they populate.
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
         let file = bun_sys::File::openat(
@@ -1061,7 +1036,7 @@ impl Assets {
             0o666,
         )?;
 
-        if is_template {
+        if !args.is_empty() {
             let buf = bun_fmt::substitute_named(contents, args);
             file.write_all(&buf)?;
         } else {
@@ -1084,8 +1059,6 @@ impl Assets {
 
 pub(crate) struct PackageJSONFields {
     pub name: Vec<u8>,
-    /// ARENA: allocated from `bun_ast::Expr` Store via `initialize_store()`; no deinit.
-    pub object: Option<StoreRef<bun_ast::E::Object>>,
     pub(crate) entry_point: Vec<u8>,
     pub(crate) private: bool,
 }
@@ -1094,7 +1067,6 @@ impl Default for PackageJSONFields {
     fn default() -> Self {
         Self {
             name: b"project".to_vec(),
-            object: None,
             entry_point: Vec::new(),
             private: true,
         }
@@ -1363,6 +1335,7 @@ impl Template {
     fn write_to_package_json(
         self,
         fields: &mut PackageJSONFields,
+        object: &mut bun_ast::E::Object,
         bump: &bun_alloc::Arena,
     ) -> Result<(), Error> {
         use bun_ast::E::Rope;
@@ -1372,7 +1345,6 @@ impl Template {
             head: bun_ast::Expr::init(bun_ast::E::String::init(b"scripts"), bun_ast::Loc::EMPTY),
             next: None,
         });
-        let mut object = fields.object.unwrap();
         let mut scripts_json = object.get_or_put_object(key, bump).map_err(|e| match e {
             bun_ast::E::SetError::OutOfMemory => Error::Alloc(bun_alloc::AllocError),
             bun_ast::E::SetError::Clobber => Error::Unexpected,

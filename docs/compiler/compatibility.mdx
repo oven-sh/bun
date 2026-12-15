@@ -128,7 +128,7 @@ if (process.argv[2] === "child") {
 }
 ```
 
-`fork()` runs your entry point too, whichever file you pass. The child finds that path in `process.argv[2]`. Unless your program checks for it, each child forks another. To run a different file, use a [`Worker`](/runtime/workers).
+The build follows the path that you pass to `fork()`, or to `cluster.setupPrimary()` as `exec`, and compiles the file it names. When the path isn't written in your code, add the file as another entry point: `bun build --compile --aot ./app.ts ./child.ts`.
 
 ## Dynamic imports
 
@@ -259,6 +259,7 @@ You can't:
 - Add anything to `Object.prototype`
 - Add some members that the language looks up by itself: `Array.prototype.then`, `Array.prototype.toJSON`, `Array.prototype[Symbol.toPrimitive]`
 - Change what a built-in inherits from: `Object.setPrototypeOf(Array.prototype, null)`
+- Use a method of `Object.prototype` as a property name after changing what it prints: `obj[Object.prototype.valueOf]` with another `Function.prototype.toString`. In some programs, this throws a `TypeError`
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
 - Change `process.versions`, `process.release` or `process.isBun`
 

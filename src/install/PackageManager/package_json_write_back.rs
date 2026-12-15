@@ -8,7 +8,7 @@ use crate::dependency::DependencyExt as _;
 use crate::lockfile::override_map::OverrideMap;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, Package};
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_id};
 
 use super::add_catalog;
@@ -107,11 +107,11 @@ pub fn write_migrated(manager: &mut PackageManager) {
 pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     if manager.subcommand != Subcommand::Add
         || manager.options.add_catalog.is_some()
-        || manager.update_requests.iter().all(|r| r.is_aliased)
+        || manager.update_requests.iter().all(|r| r.is_aliased())
     {
         return;
     }
-    let target_list = manager.options.update.prop;
+    let target_list = manager.options.update;
     let move_to_target = PackageJSONEditor::moves_to_target(manager);
     let targets: Vec<WorkspaceTarget> = manager
         .edited_package_jsons
@@ -122,7 +122,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     let mut dropped: Vec<(PackageID, usize)> = Vec::new();
 
     for target in &targets {
-        let Some(written) = fetch_entry_root(manager, target).as_property(target_list) else {
+        let Some(written) = fetch_entry_root(manager, target).as_property(target_list.prop())
+        else {
             continue;
         };
         let requests = &manager.update_requests;
@@ -133,21 +134,26 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
 
         for (index, request) in requests.iter().enumerate() {
             // An entry that already had this literal took the request, so there is no second row.
-            if request.is_aliased || written.expr.as_property(request.get_name()).is_none() {
+            if request.is_aliased()
+                || written
+                    .expr
+                    .as_property(request.get_name(lockfile))
+                    .is_none()
+            {
                 continue;
             }
             let buf = lockfile.buffers.string_bytes.as_slice();
             let rows = lockfile.buffers.dependencies.as_slice();
             let Some(positional) = range.clone().find(|&i| {
                 request.matches_exactly(&rows[i], buf)
-                    && DependencyGroup::prop_for_behavior(rows[i].behavior) == target_list
+                    && DependencyGroup::for_behavior(rows[i].behavior) == target_list
             }) else {
                 continue;
             };
             let name = rows[positional].name.slice(buf);
             // It isn't resolved, or its package.json has no name, which two unrelated packages can
             // have in common.
-            if name.is_empty() || name == request.get_name() {
+            if name.is_empty() || name == request.get_name(lockfile) {
                 continue;
             }
 
@@ -171,7 +177,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 {
                     Output::flush();
                     let shown = |request: &UpdateRequest| {
-                        bun_core::fmt::redacted(bstr::BStr::new(request.version_buf())).to_string()
+                        bun_core::fmt::redacted(bstr::BStr::new(request.version_buf(lockfile)))
+                            .to_string()
                     };
                     Output::err_generic(
                         "{} and {} both resolve to {}",
@@ -184,7 +191,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                     bun_core::note!("add only one of them");
                     Global::crash();
                 }
-                let declared_list = DependencyGroup::prop_for_behavior(declared.behavior);
+                let declared_list = DependencyGroup::for_behavior(declared.behavior);
                 match PackageJSONEditor::fate_of_declared(
                     declared_list,
                     target_list,
@@ -297,15 +304,17 @@ fn edit_update_targets(
         let names = lockfile.packages.items_name();
         for pkg_id in 0..resolutions.len() {
             let res = resolutions[pkg_id];
-            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.tag {
-                ResolutionTag::Root => (None, b""),
-                ResolutionTag::Workspace => (Some(name_hashes[pkg_id]), res.workspace().slice(buf)),
+            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.kind() {
+                ResolutionKind::Root => (None, b""),
+                ResolutionKind::Workspace(workspace) => {
+                    (Some(name_hashes[pkg_id]), workspace.slice(buf))
+                }
                 _ => continue,
             };
             let name = names[pkg_id].slice(buf);
             if !targets
                 .iter()
-                .any(|t| t.matches(name_hash.is_none(), name_hashes[pkg_id], name))
+                .any(|t| t.matches(super::Importer::new(res.tag, name_hashes[pkg_id], name)))
             {
                 continue;
             }
@@ -380,7 +389,7 @@ fn edit_cwd(
             PackageJSONEditor::edit_catalogs_after_update(manager, &ast)?;
         }
     } else {
-        let dependency_list: &'static [u8] = manager.options.update.prop;
+        let dependency_list = manager.options.update;
         let mut slice: &mut [UpdateRequest] = &mut updates[..];
         add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options)?;
     }

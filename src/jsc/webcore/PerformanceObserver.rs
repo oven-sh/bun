@@ -15,10 +15,7 @@ use crate::bindgen::{
 use crate::generated_bindgen::performance::{
     PerformanceEntryType as EntryType, PerformanceObserverInit, js_PerformanceObserver as js,
 };
-use crate::js_ref::JsCellRefExt as _;
-use crate::{
-    BuiltinName, DOMExceptionCode, JSArray, JSObject, JsCell, JsRef, Stopped, WeakDomContext,
-};
+use crate::{BuiltinName, DOMExceptionCode, JSArray, JSObject, JsRef, Stopped, WeakDomContext};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct EntryTypes(u8);
@@ -33,15 +30,23 @@ impl EntryTypes {
     }
 }
 
+/// The spec's observer type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObserverType {
+    /// `observe({ entryTypes })`
+    MultipleTypes,
+    /// `observe({ type })`
+    SingleType,
+}
+
 pub struct PerformanceObserver {
     context: OwnerContext,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     queued: RefCell<Vec<Rc<PerformanceEntry>>>,
     observed: Cell<EntryTypes>,
     /// What [`Performance::register`] returned.
     registration: Cell<Option<u64>>,
-    /// It was given `type`, not `entryTypes`.
-    is_type_observer: Cell<bool>,
+    observer_type: Cell<ObserverType>,
 }
 
 /// What the JS object holds.
@@ -138,8 +143,8 @@ impl PerformanceObserver {
         Ok(())
     }
 
-    fn refuse_change<'a>(&self, heap: &JsHeap<'a>, has_type: bool) -> Result<'a, ()> {
-        if self.registration.get().is_some() && self.is_type_observer.get() != has_type {
+    fn refuse_change<'a>(&self, heap: &JsHeap<'a>, requested: ObserverType) -> Result<'a, ()> {
+        if self.registration.get().is_some() && self.observer_type.get() != requested {
             return Err(heap.dom_exception(
                 DOMExceptionCode::InvalidModificationError,
                 format_args!("observer type can't be changed once registered"),
@@ -157,11 +162,11 @@ impl PerformanceObserver {
     ) -> Object<'a> {
         let observer = WeakDomContext::current(heap).create_active_object(|_, context| Self {
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             queued: RefCell::default(),
             observed: Cell::default(),
             registration: Cell::new(None),
-            is_type_observer: Cell::new(false),
+            observer_type: Cell::new(ObserverType::MultipleTypes),
         });
         let this = structure.create(heap, PerformanceObserverRef(observer));
         this.set_js_ref_weak();
@@ -192,15 +197,15 @@ impl PerformanceObserver {
                 return Err(heap.type_error(format_args!("no type or entryTypes were provided")));
             }
             (Some(kinds), None) => {
-                self.refuse_change(heap, false)?;
+                self.refuse_change(heap, ObserverType::MultipleTypes)?;
                 if kinds == EntryTypes::default() {
                     return Ok(());
                 }
                 (kinds, None)
             }
             (None, Some(kind)) => {
-                self.refuse_change(heap, true)?;
-                self.is_type_observer.set(true);
+                self.refuse_change(heap, ObserverType::SingleType)?;
+                self.observer_type.set(ObserverType::SingleType);
                 let Some(kind) = EntryType::parse(heap, kind) else {
                     return Ok(());
                 };

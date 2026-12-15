@@ -1,11 +1,11 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bstr::BStr;
 
 use bun_collections::ArrayHashMap;
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Output, ZBox, fmt as bun_fmt, handle_oom};
 use bun_core::{ZStr, strings};
 use bun_paths::{EnvPath, Path};
@@ -21,38 +21,41 @@ use crate::lifecycle_script_runner::{
     InstallCtx, LifecycleScriptSubprocess as RealLifecycleScriptSubprocess,
 };
 use crate::lockfile_real::package::scripts::List as ScriptsList;
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::lockfile::{Lockfile, Package};
 use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_package_id};
 
-impl PackageManager {
-    pub(crate) fn ensure_preinstall_state_list_capacity(&mut self, count: usize) {
-        if self.preinstall_state.len() >= count {
+/// Indexed by package id.
+#[derive(Default)]
+pub(crate) struct PreinstallStates(pub(crate) Vec<PreinstallState>);
+
+impl PreinstallStates {
+    pub(crate) fn ensure_len(&mut self, count: usize) {
+        if self.0.len() >= count {
             return;
         }
 
-        self.preinstall_state
-            .reserve(count - self.preinstall_state.len());
-        self.preinstall_state
-            .resize(self.preinstall_state.capacity(), PreinstallState::Unknown);
+        self.0.reserve(count - self.0.len());
+        self.0.resize(self.0.capacity(), PreinstallState::Unknown);
     }
 
-    /// A separate `lockfile` parameter would only feed `lockfile.packages.len` into
-    /// `ensurePreinstallStateListCapacity`. Every caller passes
-    /// `self.lockfile` (or an alias of it), which would alias `&mut self`;
-    /// `self.lockfile` is read directly instead to keep
-    /// borrowck happy.
+    pub(crate) fn set(&mut self, lockfile: &Lockfile, id: PackageID, value: PreinstallState) {
+        self.ensure_len(lockfile.packages.len());
+        self.0[id as usize] = value;
+    }
+
+    pub(crate) fn get(&self, id: PackageID) -> PreinstallState {
+        (self.0.get(id as usize).copied()).unwrap_or(PreinstallState::Unknown)
+    }
+}
+
+impl PackageManager {
     pub(crate) fn set_preinstall_state(&mut self, package_id: PackageID, value: PreinstallState) {
-        let count = self.lockfile.packages.len();
-        self.ensure_preinstall_state_list_capacity(count);
-        self.preinstall_state[package_id as usize] = value;
+        self.preinstall_state.set(&self.lockfile, package_id, value);
     }
 
     pub(crate) fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState {
-        if (package_id as usize) >= self.preinstall_state.len() {
-            return PreinstallState::Unknown;
-        }
-        self.preinstall_state[package_id as usize]
+        self.preinstall_state.get(package_id)
     }
 
     /// A separate `lockfile` parameter would always be `manager.lockfile` at every call
@@ -91,8 +94,7 @@ impl PackageManager {
                         break 'brk None;
                     }
                     let mut name_and_version: Vec<u8> = Vec::new();
-                    write!(
-                        &mut name_and_version,
+                    name_and_version.push_fmt(format_args!(
                         "{}@{}",
                         BStr::new(
                             pkg.name
@@ -102,8 +104,7 @@ impl PackageManager {
                             self.lockfile.buffers.string_bytes.as_slice(),
                             PathSep::Posix
                         ),
-                    )
-                    .expect("unreachable");
+                    ));
                     let name_and_version_hash = SemverStringBuilder::string_hash(&name_and_version);
                     let Some(patched_dep) = self
                         .lockfile
@@ -113,32 +114,26 @@ impl PackageManager {
                     else {
                         break 'brk None;
                     };
-                    // `*out_name_and_version_hash` is set on every exit path after this point.
-                    if patched_dep.patchfile_hash_is_null {
-                        *out_name_and_version_hash = Some(name_and_version_hash);
+                    *out_name_and_version_hash = Some(name_and_version_hash);
+                    let Some(patchfile_hash) = patched_dep.patchfile_hash() else {
                         self.set_preinstall_state(pkg.meta.id, PreinstallState::CalcPatchHash);
                         return PreinstallState::CalcPatchHash;
-                    }
-                    *out_patchfile_hash = Some(patched_dep.patchfile_hash().unwrap());
-                    *out_name_and_version_hash = Some(name_and_version_hash);
-                    break 'brk Some(patched_dep.patchfile_hash().unwrap());
+                    };
+                    *out_patchfile_hash = Some(patchfile_hash);
+                    break 'brk Some(patchfile_hash);
                 };
 
                 let mut buf = bun_paths::path_buffer_pool::get();
-                let folder_path: &ZStr = match pkg.resolution.tag {
-                    ResolutionTag::Git => directories::cached_git_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.git(),
-                        patch_hash,
+                let folder_path: &ZStr = match pkg.resolution.kind() {
+                    ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
+                        self, &mut buf, git, patch_hash,
                     ),
-                    ResolutionTag::Github => directories::cached_github_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.github(),
-                        patch_hash,
-                    ),
-                    ResolutionTag::Npm => {
+                    ResolutionKind::Github(github) => {
+                        directories::cached_github_folder_name_print_auto(
+                            self, &mut buf, github, patch_hash,
+                        )
+                    }
+                    ResolutionKind::Npm(npm) => {
                         let name = pkg
                             .name
                             .slice(self.lockfile.buffers.string_bytes.as_slice());
@@ -146,11 +141,11 @@ impl PackageManager {
                             self,
                             &mut buf,
                             name,
-                            pkg.resolution.npm().version,
+                            npm.version,
                             patch_hash,
                         )
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         directories::cached_tarball_folder_name(
                             self,
                             &mut buf,

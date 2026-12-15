@@ -833,7 +833,6 @@ const callsOfInspect = b.nativeCalls({
     { file: inBindings("UtilInspect.cpp") },
     { file: inBindings("ZigGlobalObject.cpp"), times: 3 },
     { file: inBindings("ZigGlobalObject.h") },
-    { file: inBindings("webcore/JSURLSearchParams.cpp") },
     { file: inBindings("webcore/streams/WebStreamsInspectCustom.cpp") },
   ],
   callers: [],
@@ -959,7 +958,7 @@ export default b.declarations(
     throws: true,
     implementation: b.hostCall,
   }),
-  // Process::ensureOnWarning makes an array of them.
+  // disabled_warnings() in node_process.rs makes an array of them.
   b.hostObject(disabledWarningsCell, {
     prototype: "Array.prototype",
     fields: { length: b.int(0, 2 ** 32 - 1) },

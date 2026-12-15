@@ -131,8 +131,9 @@ pub enum ModuleInfoStrings<'a> {
 /// One name of a record, as the runtime resolves it.
 #[derive(Clone, Copy)]
 pub enum ModuleInfoString<'a> {
-    /// `is_8bit` Latin-1 bytes, else 2-byte-aligned little-endian UTF-16.
-    Chars { chars: &'a [u8], is_8bit: bool },
+    Latin1(&'a [u8]),
+    /// 2-byte-aligned little-endian.
+    Utf16(&'a [u8]),
     /// `EncoderStringTable::slotFor`.
     Slot(u32),
 }
@@ -319,7 +320,12 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
     fn u32(&mut self) -> Result<u32, ModuleInfoError> {
-        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        let (head, rest) = self
+            .rem
+            .split_first_chunk()
+            .ok_or(ModuleInfoError::BadModuleInfo)?;
+        self.rem = rest;
+        Ok(u32::from_le_bytes(*head))
     }
 }
 #[inline]
@@ -404,19 +410,13 @@ impl<'a> ModuleInfoStringTable<'a> {
         let (offset, end) = (offset as usize, (offset + len) as usize);
         let (&tag, rest) = self.buf[offset..end].split_first()?;
         match tag {
-            1 => Some(ModuleInfoString::Chars {
-                chars: rest,
-                is_8bit: true,
-            }),
+            1 => Some(ModuleInfoString::Latin1(rest)),
             0 => {
                 let chars = self.buf.get((offset + 2) & !1..end)?;
                 chars
                     .len()
                     .is_multiple_of(2)
-                    .then_some(ModuleInfoString::Chars {
-                        chars,
-                        is_8bit: false,
-                    })
+                    .then_some(ModuleInfoString::Utf16(chars))
             }
             _ => None,
         }
@@ -449,9 +449,8 @@ impl<'a> ModuleInfoSlotTable<'a> {
     }
     #[inline]
     pub fn get(&self, id: u32) -> Option<u32> {
-        let at = (id as usize).checked_mul(4)?;
-        let bytes = self.slots.get(at..at + 4)?;
-        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+        let slot = self.slots.as_chunks().0.get(id as usize)?;
+        Some(u32::from_le_bytes(*slot))
     }
 }
 

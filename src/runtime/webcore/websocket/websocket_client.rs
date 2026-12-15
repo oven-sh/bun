@@ -27,6 +27,7 @@ use bun_websocket::frame::{
 };
 
 use super::deflate::{self as websocket_deflate, WebSocketDeflate};
+use super::diagnostics::Direction;
 use super::proxy_tunnel::WebSocketProxyTunnel;
 use super::tls::TlsHandshake;
 use super::{Owner, WebSocket, events};
@@ -55,6 +56,15 @@ fn close_timeout_seconds() -> core::ffi::c_uint {
         .map_or(30, |seconds| u32::try_from(seconds).unwrap_or(u32::MAX))
 }
 
+/// Which end of the connection this WebSocket is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Sends masked frames.
+    Client,
+    /// Expects masked frames and sends unmasked ones.
+    Server,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ConnectedOptions {
     /// Max size of one message in bytes, after reassembly and decompression. 0 = no limit.
@@ -65,8 +75,7 @@ pub(super) struct ConnectedOptions {
     pub ws_mode: bool,
     /// Only with `ws_mode`: don't validate UTF-8 in text messages and close reasons.
     pub skip_utf8_validation: bool,
-    /// Act as the server side: expect masked frames and send unmasked ones.
-    pub is_server: bool,
+    pub role: Role,
 }
 
 impl Default for ConnectedOptions {
@@ -76,7 +85,7 @@ impl Default for ConnectedOptions {
             auto_pong: true,
             ws_mode: false,
             skip_utf8_validation: false,
-            is_server: false,
+            role: Role::Client,
         }
     }
 }
@@ -108,6 +117,15 @@ impl Unmask {
         bun_highway::fill_with_skip_mask(self.key, output, input, false);
         self.key.rotate_left(input.len() % 4);
     }
+}
+
+/// What the RSV1 bit of a message's first frame still covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compressed {
+    No,
+    /// No continuation: the message began inside a listener, and the message of that listener has ended since.
+    Frame,
+    Message,
 }
 
 /// How to close the underlying socket.
@@ -185,10 +203,7 @@ pub(crate) struct Client<const SSL: bool> {
     options: ConnectedOptions,
     pub(crate) deflate: RefCell<Option<Box<WebSocketDeflate>>>,
 
-    /// Track if current message is compressed
-    pub(crate) receiving_compressed: Cell<bool>,
-    /// Track compression state of the entire message (across fragments)
-    pub(crate) message_is_compressed: Cell<bool>,
+    compressed: Cell<Compressed>,
 
     /// `us_ssl_ctx_t` inherited from the upgrade client when it was built
     /// with a custom CA. The socket's `SSL*` references the `SSL_CTX`
@@ -232,8 +247,7 @@ impl<const SSL: bool> Client<SSL> {
         self.initial_data.take();
         self.control_frame_started.set(false);
         self.control_payload_len.set(0);
-        self.receiving_compressed.set(false);
-        self.message_is_compressed.set(false);
+        self.compressed.set(Compressed::No);
         self.deflate.replace(None);
         drop(self.secure.take());
         // A tunnel gives up its ref on `self`: callers that go on hold one of their own.
@@ -371,16 +385,18 @@ impl<const SSL: bool> Client<SSL> {
 
     /// `socket` closes with `code`. In tunnel mode it is the upgrade client's.
     pub(crate) fn report_close_error<const TLS: bool>(&self, socket: Socket<TLS>, code: i32) {
-        let send_error = socket.rejected_send_error();
-        let is_write = send_error != 0;
+        let (direction, error) = match socket.rejected_send_error() {
+            0 => (Direction::Read, code),
+            send_error => (Direction::Write, send_error),
+        };
         // A peer that has sent its Close frame does not have to wait for our close_notify.
         let is_over = self.sent_fin.get() && self.close_received.borrow().is_some();
         // Values above the `CloseCode` range are an errno.
         if code > 2
-            && !(is_write && is_over)
+            && !(direction == Direction::Write && is_over)
             && let Some(ws) = self.owner.get()
         {
-            ws.did_close_with_error(if is_write { send_error } else { code }, is_write);
+            ws.did_close_with_error(error, direction);
         }
     }
 
@@ -522,7 +538,7 @@ impl<const SSL: bool> Client<SSL> {
         debug_assert!(data.len() <= left_in_fragment);
 
         // Compressed fragments are always buffered: only the complete message can be inflated.
-        if self.receiving_compressed.get() {
+        if self.compressed.get() != Compressed::No {
             return self.consume_compressed(data, left_in_fragment, kind, is_final);
         }
         let frame_complete = data.len() == left_in_fragment;
@@ -531,7 +547,7 @@ impl<const SSL: bool> Client<SSL> {
             // Whole message in one read: dispatch it without copying into `receive_buffer`.
             if self.receive_buffer.borrow().readable_length() == 0 {
                 self.dispatch_data(data, kind);
-                self.message_is_compressed.set(false);
+                self.end_uncompressed_message();
                 return data.len();
             }
             if data.is_empty() {
@@ -590,9 +606,16 @@ impl<const SSL: bool> Client<SSL> {
         self.receive_buffer.replace(buf);
         self.clear_receive_buffers(false);
         if compressed {
-            self.receiving_compressed.set(false);
+            self.compressed.set(Compressed::No);
+        } else {
+            self.end_uncompressed_message();
         }
-        self.message_is_compressed.set(false);
+    }
+
+    fn end_uncompressed_message(&self) {
+        if self.compressed.get() == Compressed::Message {
+            self.compressed.set(Compressed::Frame);
+        }
     }
 
     pub(crate) fn handle_data(self: RefPtr<Self>, data: &[u8]) {
@@ -715,7 +738,7 @@ impl<const SSL: bool> Client<SSL> {
             bytes
         };
 
-        let header = match parse_websocket_header(header_bytes, self.options.is_server) {
+        let header = match parse_websocket_header(header_bytes, self.options.role) {
             Ok(header) => header,
             Err(code @ ErrorCode::UnsupportedControlFrame) => {
                 return self.recv_failed_with_value(code, (header_bytes[0] & 0x0F) as usize);
@@ -753,7 +776,7 @@ impl<const SSL: bool> Client<SSL> {
                 cursor.last_data_type = header.opcode;
             }
             // Control frames must not be fragmented.
-            op if op.is_control() && header.is_fragmented => {
+            op if op.is_control() && !header.is_final => {
                 return self.recv_failed(ErrorCode::ControlFrameIsFragmented);
             }
             _ => {}
@@ -770,13 +793,14 @@ impl<const SSL: bool> Client<SSL> {
 
         // A new message records its own RSV1 bit; a continuation inherits the message's.
         match header.opcode {
-            Opcode::Text | Opcode::Binary => {
-                self.message_is_compressed.set(header.compressed);
-                self.receiving_compressed.set(header.compressed);
+            Opcode::Text | Opcode::Binary => self.compressed.set(if header.compressed {
+                Compressed::Message
+            } else {
+                Compressed::No
+            }),
+            Opcode::Continue if self.compressed.get() == Compressed::Frame => {
+                self.compressed.set(Compressed::No);
             }
-            Opcode::Continue => self
-                .receiving_compressed
-                .set(self.message_is_compressed.get()),
             _ => {}
         }
 
@@ -789,8 +813,7 @@ impl<const SSL: bool> Client<SSL> {
             let _ = self.consume(b"", 0, cursor.last_data_type, true);
 
             cursor.state = ReceiveState::NeedHeader;
-            self.receiving_compressed.set(false);
-            self.message_is_compressed.set(false);
+            self.compressed.set(Compressed::No);
 
             if cursor.data.is_empty() {
                 return Step::NeedMoreData;
@@ -827,18 +850,16 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         // Multibyte length quantities are expressed in network byte order
-        cursor.body_remain = match byte_size {
-            8 => {
-                let length = u64::from_be_bytes(payload_length_frame_bytes);
-                if length > MAX_PAYLOAD_LENGTH {
-                    return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
-                }
-                length as usize
-            }
-            2 => u16::from_be_bytes([payload_length_frame_bytes[0], payload_length_frame_bytes[1]])
-                as usize,
-            _ => unreachable!(),
+        let length = if byte_size == 2 {
+            let [high, low, ..] = payload_length_frame_bytes;
+            u64::from(u16::from_be_bytes([high, low]))
+        } else {
+            u64::from_be_bytes(payload_length_frame_bytes)
         };
+        if length > MAX_PAYLOAD_LENGTH {
+            return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
+        }
+        cursor.body_remain = length as usize;
 
         self.payload_length_frame_len.set(0);
 
@@ -867,7 +888,7 @@ impl<const SSL: bool> Client<SSL> {
             }
             _ => {}
         }
-        if self.options.is_server {
+        if self.options.role == Role::Server {
             cursor.state = self.expect_mask_key(cursor.state);
         }
         Step::Continue
@@ -930,7 +951,7 @@ impl<const SSL: bool> Client<SSL> {
             if cursor.is_final {
                 self.dispatch_buffered_message(
                     cursor.last_data_type,
-                    self.receiving_compressed.get(),
+                    self.compressed.get() != Compressed::No,
                 );
             }
         }
@@ -969,7 +990,7 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         let mut payload = self.control_payload.get();
-        if self.options.is_server {
+        if self.options.role == Role::Server {
             let key = self.unmask.get().key;
             bun_highway::fill_with_skip_mask_inplace(key, &mut payload[..payload_len], false);
         }
@@ -1230,7 +1251,7 @@ impl<const SSL: bool> Client<SSL> {
             opcode,
             fin: true,
             deflate: Deflate::Never,
-            masked: !self.options.is_server,
+            masked: self.options.role == Role::Client,
         };
         let frame_size = WebsocketHeader::frame_size(payload.len(), kind.masked);
         let mut frame = [0u8; MAX_CONTROL_FRAME_SIZE];
@@ -1378,7 +1399,7 @@ impl<const SSL: bool> Client<SSL> {
         if !self.can_send() {
             return Encoded::Nothing;
         }
-        let kind = FrameKind::new(frame, !self.options.is_server);
+        let kind = FrameKind::new(frame, self.options.role == Role::Client);
         let may_fit = match payload {
             Copy::Latin1(bytes) | Copy::Bytes(bytes) => bytes.len() < STACK_FRAME_SIZE,
             // max length of a utf16 -> utf8 conversion is 4 times the length of the utf16 string
@@ -1481,10 +1502,9 @@ impl<const SSL: bool> Client<SSL> {
             parsing: Cell::new(false),
             options,
             deflate: RefCell::new(
-                deflate_params.map(|params| WebSocketDeflate::init(params, options.is_server)),
+                deflate_params.map(|params| WebSocketDeflate::init(params, options.role)),
             ),
-            receiving_compressed: Cell::new(false),
-            message_is_compressed: Cell::new(false),
+            compressed: Cell::new(Compressed::No),
             secure: Cell::new(secure),
             verified_hostname: Box::from(verified_hostname),
             transport: JsCell::new(transport),
@@ -1549,7 +1569,7 @@ impl<const SSL: bool> Client<SSL> {
         ws
     }
 
-    /// Create a client (or the server side, with `options.is_server`) that reads and writes
+    /// Create a client (or the server side, by `options.role`) that reads and writes
     /// through a JS stream. The stream keeps the process alive, so this takes no keep-alive ref.
     pub(super) fn init_over_stream(
         owner: &WebSocket,
@@ -1831,7 +1851,6 @@ enum Step {
 struct ParsedHeader {
     opcode: Opcode,
     payload_len: usize,
-    is_fragmented: bool,
     is_final: bool,
     /// The RSV1 bit (RFC 7692 per-message deflate). Validated by the caller:
     /// only the first frame of a data message may set it.
@@ -1839,7 +1858,7 @@ struct ParsedHeader {
     next: ReceiveState,
 }
 
-fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeader, ErrorCode> {
+fn parse_websocket_header(bytes: [u8; 2], role: Role) -> Result<ParsedHeader, ErrorCode> {
     // 0                   1                   2                   3
     // 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
     // +-+-+-+-+-------+-+-------------+-------------------------------+
@@ -1868,11 +1887,10 @@ fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeade
     }
 
     // RFC 6455 §5.1: a client must mask every frame, a server must not mask any.
-    if header.mask() != is_server {
-        return Err(if is_server {
-            ErrorCode::ExpectedMask
-        } else {
-            ErrorCode::UnexpectedMaskFromServer
+    if header.mask() != (role == Role::Server) {
+        return Err(match role {
+            Role::Server => ErrorCode::ExpectedMask,
+            Role::Client => ErrorCode::UnexpectedMaskFromServer,
         });
     }
 
@@ -1890,7 +1908,6 @@ fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeade
     Ok(ParsedHeader {
         opcode,
         payload_len,
-        is_fragmented: opcode == Opcode::Continue || !header.final_(),
         is_final: header.final_(),
         compressed: header.compressed(),
         next,

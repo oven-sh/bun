@@ -2,11 +2,11 @@ use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
 use std::borrow::Cow;
-use std::io::Write as _;
 use std::sync::Arc;
 
 use bstr::BStr;
 use bun_collections::{DynamicBitSet, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
@@ -17,18 +17,23 @@ use bun_threading::{WaitGroup, WorkPool};
 
 use crate::isolated_install::installer::Installer;
 use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry as store_entry};
+use crate::isolated_install::symlinker::Strategy;
 use crate::isolated_install::{Store, build_whole_store};
 use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile::reachable::Skip;
 use crate::lockfile::tree::is_filtered_dependency_or_workspace;
 use crate::lockfile::{LoadResult, Lockfile, print_log_errors, reachable, tree};
 use crate::lockfile_real::LinkedMembers;
-use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package};
+use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package, PackageKind};
 use crate::package_install::{StagingLock, StagingPath};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::package_manager::WorkspaceFilter;
 use crate::package_manager::patch_package::{isolated_store_folders, package_for_folder};
 use crate::package_manager::workspace_selection::{self, RootSelection};
-use crate::{DependencyID, Features, PackageID, PackageManager, ResolutionTag, invalid_package_id};
+use crate::{
+    DependencyID, Features, PackageID, PackageManager, ResolutionKind, ResolutionTag,
+    invalid_package_id,
+};
 
 const STORE_DIR: &[u8] = b"node_modules/.bun";
 const ROOT_DIR: &[u8] = b"node_modules";
@@ -312,7 +317,7 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
 
     let staging_lock = StagingLock::acquire();
     let mut plan = Plan {
-        leftovers: !staging_lock.is_busy,
+        leftovers: !staging_lock.is_busy(),
         ..Default::default()
     };
     // The root `node_modules` is checked even if `--filter` excludes the root package, because the
@@ -596,37 +601,29 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
     let mut to_lockfile = Lockfile::default();
     let mut to_root = Package::default();
     let mut resolver: () = ();
-    let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `hoist_tree`. `from_lockfile` is only live for `Diff::generate`, which
-    // does not reach `lockfile` through `pm`.
-    let summary = unsafe {
-        let parsed = to_root.parse_with_json(
-            &mut to_lockfile,
-            &mut *pm,
+    let (root_ctx, ctx) = manager.root_parse_context();
+    let parsed = to_root.parse_with_json(
+        &mut to_lockfile,
+        ctx,
+        log,
+        &source,
+        json,
+        &mut resolver,
+        PackageKind::Main(root_ctx),
+        Features::main(),
+    );
+    let summary = parsed.and_then(|()| {
+        let mut mapping = vec![invalid_package_id; to_root.dependencies.len as usize];
+        Diff::generate(
+            manager,
             log,
-            &source,
-            json,
-            &mut resolver,
-            Features::main(),
-        );
-        match parsed {
-            Ok(()) => {
-                let mut mapping = vec![invalid_package_id; to_root.dependencies.len as usize];
-                let from_lockfile: *mut Lockfile = &raw mut *(*pm).lockfile;
-                Diff::generate(
-                    &mut *pm,
-                    log,
-                    &mut *from_lockfile,
-                    &mut to_lockfile,
-                    &root,
-                    &to_root,
-                    false,
-                    Some(&mut mapping[..]),
-                )
-            }
-            Err(err) => Err(err),
-        }
-    };
+            &mut to_lockfile,
+            &root,
+            &to_root,
+            false,
+            Some(&mut mapping[..]),
+        )
+    });
     let summary = match summary {
         Ok(summary) => summary,
         Err(err) => {
@@ -802,7 +799,7 @@ struct SavedTree {
 }
 
 /// Replaces the tree in `manager.lockfile` with the one that an install of every workspace uses
-/// (see `Lockfile::filter`), and returns the old tree. `all_rows` also keeps what this run skips.
+/// (see `filter_lockfile`), and returns the old tree. `all_rows` also keeps what this run skips.
 fn hoist_install_tree(
     manager: &mut PackageManager,
     all_rows: bool,
@@ -817,34 +814,28 @@ fn hoist_tree(
     workspace_filters: &[WorkspaceFilter],
     layout: tree::Layout,
 ) -> Result<SavedTree, tree::SubtreeError> {
-    let saved = SavedTree {
-        trees: core::mem::take(&mut manager.lockfile.buffers.trees),
-        hoisted_dependencies: core::mem::take(&mut manager.lockfile.buffers.hoisted_dependencies),
-        resolutions: manager.lockfile.buffers.resolutions.clone(),
-    };
-    let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `PackageManager::load_lockfile_from_cwd` — `lockfile` is its own `Box`
-    // allocation and the Filter builder only reads `manager.options`/`subcommand`/`summary`.
-    let result = unsafe {
-        let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
-        let log = (*pm).log;
-        let options = (!all_rows).then_some(&*pm);
-        (*lf).hoist::<{ tree::BuilderMethod::Filter }>(
-            log,
-            options,
-            install_root_dependencies,
-            workspace_filters,
-            None,
-            layout,
-        )
-    };
-    match result {
-        Ok(_) => Ok(saved),
-        Err(err) => {
-            restore_tree(&mut manager.lockfile, saved);
-            Err(err)
-        }
-    }
+    let mut resolutions = manager.lockfile.buffers.resolutions.clone();
+    let filter = (!all_rows).then_some(tree::InstallFilter {
+        manager,
+        workspace_filters,
+        install_root_dependencies,
+        packages_to_install: None,
+    });
+    let (cleaned, _) = manager.lockfile.hoist::<{ tree::BuilderMethod::Filter }>(
+        &mut resolutions,
+        manager.log,
+        filter,
+        layout,
+    )?;
+    let buffers = &mut manager.lockfile.buffers;
+    Ok(SavedTree {
+        trees: core::mem::replace(&mut buffers.trees, cleaned.trees),
+        hoisted_dependencies: core::mem::replace(
+            &mut buffers.hoisted_dependencies,
+            cleaned.dep_ids,
+        ),
+        resolutions: core::mem::replace(&mut buffers.resolutions, resolutions),
+    })
 }
 
 fn restore_tree(lockfile: &mut Lockfile, saved: SavedTree) {
@@ -927,7 +918,7 @@ impl<'a> HoistedTree<'a> {
 
         let mut scratch: Vec<(&'a [u8], PackageID)> = Vec::new();
         let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(folder) = it.next(None) {
+        while let Some(folder) = it.next() {
             let path_start = paths.len();
             paths.extend_from_slice(folder.relative_path.as_bytes());
 
@@ -1121,20 +1112,22 @@ impl<'a> HoistedTree<'a> {
             return Installed::Mismatch;
         };
         let expected_name = self.lockfile.packages.items_name()[pkg_id as usize].slice(buf);
-        let matches = match res.tag {
-            ResolutionTag::Npm => {
+        let matches = match res.kind() {
+            ResolutionKind::Npm(npm) => {
                 let Some((name, Some(version))) = installed_package_json(&package) else {
                     return Installed::Mismatch;
                 };
-                let expected = res.npm().version.fmt(buf).to_string();
+                let expected = npm.version.fmt(buf).to_string();
                 name == expected_name
                     && without_build(&version) == without_build(expected.as_bytes())
             }
-            ResolutionTag::Git | ResolutionTag::Github => {
+            ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
                 sys::File::read_from(package.fd(), b".bun-tag")
-                    .is_ok_and(|tag| tag.as_slice() == res.repository().resolved.slice(buf))
+                    .is_ok_and(|tag| tag.as_slice() == repo.resolved.slice(buf))
             }
-            ResolutionTag::Folder | ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+            ResolutionKind::Folder(_)
+            | ResolutionKind::LocalTarball(_)
+            | ResolutionKind::RemoteTarball(_) => {
                 installed_package_json(&package).is_some_and(|(name, _)| name == expected_name)
             }
             _ => false,
@@ -1153,13 +1146,11 @@ fn installed_package_json(package: &Dir) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let source = bun_ast::Source::init_path_string_owned(b"package.json", bytes);
     let log = bun_ast::Log::init();
     let mut checker = crate::bun_json::PackageJSONVersionChecker::init(&source, &log);
-    if checker.parse().is_err() || checker.has_errors() || !checker.has_found_name {
+    if checker.parse().is_err() || checker.has_errors() {
         return None;
     }
-    let version = checker
-        .has_found_version
-        .then(|| checker.found_version().to_vec());
-    Some((checker.found_name().to_vec(), version))
+    let name = checker.found_name()?.to_vec();
+    Some((name, checker.found_version().map(<[u8]>::to_vec)))
 }
 
 // https://github.com/oven-sh/bun/issues/13563
@@ -1667,7 +1658,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                 );
                 let options = reachable::Options::all(id as PackageID);
                 let resolutions = before.buffers.resolutions.as_slice();
-                reachable::packages_from(before, resolutions, &roots, true, options)
+                reachable::packages_from(before, resolutions, &roots, Skip::Nothing, options)
             });
         if !removes_other_entries && all_stay && reached.is_none() {
             continue;
@@ -1747,22 +1738,24 @@ fn tarball_may_contain(
     let lockfile: &Lockfile = &manager.lockfile;
     let res = &lockfile.packages.items_resolution()[pkg_id as usize];
     let mut buf = bun_paths::path_buffer_pool::get();
-    let entry = match res.tag {
+    let entry = match res.kind() {
         // Apart from bundled dependencies, Bun doesn't install the `node_modules` folder of a
         // workspace, a `file:` folder or a git checkout.
-        ResolutionTag::Workspace | ResolutionTag::Folder | ResolutionTag::Git => return false,
-        ResolutionTag::Npm => {
+        ResolutionKind::Workspace(_) | ResolutionKind::Folder(_) | ResolutionKind::Git(_) => {
+            return false;
+        }
+        ResolutionKind::Npm(npm) => {
             let name = lockfile.packages.items_name()[pkg_id as usize];
             crate::package_manager::cached_npm_package_folder_name(
                 manager,
                 &mut buf,
                 name.slice(&lockfile.buffers.string_bytes),
-                res.npm().version,
+                npm.version,
                 None,
             )
         }
-        ResolutionTag::Github => {
-            crate::package_manager::cached_github_folder_name(manager, &mut buf, res.github(), None)
+        ResolutionKind::Github(github) => {
+            crate::package_manager::cached_github_folder_name(manager, &mut buf, github, None)
         }
         // A tarball dependency can contain anything.
         _ => return true,
@@ -1876,10 +1869,10 @@ fn links_package(
         return false;
     };
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let target: Box<[u8]> = match res.tag {
-        ResolutionTag::Root => b".".as_slice().into(),
-        ResolutionTag::Workspace => res.workspace().slice(buf).into(),
-        ResolutionTag::Symlink => match res.symlink().slice(buf) {
+    let target: Box<[u8]> = match res.kind() {
+        ResolutionKind::Root => b".".as_slice().into(),
+        ResolutionKind::Workspace(workspace) => workspace.slice(buf).into(),
+        ResolutionKind::Symlink(symlink) => match symlink.slice(buf) {
             path if crate::dependency::is_link_path(path) => path.into(),
             name => join(manager.global_link_dir_path, name),
         },
@@ -1990,12 +1983,10 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
                 }
                 let entry_id = store_entry::Id::from(entry_idx as u32);
                 name.clear();
-                write!(
-                    name,
+                name.push_fmt(format_args!(
                     "{}",
                     store_entry::fmt_store_path(entry_id, &store, after)
-                )
-                .expect("Vec<u8> write is infallible");
+                ));
                 // Skip entries that are symlinks into the global store. In the global store, a
                 // package with different dependencies gets a different entry.
                 let Some(dir) = open_real_subdir(&store_dir, &name)
@@ -2068,11 +2059,11 @@ fn open_tree_folder(
 
 fn workspace_node_modules(lockfile: &Lockfile, pkg_id: PackageID) -> Option<Box<[u8]>> {
     let res = lockfile.packages.items_resolution().get(pkg_id as usize)?;
-    if res.tag != ResolutionTag::Workspace {
+    let ResolutionKind::Workspace(workspace) = res.kind() else {
         return None;
-    }
+    };
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let path = bun_paths::without_trailing_sep(res.workspace().slice(buf));
+    let path = bun_paths::without_trailing_sep(workspace.slice(buf));
     if path.is_empty() || lockfile.is_member_outside(pkg_id) {
         return None;
     }
@@ -2238,7 +2229,7 @@ fn read_entries_and_leftovers(dir: &Dir, leftovers: bool) -> Vec<(Box<[u8]>, Ent
         if name.first() == Some(&b'.') && !(leftovers && is_leftover(name)) {
             continue;
         }
-        let kind = entry_kind(dir, name, entry.kind);
+        let kind = entry_kind(dir, name, entry.kind());
         if kind == EntryKind::Directory || kind == EntryKind::SymLink {
             out.push((name.into(), kind));
         }
@@ -2325,7 +2316,7 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
         reachable::packages(lockfile, resolutions, options)
     } else {
         let roots = importer_roots(manager, &|_| true);
-        reachable::packages_from(lockfile, resolutions, &roots, false, options)
+        reachable::packages_from(lockfile, resolutions, &roots, Skip::WorkspaceEdges, options)
     };
     if let Some(sel) = selection {
         let unselected = importer_roots(manager, &|id| !sel.selected.is_set(id));
@@ -2337,8 +2328,13 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
                 optional_peer: true,
                 ..options
             };
-            let protected =
-                reachable::packages_from(lockfile, resolutions, &unselected, false, full);
+            let protected = reachable::packages_from(
+                lockfile,
+                resolutions,
+                &unselected,
+                Skip::WorkspaceEdges,
+                full,
+            );
             wanted.set_union(&protected);
         }
     }
@@ -2373,12 +2369,10 @@ fn push_store_entry_names(
             continue;
         }
         name.clear();
-        write!(
-            name,
+        name.push_fmt(format_args!(
             "{}",
             store_entry::fmt_store_path(store_entry::Id::from(entry_idx as u32), store, lockfile)
-        )
-        .expect("Vec<u8> write is infallible");
+        ));
         names.push(name.as_slice().into());
     }
 }
@@ -2831,7 +2825,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     let mut iter = sys::iterate_dir(bin.fd());
     while let Ok(Some(entry)) = iter.next() {
         let name = entry.name.slice_u8();
-        if entry_kind(bin, name, entry.kind) != EntryKind::SymLink || !is_dangling(bin, name) {
+        if entry_kind(bin, name, entry.kind()) != EntryKind::SymLink || !is_dangling(bin, name) {
             continue;
         }
         if let Some((bin_path, global_node_modules)) = global {
@@ -2908,7 +2902,7 @@ pub(crate) fn remove_entries_missing_from(src: &Dir, dest: &Dir) {
         let mut entries = Vec::new();
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
-            entries.push((entry.name.slice_u8().into(), entry.kind));
+            entries.push((entry.name.slice_u8().into(), entry.kind()));
         }
         Some(entries)
     }
@@ -3099,7 +3093,13 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
         // An entry's folder name depends on its peers, which depend on the options of the install
         // that created it, so this run's name for the entry may not exist on disk.
         if !is_dangling(&store_dir, &package) {
-            let _ = Installer::link_hidden_name(store, lockfile, entry_id, name, false);
+            let _ = Installer::link_hidden_name(
+                store,
+                lockfile,
+                entry_id,
+                name,
+                Strategy::ExpectExisting,
+            );
         }
     }
 }

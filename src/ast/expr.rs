@@ -333,7 +333,7 @@ impl Expr {
         None
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
             Data::EString(str) => Some(str.string(bump).expect("OOM")),
@@ -2043,8 +2043,7 @@ impl Data {
                     next: el.next,
                     end: el.end,
                     rope_len: el.rope_len,
-                    is_utf16: el.is_utf16,
-                    toml_datetime: el.toml_datetime,
+                    content: el.content,
                 });
                 Ok(Data::EString(StoreRef::from_bump(item)))
             }
@@ -2591,11 +2590,6 @@ impl Data {
     }
 
     // toJS alias deleted — see `bun_js_parser_jsc::expr_jsc::DataJsc` extension trait.
-
-    #[inline]
-    pub fn is_string_value(&self) -> bool {
-        matches!(self, Data::EString(_))
-    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────

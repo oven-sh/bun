@@ -176,7 +176,7 @@ fn default_options_convert() {
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
             assert!(!options.load.omits_builtin_modules);
-            assert!(!options.load.runs_tests);
+            assert!(!options.load.runs_tests());
             assert_eq!(options.paths.module_prefix, b"/$bunfs/root/");
             assert_eq!(options.paths.root_directory, b"/project");
             options.debug_assert_valid();
@@ -227,10 +227,7 @@ fn unsupported_values_report_argument() {
         ),
         (set_framework, "a development server"),
         (|o| o.hot_module_reloading = true, "a development server"),
-        (
-            |o| o.dev_server = core::ptr::NonNull::<()>::dangling().as_ptr(),
-            "a development server",
-        ),
+        (|o| o.has_dev_server = true, "a development server"),
         (|o| o.ignore_module_resolution_errors = true, "this command"),
         (|o| o.disable_transpilation = true, "this command"),
         (|o| o.repl_mode = true, "this command"),
@@ -742,7 +739,7 @@ fn builtin_modules_follow_option() {
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
     assert!(load.omits_builtin_modules);
-    assert!(!load.runs_tests);
+    assert!(!load.runs_tests());
 }
 
 #[test]
@@ -753,7 +750,7 @@ fn test_runner_follows_option() {
         ..Case::default()
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
-    assert!(load.runs_tests);
+    assert!(load.runs_tests());
     assert!(!load.omits_builtin_modules);
 }
 

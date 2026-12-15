@@ -144,20 +144,6 @@ impl Task {
         }
     }
 
-    pub(crate) fn request_git_clone(&self) -> &GitCloneRequest {
-        match &self.job {
-            Job::GitClone { request } => request,
-            _ => unreachable!("not a clone task"),
-        }
-    }
-
-    pub(crate) fn request_git_commit(&self) -> &GitCommitRequest {
-        match &self.job {
-            Job::GitCommit { request, .. } => request,
-            _ => unreachable!("not a commit task"),
-        }
-    }
-
     pub(crate) fn request_git_checkout(&self) -> &GitCheckoutRequest {
         match &self.job {
             Job::GitCheckout { request, .. } => request,
@@ -215,7 +201,7 @@ impl Task {
 
                     let crate::network_task::Callback::PackageManifest {
                         loaded_manifest,
-                        is_extended_manifest,
+                        format,
                         registry,
                         ..
                     } = &mut network.callback
@@ -231,7 +217,7 @@ impl Task {
                         name.slice(),
                         loaded_manifest.take(),
                         *temp_dir,
-                        *is_extended_manifest,
+                        *format,
                     ) {
                         Ok(v) => v,
                         Err(err) => {

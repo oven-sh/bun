@@ -21,6 +21,7 @@ use crate::socket::ssl_config::ParsedTls;
 use crate::socket::uws_jsc::create_bun_socket_error_to_js;
 use bun_boringssl_sys as boringssl;
 use bun_core::EncodedSlice;
+use bun_core::bytes_at;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::JsClass as _;
 use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
@@ -108,9 +109,15 @@ impl SecureContext {
     }
 
     fn config_from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<SSLConfig> {
-        let given = ParsedTls::given(global, &TLSOptions::from_js(global, options)?, false)?;
+        let given = ParsedTls::given(
+            global,
+            &TLSOptions::from_js(global, options)?,
+            TlsRole::Client,
+        )?;
         // Only a server reads `rejectUnauthorized` back from a context (`server_ctx_rejects_unauthorized`).
-        Ok(global.bun_vm().tls_config(given.unwrap_or_default(), true))
+        Ok(global
+            .bun_vm()
+            .tls_config(given.unwrap_or_default(), TlsRole::Server))
     }
 
     /// `SecureContext.parsePkcs12(pfx, passphrase)` - parses a PKCS#12 blob
@@ -251,7 +258,7 @@ impl SecureContext {
 
         let ctx_opts = config.as_usockets();
         let d = ctx_opts.digest();
-        let key = u64::from_le_bytes(d[0..8].try_into().expect("infallible: size matches"));
+        let key = u64::from_le_bytes(bytes_at(&d, 0));
 
         let cached = cpp::Bun__SecureContextCache__get(global, key);
         if !cached.is_empty() {
@@ -386,6 +393,7 @@ impl SecureContext {
         head.copy_from_slice(name);
         self.session_name.set(padded);
         self.apply_session_id_context();
+        c::us_ssl_ctx_set_has_session_name(&self.ctx, (padded != [0; SESSION_NAME_MAX]).into());
         Ok(())
     }
 
@@ -478,6 +486,7 @@ const TICKET_KEYS_LEN: usize = 48;
 /// `SSL_MAX_SID_CTX_LENGTH`, Node's limit.
 const SESSION_NAME_MAX: usize = 32;
 
+use bun_uws::TlsRole;
 use bun_uws_sys::socket_context::c;
 
 mod cpp {

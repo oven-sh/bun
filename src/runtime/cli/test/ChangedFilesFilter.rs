@@ -159,7 +159,7 @@ pub(crate) fn filter<'a>(
     let bundle = match BundleV2::scan_module_graph_from_cli(
         &mut scan_transpiler,
         arena,
-        Some(core::ptr::NonNull::from(&event_loop)),
+        &event_loop,
         &entry_points,
     ) {
         Ok(b) => b,
@@ -218,7 +218,7 @@ pub(crate) fn filter<'a>(
             // One file under two `with { type }` loaders is two modules. An entry point is enqueued first.
             continue;
         }
-        *first.value_ptr = u32::try_from(idx).unwrap();
+        *first.value_ptr = index.get();
         // Copy out of the bundler's arena so the caller can use these paths
         // after the BundleV2 heap is gone.
         graph_files.push(Box::<[u8]>::from(path_text));

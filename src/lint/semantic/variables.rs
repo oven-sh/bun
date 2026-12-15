@@ -3,7 +3,7 @@
 //! The declarations come straight from the HIR's lists. This module works out which [`ScopeTree`] scope each one
 //! belongs to, and which declarations share one variable.
 
-use super::scopes::{self, Block, NONE, ScopeTree};
+use super::scopes::{self, NONE, Origin, ScopeManager, ScopeTree};
 use super::{DeclarationKind, ScopeKind};
 use crate::ast::File;
 use crate::tokens::skip_trivia;
@@ -108,13 +108,20 @@ struct NameSlot {
     start: u32,
 }
 
+/// How a name finds its slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Indexing {
+    /// An open-addressing hash table, at most half full, with a power-of-two number of slots.
+    ByHash,
+    /// A name's atom number is its slot index, and the last slot, which stays free, covers all higher numbers. That
+    /// works because a file that's linted on its own numbers its names from 0.
+    ByAtom,
+}
+
 /// The names of a file's variables.
 struct NameTable {
     slots: Vec<NameSlot>,
-    /// If true, a name's atom number is its slot index, and the last slot, which stays free, covers all higher numbers.
-    /// That works because a file that's linted on its own numbers its names from 0. Otherwise it's an open-addressing
-    /// hash table, at most half full, with a power-of-two number of slots.
-    is_indexed_by_atom: bool,
+    indexing: Indexing,
 }
 
 impl NameTable {
@@ -126,22 +133,26 @@ impl NameTable {
             count: 0,
             start: NONE,
         };
-        let is_indexed_by_atom = (highest as usize) < 8 * names + 1024;
+        let indexing = if (highest as usize) < 8 * names + 1024 {
+            Indexing::ByAtom
+        } else {
+            Indexing::ByHash
+        };
         NameTable {
-            slots: match is_indexed_by_atom {
-                true => vec![free; highest as usize + 2],
-                false => vec![free; (names * 2 + 2).next_power_of_two()],
+            slots: match indexing {
+                Indexing::ByAtom => vec![free; highest as usize + 2],
+                Indexing::ByHash => vec![free; (names * 2 + 2).next_power_of_two()],
             },
-            is_indexed_by_atom,
+            indexing,
         }
     }
 
     /// Returns the index of `name`'s slot, or of the free slot where it would go.
     #[inline(always)]
     fn slot_index(&self, name: Atom) -> usize {
-        match self.is_indexed_by_atom {
-            true => (name.0 as usize).min(self.slots.len() - 1),
-            false => self.slot_index_by_hash(name),
+        match self.indexing {
+            Indexing::ByAtom => (name.0 as usize).min(self.slots.len() - 1),
+            Indexing::ByHash => self.slot_index_by_hash(name),
         }
     }
 
@@ -420,7 +431,7 @@ fn entries_in_order(
                 .for_each(|spec| add(Decl::ImportSpec(spec)));
         }
     }
-    if !scopes::is_javascript_mode(file) {
+    if ScopeManager::of(file) == ScopeManager::TypescriptEslint {
         for (i, _) in hir.type_params.iter().enumerate() {
             if bound.type_param_scope.get(i).is_some_and(|it| it.is_some()) {
                 add(Decl::TypeParam(hir::TypeParamId(i as u32)));
@@ -648,9 +659,9 @@ impl Variables {
         for (scope, data) in tree.scopes.iter().enumerate() {
             starts.push(builder.list.len() as u32);
             // "NOTE Arrow functions never have an arguments objects."
-            let has_arguments = match (data.kind, data.block) {
-                (ScopeKind::Function, Block::File) => true,
-                (ScopeKind::Function, Block::Fn(f)) => hir
+            let has_arguments = match data.origin {
+                Origin::TopLevelFunction => true,
+                Origin::Function(f) => hir
                     .fns
                     .get(f.idx())
                     .is_some_and(|it| it.kind != FnKind::Arrow),
@@ -712,7 +723,7 @@ impl Variables {
             declarations.push(variable.first);
             declarations.extend(group.iter().map(|it| it.1));
             // `Referencer.visitFunction` defines the parameters before the type parameters.
-            if tree.scopes[variable.scope as usize].kind == ScopeKind::Function
+            if tree.scopes[variable.scope as usize].origin.kind() == ScopeKind::Function
                 && variable.flags == VALUE | TYPE
             {
                 crate::utils::sort::sort_by_key(
@@ -842,7 +853,7 @@ impl Variables {
             let body_start = scope.body_start;
             (it.flags & wanted_flags != 0)
                 && !(pos < body_start && (it.first_pos >= body_start || Self::is_implicit(it)))
-                && scope.kind != ScopeKind::With
+                && scope.origin.kind() != ScopeKind::With
         };
         // The innermost scope has the highest number.
         let end = self.range_of_scope(from).end;
@@ -873,7 +884,7 @@ impl Variables {
 fn scope_of_type_parameter(file: &File, tree: &ScopeTree, here: u32, pos: u32) -> u32 {
     let is_nested = |scope: u32| {
         matches!(
-            tree.scopes.get(scope as usize).map(|it| it.kind),
+            tree.scopes.get(scope as usize).map(|it| it.origin.kind()),
             Some(ScopeKind::FunctionType | ScopeKind::MappedType)
         )
     };
@@ -894,7 +905,7 @@ fn scope_of_type_parameter(file: &File, tree: &ScopeTree, here: u32, pos: u32) -
     while is_nested(scope) {
         scope = tree.scopes[scope as usize].parent;
     }
-    match tree.scopes.get(scope as usize).map(|it| it.kind) {
+    match tree.scopes.get(scope as usize).map(|it| it.origin.kind()) {
         Some(ScopeKind::ConditionalType) => scope,
         _ => here,
     }

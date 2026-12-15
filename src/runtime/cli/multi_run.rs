@@ -85,17 +85,16 @@ impl Shared {
 struct ScriptOutput<'a> {
     shared: &'a Shared,
     config: &'a ScriptConfig,
-    is_stderr: bool,
+    destination: Destination,
     line_buffer: Vec<u8>,
 }
 
 impl ScriptOutput<'_> {
     /// Child stdout -> parent stdout, child stderr -> parent stderr
     fn writer(&self) -> &'static OutputWriter {
-        if self.is_stderr {
-            Output::error_writer()
-        } else {
-            Output::writer()
+        match self.destination {
+            Destination::Stderr => Output::error_writer(),
+            Destination::Stdout => Output::writer(),
         }
     }
 
@@ -133,13 +132,13 @@ pub(crate) struct PipeReader<'a> {
 }
 
 impl<'a> PipeReader<'a> {
-    fn new(shared: &'a Shared, config: &'a ScriptConfig, is_stderr: bool) -> Self {
+    fn new(shared: &'a Shared, config: &'a ScriptConfig, destination: Destination) -> Self {
         Self {
             reader: BufferedReader::init(),
             output: ScriptOutput {
                 shared,
                 config,
-                is_stderr,
+                destination,
                 line_buffer: Vec::new(),
             },
         }
@@ -274,7 +273,7 @@ bun_spawn::link_impl_ProcessExit! {
     }
 }
 
-use bun_core::output::ansi;
+use bun_core::output::{Destination, ansi};
 const COLORS: [&[u8]; 6] = [
     ansi::CYAN.as_bytes(),
     ansi::YELLOW.as_bytes(),
@@ -705,7 +704,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     }
 
     // Set up the transpiler/environment
-    let _ = bun_resolver::fs::FileSystem::init(None)?;
+    bun_resolver::fs::FileSystem::init(None)?;
     let mut this_transpiler_slot = None;
     let (this_transpiler, _) = RunCommand::configure_env_for_run(
         ctx,
@@ -718,12 +717,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     )?;
     let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    // SAFETY: transpiler.env is a process-lifetime *mut Loader set in init.
-    let env_ptr: *mut DotEnvLoader = this_transpiler.env;
-    let event_loop = bun_event_loop::MiniEventLoop::init_global(
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; no other borrow of it is live yet.
-        Some(unsafe { &mut *env_ptr }),
-    );
+    let event_loop = bun_event_loop::MiniEventLoop::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
     // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
@@ -734,9 +728,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         EventLoopHandle::init_mini(event_loop),
     ));
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; the &mut borrow passed to
-        // init_global above has been released, so this read does not alias a live &mut.
-        let path_env = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
+        let path_env = this_transpiler.env().get(b"PATH").unwrap_or(b"");
         Some(RunCommand::find_shell(path_env, cwd).ok_or(crate::Error::MissingShell)?)
     } else {
         None
@@ -943,8 +935,8 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         handles.push(ProcessHandle {
             shared: &shared,
             config,
-            stdout_reader: PipeReader::new(&shared, config, false),
-            stderr_reader: PipeReader::new(&shared, config, true),
+            stdout_reader: PipeReader::new(&shared, config, Destination::Stdout),
+            stderr_reader: PipeReader::new(&shared, config, Destination::Stderr),
             process: None,
             finished: false,
             options: SpawnOptions {
@@ -954,7 +946,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                 cwd: config.cwd.clone(),
                 stream: true,
                 #[cfg(windows)]
-                inherits_all_handles: true,
+                inherited_handles: bun_sys::windows::process::InheritedHandles::All,
                 ..Default::default()
             },
         });
@@ -967,7 +959,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         aborted: false,
         no_exit_on_error: ctx.no_exit_on_error,
         sequential: ctx.sequential,
-        env: env_ptr,
+        env: this_transpiler.env,
     };
 
     state.start(0);

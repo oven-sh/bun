@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, canBuildNodeAddons, isBroken, isMusl, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // pprof (google/pprof-nodejs) ships no prebuilds: its nan addon is compiled
 // from source with node-gyp, the same way test/v8 builds its module. Unlike
@@ -62,7 +63,7 @@ describe.skipIf(!canBuildNodeAddons() || isWindows).todoIf(isBroken && isMusl)("
     {
       await using install = Bun.spawn({
         cmd: [bunExe(), "install", "--ignore-scripts"],
-        env: bunEnv,
+        env: { ...bunEnv, ...npmAtOneMoment() },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",

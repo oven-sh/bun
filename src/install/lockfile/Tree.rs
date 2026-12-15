@@ -6,6 +6,7 @@ use core::mem::MaybeUninit;
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMap, DynamicBitSet, MultiArrayList, index_sort};
 use bun_core::ZStr;
+use bun_core::bytes_at;
 use bun_core::fmt::PathSep;
 use bun_core::{Output, UnwrapOrOom as _};
 use bun_paths::{MAX_PATH_BYTES, Path, to_portable_in_place};
@@ -66,7 +67,7 @@ const EXTERNAL_SIZE: usize = core::mem::size_of::<Id>()
 pub(crate) type External = [u8; EXTERNAL_SIZE];
 pub type List = Vec<Tree>;
 
-pub(crate) const ROOT_DEP_ID: DependencyID = invalid_package_id - 1;
+pub(crate) const ROOT_DEP_ID: DependencyID = invalid_dependency_id - 1;
 pub(crate) const INVALID_ID: Id = Id::MAX;
 
 impl Tree {
@@ -101,15 +102,31 @@ impl Tree {
         hoisted_dependencies: &[DependencyID],
         deps: &[Dependency],
     ) -> bool {
+        self.unlinked_member_folder(trees, hoisted_dependencies, deps)
+            .is_some()
+    }
+
+    fn unlinked_member_folder<'d>(
+        &self,
+        trees: &[Tree],
+        hoisted_dependencies: &[DependencyID],
+        deps: &'d [Dependency],
+    ) -> Option<&'d bun_semver::String> {
         if self.parent == INVALID_ID {
-            return false;
+            return None;
         }
-        (deps.get(self.dependency_id as usize)).is_some_and(|dep| {
-            dep.behavior.is_workspace()
-                && dep.version.tag() == crate::dependency::VersionTag::Workspace
-        }) && !(trees[self.parent as usize].dependencies)
-            .get(hoisted_dependencies)
-            .contains(&self.dependency_id)
+        let dep = deps.get(self.dependency_id as usize)?;
+        match &dep.version.value {
+            crate::dependency::Value::Workspace(folder)
+                if dep.behavior.is_workspace()
+                    && !(trees[self.parent as usize].dependencies)
+                        .get(hoisted_dependencies)
+                        .contains(&self.dependency_id) =>
+            {
+                Some(folder)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn to_external(self) -> External {
@@ -129,14 +146,12 @@ impl Tree {
 
     pub(crate) fn to_tree(out: External) -> Tree {
         Tree {
-            id: u32::from_ne_bytes(out[0..4].try_into().expect("infallible: size matches")),
-            dependency_id: u32::from_ne_bytes(
-                out[4..8].try_into().expect("infallible: size matches"),
-            ),
-            parent: u32::from_ne_bytes(out[8..12].try_into().expect("infallible: size matches")),
+            id: u32::from_ne_bytes(bytes_at(&out, 0)),
+            dependency_id: u32::from_ne_bytes(bytes_at(&out, 4)),
+            parent: u32::from_ne_bytes(bytes_at(&out, 8)),
             dependencies: DependencyIDSlice::new(
-                u32::from_ne_bytes(out[12..16].try_into().expect("infallible: size matches")),
-                u32::from_ne_bytes(out[16..20].try_into().expect("infallible: size matches")),
+                u32::from_ne_bytes(bytes_at(&out, 12)),
+                u32::from_ne_bytes(bytes_at(&out, 16)),
             ),
         }
     }
@@ -257,25 +272,14 @@ impl<'a, const PATH_STYLE: IteratorPathStyle> Iterator<'a, PATH_STYLE> {
         self.tree_id = 0;
     }
 
-    // `Option<&mut DynamicBitSet>` is accepted unconditionally; callers with PkgPath must pass None.
-    pub fn next(
-        &mut self,
-        completed_trees: Option<&mut DynamicBitSet>,
-    ) -> Option<IteratorNext<'_>> {
+    pub fn next(&mut self) -> Option<IteratorNext<'_>> {
         let trees = self.trees;
 
         if (self.tree_id as usize) >= trees.len() {
             return None;
         }
 
-        let mut completed_trees = completed_trees;
-
         while trees[self.tree_id as usize].dependencies.len == 0 {
-            if PATH_STYLE == IteratorPathStyle::NodeModules {
-                if let Some(ct) = completed_trees.as_deref_mut() {
-                    ct.set(self.tree_id as usize);
-                }
-            }
             self.tree_id += 1;
             if (self.tree_id as usize) >= trees.len() {
                 return None;
@@ -352,14 +356,12 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
             let mut is_workspace_path = false;
             // The tree of an unlinked workspace package is a child of the root tree, so this is the
             // first component. The path starts at the package's own folder, or `./` in bun.lock.
-            if trees[id as usize].is_unlinked_member(trees, hoisted_dependencies, dependencies) {
+            if let Some(folder) =
+                trees[id as usize].unlinked_member_folder(trees, hoisted_dependencies, dependencies)
+            {
                 if PATH_STYLE == IteratorPathStyle::PkgPath {
                     path.set(b"./");
                 } else {
-                    let member = &dependencies[trees[id as usize].dependency_id as usize];
-                    let crate::dependency::Value::Workspace(folder) = &member.version.value else {
-                        unreachable!("checked by `is_unlinked_member`");
-                    };
                     name = folder.slice(buf);
                     // A workspace can be outside the project, e.g. `../shared`.
                     is_workspace_path = true;
@@ -413,11 +415,21 @@ pub enum BuilderMethod {
 pub(crate) enum Layout {
     /// Every package is placed where bun.lock has it.
     Locked,
-    /// See `Builder::older_layout`.
+    /// As Bun 1.4.3 and earlier did: skipped dependencies are not placed at all, so other packages
+    /// hoist higher. See `prune::remove_copies_of_the_older_layout`.
     Older,
 }
 
-/// What `Lockfile::hoist` returns, besides the trees it stores in the lockfile.
+/// What tells the dependencies that an install skips.
+#[derive(Clone, Copy)]
+pub(crate) struct InstallFilter<'a> {
+    pub(crate) manager: &'a PackageManager,
+    pub(crate) workspace_filters: &'a [WorkspaceFilter],
+    pub(crate) install_root_dependencies: bool,
+    pub(crate) packages_to_install: Option<&'a [PackageID]>,
+}
+
+/// The results of `Lockfile::hoist` other than the trees.
 pub(crate) struct Hoisted {
     /// See `Builder::late_bound_peer`.
     pub(crate) late_bound_peer: bool,
@@ -464,7 +476,7 @@ fn places_of(
     places
 }
 
-// `manager` and the three fields from `workspace_filters` on: only for `METHOD == .Filter`.
+// `filter`: only for `METHOD == .Filter`.
 pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) list: MultiArrayList<BuilderEntry>,
     pub(crate) resolutions: &'a mut [PackageID],
@@ -472,12 +484,8 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) resolution_lists: &'a [DependencyIDSlice],
     pub(crate) queue: TreeFiller,
     pub(crate) log: &'a bun_ast::Log,
-    /// Stored as `ParentRef` (raw
-    /// non-null backref) so the construction site (`Lockfile::hoist`) can
-    /// split-borrow `resolutions` mutably without borrowck rejecting the
-    /// overlap; reads go through [`Builder::lockfile()`] which never touches
-    /// `buffers.resolutions`.
-    pub lockfile: bun_ptr::ParentRef<Lockfile>,
+    /// `buffers.resolutions` is empty or stale, also through `filter.manager`: read `resolutions`.
+    pub(crate) lockfile: &'a Lockfile,
     // Unresolved peers that might resolve later. if they do we will want to assign
     // builder.resolutions[peer.dep_id] to the resolved pkg_id. A dependency ID set is used because there
     // can be multiple instances of the same package in the tree, so the same unresolved dependency ID
@@ -495,11 +503,8 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     /// Peers that `bind_peer` resolved by version, each with the different package that its
     /// dependent finds from the first tree it is placed in. See `bind_served_peers`.
     pub(crate) served: Vec<(DependencyID, PackageID)>,
-    pub(crate) manager: Option<&'a PackageManager>,
+    pub(crate) filter: Option<InstallFilter<'a>>,
     pub(crate) sort_buf: Vec<DependencyID>,
-    pub(crate) workspace_filters: &'a [WorkspaceFilter],
-    pub(crate) install_root_dependencies: bool,
-    pub(crate) packages_to_install: Option<&'a [PackageID]>,
     /// Workspace package ids that are hoisting barriers (self-contained node_modules).
     pub(crate) self_contained: Vec<PackageID>,
     pub(crate) peer_probes: PeerProbes,
@@ -521,10 +526,8 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     /// `Filter` only: the rows this install keeps, each mapped to the dependency id that `clean`
     /// writes in its place for the installer to read. `None` keeps every row as it is.
     pub(crate) kept: Option<RowMap>,
-    /// Builds the `Filter` tree as Bun 1.4.3 and earlier did: skipped dependencies are not placed
-    /// at all, so other packages hoist higher. See `prune::remove_copies_of_the_older_layout`.
-    pub(crate) older_layout: bool,
-    /// The `place_key` of every row, with the package placed there. Left empty when `older_layout`
+    pub(crate) layout: Layout,
+    /// The `place_key` of every row, with the package placed there. Left empty when `Layout::Older`
     /// would place every row that this install keeps exactly where it is now.
     pub(crate) places: Vec<(u64, PackageID)>,
     pub(crate) linked: reachable::Linked,
@@ -800,12 +803,6 @@ pub(crate) fn bind_served_peers(
 }
 
 impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
-    /// MUST NOT be used to read `buffers.resolutions`: `self.resolutions` is a live `&mut` to it.
-    #[inline]
-    fn lockfile(&self) -> &Lockfile {
-        self.lockfile.get()
-    }
-
     fn bind_pending_peers(&mut self, name_hash: PackageNameHash, pkg_id: PackageID) {
         if let Some((_, peers)) = self.pending_peers.fetch_swap_remove(&name_hash) {
             for &dep_id in peers.keys() {
@@ -815,14 +812,14 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
     }
 
     fn buf(&self) -> &[u8] {
-        self.lockfile().buffers.string_bytes.as_slice()
+        self.lockfile.buffers.string_bytes.as_slice()
     }
 
     /// The package that loading `bun.lock` first resolves a peer to, going by its version range.
     /// `None` means the dependency keeps the package it resolves to now.
     #[inline]
     fn peer_by_version(&self, dep_id: DependencyID) -> Option<PackageID> {
-        let lockfile = self.lockfile();
+        let lockfile = self.lockfile;
         bun_lock::resolve_peer_dep_version_based(
             &self.dependencies[dep_id as usize],
             &lockfile.catalogs,
@@ -855,7 +852,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
         dependency_id: DependencyID,
         period: usize,
     ) -> ! {
-        let lockfile = self.lockfile();
+        let lockfile = self.lockfile;
         let buf = self.buf();
         let pkg_names = lockfile.packages.items_name();
         let pkg_resolutions = lockfile.packages.items_resolution();
@@ -891,18 +888,15 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
         bun_core::Global::crash();
     }
 
-    /// Returns `None` without a `manager`: there is no install, so no dependency is skipped.
+    /// Returns `None` without a `filter`: there is no install, so no dependency is skipped.
     fn linked_rows(&mut self) -> Option<LinkedRows<'_>> {
         Some(LinkedRows {
-            manager: self.manager?,
-            lockfile: self.lockfile.get(),
+            filter: self.filter?,
+            lockfile: self.lockfile,
             trees: self.list.items_tree(),
             dependencies: self.dependencies,
             resolutions: &*self.resolutions,
             resolution_lists: self.resolution_lists,
-            workspace_filters: self.workspace_filters,
-            install_root_dependencies: self.install_root_dependencies,
-            packages_to_install: self.packages_to_install,
             placed: &self.placed,
             replaced_row: self.replaced_row,
             shipped_rows: &self.shipped_rows,
@@ -913,7 +907,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
 
     /// Computes `kept`, and also `places` if the older layout could differ from this one.
     pub(crate) fn keep_linked_rows(&mut self) {
-        if self.older_layout {
+        if self.layout == Layout::Older {
             return;
         }
         let Some(mut rows) = self.linked_rows() else {
@@ -1001,15 +995,12 @@ impl RowMap {
 
 /// The parts of a `Builder` that `keep_linked_rows` reads once the `Filter` tree is built.
 struct LinkedRows<'b> {
-    manager: &'b PackageManager,
+    filter: InstallFilter<'b>,
     lockfile: &'b Lockfile,
     trees: &'b [Tree],
     dependencies: &'b [Dependency],
     resolutions: &'b [PackageID],
     resolution_lists: &'b [DependencyIDSlice],
-    workspace_filters: &'b [WorkspaceFilter],
-    install_root_dependencies: bool,
-    packages_to_install: Option<&'b [PackageID]>,
     placed: &'b Placed,
     replaced_row: bool,
     shipped_rows: &'b bun_collections::HashMap<(Id, DependencyID), ()>,
@@ -1022,7 +1013,7 @@ impl LinkedRows<'_> {
     /// apply to a copy of `pkg_id` that's bundled in another package's tarball, which skips
     /// nothing.
     fn leaves_out(&mut self, dep_id: DependencyID, pkg_id: PackageID) -> bool {
-        let (manager, lockfile) = (self.manager, self.lockfile);
+        let (manager, lockfile) = (self.filter.manager, self.lockfile);
         let dep = &self.dependencies[dep_id as usize];
         let target = self.resolutions[dep_id as usize];
         if target == invalid_package_id {
@@ -1033,13 +1024,13 @@ impl LinkedRows<'_> {
             return false;
         }
         // As in `build_store`, `packages_to_install` replaces the filters for the root's own rows.
-        let filtered = match self.packages_to_install.filter(|_| pkg_id == 0) {
+        let filtered = match self.filter.packages_to_install.filter(|_| pkg_id == 0) {
             Some(packages_to_install) => !packages_to_install.contains(&target),
             None => is_filtered_dependency_or_workspace(
                 dep_id,
                 pkg_id,
-                self.workspace_filters,
-                self.install_root_dependencies,
+                self.filter.workspace_filters,
+                self.filter.install_root_dependencies,
                 manager,
                 lockfile,
                 self.resolutions,
@@ -1164,7 +1155,7 @@ impl LinkedRows<'_> {
         (Some(kept), can_differ)
     }
 
-    /// Returns true if `older_layout` could place a kept row somewhere else. That layout only
+    /// Returns true if `Layout::Older` could place a kept row somewhere else. That layout only
     /// hoists the dependencies that this install keeps, so it only differs if a skipped one moved a
     /// kept row.
     fn older_layout_can_differ(&self, kept: &RowMap, mut idle: Vec<bool>, walked: &[bool]) -> bool {
@@ -1271,9 +1262,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
 // is_filtered_dependency_or_workspace
 // ──────────────────────────────────────────────────────────────────────────
 
-// `Builder` holds a live `&mut [PackageID]` over the resolutions buffer (see
-// `Builder.lockfile` safety contract), so callers must thread `resolutions`
-// explicitly to avoid an aliasing read through the shared `&Lockfile`.
+// `resolutions` is a parameter, because `Lockfile::hoist` writes to a buffer outside the lockfile.
 pub(crate) fn is_filtered_dependency_or_workspace(
     dep_id: DependencyID,
     parent_pkg_id: PackageID,
@@ -1395,7 +1384,7 @@ impl Tree {
             && !builder.dependencies[dependency_id as usize]
                 .behavior
                 .is_workspace()
-            && builder.lockfile().packages.items_resolution()[parent_pkg_id as usize].tag
+            && builder.lockfile.packages.items_resolution()[parent_pkg_id as usize].tag
                 == crate::resolution::Tag::Workspace
         {
             let mut tree_id = self.id;
@@ -1441,8 +1430,7 @@ impl Tree {
         builder.walked.set(parent_pkg_id as usize);
 
         // Copied out, so that neither keeps `builder` borrowed.
-        let lockfile_ref = builder.lockfile;
-        let lockfile: &Lockfile = lockfile_ref.get();
+        let lockfile: &Lockfile = builder.lockfile;
         let pkgs = &lockfile.packages;
         let pkg_resolutions = pkgs.items_resolution();
         let dependencies: &[Dependency] = builder.dependencies;
@@ -1479,7 +1467,7 @@ impl Tree {
             {
                 continue;
             }
-            if builder.older_layout
+            if builder.layout == Layout::Older
                 && !shipped
                 && (builder.linked_rows())
                     .is_some_and(|mut rows| rows.leaves_out(dep_id, parent_pkg_id))
@@ -1761,7 +1749,7 @@ impl Tree {
         if !AS_DEFINED
             && !builder.peer_probes.0.is_empty()
             && builder.peer_probes.is_hidden_by(
-                builder.lockfile.get(),
+                builder.lockfile,
                 deps,
                 &*builder.resolutions,
                 &builder.placed,
@@ -1832,16 +1820,14 @@ impl Tree {
             }
 
             let is_in_peer_range = || {
-                let range = (builder.lockfile().catalogs).resolve_range(builder.buf(), dependency);
+                let range = (builder.lockfile.catalogs).resolve_range(builder.buf(), dependency);
                 let resolution: &Resolution =
-                    &builder.lockfile().packages.items_resolution()[res_id as usize];
+                    &builder.lockfile.packages.items_resolution()[res_id as usize];
                 range.try_npm().is_some_and(|range| {
-                    resolution.tag == crate::resolution::Tag::Npm
-                        && (range.version).satisfies(
-                            resolution.npm().version,
-                            builder.buf(),
-                            builder.buf(),
-                        )
+                    let crate::resolution::Kind::Npm(npm) = resolution.kind() else {
+                        return false;
+                    };
+                    (range.version).satisfies(npm.version, builder.buf(), builder.buf())
                 })
             };
             // Every platform installs such a dependency, unless an option like `--omit` skips it.
@@ -1901,9 +1887,9 @@ impl Tree {
             if dependency.behavior.is_peer() {
                 // An override chose this peer's package, so an alias of a different package can't
                 // stand in for it.
-                let pkg_name_hashes = builder.lockfile().packages.items_name_hash();
+                let pkg_name_hashes = builder.lockfile.packages.items_name_hash();
                 if pkg_name_hashes[res_id as usize] != pkg_name_hashes[package_id as usize]
-                    && builder.lockfile().is_overridden_dependency(input_dep_id)
+                    && builder.lockfile.is_overridden_dependency(input_dep_id)
                 {
                     return HoistDependencyResult::DependencyLoop; // 3
                 }
@@ -1917,7 +1903,7 @@ impl Tree {
                         HoistDependencyResult::Hoisted
                     }
                 };
-                let is_root_dependency = builder.lockfile().is_workspace_root_dependency(dep_id);
+                let is_root_dependency = builder.lockfile.is_workspace_root_dependency(dep_id);
                 let own_dependency_shares_it = || {
                     !dependency.behavior.is_optional_peer()
                         && (input_dep_range.begin()..input_dep_range.end()).any(|own| {
@@ -1955,7 +1941,7 @@ impl Tree {
         if this.parent != INVALID_ID && this.id != hoist_root_id {
             if AS_DEFINED {
                 builder.peer_probes.begin(
-                    builder.lockfile.get(),
+                    builder.lockfile,
                     deps,
                     &*builder.resolutions,
                     input_dep_range,

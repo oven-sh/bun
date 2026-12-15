@@ -197,7 +197,7 @@ fn describe_captured_binding(
             precedes_hoisted_functions: false,
         });
     }
-    let is_entered_once_per_instance = context.has_instances
+    let is_entered_once_per_instance = context.instances.is_some()
         && context.is_entered_once_per_instance(context.scope_of(binding))
         && !matches!(binding, BindingRef::Slot(_, ScopeSlot::ModuleInstance));
     CapturedBinding {
@@ -333,7 +333,8 @@ pub(super) fn is_immutable(context: &Context<'_, '_>, binding: BindingRef) -> bo
             | ClassSlot::ComputedKey(_)
             | ClassSlot::PrivateMethod(_)),
         ) => !class::is_filled_by_decorators(context.input.hir, slot),
-        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState) => false,
+        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState)
+        | ScopeSlot::TemplateObject(_) => false,
         _ => true,
     }
 }
@@ -400,7 +401,8 @@ fn create_variable_key(context: &Context<'_, '_>, binding: BindingRef) -> Option
             | ScopeSlot::WithObject
             | ScopeSlot::EvalVariables
             | ScopeSlot::ParameterEvalVariables
-            | ScopeSlot::ModuleInstance,
+            | ScopeSlot::ModuleInstance
+            | ScopeSlot::TemplateObject(_),
         ) => None,
     }
 }

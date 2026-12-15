@@ -14,7 +14,7 @@
 
 use super::compare::natord;
 use bun_core::strings;
-use bun_lint::ast::{File, Import, ImportSpec, Stmt, StmtKind};
+use bun_lint::ast::{File, Import, ImportPhase, ImportSpec, Stmt, StmtKind};
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
 use std::cmp::Ordering;
@@ -270,7 +270,7 @@ impl<'a> Tidy<'a> {
             strings::count_char(gap, b'\n').max(strings::count_char(gap, b'\r')) < 2
         });
         let can_grow = import.namespace().is_none()
-            && import.phase().is_none()
+            && import.phase() == ImportPhase::Evaluation
             && braces.is_some() == import.has_named_imports()
             // Leave `import {} from "a"` alone.
             && (import.default().is_some() || !import.named().is_empty())

@@ -45,7 +45,7 @@ pub(super) fn remove_dependencies_from_package_json(
     let mut any_changes = false;
     for request in updates.iter() {
         for list in DependencyGroup::FOUR {
-            any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop, request.name);
+            any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop(), request.name);
         }
     }
     any_changes
@@ -99,14 +99,10 @@ pub fn update_package_json_and_install_with_manager(
 
     let mut update_requests = UpdateRequestArray::with_capacity(64);
     if subcommand != Subcommand::PatchCommit && subcommand != Subcommand::Patch {
-        // `&'static`, so the sub-slice does not borrow `*manager`.
-        let positionals: &'static [&'static [u8]] = &manager.options.positionals[1..];
         UpdateRequest::parse(
-            // `dependency::parse_with_tag` is the only consumer of `pm`; it inserts
-            // into `pm.known_npm_aliases` for `npm:`-aliased positionals.
-            Some(manager),
+            &mut manager.known_npm_aliases,
             ctx.log,
-            positionals,
+            &manager.options.positionals[1..],
             &mut update_requests,
             subcommand,
         );
@@ -189,10 +185,12 @@ fn update_package_json_and_install_with_manager_with_updates(
         manager.update_target_workspaces = Some(
             selected
                 .iter()
-                .map(|&id| super::UpdateTargetWorkspace {
-                    is_root: resolutions[id as usize].tag == crate::resolution::Tag::Root,
-                    name_hash: name_hashes[id as usize],
-                    name: Box::from(names[id as usize].slice(sbuf)),
+                .map(|&id| {
+                    super::UpdateTargetWorkspace::from(super::Importer::new(
+                        resolutions[id as usize].tag,
+                        name_hashes[id as usize],
+                        names[id as usize].slice(sbuf),
+                    ))
                 })
                 .collect(),
         );
@@ -259,7 +257,7 @@ fn update_package_json_and_install_with_manager_with_updates(
             );
             Global::crash();
         } else if (DependencyGroup::FOUR.iter())
-            .all(|list| current_package_json_root.as_property(list.prop).is_none())
+            .all(|list| current_package_json_root.as_property(list.prop()).is_none())
         {
             bun_core::pretty_errorln!(
                 "package.json doesn't have dependencies, there's nothing to {}!",
@@ -269,7 +267,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         }
     }
 
-    let dependency_list: &'static [u8] = manager.options.update.prop;
+    let dependency_list = manager.options.update;
     let mut any_changes = false;
 
     let mut not_in_workspace_root: Option<&PatchCommitResult> = None;
@@ -366,10 +364,10 @@ fn update_package_json_and_install_with_manager_with_updates(
     {
         let log = manager.log;
         let root = package_json_entry_or_crash(manager, log, root_package_json_path).root;
-        let root_is_targeted = manager
-            .update_target_workspaces
-            .as_deref()
-            .is_none_or(|t| t.iter().any(|w| w.is_root));
+        let root_is_targeted = manager.update_target_workspaces.as_deref().is_none_or(|t| {
+            t.iter()
+                .any(|w| matches!(w, super::UpdateTargetWorkspace::Root))
+        });
 
         if let Some(stuff) = not_in_workspace_root {
             let root_target = WorkspaceTarget::root();
@@ -423,7 +421,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
                 && !manager
                     .options
                     .update
-                    .behavior
+                    .behavior()
                     .is_enabled(manager.options.local_package_features) =>
         {
             let Some(placed) = crate::prune::top_level_names(manager) else {

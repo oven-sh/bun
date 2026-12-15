@@ -1,4 +1,4 @@
-use super::{FileId, Files, Module, ModuleTrees, ModuleWithTrees};
+use super::{FileId, Files, Module, ModuleTrees, ModuleWithTrees, TreeReaders};
 use crate::check::aot::BuiltinTypeSymbols;
 use crate::hir::ListBlock;
 use crate::session::{ArenaBox, Session};
@@ -286,8 +286,8 @@ impl<'s> ModuleCell<'s> {
     }
 
     fn is_read_without_reference(&self) -> bool {
-        self.is_read_by_every_task
-            || !self.is_closed
+        self.tree_readers == TreeReaders::EveryTask
+            || !self.is_closed()
             || self.imports_from_unresolved_reexports
             // Not `facts.has_export_stars`, which stays set after `free_tree`.
             || !self.trees().bound.export_stars.is_empty()

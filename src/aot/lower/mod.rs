@@ -49,7 +49,7 @@ mod yield_star;
 
 use bun_sema::check::Checker;
 use bun_sema::check::aot::{FunctionRef, Queries, QueryStatistics};
-use bun_sema::hir::{FnId, FnKind};
+use bun_sema::hir::{ClassSide, FnId, FnKind};
 use bun_sema::program::{FileId, ReadingTask};
 use bun_sema_driver::PartsOfVisit;
 
@@ -225,10 +225,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.lower_implicit_constructor(function, class.class);
             }
             FunctionKey::InstanceInitializer(class) => {
-                self.lower_initializer(function, class.class, false);
+                self.lower_initializer(function, class.class, ClassSide::Instance);
             }
             FunctionKey::StaticInitializer(class) => {
-                self.lower_initializer(function, class.class, true);
+                self.lower_initializer(function, class.class, ClassSide::Static);
             }
             FunctionKey::AccessorGetter { member, .. } => {
                 self.lower_accessor_function(function, member, MethodKind::Getter);

@@ -207,6 +207,33 @@ for (const kind of ["plain", "aot"] as const) {
   );
 }
 
+test.skipIf(!canTrim || !!unsupported)(
+  "what outlives its feature can be iterated, and the iterator collected",
+  async () => {
+    using dir = tempDir("compile-trim-iterators", {
+      "program.js": `
+        console.log(new Function(process.argv[2])());
+        Bun.gc(true);
+        console.log("collected");
+      `,
+    });
+    const cwd = String(dir);
+    const executable = join(cwd, "program");
+    await Bun.build({
+      entrypoints: [join(cwd, "program.js")],
+      compile: { outfile: executable, trim: true, aot: true },
+    });
+    expect((await spawned([executable, `return new FormData()`], cwd)).stderr).toContain("--trim");
+    expect(await spawned([executable, `return [...FormData.from("a=1")].join()`], cwd)).toEqual({
+      stdout: "a,1\ncollected\n",
+      stderr: "",
+      exitCode: 0,
+      signal: null,
+    });
+  },
+  120_000,
+);
+
 const callsOfRemovedMembers: { remove: Bun.Build.TrimFeature[]; names?: string; calls: string[] }[] = [
   {
     remove: ["ffi", "shell"],

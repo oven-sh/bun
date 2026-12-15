@@ -1,5 +1,5 @@
 use super::code_barrels::ImportRequests;
-use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode};
+use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode, SharedTypeSite};
 use super::*;
 use crate::fold::Decisions;
 use crate::import_sites::{
@@ -131,16 +131,13 @@ pub(super) fn resolve_code_imports<'s, 'r>(
             type_attribute: loader_attribute(hir, site).map(|value| atoms.bytes(value)),
             may_have_unread_type: may_have_unread_type(hir, site),
             embed_attribute: embed_attribute(hir, site).map(|value| atoms.bytes(value)),
-            is_statement: matches!(
-                site.kind,
-                ImportSiteKind::Import(_)
-                    | ImportSiteKind::ExportFrom(_)
-                    | ImportSiteKind::ExportStar(_)
-            ),
-            is_export: matches!(
-                site.kind,
-                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_)
-            ),
+            statement: match site.kind {
+                ImportSiteKind::Import(_) => Some(ModuleStatement::Import),
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_) => {
+                    Some(ModuleStatement::Export)
+                }
+                _ => None,
+            },
             increases_depth: (alternatives.iter())
                 .any(|&specifier| !is_relative(constant_prefix(atoms, specifier))),
             is_name_followed: false,
@@ -254,7 +251,7 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
                 let origin = TargetOrigin {
                     is_linked_by_bundler: false,
                     type_attribute: Some(type_attribute),
-                    is_statement: false,
+                    statement: None,
                     ..IMPLIED_IMPORT
                 };
                 self.implied.push(CodeResolution::File(file));
@@ -584,27 +581,32 @@ fn resolve_at_run_time<'r>(
     specifier: &[u8],
     resolution: CodeResolution<'r>,
 ) -> Option<CodeResolution<'r>> {
-    let is_load = matches!(
-        site.kind,
-        ImportSiteKind::ImportCall(_)
-            | ImportSiteKind::Require(_)
-            | ImportSiteKind::RequireResolve(_)
-            | ImportSiteKind::ImportMetaRequire(_)
-    );
-    let is_declaration = matches!(
-        site.kind,
-        ImportSiteKind::Import(_)
-            | ImportSiteKind::ExportFrom(_)
-            | ImportSiteKind::ExportStar(_)
-            | ImportSiteKind::ImportEquals(_)
-    );
-    if !is_load && !is_declaration {
-        return None;
+    #[derive(PartialEq, Eq)]
+    enum SiteForm {
+        Call,
+        Declaration,
     }
+    let form = match site.kind {
+        ImportSiteKind::ImportCall(_)
+        | ImportSiteKind::Require(_)
+        | ImportSiteKind::RequireResolve(_)
+        | ImportSiteKind::ImportMetaRequire(_) => SiteForm::Call,
+        ImportSiteKind::Import(_)
+        | ImportSiteKind::ExportFrom(_)
+        | ImportSiteKind::ExportStar(_)
+        | ImportSiteKind::ImportEquals(_) => SiteForm::Declaration,
+        ImportSiteKind::JsxRuntime
+        | ImportSiteKind::JsxPackage
+        | ImportSiteKind::ImportMetaResolve(_)
+        | ImportSiteKind::GetBuiltinModule(_)
+        | ImportSiteKind::MockModule(_)
+        | ImportSiteKind::ImportByTestRunner(_)
+        | ImportSiteKind::RequireByTestRunner(_) => return None,
+    };
     let kind = context.host.kind_of_file_missing_at_build()?;
     let is_absent = match resolution {
         CodeResolution::NotFound(CodeFailure::ModuleNotFound) => {
-            is_load && bun_paths::is_absolute(specifier)
+            form == SiteForm::Call && bun_paths::is_absolute(specifier)
         }
         CodeResolution::NotFound(CodeFailure::QueryString) => kind == ExternalKind::UncompiledCode,
         _ => false,
@@ -720,7 +722,7 @@ fn may_have_unread_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
         return false;
     };
     let has_options = match hir[call].kind {
-        ExprKind::ImportCall { args } => args.len() > 1,
+        ExprKind::ImportCall { args, .. } => args.len() > 1,
         _ => true,
     };
     has_options && type_attribute(hir, site).is_none()
@@ -782,7 +784,7 @@ pub fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -
     let ImportSiteKind::ImportCall(call) = site.kind else {
         return false;
     };
-    let ExprKind::ImportCall { args } = hir[call].kind else {
+    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
         return false;
     };
     let Some(options) = hir.ids(args).nth(1) else {
@@ -875,14 +877,19 @@ fn may_import_module_form(hir: &hir::File<'_>, site: ImportSiteKind) -> bool {
 }
 
 #[derive(Copy, Clone)]
+enum ModuleStatement {
+    Import,
+    Export,
+}
+
+#[derive(Copy, Clone)]
 struct TargetOrigin<'a> {
     kind: CodeImportKind,
     is_linked_by_bundler: bool,
     type_attribute: Option<&'a [u8]>,
     may_have_unread_type: bool,
     embed_attribute: Option<&'a [u8]>,
-    is_statement: bool,
-    is_export: bool,
+    statement: Option<ModuleStatement>,
     increases_depth: bool,
     is_name_followed: bool,
     may_import_module_form: bool,
@@ -894,8 +901,7 @@ const IMPLIED_IMPORT: TargetOrigin<'static> = TargetOrigin {
     type_attribute: None,
     may_have_unread_type: false,
     embed_attribute: None,
-    is_statement: true,
-    is_export: false,
+    statement: Some(ModuleStatement::Import),
     increases_depth: false,
     is_name_followed: false,
     may_import_module_form: false,
@@ -914,8 +920,7 @@ fn add_target<'r>(
         type_attribute,
         may_have_unread_type,
         embed_attribute,
-        is_statement,
-        is_export,
+        statement,
         increases_depth,
         is_name_followed,
         may_import_module_form,
@@ -937,11 +942,17 @@ fn add_target<'r>(
     let index = targets.len() as u32;
     let has_type_of_shared_kind =
         may_have_unread_type || type_attribute.is_some_and(|it| it != b"json");
-    let is_code_export =
-        is_export && has_type_of_shared_kind && host.loads_as_code(file.path, loader) && {
+    let is_code = || {
+        host.loads_as_code(file.path, loader) && {
             let untyped = resolver.loader_request(file.path, kind, None, None);
             host.loads_as_code(file.path, host.loader_of(&untyped))
-        };
+        }
+    };
+    let shared_type = has_type_of_shared_kind.then(|| match statement {
+        None => SharedTypeSite::Call,
+        Some(ModuleStatement::Export) if is_code() => SharedTypeSite::CodeExport,
+        Some(ModuleStatement::Import | ModuleStatement::Export) => SharedTypeSite::Statement,
+    });
     targets.push(CodeTarget {
         key,
         host_module: file.host_module,
@@ -949,10 +960,8 @@ fn add_target<'r>(
         increases_depth,
         has_loader_attribute: type_attribute.is_some(),
         is_linked_by_bundler,
-        is_loaded_with_importer: is_statement,
-        has_shared_type: is_statement && has_type_of_shared_kind,
-        has_type_of_shared_kind,
-        is_code_export,
+        is_loaded_with_importer: statement.is_some(),
+        shared_type,
         is_name_followed,
     });
     index

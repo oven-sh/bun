@@ -26,7 +26,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
         // We only support ascii ropes for now
         return Some(s.rope_len);
     }
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         if !s.data.iter().all(|&b| b < 128) {
             return None;
         }
@@ -38,7 +38,7 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
 
 #[inline]
 fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
-    if !s.is_utf16 {
+    if !s.is_utf16() {
         s.data == other
     } else {
         let s16 = s.slice16();
@@ -99,6 +99,66 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 value.loc,
             )),
             ok: true,
+        }
+    }
+
+    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
+        if !self.options.features.is_library
+            || !self.options.bundle
+            || self.options.output_format != js_parser::options::Format::Cjs
+            || self.is_control_flow_dead
+            || self.is_revisit_for_substitution
+            || self.is_source_runtime()
+        {
+            return;
+        }
+        if !self.import_meta_ref.is_valid() {
+            self.import_meta_ref =
+                self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
+        }
+        self.record_usage(self.import_meta_ref);
+        self.import_metas.push((loc, b""));
+    }
+
+    fn note_property_of_import_meta(&mut self, loc: bun_ast::Loc, name: &'a [u8]) {
+        if matches!(name, b"main" | b"hot") {
+            self.forget_import_meta(loc);
+        } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
+            it.1 = name;
+            if is_inlined_in_commonjs(name) {
+                self.ignore_usage(self.import_meta_ref);
+            }
+        }
+    }
+
+    pub(crate) fn forget_import_meta(&mut self, loc: bun_ast::Loc) {
+        if let Some(index) = self.import_metas.iter().rposition(|it| it.0 == loc) {
+            self.import_metas.remove(index);
+            self.ignore_usage(self.import_meta_ref);
+        }
+    }
+
+    pub(crate) fn warn_about_import_metas(&self) {
+        if !js_ast::Kind::Warn.should_print(self.log().level.get()) {
+            return;
+        }
+        for &(loc, name) in &self.import_metas {
+            let (dot, value) = match name {
+                b"" => ("", "an empty object"),
+                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                _ => (".", "undefined"),
+            };
+            let note = b"Use the \"esm\" output format to keep \"import.meta\"";
+            self.log().add_range_warning_fmt_with_notes(
+                Some(self.source),
+                js_ast::Range { loc, len: 0 },
+                Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
+                format_args!(
+                    "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
+                    bstr::BStr::new(name)
+                ),
+            );
         }
     }
 
@@ -306,17 +366,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             //  delete module.exports = {};
                             //  module.exports()
                             if used_as == UsedAs::AssignTarget
-                                && matches!(p.stmt_expr_value, js_ast::ExprData::EBinary(_))
-                                && p.stmt_expr_value
-                                    .e_binary()
-                                    .expect("infallible: variant checked")
-                                    .op
-                                    == js_ast::OpCode::BinAssign
+                                && let js_ast::ExprData::EBinary(stmt_bin) = p.stmt_expr_value
+                                && stmt_bin.op == js_ast::OpCode::BinAssign
                             {
-                                let stmt_bin = p
-                                    .stmt_expr_value
-                                    .e_binary()
-                                    .expect("infallible: variant checked");
                                 let deopt =
                                     // if it's not top-level, don't do this
                                     !p.is_in_module_scope()
@@ -329,23 +381,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     || p.commonjs_named_exports.count() > 0
                                     // anything which is not module.exports = {} is a de-opt.
                                     || !matches!(stmt_bin.right.data, js_ast::ExprData::EObject(_))
-                                    || !matches!(stmt_bin.left.data, js_ast::ExprData::EDot(_))
-                                    || stmt_bin.left.data.e_dot().expect("infallible: variant checked").name != b"exports"
-                                    || !matches!(
-                                        stmt_bin.left.data.e_dot().expect("infallible: variant checked").target.data,
-                                        js_ast::ExprData::EIdentifier(_)
-                                    )
-                                    || !stmt_bin
-                                        .left
-                                        .data
-                                        .e_dot()
-                                        .unwrap()
-                                        .target
-                                        .data
-                                        .e_identifier()
-                                        .unwrap()
-                                        .ref_
-                                        .eql(p.module_ref);
+                                    || !stmt_bin.left.data.e_dot().is_some_and(|dot| {
+                                        dot.name == b"exports"
+                                            && dot.target.data.e_identifier().is_some_and(|id| id.ref_.eql(p.module_ref))
+                                    });
                                 if deopt {
                                     p.deoptimize_common_js_named_exports();
                                     return None;
@@ -360,8 +399,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 for prop in props {
                                     // if it's not a trivial object literal, de-opt
                                     if prop.kind != G::PropertyKind::Normal
-                                        || prop.key.is_none()
-                                        || !matches!(prop.key.expect("infallible: prop has key").data, js_ast::ExprData::EString(_))
+                                        || !prop.key.is_some_and(|key| matches!(key.data, js_ast::ExprData::EString(_)))
                                         || prop.flags.contains(Flags::Property::IsMethod)
                                         || prop.flags.contains(Flags::Property::IsComputed)
                                         || prop.flags.contains(Flags::Property::IsSpread)
@@ -555,6 +593,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
+                    p.note_property_of_import_meta(target.loc, name);
+
                     if name == b"main" {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
@@ -570,34 +610,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             ),
                             loc,
                         });
-                    }
-
-                    if p.options.features.is_library
-                        && p.options.bundle
-                        && p.options.output_format == js_parser::options::Format::Cjs
-                        && !p.is_control_flow_dead
-                        && !p.is_source_runtime()
-                        && js_ast::Kind::Warn.should_print(p.log().level.get())
-                    {
-                        let value = match name {
-                            b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
-                                "its value on this machine"
-                            }
-                            _ => "undefined",
-                        };
-                        let note = b"Use the \"esm\" output format to keep \"import.meta\"";
-                        p.log().add_range_warning_fmt_with_notes(
-                            Some(p.source),
-                            js_ast::Range {
-                                loc: target.loc,
-                                len: 0,
-                            },
-                            Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
-                            format_args!(
-                                "The \"cjs\" output format replaces \"import.meta.{}\" with {value}",
-                                bstr::BStr::new(name)
-                            ),
-                        );
                     }
 
                     // Inline import.meta properties for Bake
@@ -937,4 +949,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             b"Unexpected \",\" after rest pattern",
         );
     }
+}
+
+fn is_inlined_in_commonjs(property_of_import_meta: &[u8]) -> bool {
+    matches!(
+        property_of_import_meta,
+        b"dir" | b"dirname" | b"file" | b"path" | b"url"
+    )
 }

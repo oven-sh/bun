@@ -1,6 +1,8 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
-use super::{Build, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options};
+use super::{
+    Build, CodeLoadedAtRunTime, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options,
+};
 use crate::builtins::table::{self, BuiltinId};
 use crate::builtins::{BuiltinNames, ResolvedBuiltins, RuntimeModule};
 use crate::diagnostic_codes::Code;
@@ -12,7 +14,7 @@ use crate::load::contents::entry_points::{NameLeftOut, NameOfLoad};
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::contents::{
     ContentsInput, EntryPointFinder, FinderInput, FoundEntryPoint, ProgramContents,
-    collect_program_contents, find_named_workers,
+    WorkerConstructorUse, collect_program_contents, find_named_workers,
 };
 use crate::load::fold_inputs::{
     ProgramFacts, create_application_fold_inputs, create_runtime_fold_inputs,
@@ -520,13 +522,12 @@ fn find_missing_node_workers(files: &Files<'_>, contents: &ProgramContents) -> V
 }
 
 fn code_of_workers(contents: &ProgramContents) -> CodeOfWorkers {
-    match (
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on || contents.starts_worker_out_of_sight,
-    ) {
-        (false, _) => CodeOfWorkers::NoneNamed,
-        (true, true) => CodeOfWorkers::Unseen,
-        (true, false) => CodeOfWorkers::Compiled,
+    match contents.worker_constructor {
+        WorkerConstructorUse::None => CodeOfWorkers::NoneNamed,
+        WorkerConstructorUse::Named if !contents.starts_worker_out_of_sight => {
+            CodeOfWorkers::Compiled
+        }
+        WorkerConstructorUse::Named | WorkerConstructorUse::HandedOn => CodeOfWorkers::Unseen,
     }
 }
 
@@ -662,13 +663,12 @@ struct RuntimeLoadInputs<'c, 's> {
     fold: FoldInputs<'s>,
     code: CodeOptions,
     host: RuntimeHost<'c>,
-    can_load_code_at_run_time: bool,
-    loads_code_by_unknown_names_alone: bool,
+    code_loaded_at_run_time: CodeLoadedAtRunTime,
 }
 
 fn create_runtime_modules(archive: &'static Archive, options: &Options<'_>) -> RuntimeModules {
     let runtime_modules = RuntimeModules::new(archive, options.load.omits_builtin_modules)
-        .with_test_aliases(options.load.runs_tests)
+        .with_test_aliases(options.load.runs_tests())
         .with_first_texts(options.aot.takes_first_texts);
     #[cfg(test)]
     let runtime_modules = runtime_modules.with_replaced_sources(&options.load.in_memory_files);
@@ -738,7 +738,7 @@ impl<'a> Build<'a> {
             application_session.arena(),
             &atoms,
             self.platform,
-            options.aot.runs_in_place || options.load.runs_tests,
+            options.aot.runs_in_place || options.load.runs_tests(),
         );
         let shared = SharedLoadInputs {
             disk: &disk,
@@ -764,8 +764,8 @@ impl<'a> Build<'a> {
     ) -> Result<R, Stage> {
         let options = self.options;
         let code = CodeOptions {
-            mocks_any_file: options.load.runs_tests,
-            follows_paths_to_functions_of_other_files: options.load.runs_tests,
+            mocks_any_file: options.load.runs_tests(),
+            follows_paths_to_functions_of_other_files: options.load.runs_tests(),
             looks_for_type_errors: options.aot.looks_for_type_errors,
             checks_dependency_sources: options.aot.dependency_type_errors
                 != DependencyTypeErrors::NotChecked,
@@ -935,7 +935,7 @@ impl<'a> Build<'a> {
             in_parallel: &in_parallel,
         });
         steps.end("contents of the program");
-        self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests {
+        self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {
             true => Vec::new(),
             false => {
                 let written_count = options.entry_points.len();
@@ -982,7 +982,7 @@ impl<'a> Build<'a> {
         let session = shared.sessions.runtime;
         // A string can import code from disk, and that code any built-in module.
         let evaluates_text = options.aot.loads_code_from_disk
-            && !options.load.runs_tests
+            && !options.load.runs_tests()
             && may_evaluate_text(files);
         let inputs =
             self.create_runtime_load_inputs(shared, session, &roots, &contents, evaluates_text);
@@ -990,8 +990,7 @@ impl<'a> Build<'a> {
         let runtime_request = self.create_runtime_request(shared, &inputs, &roots.paths);
         let RuntimeLoadInputs {
             host: ref runtime_host,
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
             ..
         } = inputs;
         let mut input =
@@ -1028,7 +1027,7 @@ impl<'a> Build<'a> {
             loaded: application,
             sources: &sources.application,
         };
-        if !options.load.runs_tests {
+        if !options.load.runs_tests() {
             let project_root = &options.load.project_root;
             self.started_workers.names_left_out =
                 describe_excluded_names(view, project_root, &found.names_left_out);
@@ -1104,8 +1103,7 @@ impl<'a> Build<'a> {
             messages: shared.messages,
             builtin_names: shared.builtin_names,
             contents: &contents,
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
             keeps_library_code_without_names: roots.keeps_code_without_names,
             holds_what_unseen_code_finds: roots.holds_what_unseen_code_finds,
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
@@ -1132,10 +1130,15 @@ impl<'a> Build<'a> {
         let is_told_of_code = options.can_load_code_at_run_time() || roots.imports_uncompiled_code;
         let makes_names = evaluates_text
             || contents.loads_by_unknown_path
-            || (contents.loads_by_unknown_name && !options.load.runs_tests);
-        let loads_code_by_unknown_names_alone =
-            !is_told_of_code && makes_names && options.aot.loads_code_from_disk;
-        let can_load_code_at_run_time = is_told_of_code || loads_code_by_unknown_names_alone;
+            || (contents.loads_by_unknown_name && !options.load.runs_tests());
+        let code_loaded_at_run_time = if is_told_of_code {
+            CodeLoadedAtRunTime::Announced
+        } else if makes_names && options.aot.loads_code_from_disk {
+            CodeLoadedAtRunTime::ByUnknownNamesAlone
+        } else {
+            CodeLoadedAtRunTime::None
+        };
+        let can_load_code_at_run_time = code_loaded_at_run_time != CodeLoadedAtRunTime::None;
         let reads_all_that_files_ask_for =
             can_load_code_at_run_time || roots.holds_what_unseen_code_finds;
         RuntimeLoadInputs {
@@ -1183,8 +1186,7 @@ impl<'a> Build<'a> {
                 reach: (!reads_all_that_files_ask_for).then(|| ReachWhileLoading::new(&roots.asks)),
                 reads_types: reads_all_that_files_ask_for || !roots.asks.is_empty(),
             },
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
         }
     }
 

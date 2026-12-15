@@ -55,7 +55,7 @@ use bun_threading::Guarded;
 use crate::bindgen::{JsLocal, JsScope};
 use crate::compiled_program::ReservedPages;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
+use crate::virtual_machine::{self, ErrorOrigin, VirtualMachine, runtime_hooks};
 use crate::webcore::{ErrorReport, GlobalScope, Mailbox, Worker};
 use crate::worker_room_timer::ArmedRoomTimer;
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
@@ -366,7 +366,7 @@ impl WebWorker {
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
         if let Some(exec_argv) = &plan.options.exec_argv {
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
                 if let Some(arg) = flags.invalid {
                     return Err(StartError::InvalidExecArgv(arg));
@@ -719,7 +719,6 @@ impl WebWorker {
         let options = virtual_machine::Options {
             args: init.transform_options,
             cli_args: Some(init.cli_args),
-            graph: crate::virtual_machine::standalone_module_graph(),
             ..Default::default()
         };
         let dot_slash = OnceCell::new();
@@ -848,7 +847,7 @@ impl WebWorker {
             let global = vm.global();
             if let Err(err) = JsScope::of(global, |cx| cx.load_node_worker_threads()) {
                 let exception = global.take_exception(err);
-                let _ = vm.uncaught_exception(global, exception, false);
+                let _ = vm.uncaught_exception(global, exception, ErrorOrigin::UncaughtException);
                 if !self.exit_called.load(Ordering::Relaxed) {
                     vm.exit_handler.exit_code.set(1);
                 }
@@ -898,9 +897,12 @@ impl WebWorker {
             }
             entry_rejection_seen = true;
             // As in run_command: only an ESM entry reports the origin "unhandledRejection".
-            let is_rejection = !vm.entry_point_is_commonjs();
-            let handled =
-                vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), is_rejection);
+            let origin = if vm.entry_point_is_commonjs() {
+                ErrorOrigin::UncaughtException
+            } else {
+                ErrorOrigin::UnhandledRejection
+            };
+            let handled = vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), origin);
             if handled && !self.has_requested_terminate() {
                 EntryOutcome::Continue
             } else {
@@ -1222,7 +1224,7 @@ fn resolve_entry_point_specifier<'s>(
     // this arm and report "Blob URL is missing".
     const BLOB_SPECIFIER_LEN: usize = b"blob:".len() + crate::uuid::UUID::STRING_LENGTH;
     if str.len() >= BLOB_SPECIFIER_LEN && str.starts_with(b"blob:") {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         if (hooks.has_blob_url)(&str[b"blob:".len()..]) {
             // A text that the program writes out is an entry point of a program compiled ahead of time.
             let entry = crate::compiled_program::program_of_executable().and_then(|program| {

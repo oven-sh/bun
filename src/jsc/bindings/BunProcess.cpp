@@ -164,7 +164,7 @@ extern "C" bool Bun__Node__ProcessTraceDeprecation;
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" BunString Bun__Node__getRedirectWarnings();
 extern "C" bool Bun__Node__appendToFile(const uint8_t* path, size_t pathLength, const uint8_t* bytes, size_t length);
-extern "C" size_t Bun__Node__getDisabledWarnings(const uint8_t** bufs, size_t* lens, size_t cap);
+extern "C" JSC::EncodedJSValue Bun__Node__getDisabledWarnings(JSC::JSGlobalObject*);
 extern "C" bool Bun__getEnvValue(JSC::JSGlobalObject* globalObject, const EncodedSlice* name, EncodedSlice* value);
 extern "C" bool Bun__Node__ProcessThrowDeprecation;
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
@@ -1734,11 +1734,11 @@ extern "C" bool Bun__NODE_NO_WARNINGS();
 
 // All of the bytes, to a descriptor that the process has had from its start. Zero, or the number of the error.
 #if OS(WINDOWS)
-extern "C" bool Bun__Process__writeAllToStdio(int descriptor, const char* bytes, size_t length);
+extern "C" bool Bun__Process__writeAllToStdio(int descriptor, FfiSlice<char> bytes);
 
 static int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
 {
-    return Bun__Process__writeAllToStdio(descriptor, bytes.data(), bytes.size()) ? 0 : EIO;
+    return Bun__Process__writeAllToStdio(descriptor, { bytes.data(), bytes.size() }) ? 0 : EIO;
 }
 #else
 static bool waitUntilWritable(int descriptor)
@@ -1919,23 +1919,8 @@ JSObject* Process::ensureOnWarning(Zig::GlobalObject* globalObject)
     args.append(redirectPath);
     // --disable-warning entries as a JS array (write-once at CLI parse), so
     // onWarning builds a Set once instead of an FFI + utf8() + mutex per emit.
-    JSValue disabled = jsUndefined();
-    size_t nDisabled = Bun__Node__getDisabledWarnings(nullptr, nullptr, 0);
-    if (nDisabled > 0) {
-        Vector<const uint8_t*, 8> bufs;
-        Vector<size_t, 8> lens;
-        bufs.grow(nDisabled);
-        lens.grow(nDisabled);
-        Bun__Node__getDisabledWarnings(bufs.begin(), lens.begin(), nDisabled);
-        auto* array = JSC::constructEmptyArray(globalObject, nullptr, static_cast<unsigned>(nDisabled));
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        for (size_t i = 0; i < nDisabled; i++) {
-            array->putDirectIndex(globalObject, static_cast<unsigned>(i),
-                jsString(vm, WTF::String::fromUTF8(std::span { bufs[i], lens[i] })));
-            RETURN_IF_EXCEPTION(scope, nullptr);
-        }
-        disabled = array;
-    }
+    JSValue disabled = JSValue::decode(Bun__Node__getDisabledWarnings(globalObject));
+    RETURN_IF_EXCEPTION(scope, nullptr);
     args.append(disabled);
     args.append(JSFunction::create(vm, globalObject, 2, ""_s, Process_functionWriteWarning, JSC::ImplementationVisibility::Private));
     JSValue onWarning = JSC::profiledCall(globalObject, ProfilingReason::API, factory, JSC::getCallData(factory), jsUndefined(), args);
@@ -4883,8 +4868,8 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_runsWhenProcessExits);
     {
         Locker locker { thisObject->cellLock() };
-        for (auto& message : thisObject->m_heldChannelMessages)
-            visitor.append(message);
+        for (auto& held : thisObject->m_heldChannelMessages)
+            visitor.append(held.value);
     }
 
     thisObject->m_cpuUsageStructure.visit(visitor);
@@ -6187,8 +6172,8 @@ bool Process::holdMessage(JSValue message, JSValue fd)
     if (isInternalIpcMessage(vm(), fd.isUndefined() ? message : asObject(message)->getDirect(vm(), Identifier::fromString(vm(), "msg"_s))))
         return false;
     Locker locker { cellLock() };
-    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, message));
-    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, fd));
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, fd) });
     return true;
 }
 
@@ -6214,8 +6199,8 @@ void Process::releaseChannelEvents()
         JSValue message, fd;
         {
             Locker locker { process->cellLock() };
-            message = process->m_heldChannelMessages.takeFirst().get();
-            fd = process->m_heldChannelMessages.takeFirst().get();
+            message = process->m_heldChannelMessages.takeFirst().value.get();
+            fd = process->m_heldChannelMessages.takeFirst().value.get();
         }
         process->releaseChannelEvents();
         JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__deliverHeldIPCMessage>(global, JSValue::encode(message), JSValue::encode(fd));

@@ -9,8 +9,7 @@
 //! re-exporting them here would create a cycle. Callers reference
 //! `bun_runtime::{webcore,api,node}` directly; lower-tier consumers that
 //! constructed those types (e.g. `output_file_jsc`)
-//! have been moved up into `bun_runtime`, and the few that only need an opaque
-//! borrow (e.g. `DOMFormData::for_each`) are generic over the caller's `Blob`.
+//! have been moved up into `bun_runtime`.
 
 #![allow(deprecated, non_snake_case)]
 // `ConsoleObject::Formatter::print_as` dispatches on `const FORMAT: Tag`.
@@ -29,8 +28,7 @@
 #![feature(thread_local)]
 
 extern crate alloc;
-// Allow `::bun_jsc::…` paths emitted by the proc-macros to resolve when used
-// inside this crate.
+// Resolves the `bun_jsc::` paths of `generated_bindgen.rs` inside this crate.
 extern crate self as bun_jsc;
 
 use core::ffi::c_char;
@@ -38,10 +36,10 @@ use core::ffi::c_char;
 pub enum LinkedSignatures {}
 
 // ──────────────────────────────────────────────────────────────────────────
-// Proc-macro re-exports. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
+// Proc-macro re-export. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
 // (Rust forbids `proc-macro = true` crates from exporting non-macro items).
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_jsc_macros::{JsAffine, host_call};
+pub use bun_jsc_macros::host_call;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Submodules. Each `#[path]` points at the actual PascalCase / snake_case
@@ -90,8 +88,6 @@ pub mod script_execution_status;
 pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
-#[path = "URLSearchParams.rs"]
-pub mod url_search_params;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;
 #[path = "WTF.rs"]
@@ -144,8 +140,6 @@ pub mod common_strings;
 pub mod console_object;
 #[path = "Counters.rs"]
 pub mod counters;
-#[path = "DOMURL.rs"]
-pub mod dom_url;
 #[path = "EncodedSlice.rs"]
 pub mod encoded_slice;
 pub use encoded_slice::EncodedSliceJsc;
@@ -198,7 +192,7 @@ pub use self::js_value::{
 // and is wired into `event_loop::tick` directly at link time. No fn-pointer
 // hook is re-exported from the crate root.
 pub use self::array_buffer::{
-    ArrayBuffer, BinaryType, JSCArrayBuffer, MarkedArrayBuffer, PinnedArrayBuffer, TypedArrayType,
+    ArrayBuffer, BinaryType, JSCArrayBuffer, PinnedArrayBuffer, TypedArrayType,
 };
 pub use self::console_object as ConsoleObject;
 pub use self::console_object::Formatter;
@@ -352,7 +346,7 @@ impl<'a> ConsoleFormatter for self::console_object::Formatter<'a> {
 
 pub use self::counters::Counters;
 pub use self::js_array::JSArray;
-pub use self::js_ref::{HasJsRef, JsCellRefExt, JsRef};
+pub use self::js_ref::{HasJsRef, JsRef};
 pub use self::string_builder::StringBuilder;
 pub use self::uuid::{UUID, UUID5, UUID7};
 
@@ -376,7 +370,6 @@ pub use self::top_exception_scope::{
 /// check (no `global.has_exception()` after-the-fact).
 pub mod cpp;
 pub use self::common_strings::{CommonStrings, CommonStringsForRust as CommonString};
-pub use self::dom_url::DOMURL;
 pub use self::js_big_int::JSBigInt;
 
 pub use self::common_abort_reason::{CommonAbortReason, CommonAbortReasonExt};
@@ -392,7 +385,7 @@ pub use self::js_array_buffer::{JSArrayBuffer, JSArrayBufferView};
 pub use self::js_cell::{JSCell, JsCell};
 pub use self::js_error_code::{DOMExceptionCode, JSErrorCode};
 pub use self::js_final_object::{JSCompiledObject, JSFinalObject};
-pub use self::js_map::{JSMap, JSSet};
+pub use self::js_map::{JSMap, JSMapOrSetIterator, JSSet};
 pub use self::js_runtime_type::JSRuntimeType;
 pub use self::js_uint8_array::JSUint8Array;
 pub use self::marked_argument_buffer::MarkedArgumentBuffer;
@@ -400,7 +393,6 @@ pub use self::marked_list::{MarkedList, MarkedValues};
 pub use self::regular_expression::RegularExpression;
 pub use self::script_execution_status::ScriptExecutionStatus;
 pub use self::source_provider::SourceProvider;
-pub use self::url_search_params::URLSearchParams;
 pub use self::web_assembly::{JSWebAssemblyMemory, JSWebAssemblyModule};
 pub use self::zig_stack_frame_code::ZigStackFrameCode;
 pub use self::zig_stack_frame_position::ZigStackFramePosition;
@@ -450,8 +442,6 @@ pub mod bytecode_order_recorder;
 #[path = "CachedBytecode.rs"]
 pub mod cached_bytecode;
 pub mod compiled_program;
-#[path = "DOMFormData.rs"]
-pub mod dom_form_data;
 #[path = "JSArrayIterator.rs"]
 pub mod js_array_iterator;
 #[path = "JSGlobalObject.rs"]
@@ -705,7 +695,6 @@ pub use self::host_fn::{
 // above with `#[path = "…"] pub mod …;`). These were previously placeholder
 // newtypes; the real opaque-FFI structs now live in their own files and are
 // surfaced here at the crate root.
-pub use self::dom_form_data::DOMFormData;
 pub use self::url::{URL, URLJsc};
 pub use self::zig_stack_frame::ZigStackFrame;
 pub use self::zig_stack_trace::ZigStackTrace;
@@ -868,13 +857,8 @@ pub mod builtin_module_key_index {
 }
 pub use self::resolved_source_tag::ResolvedSourceTag;
 
-// ──────────────────────────────────────────────────────────────────────────
-// FetchHeaders — opaque C++ `WebCore::FetchHeaders` handle plus the
-// `HTTPHeaderName` enum used by `fast_get`/`fast_has`/`put`.
-// ──────────────────────────────────────────────────────────────────────────
-#[path = "FetchHeaders.rs"]
-pub mod fetch_headers;
-pub use self::fetch_headers::{FetchHeaders, HTTPHeaderName, HeadersRef};
+pub use self::webcore::HTTPHeaderName;
+pub use self::webcore::fetch_headers::{self, FetchHeaders, HeadersRef};
 
 /// `BuiltinName` — fast-path property keys preallocated as `JSC::Identifier`s
 /// in C++ (`BunBuiltinNames.h`). Passed to `JSValue::fast_get` as a `u8` index
@@ -1021,6 +1005,7 @@ impl<T, const MAPPED: bool> core::ops::Deref for WrapperGuard<'_, T, MAPPED> {
 
 /// `jsc.JSPromise.Strong` — a `Strong.Optional` typed to hold a `JSPromise`.
 pub use self::js_promise::Strong as JSPromiseStrong;
+pub use self::js_promise::StrongCell as JSPromiseStrongCell;
 
 /// `JSPromise.Status` — surfaced at the crate root as
 /// `PromiseStatus` for downstream callers (web_worker.rs / fetch.rs reference
@@ -1099,7 +1084,7 @@ pub use self::js_object::{ExternColumnIdentifier, JSObject, JSWrapperObject};
 // ──────────────────────────────────────────────────────────────────────────
 #[path = "CallFrame.rs"]
 pub mod call_frame;
-pub use self::call_frame::{ArgumentsSlice, CallFrame};
+pub use self::call_frame::{ArgumentsSlice, CallFrame, CallKind};
 
 /// Lives here (not in `bun_sys_jsc`) because the orphan
 /// rule requires either the trait or the type to be local; `FromJsEnum` is.
@@ -1196,7 +1181,7 @@ impl FromJsEnum for bun_http_types::FetchCacheMode::FetchCacheMode {
 // JSString (real module in JSString.rs).
 #[path = "JSString.rs"]
 pub mod js_string;
-pub use self::js_string::{JSAtomString, JSString, JSStringView};
+pub use self::js_string::{JSAtomString, JSString, JSStringView, PreparedString};
 
 pub mod jsc_abi;
 

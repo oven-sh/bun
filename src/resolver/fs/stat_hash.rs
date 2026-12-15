@@ -1,5 +1,5 @@
 use bun_hash::XxHash64Streaming as XxHash64;
-use bun_http_types::ETag::wtf;
+use bun_http_types::date::write_http_date;
 use bun_sys::{S, Stat, Timespec, stat_mtime};
 
 #[derive(Default)]
@@ -34,7 +34,7 @@ impl StatHash {
             };
             if mtime.ms() > 0 {
                 self.last_modified_buffer_len = u8::try_from(
-                    wtf::write_http_date(&mut self.last_modified_buffer, mtime.ms_unsigned()).len(),
+                    write_http_date(&mut self.last_modified_buffer, mtime.ms_unsigned()).len(),
                 )
                 .unwrap();
                 self.last_modified_u64 = mtime.ms_unsigned();

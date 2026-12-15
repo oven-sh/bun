@@ -77,7 +77,7 @@ const BACKEND_PARAM: ParamType = clap::param!(
 // The flags of `AUTO_PARAMS` (runtime/cli/Arguments.rs) that take no value and that no table here
 // has. They're ignored.
 const RUNTIME_FLAGS_PARAM: ParamType = clap::param!(
-    "-b, --bun/--no-orphans/--workspaces/--parallel/--sequential/--no-exit-on-error/--version/--revision/--watch/--hot/--no-clear-screen/--smol/--cpu-prof/--cpu-prof-md/--heap-prof/--heap-prof-md/--if-present/--no-install/--prefer-latest/--experimental-http2-fetch/--experimental-http3-fetch/--insecure-http-parser/--experimental-stream-iter/--expose-gc/--no-deprecation/--throw-deprecation/--no-warnings/--trace-warnings/--trace-deprecation/--pending-deprecation/--zero-fill-buffers/--tls-min-v1.0/--tls-min-v1.1/--tls-min-v1.2/--tls-min-v1.3/--tls-max-v1.2/--tls-max-v1.3/--redis-preconnect/--sql-preconnect/--no-addons/--no-ffi-cc/--trace-events-enabled/--trace-env/--trace-env-js-stack/--trace-env-native-stack/--trace-exit/--expose-internals/--preserve-symlinks/--preserve-symlinks-main/--no-macros/--jsx-side-effects/--ignore-dce-annotations/--aot/--aot-allow-code-from-disk/--debug-aot/--aot-huge-heap"
+    "-b, --bun/--runExternalCode/--no-orphans/--workspaces/--parallel/--sequential/--no-exit-on-error/--version/--revision/--watch/--hot/--no-clear-screen/--smol/--cpu-prof/--cpu-prof-md/--heap-prof/--heap-prof-md/--if-present/--no-install/--prefer-latest/--experimental-http2-fetch/--experimental-http3-fetch/--insecure-http-parser/--experimental-stream-iter/--expose-gc/--no-deprecation/--throw-deprecation/--no-warnings/--trace-warnings/--trace-deprecation/--pending-deprecation/--zero-fill-buffers/--tls-min-v1.0/--tls-min-v1.1/--tls-min-v1.2/--tls-min-v1.3/--tls-max-v1.2/--tls-max-v1.3/--redis-preconnect/--sql-preconnect/--no-addons/--no-ffi-cc/--trace-events-enabled/--trace-env/--trace-env-js-stack/--trace-env-native-stack/--trace-exit/--expose-internals/--preserve-symlinks/--preserve-symlinks-main/--no-macros/--jsx-side-effects/--ignore-dce-annotations/--aot/--aot-allow-code-from-disk/--debug-aot/--aot-huge-heap"
 );
 
 const SHARED_HEAD_PARAMS: &[ParamType] = &[
@@ -1606,7 +1606,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         // are parsed twice by `update`, `link` and `unlink`: the first `Args` stays.
         static PARSED_ARGS: OnceLock<clap::Args<clap::Help>> = OnceLock::new();
         static REWRITES: OnceLock<Vec<(&'static [u8], &'static [u8])>> = OnceLock::new();
-        let first_parse;
+        let mut first_parse = false;
         let args: &'static clap::Args<clap::Help> = match clap::parse::<clap::Help>(
             params,
             clap::ParseOptions {
@@ -1622,10 +1622,10 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 ..Default::default()
             },
         ) {
-            Ok(a) => {
-                first_parse = PARSED_ARGS.set(a).is_ok();
-                PARSED_ARGS.get().unwrap()
-            }
+            Ok(a) => PARSED_ARGS.get_or_init(|| {
+                first_parse = true;
+                a
+            }),
             Err(err) => {
                 if let (clap::Error::InvalidArgument, Some(flag)) = (err, diag.long()) {
                     let command: &'static str = subcommand.into();
@@ -1887,16 +1887,16 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         if matches!(subcommand, Subcommand::Add | Subcommand::Install) {
             cli.dependency_group = if args.flag(b"--development") || args.flag(b"--dev") {
-                Options::DependencyGroup::DEV
+                Options::DependencyGroup::Dev
             } else if args.flag(b"--optional") {
-                Options::DependencyGroup::OPTIONAL
+                Options::DependencyGroup::Optional
             } else if args.flag(b"--peer") {
-                Options::DependencyGroup::PEER
+                Options::DependencyGroup::Peer
             } else {
-                Options::DependencyGroup::DEPENDENCIES
+                Options::DependencyGroup::Dependencies
             };
             cli.names_group = args.flag(b"--save-prod")
-                || cli.dependency_group.prop != Options::DependencyGroup::DEPENDENCIES.prop;
+                || cli.dependency_group != Options::DependencyGroup::Dependencies;
             cli.exact = args.flag(b"--exact");
             cli.analyze = args.flag(b"--analyze");
             cli.only_missing = args.flag(b"--only-missing");

@@ -180,20 +180,15 @@ enum BuiltinIO {
         buf: PinnedArrayBuffer,
         i: u32,
     },
-    Blob(Rc<BuiltinBlob>),
+    Discard,
 }
 
 /// Input stream of a builtin.
 pub(crate) enum BuiltinInput {
     Fd(Rc<IOReader>),
     ArrayBuf { buf: PinnedArrayBuffer },
-    Blob(Rc<BuiltinBlob>),
+    Blob(Box<crate::webcore::Blob>),
     Ignore,
-}
-
-/// Refcounted wrapper around a `webcore.Blob`. `Rc` provides the refcount.
-pub(crate) struct BuiltinBlob {
-    pub(crate) blob: crate::webcore::Blob,
 }
 
 impl BuiltinIO {
@@ -204,22 +199,6 @@ impl BuiltinIO {
         match ok {
             OutKind::Fd(fd) => BuiltinIO::Fd(Rc::clone(fd)),
             OutKind::Pipe(env) => BuiltinIO::Buf(*env, target),
-        }
-    }
-
-    /// Bump refcounts and return a shallow copy. Only reachable from the
-    /// `duplicate_out` path, which fires before any `.jsbuf` redirect, so
-    /// `ArrayBuf`/`Blob` are unreachable here. The `Buf` target is copied
-    /// verbatim so stderr writes accumulate in (and flush from) stdout's
-    /// buffer; that aliasing is the carried `IoKind`.
-    fn dup_ref(&self) -> BuiltinIO {
-        match self {
-            BuiltinIO::Fd(fd) => BuiltinIO::Fd(Rc::clone(fd)),
-            BuiltinIO::Buf(env, target) => BuiltinIO::Buf(*env, *target),
-            BuiltinIO::Blob(b) => BuiltinIO::Blob(Rc::clone(b)),
-            BuiltinIO::ArrayBuf { .. } => {
-                unreachable!("duplicate_out precedes jsbuf redirects")
-            }
         }
     }
 }
@@ -357,11 +336,7 @@ impl Builtin {
                 let perm: bun_sys::Mode = 0o666;
                 let cwd_fd = Self::cwd(interp, cmd);
 
-                let mut pollable = false;
-                let mut is_socket = false;
-                let mut is_nonblocking = false;
-
-                let redirfd: bun_sys::File = if redirect.stdin() {
+                if redirect.stdin() {
                     let flags = redirect.to_flags();
                     let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
@@ -380,66 +355,69 @@ impl Builtin {
                                 ),
                             ));
                         }
-                        Ok(f) => bun_sys::File::from_fd(f),
-                    }
-                } else {
-                    let cwd = Self::shell(interp, cmd).cwd();
-                    let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                    let result = refused.and_then(|()| {
-                        bun_io::open_for_writing_impl(
-                            cwd_fd,
-                            &path,
-                            redirect.to_flags(),
-                            perm,
-                            &mut pollable,
-                            &mut is_socket,
-                            false,
-                            &mut is_nonblocking,
-                            (),
-                            |_| {},
-                            is_pollable_from_mode,
-                            shell_openat,
-                        )
-                    });
-                    match result {
-                        Err(e) => {
-                            let sys = e.to_shell_system_error();
-                            return Some(Self::cmd_write_failing_error(
-                                interp,
-                                cmd,
-                                format_args!(
-                                    "bun: {}: {}",
-                                    bstr::BStr::new(sys.message.byte_slice()),
-                                    bstr::BStr::new(path.as_bytes()),
-                                ),
-                            ));
-                        }
                         Ok(f) => {
-                            note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                            f
+                            let r = interp.init_exclusive_reader(bun_sys::File::from_fd(f));
+                            Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
+                            return None;
                         }
+                    }
+                }
+
+                let cwd = Self::shell(interp, cmd).cwd();
+                let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
+                let result = refused.and_then(|()| {
+                    bun_io::open_for_writing_impl(
+                        cwd_fd,
+                        &path,
+                        redirect.to_flags(),
+                        perm,
+                        false,
+                        is_pollable_from_mode,
+                        shell_openat,
+                    )
+                });
+                let opened = match result {
+                    Err(e) => {
+                        let sys = e.to_shell_system_error();
+                        return Some(Self::cmd_write_failing_error(
+                            interp,
+                            cmd,
+                            format_args!(
+                                "bun: {}: {}",
+                                bstr::BStr::new(sys.message.byte_slice()),
+                                bstr::BStr::new(path.as_bytes()),
+                            ),
+                        ));
+                    }
+                    Ok(f) => {
+                        note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
+                        f
                     }
                 };
 
-                if redirect.stdin() {
-                    let r = interp.init_exclusive_reader(redirfd);
-                    Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
-                    return None;
-                }
-
-                // Honor the `pollable` computed by `open_for_writing_impl` on
+                // Honor the `target` computed by `open_for_writing_impl` on
                 // POSIX so a FIFO/socket target (whose fd is now O_NONBLOCK)
                 // takes the pollable path.
+                #[cfg(not(windows))]
+                let polling = match opened.target {
+                    bun_io::WriteTarget::File => io_writer::Polling::Off,
+                    bun_io::WriteTarget::Pipe | bun_io::WriteTarget::Tty => {
+                        io_writer::Polling::Fifo
+                    }
+                    bun_io::WriteTarget::Socket => io_writer::Polling::Socket,
+                };
                 #[cfg(windows)]
-                let pollable = !bun_sys::windows::is_disk_file(redirfd.fd());
+                let polling = if bun_sys::windows::is_disk_file(opened.file.fd()) {
+                    io_writer::Polling::Off
+                } else {
+                    io_writer::Polling::Fifo
+                };
                 let redirect_writer = interp.init_writer(
-                    redirfd,
+                    opened.file,
                     io_writer::Flags {
-                        pollable,
+                        polling,
                         #[cfg(not(windows))]
-                        nonblock: is_nonblocking,
-                        #[cfg(not(windows))]
-                        is_socket,
+                        nonblock: opened.nonblocking,
                         ..Default::default()
                     },
                 );
@@ -457,12 +435,13 @@ impl Builtin {
             None if redirect.duplicate_out() => {
                 // `2>&1` (stderr=true,dup_out=true) → stderr := stdout
                 // `1>&2` (stdout=true,dup_out=true) → stdout := stderr
-                let me = Self::of_mut(interp, cmd);
+                let io = &interp.as_cmd(cmd).io;
                 if redirect.stdout() {
-                    me.stderr = me.stdout.dup_ref();
-                }
-                if redirect.stderr() {
-                    me.stdout = me.stderr.dup_ref();
+                    let stdout = BuiltinIO::from_out_kind(&io.stdout, IoKind::Stdout);
+                    Self::of_mut(interp, cmd).stderr = stdout;
+                } else if redirect.stderr() {
+                    let stderr = BuiltinIO::from_out_kind(&io.stderr, IoKind::Stderr);
+                    Self::of_mut(interp, cmd).stdout = stderr;
                 }
             }
             None => {}
@@ -477,11 +456,7 @@ impl Builtin {
         cmd: NodeId,
         (redirect, jsbuf): JsRedirect,
     ) -> crate::jsc::JsResult<()> {
-        let Some(global) = interp.global_this_ref() else {
-            let message = b"Invalid JS object reference in shell";
-            crate::shell::ShellErr::Custom(message[..].into()).throw_mini();
-        };
-        let jsval = interp.jsobj(global, jsbuf.idx)?;
+        let (global, jsval) = interp.global_and_jsobj(jsbuf.idx)?;
         let set_stdin = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdin = it);
         let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);
         let set_stderr = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stderr = it);
@@ -511,19 +486,15 @@ impl Builtin {
                     "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
                 )));
             }
-            let original_blob = body.use_();
-            let blob = Rc::new(BuiltinBlob {
-                blob: original_blob.dupe(),
-            });
-            drop(original_blob);
+            let blob = body.use_();
             if redirect.stdin() {
-                set_stdin(BuiltinInput::Blob(Rc::clone(&blob)));
+                set_stdin(BuiltinInput::Blob(Box::new(blob)));
             }
             if redirect.stdout() {
-                set_stdout(BuiltinIO::Blob(Rc::clone(&blob)));
+                set_stdout(BuiltinIO::Discard);
             }
             if redirect.stderr() {
-                set_stderr(BuiltinIO::Blob(blob));
+                set_stderr(BuiltinIO::Discard);
             }
         } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
             if (redirect.stdout() || redirect.stderr()) && !blob_ref.needs_to_read_file() {
@@ -531,15 +502,12 @@ impl Builtin {
                     "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
                 )));
             }
-            let theblob = Rc::new(BuiltinBlob {
-                blob: blob_ref.dupe(),
-            });
             if redirect.stdin() {
-                set_stdin(BuiltinInput::Blob(theblob));
+                set_stdin(BuiltinInput::Blob(Box::new(blob_ref.dupe())));
             } else if redirect.stdout() {
-                set_stdout(BuiltinIO::Blob(theblob));
+                set_stdout(BuiltinIO::Discard);
             } else if redirect.stderr() {
-                set_stderr(BuiltinIO::Blob(theblob));
+                set_stderr(BuiltinIO::Discard);
             }
         } else {
             return Err(global.throw(format_args!(
@@ -643,7 +611,7 @@ impl Builtin {
                 IoKind::Stderr => &mut interp.envs[env].buffered_stderr,
             }),
             BuiltinIO::ArrayBuf { buf, i } => Memory::ArrayBuf { buf, i },
-            BuiltinIO::Blob(_) => Memory::Discard,
+            BuiltinIO::Discard => Memory::Discard,
         };
         (Sink::Memory(MemorySink(memory)), &mut me.state)
     }

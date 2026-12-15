@@ -47,7 +47,7 @@ struct OutdatedPackage {
     /// that range, this is false and `update_version` is the latest version.
     update_in_range: bool,
     workspace_pkg_id: PackageID,
-    dependency_type: &'static [u8],
+    dependency_type: DependencyGroup,
     workspace_name: Box<[u8]>,
     behavior: Behavior,
     use_latest: bool,
@@ -56,8 +56,12 @@ struct OutdatedPackage {
     latest_is_newer: bool,
     /// Both the default scope and the scope of `name` are the npm registry, so the name links to npmjs.org.
     uses_default_registry: bool,
-    is_catalog: bool,
-    catalog_name: Option<Box<[u8]>>,
+    catalog: Option<Catalog>,
+}
+
+enum Catalog {
+    Default,
+    Named(Box<[u8]>),
 }
 
 impl OutdatedPackage {
@@ -103,10 +107,17 @@ impl OutdatedPackage {
         }
     }
 
+    fn catalog_name(&self) -> Option<&[u8]> {
+        match &self.catalog {
+            Some(Catalog::Named(name)) => Some(name),
+            Some(Catalog::Default) | None => None,
+        }
+    }
+
     /// `name` or `name:catalog`.
     fn catalog_key(&self) -> Vec<u8> {
-        match &self.catalog_name {
-            Some(catalog_name) => [&self.name[..], b":", &catalog_name[..]].concat(),
+        match self.catalog_name() {
+            Some(catalog_name) => [&self.name[..], b":", catalog_name].concat(),
             None => self.name.to_vec(),
         }
     }
@@ -129,7 +140,7 @@ struct PackageUpdate {
     name: Box<[u8]>,
     target_version: Box<[u8]>,
     in_range: bool,
-    dep_type: Box<[u8]>, // "dependencies", "devDependencies", etc.
+    dep_type: DependencyGroup,
     workspace_path: Box<[u8]>,
 }
 
@@ -324,7 +335,8 @@ impl UpdateInteractiveCommand {
                 if !package_json.root.is_object() {
                     continue;
                 }
-                let Some(section_query) = package_json.root.as_property(&update.dep_type) else {
+                let Some(section_query) = package_json.root.as_property(update.dep_type.prop())
+                else {
                     continue;
                 };
                 let Some(mut dep_obj) = section_query.expr.data.e_object() else {
@@ -487,7 +499,7 @@ impl UpdateInteractiveCommand {
                 ));
             }
 
-            if pkg.is_catalog {
+            if pkg.catalog.is_some() {
                 catalog_updates.put_assume_capacity(
                     &pkg.catalog_key(),
                     (Box::from(target_version), pkg.target_in_range()),
@@ -498,17 +510,16 @@ impl UpdateInteractiveCommand {
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let workspace_resolution =
                 manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id as usize];
-            let workspace_path: &[u8] = if workspace_resolution.tag == resolution::Tag::Workspace {
-                workspace_resolution.workspace().slice(string_buf)
-            } else {
-                b"" // Root workspace
+            let workspace_path: &[u8] = match workspace_resolution.kind() {
+                resolution::Kind::Workspace(workspace) => workspace.slice(string_buf),
+                _ => b"", // Root workspace
             };
 
             package_updates.push(PackageUpdate {
                 name: pkg.name.clone(),
                 target_version: Box::from(target_version),
                 in_range: pkg.target_in_range(),
-                dep_type: Box::from(pkg.dependency_type),
+                dep_type: pkg.dependency_type,
                 workspace_path: Box::from(workspace_path),
             });
         }
@@ -554,7 +565,7 @@ impl UpdateInteractiveCommand {
         let mut result: Vec<OutdatedPackage> = Vec::new();
 
         for pkg in packages {
-            if pkg.is_catalog {
+            if pkg.catalog.is_some() {
                 catalog_map
                     .get_or_put(&pkg.catalog_key())?
                     .value_ptr
@@ -571,7 +582,7 @@ impl UpdateInteractiveCommand {
             };
 
             let mut workspace_names: Vec<u8> = b"catalog".to_vec();
-            if let Some(catalog_name) = &first.catalog_name {
+            if let Some(catalog_name) = first.catalog_name() {
                 workspace_names.push(b':');
                 workspace_names.extend_from_slice(catalog_name);
             }
@@ -627,12 +638,10 @@ impl UpdateInteractiveCommand {
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
                 && manager.options.scope_for_package_name(name_slice).url_hash == default_url_hash;
-            let mut expired = false;
-            let Some(manifest) = manager.manifests.by_name_allow_expired(
+            let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                 cache_ctx,
                 &scope,
                 package_name,
-                Some(&mut expired),
                 needs_extended,
             ) else {
                 continue;
@@ -679,12 +688,14 @@ impl UpdateInteractiveCommand {
                 update_version: boxed(update_version.version, &manifest.string_buf),
                 update_in_range: in_range.is_some(),
                 workspace_pkg_id,
-                dependency_type: DependencyGroup::prop_for_behavior(dep.behavior),
+                dependency_type: DependencyGroup::for_behavior(dep.behavior),
                 workspace_name: Box::from(workspace_name),
                 behavior: dep.behavior,
                 uses_default_registry,
-                is_catalog: catalog.is_some(),
-                catalog_name: catalog.filter(|name| !name.is_empty()).map(Box::from),
+                catalog: catalog.map(|name| match name {
+                    [] => Catalog::Default,
+                    name => Catalog::Named(Box::from(name)),
+                }),
                 use_latest: update_to_latest, // default to --latest flag value
                 latest_is_newer: latest.is_newer_than(manifest, current_ver, string_buf),
             });
@@ -693,13 +704,13 @@ impl UpdateInteractiveCommand {
         let mut grouped_result = Self::group_catalog_dependencies(outdated_packages)?;
 
         index_sort::sort_slice_by(&mut grouped_result, |a, b| {
-            dep_type_priority(a.dependency_type)
-                .cmp(&dep_type_priority(b.dependency_type))
+            a.dependency_type
+                .cmp(&b.dependency_type)
                 .then_with(|| strings::order(&a.name, &b.name))
                 .then_with(|| {
                     strings::order(
-                        a.catalog_name.as_deref().unwrap_or(b""),
-                        b.catalog_name.as_deref().unwrap_or(b""),
+                        a.catalog_name().unwrap_or(b""),
+                        b.catalog_name().unwrap_or(b""),
                     )
                 })
         });
@@ -973,7 +984,7 @@ impl UpdateInteractiveCommand {
                     );
                 }
 
-                let mut current_dep_type: Option<&'static [u8]> = None;
+                let mut current_dep_type: Option<DependencyGroup> = None;
 
                 // Headers take 2 lines
                 let mut lines_displayed: usize = 0;
@@ -988,23 +999,18 @@ impl UpdateInteractiveCommand {
                             .filter(|(p, sel)| p.dependency_type == pkg.dependency_type && **sel)
                             .count();
 
+                        let title = pkg.dependency_type.prop();
                         Output::print(format_args!("\n  "));
                         if selected_count > 0 {
-                            bun_core::pretty!(
-                                "<r><b>{} {}<r>",
-                                BStr::new(pkg.dependency_type),
-                                selected_count
-                            );
+                            bun_core::pretty!("<r><b>{} {}<r>", BStr::new(title), selected_count);
                         } else {
-                            bun_core::pretty!("<r>{}<r>", BStr::new(pkg.dependency_type));
+                            bun_core::pretty!("<r>{}<r>", BStr::new(title));
                         }
 
                         let dep_type_text_len: usize = if selected_count > 0 {
-                            pkg.dependency_type.len()
-                                + 1
-                                + bun_core::fmt::digit_count(selected_count) // +1 for space
+                            title.len() + 1 + bun_core::fmt::digit_count(selected_count) // +1 for space
                         } else {
-                            pkg.dependency_type.len()
+                            title.len()
                         };
 
                         // Names start after "    " and "□ " and are followed by 2 spaces. The
@@ -1391,17 +1397,7 @@ fn print_spaces(count: usize) {
 
 fn min_of_valid(version: &[u8]) -> Option<semver::Version> {
     let parsed = semver::Version::parse(SlicedString::init(version, version));
-    parsed.valid.then(|| parsed.version.min())
-}
-
-fn dep_type_priority(dep_type: &[u8]) -> u8 {
-    match DependencyGroup::from_prop(dep_type) {
-        Some(g) if g.behavior == Behavior::PROD => 0,
-        Some(g) if g.behavior == Behavior::DEV => 1,
-        Some(g) if g.behavior == Behavior::PEER => 2,
-        Some(g) if g.behavior == Behavior::OPTIONAL => 3,
-        _ => 4,
-    }
+    parsed.is_valid().then(|| parsed.version.min())
 }
 
 /// Rewrites the catalog entry that the row was read from. The new node is allocated in the CLI

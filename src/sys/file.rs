@@ -19,7 +19,7 @@ impl From<std::os::windows::io::OwnedHandle> for File {
 }
 
 impl Drop for File {
-    #[inline]
+    #[inline(never)]
     fn drop(&mut self) {
         self.handle.close();
     }

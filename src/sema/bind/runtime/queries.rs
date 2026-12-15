@@ -1,11 +1,12 @@
 use super::bits::has_bit;
 use super::declaration_kinds::declaration_symbol;
-use super::storage::RuntimeDeclarationsIn;
+use super::storage::{ModuleGoal, RuntimeDeclarationsIn};
 use super::{
     AnnexBFunction, Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit,
     CommonJsVariable, EarlyRedeclaration, EvalScope, FunctionFlags, ImplicitReference,
     ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateName, PrivateNameId,
-    RuntimeBindings, RuntimeBindingsIn, StoreKind, SymbolStore, has_mapped_arguments, stability,
+    RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn, StoreKind, SymbolStore,
+    has_mapped_arguments, stability,
 };
 use crate::atom::Atom;
 use crate::bind::{
@@ -13,8 +14,9 @@ use crate::bind::{
     ScopeKind, SymFlags, SymbolId, TableId,
 };
 use crate::hir::*;
+use crate::module_format::ModuleFormat;
 
-#[inline]
+#[inline(never)]
 pub(super) fn find_entry<K: Ord + Copy, V>(list: &[(K, V)], key: K) -> Option<&V> {
     let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
     Some(&list[index].1)
@@ -59,8 +61,8 @@ impl BoundBuilder {
 
     #[inline(never)]
     fn find_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
-        let entry_index = *self.large_tables.get(&(table, name))?;
-        Some(self.entries[entry_index as usize].1)
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
     }
 }
 
@@ -284,11 +286,11 @@ impl<S: Storage> BoundIn<S> {
     }
 
     /// The symbol under which the value of a local is exported. A type of the same name that conflicts with the value may have replaced the local's `export_symbol`.
-    #[inline]
+    #[inline(never)]
     pub fn exported_value(&self, local: SymbolId) -> SymbolId {
-        let replaced = match self.runtime.is_computed() {
-            true => find_symbol(&self.runtime.declarations.exported_values, local),
-            false => None,
+        let replaced = match self.runtime.computed() {
+            Some(runtime) => find_symbol(&runtime.declarations.exported_values, local),
+            None => None,
         };
         replaced.unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
     }
@@ -343,6 +345,12 @@ impl<S: Storage> RuntimeBindingsIn<S> {
     pub fn is_computed(&self) -> bool {
         self.tables.is_some()
     }
+
+    /// The tables of a file that was bound with `BindOptions::runtime`.
+    #[inline]
+    fn computed(&self) -> Option<&RuntimeTablesIn<S>> {
+        self.tables.as_deref()
+    }
 }
 
 impl RuntimeBindings<'_> {
@@ -350,9 +358,12 @@ impl RuntimeBindings<'_> {
         self.depends_on_sloppy_mode
     }
 
-    pub fn set_module_goal(&mut self, is_module: bool, has_sloppy_functions: bool) {
-        self.is_module = is_module;
-        self.are_all_scopes_strict = is_module && !has_sloppy_functions;
+    pub fn set_module_goal(&mut self, format: ModuleFormat, has_sloppy_functions: bool) {
+        self.goal = match format {
+            ModuleFormat::CommonJs => ModuleGoal::Script,
+            ModuleFormat::Esm if has_sloppy_functions => ModuleGoal::ModuleWithSloppyFunctions,
+            ModuleFormat::Esm => ModuleGoal::Module,
+        };
     }
 
     pub fn stores(&self) -> &[SymbolStore] {
@@ -411,9 +422,11 @@ impl RuntimeBindings<'_> {
     pub fn early_redeclarations(&self) -> &[EarlyRedeclaration] {
         let declarations = &self.declarations;
         let redeclarations = &declarations.early_redeclarations[..];
-        match self.is_module {
-            true => redeclarations,
-            false => &redeclarations[..declarations.goal_independent_redeclaration_count as usize],
+        match self.goal {
+            ModuleGoal::Module | ModuleGoal::ModuleWithSloppyFunctions => redeclarations,
+            ModuleGoal::Script => {
+                &redeclarations[..declarations.goal_independent_redeclaration_count as usize]
+            }
         }
     }
 
@@ -436,7 +449,9 @@ impl RuntimeBindings<'_> {
 impl Bound<'_> {
     fn binding_under_goal(&self, binding: Binding) -> Binding {
         match binding {
-            Binding::Arguments(CodeUnit::File) if self.runtime.is_module => Binding::Free,
+            Binding::Arguments(CodeUnit::File) if self.runtime.goal != ModuleGoal::Script => {
+                Binding::Free
+            }
             Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => {
                 binding
             }
@@ -635,7 +650,7 @@ impl Bound<'_> {
     }
 
     pub fn is_strict_scope(&self, scope: ScopeId) -> bool {
-        self.runtime.are_all_scopes_strict || has_bit(&self.runtime.strict_scopes, scope.idx())
+        self.runtime.goal == ModuleGoal::Module || has_bit(&self.runtime.strict_scopes, scope.idx())
     }
 
     pub fn file_uses_arguments(&self) -> bool {
@@ -811,23 +826,22 @@ impl Bound<'_> {
     }
 
     pub fn is_appended_symbol(&self, symbol: SymbolId) -> bool {
-        self.runtime.is_computed() && {
-            let runtime = &self.runtime;
+        self.runtime.computed().is_some_and(|runtime| {
             (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
-        }
+        })
     }
 
     pub fn is_early_error_redeclaration(&self, redeclaration: usize) -> bool {
-        self.runtime.is_computed() && {
-            let indexes = &self.runtime.early_error_redeclarations;
+        self.runtime.computed().is_some_and(|runtime| {
+            let indexes = &runtime.early_error_redeclarations;
             indexes.binary_search(&(redeclaration as u32)).is_ok()
-        }
+        })
     }
 
     pub fn names_taken_from_imports(&self) -> &[(SymbolId, SymbolId)] {
-        match self.runtime.is_computed() {
-            true => &self.runtime.declarations.names_taken_from_imports,
-            false => &[],
+        match self.runtime.computed() {
+            Some(runtime) => &runtime.declarations.names_taken_from_imports,
+            None => &[],
         }
     }
 

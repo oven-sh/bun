@@ -47,8 +47,8 @@ test.each([
 test.concurrent("bun.bash offers every flag of bun build", async () => {
   await using build = Bun.spawn({ cmd: [bunExe(), "build", "--help"], env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [help, errors, exitCode] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
-  const inHelp = [...(help + errors).matchAll(/^\s+(?:-\w, )?(--(?!debug-)[a-z-]+)/gm)].map(match => match[1]);
-  expect(inHelp).toEqual(expect.arrayContaining(["--library", "--external", "--watch"]));
+  const inHelp = [...(help + errors).matchAll(/^\s+(?:-\w, )?(--(?!debug-)[A-Za-z-]+)/gm)].map(match => match[1]);
+  expect(inHelp).toEqual(expect.arrayContaining(["--library", "--external", "--watch", "--runExternalCode"]));
   const shared = ["--define", "--loader", "--tsconfig-override", "--env-file", "--main-fields", "--jsx-runtime"];
   const completions = await Bun.file(join(import.meta.dir, "..", "..", "completions", "bun.bash")).text();
   const offered = completions.match(/^\s+build\)\r?\n.* -W "(.*?)"/m)![1].split(" ");

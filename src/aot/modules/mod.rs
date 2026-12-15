@@ -18,6 +18,7 @@ mod names_of_mocks;
 mod namespace_members;
 mod order;
 mod plan;
+mod quiet_files;
 mod reexport_paths;
 mod referents;
 mod requests;
@@ -38,9 +39,10 @@ mod wrapped;
 mod written_descriptor;
 
 pub use bindings::{
-    AccessedModule, AnswerMember, Candidates, CopiedExports, ExportBinding, ExportLookup,
-    ExportStatement, ExportUse, Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE,
-    RequiredName, ShownNames, SiteAnswer, SpelledModule, SyntheticExport, SyntheticExportId,
+    AccessedModule, AnswerMember, AskingExport, Candidates, CopiedExports, ExportBinding,
+    ExportLookup, ExportOrigin, ExportStatement, ExportUse, Holder, ImportBinding, ModuleExport,
+    ModuleRequest, NO_STAR_PLACE, RequestForm, RequiredName, ShownNames, SiteAnswer, SpelledModule,
+    StarExport, SyntheticExport, SyntheticExportId,
 };
 pub use bun_core::strings::order_utf16 as compare_code_units;
 pub use commonjs_exports::CommonJsExports;
@@ -54,7 +56,7 @@ pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};
 pub(crate) use names_of_import_calls::{find_function_of_promise, find_method_of_promise};
-pub use plan::{Member, ModuleRef, Shape, Site, View};
+pub use plan::{KnownMarker, Member, ModuleRef, Shape, Site, View};
 pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};
 pub use requests::Spelling;
@@ -76,7 +78,7 @@ use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, SourceKind, Sources};
 use crate::statistics::{Stage, StepClock};
 use bun_sema::atom::{Atom, Interner, known};
-use bun_sema::hir::{ExprId, StmtId};
+use bun_sema::hir::{ExprId, RequireOrigin, StmtId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -359,7 +361,7 @@ fn bind_scanned_modules(
     steps.end("bind: resolve exports");
     let find_marker = |module: ModuleRef| match modules.interop(module).kind {
         _ if stored_markers.contains(&module) => None,
-        ModuleKind::SourceText => Some(true),
+        ModuleKind::SourceText => Some(KnownMarker::Present),
         ModuleKind::CommonJs => texts.marker(module),
         _ => None,
     };
@@ -829,7 +831,7 @@ fn bind_scanned_modules(
         plan.set_replaced_variables(replaced_variables);
         let importers = modules.compiled_files.iter();
         let imported = importers.flat_map(|&file| input.files.hir(file).imported_requires.iter());
-        let made = imported.filter(|imported| imported.is_made);
+        let made = imported.filter(|imported| imported.origin == RequireOrigin::Made);
         let makers =
             made.filter_map(|it| input.files.by_path.get(input.files.atoms.bytes(it.path)));
         plan.set_makers_of_imported_requires(makers.collect());

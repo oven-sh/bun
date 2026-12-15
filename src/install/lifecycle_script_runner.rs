@@ -157,8 +157,7 @@ pub fn replace_package_manager_run(
             b'y' => {
                 if delimiter > 0 {
                     let remainder = &script[start..];
-                    if strings::has_prefix_comptime(remainder, b"yarn ") {
-                        let next = &remainder[b"yarn ".len()..];
+                    if let Some(next) = remainder.strip_prefix(b"yarn ") {
                         // We have yarn
                         // Find the next space
                         if let Some(space) = strings::index_of_char(next, b' ') {
@@ -308,8 +307,7 @@ fn append_npm_run_in_workspaces(out: &mut Vec<u8>, args: &[u8]) -> usize {
         };
         // It must not be the next flag, or a word with a redirect attached to it.
         let Some(workspace) = workspace.filter(|workspace| {
-            !workspace.is_empty()
-                && workspace[0] != b'-'
+            workspace.first().is_some_and(|&it| it != b'-')
                 && strings::index_of_any(workspace, b"<>").is_none()
         }) else {
             return 0;
@@ -361,7 +359,7 @@ pub struct LifecycleScriptSubprocess<'a> {
     pub(crate) package_name: Box<[u8]>,
 
     pub(crate) scripts: ScriptsList,
-    pub(crate) current_script_index: u8,
+    pub(crate) current_script_index: usize,
 
     pub(crate) remaining_fds: i8,
     /// `None` between scripts (`reset_polls`).
@@ -466,8 +464,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     pub(crate) fn script_name(&self) -> &'static [u8] {
-        debug_assert!((self.current_script_index as usize) < LockfileScripts::NAMES.len());
-        LockfileScripts::NAMES[self.current_script_index as usize].as_bytes()
+        debug_assert!(self.current_script_index < LockfileScripts::NAMES.len());
+        LockfileScripts::NAMES[self.current_script_index].as_bytes()
     }
 
     fn event_loop(&self) -> bun_event_loop::EventLoopHandle {
@@ -565,7 +563,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     /// Used to be called from multiple threads during isolated installs; now single-threaded
     /// TODO: re-evaluate whether some variables still need to be atomic
-    fn spawn_next_script(mut self: Box<Self>, next_script_index: u8) {
+    fn spawn_next_script(mut self: Box<Self>, next_script_index: usize) {
         bun_core::analytics::Features::LIFECYCLE_SCRIPTS.fetch_add(1, Ordering::Relaxed);
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -587,7 +585,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     fn spawn(&mut self) -> Result<SpawnResult, crate::Error> {
-        let original_script = self.scripts.items[self.current_script_index as usize]
+        let original_script = self.scripts.items[self.current_script_index]
             .as_ref()
             .expect("script present");
 
@@ -837,11 +835,11 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 for new_script_index in
-                    (self.current_script_index as usize + 1)..LockfileScripts::NAMES.len()
+                    (self.current_script_index + 1)..LockfileScripts::NAMES.len()
                 {
                     if self.scripts.items[new_script_index].is_some() {
                         self.reset_polls();
-                        self.spawn_next_script(u8::try_from(new_script_index).expect("int cast"));
+                        self.spawn_next_script(new_script_index);
                         return;
                     }
                 }

@@ -19,7 +19,7 @@ mod walk;
 
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, Bound, CommonJsVariable, ScopeId, SymbolId};
-use bun_sema::hir::{self, MemberId};
+use bun_sema::hir::{self, ExprId, MemberId};
 use bun_sema::program::{CompiledModule, FileId};
 
 use super::FunctionLowering;
@@ -46,7 +46,7 @@ pub(in crate::lower) use self::plan::is_let_declaration;
 pub(in crate::lower) use self::registries::holds_registry;
 pub(crate) use self::state::ScopeState;
 pub(in crate::lower) use self::state::{DeadZone, LocalBinding};
-pub(in crate::lower) use self::walk::{Initialization, WalkedFunction, WalkedFunctionId};
+pub(in crate::lower) use self::walk::{Initialization, Made, WalkedFunction, WalkedFunctionId};
 
 pub(crate) struct ScopeInput<'x, 's> {
     pub(crate) file: FileId,
@@ -76,6 +76,7 @@ pub(crate) enum ScopeSlot {
     ParameterEvalVariables,
     ModuleInstance,
     Class(ClassSlot),
+    TemplateObject(ExprId),
 }
 
 impl ScopeSlot {
@@ -99,6 +100,7 @@ impl ScopeSlot {
             ScopeSlot::Class(ClassSlot::StaticField(member)) => (14, member.0),
             ScopeSlot::Class(ClassSlot::PrivateMethod(member)) => (15, member.0),
             ScopeSlot::Class(ClassSlot::DecoratorState) => (16, 0),
+            ScopeSlot::TemplateObject(expression) => (17, expression.0),
         }
     }
 }

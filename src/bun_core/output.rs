@@ -19,7 +19,7 @@ use crate::env_var;
 // MOVE_DOWN: bun_core::strings → bun_core (move-in pass).
 use crate::strings;
 // MOVE_DOWN: bun_sys::Fd / bun_sys::fd → bun_core (move-in pass).
-use crate::Fd;
+use crate::{AtomicFd, Fd};
 // MOVE_DOWN: bun_threading::Mutex → bun_core (move-in pass).
 use crate::Mutex;
 // MOVE_DOWN: io::Writer → bun_core (move-in pass) — re-exported as crate::io::Writer.
@@ -105,11 +105,6 @@ static SOURCE: Source = Source::new();
 thread_local! {
     static SOURCE_SET: Cell<bool> = const { Cell::new(false) };
 }
-
-#[cfg(not(windows))]
-type AtomicFd = AtomicI32;
-#[cfg(windows)]
-type AtomicFd = core::sync::atomic::AtomicU64;
 
 // These are not threadlocal so we avoid opening stdout/stderr for every thread
 // Guarded by STDOUT_STREAM_SET (write-once at startup before threads).
@@ -2053,11 +2048,8 @@ fn init_scoped_debug_writer_at_startup() {
 
     if let Some(path) = env_var::BUN_DEBUG.get() {
         if !path.is_empty() && path != b"0" && path != b"false" {
-            use std::io::Write as _;
-            let mut pid = Vec::new();
-            write!(&mut pid, "{}", crate::ffi::getpid()).expect("failed to allocate path");
-
-            let path_fmt = strings::replace_owned(path, b"{pid}", &pid);
+            let pid = crate::ffi::getpid().to_string();
+            let path_fmt = strings::replace_owned(path, b"{pid}", pid.as_bytes());
 
             let fd: Fd = match crate::__bun_sys_create_file(Fd::cwd(), &path_fmt) {
                 Ok(fd) => fd,

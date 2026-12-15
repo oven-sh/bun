@@ -283,7 +283,7 @@ public:
         runBoundFinalizers();
         if (instanceDataFinalizer.callback()) {
             Bun::NapiHandleScope handle_scope(m_globalObject);
-            instanceDataFinalizer.call(this, instanceData, true);
+            instanceDataFinalizer.call(this, std::exchange(instanceData, nullptr), true);
         }
         instanceDataFinalizer.clear();
         // napi_get_instance_data is ungated: never hand out the finalized pointer.
@@ -786,8 +786,9 @@ class NapiRef final : public WebCore::JSVMClientDataClient {
     WTF_MAKE_TZONE_ALLOCATED(NapiRef);
 
 public:
-    void ref();
-    void unref();
+    // Node's Reference::Ref() and Unref(): once the value is gone, they return 0 and leave the count alone.
+    uint32_t ref();
+    uint32_t unref();
 
     NapiRef(Ref<NapiEnv>&& env, uint32_t count, Bun::NapiFinalizer finalizer)
         : env(env)

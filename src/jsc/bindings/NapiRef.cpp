@@ -6,12 +6,11 @@ namespace Zig {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(NapiRef);
 
-void NapiRef::ref()
+uint32_t NapiRef::ref()
 {
-    // Node's Reference::Ref(): once the value is gone, the count stays at 0.
-    if (refCount == 0 && !weakValueRef.get()) {
+    if (!value()) {
         NAPI_LOG("ref %p (value released)", this);
-        return;
+        return 0;
     }
     NAPI_LOG("ref %p %u -> %u", this, refCount, refCount + 1);
     ++refCount;
@@ -22,10 +21,15 @@ void NapiRef::ref()
         // We should not clear the weakValueRef here because we need to keep it if we call NapiRef::unref()
         // so we can call the finalizer
     }
+    return refCount;
 }
 
-void NapiRef::unref()
+uint32_t NapiRef::unref()
 {
+    if (!value()) {
+        NAPI_LOG("unref %p (value released)", this);
+        return 0;
+    }
     NAPI_LOG("unref %p %u -> %u", this, refCount, refCount - 1);
     bool clear = refCount == 1;
     refCount = refCount > 0 ? refCount - 1 : 0;
@@ -34,6 +38,7 @@ void NapiRef::unref()
         // and use it to call the finalizer when GC'd
         strongRef.clear();
     }
+    return refCount;
 }
 
 void NapiRef::willDestroyVM()

@@ -1742,7 +1742,10 @@ fn conclude_deferred(
     settle: impl FnOnce(&jsc::JSPromise, &JSGlobalObject, JSValue) -> JsResult<()>,
 ) -> napi_status {
     let Some(deferred) = deferred else {
-        return env.invalid_arg();
+        return env
+            .entry_status()
+            .err()
+            .unwrap_or_else(|| env.invalid_arg());
     };
     let context = deferred.context;
     if !env.to_js().bun_vm().is_context_live(context) {

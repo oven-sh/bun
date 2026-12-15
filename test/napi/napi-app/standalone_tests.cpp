@@ -2049,6 +2049,20 @@ static napi_value test_napi_null_value_args(const Napi::CallbackInfo &info) {
   printf("napi_resolve_deferred(undefined) -> %d\n",
          (int)napi_resolve_deferred(env, deferred, ok(env)));
 
+  napi_value undefined = ok(env);
+  napi_value exception = nullptr;
+  bool has = false;
+  NODE_API_CALL(env, napi_throw_error(env, nullptr, "pending"));
+  printf("napi_resolve_deferred(NULL deferred, pending exception) -> %d\n",
+         (int)napi_resolve_deferred(env, nullptr, undefined));
+  NODE_API_CALL(env, napi_get_and_clear_last_exception(env, &exception));
+  printf("napi_set_named_property(undefined, NULL) -> %d\n",
+         (int)napi_set_named_property(env, undefined, nullptr, undefined));
+  NODE_API_CALL(env, napi_get_and_clear_last_exception(env, &exception));
+  printf("napi_has_named_property(undefined, NULL) -> %d\n",
+         (int)napi_has_named_property(env, undefined, nullptr, &has));
+  NODE_API_CALL(env, napi_get_and_clear_last_exception(env, &exception));
+
   return ok(env);
 }
 
@@ -4705,7 +4719,7 @@ static napi_value return_undefined(napi_env, napi_callback_info) {
 
 static napi_value test_napi_names_too_long(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
-  const size_t length = ((size_t)INT_MAX) + 1u;
+  const size_t length = info[1].As<Napi::Number>().Uint32Value();
   napi_value out;
   report_status(
       env, "napi_create_function",

@@ -45,8 +45,10 @@ static void cleanup_hook(void *data) {
 
 static void instance_data_finalizer(napi_env env, void *data, void *hint) {
   napi_ref fn_ref = (napi_ref)hint;
-  printf("instance data finalizer: data=%s\n",
-         data == &instance_data ? "ours" : "wrong");
+  void *current = &instance_data;
+  napi_get_instance_data(env, &current);
+  printf("instance data finalizer: data=%s get_instance_data=%s\n",
+         data == &instance_data ? "ours" : "wrong", current ? "set" : "NULL");
 
   napi_escapable_handle_scope scope = NULL;
   napi_value object = NULL;

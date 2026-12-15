@@ -346,12 +346,19 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
     }
 }
 
+static bool exceedsUtf8Limit(size_t length)
+{
+    // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/include/v8-primitive.h#L126
+    constexpr size_t v8MaxLength = (1 << 29) - 24;
+    return length > v8MaxLength || Bun::exceedsStringLimit(length);
+}
+
 // Null if the string is too long.
 static WTF::String stringFromUtf8(const char* utf8, size_t length = NAPI_AUTO_LENGTH)
 {
     if (length == NAPI_AUTO_LENGTH)
         length = strlen(utf8);
-    if (Bun::exceedsStringLimit(length)) [[unlikely]]
+    if (exceedsUtf8Limit(length)) [[unlikely]]
         return {};
     return Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(utf8), length });
 }
@@ -367,7 +374,7 @@ static JSC::Identifier identifierFromUtf8(JSC::VM& vm, const char* utf8Name)
 {
     size_t utf8Len = strlen(utf8Name);
     std::span<const Latin1Character> utf8Span { reinterpret_cast<const Latin1Character*>(utf8Name), utf8Len };
-    if (!Bun::exceedsStringLimit(utf8Len) && WTF::charactersAreAllASCII(utf8Span))
+    if (!exceedsUtf8Limit(utf8Len) && WTF::charactersAreAllASCII(utf8Span))
         return JSC::Identifier::fromString(vm, utf8Span);
     auto name = stringFromUtf8(utf8Name, utf8Len);
     return name.isNull() ? JSC::Identifier() : JSC::Identifier::fromString(vm, name);
@@ -640,12 +647,12 @@ extern "C" napi_status napi_set_named_property(napi_env env, napi_value object,
 {
     NAPI_PREAMBLE(env);
     NAPI_CHECK_ARG(env, object);
-    NAPI_CHECK_ARG(env, utf8name);
     NAPI_CHECK_ARG(env, value);
 
     auto globalObject = toJS(env);
     auto& vm = JSC::getVM(globalObject);
     NAPI_CHECK_TO_OBJECT(env, globalObject, target, toJS(object));
+    NAPI_CHECK_ARG(env, utf8name);
 
     JSValue jsValue = toJS(value);
     JSC::EnsureStillAliveScope ensureAlive(jsValue);
@@ -715,13 +722,13 @@ extern "C" napi_status napi_has_named_property(napi_env env, napi_value object,
 {
     NAPI_PREAMBLE(env);
     NAPI_CHECK_ARG(env, object);
-    NAPI_CHECK_ARG(env, utf8Name);
     NAPI_CHECK_ARG(env, result);
 
     auto globalObject = toJS(env);
     auto& vm = JSC::getVM(globalObject);
 
     NAPI_CHECK_TO_OBJECT(env, globalObject, target, toJS(object));
+    NAPI_CHECK_ARG(env, utf8Name);
 
     JSC::Identifier propertyName = identifierFromUtf8(vm, utf8Name);
     NAPI_RETURN_EARLY_IF_FALSE(env, !propertyName.isNull(), napi_generic_failure);
@@ -1218,9 +1225,9 @@ extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
         return napi_set_last_error(env, napi_generic_failure);
     }
 
-    napiRef->unref();
+    uint32_t count = napiRef->unref();
     if (result) [[likely]] {
-        *result = napiRef->refCount;
+        *result = count;
     }
     NAPI_RETURN_SUCCESS(env);
 }
@@ -1248,9 +1255,9 @@ extern "C" napi_status napi_reference_ref(napi_env env, napi_ref ref,
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
     NapiRef* napiRef = toJS(ref);
-    napiRef->ref();
+    uint32_t count = napiRef->ref();
     if (result) [[likely]] {
-        *result = napiRef->refCount;
+        *result = count;
     }
     NAPI_RETURN_SUCCESS(env);
 }

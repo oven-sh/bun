@@ -409,6 +409,23 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n3\n", stderr: "", exitCode: 0 });
     });
+
+    it("a reference of an exited worker is empty and has a count of 0, like Node", async () => {
+      const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_after_worker_exit.node"));
+      const code = `
+        const { Worker } = require("worker_threads");
+        const addon = require(${addon});
+        new Worker(${JSON.stringify(`require(${addon}).replaceRefs(false);`)}, { eval: true })
+          .on("exit", () => console.log(addon.describeStrongRef()));
+      `;
+      const run = async (exe: string) => {
+        await using proc = spawn({ cmd: [exe, "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      const expected = { stdout: "get=0,NULL ref=0,0 unref=0,0 unref=0,0", stderr: "", exitCode: 0 };
+      expect(await Promise.all([run(bunExe()), run(await nodeExeMatchingAbi())])).toEqual([expected, expected]);
+    });
     it("prevents underflow when unref called on zero refcount", async () => {
       // This tests the fix for napi_reference_unref underflow protection
       await checkSameOutput("test_ref_unref_underflow", []);
@@ -453,12 +470,16 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
   });
 
   describe("UTF-8 names", () => {
-    it("rejects length > INT_MAX", async () => {
-      const output = await checkSameOutput("test_napi_names_too_long", []);
+    it.each([
+      [2 ** 29 - 23, 9],
+      [2 ** 31 - 1, 9],
+      [2 ** 31, 1],
+    ])("rejects a length of %d without reading the name", async (length, status) => {
+      const output = await checkSameOutput("test_napi_names_too_long", [length]);
       expect(output.split(/\r?\n/)).toEqual([
-        "napi_create_function: status=1 pending=0",
-        "napi_define_class: status=1 pending=0",
-        "node_api_symbol_for: status=1 pending=0",
+        `napi_create_function: status=${status} pending=0`,
+        `napi_define_class: status=${status} pending=0`,
+        `node_api_symbol_for: status=${status} pending=0`,
       ]);
     });
 
@@ -1914,7 +1935,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
           `wrap finalizer: call_function=${status} pending=0`,
           `wrap finalizer: ${gated}`,
           "wrap finalizer: create_error=0 typeof=0 is_object=1 get_instance_data=0 data=ours pending=0",
-          "instance data finalizer: data=ours",
+          "instance data finalizer: data=ours get_instance_data=NULL",
           "instance data finalizer: escape_handle=0",
           `instance data finalizer: call_function=${status} pending=0`,
         ],
@@ -2724,6 +2745,9 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
       expect(output).toContain("napi_resolve_deferred(NULL) -> 1");
       expect(output).toContain("napi_reject_deferred(NULL) -> 1");
       expect(output).toContain("napi_resolve_deferred(undefined) -> 0");
+      expect(output).toContain("napi_resolve_deferred(NULL deferred, pending exception) -> 10");
+      expect(output).toContain("napi_set_named_property(undefined, NULL) -> 2");
+      expect(output).toContain("napi_has_named_property(undefined, NULL) -> 2");
     });
 
     it("returns napi_invalid_arg for NULL env / NULL out-param instead of crashing", async () => {

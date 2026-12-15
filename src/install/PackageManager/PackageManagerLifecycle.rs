@@ -6,7 +6,7 @@ use bstr::BStr;
 use bun_collections::ArrayHashMap;
 use bun_core::fmt::PathSep;
 use bun_core::fmt::PushFmt as _;
-use bun_core::{Output, ZBox, fmt as bun_fmt, handle_oom};
+use bun_core::{Output, ZBox, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
 use bun_paths::{EnvPath, Path};
 use bun_semver::string::Builder as SemverStringBuilder;
@@ -532,7 +532,7 @@ fn add_package_to_set(
     lockfile: &Lockfile,
     package_id: PackageID,
 ) {
-    if handle_oom(set.get_or_put(package_id)).found_existing {
+    if set.insert(package_id, ()).is_some() {
         return;
     }
     let mut visited = vec![false; lockfile.packages.len()];
@@ -555,7 +555,7 @@ fn add_package_to_set(
                 lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
                 &lockfile.packages.items_resolution()[dep_package_id as usize],
             ) {
-                let _ = handle_oom(set.get_or_put(dep_package_id));
+                set.insert(dep_package_id, ());
             }
         }
     }

@@ -73,14 +73,10 @@ impl ErrorReportRequest {
             frames.push(ZigStackFrame {
                 function_name: StringOrView::from_bytes(function_name),
                 source_url: StringOrView::from_bytes(file_name),
-                position: if line > 0 {
+                position: if let Some(line) = Ordinal::try_from_one_based(line) {
                     ZigStackFramePosition {
-                        line: Ordinal::from_one_based(line),
-                        column: if column < 1 {
-                            Ordinal::INVALID
-                        } else {
-                            Ordinal::from_one_based(column)
-                        },
+                        line,
+                        column: Ordinal::try_from_one_based(column).unwrap_or(Ordinal::INVALID),
                         line_start_byte: 0,
                     }
                 } else {
@@ -128,24 +124,18 @@ impl ErrorReportRequest {
             };
 
             // Get and cache the parsed source map
-            let gop = bun_core::handle_oom(parsed_source_maps.get_or_put(id));
-            if !gop.found_existing {
-                match dev.source_maps.get_parsed_source_map(id) {
-                    None => {
-                        bun_core::debug_warn!(
-                            "Failed to find mapping for {}, {}",
-                            bstr::BStr::new(source_url),
-                            id.get()
-                        );
-                        *gop.value_ptr = None;
-                        continue;
-                    }
-                    Some(psm) => {
-                        *gop.value_ptr = Some(psm);
-                    }
+            let parsed = parsed_source_maps.entry(id).or_insert_with(|| {
+                let parsed = dev.source_maps.get_parsed_source_map(id);
+                if parsed.is_none() {
+                    bun_core::debug_warn!(
+                        "Failed to find mapping for {}, {}",
+                        bstr::BStr::new(source_url),
+                        id.get()
+                    );
                 }
-            }
-            let Some(result) = &*gop.value_ptr else {
+                parsed
+            });
+            let Some(result) = &*parsed else {
                 continue;
             };
 

@@ -256,18 +256,9 @@ impl Snapshots {
     pub(crate) fn add_count(&mut self, expect: &Expect, format: Format, hint: &[u8]) -> Result<(Vec<u8>, usize), Error> {
         self.total += 1;
         let snapshot_name = Self::name_of(expect, format, hint)?;
-        // bun_collections::StringHashMap::get_or_put can't hand out `key_ptr`, so return the
-        // owned `snapshot_name` (same bytes as the interned key) instead.
-        let gop = self
-            .counts
-            .get_or_put(&snapshot_name)
-            .map_err(Error::from)?;
-        if gop.found_existing {
-            *gop.value_ptr += 1;
-        } else {
-            *gop.value_ptr = 1;
-        }
-        let count = *gop.value_ptr;
+        let count = self.counts.entry_ref(&snapshot_name).or_default();
+        *count += 1;
+        let count = *count;
         if let Some(parent) = expect.parent.as_ref()
             && let Some(buntest) = parent.bun_test()
             && let Some(sequence) = parent.phase.sequence(&buntest)

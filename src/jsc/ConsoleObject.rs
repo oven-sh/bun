@@ -4968,10 +4968,10 @@ pub mod formatter {
                     if let Some(children) = children_prop {
                         let tag = Tag::get(children, self.global_this)?;
 
-                        let print_children =
-                            matches!(tag.tag.tag(), Tag::String | Tag::JSX | Tag::Array);
-
-                        if print_children && !self.single_line {
+                        'children: {
+                            if self.single_line {
+                                break 'children;
+                            }
                             'print_children: {
                                 match tag.tag.tag() {
                                     Tag::String => {
@@ -5071,7 +5071,7 @@ pub mod formatter {
                                         write_indent_n(self.indent, writer.ctx)
                                             .expect("unreachable");
                                     }
-                                    _ => unreachable!(),
+                                    _ => break 'children,
                                 }
 
                                 writer.write_all(b"</");

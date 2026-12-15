@@ -444,7 +444,7 @@ impl<'a> PackageCollector<'a> {
         dep_id: DependencyID,
     ) -> Result<(), Error> {
         let pkg_id = self.manager.lockfile.buffers.resolutions[dep_id as usize];
-        if pkg_id == invalid_package_id || self.dedupe.get_or_put(pkg_id)?.found_existing {
+        if pkg_id == invalid_package_id || self.dedupe.insert(pkg_id, ()).is_some() {
             return Ok(());
         }
         self.queue.push_back(QueueItem {

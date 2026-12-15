@@ -881,6 +881,28 @@ impl<K, V, C, A: MapAllocator> ArrayHashMap<K, V, C, A> {
     {
         self.get_index_adapted(key, adapter).is_some()
     }
+
+    /// `entry` using `adapter` for hash/eql. A vacant entry inserts under `stored_key`.
+    #[inline]
+    pub fn entry_adapted<Q: ?Sized, Ad>(
+        &mut self,
+        key: &Q,
+        adapter: &Ad,
+        stored_key: K,
+    ) -> MapEntry<'_, K, V, C, A>
+    where
+        Ad: ArrayHashAdapter<Q, K>,
+    {
+        let hash = adapter.hash(key);
+        match self.find_hash(hash, |k, idx| adapter.eql(key, k, idx)) {
+            Some(idx) => MapEntry::Occupied(OccupiedEntry { map: self, idx }),
+            None => MapEntry::Vacant(VacantEntry {
+                map: self,
+                key: stored_key,
+                hash,
+            }),
+        }
+    }
 }
 
 impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
@@ -1026,7 +1048,7 @@ impl<K, V, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, C, A> {
 
     /// std-HashMap-compat `entry` API. Mirrors `std::collections::hash_map::Entry`
     /// closely enough that call sites written against the old std-alias compile
-    /// unchanged. Backed by the same single-hash lookup as `get_or_put`.
+    /// unchanged. Hashes `key` once.
     pub fn entry(&mut self, key: K) -> MapEntry<'_, K, V, C, A> {
         let h = self.ctx.hash(&key);
         if let Some(idx) = self.find_hash(h, |k, i| self.ctx.eql(&key, k, i)) {
@@ -1096,6 +1118,30 @@ impl<'a, K, V, C, A: MapAllocator> VacantEntry<'a, K, V, C, A> {
 }
 
 impl<'a, K, V, C, A: MapAllocator> MapEntry<'a, K, V, C, A> {
+    /// Position the entry has, or gets when it is inserted (indexmap parity).
+    #[inline]
+    pub fn index(&self) -> usize {
+        match self {
+            MapEntry::Occupied(o) => o.index(),
+            MapEntry::Vacant(v) => v.index(),
+        }
+    }
+    /// Insert or overwrite.
+    #[inline]
+    pub fn insert(self, value: V) -> &'a mut V {
+        match self {
+            MapEntry::Occupied(o) => {
+                let slot = o.into_mut();
+                *slot = value;
+                slot
+            }
+            MapEntry::Vacant(v) => v.insert(value),
+        }
+    }
+    #[inline]
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        self.or_insert_with(|| value)
+    }
     pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &'a mut V {
         match self {
             MapEntry::Occupied(o) => o.into_mut(),
@@ -1122,19 +1168,6 @@ impl<K, V: Default, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, 
         Ok(self.gop_at(i, false))
     }
 
-    /// Like [`get_or_put`] but skips the grow
-    /// check. Caller must have called `ensure_unused_capacity` first.
-    pub fn get_or_put_assume_capacity(&mut self, key: K) -> GetOrPutResult<'_, K, V> {
-        let h = self.ctx.hash(&key);
-        if let Some(i) = self.find_hash(h, |k, idx| self.ctx.eql(&key, k, idx)) {
-            return self.gop_at(i, true);
-        }
-        // PERF: `push_within_capacity` is unstable; `push` is a no-grow
-        // when the prior `ensure_unused_capacity` reserved the slot.
-        let i = self.push_entry(key, V::default(), h);
-        self.gop_at(i, false)
-    }
-
     /// Like `get_or_put` but writes `value` when absent.
     pub fn get_or_put_value(
         &mut self,
@@ -1146,27 +1179,6 @@ impl<K, V: Default, C: ArrayHashContext<K>, A: MapAllocator> ArrayHashMap<K, V, 
             *gop.value_ptr = value;
         }
         Ok(gop)
-    }
-}
-
-impl<K: Default, V: Default, C, A: MapAllocator> ArrayHashMap<K, V, C, A> {
-    /// Look up by `key` using `adapter` for hash/eql;
-    /// on miss, append a *defaulted* `K`/`V` pair — caller fills both via
-    /// `key_ptr` / `value_ptr`.
-    pub fn get_or_put_adapted<Q: ?Sized, Ad>(
-        &mut self,
-        key: &Q,
-        adapter: &Ad,
-    ) -> Result<GetOrPutResult<'_, K, V>, AllocError>
-    where
-        Ad: ArrayHashAdapter<Q, K>,
-    {
-        let h = adapter.hash(key);
-        if let Some(i) = self.find_hash(h, |k, idx| adapter.eql(key, k, idx)) {
-            return Ok(self.gop_at(i, true));
-        }
-        let i = self.push_entry(K::default(), V::default(), h);
-        Ok(self.gop_at(i, false))
     }
 }
 
@@ -1267,6 +1279,25 @@ impl<V, C: ArrayHashContext<[u8]> + Default, A: MapAllocator> StringArrayHashMap
     #[inline]
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
         self.get_ptr_mut(key)
+    }
+
+    /// `entry` for a borrowed key, which is copied only if it is not in the map.
+    #[inline]
+    pub fn entry_ref(
+        &mut self,
+        key: &[u8],
+    ) -> MapEntry<'_, Box<[u8], A>, V, BoxedSliceContext<C>, A> {
+        let hash = self.ctx.hash(key);
+        let found = self.inner.find_hash(hash, |k, i| self.ctx.eql(key, k, i));
+        let map = &mut self.inner;
+        match found {
+            Some(idx) => MapEntry::Occupied(OccupiedEntry { map, idx }),
+            None => MapEntry::Vacant(VacantEntry {
+                map,
+                key: box_key::<A>(key),
+                hash,
+            }),
+        }
     }
 
     pub fn insert(&mut self, key: &[u8], value: V) -> Option<V> {
@@ -1638,9 +1669,42 @@ pub struct VacantEntryRef<'a, 'k, V, A: Allocator + Default> {
     key: &'k [u8],
 }
 
-impl<V, A: Allocator + Default> VacantEntryRef<'_, '_, V, A> {
-    pub fn insert(self, value: V) {
-        (self.entry).insert_hashed_nocheck(self.hash, owned_key::<A>(self.key), value);
+impl<'a, V, A: Allocator + Default> VacantEntryRef<'a, '_, V, A> {
+    pub fn insert(self, value: V) -> &'a mut V {
+        let key = owned_key::<A>(self.key);
+        self.entry.insert_hashed_nocheck(self.hash, key, value).1
+    }
+}
+
+impl<'a, V, A: Allocator + Default> EntryRef<'a, '_, V, A> {
+    /// Insert or overwrite.
+    #[inline]
+    pub fn insert(self, value: V) -> &'a mut V {
+        match self {
+            EntryRef::Occupied(slot) => {
+                *slot = value;
+                slot
+            }
+            EntryRef::Vacant(v) => v.insert(value),
+        }
+    }
+    #[inline]
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        self.or_insert_with(|| value)
+    }
+    #[inline]
+    pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &'a mut V {
+        match self {
+            EntryRef::Occupied(value) => value,
+            EntryRef::Vacant(v) => v.insert(f()),
+        }
+    }
+    #[inline]
+    pub fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        self.or_insert_with(V::default)
     }
 }
 
@@ -1683,6 +1747,18 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
             }
         }
         Ok(())
+    }
+
+    /// `put`, returning the displaced value.
+    #[inline]
+    pub fn fetch_put(&mut self, key: &[u8], value: V) -> Option<V> {
+        match self.entry_ref(key) {
+            EntryRef::Occupied(old) => Some(core::mem::replace(old, value)),
+            EntryRef::Vacant(v) => {
+                v.insert(value);
+                None
+            }
+        }
     }
 
     /// Like hashbrown's, but inserting copies `key`, which need not be `'static`.
@@ -1905,9 +1981,7 @@ impl StringSet {
     /// Insert `key`, duping it on miss. Returns `Ok(())` whether or not the key
     /// was already present.
     pub fn insert(&mut self, key: &[u8]) -> Result<(), AllocError> {
-        // get_or_put already boxes `key` on miss.
-        let _ = self.map.get_or_put(key)?;
-        Ok(())
+        self.map.put(key, ())
     }
 
     #[inline]
@@ -2037,6 +2111,29 @@ mod index_tests {
             // SAFETY: forwarded; caller guarantees `ptr` came from `allocate`.
             unsafe { std::alloc::Global.deallocate(ptr, layout) }
         }
+    }
+
+    #[test]
+    fn entry_ref_copies_the_key_once() {
+        let mut ordered = StringArrayHashMap::<u32>::new();
+        assert!(matches!(ordered.entry_ref(b"a"), MapEntry::Vacant(_)));
+        assert_eq!(ordered.count(), 0);
+        assert_eq!(*ordered.entry_ref(b"a").or_insert(1), 1);
+        assert_eq!(ordered.entry_ref(b"b").index(), 1);
+        let key = ordered.keys()[0].as_ptr();
+        assert_eq!(*ordered.entry_ref(b"a").or_insert(2), 1);
+        assert_eq!(*ordered.entry_ref(b"a").insert(3), 3);
+        assert_eq!((ordered.count(), ordered.keys()[0].as_ptr()), (1, key));
+
+        let mut unordered = StringHashMap::<u32>::new();
+        assert!(matches!(unordered.entry_ref(b"a"), EntryRef::Vacant(_)));
+        assert_eq!(unordered.count(), 0);
+        assert_eq!(*unordered.entry_ref(b"a").or_default(), 0);
+        assert_eq!(*unordered.entry_ref(b"a").or_insert(1), 0);
+        assert_eq!(*unordered.entry_ref(b"a").insert(2), 2);
+        assert_eq!(unordered.fetch_put(b"a", 3), Some(2));
+        assert_eq!(unordered.fetch_put(b"b", 4), None);
+        assert_eq!(unordered.count(), 2);
     }
 
     #[test]

@@ -169,7 +169,6 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
     expect(await run(executable)).toEqual(ok);
   }, 120_000);
 
-
   describe("the table of lookups of a compiled thread", () => {
     let dir: ReturnType<typeof tempDir>;
     const executable = () => join(String(dir), "lookups");

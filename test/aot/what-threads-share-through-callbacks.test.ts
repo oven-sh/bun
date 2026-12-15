@@ -109,6 +109,24 @@ describe.concurrent("setTimeout", () => {
     expect(await analyze(program)).toEqual(isExact);
   });
 
+  test.each([
+    ["its callback", `setTimeout(change, 1).unref();`, { untracked: [] }],
+    ["its argument", `const timer = setTimeout(call => call(), 1, change); timer.unref.call(timer);`, {}],
+    ["what awaits it", `(async () => (await new Promise(done => setTimeout(done, 1).unref()), change()))();`, {}],
+    ["process.unref()", `process.unref(setTimeout(change, 1));`, {}],
+  ])("a join does not hand over what a timeout without a reference uses: %s", async (_, start, more) => {
+    const program = `
+      const list = new Thread(() => {
+        const list = [];
+        const change = () => list.push(1); // shared
+        ${start}
+        return list;
+      }).join();
+      for (let i = 0; i < 2000 && !list.includes(1); i++) await Bun.sleep(5); // shared
+      console.log(list.push(0) === 2); // shared`;
+    expect(await analyze(program)).toMatchObject({ ...missesNothing, ...more });
+  });
+
   test("a join does not hand over what a timer in the result uses", async () => {
     const program = `
       const [list, timer] = new Thread(() => {

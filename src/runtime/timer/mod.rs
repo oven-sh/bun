@@ -28,6 +28,7 @@ mod immediate_object;
 pub(crate) use immediate_object::ImmediateObject;
 
 mod across_threads;
+pub(crate) mod for_heirs;
 use across_threads::TimerIds;
 
 mod js_timer;
@@ -308,6 +309,7 @@ pub(crate) struct All {
     pub(crate) event_loop_delay: EventLoopDelayMonitor,
     pub(crate) fake_timers: FakeTimers,
     ids: TimerIds,
+    for_heirs: for_heirs::TimeoutsForHeirs,
     pub(crate) date_header_timer: DateHeaderTimer,
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
@@ -405,6 +407,7 @@ impl All {
             event_loop_delay: EventLoopDelayMonitor::default(),
             fake_timers: FakeTimers::default(),
             ids: TimerIds::new(),
+            for_heirs: Default::default(),
             date_header_timer: DateHeaderTimer::default(),
             wtf_timers: Guarded::init(TimerHeap::default()),
         }

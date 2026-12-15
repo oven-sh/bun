@@ -1973,10 +1973,12 @@ impl VirtualMachine {
             self.exit_on_uncaught_exception.set(true);
             return;
         }
+        let mut held_alarms = crate::js_threads::alarms::Held::take(self);
         ExitHandler::dispatch_on_before_exit(self);
         let mut dispatch = false;
         loop {
             while self.is_event_loop_alive() {
+                drop(held_alarms.take());
                 // A stop requested meanwhile (worker.terminate(), or process.exit()
                 // from a listener) ends the drain, as it ends the worker's main
                 // loop: what is still in flight is cancelled by teardown, and its
@@ -1996,6 +1998,7 @@ impl VirtualMachine {
             // the inner drain must not re-dispatch. The main-thread case already
             // hard-exits via `exit_on_uncaught_exception`; this covers workers.
             if dispatch && self.unhandled_error_counter.get() == 0 && self.script_allowed() {
+                held_alarms = crate::js_threads::alarms::Held::take(self);
                 ExitHandler::dispatch_on_before_exit(self);
                 dispatch = false;
 
@@ -2763,6 +2766,8 @@ pub struct RuntimeHooks {
     /// stopped; the VM keeps running).
     /// Releases `Strong`s, so it runs while the JSC heap is alive.
     pub cancel_timers: fn(vm: &VirtualMachine, only: Option<&crate::ScriptExecutionContext>),
+    pub leave_timeouts_to_heir: fn(vm: &VirtualMachine),
+    pub cancel_timeouts_of_heirs: fn(vm: &VirtualMachine),
     /// A `--hot` run ends, before `hot_reload_counter` moves on. The timers of the runs before it are kept.
     pub end_hot_run_timers: fn(vm: &VirtualMachine, cancel: CancelHotRunTimers),
     /// Close the per-VM global DNS resolver's client while all that its queries and polls touch is live. No-op when the resolver was

@@ -13,7 +13,7 @@ pub use runner::{Group, PostedFunction, post, post_to_owner, post_to_root};
 pub use shared_cell::SharedCell;
 
 #[path = "js_threads/alarms.rs"]
-pub(crate) mod alarms;
+pub mod alarms;
 #[path = "js_threads/job.rs"]
 pub(crate) mod job;
 #[path = "js_threads/loader.rs"]

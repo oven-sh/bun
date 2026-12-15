@@ -25,6 +25,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **d3** keeps its timers in one list, so `forceSimulation()` can loop forever. `Delaunay` has one edge stack, so it can return a wrong result.
 - **undici** from npm, which some packages bundle, has one WebAssembly parser. Only the first thread that uses it can make HTTP/1 requests, even with a lock, and the others get a `ConcurrentAccessError`. Use `fetch()`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package) and pass a `new Agent()` of that copy as the `dispatcher`.
 - **ioredis** and **redis** reconnect with a timer, which ends with the thread. If a client's socket is unref'd and its thread ends, the commands of the next thread hang. Create a client on each thread, and close it there. ioredis also passes callbacks through a module-level variable, so give each thread a copy of it, or use `Bun.RedisClient`.
+- **lru-cache** and **@isaacs/ttlcache** rely on a timer of the calling thread. While that thread blocks or computes, as a worker of a [pool](#a-thread-pool) does, entries don't expire on any thread, even under a lock. Pass `ttlResolution: 0` to lru-cache and `checkAgeOnGet: true` to ttlcache. The timers of ttlcache and of lru-cache's `ttlAutopurge` delete entries without your lock.
 - **pg** writes all messages through module-level buffers, so threads corrupt each other's queries, even with a `Pool` each. Use `Bun.SQL`, or give each thread a copy of the package and `await pool.end()` there. With `allowExitOnIdle` the thread can end without that, and the pool then emits `"error"` for each idle connection.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
@@ -401,7 +402,7 @@ When a thread rejects a promise that another thread created, the report of an un
 
 ### A thread pool
 
-This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous.
+This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous, and a timer that a job sets doesn't fire until the pool is closed.
 
 ```ts pool.ts icon="/icons/typescript.svg"
 class Pool {
@@ -459,6 +460,21 @@ class Pool {
 const pool = new Pool(4);
 console.log(await Promise.all([1, 2, 3].map(n => pool.run(() => n * n)))); // [ 1, 4, 9 ]
 pool.close();
+```
+
+If the jobs need timers, as **lru-cache** and **@isaacs/ttlcache** do, start a `Thread` for each job, or let the workers return to their event loops. That adds a few microseconds to each job:
+
+```ts
+async #work() {
+  for (;;) {
+    const job = await this.#lock.asyncHold(async () => {
+      while (this.#jobs.length === 0 && !this.#closed) await this.#changed.asyncWait(this.#lock);
+      return this.#jobs.shift();
+    });
+    if (!job) return;
+    job();
+  }
+}
 ```
 
 ## Modules
@@ -666,6 +682,8 @@ await new Thread(async () => {
 The thread that settles the promise must then wait with `asyncJoin()`. If it calls `join()`, neither can continue.
 
 An idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. If `fn` rejects with it, `asyncJoin()` does too, and on any other thread it's an ordinary error. If `fn` waits for `"end"` and not for `"error"`, it never settles, and `asyncJoin()` hangs.
+
+An unref'd `setTimeout()` still fires after its thread has ended, on a new thread, for as long as the process runs. It can be late while another such callback is slow, and like `AbortSignal.timeout()` it waits for the listeners of `"beforeExit"`. It keeps its `AsyncLocalStorage` context, but not the values of a `ThreadLocal`. By then the thread's sockets, channels and SQLite databases are closed, and an error from using one is uncaught, so clear a timeout that needs them. As on the main thread, a timeout that sets the next one goes on until you stop it. An unref'd `setInterval()` or `setImmediate()` ends with its thread, so start an interval that all threads rely on from the main thread.
 
 A timer that a `"close"` or `"error"` listener starts while its thread is ending never fires. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done.
 

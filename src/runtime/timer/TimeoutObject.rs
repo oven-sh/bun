@@ -14,9 +14,9 @@ use crate::jsc_hooks::{timer_all, timer_all_of};
 
 use super::across_threads::{NamedTimer, Request, SharedState, TimerIds};
 use super::js_timer::{self, Armed, WaitsIn};
-use super::{Clock, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
+use super::{Clock, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag, for_heirs};
 
-/// `Timeout`, declared in `Timer.bind.ts`. The JS object holds the only ref.
+/// `Timeout`, declared in `Timer.bind.ts`. Only the JS object and `for_heirs` hold a ref.
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct TimeoutObject {
     ref_count: RefCount<Self>,
@@ -35,7 +35,7 @@ pub(crate) struct TimeoutObject {
 const _: () = assert!(size_of::<TimeoutObject>() == 96);
 
 enum Phase {
-    /// Linked, or in its callback: the node's `state` says which.
+    /// Linked, as the node's `state` says, or else in its callback or in `for_heirs`.
     Live(Armed),
     /// New or fired. `refresh()` arms it.
     Idle,
@@ -104,7 +104,11 @@ impl TimeoutObject {
         self.kind.get() == Kind::SetInterval
     }
 
-    fn node(&self) -> *const EventLoopTimer {
+    pub(super) fn is_unreferenced_timeout(&self) -> bool {
+        !self.repeats() && matches!(self.phase.get(), Phase::Live(armed) if !armed.holds_loop())
+    }
+
+    pub(super) fn node(&self) -> *const EventLoopTimer {
         ScriptTimer::node(&raw const self.event_loop_timer)
     }
 
@@ -197,6 +201,7 @@ impl TimeoutObject {
     #[inline(never)]
     fn cancel_with_threads(&self, this: JSValue) {
         if !self.ask_owner(this, Request::Cancel) {
+            for_heirs::take_back(self.id);
             self.cancel();
         }
     }
@@ -234,6 +239,7 @@ impl TimeoutObject {
     fn catch_up(global: &JSGlobalObject, this: JSValue) -> JsResult<()> {
         let (timer, vm) = (js::from_js(&this).expect("this thread's"), global.bun_vm());
         timer.shared.take(Request::CatchUp);
+        for_heirs::take_back(timer.id);
         if timer.shared.has(Request::Cancel) {
             timer.cancel();
         }
@@ -355,6 +361,9 @@ impl TimeoutObject {
         if !self.shared.refd() {
             self.shared.set_refd(true);
             if !self.ask_owner(this, Request::CatchUp) {
+                if js_threads::enabled() {
+                    for_heirs::take_back(self.id);
+                }
                 self.hold_loop(VirtualMachine::get());
             }
         }

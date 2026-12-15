@@ -352,6 +352,124 @@ describe("the timer of another thread", () => {
   );
 });
 
+describe("an unref'd timeout whose thread has ended", () => {
+  const until = `
+    function until(isDone) {
+      for (const deadline = Date.now() + 20_000; !isDone() && Date.now() < deadline; ) Bun.sleepSync(1);
+    }`;
+
+  prints(
+    "fires in order, with its context and its thread's objects, while the main thread is blocked",
+    `${until}
+     const storage = new (require("node:async_hooks").AsyncLocalStorage)(), log = [];
+     new Thread(() => storage.run("store", () => {
+       const own = new EventTarget();
+       for (let i = 0; i < 4; i++) setTimeout(i => log.push(i), 50, i).unref();
+       setTimeout(() => log.push(storage.getStore() + " " + own.dispatchEvent(new Event("x"))), 60).unref();
+     })).join();
+     until(() => log.length === 5);
+     console.log(...log);`,
+    ["0 1 2 3 store true"],
+  );
+
+  prints(
+    "can set the next one, or refresh itself",
+    `${until}
+     let set = 0, refreshed = 0;
+     new Thread(() => {
+       (function next() { if (++set < 5) setTimeout(next, 5).unref(); })();
+       const timer = setTimeout(() => ++refreshed < 5 && timer.refresh(), 5).unref();
+     }).join();
+     until(() => set + refreshed === 10);
+     console.log(set, refreshed);`,
+    ["5 5"],
+  );
+
+  prints(
+    "can be cleared and refreshed",
+    `${until}
+     const log = [], start = performance.now();
+     const [first, second, third, fourth] = new Thread(() => {
+       const timers = ["a", "b", "c", "d", "e"].map(name => setTimeout(() => log.push(name), 1000).unref());
+       setTimeout(() => clearTimeout(timers[4]), 20).unref();
+       return timers;
+     }).join();
+     clearTimeout(first);
+     clearTimeout(+second);
+     Bun.sleepSync(5);
+     third.refresh();
+     const wasInTime = performance.now() - start < 1000;
+     until(() => third._destroyed && fourth._destroyed);
+     console.log(wasInTime ? log.join() : "d,c");`,
+    ["d,c"],
+  );
+
+  prints(
+    "keeps the process alive after ref()",
+    `new Thread(() => setTimeout(() => console.log("fired"), 100).unref()).join().ref();`,
+    ["fired"],
+  );
+
+  for (const [later, env] of [
+    ["setTimeout(callback, 1).unref()", undefined],
+    ["setTimeout(callback, 1).unref()", { BUN_DESTRUCT_VM_ON_EXIT: "1" }],
+    ["AbortSignal.timeout(1).onabort = callback", undefined],
+  ] as const) {
+    prints(
+      `delays neither the join nor the exit${env ? " that destroys the VM" : ""}: ${later}`,
+      `${until}
+       let turns = 0;
+       const timer = new Thread(() => setTimeout(() => console.log("fired"), 1e6).unref()).join();
+       // At any time some of these are running.
+       const later = callback => void (${later});
+       const next = i => later(() => (turns++, Bun.sleepSync(10 + i), next(i)));
+       for (let i = 0; i < 32; i++) new Thread(next, i).join();
+       until(() => turns > 50);
+       console.log(turns > 50, timer._destroyed);
+       process.on("beforeExit", () => Bun.sleepSync(30));
+       setTimeout(() => (console.log("still running"), process.exit(1)), 20_000).unref();`,
+      ["true false"],
+      { env },
+    );
+  }
+
+  prints(
+    "is dropped if a listener sets it while the thread is ending",
+    `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+     const { hostname, port } = server, timers = [];
+     const set = () => void timers.push(setTimeout(() => {}, 1e6).unref());
+     await new Thread(async () => {
+       set();
+       (await Bun.connect({ hostname, port, socket: { data() {}, close: set } })).unref();
+     }).asyncJoin();
+     console.log(...timers.map(timer => timer._destroyed));`,
+    ["false true"],
+  );
+
+  test.concurrent("does not fire in the next isolated file", async () => {
+    const file = `${until}
+      import { expect, test } from "bun:test";
+      import { existsSync, writeFileSync } from "node:fs";
+      test("a", () => {
+        const isFirst = !existsSync("first");
+        writeFileSync(isFirst ? "first" : "second", "");
+        let turns = 0;
+        function next() {
+          if (isFirst && existsSync("second")) console.error("stale timeout");
+          turns++;
+          setTimeout(next, 5).unref();
+        }
+        new Thread(next).join();
+        until(() => turns > 10);
+        expect(turns).toBeGreaterThan(10);
+      }, 30_000);`;
+    const files = { "a.test.js": file, "b.test.js": file };
+    const { stderr, exitCode } = await run("", { files, args: ["test", "--useJSThreads", "--isolate"] });
+    expect(stderr.match(/^stale timeout|\d+ (pass|fail)/gm)).toEqual(["2 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+});
+
 describe.each([
   ["exit", undefined],
   ["exit that destroys the VM", { BUN_DESTRUCT_VM_ON_EXIT: "1" }],

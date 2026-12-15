@@ -94,7 +94,8 @@ impl AbortSignalTimeout {
         let deadline = timeout.event_loop_timer.next.get();
         timeout.event_loop_timer.disarm();
         let alarm = timeout.alarm.get_or_init(|| Arc::new(AtomicPtr::new(this)));
-        alarms::try_set(vm, deadline, Arc::downgrade(alarm))
+        let mut timer = Some((deadline, alarms::Timer::OfSignal(Arc::downgrade(alarm))));
+        alarms::try_set(vm, &mut || timer.take())
     }
 
     pub(crate) fn run_on_heir(

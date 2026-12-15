@@ -624,6 +624,7 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
     if let Some(rare) = vm.rare_data.get() {
         rare.node_quic_callbacks.clear();
     }
+    (runtime_hooks().cancel_timeouts_of_heirs)(vm);
 }
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)
@@ -834,6 +835,9 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
 /// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
 /// listeners start, which is often a timer to connect again.
 fn close_what_is_left(vm: &VirtualMachine) {
+    if vm.script_allowed() {
+        (runtime_hooks().leave_timeouts_to_heir)(vm);
+    }
     let _ending = vm.is_ending_js_thread.raise_for_scope();
     let steps: [fn(&VirtualMachine); 3] = [
         VirtualMachine::tick,
@@ -943,6 +947,7 @@ pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
 pub fn will_destroy_vm(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
+    (runtime_hooks().cancel_timeouts_of_heirs)(vm);
     seats::will_destroy_vm(vm);
     vm.stop_js_thread();
 }

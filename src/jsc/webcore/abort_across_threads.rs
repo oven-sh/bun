@@ -488,7 +488,7 @@ pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, obj
 
 pub enum AbortCatchUpTask {
     Backlog { owner: u64, _token: Arc<()> },
-    Timeout(alarms::WeakTimeout),
+    Alarm(alarms::Ringing),
 }
 
 impl BoxedTask for AbortCatchUpTask {
@@ -506,7 +506,7 @@ impl AbortCatchUpTask {
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         match self {
             Self::Backlog { owner, .. } => run_backlog(global, owner),
-            Self::Timeout(timeout) => crate::AbortSignalTimeout::run_on_heir(&timeout, global),
+            Self::Alarm(alarm) => alarm.run(global),
         }
     }
 }

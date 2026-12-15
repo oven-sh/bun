@@ -161,7 +161,7 @@ const SHARED_TAIL_PARAMS: &[ParamType] = &[
         "--minimum-release-age <NUM>           Only install packages published at least N seconds ago (security feature)"
     ),
     clap::param!(
-        "--minimum-release-age-excludes <STR>...  Packages exempt from --minimum-release-age (comma-separated or repeated; replaces the bunfig.toml list)"
+        "--minimum-release-age-excludes <STR>...  Packages exempt from --minimum-release-age, or globs such as @myorg/* (comma-separated or repeated; replaces the bunfig.toml list)"
     ),
     clap::param!(
         "--cpu <STR>...                        Override CPU architecture for optional dependencies (e.g., x64, arm64, * for all)"

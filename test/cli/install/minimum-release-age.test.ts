@@ -1809,6 +1809,68 @@ describe("minimum-release-age", () => {
         expect(exitCode).toBe(0);
       });
 
+      // https://github.com/oven-sh/bun/issues/23689
+      describe("patterns", () => {
+        const dependencies = { "@scope/scoped-package": "*", "excluded-package": "*", "regular-package": "*" };
+        const gated = {
+          "@scope/scoped-package": "@scope/scoped-package@1.5.0",
+          "excluded-package": "excluded-package@1.0.0",
+          "regular-package": "regular-package@2.1.0",
+        };
+        test.concurrent.each<[string[], Record<string, string>]>([
+          [["@scope/*"], { ...gated, "@scope/scoped-package": "@scope/scoped-package@2.0.0" }],
+          [["@scope/scoped-*"], { ...gated, "@scope/scoped-package": "@scope/scoped-package@2.0.0" }],
+          [["excluded-*"], { ...gated, "excluded-package": "excluded-package@1.0.1" }],
+          // As in `bun update`, `*` doesn't cross the `/` of a scoped name.
+          [
+            ["*package"],
+            {
+              ...gated,
+              "excluded-package": "excluded-package@1.0.1",
+              "regular-package": "regular-package@3.0.0",
+            },
+          ],
+          [
+            ["*"],
+            {
+              "@scope/scoped-package": "@scope/scoped-package@2.0.0",
+              "excluded-package": "excluded-package@1.0.1",
+              "regular-package": "regular-package@3.0.0",
+            },
+          ],
+          [["@other/*", "other-*"], gated],
+          [["@scope/scoped-*@2.0.0"], { ...gated, "@scope/scoped-package": "@scope/scoped-package@2.0.0" }],
+          [["@scope/*@1.0.0"], gated],
+        ])("%j", async (entries, expected) => {
+          using dir = project("pattern", dependencies, 5, entries);
+          const { stderr, exitCode, resolved } = await install(String(dir));
+          expect(stderr).not.toContain("error:");
+          expect(stderr).not.toContain("minimumReleaseAgeExcludes");
+          expect(resolved).toEqual(expected);
+          expect(exitCode).toBe(0);
+        });
+
+        test.concurrent("negated entries and versions on an unscoped pattern are ignored with a warning", async () => {
+          using dir = project("pattern-malformed", dependencies, 5, [
+            "!regular-package",
+            "*@1.0.1",
+            "excluded-*@1.0.1",
+            "@*/scoped-package@2.0.0",
+          ]);
+          const { stderr, exitCode, resolved } = await install(String(dir));
+          expect(stderr).not.toContain("error:");
+          expect(stderr.split(/\r?\n/).filter(line => line.includes("minimumReleaseAgeExcludes"))).toEqual([
+            `warn: ignoring minimumReleaseAgeExcludes entry "!regular-package": an entry cannot start with "!"`,
+            ...["*@1.0.1", "excluded-*@1.0.1", "@*/scoped-package@2.0.0"].map(
+              entry =>
+                `warn: ignoring minimumReleaseAgeExcludes entry "${entry}": only a pattern after a scope can have versions, e.g. "@scope/name-*@1.2.3"`,
+            ),
+          ]);
+          expect(resolved).toEqual(gated);
+          expect(exitCode).toBe(0);
+        });
+      });
+
       // Without the flag's declaration its value is a positional: `bun install --minimum-release-age-excludes x` = `bun add x`.
       describe("--minimum-release-age-excludes", () => {
         const gated = { "excluded-package": "excluded-package@1.0.0", "regular-package": "regular-package@2.1.0" };
@@ -1860,6 +1922,12 @@ describe("minimum-release-age", () => {
             [],
             ["--minimum-release-age-excludes", "regular-package@2.9.9 || 3.0.0"],
             { ...gated, "regular-package": "regular-package@3.0.0" },
+          ],
+          [
+            "a pattern",
+            [],
+            ["--minimum-release-age-excludes", "excluded-*"],
+            { ...gated, "excluded-package": "excluded-package@1.0.1" },
           ],
         ])("%s", async (name, bunfigList, args, expected) => {
           using dir = project(

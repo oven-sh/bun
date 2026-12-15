@@ -17,7 +17,9 @@ use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
 use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
 use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, PackageID, PackageManager, PackageNameHash, invalid_package_id};
+use crate::{
+    DependencyID, PackageID, PackageManager, PackageNameHash, invalid_package_id, name_glob,
+};
 
 /// Which workspaces a `bun update` may re-resolve and rewrite; a non-workspace package's rows are in scope when one of those workspaces reaches it.
 pub struct UpdateScope<'a> {
@@ -199,7 +201,7 @@ pub fn selects(groups: UpdateGroups, behavior: Behavior) -> bool {
 }
 
 fn is_pattern(arg: &[u8]) -> bool {
-    arg.starts_with(b"!") || strings::contains_char(arg, b'*')
+    arg.starts_with(b"!") || name_glob::is_glob(arg)
 }
 
 struct Pattern {
@@ -250,16 +252,6 @@ fn name_of_plain_arg(arg: &[u8]) -> &[u8] {
     match strings::index_of_char_usize(&arg[1.min(arg.len())..], b'@') {
         Some(i) => &arg[..i + 1],
         None => arg,
-    }
-}
-
-fn matches(glob: &bun_glob::Prepared<&[u8]>, name: &[u8]) -> bool {
-    if glob.pattern() == b"*" {
-        true
-    } else if strings::contains_char(glob.pattern(), b'*') {
-        glob.r#match(name).matches()
-    } else {
-        glob.pattern() == name
     }
 }
 
@@ -462,8 +454,8 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                     .all(|p| matches!(p.kind, PatternKind::Negated));
                 let mut excluded = false;
                 for pattern in patterns.iter_mut() {
-                    if !matches(&pattern.glob, real)
-                        && !(alias != real && matches(&pattern.glob, alias))
+                    if !name_glob::matches(&pattern.glob, real)
+                        && !(alias != real && name_glob::matches(&pattern.glob, alias))
                     {
                         continue;
                     }

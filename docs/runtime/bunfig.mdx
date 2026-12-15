@@ -1274,13 +1274,13 @@ See [Minimum release age](/pm/cli/install#minimum-release-age).
 
 ### `install.minimumReleaseAgeExcludes`
 
-An array of packages that are exempt from the `minimumReleaseAge` check. A package name exempts every version of the package; `name@version` (or `name@1.0.0 || 1.0.1`) exempts only the listed exact versions. Default `[]`. The `--minimum-release-age-excludes` flag replaces this list.
+An array of packages that are exempt from the `minimumReleaseAge` check. A package name exempts every version of the package. A glob, such as `@myorg/*`, exempts every package it matches. `name@version` (or `name@1.0.0 || 1.0.1`) exempts only the listed exact versions. Default `[]`. The `--minimum-release-age-excludes` flag replaces this list.
 
 ```toml title="bunfig.toml" icon="settings"
 [install]
 minimumReleaseAge = 259200
-# Every version of @types/bun, and only typescript 5.4.5, bypass the 3-day minimum age requirement
-minimumReleaseAgeExcludes = ["@types/bun", "typescript@5.4.5"]
+# Every version of @types/bun and of the @myorg packages, and only typescript 5.4.5, bypass the 3-day minimum age requirement
+minimumReleaseAgeExcludes = ["@types/bun", "@myorg/*", "typescript@5.4.5"]
 ```
 
 See [Minimum release age](/pm/cli/install#minimum-release-age).

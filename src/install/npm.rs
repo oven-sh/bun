@@ -20,6 +20,7 @@ use crate::bin::{self, Bin};
 use crate::bun_fs::FileSystem;
 use crate::external_slice::ExternalPackageNameHashList;
 use crate::integrity::Integrity;
+use crate::name_glob;
 use crate::package_manager::THREAD_POOL;
 use crate::package_manager::directories::TemporaryDirectory;
 use crate::{
@@ -1636,38 +1637,91 @@ impl FindResult<'_> {
 }
 
 /// Uses pnpm's grammar: `name` exempts a package, and `name@1.2.3 || 1.2.4` only exempts those
-/// versions.
-pub struct MinimumReleaseAgeExcludes(Vec<(&'static [u8], Option<Semver::Version>)>);
+/// versions. The name can be a glob, such as `@myorg/*`, as in `bun update`.
+pub struct MinimumReleaseAgeExcludes(Vec<Excluded>);
+
+struct Excluded {
+    name: &'static [u8],
+    glob: bun_glob::Prepared<&'static [u8]>,
+    version: Option<Semver::Version>,
+}
+
+impl Excluded {
+    fn new(name: &'static [u8], version: Option<Semver::Version>) -> Excluded {
+        Excluded {
+            name,
+            glob: bun_glob::Prepared::new(name),
+            version,
+        }
+    }
+}
+
+/// As in pnpm, a pattern takes versions only after a literal scope, as in `@myorg/tool-*@1.2.3`:
+/// `*@1.2.3` would exempt that version of every package.
+fn can_take_versions(name: &[u8]) -> bool {
+    if !name_glob::is_glob(name) {
+        return true;
+    }
+    let Some((scope, basename)) = name
+        .strip_prefix(b"@")
+        .and_then(|name| strings::split_once_char(name, b'/'))
+    else {
+        return false;
+    };
+    !scope.is_empty() && !name_glob::is_glob(scope) && !strings::contains_char(basename, b'/')
+}
 
 impl MinimumReleaseAgeExcludes {
     /// A malformed entry (`foo@`, `foo@^1`) is dropped with a warning, never widened to the name.
     pub(crate) fn parse(entries: &[&'static [u8]], log: &bun_ast::Log) -> Self {
+        let warn = |entry: &[u8], reason: core::fmt::Arguments<'_>| {
+            log.add_warning_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "ignoring minimumReleaseAgeExcludes entry {}: {reason}",
+                    bun_fmt::EscapeControlChars(bun_fmt::quote(entry)),
+                ),
+            );
+        };
         let mut list = Vec::new();
         for &entry in entries {
+            // In pnpm, `!foo` exempts every package but `foo`.
+            if strings::starts_with_char(entry, b'!') {
+                warn(entry, format_args!("an entry cannot start with \"!\""));
+                continue;
+            }
             // Skip a scope's leading `@` so `@types/node@20.0.0` splits after the name.
             let name_start = usize::from(strings::starts_with_char(entry, b'@'));
             let Some(at) = strings::index_of_char_usize(&entry[name_start..], b'@') else {
-                list.push((entry, None));
+                list.push(Excluded::new(entry, None));
                 continue;
             };
             let (name, specs) = (&entry[..name_start + at], &entry[name_start + at + 1..]);
+            if !can_take_versions(name) {
+                warn(
+                    entry,
+                    format_args!(
+                        "only a pattern after a scope can have versions, e.g. \"@scope/name-*@1.2.3\""
+                    ),
+                );
+                continue;
+            }
             let first_of_entry = list.len();
             for spec in strings::split(specs, b"||") {
                 let Some(version) = Semver::Version::parse_exact(SlicedString::init(spec, spec))
                 else {
                     list.truncate(first_of_entry);
-                    log.add_warning_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
+                    warn(
+                        entry,
                         format_args!(
-                            "ignoring minimumReleaseAgeExcludes entry {}: expected a package name or exact versions, e.g. \"{name}@1.2.3\" or \"{name}@1.2.3 || 1.2.4\"",
-                            bun_fmt::EscapeControlChars(bun_fmt::quote(entry)),
+                            "expected a package name or exact versions, e.g. \"{name}@1.2.3\" or \"{name}@1.2.3 || 1.2.4\"",
                             name = bun_fmt::escape_control_chars(name),
                         ),
                     );
                     break;
                 };
-                list.push((name, Some(version)));
+                list.push(Excluded::new(name, Some(version)));
             }
         }
         MinimumReleaseAgeExcludes(list)
@@ -1678,15 +1732,22 @@ impl MinimumReleaseAgeExcludes {
         base: Option<&Self>,
         names: impl IntoIterator<Item = &'static [u8]>,
     ) -> Self {
-        let mut list = base.map_or_else(Vec::new, |base| base.0.clone());
-        list.extend(names.into_iter().map(|name| (name, None)));
-        MinimumReleaseAgeExcludes(list)
+        let base = base.map_or(&[][..], |base| &base.0);
+        let base = base.iter().map(|e| Excluded::new(e.name, e.version));
+        let names = names.into_iter().map(|name| Excluded::new(name, None));
+        MinimumReleaseAgeExcludes(base.chain(names).collect())
     }
 
     fn excludes_version(&self, name: &[u8], version: Semver::Version) -> bool {
         self.0
             .iter()
-            .any(|&(p, v)| p == name && v.is_some_and(|v| v.eql(version)))
+            .any(|e| e.version.is_some_and(|v| v.eql(version)) && name_glob::matches(&e.glob, name))
+    }
+
+    fn excludes_every_version(&self, name: &[u8]) -> bool {
+        self.0
+            .iter()
+            .any(|e| e.version.is_none() && name_glob::matches(&e.glob, name))
     }
 }
 
@@ -1775,7 +1836,7 @@ impl PackageManifest {
         &self,
         exclusions: Option<&MinimumReleaseAgeExcludes>,
     ) -> bool {
-        exclusions.is_some_and(|e| (e.0.iter()).any(|&(p, v)| p == self.name() && v.is_none()))
+        exclusions.is_some_and(|e| e.excludes_every_version(self.name()))
     }
 
     /// Too recent for the gate and not listed in `exclusions`.

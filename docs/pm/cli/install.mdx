@@ -324,10 +324,11 @@ minimumReleaseAge = 259200 # seconds
 minimumReleaseAgeExcludes = ["@types/node", "typescript@5.4.5", "esbuild@0.21.4 || 0.21.5"]
 ```
 
-`minimumReleaseAgeExcludes` takes two kinds of entries:
+`minimumReleaseAgeExcludes` takes three kinds of entries:
 
 - A package name, such as `"typescript"`, exempts every version of the package.
-- A name with exact versions, such as `"typescript@5.4.5"` or `"esbuild@0.21.4 || 0.21.5"`, exempts only those versions, so you can take one release early. An entry with a range, such as `"typescript@^5"`, is ignored with a warning.
+- A glob, such as `"@myorg/*"` or `"@oxlint/binding-*"`, exempts every package it matches. Bun reads a name with `*` as a glob, as in `bun update`. `*` doesn't match the `/` of a scoped name, but `"*"` on its own matches every package. An entry that starts with `!` is ignored with a warning.
+- A name with exact versions, such as `"typescript@5.4.5"` or `"esbuild@0.21.4 || 0.21.5"`, exempts only those versions, so you can take one release early. An entry with a range, such as `"typescript@^5"`, is ignored with a warning. A glob can have versions only after a scope, as in `"@myorg/tool-*@1.2.3"`. Bun ignores `"*@1.2.3"` with a warning.
 
 The gate applies to direct and transitive dependencies when Bun resolves a version. Versions already in `bun.lock` stay as they are.
 

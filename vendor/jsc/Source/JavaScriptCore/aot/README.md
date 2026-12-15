@@ -54,7 +54,7 @@ Whole programs need the front end, so they are in oven-sh/bun, under `test/aot`.
 | Build | What it catches | How |
 | --- | --- | --- |
 | musl with assertions, `-O0`, `ninja -k 0` | What libstdc++ on Alpine does not accept, and code inside `ASSERT` that no longer compiles | `--target=x86_64-alpine-linux-musl --sysroot=<an Alpine root>`, `-DENABLE_ASSERTS=ON` |
-| The hardened lanes' defines, syntax only | Code under `BUN_HARDENED`, `ENABLE_AOT_POSITION_INDEPENDENT_IMAGE`, `ENABLE_AOT_GUARDED_PAGES`, and on ARM64 `ENABLE_RETURN_ADDRESS_SIGNING` | the flags are `HARDENING` and `SIGNED_RETURN_ADDRESSES` in `.github/scripts/lanes.mjs`; `clang -fsyntax-only` over the sources of `aot/` |
+| The hardened lanes' defines, syntax only | Code under `BUN_HARDENED`, `ENABLE_AOT_POSITION_INDEPENDENT_IMAGE`, `ENABLE_AOT_GUARDED_PAGES`, and on ARM64 `ENABLE_RETURN_ADDRESS_SIGNING` and `ENABLE_BRANCH_TARGET_IDENTIFICATION` | the flags are `HARDENING` and `BRANCH_PROTECTION` in `.github/scripts/lanes.mjs`; `clang -fsyntax-only` over the sources of `aot/` |
 | x64 glibc with ThinLTO, then the checks after the link | `Tools/Scripts/check-classinfo-uniqueness.py`, `Tools/Scripts/aot/find-structures-decoded-behind-calls.py` | |
 
 `Tools/Scripts/aot/check-includes.py` needs no whole build.
@@ -97,6 +97,31 @@ A mistake in these ends the process or misses a comparison on a processor with p
 `llint/LowLevelInterpreterAOT.asm` is included between `beginSigningLinkRegister` and `endSigningLinkRegister`, where offlineasm keeps the same rules (`Tools/Scripts/aot/test-offlineasm-signing.rb`). The rest of LLInt and the JITs sign by hand, as for ARM64E. All of them enter each other with a plain link register.
 
 Not signed: the targets of calls and jumps through memory (the words of closures, the table of the run time, slot handlers, leaf steps of generators, the places that Yarr backtracks to, the handler that the unwinder hands to `Catch`, and any other label whose address is kept without going through the link register), what the unwinder remembers of call sites (`CallSiteCache`), the mark in the place of a return address in the frame that a stub lays out for a host function (nothing returns to it), saved frame pointers and other saved registers, and the registers that the kernel saves for a signal. A signed word can be used again at the same address. The assembler does not look at words that are put in its buffer or in a `RelocatableCode` as data. Nor does it keep anyone from taking the signature off a copy by arithmetic, as keeping only 32 bits of it does, and jumping through that register.
+
+## Branch target identification
+
+With `ENABLE(BRANCH_TARGET_IDENTIFICATION)` (ARM64 Linux, on in the hardened lanes) the targets of indirect branches in an image start with `BTI`, and its code is mapped with `PROT_BTI`. An indirect branch to any other instruction of the image ends the process with `SIGILL`. As with signing there is no option, and `BTI` is a hint: on a processor without `FEAT_BTI` nothing is checked. Nor is it in a sandbox that refuses `PROT_BTI`, or both `mprotect()` and `mmap()` with `PROT_EXEC`.
+
+The assembler cannot do this by itself, because it does not know which labels have their address taken. The code that takes one calls one of these directly behind the label:
+
+| A place that is entered by | calls | which emits |
+| --- | --- | --- |
+| an indirect call or tail call: entries of functions, stubs, leaf steps, regular expressions, FFI and WebAssembly code, and where a frame that lies on the heap resumes | `emitIndirectCallTarget()` | `BTI c`, or nothing if `PACIBSP` comes next: Linux has that accept the same branches |
+| an indirect jump inside a function or into one: jump tables, handlers, the places that Yarr backtracks to | `emitIndirectJumpTarget()` | `BTI j` |
+| both | `emitIndirectCallOrJumpTarget()` | `BTI jc` |
+| a return, also into a frame that was copied back to the stack | nothing | `RET` is not checked, and `BR x30` is emitted as `RET`. The address is signed |
+
+`BTI c` accepts `BLR`, `BR` through x16 or x17, and any `BR` that comes from a page without `PROT_BTI`. `BTI j` accepts any `BR`. So `farJump()` goes through x16, but to a register with `JSSwitchPtrTag` or `ExceptionHandlerPtrTag`, which then cannot reach a `BTI c`.
+
+What this asks of new code:
+
+- Emit a target at a label whose address is loaded, stored or written into a table. The compiler stops at an entry, a case of a jump table or a handler without one (`isValidIndirectCallTarget()`, `isValidIndirectJumpTarget()`).
+- Say in `indirectEntryOf()` which stub is entered by an indirect branch. `loadStubAddressForIndirectCall()` and `StubBlob::offsetForIndirectCall()` ask it, `loadStubAddressForComparison()` and `offsetOf()` do not.
+- Do not keep a value in x16 across a `farJump()`.
+
+offlineasm inserts `BTI` at every label of LLInt that C++ can name or whose address the code takes. A `jmp` through a register with a tag goes through x16 (`Tools/Scripts/aot/test-offlineasm-bti.rb`). The processor checks the engine's own code only where the embedder maps it with `PROT_BTI`, as `jsc` does (`shell/BTI.ld`, `Tools/Scripts/check-indirect-branch-targets.py`).
+
+Not checked: the memory of the JITs, and shared libraries that the loader maps without `PROT_BTI`. Every function that saves its link register is a valid call target, whether its address is taken or not, and so is any `PACIBSP` in the middle of one. Every entry has a `BTI`, also one that only `BL` names or that the spill of the argument registers falls into. `BTI` does not say who may branch to it, and Yarr backtracks through x16, which every `BTI` accepts. A veneer to a place without one ends in `RET x16`.
 
 ## Rules
 

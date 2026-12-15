@@ -11,6 +11,7 @@
 #include "AOTImage.h"
 #include "AOTLoadedObject.h"
 #include "AOTRuntimeReporter.h"
+#include "CPU.h"
 #include "Options.h"
 #include "ReservedRangeHeap.h"
 #include "WasmCodeInImage.h"
@@ -181,14 +182,14 @@ static void* mapCode(intptr_t descriptor, int64_t fileOffset, size_t size, size_
     int fileDescriptor = static_cast<int>(descriptor);
 #if OS(LINUX)
     if (size == executableSize) {
-        void* code = mapAtAddressForCode(size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fileDescriptor, fileOffset);
+        void* code = mapAtAddressForCode(size, protectionForCodeWithBTI(), MAP_PRIVATE, fileDescriptor, fileOffset);
         return code == MAP_FAILED ? nullptr : code;
     }
 #endif
     void* code = mapAtAddressForCode(size, PROT_READ, MAP_PRIVATE, fileDescriptor, fileOffset);
     if (code == MAP_FAILED)
         return nullptr;
-    bool isExecutable = mmap(code, executableSize, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fileDescriptor, fileOffset) != MAP_FAILED;
+    bool isExecutable = mmap(code, executableSize, protectionForCodeWithBTI(), MAP_PRIVATE | MAP_FIXED, fileDescriptor, fileOffset) != MAP_FAILED;
 #if !OS(LINUX)
     if (!isExecutable && errno == EPERM)
         isExecutable = !mprotect(code, executableSize, PROT_READ | PROT_EXEC);
@@ -521,6 +522,19 @@ static bool isLoadedAsItsHeaderSays(std::span<const uint8_t> bytes, const ImageH
         && liesInOneSegmentOfExecutable(bytes.subspan(endOfExecutedPart, header.size - endOfExecutedPart), false);
 }
 
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+static void enableBTIOnLoadedCode(std::span<const uint8_t> executableCode, const std::optional<Image::PositionInFile>& position, size_t codeOffset)
+{
+    auto* code = const_cast<uint8_t*>(executableCode.data());
+    const int protection = protectionForCodeWithBTI();
+    // An inherited seccomp filter may refuse mprotect() with PROT_EXEC. Where it refuses mmap() too, the code runs without BTI.
+    if (protection != (PROT_READ | PROT_EXEC) && mprotect(code, executableCode.size(), protection) && position)
+        (void)mmap(code, executableCode.size(), protection, MAP_PRIVATE | MAP_FIXED, static_cast<int>(position->descriptor), position->offset + codeOffset);
+}
+#elif OS(LINUX) || OS(FREEBSD)
+static void enableBTIOnLoadedCode(std::span<const uint8_t>, const std::optional<Image::PositionInFile>&, size_t) { }
+#endif
+
 static const void* mapCodeOfImage(std::span<const uint8_t> bytes, std::optional<ImageFile> file, const std::optional<Image::PositionInFile>& position, const ImageHeader& header, Wire::ImageVerdict& refusal)
 {
     UNUSED_PARAM(position);
@@ -533,11 +547,14 @@ static const void* mapCodeOfImage(std::span<const uint8_t> bytes, std::optional<
 #if OS(LINUX) || OS(FREEBSD)
     std::optional<SegmentOfExecutable> segment = findSegmentOfExecutable(code.data());
     bool isLoadedExecutable = segment && segment->mayBeExecuted;
+    bool positionMatchesSegment = position && segment && segment->offsetInFile == position->offset + static_cast<int64_t>(header.codeOffset);
 #if OS(LINUX)
-    if (isLoadedExecutable && isAddressRandomizationDisabled())
+    if (isLoadedExecutable && isAddressRandomizationDisabled()) {
+        enableBTIOnLoadedCode(code.first(executableSize), positionMatchesSegment ? position : std::nullopt, header.codeOffset);
         return code.data();
+    }
 #endif
-    if (position && (!segment || segment->offsetInFile != position->offset + static_cast<int64_t>(header.codeOffset))) {
+    if (position && !positionMatchesSegment) {
         refusal = Wire::ImageVerdict::OutsideItsSegments;
         return nullptr;
     }
@@ -545,8 +562,10 @@ static const void* mapCodeOfImage(std::span<const uint8_t> bytes, std::optional<
     if (position)
         mapping = mapCode(position->descriptor, position->offset + header.codeOffset, size, executableSize);
 #if OS(LINUX) && !defined(BUN_REFUSES_EXECUTE_ONLY_START)
-    if (!mapping && isLoadedExecutable)
+    if (!mapping && isLoadedExecutable) {
+        enableBTIOnLoadedCode(code.first(executableSize), position, header.codeOffset);
         mapping = moveLoadedCode(code, header, !segment->isWhereItWasLinked);
+    }
 #endif
     if (mapping) {
 #if defined(BUN_HARDENED)
@@ -564,8 +583,10 @@ static const void* mapCodeOfImage(std::span<const uint8_t> bytes, std::optional<
         return nullptr;
     }
 #endif
-    if (isLoadedExecutable)
+    if (isLoadedExecutable) {
+        enableBTIOnLoadedCode(code.first(executableSize), position, header.codeOffset);
         return code.data();
+    }
 #endif
 #if OS(LINUX)
     return nullptr;
@@ -631,7 +652,7 @@ static void moveCodeToAnonymousMemory(const Image& image)
     const ImageHeader& header = image.header();
     std::span<uint8_t> code { const_cast<uint8_t*>(image.code().data()), static_cast<size_t>(header.size - header.codeOffset) };
     Vector<uint8_t> kept(code);
-    RELEASE_ASSERT(mmap(code.data(), code.size(), PROT_READ | PROT_EXEC, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == code.data());
+    RELEASE_ASSERT(mmap(code.data(), code.size(), protectionForCodeWithBTI(), MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == code.data());
     void* window = mremap(code.data(), 0, code.size(), MREMAP_MAYMOVE);
     RELEASE_ASSERT(window != MAP_FAILED && !mprotect(window, code.size(), PROT_READ | PROT_WRITE));
     memcpySpan(std::span { static_cast<uint8_t*>(window), code.size() }, kept.span());
@@ -664,6 +685,10 @@ extern "C" __attribute__((used, retain)) const char JSC__AOT__startsOnlyWhereIts
 
 #if ENABLE(RETURN_ADDRESS_SIGNING)
 extern "C" __attribute__((used, retain)) const char JSC__AOT__savesSignedReturnAddresses[] = "return addresses: what a compiled program saves of them is signed";
+#endif
+
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+extern "C" __attribute__((used, retain)) const char JSC__AOT__usesBranchTargetIdentification[] = "indirect branches: their targets in a compiled program start with BTI, and its code is mapped with PROT_BTI";
 #endif
 
 #if OS(LINUX) || OS(WINDOWS)

@@ -373,8 +373,11 @@ private:
         uint32_t entryWithoutCode = m_failureRoutineUnit ? linked.uniqueUnitOffsets[*m_failureRoutineUnit] : 0;
         section.entries.fill({ entryWithoutCode, entryWithoutCode }, m_regExps.size());
         section.matchers.fill(std::nullopt, m_regExps.size());
-        for (const Matcher& matcher : m_matchers)
+        RELEASE_ASSERT(!m_failureRoutineUnit || isValidIndirectCallTarget(section.bytes.span(), entryWithoutCode));
+        for (const Matcher& matcher : m_matchers) {
             section.matchers[matcher.regExp] = linked.uniqueUnitOffsets[matcher.number] + sizeOfMatcherHeader;
+            RELEASE_ASSERT(isValidIndirectCallTarget(section.bytes.span(), *section.matchers[matcher.regExp]));
+        }
         uint32_t endOfCode = 0;
         for (uint32_t unit = 0; unit < m_units.size(); ++unit) {
             addItem(m_unitInfos[unit].kind, unit, linked.uniqueUnitOffsets[unit], m_unitInfos[unit].regExp);
@@ -396,6 +399,7 @@ private:
         for (const Body& body : m_bodies) {
             uint32_t unit = m_unitOfBody[body.number];
             section.entries[body.regExp][body.charSizeIndex] = linked.uniqueUnitOffsets[unit];
+            RELEASE_ASSERT(isValidIndirectCallTarget(section.bytes.span(), linked.uniqueUnitOffsets[unit]));
             if (seenBodies.set(body.number))
                 addItem(Kind::DuplicateBody, unit, linked.uniqueUnitOffsets[unit], body.regExp);
         }

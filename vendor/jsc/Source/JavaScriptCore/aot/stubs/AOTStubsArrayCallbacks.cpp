@@ -1013,8 +1013,7 @@ static void callMethod(StubAssembler& jit, const CallbackRegisters& registers, C
             jit.move(registers.operand, argumentGPR(1));
         emitFillMissingArgumentRegisters(jit, count);
         jit.move(TrustedImm32(static_cast<int32_t>(count)), countGPR);
-        toCodeAddress(jit, word, scratch, StackIsTested::No);
-        jit.farJump(word, JSEntryPtrTag);
+        jumpToCodeOfWord(jit, word, scratch, StackIsTested::No);
     };
     auto lookUpMethod = [&](unsigned lentArguments) {
         if (mayPassInitialValue) {

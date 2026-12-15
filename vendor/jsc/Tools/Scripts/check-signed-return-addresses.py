@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # check-signed-return-addresses.py <binary> [<static library of the toolchain> ..]
 #
-# For a lane with SIGNED_RETURN_ADDRESSES (.github/scripts/lanes.mjs). It reads the machine code of a finished ARM64 binary that has its symbols, because the archives of an LTO lane are
+# For a lane with BRANCH_PROTECTION (.github/scripts/lanes.mjs). It reads the machine code of a finished ARM64 binary that has its symbols, because the archives of an LTO lane are
 # bitcode, and checks two things.
 #
 # A function that saves the link register on the stack signs it first: PACIASP in what the compiler generates, PACIBSP in LLInt. Any other function fails the lane, unless

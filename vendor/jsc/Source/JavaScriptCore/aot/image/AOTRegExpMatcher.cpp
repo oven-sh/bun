@@ -733,6 +733,7 @@ std::unique_ptr<RegExpCode> compileRegExpMatcher(const RegExpMatchPlan& plan, bo
         ImageCodeAddressing addressing(jit, PCRelativeReach::Far, policy, context);
         jit.m_assembler.buffer().putInt(plan.isSearched ? maxLengthSearchedByMatcher : std::numeric_limits<uint32_t>::max());
         jit.m_assembler.buffer().putInt(0);
+        jit.emitIndirectCallTarget();
         jit.tagReturnAddress();
         switch (MatcherCompiler(jit, addressing, plan, recordsMatches, keepsStart).compile()) {
         case MatcherCompiler::Outcome::NeedsStart:

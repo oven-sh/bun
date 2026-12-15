@@ -230,6 +230,9 @@ public:
     void setRunsWithoutFrame(bool runsWithoutFrame) { m_runsWithoutFrame = runsWithoutFrame; }
     bool runsWithoutFrame() const { return m_runsWithoutFrame; }
 
+    void setJumpsToSuccessorsIndirectly(bool jumpsToSuccessorsIndirectly) { m_jumpsToSuccessorsIndirectly = jumpsToSuccessorsIndirectly; }
+    bool jumpsToSuccessorsIndirectly() const { return m_jumpsToSuccessorsIndirectly; }
+
     // Of a patchpoint that runs without a frame: a frame has been set up, and torn down again, on every path to it. It relies on the stack check of the setup.
     void setFollowsFrameSetup(bool followsFrameSetup) { m_followsFrameSetup = followsFrameSetup; }
     bool followsFrameSetup() const { return m_followsFrameSetup; }
@@ -359,6 +362,7 @@ private:
     RegisterSet m_usedRegisters; // Stackmaps could be further duplicated by Air, but that's unlikely, so we just merge the used registers sets if that were to happen.
     bool m_areConstraintsFrozen { false };
     bool m_runsWithoutFrame { false };
+    bool m_jumpsToSuccessorsIndirectly { false };
     bool m_followsFrameSetup { false };
     bool m_needsFrameRecord { false };
     bool m_isSuspension { false };

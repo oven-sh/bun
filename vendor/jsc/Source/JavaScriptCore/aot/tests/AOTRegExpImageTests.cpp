@@ -267,6 +267,7 @@ static std::unique_ptr<RegExpCode> makeCode(std::span<const RegExpSymbol> symbol
     AssemblerPolicy policy = policyFor(nullptr);
     ImageAssembler jit;
     RelocationRecorder recorder(jit, policy);
+    jit.emitIndirectCallTarget();
     for (uint32_t index = 0; index < symbols.size(); ++index)
         recorder.moveAddress({ SymbolSpace::RegExp, index }, GPRInfo::regT0, reach);
     jit.ret();

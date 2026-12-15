@@ -349,6 +349,7 @@ static RelocatableCode codeThatCalls(std::optional<uint32_t> symbol)
     BuildContext context(makeDefaultCompileOptions());
     ImageAssembler jit;
     RelocationRecorder recorder(jit, context.assemblerPolicy());
+    jit.emitIndirectCallTarget();
     if (symbol)
         recorder.call({ SymbolSpace::WebAssembly, *symbol });
     jit.ret();

@@ -172,6 +172,11 @@ static constexpr unsigned numberOfCoreCategories = 3;
 int32_t hwNumberOfCores(CoreCategory);
 #endif
 
+#if OS(UNIX)
+// PROT_READ | PROT_EXEC, and PROT_BTI where the build and the processor have the feature.
+JS_EXPORT_PRIVATE int protectionForCodeWithBTI();
+#endif
+
 constexpr size_t prologueStackPointerDelta()
 {
 #if ENABLE(C_LOOP)

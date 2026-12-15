@@ -446,6 +446,14 @@ std::expected<CodeTemplates, LinkFailure> CodeTemplates::create(const AssemblerP
         recorder.jump(placeholderSymbol);
 #endif
     });
+    RelocatableCode veneerToCodeWithoutBTI;
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    // RET needs no BTI at its target. The processor mispredicts it, and the returns of the callers behind it.
+    veneerToCodeWithoutBTI = emit([](CCallHelpers& jit, RelocationRecorder& recorder) {
+        recorder.moveAddress(placeholderSymbol, ARM64Registers::ip0, PCRelativeReach::Far);
+        jit.m_assembler.ret(ARM64Registers::ip0);
+    });
+#endif
     if (failure)
         return std::unexpected(*failure);
 
@@ -457,10 +465,11 @@ std::expected<CodeTemplates, LinkFailure> CodeTemplates::create(const AssemblerP
     RELEASE_ASSERT(returnToCaller.relocations.isEmpty());
     RELEASE_ASSERT(breakpoint.relocations.isEmpty() && breakpoint.bytes.size() == codeOffsetUnit);
     RELEASE_ASSERT(hasOneRelocationAtStart(veneer));
+    RELEASE_ASSERT(!ENABLE_BRANCH_TARGET_IDENTIFICATION || (hasOneRelocationAtStart(veneerToCodeWithoutBTI) && veneerToCodeWithoutBTI.bytes.size() == veneer.bytes.size()));
     size_t sizeOfVeneer = veneer.bytes.size();
     veneer.bytes.grow(WTF::roundUpToMultipleOf<sizeof(uint32_t)>(sizeOfVeneer));
     fillWithNops(veneer.bytes.mutableSpan().subspan(sizeOfVeneer));
-    return CodeTemplates { WTF::move(nearCall.bytes), WTF::move(nearJump.bytes), WTF::move(returnToCaller.bytes), WTF::move(breakpoint.bytes), WTF::move(veneer) };
+    return CodeTemplates { WTF::move(nearCall.bytes), WTF::move(nearJump.bytes), WTF::move(returnToCaller.bytes), WTF::move(breakpoint.bytes), WTF::move(veneer), WTF::move(veneerToCodeWithoutBTI) };
 }
 
 void CodeTemplates::fillWithBreakpoints(std::span<uint8_t> bytes) const

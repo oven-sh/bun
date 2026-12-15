@@ -357,7 +357,9 @@ void StubCalls::moveSignedAddressOfFunction(Typed::CodeUnit callee, uint16_t ent
 
 void StubCalls::moveAddressOfStub(CCallHelpers& jit, StubKey key, std::optional<uint32_t> immediate, GPRReg destination)
 {
-    m_relocations.moveAddress({ SymbolSpace::Stub, indexOf(prepare(jit, key, immediate)) }, destination, PCRelativeReach::Far);
+    StubKey finalKey = prepare(jit, key, immediate);
+    RELEASE_ASSERT(isValidIndirectCallTarget(finalKey));
+    m_relocations.moveAddress({ SymbolSpace::Stub, indexOf(finalKey) }, destination, PCRelativeReach::Far);
 }
 
 void StubCalls::routeTransfersThroughEnd()

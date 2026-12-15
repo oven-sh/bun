@@ -11,6 +11,7 @@
 
 #include "CCallHelpers.h"
 #include <wtf/ForbidHeapAllocation.h>
+#include <wtf/UnalignedAccess.h>
 
 namespace JSC { namespace AOT {
 
@@ -24,6 +25,24 @@ public:
 #endif
     }
 };
+
+inline bool isValidIndirectCallTarget([[maybe_unused]] std::span<const uint8_t> code, [[maybe_unused]] size_t offset)
+{
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    return ARM64Assembler::isValidIndirectCallTarget(WTF::unalignedLoad<uint32_t>(code.subspan(offset, sizeof(uint32_t)).data()));
+#else
+    return true;
+#endif
+}
+
+inline bool isValidIndirectJumpTarget([[maybe_unused]] std::span<const uint8_t> code, [[maybe_unused]] size_t offset)
+{
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    return ARM64Assembler::isValidIndirectJumpTarget(WTF::unalignedLoad<uint32_t>(code.subspan(offset, sizeof(uint32_t)).data()));
+#else
+    return true;
+#endif
+}
 
 } } // namespace JSC::AOT
 

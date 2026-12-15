@@ -1014,6 +1014,19 @@ static void fitPaddingOfDescribedUnit(CompiledCode& code)
         bytes.append(std::span<const uint8_t> { padding });
 }
 
+static void checkIndirectBranchTargetsOfDescribedUnit(const CompiledCode& unit)
+{
+    std::span<const uint8_t> bytes = unit.body.bytes.span();
+    for (const CodeEntry& entry : unit.body.entries)
+        RELEASE_ASSERT(isValidIndirectCallTarget(bytes, entry.offset));
+    for (const auto& table : unit.body.rareLists->jumpTables) {
+        for (uint32_t target : table.targets)
+            RELEASE_ASSERT(isValidIndirectJumpTarget(bytes, target));
+    }
+    for (const auto& handler : unit.sites.rareLists->handlers)
+        RELEASE_ASSERT(isValidIndirectJumpTarget(bytes, handler.codeOffset));
+}
+
 CompiledCode describeCode(BuildContext& build, const CodeGenerationInputs& inputs, const Code& code, CodeRecords& records, EmittedCode&& emitted)
 {
     const CallingConventions& conventions = inputs.plan.conventions();
@@ -1024,6 +1037,8 @@ CompiledCode describeCode(BuildContext& build, const CodeGenerationInputs& input
     result.entry = describeEntry(inputs, result.unit);
     describeBody(records, emitted, result.body);
     describeSites({ build, inputs.program, conventions, code }, records, emitted, result.body, result.sites);
+    if constexpr (ENABLE_BRANCH_TARGET_IDENTIFICATION)
+        checkIndirectBranchTargetsOfDescribedUnit(result);
     describeFrameOfUnit(records, emitted, result.frame);
     fitPaddingOfDescribedUnit(result);
     if (emitted.procedure.traits().notesRangesOfOrigins) {

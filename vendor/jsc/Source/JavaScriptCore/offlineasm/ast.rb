@@ -1090,6 +1090,7 @@ $referencedExternLabels = Array.new
 
 class Label < Node
     attr_accessor :section
+    attr_reader :alignTo
 
     def initialize(codeOrigin, name, definedInFile = false)
         super(codeOrigin)

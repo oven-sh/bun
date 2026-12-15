@@ -106,7 +106,9 @@ static void testWhatLeavesNoTraceIsEmittedAsItIs()
         INSTRUCTION(cbz<64>(lr, 8)),
         INSTRUCTION(tbz(lr, 1, 8)),
         INSTRUCTION(b_cond(ARM64Assembler::ConditionAL, 30 * 4)),
+#if !ENABLE(BRANCH_TARGET_IDENTIFICATION)
         INSTRUCTION(br(lr)),
+#endif
         INSTRUCTION(blr(lr)),
         INSTRUCTION(ret()),
         INSTRUCTION(brk(30)),
@@ -378,7 +380,7 @@ static void testDescriptionDoesNotKeepLoad()
 {
     static constexpr Emit waysOut[] = {
         [](CCallHelpers& jit) { jit.ret(); },
-        [](CCallHelpers& jit) { jit.farJump(x9, NoPtrTag); },
+        [](CCallHelpers& jit) { jit.farJump(ip0, NoPtrTag); },
     };
     for (Emit leave : waysOut) {
         ptrdiff_t bytesBehindPlace = 0;
@@ -914,8 +916,9 @@ function f0 name="main" kind=Module results=[{type=anything}] {
     v17 = NewClosure function=f17
     v18 = NewClosure function=f19
     v19 = NewClosure function=f20
-    v20 = NewArray v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19 contents=anything
-    v21 = Call v1, -, v20
+    v20 = NewClosure function=f21
+    v21 = NewArray v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20 contents=anything
+    v22 = Call v1, -, v21
     Return
 }
 function f1 name="calls" parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
@@ -1179,6 +1182,9 @@ function f20 name="throwsAtOnce" flags=[IsGenerator, HasThis, TakesCallee] thisT
     v7 = Construct v5, -, v6 calleeName="Error"
     Throw v7
 }
+function f21 name="isLeaf" results=[{type=anything}] {
+    Return
+}
 )IR"_s;
 
 namespace {
@@ -1196,7 +1202,7 @@ public:
         Vector<String> arguments {
             makeString("--aotImagePath="_s, m_image.path()),
             String("-e"_s),
-            makeString("globalThis.depth = "_s, depth, "; globalThis.register = ([calls, returns, catches, throws, leaves, isEntered, waits, yields, steps, stays, catchesRejection, breaks, yieldsToLoop, awaitsCall, cleansUp, counts, readsNothing, throwsAtOnce]) => Promise.resolve().then(() => {"_s, statements, "; print('done'); });"_s,
+            makeString("globalThis.depth = "_s, depth, "; globalThis.register = ([calls, returns, catches, throws, leaves, isEntered, waits, yields, steps, stays, catchesRejection, breaks, yieldsToLoop, awaitsCall, cleansUp, counts, readsNothing, throwsAtOnce, isLeaf]) => Promise.resolve().then(() => {"_s, statements, "; print('done'); });"_s,
                 "runCompiledEntryPoint("_s, m_compiled->records<uint32_t>(Wire::ResultSection::EntryModuleIds)[0], ");"_s),
         };
         return ChildProcessLauncher(shellPath(), { }).run(arguments.span());
@@ -1320,6 +1326,89 @@ static void checkOutputInEveryWay(ASCIILiteral statements, ASCIILiteral expected
         ProgramWhoseAddressesAreSpoiled(way).checkOutputWithNothingSpoiled(statements, expected);
 }
 
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+
+static bool processorChecksBranchTargets()
+{
+    constexpr unsigned long hwcap2BTI = 1UL << 17;
+    return getauxval(AT_HWCAP2) & hwcap2BTI;
+}
+
+static constexpr uint32_t btiCall = 0xd503245f;
+static constexpr uint32_t btiJump = 0xd503249f;
+static constexpr uint32_t btiJumpCall = 0xd50324df;
+static constexpr uint32_t returnThroughLinkRegister = 0xd65f03c0;
+static constexpr uint32_t branchThrough(GPRReg target) { return 0xd61f0000 | target << 5; }
+
+static void testOnlyImagesHaveBTI()
+{
+    auto emit = [](CCallHelpers& jit) {
+        jit.emitIndirectCallTarget();
+        jit.emitIndirectJumpTarget();
+        jit.emitIndirectCallOrJumpTarget();
+    };
+    AOT_TEST_CHECK(wordsForImage(emit) == (Vector<uint32_t> { btiCall, btiJump, btiJumpCall }));
+    AOT_TEST_CHECK(wordsForJIT(emit).isEmpty());
+}
+
+static void testSigningReplacesBTICall()
+{
+    auto firstTwoWords = [](Emit emitInFrontOfSave) {
+        Vector<uint32_t> words = wordsForImage([&](CCallHelpers& jit) {
+            emitInFrontOfSave(jit);
+            jit.pushPair(fp, lr);
+        });
+        return std::pair { words[0], words[1] };
+    };
+    AOT_TEST_CHECK(firstTwoWords([](CCallHelpers& jit) { jit.emitIndirectCallTarget(); }).first == signWithStackPointer);
+    AOT_TEST_CHECK(firstTwoWords([](CCallHelpers& jit) { jit.emitIndirectJumpTarget(); }) == std::pair(btiJump, signWithStackPointer));
+    AOT_TEST_CHECK(firstTwoWords([](CCallHelpers& jit) { jit.emitIndirectCallOrJumpTarget(); }) == std::pair(btiJumpCall, signWithStackPointer));
+    AOT_TEST_CHECK(firstTwoWords([](CCallHelpers& jit) {
+        jit.emitIndirectCallTarget();
+        jit.label();
+    }) == std::pair(btiCall, signWithStackPointer));
+}
+
+static void testBTIStaysInFrontOfReturn()
+{
+    AOT_TEST_CHECK(wordsForImage([](CCallHelpers& jit) {
+        jit.emitIndirectCallTarget();
+        jit.ret();
+    }) == (Vector<uint32_t> { btiCall, returnThroughLinkRegister }));
+}
+
+static void testFarJumpChoosesRegisterByTag()
+{
+    auto wordsForJump = [](GPRReg target, PtrTag tag) {
+        return wordsForImage([&](CCallHelpers& jit) { jit.farJump(target, tag); });
+    };
+    for (PtrTag tag : { JSSwitchPtrTag, ExceptionHandlerPtrTag })
+        AOT_TEST_CHECK(wordsForJump(x9, tag) == Vector<uint32_t> { branchThrough(x9) });
+    constexpr uint32_t moveX9ToX16 = 0xaa0903f0;
+    for (PtrTag tag : { NoPtrTag, JSEntryPtrTag, OperationPtrTag, WasmEntryPtrTag })
+        AOT_TEST_CHECK(wordsForJump(x9, tag) == (Vector<uint32_t> { moveX9ToX16, branchThrough(ip0) }));
+    AOT_TEST_CHECK(wordsForJump(ip1, NoPtrTag) == Vector<uint32_t> { branchThrough(ip1) });
+    AOT_TEST_CHECK(wordsForJump(lr, NoPtrTag) == Vector<uint32_t> { returnThroughLinkRegister });
+}
+
+static void testCallPastBTICrashes()
+{
+    for (ASCIILiteral way : waysToCompilePrograms) {
+        ProgramWhoseAddressesAreSpoiled program(way);
+        for (auto [call, output] : { std::pair("calls(isLeaf)"_s, "caller goes on\ndone\n"_s), std::pair("isLeaf()"_s, "done\n"_s), std::pair("[1].forEach(isLeaf)"_s, "done\n"_s) }) {
+            program.checkOutputWithNothingSpoiled(call, output);
+            String statements = makeString("aotSkipFirstInstructionOfClosure(isLeaf); "_s, call);
+            // Without the feature it shows that only the BTI is skipped.
+            if (processorChecksBranchTargets())
+                ProgramWhoseAddressesAreSpoiled::checkCrashed(program.run(statements));
+            else
+                program.checkOutputWithNothingSpoiled(statements, output);
+        }
+    }
+}
+
+#endif // ENABLE(BRANCH_TARGET_IDENTIFICATION)
+
 std::span<const NativeTest> signedReturnAddressTests()
 {
     static constexpr NativeTest tests[] = {
@@ -1353,6 +1442,13 @@ std::span<const NativeTest> signedReturnAddressTests()
         { "signed-return-addresses/adapter-frame-moved-above-long-list"_s, [] { checkOutputInEveryWay("counts(...Array(5000))"_s, "5000\ndone\n"_s); } },
         { "signed-return-addresses/generator-throws-at-once"_s, [] { checkOutputInEveryWay("try { throwsAtOnce().next(); } catch { print('caught'); }"_s, "caught\ndone\n"_s); } },
         { "signed-return-addresses/throw-after-cleanup-leaves-compiled-code"_s, [] { checkOutputInEveryWay("try { cleansUp(1); } catch { print('caught'); }"_s, "cleaned up\ncaught\ndone\n"_s); } },
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+        { "branch-target-identification/assembler/only-images-have-bti"_s, testOnlyImagesHaveBTI },
+        { "branch-target-identification/assembler/signing-replaces-bti-call"_s, testSigningReplacesBTICall },
+        { "branch-target-identification/assembler/bti-stays-in-front-of-return"_s, testBTIStaysInFrontOfReturn },
+        { "branch-target-identification/assembler/far-jump-chooses-register-by-tag"_s, testFarJumpChoosesRegisterByTag },
+        { "branch-target-identification/call-past-bti-crashes"_s, testCallPastBTICrashes },
+#endif
     };
     return tests;
 }

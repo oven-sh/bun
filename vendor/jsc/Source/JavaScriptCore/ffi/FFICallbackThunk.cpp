@@ -329,6 +329,7 @@ Vector<CCallHelpers::Label> emitCallbackEntries(CCallHelpers& jit, unsigned numb
     CCallHelpers::JumpList toBody;
     for (unsigned i = 0; i < numberOfEntries; ++i) {
         entries.append(jit.label());
+        jit.emitIndirectCallTarget();
         jit.move(CCallHelpers::TrustedImm32(i), thunkScratchGPR);
         toBody.append(jit.jump());
     }

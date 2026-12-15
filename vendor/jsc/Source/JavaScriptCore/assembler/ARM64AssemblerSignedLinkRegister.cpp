@@ -47,7 +47,12 @@ void ARM64Assembler::putSigningLinkRegister(int word)
     if (!mayName(instruction)) [[likely]]
         return m_buffer.putInt(word);
     if (jumpsToIt(instruction))
-        m_buffer.removeLastIntIfRemovable();
+        m_buffer.removeLastIntIfRemovable(loadThroughLinkRegister);
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    // A return address has no BTI.
+    if (instruction == static_cast<uint32_t>(unconditionalBranchRegister(BranchType_JMP, lr)))
+        return m_buffer.putInt(unconditionalBranchRegister(BranchType_RET, lr));
+#endif
     const Use use = useBy(instruction);
     if (use == Use { })
         return m_buffer.putInt(word);
@@ -60,8 +65,12 @@ void ARM64Assembler::putSigningLinkRegister(int word)
         if (!isInAddress)
             return loadLinkRegister(instruction, *access);
     }
-    if (use.isCopiedOut)
+    if (use.isCopiedOut) {
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+        m_buffer.removeLastIntIfRemovable(static_cast<int32_t>(BTI::Call));
+#endif
         hint(PACIBSP);
+    }
     insn(word);
     if (!use.isOverwritten)
         return hint(XPACLRI);
@@ -75,6 +84,19 @@ void ARM64Assembler::loadThroughAuthenticatedLinkRegister()
 {
     m_buffer.putRemovableInt(loadThroughLinkRegister);
 }
+
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+// PACIBSP is a valid call target too, and replaces a BTI c that it follows directly.
+void ARM64Assembler::btiIfNeeded(BTI bti)
+{
+    if (!emitsBTI())
+        return;
+    if (bti == BTI::Call)
+        m_buffer.putRemovableInt(static_cast<int32_t>(bti));
+    else
+        m_buffer.putInt(static_cast<int32_t>(bti));
+}
+#endif
 
 void ARM64Assembler::saveX16AndX17AndMoveAddressBehindWordToX16(uint32_t instruction, const AccessOfWords& access, int offsetOfWord)
 {

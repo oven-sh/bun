@@ -47,6 +47,7 @@ struct StubEntryRange {
 
 struct StubBlob {
     std::optional<uint32_t> offsetOf(StubKey) const;
+    std::optional<uint32_t> offsetForIndirectCall(StubKey) const;
 
     RelocatableCode code;
     Vector<StubPlacement> placements;

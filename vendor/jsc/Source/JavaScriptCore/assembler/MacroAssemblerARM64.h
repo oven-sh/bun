@@ -5804,8 +5804,25 @@ public:
         return Jump(label, m_makeJumpPatchable ? Assembler::JumpNoConditionFixedSize : Assembler::JumpNoCondition);
     }
 
-    void farJump(RegisterID target, PtrTag)
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    void emitIndirectCallTarget() { m_assembler.btiIfNeeded(Assembler::BTI::Call); }
+    void emitIndirectJumpTarget() { m_assembler.btiIfNeeded(Assembler::BTI::Jump); }
+    void emitIndirectCallOrJumpTarget() { m_assembler.btiIfNeeded(Assembler::BTI::JumpCall); }
+
+    static constexpr bool isIndirectJumpTargetTag(PtrTag tag) { return tag == JSSwitchPtrTag || tag == ExceptionHandlerPtrTag; }
+#endif
+
+    void farJump(RegisterID target, PtrTag tag)
     {
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+        if (m_assembler.emitsBTI() && !isIndirectJumpTargetTag(tag) && target != dataTempRegister && target != memoryTempRegister && target != linkRegister) {
+            m_dataMemoryTempRegister.invalidate();
+            move(target, dataTempRegister);
+            target = dataTempRegister;
+        }
+#else
+        UNUSED_PARAM(tag);
+#endif
         m_assembler.br(target);
     }
 

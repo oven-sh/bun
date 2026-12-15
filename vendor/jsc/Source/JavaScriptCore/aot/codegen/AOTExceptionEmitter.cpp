@@ -411,6 +411,7 @@ void ExceptionEmitter::attachLandingPad(const OperationContext& context, Machine
                 params.addLatePath([unwindTarget, headOfLandingPad, bytesBelowFrameRecord = params.frame().bytesBelowFrameRecord()](CCallHelpers& jit) {
                     AllowMacroScratchRegisterUsage allowScratch(jit);
                     *unwindTarget = jit.label();
+                    jit.emitIndirectJumpTarget();
                     jit.addPtr(CCallHelpers::TrustedImm32(-static_cast<int32_t>(bytesBelowFrameRecord)), GPRInfo::callFrameRegister, CCallHelpers::stackPointerRegister);
                     jit.jump().linkTo(*headOfLandingPad, &jit);
                 });

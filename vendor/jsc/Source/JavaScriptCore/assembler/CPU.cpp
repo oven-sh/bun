@@ -34,6 +34,14 @@
 #include <wtf/text/StringView.h>
 #endif
 
+#if OS(UNIX)
+#include <sys/mman.h>
+#endif
+
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+#include <sys/auxv.h>
+#endif
+
 #if ENABLE(ASSEMBLER)
 #include "MacroAssembler.h"
 #endif
@@ -232,6 +240,20 @@ bool isARM64E_FPAC()
 #endif
 }
 #endif // CPU(ARM64E)
+
+#if OS(UNIX)
+int protectionForCodeWithBTI()
+{
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    // The headers of glibc 2.31 have neither. mprotect() fails where the processor lacks the feature.
+    constexpr unsigned long hwcap2BTI = 1UL << 17;
+    constexpr int protBTI = 0x10;
+    if (getauxval(AT_HWCAP2) & hwcap2BTI)
+        return PROT_READ | PROT_EXEC | protBTI;
+#endif
+    return PROT_READ | PROT_EXEC;
+}
+#endif
 
 #if CPU(X86_64)
 bool isX86_64_AVX()

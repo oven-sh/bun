@@ -434,6 +434,11 @@ constexpr StubKey bodyOf(StubKey key)
     return key.withFamily(descriptorOf(key.family()).body);
 }
 
+// Call includes tail calls.
+enum class IndirectEntry : uint8_t { None, Call, Jump };
+JS_EXPORT_PRIVATE IndirectEntry indirectEntryOf(StubKey);
+inline bool isValidIndirectCallTarget(StubKey entry) { return !ENABLE_BRANCH_TARGET_IDENTIFICATION || indirectEntryOf(entry) == IndirectEntry::Call; }
+
 constexpr std::optional<StubKey> tryWithOperandRegister(StubKey key, GPRReg reg)
 {
     StubKey candidate = key.withOperandRegister(reg);

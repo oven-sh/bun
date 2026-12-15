@@ -2874,6 +2874,9 @@ op(llint_throw_from_slow_path_trampoline, macro ()
         loadp VM::targetMachinePCForThrow[t1], a0
         leap _g_config, a1
         jmp JSCConfigGateMapOffset + (constexpr Gate::exceptionHandler) * PtrSize[a1], NativeToJITGatePtrTag # ExceptionHandlerPtrTag
+    elsif BRANCH_TARGET_IDENTIFICATION
+        loadp VM::targetMachinePCForThrow[t1], a0
+        jmp a0
     else
         jmp VM::targetMachinePCForThrow[t1], ExceptionHandlerPtrTag
     end

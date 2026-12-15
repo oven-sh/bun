@@ -1204,8 +1204,7 @@ static void emitEnterCompiledSort(StubAssembler& jit, GPRReg scratch, JumpList& 
     callsHostFunction.append(jit.branchTest64(CCallHelpers::Zero, word));
     emitFillMissingArgumentRegisters(jit, 1);
     jit.move(TrustedImm32(1), countGPR);
-    toCodeAddress(jit, word, code, StackIsTested::No);
-    jit.farJump(word, JSEntryPtrTag);
+    jumpToCodeOfWord(jit, word, code, StackIsTested::No);
 }
 
 static void emitArraySort(StubAssembler& jit, GPRReg scratch, JumpList& callsHostFunction)

@@ -345,6 +345,7 @@ __asm__(
     ".globl " SYMBOL_STRING(ctiMasmProbeTrampoline) "\n"
     HIDE_SYMBOL(ctiMasmProbeTrampoline) "\n"
     SYMBOL_STRING(ctiMasmProbeTrampoline) ":" "\n"
+    INDIRECT_CALL_TARGET
 
     // MacroAssemblerARM64::probe() has already generated code to store some values in an
     // IncomingProbeRecord. sp points to the IncomingProbeRecord.

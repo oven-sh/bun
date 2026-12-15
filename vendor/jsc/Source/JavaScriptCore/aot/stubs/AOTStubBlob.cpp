@@ -144,6 +144,13 @@ std::optional<uint32_t> StubBlob::offsetOf(StubKey key) const
     return placement->offset;
 }
 
+std::optional<uint32_t> StubBlob::offsetForIndirectCall(StubKey key) const
+{
+    std::optional<uint32_t> offset = offsetOf(key);
+    RELEASE_ASSERT(!offset || isValidIndirectCallTarget(key));
+    return offset;
+}
+
 static std::expected<StubBlob, LinkFailure> buildStubBlob(BuildContext& context, const StubCatalog& catalog, const ReachedStubs& reached, PCRelativeReach addressReach)
 {
     StubAssembler jit(catalog.options(), catalog, addressReach);
@@ -169,8 +176,13 @@ static std::expected<StubBlob, LinkFailure> buildStubBlob(BuildContext& context,
     RELEASE_ASSERT(std::ranges::all_of(blob.code.relocations, [](const Relocation& relocation) {
         return relocation.space == SymbolSpace::RegExp;
     }));
-    for (auto& entry : jit.boundEntries())
-        blob.placements.append(StubPlacement { entry.key, linkBuffer.offsetOf(entry.label) });
+    for (auto& entry : jit.boundEntries()) {
+        uint32_t offset = linkBuffer.offsetOf(entry.label);
+        IndirectEntry indirectEntry = indirectEntryOf(entry.key);
+        RELEASE_ASSERT(indirectEntry != IndirectEntry::Call || isValidIndirectCallTarget(blob.code.bytes.span(), offset));
+        RELEASE_ASSERT(indirectEntry != IndirectEntry::Jump || isValidIndirectJumpTarget(blob.code.bytes.span(), offset));
+        blob.placements.append(StubPlacement { entry.key, offset });
+    }
     AOT::sortInLine(blob.placements, { }, &StubPlacement::key);
     for (auto& returnLabel : jit.boundReturnLabels())
         blob.returnSites.append(StubReturnSite { linkBuffer.offsetOf(returnLabel.label), returnLabel.kind });

@@ -699,8 +699,48 @@ def arm64FixSpecialRegisterArithmeticMode(list)
     newList
 end
 
+# A label gets a BTI if C++ can name it or the code takes its address. Consecutive labels share one, because code relies on their addresses being equal.
+# A jmp with a tag is a tail call.
+def arm64InsertBTI(list)
+    addressTakenLabels = Set.new
+    list.each {
+        | node |
+        next unless node.is_a? Instruction
+        next if isBranch(node.opcode) or ["jmp", "call"].include?(node.opcode)
+        node.operands.each {
+            | operand |
+            raise "The address of a local label is taken at #{node.codeOriginString}" if operand.is_a? LocalLabelReference
+            addressTakenLabels << operand.label if operand.is_a? LabelReference
+        }
+    }
+    isOnlyJumpedTo = lambda { | label | label.alignTo or label.name =~ /\A_llint_(aot_)?op_|_return_location(_wide16|_wide32)?\z/ }
+
+    newList = []
+    pendingLabels = []
+    list.each {
+        | node |
+        if node.is_a? Label
+            pendingLabels << node if node.global? or addressTakenLabels.include?(node)
+        elsif node.is_a? Instruction or node.is_a? LocalLabel
+            isCode = (node.is_a? LocalLabel or node.opcode != "section")
+            if isCode and not pendingLabels.empty?
+                newList << Instruction.new(node.codeOrigin, pendingLabels.all?(&isOnlyJumpedTo) ? "indirectJumpTarget" : "indirectCallOrJumpTarget", [])
+            end
+            pendingLabels = []
+            if node.is_a? Instruction and node.opcode == "jmp" and node.operands.size > 1 and not node.operands[0].label?
+                target = SpecialRegister.new("x16")
+                newList << Instruction.new(node.codeOrigin, node.operands[0].address? ? "loadp" : "move", [node.operands[0], target])
+                node = Instruction.new(node.codeOrigin, "indirectTailCall", [], node.annotation)
+            end
+        end
+        newList << node
+    }
+    newList
+end
+
 class Sequence
     def getModifiedListARM64(result = @list)
+        result = arm64InsertBTI(result) if $currentSettings["BRANCH_TARGET_IDENTIFICATION"]
         result = riscDropTags(result)
         getModifiedListARM64Common(result)
     end
@@ -1189,6 +1229,12 @@ class Instruction
         when "beginSigningLinkRegister", "endSigningLinkRegister"
             isOn = opcode == "beginSigningLinkRegister" && $currentSettings["RETURN_ADDRESS_SIGNING"]
             $asm.rewriteInstruction = isOn ? method(:arm64SigningLinkRegister) : nil
+        when "indirectJumpTarget"
+            $asm.puts "hint #36" # BTI j
+        when "indirectCallOrJumpTarget"
+            $asm.puts "hint #38" # BTI jc
+        when "indirectTailCall"
+            $asm.puts "br x16"
         when 'addi'
             emitARM64Add("add", operands, :word)
         when 'addis'

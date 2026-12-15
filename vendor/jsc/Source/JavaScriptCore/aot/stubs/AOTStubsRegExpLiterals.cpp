@@ -415,7 +415,7 @@ void generateRegExpTest(StubAssembler& jit)
         jit.move(string, gprOf(registerOfMatcherString));
     jit.add64(characters, length, end);
     if (recordsMatch)
-        jit.loadStubAddress(regExpMatch(RegExpMatchResult::Record), gprOf(registerOfMatcherRecorder));
+        jit.loadStubAddressForIndirectCall(regExpMatch(RegExpMatchResult::Record), gprOf(registerOfMatcherRecorder));
     jit.farJump(matcher, NoPtrTag);
 
     isRope.link(&jit);

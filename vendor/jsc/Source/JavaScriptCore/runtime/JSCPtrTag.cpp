@@ -38,6 +38,10 @@
 #error "Generated code signs its return addresses and C++ does not. Pass -mbranch-protection=pac-ret, or -DENABLE_RETURN_ADDRESS_SIGNING=0 to sign nothing"
 #endif
 
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION) && !defined(__ARM_FEATURE_BTI_DEFAULT)
+#error "Generated code has BTI and C++ does not. Pass -mbranch-protection=pac-ret+bti"
+#endif
+
 namespace JSC {
 
 #if CPU(ARM64E) && (ENABLE(PTRTAG_DEBUGGING) || ENABLE(DISASSEMBLER))

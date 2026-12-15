@@ -490,6 +490,93 @@ static void encodeSwitchSegments(Encoder& encoder, Block* block, GPRReg value, W
     encoder.encodeSwitchThroughTable(block, value, values[segment.begin], numberOfEntries);
 }
 
+static ArenaVector<EncodedSwitchSegment> segmentsOfEncodedSwitch(const Encoder& encoder, const Block* block, const Step& step)
+{
+    std::span<const int64_t> values = step.operation->switchData().caseValues;
+    unsigned numberOfCases = static_cast<unsigned>(values.size());
+    ArenaVector<EncodedSwitchSegment> segments;
+    unsigned beginOfSearch = 0;
+    const Block* enteredOtherwise = encoder.blockEnteredThrough(block->successor(numberOfCases).block());
+    auto leadsToFewPlaces = [&](unsigned begin, unsigned end) {
+        Vector<const Block*, maxPlacesToldByBitsOfSwitchWindow> places;
+        for (unsigned place = begin; place < end; ++place) {
+            const Block* entered = encoder.blockEnteredThrough(block->successor(place).block());
+            if (entered == enteredOtherwise || places.contains(entered))
+                continue;
+            if (places.size() == maxPlacesToldByBitsOfSwitchWindow)
+                return false;
+            places.append(entered);
+        }
+        return true;
+    };
+    auto liesInOneWindow = [&](unsigned begin, unsigned last) {
+        return static_cast<uint64_t>(values[last]) - static_cast<uint64_t>(values[begin]) < valuesInSwitchWindow;
+    };
+    if (scratchOfEncodedSwitch(encoder, step) != InvalidGPRReg) {
+        bool isCutIntoWindows = leadsToFewPlaces(0, numberOfCases);
+        for (unsigned begin = 0; begin < numberOfCases;) {
+            unsigned end = begin + 1;
+            if (isCutIntoWindows) {
+                while (end < numberOfCases && liesInOneWindow(begin, end))
+                    ++end;
+            } else
+                end = endOfDenseRunInEncodedSwitch(values, begin);
+            const bool goesByBits = isCutIntoWindows || (liesInOneWindow(begin, end - 1) && leadsToFewPlaces(begin, end));
+            if (end - begin < (goesByBits ? minCasesForSwitchWindow : minCasesForJumpTable)) {
+                ++begin;
+                continue;
+            }
+            if (beginOfSearch < begin)
+                segments.append(encoder.m_arena, EncodedSwitchSegment { beginOfSearch, begin, WayOfSwitchSegment::Search });
+            segments.append(encoder.m_arena, EncodedSwitchSegment { begin, end, goesByBits ? WayOfSwitchSegment::Bits : WayOfSwitchSegment::Table });
+            begin = end;
+            beginOfSearch = end;
+        }
+    }
+    if (beginOfSearch < numberOfCases)
+        segments.append(encoder.m_arena, EncodedSwitchSegment { beginOfSearch, numberOfCases, WayOfSwitchSegment::Search });
+    return segments;
+}
+
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+void Encoder::findIndirectBranchTargets()
+{
+    m_entrypointBlocks = BitSpan::create(m_arena, m_proc.numberOfBlocks());
+    for (const Entrypoint& entrypoint : m_proc.m_entrypoints)
+        m_entrypointBlocks.set(blockEnteredThrough(entrypoint.block)->index());
+
+    for (const Block* block : m_order.blocksInLayout()) {
+        if (block->numSuccessors() <= minCasesForJumpTable || block->last()->opcode() != Switch || !hasCode(block))
+            continue;
+        if (!m_jumpTableBlocks.size())
+            m_jumpTableBlocks = BitSpan::create(m_arena, m_proc.numberOfBlocks());
+        std::span<const int64_t> values = block->last()->switchData().caseValues;
+        ArenaVector<EncodedSwitchSegment> segments = segmentsOfEncodedSwitch(*this, block, m_allocation.step(m_allocation.stepsOf(block).terminator));
+        for (const EncodedSwitchSegment& segment : segments.span()) {
+            if (segment.way != WayOfSwitchSegment::Table)
+                continue;
+            for (unsigned place = segment.begin; place < segment.end; ++place)
+                m_jumpTableBlocks.set(blockEnteredThrough(block->successor(place).block())->index());
+            bool hasHoles = static_cast<uint64_t>(values[segment.end - 1]) - static_cast<uint64_t>(values[segment.begin]) >= segment.end - segment.begin;
+            if (hasHoles)
+                m_jumpTableBlocks.set(blockEnteredThrough(block->successor(block->numSuccessors() - 1).block())->index());
+        }
+    }
+}
+
+void Encoder::emitIndirectBranchTargetIfNeeded(const Block* block)
+{
+    bool isEntrypoint = m_entrypointBlocks.get(block->index());
+    bool isInJumpTable = m_jumpTableBlocks.get(block->index());
+    if (isEntrypoint && isInJumpTable)
+        m_jit.emitIndirectCallOrJumpTarget();
+    else if (isEntrypoint)
+        m_jit.emitIndirectCallTarget();
+    else if (isInJumpTable)
+        m_jit.emitIndirectJumpTarget();
+}
+#endif
+
 void Encoder::encodeSwitch(Block* block, const Step& step)
 {
     const Operation* operation = step.operation;
@@ -514,48 +601,7 @@ void Encoder::encodeSwitch(Block* block, const Step& step)
         return;
     }
 
-    ArenaVector<EncodedSwitchSegment> segments;
-    unsigned beginOfSearch = 0;
-    const Block* enteredOtherwise = blockEnteredThrough(block->successor(numberOfCases).block());
-    auto leadsToFewPlaces = [&](unsigned begin, unsigned end) {
-        Vector<const Block*, maxPlacesToldByBitsOfSwitchWindow> places;
-        for (unsigned place = begin; place < end; ++place) {
-            const Block* entered = blockEnteredThrough(block->successor(place).block());
-            if (entered == enteredOtherwise || places.contains(entered))
-                continue;
-            if (places.size() == maxPlacesToldByBitsOfSwitchWindow)
-                return false;
-            places.append(entered);
-        }
-        return true;
-    };
-    auto liesInOneWindow = [&](unsigned begin, unsigned last) {
-        return static_cast<uint64_t>(values[last]) - static_cast<uint64_t>(values[begin]) < valuesInSwitchWindow;
-    };
-    if (scratchOfEncodedSwitch(*this, step) != InvalidGPRReg) {
-        bool isCutIntoWindows = leadsToFewPlaces(0, numberOfCases);
-        for (unsigned begin = 0; begin < numberOfCases;) {
-            unsigned end = begin + 1;
-            if (isCutIntoWindows) {
-                while (end < numberOfCases && liesInOneWindow(begin, end))
-                    ++end;
-            } else
-                end = endOfDenseRunInEncodedSwitch(values, begin);
-            const bool goesByBits = isCutIntoWindows || (liesInOneWindow(begin, end - 1) && leadsToFewPlaces(begin, end));
-            if (end - begin < (goesByBits ? minCasesForSwitchWindow : minCasesForJumpTable)) {
-                ++begin;
-                continue;
-            }
-            if (beginOfSearch < begin)
-                segments.append(m_arena, EncodedSwitchSegment { beginOfSearch, begin, WayOfSwitchSegment::Search });
-            segments.append(m_arena, EncodedSwitchSegment { begin, end, goesByBits ? WayOfSwitchSegment::Bits : WayOfSwitchSegment::Table });
-            begin = end;
-            beginOfSearch = end;
-        }
-    }
-    if (beginOfSearch < numberOfCases)
-        segments.append(m_arena, EncodedSwitchSegment { beginOfSearch, numberOfCases, WayOfSwitchSegment::Search });
-
+    ArenaVector<EncodedSwitchSegment> segments = segmentsOfEncodedSwitch(*this, block, step);
     AllowMacroScratchRegisterUsage allowScratch(m_jit);
     encodeSwitchSegments(*this, block, value, width, segments.span());
 }
@@ -709,8 +755,10 @@ void Encoder::encodeSwitchThroughTable(Block* block, GPRReg value, int64_t first
     GPRReg table = m_jit.scratchRegister();
     m_relocations.moveAddress(CodeSymbol { SymbolSpace::JumpTable, tableIndex }, table, PCRelativeReach::Far);
     m_jit.load32SignedExtendTo64(MacroAssembler::BaseIndex(table, place, MacroAssembler::TimesFour), index);
-    m_jit.add64(index, table);
-    m_jit.farJump(table, NoPtrTag);
+    // The table is in a scratch register of the assembler, and BR through x16 or x17 could reach any BTI c too.
+    GPRReg target = ENABLE_BRANCH_TARGET_IDENTIFICATION ? index : table;
+    m_jit.add64(target == index ? table : index, target);
+    m_jit.farJump(target, JSSwitchPtrTag);
 }
 
 struct EncodedSwitchSearch {

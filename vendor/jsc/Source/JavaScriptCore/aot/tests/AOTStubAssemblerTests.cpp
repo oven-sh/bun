@@ -10,6 +10,7 @@
 #include "AOTRelocation.h"
 #include "AOTStubRegisters.h"
 #include "AOTStubTestSupport.h"
+#include "AOTStubsCalls.h"
 #include "AOTVector.h"
 #include "CPU.h"
 #include "StackAlignment.h"
@@ -380,7 +381,7 @@ static void checkRecordedStubReferences(StubKey plain, StubRegister scratch)
         GPRReg reg = jit.allocateScratch(scratch);
         jit.callStub(calledStub);
         jit.jumpToStub(calledStub);
-        jit.loadStubAddress(calledStub, reg);
+        jit.loadStubAddressForComparison(calledStub, reg);
     });
     constexpr std::array kinds { StubReference::Kind::Call, StubReference::Kind::Jump, StubReference::Kind::Address };
     AOT_TEST_CHECK(everyKind.references.size() == kinds.size());
@@ -393,9 +394,9 @@ static void checkRecordedStubReferences(StubKey plain, StubRegister scratch)
     StubKey bodyWithResult = findStubBody([](StubKey candidate, const StubSignature& signature) {
         return isPlainStubBody(candidate, signature) && signature.result == StubResult::GPR;
     });
-    StubRecording returnedAddress = recordStubBody(bodyWithResult, [](StubAssembler& jit) { jit.returnStubAddress(calledStub); });
+    StubRecording returnedAddress = recordStubBody(bodyWithResult, [](StubAssembler& jit) { jit.returnStubAddress(callValueWithCount()); });
     AOT_TEST_CHECK(returnedAddress.references.size() == 1);
-    AOT_TEST_CHECK(returnedAddress.references[0].target == calledStub && returnedAddress.references[0].kind == StubReference::Kind::ReturnedAddress);
+    AOT_TEST_CHECK(returnedAddress.references[0].target == callValueWithCount() && returnedAddress.references[0].kind == StubReference::Kind::ReturnedAddress);
 
     StubRecording preservingCall = recordStubBody(plain, [&](StubAssembler& jit) {
         jit.preserving({ jit.allocateScratch(scratch) }, [&] { jit.callStub(calledStub); });

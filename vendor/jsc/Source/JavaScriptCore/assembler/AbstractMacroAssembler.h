@@ -1193,6 +1193,10 @@ public:
 #endif
     }
 
+    ALWAYS_INLINE void emitIndirectCallTarget() { }
+    ALWAYS_INLINE void emitIndirectJumpTarget() { }
+    ALWAYS_INLINE void emitIndirectCallOrJumpTarget() { }
+
     ALWAYS_INLINE void tagReturnAddress() { }
     ALWAYS_INLINE void untagReturnAddress(RegisterID = RegisterID::InvalidGPRReg) { }
 

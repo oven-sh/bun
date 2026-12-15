@@ -166,12 +166,12 @@ static Vector<uint8_t> encodeSlotHandlers(const StubBlob& blob)
     offsets.reserveInitialCapacity(sizeof(SlotHandlers) / sizeof(void*));
     for (SlotHandlerTable table : allSlotHandlerTables) {
         for (Slot::Kind kind : slotKindsWithHandlers)
-            offsets.append(blob.offsetOf(slotHandlerFor(table, kind)).value_or(offsetOfAbsentStub));
+            offsets.append(blob.offsetForIndirectCall(slotHandlerFor(table, kind)).value_or(offsetOfAbsentStub));
     }
     for (AnswerHandlerTable table : allAnswerHandlerTables) {
         const std::array handlers = answerHandlerKeys(table);
         for (unsigned bits = 0; bits < numberOfSlotKindsWithHandlers; ++bits)
-            offsets.append(bits < handlers.size() ? blob.offsetOf(handlers[bits]).value_or(offsetOfAbsentStub) : offsetOfAbsentStub);
+            offsets.append(bits < handlers.size() ? blob.offsetForIndirectCall(handlers[bits]).value_or(offsetOfAbsentStub) : offsetOfAbsentStub);
     }
     return bytesOf(offsets);
 }

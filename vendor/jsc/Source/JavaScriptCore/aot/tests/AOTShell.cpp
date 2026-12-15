@@ -10,6 +10,7 @@
 
 #include "AOTBuiltinTable.h"
 #include "AOTBuiltinTableBindings.h"
+#include "AOTClosure.h"
 #include "AOTHost.h"
 #include "AOTImageLoading.h"
 #include "AOTObject.h"
@@ -18,6 +19,7 @@
 #include "AOTRuntimeReporter.h"
 #include "AOTRuntimeTable.h"
 #include "AOTSavedFrame.h"
+#include "AOTSlimClosure.h"
 #include "AOTVector.h"
 #include "AbstractModuleRecord.h"
 #include "ConsoleClient.h"
@@ -86,6 +88,7 @@ static JSC_DECLARE_HOST_FUNCTION(functionAOTAddExtraPropertyUnseen);
 static JSC_DECLARE_HOST_FUNCTION(functionAOTFindObjectOfLayout);
 static JSC_DECLARE_HOST_FUNCTION(functionAOTSpoilReturnAddress);
 static JSC_DECLARE_HOST_FUNCTION(functionAOTSpoilResumeAddresses);
+static JSC_DECLARE_HOST_FUNCTION(functionAOTSkipFirstInstructionOfClosure);
 static JSC_DECLARE_HOST_FUNCTION(functionLockCell);
 static JSC_DECLARE_HOST_FUNCTION(functionUnlockCell);
 static JSC_DECLARE_HOST_FUNCTION(functionCallWhileAnotherThreadLocksCell);
@@ -98,7 +101,7 @@ static JSC_DECLARE_CUSTOM_SETTER(setExportsOfModuleObject);
 static JSC_DECLARE_CUSTOM_GETTER(getParentOfModuleObject);
 static JSC_DECLARE_CUSTOM_GETTER(getChildrenOfModuleObject);
 
-static constexpr std::array<ASCIILiteral, 22> functionNames {
+static constexpr std::array<ASCIILiteral, 23> functionNames {
     "runCompiledEntryPoint"_s,
     "setRequireCacheEntry"_s,
     "overrideRequire"_s,
@@ -114,6 +117,7 @@ static constexpr std::array<ASCIILiteral, 22> functionNames {
     "aotFindObjectOfLayout"_s,
     "aotSpoilReturnAddress"_s,
     "aotSpoilResumeAddresses"_s,
+    "aotSkipFirstInstructionOfClosure"_s,
     "lockCell"_s,
     "unlockCell"_s,
     "callWhileAnotherThreadLocksCell"_s,
@@ -430,6 +434,15 @@ JSC_DEFINE_HOST_FUNCTION(functionAOTSpoilResumeAddresses, (JSGlobalObject* globa
     return JSValue::encode(jsString(vm, places.toString()));
 }
 
+// For ARM64, where the unit of the offset is an instruction.
+JSC_DEFINE_HOST_FUNCTION(functionAOTSkipFirstInstructionOfClosure, (JSGlobalObject*, CallFrame* callFrame))
+{
+    JSCell* cell = callFrame->argument(0).asCell();
+    RELEASE_ASSERT(is<Closure>(cell) || is<SlimClosure>(cell));
+    ++*std::bit_cast<uint64_t*>(std::bit_cast<uint8_t*>(cell) + (is<Closure>(cell) ? Closure::offsetOfEntry() : SlimClosure::offsetOfWord()));
+    return JSValue::encode(jsUndefined());
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionFilesInRequireCache, (JSGlobalObject* globalObject, CallFrame*))
 {
     StringBuilder files;
@@ -615,6 +628,7 @@ void addShellFunctions(VM& vm, JSGlobalObject* globalObject)
         { functionAOTFindObjectOfLayout, 1 },
         { functionAOTSpoilReturnAddress, 1 },
         { functionAOTSpoilResumeAddresses, 0 },
+        { functionAOTSkipFirstInstructionOfClosure, 1 },
         { functionLockCell, 1 },
         { functionUnlockCell, 1 },
         { functionCallWhileAnotherThreadLocksCell, 2 },

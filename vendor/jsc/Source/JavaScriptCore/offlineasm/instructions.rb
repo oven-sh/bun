@@ -397,6 +397,9 @@ X86_SIMD_INSTRUCTIONS =
 ARM64_INSTRUCTIONS =
     [
      "bfiq", # Bit field insert <source reg> <last bit written> <width immediate> <dest reg>
+     "indirectJumpTarget", # BTI j
+     "indirectCallOrJumpTarget", # BTI jc
+     "indirectTailCall", # BR x16
      "pcrtoaddr",   # Address from PC relative offset - adr instruction
      "globaladdr",
      "notq",
@@ -526,7 +529,7 @@ def isBranch(instruction)
 end
 
 def hasFallThrough(instruction)
-    instruction != "ret" and instruction != "jmp"
+    instruction != "ret" and instruction != "jmp" and instruction != "indirectTailCall"
 end
 
 def isPowerOfTwo(value)

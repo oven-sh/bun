@@ -203,6 +203,7 @@ void callNativeFunctionAndReturn(StubAssembler&, CodeSpecializationKind, GPRReg 
 
 enum class StackIsTested : bool { No, Yes };
 void toCodeAddress(StubAssembler&, GPRReg word, GPRReg scratch, StackIsTested);
+void jumpToCodeOfWord(StubAssembler&, GPRReg word, GPRReg scratch, StackIsTested);
 void checkStubOperands(StubKey target, std::span<const GPRReg>);
 inline void checkStubOperands(StubKey target, std::initializer_list<GPRReg> registers) { checkStubOperands(target, std::span<const GPRReg>(registers.begin(), registers.end())); }
 

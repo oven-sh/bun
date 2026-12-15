@@ -1022,6 +1022,7 @@ typedef MathThunkCallingConvention(*MathThunk)(MathThunkCallingConvention);
         ".globl " SYMBOL_STRING(function##Thunk) "\n" \
         HIDE_SYMBOL(function##Thunk) "\n" \
         SYMBOL_STRING(function##Thunk) ":" "\n" \
+        INDIRECT_CALL_TARGET \
         "b " GLOBAL_REFERENCE(function) "\n" \
         ".previous\n" \
     ); \

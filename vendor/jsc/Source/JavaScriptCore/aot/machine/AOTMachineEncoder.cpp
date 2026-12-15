@@ -735,6 +735,9 @@ void Encoder::run()
     ASSERT(!m_order.blocksInLayout().empty());
     findBlocksWithoutCode();
     placeColdCodeNearItsJumps();
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    findIndirectBranchTargets();
+#endif
     m_pendingJumps.reserve(m_arena, m_numberOfBlocksWithCode);
     switch (m_coverage) {
     case FrameCoverage::None:
@@ -851,6 +854,9 @@ ALWAYS_INLINE void Encoder::encodeBlockUnder(Block* block)
     m_blockIsLeftInFrame = frame.isLeftInFrame();
     noteOrigin(Origin());
     noteFrameState(frame.isEnteredInFrame());
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    emitIndirectBranchTargetIfNeeded(block);
+#endif
     if (frame.isSetUpAtHead)
         setUpFrame(block);
     if (m_hasFramedPart && m_allocation.isHeadOfFramedPart(block)) {

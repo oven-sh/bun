@@ -255,7 +255,7 @@ static Vector<uint64_t> encodeClosureWords(const FunctionTableInputs& inputs, Bu
         } else if (auto fused = std::ranges::lower_bound(fusedCallEntries, numbers.unitOf(function), { }, &FusedCallEntry::unitIndex); fused != fusedCallEntries.end() && fused->unitIndex == numbers.unitOf(function)) {
             bool startsModule = inputs.plan.conventions().callEntryIsNumberOfModuleStart(fused->unit.function);
             if (startsModule)
-                codeOffset = inputs.layout.sharedCodeCopies[0] + inputs.sharedCode.blob.offsetOf(startModuleThatRunTimeNames()).value();
+                codeOffset = inputs.layout.sharedCodeCopies[0] + inputs.sharedCode.blob.offsetForIndirectCall(startModuleThatRunTimeNames()).value();
             std::optional<uint32_t> positionOfTarget = startsModule ? std::nullopt : fused->unit.role == Typed::CodeRole::GenericCallEntry ? inputs.functions.positionOfCodeAt(fused->placeOfTarget) : inputs.functions.positionOfUnit(fused->unit, fused->unitIndex);
             std::optional<uint32_t> offsetInTarget = positionOfTarget ? inputs.functions[*positionOfTarget].body.offsetOfEntry(Typed::fusedCallEntry) : std::nullopt;
             if (offsetInTarget)

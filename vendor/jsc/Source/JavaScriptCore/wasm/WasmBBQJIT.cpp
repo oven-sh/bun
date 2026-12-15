@@ -3333,6 +3333,7 @@ void BBQJIT::emitEntryTierUpCheck()
     }
 
     m_pcToCodeOriginMapBuilder.appendItem(m_jit.label(), PCToCodeOriginMapBuilder::defaultCodeOrigin());
+    m_jit.emitIndirectCallTarget();
     m_jit.emitFunctionPrologue();
     emitPushCalleeSaves();
     m_topLevel = ControlData(*this, BlockType::TopLevel, WTF::move(signature), 0);
@@ -4124,10 +4125,13 @@ void BBQJIT::prepareForExceptions()
             m_jit.farJump(Address(wasmScratchGPR), JSSwitchPtrTag);
         }
 
+        // The end of a block has no BTI, so the table names the labels here.
+        const bool isBTIEmitted = ENABLE_BRANCH_TARGET_IDENTIFICATION && m_codeForImage;
         auto labels = WTF::map(targets, [&](auto& target) {
             auto label = Box<CCallHelpers::Label>::create(m_jit.label());
+            m_jit.emitIndirectJumpTarget();
             bool isCodeEmitted = currentControlData().addExit(*this, target->targetLocations(), results);
-            if (isCodeEmitted)
+            if (isCodeEmitted || isBTIEmitted)
                 target->addBranch(m_jit.jump());
             else {
                 // It is common that we do not need to emit anything before jumping to the target block.
@@ -4138,6 +4142,7 @@ void BBQJIT::prepareForExceptions()
             return label;
         });
         labels.append(Box<CCallHelpers::Label>::create(m_jit.label()));
+        m_jit.emitIndirectJumpTarget();
 
         if (m_codeForImage)
             linkTableInImage(tableInImage, WTF::move(labels));

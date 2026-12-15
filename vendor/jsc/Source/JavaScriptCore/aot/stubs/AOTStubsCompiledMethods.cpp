@@ -194,8 +194,7 @@ static void emitCallCompiledMethodOfArray(StubAssembler& jit, unsigned lentArgum
         emitReturnForEmptyArray(jit, registers, result);
     emitFillMissingArgumentRegisters(jit, count);
     jit.move(TrustedImm32(count), countGPR);
-    toCodeAddress(jit, registers.word, registers.scratch, StackIsTested::No);
-    jit.farJump(registers.word, JSEntryPtrTag);
+    jumpToCodeOfWord(jit, registers.word, registers.scratch, StackIsTested::No);
     jit.linkToStub(looksUp, callMethodById(count, lentArguments));
 }
 

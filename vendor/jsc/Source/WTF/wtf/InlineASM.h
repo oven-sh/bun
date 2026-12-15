@@ -95,6 +95,13 @@
 #define LOCAL_LABEL_STRING(name) ".L" #name
 #endif
 
+// The compiler adds no BTI to inline assembly.
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+#define INDIRECT_CALL_TARGET "hint #34\n" // BTI c
+#else
+#define INDIRECT_CALL_TARGET
+#endif
+
 #if CPU(ARM_THUMB2)
 #define INLINE_ARM_FUNCTION(name) ".thumb" "\n" ".thumb_func " THUMB_FUNC_PARAM(name) "\n"
 #else

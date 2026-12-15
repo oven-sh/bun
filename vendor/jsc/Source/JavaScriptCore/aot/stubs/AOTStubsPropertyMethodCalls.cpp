@@ -95,8 +95,7 @@ static void emitCallMethodById(StubAssembler& jit, unsigned lentArguments)
     if (lentArguments)
         jit.linkToStub(branchUnlessWordBorrows(jit, code, spare, lentArguments), callsValue);
     jit.move(TrustedImm32(count), countGPR);
-    toCodeAddress(jit, code, place, StackIsTested::Yes);
-    jit.farJump(code, JSEntryPtrTag);
+    jumpToCodeOfWord(jit, code, place, StackIsTested::Yes);
 
     isNotInPlaceOfCall.link(&jit);
     locatePlaceInAccessTable(jit, PartOfAccessTable::Reads, inTable);

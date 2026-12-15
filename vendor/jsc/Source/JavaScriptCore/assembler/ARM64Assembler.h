@@ -3844,6 +3844,23 @@ public:
     JS_EXPORT_PRIVATE void authenticateX17ToLookAt(RegisterID dest);
 #endif
 
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    // Call accepts BLR, BR through x16 or x17, and any BR from a page without PROT_BTI. Jump accepts any BR.
+    enum class BTI : uint32_t { Call = 0xd503245f, Jump = 0xd503249f, JumpCall = 0xd50324df };
+    static constexpr bool isValidIndirectCallTarget(uint32_t instruction)
+    {
+        constexpr uint32_t pacibsp = 0xd503237f;
+        return instruction == static_cast<uint32_t>(BTI::Call) || instruction == static_cast<uint32_t>(BTI::JumpCall) || instruction == pacibsp;
+    }
+    static constexpr bool isValidIndirectJumpTarget(uint32_t instruction)
+    {
+        return instruction == static_cast<uint32_t>(BTI::Jump) || instruction == static_cast<uint32_t>(BTI::JumpCall);
+    }
+    // Only code for an image does either. The memory of the JITs is mapped without PROT_BTI.
+    bool emitsBTI() const { return m_signsLinkRegister; }
+    JS_EXPORT_PRIVATE void btiIfNeeded(BTI);
+#endif
+
     // Admin methods:
 
     AssemblerLabel labelIgnoringWatchpoints()

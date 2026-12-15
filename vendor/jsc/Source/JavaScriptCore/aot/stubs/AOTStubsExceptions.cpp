@@ -100,7 +100,7 @@ void emitUnwind(StubAssembler& jit)
     jit.move(GPRInfo::returnValueGPR2, GPRInfo::callFrameRegister);
     restoreCalleeSavesAndClearBuffer(jit, savedVM, A2);
     loadStackPointerOfHandler(jit);
-    jit.farJump(GPRInfo::returnValueGPR, NoPtrTag);
+    jit.farJump(GPRInfo::returnValueGPR, ExceptionHandlerPtrTag);
     isNotInCompiledCallers.link(&jit);
     jumpToGenericUnwindTarget(jit);
 }
@@ -163,7 +163,7 @@ void generateHandleExceptionPreservingRegisters(StubAssembler& jit)
             jit.loadDouble(Address(sp, i * sizeof(CPURegister)), registers[i].fpr());
     }
     loadStackPointerOfHandler(jit);
-    jit.farJump(landingPad, NoPtrTag);
+    jit.farJump(landingPad, ExceptionHandlerPtrTag);
     isNotInCompiledCallers.link(&jit);
     jumpToGenericUnwindTarget(jit);
 }

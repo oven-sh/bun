@@ -209,16 +209,14 @@ void emitEnterClosure(StubAssembler& jit, const CallRegisters& registers, std::o
     if (!count) {
         isNotCallable.append(jit.branchTest64(CCallHelpers::NonZero, registers.word, TrustedImm64(isNotCallableMask)));
         emitFillArgumentRegistersUnlessEveryOneIsPassed(jit, registers.scratch);
-        toCodeAddress(jit, registers.word, registers.scratch, StackIsTested::No);
-        jit.farJump(registers.word, JSEntryPtrTag);
+        jumpToCodeOfWord(jit, registers.word, registers.scratch, StackIsTested::No);
         return;
     }
 
     Jump notCommonCase = branchIfWordRefusesCount(jit, registers.word, *count, registers.scratch);
     Label enter = jit.label();
     jit.move(TrustedImm32(*count), countGPR);
-    toCodeAddress(jit, registers.word, registers.scratch, StackIsTested::No);
-    jit.farJump(registers.word, JSEntryPtrTag);
+    jumpToCodeOfWord(jit, registers.word, registers.scratch, StackIsTested::No);
 
     notCommonCase.link(&jit);
     isNotCallable.append(jit.branchTest64(CCallHelpers::NonZero, registers.word, TrustedImm64(isNotCallableMask)));
@@ -253,8 +251,7 @@ static void emitEnterCodeOfWord(StubAssembler& jit, const CallRegisters& registe
 {
     if (count)
         jit.move(TrustedImm32(*count), countGPR);
-    toCodeAddress(jit, registers.word, registers.scratch, StackIsTested::No);
-    jit.farJump(registers.word, JSEntryPtrTag);
+    jumpToCodeOfWord(jit, registers.word, registers.scratch, StackIsTested::No);
 }
 #endif
 
@@ -885,7 +882,7 @@ static void emitCallWithBoundArgumentsInListFrame(StubAssembler& jit, const Call
         jit.loadPair64(Address(list, i * sizeOfStackWord), argumentGPR(i), argumentGPR(i + 1));
     jit.addPtr(TrustedImm32(sizeOfSpilledArgumentRegisters), list, sp);
     emitReplaceBoundFunctionWithTarget(jit);
-    jit.loadStubAddress(callCellWithCount(jit.callPosition()), valueEntryGPR);
+    jit.loadStubAddressForIndirectCall(callCellWithCount(jit.callPosition()), valueEntryGPR);
     jit.jumpToStub(callFromArgumentListFrame());
 
     doesNotFitOnStack.link(&jit);

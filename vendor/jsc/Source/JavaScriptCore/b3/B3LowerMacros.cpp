@@ -1310,6 +1310,7 @@ private:
         patchpoint->effects = Effects();
         patchpoint->effects.terminal = true;
         patchpoint->setRunsWithoutFrame(true);
+        patchpoint->setJumpsToSuccessorsIndirectly(true);
         patchpoint->appendSomeRegister(target);
         patchpoint->clobber(RegisterSet::macroClobberedGPRs());
 
@@ -1326,7 +1327,7 @@ private:
         patchpoint->setGenerator(
             [record, handledIndices](CCallHelpers& jit, const StackmapGenerationParams& params) {
                 AllowMacroScratchRegisterUsage allowScratch(jit);
-                jit.farJump(params[0].gpr(), NoPtrTag);
+                jit.farJump(params[0].gpr(), JSSwitchPtrTag);
                 Vector<Box<CCallHelpers::Label>> labels = params.successorLabels();
                 jit.addLinkTask(
                     [=](LinkBuffer& linkBuffer) {

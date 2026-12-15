@@ -1012,6 +1012,7 @@ void StraightEmitter::generateLandingPads(unsigned bytesBelowFrameRecord)
         m_block = m_index.block(pad.from);
         BodyTarget handler = m_block.handler();
         *pad.label = m_jit->label();
+        m_jit->emitIndirectJumpTarget();
         if (!isX86_64())
             m_jit->addPtr(CCallHelpers::TrustedImm32(-static_cast<int32_t>(bytesBelowFrameRecord)), GPRInfo::callFrameRegister, CCallHelpers::stackPointerRegister);
         BodyBlock handlerBlock = m_index.block(handler.block());

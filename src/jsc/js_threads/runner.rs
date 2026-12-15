@@ -19,7 +19,7 @@ use bun_threading::Guarded;
 use super::loader::SharedLoaderSettings;
 use super::seats;
 use super::settings::SharedSettings;
-use super::{Blocking, Owner};
+use super::{Blocking, Owner, SharedCell};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{
     ErrorOrigin, ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine,
@@ -78,6 +78,12 @@ pub struct Group {
     failed_threads: Guarded<Option<Vec<u64>>>,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
+    errors_for_test_runner: Guarded<Vec<SharedError>>,
+}
+
+struct SharedError {
+    encoded: usize,
+    _protected: Option<SharedCell>,
 }
 
 // The threads get it through C++, where nothing would check this.
@@ -139,6 +145,7 @@ impl Group {
             failed_threads: Guarded::new(Some(Vec::new())),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
+            errors_for_test_runner: Guarded::default(),
         }
     }
 
@@ -937,11 +944,13 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
         return worker.exit();
     }
     if isBunTest.load(Ordering::Relaxed) {
-        return post_to_root(global, error, |global, error| {
-            let _ =
-                global
-                    .bun_vm()
-                    .uncaught_exception(global, error, ErrorOrigin::UncaughtException);
+        let error = SharedError {
+            encoded: error.encoded(),
+            _protected: error.is_cell().then(|| SharedCell::new(vm, error)),
+        };
+        group.errors_for_test_runner.lock().push(error);
+        return post_to_root(global, JSValue::UNDEFINED, |global, _| {
+            report_errors_to_test_runner(global);
             Ok(())
         });
     }
@@ -953,6 +962,20 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     if vm.script_allowed() {
         vm.exit_handler.exit_code.set(1);
         vm.exit_from_js_thread();
+    }
+}
+
+/// Also before a test or a hook ends: it can have joined the Thread with no turn of the event loop.
+#[inline(never)]
+pub fn report_errors_to_test_runner(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    let Some(errors) = vm.js_thread_group().map(|it| &it.errors_for_test_runner) else {
+        return;
+    };
+    let errors = core::mem::take(&mut *errors.lock());
+    for error in errors {
+        let value = JSValue::from_encoded(error.encoded);
+        let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
     }
 }
 

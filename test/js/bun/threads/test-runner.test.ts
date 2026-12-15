@@ -383,3 +383,17 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent.each(
+  Object.entries({
+    "an exception": `() => void new Thread(() => setImmediate(fail)).join()`,
+    "a rejection": `() => new Thread(() => void Promise.resolve().then(fail)).join()`,
+    "a number": `() => void new Thread(() => setImmediate(() => { throw 1; })).join()`,
+    "before a collection": `() => { new Thread(() => void setImmediate(fail)).join(); Bun.gc(true); }`,
+    "after an await": `async () => { await turn(); new Thread(() => setImmediate(fail)).join(); }`,
+    "before done()": `done => void setImmediate(() => { new Thread(() => setImmediate(fail)).join(); done(); })`,
+    "with asyncJoin()": `() => { const thread = new Thread(() => setImmediate(fail)); thread.join(); return thread.asyncJoin(); }`,
+  }),
+)("an uncaught error of a thread fails the test that has joined it: %s", (_, callback) =>
+  expectOnlyItsTestToFail(callback),
+);

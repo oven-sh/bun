@@ -1106,6 +1106,9 @@ impl BunTest {
 
         while let Some(result) = this.result_queue.with_taken(VecDeque::pop_front) {
             global_this.clear_termination_exception();
+            if jsc::js_threads::enabled() {
+                jsc::js_threads::runner::report_errors_to_test_runner(global_this);
+            }
             let step_result: StepResult = match this.phase.get() {
                 Phase::Collection => Collection::step(this, global_this, &result)?,
                 Phase::Execution => Execution::Execution::step(this, global_this, &result)?,
@@ -1297,6 +1300,10 @@ impl BunTest {
         };
 
         done_callback.ensure_still_alive();
+
+        if jsc::js_threads::enabled() {
+            jsc::js_threads::runner::report_errors_to_test_runner(global_this);
+        }
 
         // Drain unhandled promise rejections.
         loop {

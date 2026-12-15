@@ -1,5 +1,6 @@
 // Loops programs that check their own results, from source and compiled. Exits with 1 if one fails, prints anything
-// other than its samples, hangs, or keeps growing. Needs Linux with glibc, `openssl`, `gzip` and `ulimit -Hn` of 8192.
+// other than its samples, hangs, or keeps growing. Needs Linux with glibc, `openssl`, `gzip`, `cc` and `ulimit -Hn`
+// of 8192.
 //
 //   bun bench/threads/apps/run.mjs [regex] [--bun=path] [--seconds=60] [--hours=0] [--jobs=1]
 //                                  [--mode=source|compiled] [--compile-flag=flag]...
@@ -36,6 +37,7 @@ const settings = {
   "together.ts": { timesAsLong: 10, maxNativeThreads: 256 + 4 * os.availableParallelism() },
 };
 const otherEntryPoints = { "messaging.ts": ["lib/worker.ts"] };
+const libraries = { "ffi-callbacks.mjs": "lib/library.so", "native-addon.mjs": "lib/addon.node" };
 
 // What may be added in a quarter of a run, on top of the tolerance. A native thread stays until the exit, with what it has.
 const allowances = {
@@ -161,6 +163,12 @@ const certificate = await execute(
   home,
 );
 if (certificate.problem) throw new Error(certificate.output);
+for (const library of names.flatMap(name => libraries[name] ?? [])) {
+  // It binds to the libc that Bun runs with, which may be older than the compiler's.
+  const flags = ["-shared", "-fPIC", "-nostdlib", "-I" + path.join(import.meta.dirname, "../../../src/runtime/napi")];
+  const build = await execute(["cc", ...flags, library.replace(/\w+$/, "c"), "-lgcc", "-o", library], home);
+  if (build.problem) throw new Error(build.output);
+}
 
 let runs = 0,
   failures = 0;

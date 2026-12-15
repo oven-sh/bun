@@ -230,9 +230,9 @@ public:
     ALWAYS_INLINE bool tryAddInPlace(JSC::JSArray* pairs)
     {
         SharedCellLocker locker { pairs };
-        unsigned length = pairs->length() & ~1u;
+        unsigned length = pairs->getArrayLengthUnderLock() & ~1u;
         for (unsigned i = 0; i < length; ++i) {
-            JSValue value = pairs->tryGetIndexQuickly(i);
+            JSValue value = pairs->tryGetIndexQuicklyUnderLock(i);
             if (!value || !value.isString())
                 return false;
             const WTF::StringImpl* impl = asString(value)->tryGetValueImpl();

@@ -27,7 +27,7 @@
 
 import { spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { type BinaryExpectations, symbolList, versionScriptGlobals } from "./binary-expectations.ts";
+import { symbolList, versionScriptGlobals, type BinaryExpectations } from "./binary-expectations.ts";
 import { BuildError, assert } from "./error.ts";
 import { unquote } from "./shell.ts";
 import { readArchive } from "./trim/archive.ts";

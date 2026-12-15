@@ -165,6 +165,7 @@ pub(super) struct ScopeWalk {
     pub(super) declarations_read_by_every_run: Vec<SymbolId>,
     pub(super) makers_of_closures_in_every_run: Vec<WalkedFunctionId>,
     pub(super) sites_that_start: Vec<(FnId, WalkedFunctionId, u32)>,
+    pub(super) names_called: Vec<SymbolId>,
     pub(super) argument_reads: Vec<(WalkedFunctionId, ArgumentRead)>,
     pub(super) eval_uses: Vec<EvalUse>,
     pub(super) evals_under_names_of_file: Vec<(WalkedFunctionId, u32)>,

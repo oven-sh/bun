@@ -221,6 +221,7 @@ fn placeholder_function() -> HirFunction {
         instructions: AstAlloc::vec(),
         generator: false,
         is_async: false,
+        is_memo_callback: false,
         directives: AstAlloc::vec(),
         aliasing_effects: None,
     }

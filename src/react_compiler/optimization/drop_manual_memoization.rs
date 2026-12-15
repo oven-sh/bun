@@ -217,6 +217,21 @@ fn process_manual_memo_call(
         deps_loc,
     } = memo_details;
 
+    if env.config.impure_if_no_args_is_for_render_only
+        && manual_memo.kind == ManualMemoKind::UseMemo
+        && sidemap.functions.contains(fn_place.identifier)
+    {
+        let callback = instructions[..instr_id.0 as usize]
+            .iter()
+            .rev()
+            .find(|instr| instr.lvalue.identifier == fn_place.identifier);
+        if let Some(InstructionValue::FunctionExpression { lowered_func, .. }) =
+            callback.map(|instr| &instr.value)
+        {
+            env.functions[lowered_func.func.0 as usize].is_memo_callback = true;
+        }
+    }
+
     let loc = instructions[instr_id.0 as usize].value.loc().cloned();
 
     // Replace the instruction value with the memoization replacement

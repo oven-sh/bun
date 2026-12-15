@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::collections::{FxHashMap, FxHashSet, IdBitSet, IdMap};
 use crate::diagnostics::{CompilerDiagnostic, ErrorCategory};
 use crate::hir::environment::{Environment, is_hook_name};
+use crate::hir::globals;
 use crate::hir::object_shape::{
     BUILT_IN_ARRAY_ID, BUILT_IN_FUNCTION_ID, BUILT_IN_JSX_ID, BUILT_IN_MIXED_READONLY_ID,
     BUILT_IN_OBJECT_ID, BUILT_IN_PROPS_ID, BUILT_IN_REF_VALUE_ID, BUILT_IN_SET_STATE_ID,
@@ -48,6 +49,7 @@ pub(crate) fn infer_types(
         enable_treat_ref_like_identifiers_as_refs,
         custom_hook_type,
         enable_treat_set_identifiers_as_state_setters,
+        env.config.date_without_arguments_is_impure,
         env.stack(),
     );
     let generated = generate(func, env, &mut unifier);
@@ -1083,6 +1085,7 @@ struct Unifier {
     resolved: RefCell<OfPhis<Option<Arc<[Type]>>>>,
     enable_treat_ref_like_identifiers_as_refs: bool,
     enable_treat_set_identifiers_as_state_setters: bool,
+    date_without_arguments_is_impure: bool,
     custom_hook_type: Option<Type>,
     stack: bun_core::StackCheck,
     is_out_of_stack: std::cell::Cell<bool>,
@@ -1093,6 +1096,7 @@ impl Unifier {
         enable_treat_ref_like_identifiers_as_refs: bool,
         custom_hook_type: Option<Type>,
         enable_treat_set_identifiers_as_state_setters: bool,
+        date_without_arguments_is_impure: bool,
         stack: bun_core::StackCheck,
     ) -> Self {
         Unifier {
@@ -1100,6 +1104,7 @@ impl Unifier {
             resolved: RefCell::default(),
             enable_treat_ref_like_identifiers_as_refs,
             enable_treat_set_identifiers_as_state_setters,
+            date_without_arguments_is_impure,
             custom_hook_type,
             stack,
             is_out_of_stack: std::cell::Cell::new(false),
@@ -1175,7 +1180,10 @@ impl Unifier {
             property_name,
             self.custom_hook_type.as_ref(),
         );
-        if let Some(property_type) = property_type {
+        if let Some(mut property_type) = property_type {
+            if self.date_without_arguments_is_impure && globals::is_date_object(&property_type) {
+                property_type = globals::date_function();
+            }
             self.unify_impl(t_a, property_type, shapes)?;
         }
         Ok(())

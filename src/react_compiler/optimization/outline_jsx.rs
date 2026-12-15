@@ -484,6 +484,7 @@ fn emit_outlined_fn(
         instructions: instr_table,
         generator: false,
         is_async: false,
+        is_memo_callback: false,
         directives: AstAlloc::vec(),
         aliasing_effects: Some(AstAlloc::vec()),
         loc: None,

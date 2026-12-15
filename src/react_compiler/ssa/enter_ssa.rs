@@ -821,6 +821,7 @@ pub(crate) fn placeholder_function() -> HirFunction {
         instructions: hir_vec![],
         generator: false,
         is_async: false,
+        is_memo_callback: false,
         directives: hir_vec![],
         aliasing_effects: None,
     }

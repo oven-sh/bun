@@ -1220,6 +1220,31 @@ pub fn normalize_posix_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'
     &buf[0..buf_size]
 }
 
+/// Whether Windows could take `tail`, what is left of the relative `path`, for a path on a drive: `a/../C:/b` leaves
+/// `C:\b`. Based on Node v24 path.win32.normalize.
+fn relative_tail_may_name_a_drive_t<T: PathCharCwd>(path: &[T], tail: &[T]) -> bool {
+    let colon = T::from_u8(CHAR_COLON);
+    let Some(mut index) = strings::index_of_scalar(path, colon) else {
+        return false;
+    };
+    if let [letter, second, ..] = tail
+        && is_windows_device_root_t(*letter)
+        && *second == colon
+    {
+        return true;
+    }
+    loop {
+        let rest = &path[index + 1..];
+        if rest.first().is_none_or(|unit| is_sep_windows_t(*unit)) {
+            return true;
+        }
+        let Some(next) = strings::index_of_scalar(rest, colon) else {
+            return false;
+        };
+        index += 1 + next;
+    }
+}
+
 /// Based on Node v21.6.1 path.win32.normalize
 /// https://github.com/nodejs/node/blob/6ae20aa63de78294b18d5015481485b7cd8fbb60/lib/path.js#L308
 pub fn normalize_windows_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'a [T] {
@@ -1376,6 +1401,18 @@ pub fn normalize_windows_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> 
         //   tail += '\\';
         buf[buf_offset + tail_len] = T::from_u8(CHAR_BACKWARD_SLASH);
         tail_len += 1;
+    }
+
+    if !_is_absolute
+        && device_len.is_none()
+        && relative_tail_may_name_a_drive_t(path, &buf[0..tail_len])
+    {
+        // Translated from the following JS code:
+        //   return `.\\${tail}`;
+        buf.copy_within(0..tail_len, 2);
+        buf[0] = T::from_u8(CHAR_DOT);
+        buf[1] = T::from_u8(CHAR_BACKWARD_SLASH);
+        return &buf[0..tail_len + 2];
     }
 
     buf_size = buf_offset + tail_len;
@@ -2492,7 +2529,8 @@ pub fn to_namespaced_path_buf_len<T: PathCharCwd>(path: &[T]) -> usize {
 
 /// How long each of the two buffers of [`join_posix_t`] and [`join_windows_t`] has to be.
 pub fn join_buf_len<T: PathCharCwd>(style: Style, paths: &[&[T]]) -> usize {
-    let mut buf_len = style.extra_root_len();
+    // +2 for the `.\` that normalize_windows_t can put in front
+    let mut buf_len = style.extra_root_len() + 2;
     for path in paths {
         buf_len += if !path.is_empty() {
             path.len() + 1
@@ -2505,6 +2543,6 @@ pub fn join_buf_len<T: PathCharCwd>(style: Style, paths: &[&[T]]) -> usize {
 
 /// How long the buffer of [`normalize_posix_t`] and [`normalize_windows_t`] has to be.
 pub fn normalize_buf_len<T: PathCharCwd>(path: &[T]) -> usize {
-    // +1 for null terminator
-    path.len().max(path_size::<T>()) + 1
+    // +1 for null terminator, +2 for the `.\` that normalize_windows_t can put in front
+    path.len().max(path_size::<T>()) + 1 + 2
 }

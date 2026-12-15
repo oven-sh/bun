@@ -1,7 +1,7 @@
 use crate::BundledAst as JSAst;
 use crate::mal_prelude::*;
+use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
-use bun_alloc::{AllocError, Arena as Bump};
 use bun_ast as js_ast;
 use bun_ast::ArrayBinding;
 use bun_ast::ImportRecordFlags;
@@ -53,7 +53,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
     bump: &'bump Bump,
     ast: &mut JSAst<'a>,
     namespace: &mut NamespaceStmts,
-) -> Result<(), AllocError> {
+) {
     let hmr_api_ref = ast.wrapper_ref;
     let hmr_api_id = Expr::init_identifier(hmr_api_ref, Loc::EMPTY);
     let mut esm_decls: bun_alloc::ArenaVec<'bump, ArrayBinding> = bun_alloc::ArenaVec::new_in(bump);
@@ -117,7 +117,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                     ..Default::default()
                                 },
                                 stmt.loc,
-                            ))?;
+                            ));
                     }
                     continue;
                 }
@@ -181,7 +181,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                     ..Default::default()
                                 },
                                 stmt.loc,
-                            ))?;
+                            ));
                     }
                 } else {
                     let loc = st.star_name_loc.to_nullable().unwrap_or(stmt.loc);
@@ -240,7 +240,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                         },
                                         Loc::EMPTY,
                                     ),
-                                )?,
+                                ),
                                 ..Default::default()
                             },
                             Loc::EMPTY,
@@ -292,7 +292,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                     ..Default::default()
                 },
                 Loc::EMPTY,
-            ))?;
+            ));
         // hmr.updateImport = [ ... ];
         stmts
             .inside_wrapper_prefix
@@ -324,7 +324,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                     ..Default::default()
                 },
                 Loc::EMPTY,
-            ))?;
+            ));
     }
 
     if let Some(stmt) = namespace_stmt {
@@ -332,8 +332,6 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
         namespace.assign = assign;
         namespace.reexports = reexports;
     }
-
-    Ok(())
 }
 
 /// What `ConvertESMExportsForHmr::finalize` made for the exports of a module.

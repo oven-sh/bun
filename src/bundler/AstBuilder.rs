@@ -110,11 +110,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         &mut self.symbols[ref_.inner_index() as usize]
     }
 
-    pub(crate) fn add_import_record(
-        &mut self,
-        path: &'static [u8],
-        kind: ImportKind,
-    ) -> Result<u32, OOM> {
+    pub(crate) fn add_import_record(&mut self, path: &'static [u8], kind: ImportKind) -> u32 {
         let index = self.import_records.len();
         self.import_records.push(ImportRecord {
             path: FsPath::init(path),
@@ -126,7 +122,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             original_path: b"",
             flags: Default::default(),
         });
-        Ok(u32::try_from(index).expect("int cast"))
+        u32::try_from(index).expect("int cast")
     }
 
     pub(crate) fn add_import_stmt<const N: usize>(
@@ -136,11 +132,11 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
     ) -> Result<[Expr; N], OOM> {
         let mut out = [Expr::EMPTY; N];
 
-        let record = self.add_import_record(path, ImportKind::Stmt)?;
+        let record = self.add_import_record(path, ImportKind::Stmt);
 
         let path_name = PathName::init(path);
         let non_unique =
-            MutableString::ensure_valid_identifier(path_name.non_unique_name_string_base())?;
+            MutableString::ensure_valid_identifier(path_name.non_unique_name_string_base());
         let name = strings::append(b"import_", &non_unique);
         let name = self.bump.alloc_slice_copy(&name);
         let namespace_ref = self.new_symbol(SymbolKind::Other, name)?;
@@ -184,15 +180,14 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             items: bun_ast::StoreSlice::new_mut(clauses),
             is_single_line: N < 1,
             ..Default::default()
-        })?;
+        });
 
         Ok(out)
     }
 
-    pub(crate) fn append_stmt<T: StatementData>(&mut self, data: T) -> Result<(), OOM> {
+    pub(crate) fn append_stmt<T: StatementData>(&mut self, data: T) {
         self.stmts.reserve(1);
         self.stmts.push(self.new_stmt(data));
-        Ok(())
     }
 
     pub(crate) fn new_stmt<T: StatementData>(&self, data: T) -> Stmt {
@@ -236,7 +231,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             // pretend that every symbol was used
             symbol_uses: 'uses: {
                 let mut map = PartSymbolUseMap::default();
-                map.ensure_total_capacity(self.symbols.len())?;
+                map.ensure_total_capacity(self.symbols.len());
                 for i in 0..self.symbols.len() {
                     map.put_assume_capacity(
                         Ref::new(
@@ -254,7 +249,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
 
         let mut top_level_symbols_to_parts = TopLevelSymbolToParts::default();
         let generated_len = self.current_scope.generated.len();
-        top_level_symbols_to_parts.ensure_total_capacity(generated_len)?;
+        top_level_symbols_to_parts.ensure_total_capacity(generated_len);
         // `ArrayHashMap` keeps keys/values in private `Vec`s and rebuilds
         // hashes on every `put_assume_capacity`, so a plain pre-reserved
         // insert loop suffices (and `re_index` is a no-op here). `Vec` is
@@ -263,7 +258,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             top_level_symbols_to_parts
                 .put_assume_capacity(ref_, bun_alloc::AstAlloc::vec_from_slice(&[1]));
         }
-        top_level_symbols_to_parts.re_index()?;
+        top_level_symbols_to_parts.re_index();
 
         // For more details on this section, look at js_parser.toAST
         // This is mimicking how it calls ImportScanner
@@ -317,7 +312,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     is_exported: false,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                 },
-                            )?;
+                            );
                         }
                         // convertStmt: `deduplicatedImport` is a no-op for
                         // AstBuilder (each generated file emits at most one
@@ -338,7 +333,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                 let original_name =
                                     self.symbols[ref_.inner_index() as usize].original_name;
                                 // ImportScanner.recordExportedBinding → recordExport
-                                self.record_export(binding.loc, original_name, ref_)?;
+                                self.record_export(binding.loc, original_name, ref_);
                                 has_exports = true;
                                 let local = Expr::init_identifier(ref_, binding.loc);
                                 if has_body && value.is_some() {
@@ -359,7 +354,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                     bun_ast::StmtData::SExportDefault(st) => {
                         // ImportScanner: recordExport("default", default_name.ref)
                         let default_ref = st.default_name.ref_;
-                        self.record_export(st.default_name.loc, b"default", default_ref)?;
+                        self.record_export(st.default_name.loc, b"default", default_ref);
                         has_exports = true;
                         // convertStmt: AstBuilder only emits the `.expr` arm
                         // (`registerClientReference(...)`), which is not
@@ -392,7 +387,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                 // mark a dependency on module_ref so it is renamed
                 parts[1]
                     .symbol_uses
-                    .put(self.module_ref, symbol::Use::unscoped(1))?;
+                    .put(self.module_ref, symbol::Use::unscoped(1));
                 parts[1].declared_symbols.append(DeclaredSymbol {
                     ref_: self.module_ref,
                     is_top_level: true,
@@ -436,7 +431,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     is_exported: false,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                 },
-                            )?;
+                            );
                         }
                     }
                     bun_ast::StmtData::SLocal(st) if st.is_export => {
@@ -447,7 +442,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                     }
                     bun_ast::StmtData::SExportDefault(st) => {
                         let default_ref = st.default_name.ref_;
-                        self.record_export(st.default_name.loc, b"default", default_ref)?;
+                        self.record_export(st.default_name.loc, b"default", default_ref);
                     }
                     _ => {}
                 }
@@ -535,7 +530,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
 
     // stub methods for ImportScanner duck typing
 
-    pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) -> Result<(), OOM> {
+    pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) {
         if self.named_exports.get(alias).is_some() {
             // Duplicate exports are an error
             Output::panic(format_args!(
@@ -549,9 +544,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                     alias_loc: Loc::EMPTY,
                     ref_,
                 },
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub(crate) fn record_exported_binding(&mut self, binding: Binding) {
@@ -560,8 +554,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             B::BIdentifier(ident) => {
                 // Reshaped for borrowck — capture original_name before calling &mut self method
                 let original_name = self.symbols[ident.r#ref.inner_index() as usize].original_name;
-                self.record_export(binding.loc, original_name, ident.r#ref)
-                    .expect("unreachable");
+                self.record_export(binding.loc, original_name, ident.r#ref);
             }
             B::BArray(array) => {
                 for prop in array.items() {

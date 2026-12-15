@@ -375,12 +375,12 @@ pub mod archiver {
     }
 
     impl Plucker {
-        pub fn init(filepath: &[OSPathChar], estimated_size: usize) -> crate::Result<Plucker> {
-            Ok(Plucker {
-                contents: MutableString::init(estimated_size)?,
+        pub fn init(filepath: &[OSPathChar], estimated_size: usize) -> Plucker {
+            Plucker {
+                contents: MutableString::init(estimated_size),
                 filename_hash: hash(slice_as_bytes(filepath)),
                 file: None,
-            })
+            }
         }
     }
 
@@ -453,7 +453,7 @@ impl Archiver {
             if in_the_way {
                 let path_to_use = first_sep.map_or(pathname, |sep| &pathname[..=sep]);
 
-                ctx.overwrite_list.get_or_put(path_to_use)?;
+                ctx.overwrite_list.insert(path_to_use, ());
             }
         }
 

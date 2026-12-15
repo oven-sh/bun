@@ -30,6 +30,7 @@ use crate::resolvers::folder_resolver::is_whole_file_system;
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_collections::linear_fifo::DynamicBuffer;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
     ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, LinearFifo, StringArrayHashMap,
     index_sort,
@@ -183,15 +184,16 @@ impl<'a, 'b> Wait<'a, 'b> {
 }
 
 /// Grants `node_modules/.bun/node_modules/<dep_name>` to the first dependency that asks for it.
+#[must_use]
 fn claim_hidden_hoist(
     manager: &PackageManager,
     hidden_hoisted: &mut StringArrayHashMap<()>,
     dep_name: &[u8],
-) -> Result<bool, AllocError> {
-    Ok(manager.options.hoist
+) -> bool {
+    manager.options.hoist
         && (manager.options.hoist_pattern.as_ref())
             .is_none_or(|hoist_pattern| hoist_pattern.is_match(dep_name))
-        && !hidden_hoisted.get_or_put(dep_name)?.found_existing)
+        && hidden_hoisted.insert(dep_name, ()).is_none()
 }
 
 /// Every `(peer edge, package)` pair the isolated store wires, one per peer context of the owner.
@@ -538,7 +540,7 @@ fn build_store(
     let mut peer_name_idx: ArrayHashMap<PackageNameHash, ()> = ArrayHashMap::default();
     for dep in dependencies {
         if dep.behavior.is_peer() {
-            peer_name_idx.put(dep.name_hash, ())?;
+            peer_name_idx.put(dep.name_hash, ());
         }
     }
     let peer_name_count: u32 = u32::try_from(peer_name_idx.count()).expect("int cast");
@@ -825,12 +827,12 @@ fn build_store(
                         }
                     };
 
-                let dedupe_entry = early_dedupe.get_or_put(EarlyDedupeKey {
+                let dedupe_entry = early_dedupe.entry(EarlyDedupeKey {
                     pkg_id: entry.pkg_id,
                     ctx_hash,
-                })?;
-                if dedupe_entry.found_existing {
-                    let dedupe_node_id = *dedupe_entry.value_ptr;
+                });
+                if let MapEntry::Occupied(existing) = &dedupe_entry {
+                    let dedupe_node_id = *existing.get();
 
                     let dedupe_dep_id = node_dep_ids[dedupe_node_id.get() as usize];
                     if dedupe_dep_id == invalid_dependency_id {
@@ -882,7 +884,7 @@ fn build_store(
                             }
                             // A package is never its own peer.
                             if node_pkg_ids[curr_id.get() as usize] != peer.pkg_id {
-                                node_peers[curr_id.get() as usize].insert(peer, &peer_ctx)?;
+                                node_peers[curr_id.get() as usize].insert(peer, &peer_ctx);
                             }
                             curr_id = node_parent_ids[curr_id.get() as usize];
                         }
@@ -892,7 +894,7 @@ fn build_store(
                     continue 'next_node;
                 }
 
-                *dedupe_entry.value_ptr = node_id;
+                dedupe_entry.insert(node_id);
             }
         }
 
@@ -1162,7 +1164,7 @@ fn build_store(
                     pkg_id: resolved_pkg_id,
                     auto_installed,
                 };
-                node_peers[visited_parent_id.get() as usize].insert(peer, &peer_ctx)?;
+                node_peers[visited_parent_id.get() as usize].insert(peer, &peer_ctx);
             }
 
             if !visited_parent_node_ids.is_empty() {
@@ -1184,10 +1186,7 @@ fn build_store(
         for (i, ids) in list.iter().enumerate().filter(|_| list.len() > SHORT_LIST) {
             let name_hash = dependencies[ids.dep_id as usize].name_hash;
             if peer_name_idx.contains(&name_hash) {
-                let first = first_named.get_or_put((node_id, name_hash))?;
-                if !first.found_existing {
-                    *first.value_ptr = i;
-                }
+                first_named.entry((node_id, name_hash)).or_insert(i);
             }
         }
 
@@ -1233,14 +1232,12 @@ fn build_store(
     'next_entry: while let Some(entry) = entry_queue.read_item() {
         let pkg_id = node_pkg_ids[entry.node_id.get() as usize];
 
-        let dedupe_entry = dedupe.get_or_put(pkg_id)?;
-        if !dedupe_entry.found_existing {
-            *dedupe_entry.value_ptr = Vec::new();
-        } else {
+        let dedupe_entry = dedupe.entry(pkg_id);
+        if let MapEntry::Occupied(existing) = &dedupe_entry {
             let curr_peers = &node_peers[entry.node_id.get() as usize];
             let curr_dep_id = node_dep_ids[entry.node_id.get() as usize];
 
-            for info in dedupe_entry.value_ptr.iter() {
+            for info in existing.get() {
                 if info.dep_id == invalid_dependency_id || curr_dep_id == invalid_dependency_id {
                     if info.dep_id != curr_dep_id {
                         continue;
@@ -1278,7 +1275,7 @@ fn build_store(
                                 manager,
                                 &mut hidden_hoisted,
                                 curr_dep.name.slice(string_buf),
-                            )?
+                            )
                         {
                             hidden_hoist_keys.push(item);
                         }
@@ -1295,7 +1292,7 @@ fn build_store(
                         || !dependencies[curr_dep_id as usize].behavior.is_workspace()
                     {
                         entry_dependencies[entry.entry_parent_id.get() as usize]
-                            .insert(item, &dependencies_ctx)?;
+                            .insert(item, &dependencies_ctx);
                     }
                     continue 'next_entry;
                 }
@@ -1344,12 +1341,12 @@ fn build_store(
             && dependencies[new_entry_dep_id as usize].version.tag() == VersionTag::Workspace;
 
         let new_entry_dependencies: store::entry::Dependencies =
-            if dedupe_entry.found_existing && new_entry_is_workspace {
+            if matches!(dedupe_entry, MapEntry::Occupied(_)) && new_entry_is_workspace {
                 store::entry::Dependencies::default()
             } else {
                 store::entry::Dependencies::init_capacity(
                     node_nodes[entry.node_id.get() as usize].len(),
-                )?
+                )
             };
 
         // never hoisted, so it must not claim the hoist slots for its name below
@@ -1363,7 +1360,7 @@ fn build_store(
                 manager,
                 &mut hidden_hoisted,
                 lockfile.str(&dependencies[new_entry_dep_id as usize].name),
-            )?;
+            );
 
         let new_entry_id: store::entry::Id =
             store::entry::Id::from(u32::try_from(store_entries.len()).expect("int cast"));
@@ -1388,23 +1385,23 @@ fn build_store(
                 dep_id: new_entry_dep_id,
             };
             let entry_dependencies = store_entries.items_dependencies_mut();
-            entry_dependencies[entry_parent_id as usize].insert(item, &dependencies_ctx)?;
+            entry_dependencies[entry_parent_id as usize].insert(item, &dependencies_ctx);
 
             let dep_name = new_entry_dep.name.slice(string_buf);
             if entry.entry_parent_id == store::entry::Id::ROOT {
                 // make sure direct dependencies are not replaced
-                public_hoisted.put(dep_name, ())?;
+                public_hoisted.put(dep_name, ());
             } else if !new_entry_nested_folder
                 && (manager.options.public_hoist_pattern.as_ref())
                     .is_some_and(|pattern| pattern.is_match(dep_name))
-                && !public_hoisted.get_or_put(dep_name)?.found_existing
+                && public_hoisted.insert(dep_name, ()).is_none()
             {
                 // transitive dependencies (also direct dependencies of workspaces!)
-                entry_dependencies[0].insert(item, &dependencies_ctx)?;
+                entry_dependencies[0].insert(item, &dependencies_ctx);
             }
         }
 
-        dedupe_entry.value_ptr.push(DedupeInfo {
+        dedupe_entry.or_default().push(DedupeInfo {
             entry_id: new_entry_id,
             dep_id: new_entry_dep_id,
             peers: node_peers[entry.node_id.get() as usize].clone(),
@@ -1742,7 +1739,7 @@ pub(crate) fn install_isolated_packages(
                 ArrayHashMap::default();
             for (name, &name_hash) in pkg_names.iter().zip(pkgs.items_name_hash()) {
                 if name.slice(string_buf).starts_with(b"@types/") {
-                    types_pkg_name_hashes.put(name_hash, ())?;
+                    types_pkg_name_hashes.put(name_hash, ());
                 }
             }
 
@@ -2227,7 +2224,7 @@ pub(crate) fn install_isolated_packages(
                 }
                 ResolutionKind::Workspace(_) => {
                     // if injected=true this might be false
-                    if !seen_workspace_ids.get_or_put(pkg_id)?.found_existing {
+                    if seen_workspace_ids.insert(pkg_id, ()).is_none() {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
                         installer.start_task(entry_id);
                         continue;

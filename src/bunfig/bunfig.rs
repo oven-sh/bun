@@ -38,15 +38,15 @@ pub(crate) struct Bunfig;
 /// Owned clone of an `EString` payload (transcoding UTF-16 → UTF-8 if needed).
 #[inline]
 fn estring_to_owned(s: &E::EString, bump: &Bump) -> Box<[u8]> {
-    Box::<[u8]>::from(s.string(bump).expect("OOM"))
+    Box::<[u8]>::from(s.string(bump))
 }
 
 fn estring_to_path(s: &E::EString, bump: &Bump) -> Box<[u8]> {
-    from_portable(s.string(bump).expect("OOM")).into()
+    from_portable(s.string(bump)).into()
 }
 
 fn estring_to_specifier(s: &E::EString, bump: &Bump) -> Box<[u8]> {
-    let text = s.string(bump).expect("OOM");
+    let text = s.string(bump);
     let query = bun_core::strings::index_of_char_usize(text, b'?').unwrap_or(text.len());
     let (path, query) = text.split_at(query);
     [&from_portable_specifier(path), query].concat().into()
@@ -191,7 +191,7 @@ pub(crate) enum Counts {
     OnlyForTheTool,
 }
 
-impl SectionParser<'_> {
+impl<'a> SectionParser<'a> {
     /// A string or an array of strings.
     fn strings(&self, expr: &Expr, error: &'static [u8]) -> crate::Result<Vec<Box<[u8]>>> {
         match &expr.data {
@@ -227,11 +227,11 @@ impl SectionParser<'_> {
         Err(crate::Error::InvalidBunfig)
     }
 
-    fn add_error_format(
+    fn add_error_format<T>(
         &self,
         loc: bun_ast::Loc,
         args: core::fmt::Arguments<'_>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<T> {
         self.log.add_error_fmt_opts(
             args,
             bun_ast::ErrorOpts {
@@ -244,53 +244,89 @@ impl SectionParser<'_> {
         Err(crate::Error::InvalidBunfig)
     }
 
-    fn expect_string(&self, expr: &Expr) -> crate::Result<()> {
+    fn expect_string<'e>(&self, expr: &'e Expr) -> crate::Result<&'e E::EString> {
         match &expr.data {
-            ExprData::EString(_) => Ok(()),
-            _ => self.add_error_format(
-                expr.loc,
-                format_args!("expected string but received {}", expr.data.tag_name()),
-            ),
+            ExprData::EString(string) => Ok(string),
+            _ => self.expected(expr, ExprTag::EString),
         }
     }
 
     fn expect(&self, expr: &Expr, token: ExprTag) -> crate::Result<()> {
         if expr.data.tag() != token {
-            return self.add_error_format(
-                expr.loc,
-                format_args!(
-                    "expected {} but received {}",
-                    token.type_name(),
-                    expr.data.tag_name()
-                ),
-            );
+            return self.expected(expr, token);
         }
         Ok(())
+    }
+
+    /// `expect_string`, as UTF-8.
+    fn expect_utf8(&self, expr: &Expr) -> crate::Result<&'a [u8]> {
+        match expr.as_string(self.bump) {
+            Some(string) => Ok(string),
+            None => self.expected(expr, ExprTag::EString),
+        }
+    }
+
+    fn expect_bool(&self, expr: &Expr) -> crate::Result<bool> {
+        match expr.data {
+            ExprData::EBoolean(boolean) => Ok(boolean.value),
+            _ => self.expected(expr, ExprTag::EBoolean),
+        }
+    }
+
+    fn expect_number(&self, expr: &Expr) -> crate::Result<f64> {
+        match expr.data {
+            ExprData::ENumber(number) => Ok(number.value()),
+            _ => self.expected(expr, ExprTag::ENumber),
+        }
+    }
+
+    fn expect_object<'e>(&self, expr: &'e Expr) -> crate::Result<&'e E::Object> {
+        match &expr.data {
+            ExprData::EObject(object) => Ok(object),
+            _ => self.expected(expr, ExprTag::EObject),
+        }
+    }
+
+    fn expect_array<'e>(&self, expr: &'e Expr) -> crate::Result<&'e E::Array> {
+        match &expr.data {
+            ExprData::EArray(array) => Ok(array),
+            _ => self.expected(expr, ExprTag::EArray),
+        }
+    }
+
+    fn expected<T>(&self, expr: &Expr, token: ExprTag) -> crate::Result<T> {
+        self.add_error_format(
+            expr.loc,
+            format_args!(
+                "expected {} but received {}",
+                token.type_name(),
+                expr.data.tag_name()
+            ),
+        )
     }
 }
 
 impl Parser<'_, '_> {
     fn apply_coverage_reporter_item(&mut self, item: &Expr) -> crate::Result<()> {
-        let item_str = item.as_string(self.bump).unwrap_or(b"");
+        let item_str = self.expect_utf8(item)?;
         if item_str == b"text" {
             self.ctx.test_options.coverage.reporters.text = true;
         } else if item_str == b"lcov" {
             self.ctx.test_options.coverage.reporters.lcov = true;
         } else {
-            self.add_error_format(
+            return self.add_error_format(
                 item.loc,
                 format_args!(
                     "Invalid coverage reporter \"{}\"",
                     bstr::BStr::new(item_str)
                 ),
-            )?;
+            );
         }
         Ok(())
     }
 
     fn load_log_level(&mut self, expr: &Expr) -> crate::Result<()> {
-        self.expect_string(expr)?;
-        let level = match expr.as_string(self.bump).unwrap_or(b"") {
+        let level = match self.expect_utf8(expr)? {
             b"debug" => api::MessageLevel::Debug,
             b"error" => api::MessageLevel::Err,
             b"warn" => api::MessageLevel::Warn,
@@ -312,11 +348,9 @@ impl Parser<'_, '_> {
                 let items = array.items.slice();
                 let mut preloads: Vec<Box<[u8]>> = Vec::with_capacity(items.len());
                 for item in items {
-                    self.expect_string(item)?;
-                    if let ExprData::EString(s) = &item.data {
-                        if s.len() > 0 {
-                            preloads.push(estring_to_specifier(s, self.bump));
-                        }
+                    let s = self.expect_string(item)?;
+                    if s.len() > 0 {
+                        preloads.push(estring_to_specifier(s, self.bump));
                     }
                 }
                 self.ctx.preloads = preloads;
@@ -376,8 +410,7 @@ impl Parser<'_, '_> {
     }
 
     fn parse_define_map(&mut self, expr: &Expr) -> crate::Result<api::StringMap> {
-        self.expect(expr, ExprTag::EObject)?;
-        let obj = expr.data.e_object().expect("infallible: variant checked");
+        let obj = self.expect_object(expr)?;
         let properties = obj.properties.slice();
         let valid_count = properties
             .iter()
@@ -410,7 +443,7 @@ impl Parser<'_, '_> {
     fn read_for_tool(&mut self, json: &Expr) -> crate::Result<()> {
         if let Some(read) = self.tool.as_deref_mut() {
             if let Err((loc, message)) = read(json) {
-                self.add_error_format(loc, format_args!("{}", bstr::BStr::new(&message)))?;
+                return self.add_error_format(loc, format_args!("{}", bstr::BStr::new(&message)));
             }
         }
         Ok(())
@@ -440,14 +473,7 @@ impl Parser<'_, '_> {
         }
 
         if let Some(expr) = json.get(b"origin") {
-            self.expect_string(&expr)?;
-            self.ctx.args.origin = Some(estring_to_owned(
-                expr.data
-                    .e_string()
-                    .expect("infallible: variant checked")
-                    .get(),
-                self.bump,
-            ));
+            self.ctx.args.origin = Some(estring_to_owned(self.expect_string(&expr)?, self.bump));
         }
 
         if let Some(env_expr) = json.get(b"env") {
@@ -457,8 +483,7 @@ impl Parser<'_, '_> {
         if cmd == CommandTag::RunCommand || cmd == CommandTag::AutoCommand {
             if let Some(expr) = json.get(b"serve") {
                 if let Some(port) = expr.get(b"port") {
-                    self.expect(&port, ExprTag::ENumber)?;
-                    let p = port.as_number().expect("infallible: type checked") as u16;
+                    let p = self.expect_number(&port)? as u16;
                     self.ctx.args.port = Some(if p == 0 { 3000 } else { p });
                 }
             }
@@ -468,8 +493,7 @@ impl Parser<'_, '_> {
             }
 
             if let Some(expr) = json.get(b"telemetry") {
-                self.expect(&expr, ExprTag::EBoolean)?;
-                bun_analytics::set_enabled(if expr.as_bool().expect("infallible: type checked") {
+                bun_analytics::set_enabled(if self.expect_bool(&expr)? {
                     bun_analytics::TriState::Yes
                 } else {
                     bun_analytics::TriState::No
@@ -479,8 +503,7 @@ impl Parser<'_, '_> {
 
         if cmd == CommandTag::RunCommand || cmd == CommandTag::AutoCommand {
             if let Some(expr) = json.get(b"smol") {
-                self.expect(&expr, ExprTag::EBoolean)?;
-                self.ctx.runtime_options.smol = expr.as_bool().expect("infallible: type checked");
+                self.ctx.runtime_options.smol = self.expect_bool(&expr)?;
             }
         }
 
@@ -498,14 +521,11 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(expr) = test.get(b"smol") {
-                    self.expect(&expr, ExprTag::EBoolean)?;
-                    self.ctx.runtime_options.smol =
-                        expr.as_bool().expect("infallible: type checked");
+                    self.ctx.runtime_options.smol = self.expect_bool(&expr)?;
                 }
 
                 if let Some(expr) = test.get(b"environment") {
-                    self.expect_string(&expr)?;
-                    let name = expr.as_string(self.bump).unwrap_or(b"");
+                    let name = self.expect_utf8(&expr)?;
                     let Some(environment) = TestEnvironment::from_name(name) else {
                         return self.add_error_format(
                             expr.loc,
@@ -525,8 +545,7 @@ impl Parser<'_, '_> {
                 if let Some(expr) = test.get(b"globals")
                     && !matches!(expr.data, ExprData::EBoolean(_))
                 {
-                    self.expect_string(&expr)?;
-                    let name = expr.as_string(self.bump).unwrap_or(b"");
+                    let name = self.expect_utf8(&expr)?;
                     let Some(globals) = TestGlobals::from_name(name) else {
                         return self.add_error_format(
                             expr.loc,
@@ -577,32 +596,25 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(expr) = test.get(b"coverage") {
-                    self.expect(&expr, ExprTag::EBoolean)?;
-                    self.ctx.test_options.coverage.enabled =
-                        expr.as_bool().expect("infallible: type checked");
+                    self.ctx.test_options.coverage.enabled = self.expect_bool(&expr)?;
                 }
 
                 if let Some(expr) = test.get(b"onlyFailures") {
-                    self.expect(&expr, ExprTag::EBoolean)?;
-                    self.ctx.test_options.reporters.only_failures =
-                        expr.as_bool().expect("infallible: type checked");
+                    self.ctx.test_options.reporters.only_failures = self.expect_bool(&expr)?;
                 }
 
                 if let Some(expr) = test.get(b"reporter") {
                     self.expect(&expr, ExprTag::EObject)?;
                     if let Some(junit_expr) = expr.get(b"junit") {
-                        self.expect_string(&junit_expr)?;
-                        if let ExprData::EString(s) = &junit_expr.data {
-                            if s.len() > 0 {
-                                self.ctx.test_options.reporters.junit = true;
-                                self.ctx.test_options.reporter_outfile =
-                                    Some(estring_to_path(s, self.bump));
-                            }
+                        let s = self.expect_string(&junit_expr)?;
+                        if s.len() > 0 {
+                            self.ctx.test_options.reporters.junit = true;
+                            self.ctx.test_options.reporter_outfile =
+                                Some(estring_to_path(s, self.bump));
                         }
                     }
                     if let Some(suites_expr) = expr.get(b"junitSuites") {
-                        self.expect_string(&suites_expr)?;
-                        let name = suites_expr.as_string(self.bump).unwrap_or(b"");
+                        let name = self.expect_utf8(&suites_expr)?;
                         let Some(suites) = bun_options_types::context::JunitSuites::from_name(name)
                         else {
                             return self.add_error_format(
@@ -621,9 +633,7 @@ impl Parser<'_, '_> {
                             .get_or_insert(suites);
                     }
                     if let Some(dots_expr) = expr.get(b"dots").or_else(|| expr.get(b"dot")) {
-                        self.expect(&dots_expr, ExprTag::EBoolean)?;
-                        self.ctx.test_options.reporters.dots =
-                            dots_expr.as_bool().expect("infallible: type checked");
+                        self.ctx.test_options.reporters.dots = self.expect_bool(&dots_expr)?;
                     }
                 }
 
@@ -638,25 +648,17 @@ impl Parser<'_, '_> {
                             break 'brk;
                         }
 
-                        self.expect(&expr, ExprTag::EArray)?;
-                        let arr = expr.data.e_array().expect("infallible: variant checked");
+                        let arr = self.expect_array(&expr)?;
                         let items = arr.items.slice();
                         for item in items {
-                            self.expect_string(item)?;
                             self.apply_coverage_reporter_item(item)?;
                         }
                     }
                 }
 
                 if let Some(expr) = test.get(b"coverageDir") {
-                    self.expect_string(&expr)?;
-                    self.ctx.test_options.coverage.reports_directory = estring_to_path(
-                        expr.data
-                            .e_string()
-                            .expect("infallible: variant checked")
-                            .get(),
-                        self.bump,
-                    );
+                    self.ctx.test_options.coverage.reports_directory =
+                        estring_to_path(self.expect_string(&expr)?, self.bump);
                 }
 
                 if let Some(expr) = test.get(b"coverageThreshold") {
@@ -672,21 +674,18 @@ impl Parser<'_, '_> {
 
                         self.expect(&expr, ExprTag::EObject)?;
                         if let Some(functions) = expr.get(b"functions") {
-                            self.expect(&functions, ExprTag::ENumber)?;
                             self.ctx.test_options.coverage.fractions.functions =
-                                functions.as_number().expect("infallible: type checked");
+                                self.expect_number(&functions)?;
                             self.ctx.test_options.coverage.fail_on_low_coverage = true;
                         }
                         if let Some(lines) = expr.get(b"lines") {
-                            self.expect(&lines, ExprTag::ENumber)?;
                             self.ctx.test_options.coverage.fractions.lines =
-                                lines.as_number().expect("infallible: type checked");
+                                self.expect_number(&lines)?;
                             self.ctx.test_options.coverage.fail_on_low_coverage = true;
                         }
                         if let Some(stmts) = expr.get(b"statements") {
-                            self.expect(&stmts, ExprTag::ENumber)?;
                             self.ctx.test_options.coverage.fractions.stmts =
-                                stmts.as_number().expect("infallible: type checked");
+                                self.expect_number(&stmts)?;
                             self.ctx.test_options.coverage.fail_on_low_coverage = true;
                         }
                     }
@@ -694,37 +693,30 @@ impl Parser<'_, '_> {
 
                 // This mostly exists for debugging.
                 if let Some(expr) = test.get(b"coverageIgnoreSourcemaps") {
-                    self.expect(&expr, ExprTag::EBoolean)?;
-                    self.ctx.test_options.coverage.ignore_sourcemap =
-                        expr.as_bool().expect("infallible: type checked");
+                    self.ctx.test_options.coverage.ignore_sourcemap = self.expect_bool(&expr)?;
                 }
 
                 if let Some(expr) = test.get(b"coverageSkipTestFiles") {
-                    self.expect(&expr, ExprTag::EBoolean)?;
-                    self.ctx.test_options.coverage.skip_test_files =
-                        expr.as_bool().expect("infallible: type checked");
+                    self.ctx.test_options.coverage.skip_test_files = self.expect_bool(&expr)?;
                 }
 
                 for (index, name) in RESETS_BEFORE_EACH_TEST.iter().enumerate() {
                     if let Some(expr) = test.get(name.as_bytes()) {
-                        self.expect(&expr, ExprTag::EBoolean)?;
-                        self.ctx.test_options.resets_before_each_test[index] = expr.as_bool();
+                        self.ctx.test_options.resets_before_each_test[index] =
+                            Some(self.expect_bool(&expr)?);
                     }
                 }
 
                 let mut randomize_from_config: Option<bool> = None;
 
                 if let Some(expr) = test.get(b"randomize") {
-                    self.expect(&expr, ExprTag::EBoolean)?;
-                    randomize_from_config = expr.as_bool();
-                    self.ctx.test_options.randomize =
-                        expr.as_bool().expect("infallible: type checked");
+                    let randomize = self.expect_bool(&expr)?;
+                    randomize_from_config = Some(randomize);
+                    self.ctx.test_options.randomize = randomize;
                 }
 
                 if let Some(expr) = test.get(b"seed") {
-                    self.expect(&expr, ExprTag::ENumber)?;
-                    let seed_value =
-                        num_to_u32(expr.as_number().expect("infallible: type checked"));
+                    let seed_value = num_to_u32(self.expect_number(&expr)?);
 
                     // Validate that randomize is true when seed is specified
                     let has_randomize_true =
@@ -740,23 +732,21 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(expr) = test.get(b"rerunEach") {
-                    self.expect(&expr, ExprTag::ENumber)?;
+                    let count = self.expect_number(&expr)?;
                     if self.ctx.test_options.retry != 0 {
                         self.add_error(expr.loc, b"\"rerunEach\" cannot be used with \"retry\"")?;
                         return Ok(());
                     }
-                    self.ctx.test_options.repeat_count =
-                        num_to_u32(expr.as_number().expect("infallible: type checked"));
+                    self.ctx.test_options.repeat_count = num_to_u32(count);
                 }
 
                 if let Some(expr) = test.get(b"retry") {
-                    self.expect(&expr, ExprTag::ENumber)?;
+                    let count = self.expect_number(&expr)?;
                     if self.ctx.test_options.repeat_count != 0 {
                         self.add_error(expr.loc, b"\"retry\" cannot be used with \"rerunEach\"")?;
                         return Ok(());
                     }
-                    self.ctx.test_options.retry =
-                        num_to_u32(expr.as_number().expect("infallible: type checked"));
+                    self.ctx.test_options.retry = num_to_u32(count);
                 }
 
                 if let Some(expr) = test.get(b"concurrentTestGlob") {
@@ -902,8 +892,7 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(auto_install_expr) = install_obj.get(b"auto") {
-                    if let ExprData::EString(_) = &auto_install_expr.data {
-                        let key = auto_install_expr.as_string(self.bump).unwrap_or(b"");
+                    if let Some(key) = auto_install_expr.as_string(self.bump) {
                         self.ctx.debug.global_cache = match GlobalCache::MAP.get(key) {
                             Some(v) => *v,
                             None => {
@@ -930,8 +919,7 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(prefer_expr) = install_obj.get(b"prefer") {
-                    self.expect_string(&prefer_expr)?;
-                    let key = prefer_expr.as_string(self.bump).unwrap_or(b"");
+                    let key = self.expect_utf8(&prefer_expr)?;
                     if let Some(setting) = OFFLINE_PREFER.get(key) {
                         self.ctx.debug.offline_mode_setting = Some(*setting);
                     } else {
@@ -1052,14 +1040,8 @@ impl Parser<'_, '_> {
                 || cmd == CommandTag::AutoCommand
             {
                 if let Some(dir) = _bun.get(b"outdir") {
-                    self.expect_string(&dir)?;
-                    self.ctx.args.output_dir = Some(estring_to_path(
-                        dir.data
-                            .e_string()
-                            .expect("infallible: variant checked")
-                            .get(),
-                        self.bump,
-                    ));
+                    self.ctx.args.output_dir =
+                        Some(estring_to_path(self.expect_string(&dir)?, self.bump));
                 }
             }
 
@@ -1069,29 +1051,17 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(entry_points) = _bun.get(b"entryPoints") {
-                    self.expect(&entry_points, ExprTag::EArray)?;
-                    let arr = entry_points
-                        .data
-                        .e_array()
-                        .expect("infallible: variant checked");
+                    let arr = self.expect_array(&entry_points)?;
                     let items = arr.items.slice();
                     let mut names: Vec<Box<[u8]>> = Vec::with_capacity(items.len());
                     for item in items {
-                        self.expect_string(item)?;
-                        names.push(estring_to_owned(
-                            item.data
-                                .e_string()
-                                .expect("infallible: variant checked")
-                                .get(),
-                            self.bump,
-                        ));
+                        names.push(estring_to_owned(self.expect_string(item)?, self.bump));
                     }
                     self.ctx.args.entry_points = names;
                 }
 
                 if let Some(expr) = _bun.get(b"packages") {
-                    self.expect(&expr, ExprTag::EObject)?;
-                    let object = expr.data.e_object().expect("infallible: variant checked");
+                    let object = self.expect_object(&expr)?;
                     let properties = object.properties.slice();
                     let mut valid_count: usize = 0;
                     for prop in properties {
@@ -1236,10 +1206,7 @@ impl Parser<'_, '_> {
                     let items = array.items.slice();
                     let mut externals: Vec<Box<[u8]>> = Vec::with_capacity(items.len());
                     for item in items {
-                        self.expect_string(item)?;
-                        let ExprData::EString(s) = &item.data else {
-                            unreachable!("expect_string returned Ok for non-EString")
-                        };
+                        let s = self.expect_string(item)?;
                         externals.push(estring_to_owned(s, self.bump));
                     }
                     self.ctx.args.external = externals;
@@ -1249,8 +1216,7 @@ impl Parser<'_, '_> {
         }
 
         if let Some(expr) = json.get(b"loader") {
-            self.expect(&expr, ExprTag::EObject)?;
-            let obj = expr.data.e_object().expect("infallible: variant checked");
+            let obj = self.expect_object(&expr)?;
             let properties = obj.properties.slice();
             let mut loader_names: Vec<Box<[u8]>> = Vec::with_capacity(properties.len());
             let mut loader_values: Vec<api::Loader> = Vec::with_capacity(properties.len());
@@ -1412,11 +1378,7 @@ impl SectionParser<'_> {
     fn parse_registry_object(&self, obj: &E::Object) -> crate::Result<api::NpmRegistry> {
         // `user:pass@` / `:token@` in the URL are credentials, as in the string form.
         let mut registry = match obj.get(b"url") {
-            Some(url) => {
-                self.expect_string(&url)?;
-                let url = url.as_string(self.bump).expect("infallible: type checked");
-                api::NpmRegistry::from_url(url)
-            }
+            Some(url) => api::NpmRegistry::from_url(self.expect_utf8(&url)?),
             None => api::NpmRegistry::default(),
         };
 
@@ -1438,11 +1400,7 @@ impl SectionParser<'_> {
             (token, &mut registry.token),
         ] {
             if let Some(value) = value {
-                self.expect_string(&value)?;
-                *field = value
-                    .as_string(self.bump)
-                    .expect("infallible: type checked")
-                    .into();
+                *field = self.expect_utf8(&value)?.into();
             }
         }
 
@@ -1451,7 +1409,7 @@ impl SectionParser<'_> {
 
     fn parse_registry(&self, expr: &Expr) -> crate::Result<api::NpmRegistry> {
         match &expr.data {
-            ExprData::EString(s) => Ok(api::NpmRegistry::from_url(s.string(self.bump)?)),
+            ExprData::EString(s) => Ok(api::NpmRegistry::from_url(s.string(self.bump))),
             ExprData::EObject(o) => self.parse_registry_object(o),
             _ => {
                 self.add_error(
@@ -1533,8 +1491,7 @@ impl SectionParser<'_> {
 
         if let Some(scopes) = install_obj.get(b"scopes") {
             let mut registry_map = install.scoped.take().unwrap_or_default();
-            self.expect(&scopes, ExprTag::EObject)?;
-            let obj = scopes.data.e_object().expect("infallible: variant checked");
+            let obj = self.expect_object(&scopes)?;
             registry_map.scopes.reserve(obj.properties.slice().len());
             for prop in obj.properties.slice() {
                 let Some(name_) = prop.key.as_ref().and_then(|k| k.as_string(self.bump)) else {
@@ -1578,15 +1535,12 @@ impl SectionParser<'_> {
             install.ignore_scripts = Some(v);
         }
         if let Some(node_linker_expr) = install_obj.get(b"linker") {
-            self.expect_string(&node_linker_expr)?;
-            if let Some(s) = node_linker_expr.as_string(self.bump) {
-                install.node_linker = api::NodeLinker::from_str(s);
-                if install.node_linker.is_none() {
-                    self.add_error(
-                        node_linker_expr.loc,
-                        b"Expected one of \"isolated\" or \"hoisted\"",
-                    )?;
-                }
+            install.node_linker = api::NodeLinker::from_str(self.expect_utf8(&node_linker_expr)?);
+            if install.node_linker.is_none() {
+                self.add_error(
+                    node_linker_expr.loc,
+                    b"Expected one of \"isolated\" or \"hoisted\"",
+                )?;
             }
         }
         if let Some(v) = install_obj.get(b"globalStore").and_then(|e| e.as_bool()) {
@@ -1595,17 +1549,15 @@ impl SectionParser<'_> {
 
         if let Some(lockfile_expr) = install_obj.get(b"lockfile") {
             if let Some(lockfile) = lockfile_expr.get(b"print") {
-                self.expect_string(&lockfile)?;
-                if let Some(value) = lockfile.as_string(self.bump) {
-                    if value != b"bun" {
-                        if value != b"yarn" {
-                            self.add_error(
-                                lockfile.loc,
-                                b"Invalid lockfile format, only 'yarn' output is implemented",
-                            )?;
-                        }
-                        install.save_yarn_lockfile = Some(true);
+                let value = self.expect_utf8(&lockfile)?;
+                if value != b"bun" {
+                    if value != b"yarn" {
+                        self.add_error(
+                            lockfile.loc,
+                            b"Invalid lockfile format, only 'yarn' output is implemented",
+                        )?;
                     }
+                    install.save_yarn_lockfile = Some(true);
                 }
             }
             if let Some(v) = lockfile_expr.get(b"save").and_then(|e| e.as_bool()) {
@@ -1686,18 +1638,18 @@ impl SectionParser<'_> {
         if let Some(security_obj) = install_obj.get(b"security") {
             if let ExprData::EObject(_) = security_obj.data {
                 if let Some(scanner) = security_obj.get(b"scanner") {
-                    self.expect_string(&scanner)?;
-                    install.security_scanner = scanner.data.e_string().map(|name| {
-                        // The scanner process runs in the project directory, so a relative path
-                        // from the project's own bunfig.toml already resolves correctly.
-                        let name = estring_to_specifier(name.get(), self.bump);
+                    // The scanner process runs in the project directory, so a relative path
+                    // from the project's own bunfig.toml already resolves correctly.
+                    let name = estring_to_specifier(self.expect_string(&scanner)?, self.bump);
+                    install.security_scanner = Some(
                         if self.is_project_file || bun_paths::is_package_path(&name) {
-                            return name;
-                        }
-                        let mut path = self.install_path(&name);
-                        bun_paths::to_portable_in_place(&mut path[..]);
-                        path
-                    });
+                            name
+                        } else {
+                            let mut path = self.install_path(&name);
+                            bun_paths::to_portable_in_place(&mut path[..]);
+                            path
+                        },
+                    );
                 }
             } else {
                 self.add_error(
@@ -1742,14 +1694,7 @@ impl SectionParser<'_> {
                     }
                     let mut list: Vec<Box<[u8]>> = Vec::with_capacity(raw.len());
                     for p in raw {
-                        self.expect_string(p)?;
-                        list.push(estring_to_owned(
-                            p.data
-                                .e_string()
-                                .expect("infallible: variant checked")
-                                .get(),
-                            self.bump,
-                        ));
+                        list.push(estring_to_owned(self.expect_string(p)?, self.bump));
                     }
                     install.minimum_release_age_excludes = Some(list);
                 }
@@ -1806,23 +1751,12 @@ impl Parser<'_, '_> {
                     }
                     let mut plugins: Vec<Box<[u8]>> = Vec::with_capacity(raw.len());
                     for p in raw {
-                        self.expect_string(p)?;
-                        plugins.push(estring_to_specifier(
-                            p.data
-                                .e_string()
-                                .expect("infallible: variant checked")
-                                .get(),
-                            self.bump,
-                        ));
+                        plugins.push(estring_to_specifier(self.expect_string(p)?, self.bump));
                     }
                     break 'plugins Some(plugins);
                 } else {
-                    self.expect_string(&config_plugins)?;
-                    let s = config_plugins
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked");
-                    break 'plugins Some(vec![estring_to_specifier(s.get(), self.bump)]);
+                    let s = self.expect_string(&config_plugins)?;
+                    break 'plugins Some(vec![estring_to_specifier(s, self.bump)]);
                 }
             };
             // TODO: accept entire config object.
@@ -1940,7 +1874,7 @@ impl Parser<'_, '_> {
                     };
                 }
                 ExprData::EString(str) => {
-                    let slice = str.string(self.bump)?;
+                    let slice = str.string(self.bump);
                     match api::DotEnvBehavior::parse_str(slice) {
                         Ok((behavior, prefix)) => {
                             if let Some(prefix) = prefix {

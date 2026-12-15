@@ -263,7 +263,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.loc,
                     None,
                     stmt.loc,
-                )?;
+                );
                 for item in st.items.slice_mut().iter_mut() {
                     let ref_ = item.name.ref_;
                     let symbol = &mut p.symbols[ref_.inner_index() as usize];
@@ -304,7 +304,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     },
                     None,
                     stmt.loc,
-                )?;
+                );
 
                 if let Some(alias) = &st.alias {
                     // 'export * as ns from' creates one named property.
@@ -335,7 +335,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     st.star_name_loc,
                     st.default_name,
                     stmt.loc,
-                )?;
+                );
                 return Ok(());
             }
             _ => stmt,
@@ -356,11 +356,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         star_name_loc: bun_ast::Loc,
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
-    ) -> Result<DeduplicatedImportResult, AllocError> {
+    ) -> DeduplicatedImportResult {
         let path_text = p.import_records.items()[import_record_index as usize]
             .path
             .text;
-        let gop = self.imports_seen.get_or_put(path_text)?;
+        let gop = self.imports_seen.get_or_put(path_text);
         if gop.found_existing {
             let stmt_index = gop.value_ptr.stmt_index;
             // Disable this one since an older record is getting used.  It isn't
@@ -400,10 +400,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             if namespace_ref.is_valid() {
                 if !stmt.namespace_ref.is_valid() {
                     stmt.namespace_ref = namespace_ref;
-                    return Ok(DeduplicatedImportResult {
+                    return DeduplicatedImportResult {
                         namespace_ref,
                         import_record_index: stmt.import_record_index,
-                    });
+                    };
                 } else {
                     // Erase this namespace ref, but since it may be used in
                     // existing AST trees, a link must be established.
@@ -426,10 +426,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.default_name = Some(dn);
                 }
             }
-            return Ok(DeduplicatedImportResult {
+            return DeduplicatedImportResult {
                 namespace_ref: stmt.namespace_ref,
                 import_record_index: stmt.import_record_index,
-            });
+            };
         }
 
         self.stmts.push(Stmt::alloc(
@@ -448,10 +448,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         *gop.value_ptr = ImportRef {
             stmt_index: u32::try_from(self.stmts.len() - 1).expect("int cast"),
         };
-        Ok(DeduplicatedImportResult {
+        DeduplicatedImportResult {
             namespace_ref,
             import_record_index,
-        })
+        }
     }
 
     fn move_to_namespace(&mut self, key: Expr, value: Expr, binding: Option<Binding>) {
@@ -542,7 +542,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 })?;
             self.last_part
                 .symbol_uses
-                .put_no_clobber(ref_, js_ast::symbol::Use::unscoped(1))?;
+                .put_no_clobber(ref_, js_ast::symbol::Use::unscoped(1));
             VecExt::append(&mut p.current_scope.generated, ref_);
             self.namespace_ref = ref_;
         }
@@ -865,7 +865,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // mark a dependency on module_ref so it is renamed
             self.last_part
                 .symbol_uses
-                .put(p.module_ref, js_ast::symbol::Use::unscoped(1))?;
+                .put(p.module_ref, js_ast::symbol::Use::unscoped(1));
             self.last_part
                 .declared_symbols
                 .append(js_ast::DeclaredSymbol {
@@ -916,7 +916,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             for i in 0..part.symbol_uses.count() {
                 let k = part.symbol_uses.keys()[i];
                 let v = part.symbol_uses.values()[i];
-                let gop = self.last_part.symbol_uses.get_or_put(k)?;
+                let gop = self.last_part.symbol_uses.get_or_put(k);
                 if !gop.found_existing {
                     *gop.value_ptr = v;
                 } else {

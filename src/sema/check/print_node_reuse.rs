@@ -2203,6 +2203,15 @@ impl<'p> Printer<'_, 'p, '_> {
         let Some(at) = self.enclosing_declaration else {
             return false;
         };
+        // `symAtLocation` is a type parameter of a signature that's being printed.
+        if meaning == SymFlags::TYPE
+            && here.is_some()
+            && (self.fake_scope_type_parameters.iter())
+                .any(|local| local.0 == self.c.atoms().bytes(first))
+        {
+            self.report_entity_name(file, node);
+            return true;
+        }
         let parameter = self
             .fake_scope_parameters
             .iter()
@@ -2300,7 +2309,13 @@ impl<'p> Printer<'_, 'p, '_> {
                 None => found,
             }
         };
-        if !self.c.is_symbol_accessible_at(symbol, meaning, false, at) {
+        let locals = match self.is_name_of_fake_local(symbol) {
+            true => self.fake_locals(),
+            false => Vec::new(),
+        };
+        if !self.c.with_fake_locals(locals, |c| {
+            c.is_symbol_accessible_at(symbol, meaning, false, at)
+        }) {
             return None;
         }
         let resolved = files.canonical(files.resolve_alias(symbol).unwrap_or(symbol));

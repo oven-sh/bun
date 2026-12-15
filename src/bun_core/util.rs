@@ -632,6 +632,11 @@ type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
 
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fd(pub FdBacking);
@@ -1918,10 +1923,10 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is zero or negative.
     #[inline]
-    pub const fn from_one_based(int: core::ffi::c_int) -> Self {
-        debug_assert!(int > 0);
-        Self(int - 1)
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
     }
     #[inline]
     pub const fn zero_based(self) -> core::ffi::c_int {
@@ -2703,8 +2708,8 @@ pub use bun_pod::{
 // Wraps each bare-union field read in a tag-asserted `unsafe` accessor so call
 // sites stay safe.
 //
-// Emits, per arm, `pub fn $field(&self) -> &$Ty` and optionally
-// `pub fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
+// Emits, per arm, `$vis fn $field(&self) -> &$Ty` and optionally
+// `$vis fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
 // `debug_assert!(self.$tag_field == $TagTy::$Variant)`.
 //
 // Projection uses `addr_of!`/`addr_of_mut!` so no intermediate `&Union` is
@@ -2713,8 +2718,8 @@ pub use bun_pod::{
 // Syntax:
 //   extern_union_accessors! {
 //       tag: <tag_field> as <TagTy>, value: <union_field>;
-//       Variant => accessor: Ty;                          // ro, accessor==union field
-//       Variant => accessor: Ty, mut accessor_mut;        // ro+rw
+//       Variant => pub accessor: Ty;                       // ro, accessor==union field
+//       Variant => pub accessor: Ty, pub mut accessor_mut; // ro+rw
 //   }
 #[macro_export]
 macro_rules! extern_union_accessors {
@@ -2727,35 +2732,35 @@ macro_rules! extern_union_accessors {
 
     // arm: ro only
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     // arm: ro + rw
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty, mut $field_mut:ident;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty, $vis_mut:vis mut $field_mut:ident;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
-        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $field_mut, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
+        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $vis_mut $field_mut, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     (@arms [$tf:ident, $TT:ident, $vf:ident]) => {};
 
-    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $Ty:ty) => {
+    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $vis:vis $field:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field(&self) -> &$Ty {
+        $vis fn $field(&self) -> &$Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `addr_of!` projects without forming an
             // intermediate `&Union`.
             unsafe { &*::core::ptr::addr_of!(self.$vf.$field) }
         }
     };
-    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $field_mut:ident, $Ty:ty) => {
+    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $vis:vis $field_mut:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field_mut(&mut self) -> &mut $Ty {
+        $vis fn $field_mut(&mut self) -> &mut $Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `&mut self` exclusive over union storage.
             unsafe { &mut *::core::ptr::addr_of_mut!(self.$vf.$field) }

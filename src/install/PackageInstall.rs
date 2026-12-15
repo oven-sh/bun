@@ -18,9 +18,10 @@ use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
 use crate::package_installer::NodeModulesFolder;
+use crate::package_manager::package_manager_lifecycle::PreinstallStates;
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::{
-    BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, PackageManager, Resolution,
+    BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, Resolution,
     TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, initialize_store, resolution,
 };
 
@@ -814,7 +815,7 @@ impl HardLinkWindowsInstallTask {
             return None;
         }
 
-        if PackageManager::verbose_install() {
+        if crate::PackageManager::verbose_install() {
             bun_core::run_once! {{
                 bun_core::warn!(
                     "CreateHardLinkW failed, falling back to CopyFileW: {} -> {}\n",
@@ -1034,27 +1035,25 @@ impl<'a> PackageInstall<'a> {
         skips_verify: bool,
         root_node_modules_dir: &Dir,
     ) -> bool {
-        let verified = match resolution.tag {
-            resolution::Tag::Git | resolution::Tag::Github => {
+        let verified = match resolution.kind() {
+            resolution::Kind::Git(repo) | resolution::Kind::Github(repo) => {
                 let lockfile = self.lockfile;
-                let resolved = resolution
-                    .repository()
-                    .resolved
-                    .slice(&lockfile.buffers.string_bytes);
+                let resolved = repo.resolved.slice(&lockfile.buffers.string_bytes);
                 self.verify_bun_tag(
                     &|tag| strings::eql_long(resolved, tag),
                     root_node_modules_dir,
                 )
             }
-            resolution::Tag::LocalTarball | resolution::Tag::RemoteTarball => self.verify_bun_tag(
-                &|tag| tarball_tag_matches(tag, integrity, skips_verify),
-                root_node_modules_dir,
-            ),
-            resolution::Tag::Root => self.verify_directory_exists(root_node_modules_dir),
-            resolution::Tag::Symlink | resolution::Tag::Workspace => {
+            resolution::Kind::LocalTarball(_) | resolution::Kind::RemoteTarball(_) => self
+                .verify_bun_tag(
+                    &|tag| tarball_tag_matches(tag, integrity, skips_verify),
+                    root_node_modules_dir,
+                ),
+            resolution::Kind::Root => self.verify_directory_exists(root_node_modules_dir),
+            resolution::Kind::Symlink(_) | resolution::Kind::Workspace(_) => {
                 self.verify_link(root_node_modules_dir)
             }
-            resolution::Tag::Folder => {
+            resolution::Kind::Folder(_) => {
                 let tree_id = self.node_modules.tree_id;
                 if self.lockfile.is_workspace_tree_id(tree_id)
                     || self.lockfile.is_folder_tree_id(tree_id)
@@ -1910,11 +1909,11 @@ impl<'a> PackageInstall<'a> {
 
     pub(crate) fn package_missing_from_cache(
         &mut self,
-        manager: &mut PackageManager,
+        preinstall_state: &mut PreinstallStates,
         package_id: PackageID,
         resolution_tag: resolution::Tag,
     ) -> bool {
-        match manager.get_preinstall_state(package_id) {
+        match preinstall_state.get(package_id) {
             // A tarball has no cache entry name until extraction records its integrity.
             _ if self.cache_dir_subpath.is_empty() => true,
             crate::PreinstallState::Done => false,
@@ -1938,7 +1937,7 @@ impl<'a> PackageInstall<'a> {
                     resolution_tag,
                 );
                 if exists {
-                    manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                    preinstall_state.set(self.lockfile, package_id, crate::PreinstallState::Done);
                 }
                 !exists
             }
@@ -1947,13 +1946,13 @@ impl<'a> PackageInstall<'a> {
 
     pub(crate) fn patched_package_missing_from_cache(
         &mut self,
-        manager: &mut PackageManager,
+        preinstall_state: &mut PreinstallStates,
         package_id: PackageID,
     ) -> bool {
         let exists =
             sys::directory_exists_at(self.cache_dir, self.cache_dir_subpath).unwrap_or(false);
         if exists {
-            manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+            preinstall_state.set(self.lockfile, package_id, crate::PreinstallState::Done);
         }
         !exists
     }

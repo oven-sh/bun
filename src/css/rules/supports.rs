@@ -337,8 +337,9 @@ impl<'bump> SupportsCondition<'bump> {
             }
         }
 
-        if conditions.len() == 1 {
-            let ret = conditions.pop().unwrap();
+        if conditions.len() == 1
+            && let Some(ret) = conditions.pop()
+        {
             return Ok(ret);
         }
 

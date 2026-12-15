@@ -12,7 +12,7 @@ use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::reachable;
 use bun_install::package_manager_real::command_line_arguments::AuditLevel;
 use bun_install::package_manager_real::install_with_manager;
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{
     CommandLineArguments, Dependency, LogLevel, PackageManager, PackageNameHash, Subcommand,
 };
@@ -307,9 +307,10 @@ fn build_dependency_tree(
 
             let resolved_name = pkg_names[resolved_pkg_id as usize].slice(buf);
 
-            // `StringHashMap::get_or_put` always boxes the key on miss.
-            let result = dependency_tree.get_or_put(resolved_name)?;
-            result.value_ptr.push(Box::<[u8]>::from(package_name));
+            dependency_tree
+                .entry_ref(resolved_name)
+                .or_default()
+                .push(Box::<[u8]>::from(package_name));
         }
     }
 
@@ -452,10 +453,13 @@ fn collect_packages_for_audit(
     let mut ver_scratch: Vec<u8> = Vec::new();
 
     for (idx, (name, res)) in pkg_names.iter().zip(pkg_resolutions.iter()).enumerate() {
-        if idx as u32 == root_id
-            || res.tag != ResolutionTag::Npm
-            || (wanted_packages.as_ref()).is_some_and(|wanted| !wanted.is_set(idx))
-        {
+        if idx as u32 == root_id {
+            continue;
+        }
+        let ResolutionKind::Npm(npm) = res.kind() else {
+            continue;
+        };
+        if (wanted_packages.as_ref()).is_some_and(|wanted| !wanted.is_set(idx)) {
             continue;
         }
 
@@ -487,7 +491,7 @@ fn collect_packages_for_audit(
         let found_package = &mut groups[group_idx].1[list_idx];
 
         ver_scratch.clear();
-        ver_scratch.push_fmt(format_args!("{}", res.npm().version.fmt(buf)));
+        ver_scratch.push_fmt(format_args!("{}", npm.version.fmt(buf)));
 
         let versions = &mut found_package.versions;
         if !versions.iter().any(|existing| **existing == *ver_scratch) {

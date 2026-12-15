@@ -90,7 +90,7 @@ pub(crate) fn scan_imports_and_exports(
             }
 
             // Is it CSS?
-            if css_asts[id].is_some() {
+            if let Some(css_ast) = css_asts[id].as_deref() {
                 // Inline URLs for non-CSS files into the CSS file
                 let _ = LinkerContext::scan_css_imports(
                     id as u32,
@@ -107,6 +107,7 @@ pub(crate) fn scan_imports_and_exports(
                     &this.graph.symbols,
                     log,
                     id,
+                    css_ast,
                     css_asts,
                     ast.import_records,
                     input_files,
@@ -467,18 +468,16 @@ pub(crate) fn scan_imports_and_exports(
 
                 // Propagate exports for export star statements
                 if has_export_stars {
-                    if export_star_ctx.is_none() {
-                        export_star_ctx = Some(ExportStarContext {
+                    let ctx = match &mut export_star_ctx {
+                        Some(ctx) => ctx,
+                        None => export_star_ctx.insert(ExportStarContext {
                             stack: Vec::with_capacity(32),
                             on_stack: bun_collections::AutoBitSet::init_empty(
                                 this.graph.ast.items_named_exports().len(),
                             )?,
-                        });
-                    }
-                    export_star_ctx
-                        .as_mut()
-                        .unwrap()
-                        .add_exports(&mut this.graph, source_index);
+                        }),
+                    };
+                    ctx.add_exports(&mut this.graph, source_index);
                 }
 
                 // Also add a special export so import stars can bind to it. This must be
@@ -590,7 +589,7 @@ pub(crate) fn scan_imports_and_exports(
         // `do_step5` only touches distinct SoA rows per `source_index` (the
         // columns are pre-sized and never reallocate during this step).
         // The tasks share one `&LinkerContext`; the callee uses it
-        // for reads and writes per-row cells via raw `split_raw()` pointers.
+        // for reads and writes per-row cells via `items_raw()` pointers.
         {
             let ctx: &LinkerContext<'_, '_> = this;
             let worker_pool = this.worker_pool();
@@ -1482,11 +1481,7 @@ impl DependencyWrapper<'_> {
         }
 
         // Avoid infinite loops due to cycles in the export star graph
-        let has_visited = self
-            .export_star_map
-            .get_or_put(source_index)
-            .expect("unreachable");
-        if has_visited.found_existing {
+        if self.export_star_map.insert(source_index, ()).is_some() {
             return ExportStarEntry::Visited;
         }
 
@@ -1683,21 +1678,18 @@ mod __css_validation {
     use crate::bun_css::css_properties::css_modules::Specifier;
     use crate::bun_css::{BundlerStyleSheet, PropertyIdTag};
     use bun_ast::Log;
-    use bun_collections::{ArrayHashMap, StringArrayHashMap};
+    use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
     use strum::VariantArray as _;
 
     pub(super) fn validate_css_import_composes<'bump>(
         symbols: &symbol::Map,
         log: &Log,
         id: usize,
+        css_ast: &BundlerStyleSheet<'bump>,
         css_asts: &CssAsts<'bump>,
         import_records_list: &[ImportRecordList<'bump>],
         input_files: &[Source],
     ) {
-        // `css_asts[id]` checked Some by caller. We only *read* the AST here;
-        // `other_css_ast` below may alias the same allocation when a file
-        // composes from itself, so bind as shared.
-        let css_ast: &BundlerStyleSheet = css_asts[id].as_deref().unwrap();
         let import_records: &[ImportRecord] = import_records_list[id].as_slice();
 
         // Validate cross-file "composes: ... from" named imports
@@ -1815,18 +1807,18 @@ mod __css_validation {
                 source_index: IndexInt,
                 range: bun_ast::Range,
             ) {
-                let entry = self.properties.get_or_put(property_name).expect("oom");
+                let entry = match self.properties.entry_ref(property_name) {
+                    MapEntry::Occupied(entry) => entry.into_mut(),
+                    MapEntry::Vacant(entry) => {
+                        entry.insert(PropertyInFile {
+                            source_index,
+                            range,
+                        });
+                        return;
+                    }
+                };
 
-                if !entry.found_existing {
-                    *entry.value_ptr = PropertyInFile {
-                        source_index,
-                        range,
-                    };
-                    return;
-                }
-
-                if entry.value_ptr.source_index == source_index
-                    || entry.value_ptr.source_index == Index::INVALID.get()
+                if entry.source_index == source_index || entry.source_index == Index::INVALID.get()
                 {
                     return;
                 }
@@ -1849,9 +1841,9 @@ mod __css_validation {
                             bun_ast::range_data(
                                 Some(
                                     &self.all_sources
-                                        [entry.value_ptr.source_index as usize],
+                                        [entry.source_index as usize],
                                 ),
-                                entry.value_ptr.range,
+                                entry.range,
                                 bun_ast::alloc_print!(
                                     "The first definition of {} is in this style rule:",
                                     bstr::BStr::new(property_name)
@@ -1880,7 +1872,7 @@ mod __css_validation {
                     ..Default::default()
                 });
                 // Don't warn more than once
-                entry.value_ptr.source_index = Index::INVALID.get();
+                entry.source_index = Index::INVALID.get();
             }
 
             fn clear_retaining_capacity(&mut self) {

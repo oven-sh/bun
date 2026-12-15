@@ -103,8 +103,8 @@ fn print_installed_workspace_section<W: Write>(
                 | ShouldPrintPackageInstallResult::Return => {}
                 ShouldPrintPackageInstallResult::Update(update_info) => {
                     if update_dedupe
-                        .get_or_put(dependencies[dep_id as usize].name_hash)?
-                        .found_existing
+                        .insert(dependencies[dep_id as usize].name_hash, ())
+                        .is_some()
                     {
                         continue;
                     }
@@ -173,7 +173,7 @@ fn print_installed_workspace_section<W: Write>(
         let dep = &dependencies[dep_id as usize];
         let package_id = resolutions[dep_id as usize];
 
-        if dep_dedupe.get_or_put(dep.name_hash)?.found_existing {
+        if dep_dedupe.insert(dep.name_hash, ()).is_some() {
             continue;
         }
 
@@ -262,8 +262,8 @@ fn should_print_package_install(
     }
 
     let resolution = this.lockfile.packages.items_resolution()[package_id as usize];
-    if resolution.tag == resolution::Tag::Npm {
-        let npm_version = resolution.npm().version;
+    if let resolution::Kind::Npm(npm) = resolution.kind() {
+        let npm_version = npm.version;
         let string_buf = this.lockfile.buffers.string_bytes.as_slice();
         if let Some(entry) = update_info_of(manager, dependency, string_buf) {
             if let Some(original_version) = entry.original_version {
@@ -434,7 +434,7 @@ fn print_catalog_entry_updates<W: Write>(
         else {
             continue;
         };
-        if update_dedupe.get_or_put(dep.name_hash)?.found_existing {
+        if update_dedupe.insert(dep.name_hash, ()).is_some() {
             continue;
         }
         print_updated_package(this, manager, &update_info, writer, enable_ansi_colors)?;
@@ -492,9 +492,9 @@ fn print_transitive_updates<W: Write>(
             continue;
         }
         let resolution = &pkg_resolutions[package_id];
-        if resolution.tag != resolution::Tag::Npm {
+        let resolution::Kind::Npm(npm) = resolution.kind() else {
             continue;
-        }
+        };
         let name = names[package_id].slice(string_buf);
         let Some(info) = manager.updating_packages.get(name) else {
             continue;
@@ -505,7 +505,7 @@ fn print_transitive_updates<W: Write>(
         let Some(original) = info.original_version else {
             continue;
         };
-        let version = resolution.npm().version;
+        let version = npm.version;
         if original.eql(version) {
             continue;
         }

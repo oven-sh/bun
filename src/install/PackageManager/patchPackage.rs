@@ -17,6 +17,7 @@ use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry 
 use crate::isolated_install::{FileCopier, build_whole_store};
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{self as lockfile, Lockfile, reachable, tree};
+use crate::migration::ManifestSource;
 use crate::package_install::{StagingPath, rename_staging_into_place};
 use crate::package_installer::alias_is_safe_install_target;
 use crate::package_manager_real::PackageManager;
@@ -213,11 +214,8 @@ struct Target {
     not_in_workspace_root: bool,
 }
 
-fn resolve_target(
-    manager: &mut PackageManager,
-    lockfile: &Lockfile,
-    command: &'static str,
-) -> Target {
+fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target {
+    let lockfile = &*manager.lockfile;
     let argument: &'static [u8] = manager.options.positionals[1];
     let workspace_name_hash = manager.workspace_name_hash;
     let workspace_package_id = manager.root_package_id.get(lockfile, workspace_name_hash);
@@ -446,10 +444,10 @@ pub fn do_patch_commit(
     manager: &mut PackageManager,
     log_level: LogLevel,
 ) -> Result<Option<PatchCommitResult>, crate::Error> {
-    let mut lockfile: Box<Lockfile> = Box::default();
-    let log = manager.log;
-    let load_result = lockfile.load_from_cwd::<true>(Some(manager), log);
-    let linker = load_result.node_linker(&lockfile, manager.options.node_linker);
+    let cwd = FileSystem::get().top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    let load_result = manager.load_lockfile_from_dir(Fd::cwd(), cwd, manager.log, migrate);
+    let linker = load_result.node_linker(&manager.lockfile, manager.options.node_linker);
     match load_result {
         lockfile::LoadResult::NotFound => {
             Output::err_generic(
@@ -487,11 +485,9 @@ pub fn do_patch_commit(
         lockfile::LoadResult::Ok(_) => {}
     }
 
-    let target = resolve_target(manager, &lockfile, "bun patch --commit");
+    let target = resolve_target(manager, "bun patch --commit");
     let pkg = target.pkg;
 
-    // `compute_cache_dir_and_subpath` resolves `pkg.resolution`'s strings against `manager.lockfile`.
-    manager.lockfile = lockfile;
     download_if_not_cached(manager, &pkg);
     let name = manager.lockfile.str(&pkg.name).to_vec();
     let patch_key = patch_key_of(&manager.lockfile, &pkg);
@@ -953,10 +949,7 @@ fn escape_patch_filename(name: &[u8]) -> Vec<u8> {
 /// 3. Overwrite the input package with the one from the cache (cuz it could be hardlinked)
 /// 4. Print to user
 pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
-    // Moved out so that `resolve_target` can borrow it next to `&mut PackageManager`.
-    let lockfile: Box<Lockfile> = core::mem::take(&mut manager.lockfile);
-    let target = resolve_target(manager, &lockfile, "bun patch");
-    manager.lockfile = lockfile;
+    let target = resolve_target(manager, "bun patch");
 
     let pkg = target.pkg;
     let pkg_name = manager.lockfile.str(&pkg.name).to_vec();
@@ -1758,7 +1751,7 @@ fn pkg_info_for_name_and_version(
     // The package may be hoisted, so this takes the first dependent whose node_modules has it.
     let mut iterator = NodeModulesIterator::init(lockfile);
     let ((dep_id, pkg_id), node_modules) = loop {
-        let Some(node_modules) = iterator.next(None) else {
+        let Some(node_modules) = iterator.next() else {
             bun_core::pretty_error!(
                 "<r><red>error<r>: could not find the folder for <b>{}<r> in node_modules<r>\n<r>",
                 bun_fmt::for_terminal(bstr::BStr::new(pkg_maybe_version_to_patch)),

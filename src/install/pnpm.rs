@@ -1,7 +1,7 @@
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_ast::{self, self as js_ast, E, Expr, ExprData};
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 use bun_core::fmt::{escape_control_chars, for_terminal};
 use bun_core::strings;
 use bun_paths::{Path, from_portable};
@@ -19,8 +19,10 @@ use crate::migration::{
 };
 use crate::npm::{self};
 use crate::package_manager_real::add_remove_with_filter::WorkspaceTarget;
+use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::package_json_write_back;
 use crate::package_manager_real::update_package_json_and_install::save_entry;
+use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJSONCache;
 use crate::repository::Repository;
 use crate::resolution::{self, Resolution, TaggedValue};
 use crate::yarn_berry::scalar_text;
@@ -171,7 +173,7 @@ fn collect_workspace_yaml_strings(
 }
 
 fn root_package_json<'a>(
-    manager: &'a mut PackageManager,
+    cache: &'a mut WorkspacePackageJSONCache,
     log: &bun_ast::Log,
 ) -> Option<&'a mut crate::WorkspacePackageJsonCacheEntry> {
     let pkg_json_path = join_top_level_dir(&[b"package.json"])?;
@@ -179,7 +181,6 @@ fn root_package_json<'a>(
         guess_indentation: true,
         ..Default::default()
     };
-    let cache = &mut manager.workspace_package_json_cache;
     cache
         .get_with_path(log, &pkg_json_path, options)
         .unwrap()
@@ -188,11 +189,11 @@ fn root_package_json<'a>(
 
 /// Current pnpm records only the patch hash in the lockfile; the patch file path lives in the config.
 fn read_config_patch_paths(
-    manager: &mut PackageManager,
+    cache: &mut WorkspacePackageJSONCache,
     log: &bun_ast::Log,
 ) -> Result<StringMap, AllocError> {
     let mut paths = StringMap::new();
-    if let Some(patched) = root_package_json(manager, log)
+    if let Some(patched) = root_package_json(cache, log)
         .and_then(|pkg_json| pkg_json.root.get(b"pnpm"))
         .and_then(|pnpm| pnpm.get(b"patchedDependencies"))
     {
@@ -385,12 +386,11 @@ fn join_top_level_dir(parts: &[&[u8]]) -> Option<Path> {
 
 /// The package.json of the importer at `path`, relative to the project.
 fn importer_package_json(
-    manager: &mut PackageManager,
+    cache: &mut WorkspacePackageJSONCache,
     log: &bun_ast::Log,
     path: &[u8],
 ) -> Result<Expr, MigratePnpmLockfileError> {
     let json_path = join_top_level_dir(&[path, b"package.json"]).ok_or(InvalidPnpmLockfile)?;
-    let cache = &mut manager.workspace_package_json_cache;
     match cache.get_with_path(log, &json_path, Default::default()) {
         crate::GetJsonResult::Entry(entry) => Ok(entry.root),
         _ => Err(InvalidPnpmLockfile),
@@ -398,11 +398,13 @@ fn importer_package_json(
 }
 
 pub(crate) fn migrate_pnpm_lockfile(
-    lockfile: &mut Lockfile,
     manager: &mut PackageManager,
     log: &bun_ast::Log,
     data: &[u8],
+    manifest_source: crate::migration::ManifestSource,
 ) -> Result<LoadResult, MigratePnpmLockfileError> {
+    let lockfile = &mut *manager.lockfile;
+    let cache = &mut manager.workspace_package_json_cache;
     lockfile.init_empty();
     crate::initialize_store();
     bun_core::analytics::Features::pnpm_migration_inc(1);
@@ -546,7 +548,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         let (hash_str, path_str, config_key) = if let Some(hash_str) = as_str(value) {
             let config = match &config_patch_paths {
                 Some(config) => config,
-                None => config_patch_paths.insert(read_config_patch_paths(manager, log)?),
+                None => config_patch_paths.insert(read_config_patch_paths(cache, log)?),
             };
             let found = config.get(key_str).map(|path| (path, key_str)).or_else(|| {
                 let bare = Dependency::split_name_and_maybe_version(key_str).0;
@@ -569,7 +571,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         };
 
         let path = sbuf!(lockfile).append(path_str)?;
-        patches.get_or_put(hash_str)?.value_ptr.push(Patch {
+        patches.entry_ref(hash_str).or_default().push(Patch {
             path,
             config_key: Box::from(config_key),
         });
@@ -594,11 +596,7 @@ pub(crate) fn migrate_pnpm_lockfile(
 
         let pkg_json_path = join_top_level_dir(&[importer_path, b"package.json"]);
         let importer_pkg_json = match match &pkg_json_path {
-            Some(path) => {
-                manager
-                    .workspace_package_json_cache
-                    .get_with_path(log, path, Default::default())
-            }
+            Some(path) => cache.get_with_path(log, path, Default::default()),
             None => crate::GetJsonResult::ReadErr(crate::Error::Sys(
                 bun_errno::SystemErrno::ENAMETOOLONG,
             )),
@@ -633,7 +631,7 @@ pub(crate) fn migrate_pnpm_lockfile(
     let mut importer_dep_res_versions: StringArrayHashMap<StringMap> = StringArrayHashMap::new();
 
     {
-        let root_manifest = importer_package_json(manager, log, b".")?;
+        let root_manifest = importer_package_json(cache, log, b".")?;
         let mut root_pkg = lockfile::Package::default();
 
         if let Some(name) = get_str(&root_manifest, b"name") {
@@ -641,19 +639,21 @@ pub(crate) fn migrate_pnpm_lockfile(
             root_pkg.name = sbuf!(lockfile).append_with_hash(name, root_pkg.name_hash)?;
         }
 
-        let importer_versions = importer_dep_res_versions.get_or_put(b".")?;
-        *importer_versions.value_ptr = StringArrayHashMap::new();
+        let importer_versions = importer_dep_res_versions
+            .entry_ref(b".")
+            .insert(StringArrayHashMap::new());
 
         parse_append_importer_dependencies(
             lockfile,
-            manager,
+            cache,
+            manager.options.log_level,
             &mut root_pkg,
             &root_pkg_expr,
             &root_manifest,
             b".",
             exclude_links,
             log,
-            importer_versions.value_ptr,
+            importer_versions,
         )?;
 
         root_pkg.meta.id = 0;
@@ -679,7 +679,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         };
 
         let abs_path = join_top_level_dir(&[path]).ok_or(InvalidPnpmLockfile)?;
-        let workspace_root = importer_package_json(manager, log, path)?;
+        let workspace_root = importer_package_json(cache, log, path)?;
         let name = get_str(&workspace_root, b"name").unwrap();
         let name_hash = string_hash(name);
         let mut pkg = lockfile::Package {
@@ -689,32 +689,31 @@ pub(crate) fn migrate_pnpm_lockfile(
             ..Default::default()
         };
 
-        let importer_versions = importer_dep_res_versions.get_or_put(path)?;
-        if importer_versions.found_existing {
+        let MapEntry::Vacant(importer_versions) = importer_dep_res_versions.entry_ref(path) else {
             return Err(InvalidPnpmLockfile);
-        }
-        *importer_versions.value_ptr = StringArrayHashMap::new();
+        };
+        let importer_versions = importer_versions.insert(StringArrayHashMap::new());
 
         parse_append_importer_dependencies(
             lockfile,
-            manager,
+            cache,
+            manager.options.log_level,
             &mut pkg,
             value,
             &workspace_root,
             path,
             exclude_links,
             log,
-            importer_versions.value_ptr,
+            importer_versions,
         )?;
         parse_manifest_bin(lockfile, &mut pkg, &workspace_root)?;
 
         let pkg_id = lockfile.append_package_dedupe(&mut pkg)?;
 
-        let entry = pkg_map.get_or_put(abs_path.as_bytes())?;
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = pkg_map.entry_ref(abs_path.as_bytes()) else {
             return Err(InvalidPnpmLockfile);
-        }
-        *entry.value_ptr = pkg_id;
+        };
+        entry.insert(pkg_id);
     }
 
     let workspace_pkgs_end = lockfile.packages.len();
@@ -789,11 +788,10 @@ pub(crate) fn migrate_pnpm_lockfile(
                 );
             };
 
-            let pkg_entry = pkg_map.get_or_put(abs_link_path.as_bytes())?;
-            if pkg_entry.found_existing {
+            let MapEntry::Vacant(pkg_entry) = pkg_map.entry_ref(abs_link_path.as_bytes()) else {
                 // they point to the same package
                 continue;
-            }
+            };
 
             let mut pkg = lockfile::Package {
                 name: dep.name,
@@ -803,7 +801,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ),
                 ..Default::default()
             };
-            *pkg_entry.value_ptr = lockfile.append_package_dedupe(&mut pkg)?;
+            pkg_entry.insert(lockfile.append_package_dedupe(&mut pkg)?);
         }
     }
 
@@ -826,10 +824,9 @@ pub(crate) fn migrate_pnpm_lockfile(
         }
 
         // Pruned lockfiles (`turbo prune`) can leave peer-suffixed keys in `packages:`.
-        let entry = packages_by_key.get_or_put(remove_suffix(key_str))?;
-        if !entry.found_existing {
-            *entry.value_ptr = *package_obj;
-        }
+        packages_by_key
+            .entry_ref(remove_suffix(key_str))
+            .or_insert(*package_obj);
     }
 
     for (key, snapshot_obj) in props(&snapshots_obj.unwrap_or_default()) {
@@ -923,9 +920,8 @@ pub(crate) fn migrate_pnpm_lockfile(
         };
 
         // pnpm records injected workspace packages as `name@file:<workspace dir>`.
-        if res.tag == resolution::Tag::Folder {
-            let Some(folder_path) =
-                join_top_level_dir(&[res.folder().slice(string_bytes!(lockfile))])
+        if let resolution::Kind::Folder(folder) = res.kind() {
+            let Some(folder_path) = join_top_level_dir(&[folder.slice(string_bytes!(lockfile))])
             else {
                 bail!(
                     log,
@@ -962,12 +958,12 @@ pub(crate) fn migrate_pnpm_lockfile(
                 string_hash(&key),
                 crate::lockfile_real::PatchedDep::with_path(patch.path),
             )?;
-            let found = found_patches.get_or_put(&patch.config_key)?;
-            found.value_ptr.push(key.into_boxed_slice());
+            let found = found_patches.entry_ref(&patch.config_key).or_default();
+            found.push(key.into_boxed_slice());
         }
 
-        if res.tag == resolution::Tag::Npm {
-            let scope_registry: &[u8] = manager.scope_for_package_name(name_str).url.href();
+        if let Some(npm) = res.try_npm_mut() {
+            let scope_registry: &[u8] = manager.options.scope_for_package_name(name_str).url.href();
             let registry: &[u8] = match registry_name {
                 None => scope_registry,
                 Some(registry_name) => {
@@ -981,7 +977,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                             && lockfile::bun_lock::url_is_under_registry(scope_registry, url)
                     });
                     if !is_scope_registry
-                        && !warned_registries.get_or_put(registry_name)?.found_existing
+                        && warned_registries.insert(registry_name, ()).is_none()
                         && !silent
                     {
                         match url {
@@ -1004,13 +1000,13 @@ pub(crate) fn migrate_pnpm_lockfile(
                 .as_ref()
                 .and_then(|r| get_str(r, b"tarball"))
                 .filter(|url| lockfile::bun_lock::url_is_under_registry(url, registry));
-            res.npm_mut().url = match recorded {
+            npm.url = match recorded {
                 Some(url) => sbuf!(lockfile).append(url)?,
                 None => {
                     let url = crate::extract_tarball::build_url(
                         registry,
                         name.slice(string_bytes!(lockfile)),
-                        res.npm().version,
+                        npm.version,
                         string_bytes!(lockfile),
                     )?;
                     sbuf!(lockfile).append(url)?
@@ -1209,16 +1205,17 @@ pub(crate) fn migrate_pnpm_lockfile(
     lockfile.tag_workspace_links(manager.options.link_workspace_packages);
     lockfile.resolve(log)?;
 
-    update_package_json_after_migration(Some(&mut *lockfile), manager, log, &found_patches)?;
+    update_package_json_after_migration(manager, log, Some(&found_patches))?;
 
     // Parse the `packageExtensions` that were just copied into package.json. Warnings are dropped
     // here because the install that follows reports them.
-    if let Some(root) = root_package_json(manager, log) {
-        let extensions = &mut lockfile.package_extensions;
+    if let Some(root) = root_package_json(&mut manager.workspace_package_json_cache, log) {
+        let extensions = &mut manager.lockfile.package_extensions;
         extensions.parse(&bun_ast::Log::init(), &root.source, &root.root);
     }
-    lockfile.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
-        manager, false, // update_os_cpu
+    manager.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
+        manifest_source,
+        false, // update_os_cpu
         false, // fill_integrity
         None,
     )?;
@@ -1348,10 +1345,9 @@ fn declare_folder_dependencies_relative_to_their_package(
     let mut literal: Vec<u8> = Vec::new();
     for pkg_id in 0..lockfile.packages.len() {
         let pkg_resolution = lockfile.packages.items_resolution()[pkg_id];
-        if pkg_resolution.tag != resolution::Tag::Folder {
+        let resolution::Kind::Folder(&pkg_dir) = pkg_resolution.kind() else {
             continue;
-        }
-        let pkg_dir = *pkg_resolution.folder();
+        };
         let rows = lockfile.packages.items_dependencies()[pkg_id];
 
         for dep_id in rows.begin() as usize..rows.end() as usize {
@@ -1543,7 +1539,8 @@ impl std::fmt::Display for ImporterName<'_> {
 
 fn parse_append_importer_dependencies(
     lockfile: &mut Lockfile,
-    manager: &mut PackageManager,
+    cache: &mut WorkspacePackageJSONCache,
+    log_level: LogLevel,
     pkg: &mut lockfile::Package,
     pkg_expr: &Expr,
     manifest: &Expr,
@@ -1553,8 +1550,8 @@ fn parse_append_importer_dependencies(
     importer_versions: &mut StringMap,
 ) -> Result<(), MigratePnpmLockfileError> {
     let manifest_peers = declared_peers(manifest, false)?;
-    let silent = manager.options.log_level.is_silent();
-    let verbose = manager.options.log_level.is_verbose();
+    let silent = log_level.is_silent();
+    let verbose = log_level.is_verbose();
 
     let off = lockfile.buffers.dependencies.len();
 
@@ -1596,11 +1593,10 @@ fn parse_append_importer_dependencies(
                 continue;
             }
 
-            let entry = importer_versions.get_or_put(name_str)?;
-            if entry.found_existing {
+            let MapEntry::Vacant(entry) = importer_versions.entry_ref(name_str) else {
                 continue;
-            }
-            *entry.value_ptr = Box::from(remove_suffix(version_str));
+            };
+            entry.insert(Box::from(remove_suffix(version_str)));
 
             // pnpm records an importer's auto-installed peers under `dependencies`.
             if manifest_peers.contains(name_str)
@@ -1673,7 +1669,7 @@ fn parse_append_importer_dependencies(
     if importer_path == b"." {
         for workspace_path in lockfile.workspace_paths.values().to_vec() {
             let path = workspace_path.slice(string_bytes!(lockfile)).to_vec();
-            let workspace_root = importer_package_json(manager, log, &path)?;
+            let workspace_root = importer_package_json(cache, log, &path)?;
             let name = get_str(&workspace_root, b"name").ok_or(InvalidPnpmLockfile)?;
             push_workspace_dependency(lockfile, name, &path)?;
         }
@@ -1754,26 +1750,28 @@ pub(crate) fn migrate_pnpm_workspace_config(
         return Ok(());
     }
     let log = manager.log;
-    let Some(root_pkg_json) = root_package_json(manager, log) else {
+    let cache = &mut manager.workspace_package_json_cache;
+    let Some(root_pkg_json) = root_package_json(cache, log) else {
         return Ok(());
     };
     if root_pkg_json.root.get(b"workspaces").is_some() {
         return Ok(());
     }
-    update_package_json_after_migration(None, manager, log, &StringArrayHashMap::new())
+    update_package_json_after_migration(manager, log, None)
 }
 
 /// Edits the cached root package.json. `write_migrated` writes it if the lockfile is saved.
+/// `patches` is `None` if no pnpm-lock.yaml was migrated.
 fn update_package_json_after_migration(
-    lockfile: Option<&mut Lockfile>,
     manager: &mut PackageManager,
     log: &bun_ast::Log,
-    patches: &FoundPatches,
+    patches: Option<&FoundPatches>,
 ) -> Result<(), AllocError> {
     let bump = bun_alloc::Arena::new();
     let silent = manager.options.log_level.is_silent();
 
-    let Some(root_pkg_json) = root_package_json(manager, log) else {
+    let cache = &mut manager.workspace_package_json_cache;
+    let Some(root_pkg_json) = root_package_json(cache, log) else {
         return Ok(());
     };
 
@@ -1799,13 +1797,7 @@ fn update_package_json_after_migration(
             .get(b"patchedDependencies")
             .filter(is_non_empty_object)
         {
-            if copy_into_root(
-                &mut json,
-                &bump,
-                b"patchedDependencies",
-                &patched,
-                Some(patches),
-            )? {
+            if copy_into_root(&mut json, &bump, b"patchedDependencies", &patched, patches)? {
                 copied.push("copied pnpm.patchedDependencies to patchedDependencies");
             }
         }
@@ -1878,7 +1870,8 @@ fn update_package_json_after_migration(
             catalog_obj = strings_of("catalog");
             catalogs_obj = strings_of("catalogs");
             // The migrated root skips `Package::parse`, which would record these catalogs.
-            if let Some(lockfile) = lockfile {
+            if patches.is_some() {
+                let lockfile = &mut *manager.lockfile;
                 let catalogs = &mut lockfile.catalogs;
                 catalogs.put_missing_from_pnpm_workspace(
                     catalog_obj,
@@ -1931,13 +1924,7 @@ fn update_package_json_after_migration(
         }
     }
     if let Some(patched) = workspace_patched_deps_obj {
-        if copy_into_root(
-            &mut json,
-            &bump,
-            b"patchedDependencies",
-            &patched,
-            Some(patches),
-        )? {
+        if copy_into_root(&mut json, &bump, b"patchedDependencies", &patched, patches)? {
             copied.push("copied pnpm-workspace.yaml patchedDependencies to patchedDependencies");
         }
     }

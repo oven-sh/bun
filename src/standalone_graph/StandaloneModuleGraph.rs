@@ -467,8 +467,7 @@ pub(crate) fn normalize_windows_key(key: &mut [u8]) -> usize {
 // SAFETY: the graph is the process-global INSTANCE singleton (set once at
 // startup, never freed) shared by the main VM, Workers and resolver threads.
 // The raw pointers in `File` point into the immortal section; `cached_blob`
-// and `wtf_string` are `OnceLock`s holding VM-independent state only (null
-// `global_this`, shared string impls); `sourcemap` is mutated only under
+// and `wtf_string` are `OnceLock`s of VM-independent state (shared string impls); `sourcemap` is mutated only under
 // its lock.
 unsafe impl Send for StandaloneModuleGraph {}
 // SAFETY: see `Send` impl.
@@ -1893,8 +1892,8 @@ pub(crate) fn to_bytes(
 
         // Same `[name]` and `[hash]` means the same bytes: keep the first copy.
         if seen_paths
-            .get_or_put(module_dest_path(output_file))?
-            .found_existing
+            .insert(module_dest_path(output_file), ())
+            .is_some()
         {
             continue;
         }

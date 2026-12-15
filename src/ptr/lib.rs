@@ -127,21 +127,6 @@ impl<T: ?Sized> BackRef<T, Mut> {
         BackRef(core::ptr::NonNull::from(r), core::marker::PhantomData)
     }
 
-    /// Wrap a write-capable raw pointer.
-    ///
-    /// # Safety
-    /// Same contract as [`BackRef::from_raw`]; additionally `p` must have been
-    /// derived with mutable provenance (`ptr::from_mut`, `&raw mut`,
-    /// `Box::into_raw`, ...).
-    #[inline]
-    pub const unsafe fn from_raw_mut(p: *mut T) -> Self {
-        // SAFETY: caller contract — `p` is non-null.
-        BackRef(
-            unsafe { core::ptr::NonNull::new_unchecked(p) },
-            core::marker::PhantomData,
-        )
-    }
-
     #[inline]
     pub const fn as_ptr(self) -> *mut T {
         self.0.as_ptr()
@@ -268,10 +253,6 @@ pub unsafe fn detach_lifetime_mut<'a, T: ?Sized>(r: &mut T) -> &'a mut T {
     // SAFETY: caller contract — `r` is live and exclusively held for `'a`.
     unsafe { &mut *core::ptr::from_mut::<T>(r) }
 }
-
-/// Shorter alias for [`detach_lifetime_ref`] — two workstreams converged on
-/// slightly different names; both are kept so callers from either land cleanly.
-pub use detach_lifetime_ref as detach_ref;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Interned — process-lifetime byte-slice proof type.

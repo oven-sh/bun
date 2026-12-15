@@ -33,7 +33,7 @@ impl Default for RequestedExports {
 }
 
 impl RequestedExports {
-    /// `get_or_put`-shaped entry on the dense `Vec<Option<Self>>` storage.
+    /// Entry on the dense `Vec<Option<Self>>` storage.
     /// Returns `(found_existing, &mut value)`; inserts `Default` when absent.
     #[inline]
     fn entry(map: &mut Vec<Option<Self>>, idx: u32) -> (bool, &mut Self) {
@@ -324,7 +324,7 @@ pub(crate) fn request_every_export(this: &mut BundleV2, source_index: u32) {
 #[inline]
 fn record_target(
     rec: &bun_ast::ImportRecord,
-    map: Option<bun_ptr::BackRef<crate::PathToSourceIndexMap::PathToSourceIndexMap>>,
+    map: Option<&crate::PathToSourceIndexMap::PathToSourceIndexMap>,
 ) -> Option<u32> {
     if rec.source_index.is_valid() {
         return Some(rec.source_index.get());
@@ -393,26 +393,10 @@ pub(crate) fn schedule_barrel_deferred_imports(
     result_source_index: u32,
     result_ast_target: bun_ast::Target,
 ) -> Result<i32, AllocError> {
-    // `result.ast` is *moved*
-    // into `graph.ast` before this fn runs, so this fn reads the just-written
-    // `graph.ast[result_source_index]`. Phase 1/2 only read
-    // `import_records` / `named_imports` for THIS index; the BFS (Phase 3)
-    // takes fresh `&mut graph.ast` borrows after these raw reads are dead.
-    //
-    // `graph.ast` SoA columns are not reallocated for the duration of this fn
-    // (no `graph.ast.append`/`set`); `items_*_mut()` in the BFS only re-slices
-    // the existing backing. The backrefs below are dereferenced only during
-    // Phase 1/2 (queue seeding), strictly before the BFS takes any `&mut` to
-    // the same column. `BackRef` detaches the borrowck lifetime so later
-    // `&mut this.*` borrows don't conflict.
-    let file_import_records: bun_ptr::BackRef<import_record::List> =
-        bun_ptr::BackRef::new(&this.graph.ast.items_import_records()[result_source_index as usize]);
-    let file_named_imports: bun_ptr::BackRef<JSAst::NamedImports> =
-        bun_ptr::BackRef::new(&this.graph.ast.items_named_imports()[result_source_index as usize]);
-    let file_dynamic_uses: bun_ptr::BackRef<bun_ast::ast_result::DynamicImportAliases> =
-        bun_ptr::BackRef::new(
-            &this.graph.ast.items_dynamic_import_aliases()[result_source_index as usize],
-        );
+    let ast = &this.graph.ast;
+    let file_import_records = &ast.items_import_records()[result_source_index as usize];
+    let file_named_imports = &ast.items_named_imports()[result_source_index as usize];
+    let file_dynamic_uses = &ast.items_dynamic_import_aliases()[result_source_index as usize];
 
     // `DevServerHandle` copied out so `&mut this.*` field borrows
     // don't conflict with the `&self` accessor.
@@ -427,26 +411,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
     // on import records (the dev server uses path-based identifiers instead). But
     // barrel optimization requires source_indices to seed requested_exports and to
     // BFS un-defer records. Resolve paths → source_indices here as a fallback.
-    //
-    // Borrowck: `path_to_source_index_map` borrows
-    // `&mut this.graph`; wrap in `BackRef` so the long-lived read borrow
-    // doesn't conflict with `&mut this.requested_exports` /
-    // `&mut this.graph.ast` below. The map struct sits at a stable address in
-    // `graph.build_graphs[target]`; `resolve_barrel_records` may grow it
-    // through its own `&mut` reborrow, but no `&mut` is live when this
-    // `BackRef` is dereferenced (`record_target` re-derefs fresh each call).
-    let path_to_source_index_map: Option<
-        bun_ptr::BackRef<crate::PathToSourceIndexMap::PathToSourceIndexMap>,
-    > = if dev_handle.is_some() {
-        Some(bun_ptr::BackRef::new(
-            this.path_to_source_index_map(result_ast_target),
-        ))
-    } else {
-        None
-    };
-
-    // Read-only deref — valid through Phase 2 (see the raw-read note above).
-    let file_import_records = file_import_records.get();
+    let path_to_source_index_map = dev_handle.map(|_| &this.graph.build_graphs[result_ast_target]);
 
     // Build a set of import_record_indices that have named_imports entries,
     // so we can detect bare imports (those with no specific export bindings).
@@ -480,7 +445,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
         }
     }
 
-    // Read-only deref — valid through Phase 2 (see the raw-read note above).
     for ni in file_named_imports.values() {
         if ni.import_record_index as usize >= file_import_records.len() {
             continue;
@@ -507,7 +471,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let target = if ir.source_index.is_valid() {
             ir.source_index.get()
         } else if let Some(map) = path_to_source_index_map {
-            match map.get().get_path(&resolved_path) {
+            match map.get_path(&resolved_path) {
                 Some(t) => t,
                 None => continue,
             }
@@ -560,7 +524,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // require() and import() expose the full module namespace: preserve
             // every export, unless the parser saw each name the result is read by.
             let (_, value) = RequestedExports::entry(&mut this.requested_exports, target);
-            match call_reads(&file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
+            match call_reads(file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
                 Some(names) => {
                     if let RequestedExports::Partial(p) = value {
                         for name in names {
@@ -580,7 +544,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
     let mut seeded_partial_aliases: Vec<Box<[u8]>> = Vec::new();
     let mut queue: Vec<BarrelWorkItem> = Vec::new();
 
-    // Read-only deref — valid through Phase 2 (see the raw-read note above).
     for ni in file_named_imports.values() {
         if ni.import_record_index as usize >= file_import_records.len() {
             continue;
@@ -597,7 +560,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let ir_target = if ir.source_index.is_valid() {
             ir.source_index.get()
         } else if let Some(map) = path_to_source_index_map {
-            match map.get().get_path(&resolved_path) {
+            match map.get_path(&resolved_path) {
                 Some(t) => t,
                 None => continue,
             }
@@ -638,7 +601,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         }
         let should_add = ir.kind == ImportKind::Require || ir.kind == ImportKind::Dynamic;
         if should_add {
-            match call_reads(&file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
+            match call_reads(file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
                 Some(names) => {
                     for alias in names {
                         queue.push(BarrelWorkItem {
@@ -739,8 +702,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         }
                     }
                     RequestedExports::Partial(p) => {
-                        let alias_gop = p.get_or_put(alias)?;
-                        if found && alias_gop.found_existing {
+                        let had_alias = p.insert(alias, ()).is_some();
+                        if found && had_alias {
                             qi += 1;
                             continue;
                         }
@@ -789,6 +752,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
             }
             let mut pushes: Vec<StarPush> = Vec::new();
             {
+                let path_to_source_index_map =
+                    dev_handle.map(|_| &this.graph.build_graphs[result_ast_target]);
                 let irs = &this.graph.ast.items_import_records()[barrel_idx as usize];
                 let named_exports = &this.graph.ast.items_named_exports()[barrel_idx as usize];
                 let named_imports = &this.graph.ast.items_named_imports()[barrel_idx as usize];

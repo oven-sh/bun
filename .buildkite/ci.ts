@@ -1801,7 +1801,9 @@ function getEngineCheckSteps(
       const machine = developerMachines.find(machine => machine.os === os && machine.arch === arch);
       if (machine === undefined || profile !== "debug") return [offer];
       const instanceType = os === "windows" ? getAzureVmSize(os, arch) : "c7i.4xlarge";
-      const agents = os === "darwin" ? getTestAgent(machine) : getEc2Agent(machine, { instanceType });
+      // A Mac without guests may have an older LLVM.
+      const agents =
+        os === "darwin" ? { ...getTestAgent(machine), tart: "true" } : getEc2Agent(machine, { instanceType });
       // A Mac's toolchain is in its guest, where scripts/darwin-ci/hooks/command.ts runs what names the test runner.
       const inGuest = os === "darwin" ? " # in the guest, like runner.node.ts" : "";
       const take = getEngineStep(name, "take", `${offer.key} ${profile}${inGuest}`);

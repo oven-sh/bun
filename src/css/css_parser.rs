@@ -5680,9 +5680,9 @@ pub mod serializer {
             return Ok(());
         }
 
-        if value.starts_with(b"--") {
+        if let Some(rest) = value.strip_prefix(b"--") {
             writer.write_all(b"--")?;
-            return serialize_name(&value[2..], writer);
+            return serialize_name(rest, writer);
         } else if value == b"-" {
             return writer.write_all(b"\\-");
         } else {

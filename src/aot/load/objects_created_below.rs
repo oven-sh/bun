@@ -357,8 +357,8 @@ pub(crate) fn construct_objects_created_below<'s>(
             let assignment = file.expr(assignment, value.pos, value.end);
             statements.push(file.stmt(StmtKind::Expr(assignment), value.pos));
         }
-        if !written.is_empty() {
-            let at = file[written[0].pat].pos;
+        if let Some(first) = written.first() {
+            let at = file[first.pat].pos;
             let declared = StmtKind::Var(file.add_var_decls(&written));
             statements.push(file.stmt(declared, at));
         }

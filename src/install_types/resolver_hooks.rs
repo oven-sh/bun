@@ -1171,82 +1171,61 @@ impl Features {
 
 // ─── DependencyGroup (lockfile::Package::DependencyGroup) ─────────────────
 //
-// Canonical {package.json key, snake_case field, Behavior bit} triple for the
-// four dependency sections. Callers that iterate sections build their OWN
-// ordered slice from the named constants below — there is intentionally no
-// single `ALL` array because iteration order is load-bearing and diverges per
-// caller (PackageJSONEditor precedence ≠ migration.rs scan order ≠ `bun pack`
-// edit order). `FOUR` is provided only as an *unordered set* for callers that
-// genuinely do not care about precedence.
+// Callers that iterate sections build their OWN ordered slice from the
+// variants below — there is intentionally no single `ALL` array because
+// iteration order is load-bearing and diverges per caller (PackageJSONEditor
+// precedence ≠ migration.rs scan order ≠ `bun pack` edit order).
 
-#[derive(Clone, Copy)]
-pub struct DependencyGroup {
-    pub prop: &'static [u8],
-    pub field: &'static [u8],
-    pub behavior: Behavior,
-}
-impl Default for DependencyGroup {
-    fn default() -> Self {
-        Self::DEPENDENCIES
-    }
+/// A section of package.json, ordered the way `bun update --interactive` lists them.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyGroup {
+    #[default]
+    Dependencies,
+    Dev,
+    Peer,
+    Optional,
+    Workspaces,
 }
 impl DependencyGroup {
-    pub const DEPENDENCIES: Self = Self {
-        prop: b"dependencies",
-        field: b"dependencies",
-        behavior: Behavior::PROD,
-    };
-    pub const DEV: Self = Self {
-        prop: b"devDependencies",
-        field: b"dev_dependencies",
-        behavior: Behavior::DEV,
-    };
-    pub const OPTIONAL: Self = Self {
-        prop: b"optionalDependencies",
-        field: b"optional_dependencies",
-        behavior: Behavior::OPTIONAL,
-    };
-    pub const PEER: Self = Self {
-        prop: b"peerDependencies",
-        field: b"peer_dependencies",
-        behavior: Behavior::PEER,
-    };
-    pub const WORKSPACES: Self = Self {
-        prop: b"workspaces",
-        field: b"workspaces",
-        behavior: Behavior::WORKSPACE,
-    };
+    /// The four dependency sections, in the order `bun add` looks for an existing entry.
+    pub const FOUR: [Self; 4] = [Self::Dependencies, Self::Dev, Self::Optional, Self::Peer];
 
-    /// Unordered set of the four package.json dependency sections. Use the
-    /// named constants and build your own ordered array when iteration order
-    /// matters (it usually does — see module comment).
-    pub const FOUR: [Self; 4] = [Self::DEPENDENCIES, Self::DEV, Self::OPTIONAL, Self::PEER];
-
-    /// Reverse map a [`Behavior`] back to the package.json section key. Tests
-    /// dev → optional → peer → prod; falls through to `"dependencies"` for
-    /// PROD/WORKSPACE/BUNDLED/empty.
+    /// The key in package.json.
     #[inline]
-    pub fn prop_for_behavior(b: Behavior) -> &'static [u8] {
-        if b.is_dev() {
-            Self::DEV.prop
-        } else if b.is_optional() {
-            Self::OPTIONAL.prop
-        } else if b.is_peer() {
-            Self::PEER.prop
-        } else {
-            Self::DEPENDENCIES.prop
+    pub const fn prop(self) -> &'static [u8] {
+        match self {
+            Self::Dependencies => b"dependencies",
+            Self::Dev => b"devDependencies",
+            Self::Peer => b"peerDependencies",
+            Self::Optional => b"optionalDependencies",
+            Self::Workspaces => b"workspaces",
         }
     }
 
-    /// Exact-match a package.json section key back to its group.
     #[inline]
-    pub fn from_prop(prop: &[u8]) -> Option<Self> {
-        match prop {
-            b"dependencies" => Some(Self::DEPENDENCIES),
-            b"devDependencies" => Some(Self::DEV),
-            b"optionalDependencies" => Some(Self::OPTIONAL),
-            b"peerDependencies" => Some(Self::PEER),
-            _ => None,
+    pub const fn behavior(self) -> Behavior {
+        match self {
+            Self::Dependencies => Behavior::PROD,
+            Self::Dev => Behavior::DEV,
+            Self::Peer => Behavior::PEER,
+            Self::Optional => Behavior::OPTIONAL,
+            Self::Workspaces => Behavior::WORKSPACE,
+        }
+    }
+
+    /// Reverse map a [`Behavior`] back to the package.json section. Tests
+    /// dev → optional → peer → prod; falls through to `Dependencies` for
+    /// PROD/WORKSPACE/BUNDLED/empty.
+    #[inline]
+    pub fn for_behavior(b: Behavior) -> Self {
+        if b.is_dev() {
+            Self::Dev
+        } else if b.is_optional() {
+            Self::Optional
+        } else if b.is_peer() {
+            Self::Peer
+        } else {
+            Self::Dependencies
         }
     }
 }

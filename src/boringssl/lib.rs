@@ -556,7 +556,7 @@ pub unsafe extern "C" fn Bun__X509__checkHost(
         },
         multi_label_wildcards: flags & host_check::MULTI_LABEL_WILDCARDS != 0,
     };
-    let dot_host = host.len() > 1 && host[0] == b'.';
+    let dot_host = matches!(host, [b'.', _, ..]);
     let single_label = flags & host_check::SINGLE_LABEL_SUBDOMAINS != 0;
 
     let matches = |name: &[u8]| {

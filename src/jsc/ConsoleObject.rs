@@ -894,8 +894,8 @@ impl<'a> TablePrinter<'a> {
         s: &'static [u8],
         n: usize,
     ) -> bun_io::Result<()> {
-        if s.len() == 1 {
-            return writer.splat_byte_all(s[0], n);
+        if let &[only] = s {
+            return writer.splat_byte_all(only, n);
         }
         for _ in 0..n {
             writer.write_all(s)?;

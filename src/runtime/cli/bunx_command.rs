@@ -195,7 +195,7 @@ impl Options {
                 continue;
             }
 
-            if !positional.is_empty() && positional[0] == b'-' {
+            if positional.first() == Some(&b'-') {
                 if positional == b"--version" || positional == b"-v" {
                     has_version = true;
                 } else if positional == b"--revision" {

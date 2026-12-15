@@ -299,9 +299,8 @@ mod _impl {
                         return Err(OsError::Any);
                     }
                     has_model_name = false;
-                } else if line.starts_with(KEY_MODEL_NAME) {
+                } else if let Some(model_name) = line.strip_prefix(KEY_MODEL_NAME) {
                     // If this is the model name, extract it and store on the current cpu
-                    let model_name = &line[KEY_MODEL_NAME.len()..];
                     let cpu = values.get_index(global_this, cpu_index)?;
                     cpu.put(
                         global_this,

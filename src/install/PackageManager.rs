@@ -1347,7 +1347,7 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
     let mut path_var: Vec<u8> =
         Vec::with_capacity(existing_path.len() + 1 + node_gyp_abs_dir.len());
     path_var.extend_from_slice(existing_path);
-    if !existing_path.is_empty() && existing_path[existing_path.len() - 1] != DELIMITER {
+    if existing_path.last().is_some_and(|&it| it != DELIMITER) {
         path_var.push(DELIMITER);
     }
     path_var.extend_from_slice(&node_gyp_abs_dir);
@@ -1893,7 +1893,7 @@ fn path_as_typed(dir: &[u8]) -> Option<&'static [u8]> {
     let pwd = bun_core::env_var::PWD.platform_get()?;
     let typed = without_trailing_sep(pwd).strip_suffix(below_dir)?;
     if typed == dir
-        || !(below_dir.is_empty() || below_dir[0] == b'/')
+        || !matches!(below_dir.first(), None | Some(b'/'))
         || !bun_paths::is_absolute(typed)
         || strings::split_any(&typed[1..], b"/").any(|part| matches!(part, b"" | b"." | b".."))
     {

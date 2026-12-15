@@ -580,7 +580,7 @@ pub(crate) mod reserved_command {
             if i == 0 {
                 continue;
             }
-            if arg.len() > 1 && arg[0] == b'-' {
+            if matches!(arg, [b'-', _, ..]) {
                 continue;
             }
             command_name = arg;
@@ -738,7 +738,7 @@ pub(crate) mod command {
         };
         while !first_arg_name.is_empty()
             && first_arg_name[0] == b'-'
-            && !(first_arg_name.len() > 1 && first_arg_name[1] == b'e')
+            && first_arg_name.get(1) != Some(&b'e')
         {
             if first_arg_name == b"--test"
                 || first_arg_name == b"--bench"

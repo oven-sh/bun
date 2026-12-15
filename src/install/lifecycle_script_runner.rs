@@ -157,8 +157,7 @@ pub fn replace_package_manager_run(
             b'y' => {
                 if delimiter > 0 {
                     let remainder = &script[start..];
-                    if strings::has_prefix_comptime(remainder, b"yarn ") {
-                        let next = &remainder[b"yarn ".len()..];
+                    if let Some(next) = remainder.strip_prefix(b"yarn ") {
                         // We have yarn
                         // Find the next space
                         if let Some(space) = strings::index_of_char(next, b' ') {
@@ -308,8 +307,7 @@ fn append_npm_run_in_workspaces(out: &mut Vec<u8>, args: &[u8]) -> usize {
         };
         // It must not be the next flag, or a word with a redirect attached to it.
         let Some(workspace) = workspace.filter(|workspace| {
-            !workspace.is_empty()
-                && workspace[0] != b'-'
+            workspace.first().is_some_and(|&it| it != b'-')
                 && strings::index_of_any(workspace, b"<>").is_none()
         }) else {
             return 0;

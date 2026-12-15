@@ -76,7 +76,7 @@ class TCP {
     if (handle.#isUnrefed) tlsSocket.unref();
     // withholdLater() frees the SSL, and native code is still inside a callback of that.
     if (status === 0 && handle.withholdLater) setImmediate(TCP.#finishWrite, handle, req, frame, status);
-    else TCP.#finishWrite(handle, req, frame, status);
+    else TCP.#finishWrite(handle, req, frame, status!);
   }
   static #finishWrite(handle: TCP, req: any, frame: unknown, status: number) {
     const { withholdLater } = handle;

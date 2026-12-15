@@ -136,8 +136,8 @@ pub fn verify(options: &VerifyOptions<'_>) -> bool {
     let mut buf = [0u8; boring::EVP_MAX_MD_SIZE as usize + 32];
     let mut token = options.token;
     // check if ends with \0
-    if !token.is_empty() && token[token.len() - 1] == 0 {
-        token = &token[0..token.len() - 1];
+    if let [rest @ .., 0] = token {
+        token = rest;
     }
 
     // Reshaped for borrowck — compute decoded_len, then borrow buf immutably afterward

@@ -14,6 +14,7 @@ use bun_io::Closer;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
+use bun_removable_features::removable_body_behind_value;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_sys as sys;
 use bun_sys::{Fd, File, MaybeOwnedFile};
@@ -151,10 +152,12 @@ impl StreamOwner {
         match self {
             StreamOwner::FileRoute(route) => drop(route),
             StreamOwner::DirectoryRoute(route) => drop(route),
-            StreamOwner::RequestContext(ctx) => match end {
-                StreamEnd::Complete | StreamEnd::Error => ctx.on_file_stream_complete(),
-                StreamEnd::Abort(resp) => ctx.on_abort(resp),
-            },
+            StreamOwner::RequestContext(ctx) => removable_body_behind_value!(Serve, {
+                match end {
+                    StreamEnd::Complete | StreamEnd::Error => ctx.on_file_stream_complete(),
+                    StreamEnd::Abort(resp) => ctx.on_abort(resp),
+                }
+            }),
         }
     }
 }

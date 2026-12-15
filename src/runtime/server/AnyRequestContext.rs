@@ -133,7 +133,9 @@ impl AnyRequestContextRef {
         Self(ctx)
     }
 
+    #[inline(never)]
     pub(crate) fn do_render_with_body(self, value: &mut body::Value) {
+        bun_removable_features::removable_definition!(Serve, Self::do_render_with_body);
         dispatch!(self.0, (), |ctx| ctx.do_render_with_body(value, None))
     }
 }

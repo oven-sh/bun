@@ -16,14 +16,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         level: Level,
     ) -> Result<Expr, Error> {
         let p = self;
+        let mut phase = bun_ast::ImportPhase::Evaluation;
         // Parse an "import.meta" expression
         if p.lexer.token == T::TDot {
-            p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
             p.lexer.next()?;
             if p.lexer.is_contextual_keyword(b"meta") {
+                p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
                 p.lexer.next()?;
                 p.has_import_meta = true;
                 return Ok(p.new_expr(E::ImportMeta {}, loc));
+            } else if p.lexer.is_contextual_keyword(b"defer") {
+                phase = bun_ast::ImportPhase::Defer;
+                p.lexer.next()?;
+            } else if p.lexer.is_contextual_keyword(b"source") {
+                phase = bun_ast::ImportPhase::Source;
+                p.lexer.next()?;
             } else {
                 p.lexer.expected_string(b"\"meta\"")?;
             }
@@ -87,6 +94,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(slice) = slice_opt {
                 let import_record_index =
                     p.add_import_record(bun_ast::ImportKind::Dynamic, value.loc, slice);
+                p.import_records.items_mut()[import_record_index as usize].phase = phase;
                 return Ok(p.new_expr(
                     E::Import {
                         expr: value,
@@ -105,7 +113,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             E::Import {
                 expr: value,
                 // .leading_interior_comments = comments,
-                import_record_index: u32::MAX,
+                import_record_index: E::Import::no_record(phase),
                 options: import_options,
                 namespace_ref: Ref::NONE,
             },

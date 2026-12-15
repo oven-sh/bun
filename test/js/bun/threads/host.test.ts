@@ -143,6 +143,27 @@ describe("the event loop of a thread", () => {
   );
 
   prints(
+    "a transaction that it leaves open says why it fails",
+    `const message = (type, body) => type + "\\0\\0\\0" + String.fromCharCode(body.length + 4) + body;
+     using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket, data) {
+       if (data[0] === 0) socket.write(message("R", "\\0\\0\\0\\0") + message("Z", "I"));
+       else if (data.includes("BEGIN")) socket.write(message("C", "BEGIN\\0") + message("Z", "T"));
+       else socket.end();
+     } } });
+     const url = "postgres://user@127.0.0.1:" + server.port + "/db?sslmode=disable";
+     const joined = Promise.withResolvers();
+     for (const callback of [() => joined.promise, transaction => transaction.unsafe("hang up")]) {
+       const error = await new Thread(() => new Bun.SQL(url, { max: 1 }).begin(callback).catch(error => error)).asyncJoin();
+       joined.resolve();
+       console.log(error.code, error.message);
+     }`,
+    [
+      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive",
+      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed",
+    ],
+  );
+
+  prints(
     "a client that connects again does not keep it alive",
     `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });
      const { hostname, port } = server;

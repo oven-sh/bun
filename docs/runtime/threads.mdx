@@ -132,7 +132,7 @@ An SQL query only starts when its own thread awaits it. To return one, make `fn`
 
 ### Errors
 
-An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. It doesn't wait for a top-level `await` to end, and neither does the unhandled rejection of an `asyncJoin()`. In a `Worker`, it's an error of that `Worker`.
+An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. It doesn't wait for a top-level `await` to end, and neither does the unhandled rejection of an `asyncJoin()`, or one whose reason is an object that a `Thread` created. Any other unhandled rejection on the main thread is printed, and the exit waits for that `await`. In a `Worker`, the exception is an error of that `Worker`.
 
 As with an unhandled rejection, you have until the next turn of the event loop. Once a thread has failed, the thread that started it checks whether anybody has called `join()` or `asyncJoin()`. If the starter has finished, the main thread checks. A later `join()` still throws the exception.
 

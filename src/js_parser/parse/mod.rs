@@ -418,6 +418,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.expect(T::TCloseBrace)?;
 
         let has_class_decorators = !class_opts.ts_decorators.is_empty();
+        let has_auto_accessor =
+            (properties.iter()).any(|prop| prop.kind == G::PropertyKind::AutoAccessor);
         let should_lower_standard_decorators = p.options.features.standard_decorators
             && (has_class_decorators
                 || (has_decorators && properties.iter().any(|it| !it.ts_decorators.is_empty())));
@@ -434,6 +436,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             properties: bun_ast::StoreSlice::new_mut(properties.into_bump_slice_mut()),
             has_decorators: has_decorators || has_class_decorators,
             should_lower_standard_decorators,
+            has_auto_accessor,
         })
     }
 

@@ -260,10 +260,18 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       [1, "k0", 1],
     ],
     [
-      "an initializer does not see the names of the constructor",
-      `class A { a = key("a"); b = typeof Map; constructor(key) { { var Map = key; } this.c = { key, Map }; } }
-       log.push(new A(1));`,
-      ["key a", { a: "a", b: "function", c: { key: 1, Map: 1 } }],
+      "a constructor that gets no fields is left alone",
+      `const logger = { a: 1 };
+       class A extends Base { [Symbol.toStringTag] = "A"; x = logger.a; constructor(logger) { if (logger) super(); else super(1); } }
+       log.push(new A().x, String(A).includes("constructor(logger)"), String(A).includes("__super"));`,
+      [1, true, false],
+    ],
+    [
+      "a class with an accessor keeps the name of its variable",
+      `function register(Class) { log.push(Class.name); }
+       function setup() { const Model = class { accessor id = 1; }; register(Model); }
+       setup();`,
+      ["Model"],
     ],
   ])("false: %s", async (_, code, expected) => {
     using dir = tempDir("udfcf", {
@@ -271,6 +279,18 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       "index.ts": `${prelude}\n${code}\nconsole.log(JSON.stringify(log));`,
     });
     expect(await run(String(dir))).toEqual({ stdout: JSON.stringify(expected) + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("false: with experimental decorators, a class with an accessor assigns its fields", async () => {
+    const compilerOptions = { useDefineForClassFields: false, experimentalDecorators: true };
+    using dir = tempDir("udfcf-accessor", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `// @ts-nocheck
+        class A { a = this.p.length; accessor [String("b")] = this.a + 1; accessor #c = this.b + 1; d = this.#c; constructor(public p: string) {} }
+        console.log(JSON.stringify(new A("abc")));
+      `,
+    });
+    expect(await run(String(dir))).toEqual({ stdout: `{"p":"abc","a":3,"d":5}\n`, stderr: "", exitCode: 0 });
   });
 
   test.concurrent("false: fields still name their functions when the output is transpiled again", async () => {

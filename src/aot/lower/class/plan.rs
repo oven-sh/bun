@@ -267,7 +267,8 @@ fn plan_instance_field(
     plan: &mut ClassPlan,
 ) {
     let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
-    if plan.field_semantics == FieldSemantics::Define {
+    let is_public_accessor = is_auto_accessor(hir, member) && !is_private;
+    if plan.field_semantics == FieldSemantics::Define || is_public_accessor {
         push_defined_field(hir, lists, &mut plan.instance_elements, member);
         return;
     }
@@ -379,10 +380,12 @@ pub(super) fn plan_class(
     let is_asked_to_assign = hir.has_typescript_semantics()
         && compiled.settings.use_define_for_class_fields == Some(false)
         && transform != ClassTransform::Standard
-        && !runtime_members(hir, class)
-            .any(|member| is_auto_accessor(hir, member) && !is_declaration_only(hir, member));
+        && (hir.legacy_decorators
+            || !runtime_members(hir, class)
+                .any(|member| is_auto_accessor(hir, member) && !is_declaration_only(hir, member)));
     let keeps_fields = runtime_members(hir, class).any(|member| {
         has_computed_field_key(hir, member)
+            && !is_auto_accessor(hir, member)
             && !hir[member].flags.contains(Flags::STATIC)
             && !has_key_folded_by_bun_run(hir, compiled, member)
             && !fields_under_signed_members.contains(&member)

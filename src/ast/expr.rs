@@ -1782,6 +1782,7 @@ impl Data {
                     properties,
                     has_decorators: el.has_decorators,
                     should_lower_standard_decorators: el.should_lower_standard_decorators,
+                    has_auto_accessor: el.has_auto_accessor,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))
             }

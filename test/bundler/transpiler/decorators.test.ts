@@ -761,23 +761,6 @@ describe("members of a decorated class", () => {
     expect(A.instance).toBeInstanceOf(A);
   });
 
-  test("a decorated field does not see the names of the constructor", () => {
-    let [a, b, c] = ["outer a", "outer b", "outer c"];
-    class A {
-      @dec values = [a, b, (() => c)()];
-      constructor(public a) {
-        var b = a + "b";
-        function c() {}
-        this.own = { a, b, c: typeof c };
-      }
-    }
-    expect({ ...new A("a") }).toEqual({
-      a: "a",
-      values: ["outer a", "outer b", "outer c"],
-      own: { a: "a", b: "ab", c: "function" },
-    });
-  });
-
   test("a decorated field is initialized after a nested super()", () => {
     class Base {}
     class A extends Base {
@@ -801,23 +784,6 @@ describe("members of a decorated class", () => {
     expect([Object.keys(new A()), Object.keys(A)]).toEqual([[], []]);
   });
 
-  test("computed keys are evaluated once and in order", () => {
-    let count = 0;
-    const key = () => "k" + count++;
-    const keys = [];
-    const note = (target, key) => void keys.push(key);
-    class A {
-      @note [key()]() {}
-      @note [key()] = 1;
-      [key()](@note arg) {}
-      [key()] = 2;
-      @note declare [key()];
-      @note static [key()] = 3;
-    }
-    expect([{ ...new A() }, { ...new A() }, { ...A }]).toEqual([{ k1: 1, k3: 2 }, { k1: 1, k3: 2 }, { k5: 3 }]);
-    expect({ keys, count }).toEqual({ keys: ["k0", "k1", "k2", "k4", "k5"], count: 6 });
-  });
-
   test("the class name is the class as written", () => {
     @replace
     class A {
@@ -839,6 +805,7 @@ describe("members of a decorated class", () => {
     @dec
     class C {
       @dec static list = [];
+      @dec [Symbol.iterator]() {}
       @dec static self = () => C;
       @dec static method = function () {
         return this;

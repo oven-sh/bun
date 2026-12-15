@@ -1082,6 +1082,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     false
                 };
 
+                let is_key_behind_class =
+                    (lowering.as_ref()).is_some_and(|it| it.evaluates_key_behind_class(property));
+
                 // Special-case EPrivateIdentifier to allow it here
 
                 if is_private {
@@ -1094,6 +1097,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.visit_expr(key);
                     if property.flags.contains(flags::Property::IsComputed)
                         && let Some(name) = class.class_name
+                        && !is_key_behind_class
                     {
                         self.check_early_class_access(key, name.ref_, inner_class_name_ref);
                     }

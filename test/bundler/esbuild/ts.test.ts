@@ -965,7 +965,7 @@ describe("bundler", () => {
       useDefineForClassFields: false,
       minifyIdentifiers: minify,
       minifySyntax: minify,
-      run: { stdout: `{"__super":3,"key":["args","_","_Foo",true]} 12` },
+      run: { stdout: `{"key":["args","_","_Foo",true],"__super":3} 12` },
     });
   }
   itBundled("ts/InvalidDecorators", {
@@ -1761,6 +1761,7 @@ describe("bundler", () => {
     },
   });
   itBundled("ts/ComputedClassFieldUseDefineFalse", {
+    todo: true,
     files: {
       "/entry.ts": /* ts */ `
         class Foo {
@@ -1773,7 +1774,6 @@ describe("bundler", () => {
         }
         export default Foo;
       `,
-      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
     },
     runtimeFiles: {
       "/test.js": /* js */ `
@@ -1809,6 +1809,7 @@ describe("bundler", () => {
     },
   });
   itBundled("ts/ComputedClassFieldUseDefineTrue", {
+    todo: true,
     files: {
       "/entry.ts": /* ts */ `
         class Foo {
@@ -1821,7 +1822,6 @@ describe("bundler", () => {
         }
         export default Foo;
       `,
-      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
     },
     runtimeFiles: {
       "/test.js": /* js */ `

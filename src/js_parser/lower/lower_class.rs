@@ -66,7 +66,7 @@ struct PropertyAnalysis {
     private: Option<Ref>,
     side: ClassSide,
     decorators: Decorators,
-    /// The field is initialized by an assignment.
+    /// The field, or the storage of the accessor, is initialized by an assignment.
     must_lower_field: bool,
     should_omit_field_initializer: bool,
 }
@@ -77,8 +77,6 @@ enum TempsPlace {
     Statement,
     /// `((_a) => value)()`
     Arrow,
-    /// In a statement that runs once for all the classes that the expression makes.
-    Shared,
 }
 
 struct Element {
@@ -108,8 +106,6 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     pub(crate) inner_class_name_ref: Option<Ref>,
     super_ctor: Option<SuperCtor>,
     ctor: Option<StoreRef<E::Function>>,
-    /// The names that the initializers which may move into the constructor read.
-    initializer_names: BumpVec<'a, &'a [u8]>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
     temps_place: TempsPlace,
@@ -250,10 +246,14 @@ impl ClassLoweringInfo {
 
         // Unlike tsc, Bun never defines a field that has an experimental decorator: that would
         // hide the accessor that many decorators put on the prototype.
-        let must_lower_field = kind == ElementKind::Field
-            && (is_declare_or_abstract
-                || decorators == Decorators::Experimental
-                || (side == ClassSide::Instance && !self.use_define_for_class_fields));
+        let is_assigned = side == ClassSide::Instance && !self.use_define_for_class_fields;
+        let must_lower_field = match kind {
+            ElementKind::Field => {
+                is_assigned || is_declare_or_abstract || decorators == Decorators::Experimental
+            }
+            ElementKind::AutoAccessor => is_assigned,
+            _ => false,
+        };
 
         PropertyAnalysis {
             kind,
@@ -269,6 +269,10 @@ impl ClassLoweringInfo {
 impl PropertyAnalysis {
     fn is_field_or_accessor(self) -> bool {
         matches!(self.kind, ElementKind::Field | ElementKind::AutoAccessor)
+    }
+
+    fn is_moved_field(self) -> bool {
+        self.kind == ElementKind::Field && self.must_lower_field
     }
 
     fn may_move_initializer_into_ctor(self) -> bool {
@@ -361,7 +365,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             inner_class_name_ref,
             super_ctor,
             ctor,
-            initializer_names: BumpVec::new_in(arena),
             extends_ref: None,
             auto_accessor_count: 0,
             temps_place: TempsPlace::Statement,
@@ -378,14 +381,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         form: Form,
     ) -> Option<ClassLoweringInfo> {
         // Unlike in tsc, only a class with plain fields assigns them: that throws over an inherited read-only property.
-        let has_accessor =
-            (class.properties.iter()).any(|prop| prop.kind == PropertyKind::AutoAccessor);
         let use_define_for_class_fields = !TYPESCRIPT
             || p.options.use_define_for_class_fields
             || class.should_lower_standard_decorators
-            || has_accessor;
+            || (class.has_auto_accessor && p.options.features.standard_decorators);
         let needs_lowering = class.has_decorators
-            || has_accessor
+            || class.has_auto_accessor
             || !use_define_for_class_fields
             || (TYPESCRIPT && class.properties.iter().any(has_parameter_fields));
         if !needs_lowering {
@@ -467,34 +468,34 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
     }
 
+    pub(crate) fn evaluates_key_behind_class(&self, prop: &Property) -> bool {
+        prop.flags.contains(Flags::Property::IsComputed)
+            && !prop.ts_decorators.is_empty()
+            && self.info.analyze_property(prop).is_moved_field()
+    }
+
     pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &mut Expr) {
         p.super_ctor = self.super_ctor;
         p.visit_expr(ctor);
         self.super_ctor = p.super_ctor;
     }
 
-    /// An initializer that moves into the constructor must not see the names declared there.
-    /// The renamer takes care of that, but `bun run` has none.
     pub(crate) fn visit_initializer(
-        &mut self,
+        &self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         prop: &Property,
         value: &mut Expr,
     ) {
         // An assignment gives no name. Class decorators are told one all the same.
         let analysis = self.info.analyze_property(prop);
-        if analysis.must_lower_field
+        if analysis.is_moved_field()
             && (analysis.decorators == Decorators::Experimental
                 || !self.info.has_computed_instance_field)
             && matches!(value.data, ExprData::EClass(class) if class.ts_decorators.is_empty())
         {
             p.name_to_keep = None;
         }
-        if self.ctor.is_none() || p.will_use_renamer() || !analysis.may_move_initializer_into_ctor()
-        {
-            return p.visit_expr(value);
-        }
-        (self.initializer_names).extend(Self::visit_and_find_free_names(p, value));
+        p.visit_expr(value);
     }
 
     /// Returns the names that `expr` uses and does not declare.
@@ -515,32 +516,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .iter()
             .map(|&ref_| p.load_name_from_ref(ref_))
             .collect()
-    }
-
-    #[optimize(size)]
-    fn rename_shadowing_ctor_names(&self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &G::Fn) {
-        let mut shadowing = Vec::new();
-        if !self.initializer_names.is_empty()
-            && let Some(args_scope) =
-                (p.current_scope.children()).find(|scope| scope.loc == ctor.open_parens_loc)
-        {
-            let body_scope = args_scope.children().next_back();
-            for scope in [args_scope].into_iter().chain(body_scope) {
-                let names = self.initializer_names.iter();
-                shadowing
-                    .extend(names.filter_map(|&name| Some((name, scope.members.get(name)?.ref_))));
-            }
-        }
-
-        let mut suffix = None;
-        for (name, ref_) in shadowing {
-            let suffix = *suffix.get_or_insert_with(|| p.temp_var_name(b""));
-            if let Some(symbol) = p.symbols.get_mut(ref_.inner_index() as usize)
-                && !symbol.must_not_be_renamed()
-            {
-                symbol.original_name = concat(p.arena, &[name, suffix]);
-            }
-        }
     }
 
     /// Rewrites the visited `class` in place. Its body must be the current scope, which tells
@@ -576,7 +551,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let mut class_decorators_ref = None;
         if self.info.decorators == Decorators::Standard {
             self.decorator_context_ref = self.generate_temp_ref(p, b"_init");
-            self.capture_extends(p, class);
+            if let Some(extends) = class.extends {
+                let (ref_, assign) = self.capture(p, b"_base", extends);
+                class.extends = Some(assign);
+                self.extends_ref = Some(ref_);
+            }
             if !class.ts_decorators.is_empty() {
                 let list = array(&take(&mut class.ts_decorators), loc);
                 let (ref_, assign) = self.capture(p, b"_dec", list);
@@ -585,7 +564,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
         }
 
-        self.hoist_computed_properties(p, class, &mut elements);
+        self.hoist_computed_properties(p, &mut elements);
         let static_prologue_index = self.out.properties.len();
 
         if call_instance_method_extra_initializers {
@@ -637,12 +616,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }) == Some(true);
         let has_class_decorators =
             self.info.decorators == Decorators::Standard && !class.ts_decorators.is_empty();
-        if has_own_stmts && !p.fn_or_arrow_data_visit.is_in_loop_head {
-            TempsPlace::Statement
-        } else if (has_own_stmts && p.fn_or_arrow_data_visit.has_await_or_yield)
+        let around = &p.fn_or_arrow_data_visit;
+        if (has_own_stmts && (!around.is_in_loop_head || around.has_await_or_yield))
             || (matches!(self.name_to_keep, Some([])) && !has_class_decorators)
         {
-            TempsPlace::Shared
+            TempsPlace::Statement
         } else {
             TempsPlace::Arrow
         }
@@ -689,17 +667,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Computed keys and the lists of standard decorators are evaluated once and in source
-    /// order, so those of a member that is moved or removed go into the key of another one:
+    /// order, so a list goes into the next key:
     ///
-    ///   class Foo { @dec [a()] = 1; [b()]() {} }
-    ///   class Foo { constructor() { this[_a] = 1 } [(_a = a(), b())]() {} }
+    ///   class Foo { @a #x = 1; [b()]() {} }
+    ///   class Foo { #x = 1; [(_dec = [a], b())]() {} }
     ///
     /// They cannot go into a static block, which has another `this` and does not allow `await`.
     #[optimize(size)]
     fn hoist_computed_properties(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
-        class: &mut G::Class,
         elements: &mut [Element],
     ) {
         let loc = self.class_loc;
@@ -717,7 +694,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_computed = prop.flags.contains(Flags::Property::IsComputed)
                 && !key.unwrap_inlined().is_primitive_literal();
-            let needs_value_of_key = analysis.decorators != Decorators::None
+            // Unlike in tsc, an experimental decorator evaluates the key again behind the class, so `[Foo.KEY]` works.
+            let needs_value_of_key = analysis.decorators == Decorators::Standard
                 || analysis.kind == ElementKind::AutoAccessor
                 // `keep_field` may have to name the function.
                 || (self.info.decorators == Decorators::Standard
@@ -731,7 +709,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
 
-            if analysis.must_lower_field {
+            if analysis.is_moved_field() {
                 continue;
             }
 
@@ -770,22 +748,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return;
         }
 
-        // Outside the class body there are no `#private` names.
-        if (elements.iter()).all(|element| element.analysis.private.is_none()) {
-            // `class Foo extends (_a = a(), chain, _a) {}`
-            if let (Some(ref_), Some(extends)) = (self.capture_extends(p, class), class.extends) {
-                let base = Self::use_ref(p, ref_, extends.loc);
-                class.extends = Some(extends.join_with_comma(chain).join_with_comma(base));
-                return;
-            }
-
-            // Behind a comma, a class expression would not get the name of what it is assigned to.
-            if self.form == Form::Declaration {
-                self.out.prefix.push(expr_stmt(chain));
-                return;
-            }
-        }
-
         // `static [(chain, "__keys")]`, deleted before anything can see it.
         let key = string(p.arena, b"__keys", loc);
         self.out.properties.push(Property {
@@ -798,19 +760,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {
         self.out.computed_property_chain = self.out.computed_property_chain.join_with_comma(expr);
-    }
-
-    fn capture_extends(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        class: &mut G::Class,
-    ) -> Option<Ref> {
-        if self.extends_ref.is_none() {
-            let (ref_, assign) = self.capture(p, b"_base", class.extends?);
-            class.extends = Some(assign);
-            self.extends_ref = Some(ref_);
-        }
-        self.extends_ref
     }
 
     #[optimize(size)]
@@ -844,12 +793,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             match (element.decorators_ref, analysis.kind) {
                 (Some(ref_), _) => self.lower_decorated_element(p, prop, analysis, key, ref_),
                 (None, ElementKind::AutoAccessor) => {
-                    self.rewrite_auto_accessor_to_get_set(p, &prop, analysis, key)
+                    self.rewrite_auto_accessor_to_get_set(p, class, &prop, analysis, key)
                 }
-                (None, ElementKind::Field) if analysis.must_lower_field => {
-                    self.lower_field(p, class, prop, analysis, key)
-                }
-                (None, ElementKind::Field) => self.keep_field(p, prop, analysis, key),
+                (None, ElementKind::Field) => self.lower_field(p, class, prop, analysis, key),
                 (None, _) => self.out.properties.push(prop),
             }
         }
@@ -863,8 +809,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         analysis: PropertyAnalysis,
         key: Expr,
     ) {
+        if !analysis.must_lower_field {
+            return self.keep_field(p, prop, analysis, key);
+        }
         let initializer = prop.initializer.take();
-        if analysis.private.is_some() {
+        if matches!(key.data, ExprData::EPrivateIdentifier(_)) {
+            prop.kind = PropertyKind::Normal;
             self.out.properties.push(prop);
         }
         if let Some(value) = initializer.filter(|_| !analysis.should_omit_field_initializer) {
@@ -957,6 +907,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     fn rewrite_auto_accessor_to_get_set(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
+        class: &mut G::Class,
         prop: &Property,
         analysis: PropertyAnalysis,
         key: Expr,
@@ -986,7 +937,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             flags: prop.flags & Flags::Property::IsStatic,
             ..Default::default()
         };
-        self.keep_field(p, storage, analysis, storage_key);
+        self.lower_field(p, class, storage, analysis, storage_key);
 
         let value = member(this(loc), Self::use_private(p, ref_, loc));
         self.push_getter(p, prop, value);
@@ -1018,7 +969,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         loc: Loc,
         set: impl FnOnce(&mut P<'a, '_, TYPESCRIPT>, Expr) -> Expr,
     ) {
-        let arg = Self::generate_arg(p, b"_");
+        let arg = Self::generate_arg(p, b"_val");
         let value = Self::use_ref(p, arg, loc);
         let body = [expr_stmt(set(p, value))];
         self.out.properties.push(Property {
@@ -1270,7 +1221,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         analysis: PropertyAnalysis,
     ) -> Expr {
         let (arena, loc) = (p.arena, UNMAPPED);
-        let object_ref = Self::generate_arg(p, b"o");
+        let object_ref = Self::generate_arg(p, b"_obj");
         let (name, target) = (
             Self::use_private(p, private, loc),
             Self::use_ref(p, object_ref, loc),
@@ -1287,7 +1238,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
 
         let get = Self::arrow(p, &[object_ref], member(target, name), loc);
-        let value_ref = Self::generate_arg(p, b"_");
+        let value_ref = Self::generate_arg(p, b"_val");
         let set = Expr::assign(member(target, name), Self::use_ref(p, value_ref, loc));
         let set = Self::arrow(p, &[object_ref, value_ref], set, loc);
         access_object(arena, &[has, get, set], loc)
@@ -1377,7 +1328,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
 
         if let Some(mut ctor) = self.ctor {
-            self.rename_shadowing_ctor_names(p, &ctor.func);
             return self.insert_stmts_after_super_call(p, &mut ctor.func.body, stmts);
         }
 
@@ -1414,6 +1364,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             && insert_after_top_level_super_call(arena, body, super_ctor.ref_, &stmts)
         {
             return p.ignore_usage(super_ctor.ref_);
+        }
+
+        // With nothing to insert after all, the calls are printed as they were written.
+        if stmts.is_empty() {
+            let symbol = &mut p.symbols[super_ctor.ref_.inner_index() as usize];
+            symbol.kind = SymbolKind::Unbound;
+            symbol.original_name = b"super";
+            return;
         }
 
         // `var __super = (...args) => { super(...args); stmts; return this }`
@@ -1470,7 +1428,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return value;
         }
 
-        if self.temps_place != TempsPlace::Arrow {
+        if self.temps_place == TempsPlace::Statement {
             let declaration = self.temps_declaration(p);
             if let Some(stmts) = &mut p.nearest_stmt_list {
                 stmts.extend(declaration);

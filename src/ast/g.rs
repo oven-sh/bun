@@ -64,6 +64,8 @@ pub struct Class {
     pub properties: StoreSlice<Property>,
     pub has_decorators: bool,
     pub should_lower_standard_decorators: bool,
+    /// As written. Lowering leaves it set.
+    pub has_auto_accessor: bool,
 }
 
 impl Default for Class {
@@ -78,6 +80,7 @@ impl Default for Class {
             properties: StoreSlice::EMPTY,
             has_decorators: false,
             should_lower_standard_decorators: false,
+            has_auto_accessor: false,
         }
     }
 }

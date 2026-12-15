@@ -264,6 +264,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let must_stay = match last.value {
+            // Inlined, the class would lose its name.
+            Some(value) if value.data.e_class().is_some_and(|it| it.has_auto_accessor) => true,
             Some(value) => {
                 self.options.features.minify_keep_names
                     && value.is_anonymous_named()

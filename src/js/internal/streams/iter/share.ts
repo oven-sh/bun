@@ -5,7 +5,7 @@
 // Pull-model multi-consumer streaming. Shares a single source among
 // multiple consumers with explicit buffering.
 
-const { shareProtocol, shareSyncProtocol } = require("internal/streams/iter/types");
+const { getProtocolMethod, shareProtocol, shareSyncProtocol } = require("internal/streams/iter/types");
 
 const { from, fromSync, isAsyncIterable, isSyncIterable } = require("internal/streams/iter/from");
 
@@ -14,7 +14,6 @@ const { pullSync: pullSyncWithTransforms, pullWithConsumerCleanup } = require("i
 const {
   kMultiConsumerDefaultBudget,
   createBatchEntry,
-  getProtocolMethod,
   getMinCursor,
   onSignalAbort,
   parsePullArgs,

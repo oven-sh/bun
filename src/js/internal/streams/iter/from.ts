@@ -7,7 +7,7 @@
 
 const { isAnyArrayBuffer, isPromise, isTypedArray, isUint8Array } = require("node:util/types");
 
-const { kValidatedSource, toStreamable, toAsyncStreamable } = require("internal/streams/iter/types");
+const { getProtocolMethod, kValidatedSource, toStreamable, toAsyncStreamable } = require("internal/streams/iter/types");
 
 interface Source {
   __proto__?: null;
@@ -15,7 +15,8 @@ interface Source {
 }
 type SyncSource = Iterable<Uint8Array[]> & { __proto__?: null };
 
-const { getProtocolMethod, toUint8Array } = require("internal/streams/iter/utils");
+// Not the one of utils.ts: see batched.ts.
+const encoder = new TextEncoder();
 
 // Maximum number of chunks to yield per batch from from()/fromSync().
 // Bounds peak memory when arrays flow through transforms, which must
@@ -142,7 +143,7 @@ function isAsyncIterable(value): value is AsyncIterable<unknown> {
  */
 function primitiveToUint8Array(chunk) {
   if (typeof chunk === "string") {
-    return toUint8Array(chunk);
+    return encoder.encode(chunk);
   }
   if (isAnyArrayBuffer(chunk)) {
     return new Uint8Array(chunk);

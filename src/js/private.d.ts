@@ -1510,6 +1510,7 @@ interface $BunModules {
   "internal/streams/end-of-stream": $ModuleValue<typeof import("./internal/streams/end-of-stream")>;
   "internal/streams/fast-utf8-stream": $ModuleValue<typeof import("./internal/streams/fast-utf8-stream")>;
   "internal/streams/from": $ModuleValue<typeof import("./internal/streams/from")>;
+  "internal/streams/iter/batched": $ModuleValue<typeof import("./internal/streams/iter/batched")>;
   "internal/streams/iter/broadcast": $ModuleValue<typeof import("./internal/streams/iter/broadcast")>;
   "internal/streams/iter/classic": $ModuleValue<typeof import("./internal/streams/iter/classic")>;
   "internal/streams/iter/consumers": $ModuleValue<typeof import("./internal/streams/iter/consumers")>;

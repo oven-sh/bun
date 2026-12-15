@@ -13,15 +13,14 @@ const { validateFunction } = require("internal/validators");
 
 const { from, fromSync, isAsyncIterable, isSyncIterable } = require("internal/streams/iter/from");
 
-const {
-  concatBytes,
-  getProtocolMethod,
-  recordChunk,
-  validateRecordedChunks,
-  yieldAbortable,
-} = require("internal/streams/iter/utils");
+const { concatBytes, recordChunk, validateRecordedChunks, yieldAbortable } = require("internal/streams/iter/utils");
 
-const { drainableProtocol, toAsyncStreamable, toStreamable } = require("internal/streams/iter/types");
+const {
+  getProtocolMethod,
+  drainableProtocol,
+  toAsyncStreamable,
+  toStreamable,
+} = require("internal/streams/iter/types");
 const { converters } = require("internal/streams/iter/webidl");
 
 const { isAnyArrayBuffer, isSharedArrayBuffer } = require("node:util/types");

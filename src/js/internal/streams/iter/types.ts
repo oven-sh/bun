@@ -108,7 +108,17 @@ interface BatchEntry {
 
 export type { BatchEntry, ByteViewSnapshot, Chunk, StreamOptions, Streamable, WriteOptions, Writer };
 
+function getProtocolMethod(value, symbol) {
+  // Functions are objects too, and may implement the protocols.
+  if (value === null || (typeof value !== "object" && typeof value !== "function") || !(symbol in value)) {
+    return undefined;
+  }
+  const method = value[symbol];
+  return typeof method === "function" ? method : undefined;
+}
+
 export default {
+  getProtocolMethod,
   broadcastProtocol,
   drainableProtocol,
   kValidatedSource,

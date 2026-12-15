@@ -284,6 +284,12 @@ impl Lookup<'_, '_> {
         if !is_from_parameters
             && name == known::arguments
             && self.is_var(local)
+            && !bound
+                .runtime
+                .declarations
+                .parameter_var_copies
+                .iter()
+                .any(|copy| copy.variable == local)
             && let Some(arguments @ Binding::Arguments(_)) = self.find_arguments_object(kind)
         {
             return Some(arguments);

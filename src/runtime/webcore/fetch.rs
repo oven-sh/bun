@@ -136,14 +136,7 @@ pub(crate) fn s3_credentials_from_env(
 
 #[inline(never)]
 fn s3_credentials_for_fetch(global_this: &JSGlobalObject) -> bun_s3_signing::S3Credentials {
-    s3_credentials_from_env(
-        global_this
-            .bun_vm()
-            .transpiler
-            .get()
-            .env_mut()
-            .get_s3_credentials(),
-    )
+    s3_credentials_from_env(global_this.bun_vm().env_loader().get_s3_credentials())
 }
 
 // ──────────────────────────────────────────────────────────────────────────

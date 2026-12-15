@@ -13,6 +13,7 @@
 
 namespace JSC { namespace AOT {
 
+// A hardened build always refuses code from outside, so that it keeps each record as it is.
 static constexpr ASCIILiteral recordOfInternalFileIsFrozenAtDoorTest = "exports-that-stay-in-compiled-code/the-record-of-an-internal-file-is-frozen-where-anything-but-compiled-code-asks-for-it"_s;
 static constexpr ASCIILiteral recordThatIsStoredIntoIsNotFrozenTest = "exports-that-stay-in-compiled-code/a-record-that-compiled-code-stores-into-behind-its-birth-goes-whole-and-is-not-frozen"_s;
 static constexpr ASCIILiteral recordIsKeptWhereCodeFromOutsideIsRefusedTest = "exports-that-stay-in-compiled-code/where-code-from-outside-is-refused-the-record-is-kept-and-no-door-freezes-it"_s;
@@ -114,7 +115,7 @@ static void checkRecordThatIsStoredIntoIsNotFrozen(LoadedProgram& program)
     const ModuleTable& table = modulesOf(program.instance()).table();
     uint32_t registryID = *modulesOf(program.instance()).data(internalFile).registryID();
     AOT_TEST_CHECK(!table.recordOfRuntimeSourceIsHandedOutFrozen(registryID));
-    AOT_TEST_CHECK(!table.valueOfRuntimeSourceStaysWithCompiledCode(registryID));
+    AOT_TEST_CHECK(table.valueOfRuntimeSourceStaysWithCompiledCode(registryID) == isHardenedBuild);
     AOT_TEST_CHECK(!isFrozenForTest(program, recordHandedToWhoeverAsksRegistry(program)));
 }
 
@@ -127,11 +128,11 @@ static void checkRecordIsKeptWhereCodeFromOutsideIsRefused(LoadedProgram& progra
     AOT_TEST_CHECK(!isFrozenForTest(program, recordHandedToWhoeverAsksRegistry(program)));
 }
 
-static JSObject* recordThatCompiledImporterWasHanded(LoadedProgram& program)
+static JSObject* recordThatCompiledImporterWasHanded(LoadedProgram& program, bool isHandedOutFrozen)
 {
     Modules& modules = modulesOf(program.instance());
     uint32_t registryID = *modules.data(internalFile).registryID();
-    AOT_TEST_CHECK(modules.table().recordOfRuntimeSourceIsHandedOutFrozen(registryID));
+    AOT_TEST_CHECK(modules.table().recordOfRuntimeSourceIsHandedOutFrozen(registryID) == isHandedOutFrozen);
     AOT_TEST_CHECK(modules.table().valueOfRuntimeSourceStaysWithCompiledCode(registryID));
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(program.vm());
     AOT_TEST_CHECK(modules.require(publicFileThatRequiresInternalFile) == jsNumber(3));
@@ -143,7 +144,7 @@ static JSObject* recordThatCompiledImporterWasHanded(LoadedProgram& program)
 
 static void checkRecordIsFrozenAtBirthUnderInspector(LoadedProgram& program)
 {
-    JSObject* record = recordThatCompiledImporterWasHanded(program);
+    JSObject* record = recordThatCompiledImporterWasHanded(program, true);
     AOT_TEST_CHECK(isFrozenForTest(program, record));
 
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(program.vm());
@@ -157,10 +158,10 @@ static void checkRecordIsFrozenAtBirthUnderInspector(LoadedProgram& program)
 
 static void checkRecordIsNotFrozenAheadOfDoor(LoadedProgram& program)
 {
-    JSObject* record = recordThatCompiledImporterWasHanded(program);
+    JSObject* record = recordThatCompiledImporterWasHanded(program, !isHardenedBuild);
     AOT_TEST_CHECK(!isFrozenForTest(program, record));
     AOT_TEST_CHECK(recordHandedToWhoeverAsksRegistry(program) == record);
-    AOT_TEST_CHECK(isFrozenForTest(program, record));
+    AOT_TEST_CHECK(isFrozenForTest(program, record) == !isHardenedBuild);
 }
 
 static void recordIsFrozenAtBirthUnderInspector()

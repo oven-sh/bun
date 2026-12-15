@@ -508,3 +508,100 @@ describe.concurrent("a sum over a list that one thread uses is still vectorized"
     120_000,
   );
 });
+
+describe.concurrent("a loop that calls a closure that has escaped", () => {
+  // Loading the list in every turn takes seven times as long.
+  test.each([
+    ["a list", "const list = ones(n);"],
+    ["a variable", "let list = null; const fill = () => { list = ones(n); }; fill();"],
+  ])(
+    "reads %s that it has captured once",
+    async (name, declaration) => {
+      const text = `
+      const ones = n => new Array(n).fill(1);
+      function make(n) {
+        ${declaration}
+        const grid = { at: i => list[i] };
+        grid.sum = () => scan(grid, n);
+        return grid;
+      }
+      globalThis.make = make;
+      function scan(grid, n) { let sum = 0; for (let i = 0; i < n; i++) sum = (sum + grid.at(i)) | 0; return sum; }
+      console.log(new Thread(() => {
+        globalThis.missing?.();
+        const grid = make(10001 + process.argv.length);
+        let all = 0;
+        for (let round = 0; round < 1000; round++) all += grid.sum();
+        return all;
+      }).join());`;
+      const [hoisted, program] = await Promise.all([
+        count("UnrolledLoopLengthChecksHoisted", text),
+        compile(`${Bun.hash(name)}.js`, text),
+      ]);
+      expect(hoisted).toBeGreaterThan(0);
+      expect(await run({}, program)).toEqual({ stdout: "10003000\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+
+  test.each([
+    ["the closure", "i => rows[0][i | 0]", "held(i)"],
+    ["its holder", "{ cell: i => rows[0][i | 0] }", "held.cell(i)"],
+  ])(
+    "does not read an unpublished list if a full set hides %s",
+    async (_, made, call) => {
+      using files = tempDir("threads-hidden-closure", {
+        "main.js": `const start = body => new Thread(() => { globalThis.missing?.(); return body(); });
+        ${readsAndSkips("rows(i)")}
+        function make(rows) { return ${made}; }
+        const preset = globalThis.preset, end = Date.now() + 500, wrap = held => i => ${call}, withOwn = wrap(make(own));
+        const queue = [[0, 1, 2, turns - 1]], withQueue = wrap(preset ?? make(queue));
+        function total(by, get) {
+          let sum = 0;
+          for (let i = 0; i < turns; i++) sum += by[i].cost(get, i);
+          return sum;
+        }
+        const thread = start(() => {
+          let sum = 0;
+          do for (let i = 0; i < 10; i++) sum = total(skips, withQueue); while (Date.now() < end);
+          return sum;
+        });
+        do {
+          for (let i = 0; i < 500; i++) queue.push([i, 1, 2, 3]);
+          while (queue.length) queue.shift();
+        } while (Date.now() < end);
+        queue.push([0, 1, 2, 3]);
+        console.log(total(reads, withQueue) + total(reads, withOwn) + thread.join());`,
+      });
+      const [source, program] = ["main.js", "main.exe"].map(name => join(String(files), name));
+      expect(
+        await run({}, bunExe(), "compile", "--aot-testing=FollowCoarsely", source, "--outfile", program),
+      ).toMatchObject({ exitCode: 0 });
+      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+
+  test.each(owners)(
+    "does not read a captured list that only %s uses",
+    async owner => {
+      const program = await compile(
+        `captured-${owners.indexOf(owner)}.js`,
+        `${readsAndSkips("rows[0][i]")}
+      const queue = [[0, 1, 2, 3]], make = (by, rows) => i => by[i | 0].cost(rows, i | 0);
+      const escape = closure => globalThis.missing?.(closure) ?? closure;
+      const withOwn = make(reads, own), withQueue = escape(make(skips, queue));
+      function total(turn) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += turn(i);
+        return sum;
+      }
+      const before = total(withOwn) + total(withOwn);
+      new Thread(() => { globalThis.missing?.(); });
+      ${besideOwnerOfQueue(owner, "before + total(withQueue)")}`,
+      );
+      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+});

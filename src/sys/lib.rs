@@ -650,7 +650,11 @@ pub mod dir_iterator {
 
                 // Some drivers report a length beyond the limit of NTFS and the end of the buffer.
                 let name_len_u16 = (name_len_bytes / 2).min(MAX_NAME_UNITS).min(name.len() / 2);
-                let dir_info_name: &[u16] = bun_core::cast_slice(&name[..name_len_u16 * 2]);
+                let Some(dir_info_name) =
+                    bun_core::try_cast_slice::<u8, u16>(&name[..name_len_u16 * 2])
+                else {
+                    return Err(Error::from_code(super::E::EIO, Tag::NtQueryDirectoryFile));
+                };
 
                 if dir_info_name == [b'.' as u16] || dir_info_name == [b'.' as u16, b'.' as u16] {
                     continue;

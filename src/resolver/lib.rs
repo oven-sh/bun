@@ -968,7 +968,10 @@ pub mod fs {
             let mut entries = match Self::readdir(prev, dir, generation, handle, iterator) {
                 Ok(e) => e,
                 Err(err) => {
-                    if let Some(existing) = in_place {
+                    // `put_error` leaves a busted listing to its holders and overwrites any other.
+                    if let Some(existing) = in_place
+                        && prev.is_some_and(|prev| !prev.is_busted)
+                    {
                         // SAFETY: see above.
                         unsafe { (*existing).data.clear() };
                     }

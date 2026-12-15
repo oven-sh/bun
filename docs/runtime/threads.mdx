@@ -398,6 +398,7 @@ A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or
 When Bun waits for one of your promises and then needs an object that is kept to one thread, it returns to that thread, and waits while that thread is blocked. That covers `Readable.from()`, `pipeline()`, `map()`, `reduce()`, `cancel()` of a `ReadableStream`, `fs.promises.writeFile()`, the setup of bundler plugins and `vm.Module.link()`, among others. What your code has made on the other thread, such as a `ZipEntry`, stays kept to that one. If the first thread has ended, another one takes its place. These don't return:
 
 - Your own `for await` loop, and the iterator of a `Readable` whose chunks are promises.
+- `forEach()`, `find()`, `some()`, `every()` and `reduce()` of a `Readable`, once they don't need the stream any more. The code that awaits them can continue on the thread that settled your callback's promise.
 - A `pipeline()` that writes to `process.stdout`, `process.stderr` or a legacy `Stream`. A generator in it can't go on reading its source on the other thread.
 - `WebAssembly.compileStreaming()` and `instantiateStreaming()` of a promise. The instance belongs to the thread that settles it, and a streamed `Response` of any other thread is refused.
 - The `onLoad()` and `module()` of `Bun.plugin()`, if the load began before the program's first `Thread`. The module then runs on the thread that settles the promise.

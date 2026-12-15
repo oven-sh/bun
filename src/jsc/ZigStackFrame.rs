@@ -36,6 +36,17 @@ impl ZigStackFrame<'_> {
             || url.starts_with_ascii(b"internal:")
     }
 
+    /// Whether the frame can have lines of the program's source, to print above the name of an error.
+    pub(crate) fn has_source(&self) -> bool {
+        let url = &self.source_url;
+        !(self.is_in_builtin_module()
+            || url.is_empty()
+            || url.eq_ascii(b"native")
+            || url.eq_ascii(b"unknown")
+            || url.eq_ascii(b"[unknown]")
+            || url.starts_with_ascii(b"[source:"))
+    }
+
     pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {
         let mut file = Vec::<u8>::new();
         if !self.source_url.is_empty() {

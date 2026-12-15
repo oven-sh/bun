@@ -82,6 +82,18 @@ for (const reads of [false, true]) {
   });
 }
 
+test.concurrent("the caret is where the program called what threw", async () => {
+  const main = `function load() { const value = JSON.parse("{"); return value; }
+try { load(); } catch (e) { e.stack; console.error(e); }`;
+  using dir = tempDir("uncaught-trace-caret", { "main.mjs": main });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const caret = stderr.split("\n").find(line => line.trim() === "^")!;
+  const [, column] = stderr.match(/at load \(.*main\.mjs:1:(\d+)\)/)!;
+  expect(caret.indexOf("^")).toBe("1 | ".length + Number(column) - 1);
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent("a test that throws an error made elsewhere shows where it threw", async () => {
   using dir = tempDir("uncaught-trace-in-test", {
     "kept.test.ts": `import { test } from "bun:test";

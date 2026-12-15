@@ -11,8 +11,8 @@ use bun_lint::types::utils::{
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
 use bun_lint::utils::ast_utils::{
-    UNARY_PRECEDENCE, get_precedence, is_member_expression, is_start_of_expression_statement,
-    needs_preceding_semicolon,
+    TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
+    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon,
 };
 use bun_lint::utils::ts_utils::{
     is_start_of_arrow_function_body_needing_parentheses,
@@ -1014,8 +1014,15 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
 }
 
 /// `a + b as T * c` is `(a + b) * c` without the assertion `node`, and `-a as T ** b` is `(-a) ** b`.
-fn operand_needs_parentheses(node: Expr, operand: Expr) -> bool {
-    if node.is_parenthesized() {
+fn operand_needs_parentheses(node: Expr, mut operand: Expr) -> bool {
+    // The fix of an assertion in the operand can be applied together with the one of `node`.
+    while !operand.is_parenthesized()
+        && !operand.is_angle_bracket_assertion()
+        && let ExprKind::As { expr, .. } | ExprKind::AsConst(expr) | ExprKind::Satisfies { expr, .. } = operand.kind()
+    {
+        operand = expr;
+    }
+    if node.is_parenthesized() || operand.is_parenthesized() {
         return false;
     }
     let Node::Expr(parent) = node.parent() else {
@@ -1030,8 +1037,34 @@ fn operand_needs_parentheses(node: Expr, operand: Expr) -> bool {
     };
     // The left side of `**` is an update expression.
     let is_lower = precedence < get_precedence(parent) || op == BinOp::Pow && precedence <= UNARY_PRECEDENCE;
-    // Negative for `a as T`, which reaches as far to the left as `node`.
-    left == node && precedence >= 0 && is_lower
+    left == node && is_lower
+}
+
+/// True if `operand`, which is in parentheses, has to stay in them in the place of `node`.
+fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
+    let highest = match node.parent() {
+        _ if node.is_parenthesized() => return false,
+        Node::Expr(parent) => match parent.kind() {
+            ExprKind::Binary { op: BinOp::Pow, .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Await(_)
+            | ExprKind::As { .. }
+            | ExprKind::AsConst(_)
+            | ExprKind::Satisfies { .. } => UNARY_PRECEDENCE,
+            // `a && b ?? c` is a syntax error.
+            ExprKind::Binary { op: BinOp::Nullish, .. } => get_binary_operator_precedence(BinOp::And),
+            ExprKind::Binary { .. } | ExprKind::Cond { .. } => get_precedence(parent),
+            _ => get_binary_operator_precedence(BinOp::Comma),
+        },
+        _ => get_binary_operator_precedence(BinOp::Comma),
+    };
+    get_precedence(operand) <= highest
+}
+
+/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
+fn joins_token_before<'a>(node: Expr<'a>, first: impl Into<TokenOrText<'a>>) -> bool {
+    let before = node.file().token_before(node);
+    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
 }
 
 /// What to write before the operand of `node` to put it in parentheses.
@@ -1060,7 +1093,8 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
         // can be mistaken for a block or a declaration.
         let first_operand_token = file.token_after(closing_angle_bracket)?;
         let needs_parens = is_start_of_expression_statement_needing_parentheses(node, &first_operand_token)
-            || is_start_of_arrow_function_body_needing_parentheses(node, &first_operand_token);
+            || is_start_of_arrow_function_body_needing_parentheses(node, &first_operand_token)
+            || joins_token_before(node, first_operand_token);
         let remove = fixer.remove(Span::new(opening_angle_bracket.start(), closing_angle_bracket.end()));
         return Some(match needs_parens {
             true => vec![fixer.insert_before(node, "("), remove, fixer.insert_after(node, ")")],
@@ -1070,7 +1104,7 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
     let as_token = file.tokens_after(expression).find(|it| it.kind() == TokenKind::Identifier && it.is("as"))?;
     let token_before_as = file.tokens_before(as_token).with_comments().next()?;
     let remove = fixer.remove(Span::new(token_before_as.end(), node.span().end));
-    Some(match !expression.is_parenthesized() && operand_needs_parentheses(node, expression) {
+    Some(match operand_needs_parentheses(node, expression) {
         true => vec![
             fixer.insert_before(expression, opening_parenthesis(node)),
             fixer.insert_after(expression, ")"),
@@ -1179,15 +1213,13 @@ impl NoUnnecessaryTypeAssertion {
                     node.parent(),
                     Node::Func(func) if matches!(func.body(), FnBody::Expr(body) if body == node)
                 );
-                if original_expr.tag() == ExprTag::Object && is_body_of_arrow_function {
-                    return fixer.replace(node, [&b"("[..], text, b")"].concat());
-                }
                 // In `-<T>(a + b as U)` the parentheses are around the inner assertion.
                 let is_grouped = original_expr.is_parenthesized() || node.is_angle_bracket_assertion();
-                if is_grouped && get_precedence(original_expr) <= UNARY_PRECEDENCE {
-                    return fixer.replace(node, [&b"("[..], text, b")"].concat());
-                }
-                match operand_needs_parentheses(node, original_expr) {
+                let needs_parens = original_expr.tag() == ExprTag::Object && is_body_of_arrow_function
+                    || is_grouped && parentheses_are_needed(node, original_expr)
+                    || operand_needs_parentheses(node, original_expr)
+                    || joins_token_before(node, text);
+                match needs_parens {
                     true => fixer.replace(node, [opening_parenthesis(node).as_bytes(), text, b")"].concat()),
                     false => fixer.replace(node, text),
                 }

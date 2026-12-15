@@ -4731,7 +4731,11 @@ maybe(() => { return f; });
             ["(a + b as number) * c", "(a + b) * c"],
             ["<number>any as number ** 2", "(<number>any) ** 2"],
             // With an .oxlintrc.json, the fixes are applied once, and one of the two is left.
-            ["a + b as number as number * c", ".oxlintrc.json" in config ? "a + b as number * c" : "(a + b) * c"],
+            ["a + b as number as number * c", ".oxlintrc.json" in config ? "(a + b as number) * c" : "(a + b) * c"],
+            [
+              "a + b as number /* d */ as number * c",
+              `${".oxlintrc.json" in config ? "(a + b as number)" : "(a + b)"} /* d */ * c`,
+            ],
             ["a + b as unknown as number * c", "(a + b) * c"],
             ["(a + b) as unknown as number * c", "(a + b) * c"],
             ["-a as unknown as number ** 2", "(-a) ** 2"],
@@ -4740,10 +4744,20 @@ maybe(() => { return f; });
             ["-<number>(a + b as unknown)", "-(a + b)"],
             ["-<number>(-a as unknown)", "-(-a)"],
             ["<number>(a + b as unknown) * c", "(a + b) * c"],
+            ["(a + b) as unknown as number", "a + b"],
+            ["f((a + b) as unknown as number)", "f(a + b)"],
+            ["f((a, b) as unknown as number)", "f((a, b))"],
+            ["-<number>-a", "-(-a)"],
+            ["+<number>++o.p", "+(++o.p)"],
+            ["+<number>(++o.p as unknown)", "+(++o.p)"],
+            ["a+<number>(++o.p as unknown)", "a+(++o.p)"],
+            ["-<number>+a", "-+a"],
+            ["typeof<number>a", "typeof(a)"],
           ];
           const file = (expressions: string[]) =>
             [
               "let a = 1, b = 2, c = 3, any: any = 4;",
+              "const f = (x: number) => x, o = { p: 1 };",
               ...expressions.map((it, at) => `export const x${at} = ${it};`),
               "",
             ].join("\n");

@@ -483,3 +483,43 @@ test.concurrent.each(["{ x: a[i], y: 1.5 }", "new Point(a[i], 1.5)"])(
   },
   120_000,
 );
+
+test.concurrent.each([
+  ["a Float64Array", "new Float64Array(4)"],
+  ["a list", "[0.5, 0.5, zero]"],
+])(
+  "a loop that updates one element of %s sees what another thread stores there",
+  (_, holder) =>
+    expectCompiledRaceToPrint(
+      {
+        "main.mjs": `
+      const word = new Int32Array(new SharedArrayBuffer(8)), zero = word[0], held = ${holder};
+      function inNoTurn(h, k) {
+        for (let i = 0; i < 2e9; i++) { const v = h[k & 1]; if (v >= 5) return true; if (v < 0) h[k & 1] = v + 1; }
+        return false;
+      }
+      // A loop that went on storing could overwrite each store of the other thread, between its own load and store.
+      function inFirstTurns(h, k) {
+        for (let i = 0; i < 2e9; i++) { const v = h[k & 1]; if (v >= 5) return true; if (i < 1000) h[k & 1] = 1 - v; }
+        return false;
+      }
+      function beside(wait) {
+        held[zero & 1] = word[0] = 0;
+        const thread = new Thread(() => {
+          Atomics.store(word, 0, 1);
+          const hasSeen = wait();
+          Atomics.store(word, 0, 2);
+          return hasSeen;
+        });
+        while (!Atomics.load(word, 0));
+        // The loop cannot tell that it has begun, since a store to a view would make it load the element anyway.
+        for (let i = 0; i < 1e6; i++) Atomics.add(word, 1, 1);
+        while (Atomics.load(word, 0) !== 2) held[zero & 1] = 9;
+        return thread.join();
+      }
+      console.log(beside(() => inNoTurn(held, zero)), beside(() => inFirstTurns(held, zero)));`,
+      },
+      "true true\n",
+    ),
+  120_000,
+);

@@ -4,6 +4,7 @@
 #include <JavaScriptCore/SamplingProfiler.h>
 #include <limits>
 #include <utility>
+#include <wtf/ScopedLambda.h>
 #include <wtf/WallTime.h>
 #include <wtf/text/WTFString.h>
 
@@ -53,9 +54,11 @@ public:
 
     SampleTimeline(JSC::SamplingProfiler::Samples&&, MonotonicTime end);
 
-    bool isEmpty() const { return m_runs.isEmpty(); }
+    bool isEmpty() const { return m_samples.stackTraces.isEmpty() && m_samples.withoutFrames.isEmpty(); }
+    bool endsEarly() const { return !!m_samples.timestampOfDroppedSample; }
     MonotonicTime end() const { return m_end; }
-    const Vector<Run>& runs() const LIFETIME_BOUND { return m_runs; }
+    // A Vector of them would have less room than the sampler.
+    void forEachRun(const ScopedLambda<void(const Run&)>&);
 
     // All `count` of them, unless the profile is very long.
     template<typename Functor>
@@ -68,8 +71,7 @@ public:
     }
 
 private:
-    Vector<StackTrace> m_stackTraces;
-    Vector<Run> m_runs;
+    JSC::SamplingProfiler::Samples m_samples;
     MonotonicTime m_end;
     size_t m_samplesPerTimestamp { 1 };
 };

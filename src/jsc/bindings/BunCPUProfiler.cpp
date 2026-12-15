@@ -26,6 +26,8 @@
 #include <limits>
 #include <utility>
 
+extern "C" void Bun__warnThatCPUProfileEndsEarly(uint64_t nanoseconds);
+
 namespace Bun {
 
 RunningCPUProfile::RunningCPUProfile(JSC::VM& vm, uint32_t intervalMicroseconds, uint32_t sampleLimit)
@@ -52,11 +54,18 @@ RunningCPUProfile::~RunningCPUProfile()
 
 SampleTimeline RunningCPUProfile::stop()
 {
-    WTF::Locker locker { m_sampler->getLock() };
-    m_sampler->pause();
-    // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/src/profiler/profile-generator.cc#L793-L794
-    MonotonicTime end = MonotonicTime::now();
-    return { m_sampler->releaseSamples(), end };
+    JSC::SamplingProfiler::Samples samples;
+    MonotonicTime end;
+    {
+        WTF::Locker locker { m_sampler->getLock() };
+        m_sampler->pause();
+        // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/src/profiler/profile-generator.cc#L793-L794
+        end = MonotonicTime::now();
+        samples = m_sampler->releaseSamples();
+    }
+    if (samples.timestampOfDroppedSample)
+        Bun__warnThatCPUProfileEndsEarly((*samples.timestampOfDroppedSample - m_startTime).nanosecondsAs<uint64_t>());
+    return { WTF::move(samples), end };
 }
 
 // V8 shows none of its built-in functions. One that was made with a name is worth a frame.
@@ -113,35 +122,43 @@ int SampleTimeline::scriptIdOfCompiledFrame(JSC::SamplingProfiler::StackFrame& f
 }
 
 SampleTimeline::SampleTimeline(JSC::SamplingProfiler::Samples&& samples, MonotonicTime end)
-    : m_stackTraces(WTF::move(samples.stackTraces))
-    , m_end(end)
+    : m_samples(WTF::move(samples))
+    , m_end(m_samples.timestampOfDroppedSample.value_or(end))
 {
     // V8 has no limit. A process that waits for days still has to be able to write its profile.
     static constexpr size_t timestampLimit = 1'000'000;
 
-    m_runs.reserveInitialCapacity(m_stackTraces.size() + samples.withoutFrames.size());
-    auto append = [&](StackTrace* stackTrace, ThreadState state, MonotonicTime first, MonotonicTime last, size_t count) {
-        if (!m_runs.isEmpty())
-            m_runs.last().end = first;
-        m_runs.append({ stackTrace, state, first, last, count, end });
+    size_t countWithoutFrames = 0;
+    for (auto& run : m_samples.withoutFrames)
+        countWithoutFrames += run.count;
+    m_samplesPerTimestamp = countWithoutFrames / timestampLimit + 1;
+}
+
+void SampleTimeline::forEachRun(const ScopedLambda<void(const Run&)>& functor)
+{
+    std::optional<Run> previous;
+    auto visit = [&](StackTrace* stackTrace, ThreadState state, MonotonicTime first, MonotonicTime last, size_t count) {
+        if (previous) {
+            previous->end = first;
+            functor(*previous);
+        }
+        previous = { stackTrace, state, first, last, count, m_end };
     };
 
-    size_t countWithoutFrames = 0;
     size_t index = 0;
-    auto appendWithoutFramesUntil = [&](MonotonicTime time) {
-        for (; index < samples.withoutFrames.size() && samples.withoutFrames[index].last <= time; index++) {
-            auto& run = samples.withoutFrames[index];
-            append(nullptr, run.state, run.first, run.last, run.count);
-            countWithoutFrames += run.count;
+    auto visitWithoutFramesUntil = [&](MonotonicTime time) {
+        for (; index < m_samples.withoutFrames.size() && m_samples.withoutFrames[index].last <= time; index++) {
+            auto& run = m_samples.withoutFrames[index];
+            visit(nullptr, run.state, run.first, run.last, run.count);
         }
     };
-    for (StackTrace& stackTrace : m_stackTraces) {
-        appendWithoutFramesUntil(stackTrace.timestamp);
-        append(&stackTrace, ThreadState::Program, stackTrace.timestamp, stackTrace.timestamp, 1);
+    for (StackTrace& stackTrace : m_samples.stackTraces) {
+        visitWithoutFramesUntil(stackTrace.timestamp);
+        visit(&stackTrace, ThreadState::Program, stackTrace.timestamp, stackTrace.timestamp, 1);
     }
-    appendWithoutFramesUntil(MonotonicTime::infinity());
-
-    m_samplesPerTimestamp = countWithoutFrames / timestampLimit + 1;
+    visitWithoutFramesUntil(MonotonicTime::infinity());
+    if (previous)
+        functor(*previous);
 }
 
 struct ProfileNode {
@@ -605,7 +622,7 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
             return leaf;
         };
 
-        for (auto& run : timeline.runs()) {
+        timeline.forEachRun([&](const SampleTimeline::Run& run) {
             auto frames = SampleTimeline::framesToShow(run);
             Leaf leaf = frames.isEmpty() ? Leaf { nodeIdWithoutFrames(run.state) } : appendNodes(frames);
 
@@ -620,7 +637,7 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                 samples.append(leaf.nodeId);
                 timeDeltas.append(timeUs - std::exchange(lastTimeUs, timeUs));
             });
-        }
+        });
 
         long long endTime = startTime + totalTimeUs;
 
@@ -775,18 +792,18 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
 
         std::array<FunctionStats, SampleTimeline::stateCount> statsByState;
         size_t totalSamples = 0;
-        for (auto& run : timeline.runs()) {
+        timeline.forEachRun([&](const SampleTimeline::Run& run) {
             long long deltaUs = microsecondsSinceProfileStart(run.end) - microsecondsSinceProfileStart(run.first);
             totalSamples += run.count;
             if (auto frames = SampleTimeline::framesToShow(run); !frames.isEmpty()) {
                 appendStats(frames, deltaUs);
-                continue;
+                return;
             }
             FunctionStats& stats = statsByState[std::to_underlying(run.state)];
             stats.functionName = SampleTimeline::functionName(run.state);
             stats.selfTimeUs += deltaUs;
             stats.totalTimeUs += deltaUs;
-        }
+        });
 
         // Sort functions by self time
         WTF::Vector<std::pair<WTF::String, FunctionStats*>> sortedBySelf;
@@ -823,6 +840,8 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
         output.append(" | "_s);
         output.append(numFunctions);
         output.append(" |\n\n"_s);
+        if (timeline.endsEarly())
+            output.append("**This profile ends early:** there was no room for more samples.\n\n"_s);
 
         // Top 10 summary for quick orientation
         output.append("**Top 10:** "_s);

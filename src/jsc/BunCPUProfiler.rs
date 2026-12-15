@@ -49,6 +49,16 @@ unsafe extern "C" {
     safe fn Bun__SamplingProfiler__report(vm: &VM, out: &mut BunString);
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__warnThatCPUProfileEndsEarly(nanoseconds: u64) {
+    bun_core::warn!(
+        "The CPU profile ends after {}: there was no room for more samples",
+        bun_core::fmt::fmt_duration_one_decimal(nanoseconds)
+    );
+    bun_core::note!("A longer sampling interval covers more time");
+    bun_core::output::flush();
+}
+
 pub fn start_cpu_profiler(vm: &VM, interval_microseconds: u32) {
     Bun__startCPUProfiler(vm, interval_microseconds);
 }

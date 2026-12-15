@@ -199,7 +199,7 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
         return leaf;
     };
 
-    for (auto& run : timeline.runs()) {
+    timeline.forEachRun([&](const Bun::SampleTimeline::Run& run) {
         auto frames = Bun::SampleTimeline::framesToShow(run);
         Leaf leaf = frames.isEmpty() ? Leaf { nodeWithoutFrames(run.state) } : appendNodes(frames);
 
@@ -219,7 +219,7 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
             profile.m_samples.append(leaf.node);
             profile.m_sampleTimestamps.append(toMicroseconds(time));
         });
-    }
+    });
 
     profile.m_endTime = toMicroseconds(timeline.end());
 }

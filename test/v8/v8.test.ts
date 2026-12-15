@@ -556,6 +556,33 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
         "profile->GetEndTime() - profile->GetStartTime() + 1000 >= elapsed = 1",
       ]);
     }
+    it("ends a profile where it has filled up", async () => {
+      async function profileFor(ms: number) {
+        await using proc = spawn({
+          cmd: [
+            bunExe(),
+            "-e",
+            `const addon = require("./build/Release/v8tests.node");
+             addon.start_cpu_profile("profile");
+             for (const end = performance.now() + ${ms}; performance.now() < end; );
+             addon.finish_cpu_profile();`,
+          ],
+          cwd: directories.release,
+          env: { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "3" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { lastLine: stdout.trim().split(/\r?\n/).at(-1)!, stderr, exitCode };
+      }
+      let result = await profileFor(200);
+      if (result.lastLine.endsWith("= 1")) result = await profileFor(2000);
+      expect(result).toEqual({
+        lastLine: "profile->GetEndTime() - profile->GetStartTime() + 1000 >= elapsed = 0",
+        stderr: expect.stringContaining("there was no room for more samples"),
+        exitCode: 0,
+      });
+    });
     it("reports native code before the end of the profile as (program)", async () => {
       await expectMostSamplesToBeProgram("test_v8_cpu_profiler_program_in_uv_timer");
     });

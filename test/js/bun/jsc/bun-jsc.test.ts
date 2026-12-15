@@ -348,6 +348,26 @@ describe("bun:jsc", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "301\n", stderr: "", exitCode: 0 });
   });
 
+  it.concurrent("profile takes no more samples once it is full", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `import { profile } from "bun:jsc";
+         function busy(ms) { for (const end = performance.now() + ms; performance.now() < end; ); }
+         let result;
+         for (let ms = 20; ms <= 1024 && !result?.functions.includes("no room"); ms *= 2) result = profile(busy, 100, ms);
+         console.log(result.stackTraces.traces.length);
+         for (const report of [result.functions, result.bytecodes]) console.log(report.match(/Total samples: .*/)[0]);`,
+      ],
+      env: { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const total = "Total samples: 5 (there was no room for more)\n";
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "5\n" + total + total, stderr: "", exitCode: 0 });
+  });
+
   it("profile accepts a callable Proxy", async () => {
     // functionRunProfiler used to uncheckedDowncast<JSFunction> the callback after only
     // checking isCallable(), which aborts asserts builds when the callable is a ProxyObject.

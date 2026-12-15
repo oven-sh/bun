@@ -1237,6 +1237,41 @@ test("a handle of startCpuProfile() rejects once the worker has exited", async (
   });
 });
 
+test.concurrent("a profile of startCpuProfile() that is full ends there", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `import { once } from "node:events";
+       import { Worker } from "node:worker_threads";
+       const worker = new Worker(
+         'const { parentPort } = require("worker_threads"); parentPort.on("message", ms => { for (const end = performance.now() + ms; performance.now() < end; ); parentPort.postMessage(0); });',
+         { eval: true },
+       );
+       let endsEarly = false;
+       for (let ms = 20; ms < 1000 && !endsEarly; ms *= 2) {
+         const handle = await worker.startCpuProfile();
+         worker.postMessage(ms);
+         await once(worker, "message");
+         const { startTime, endTime } = JSON.parse(await handle.stop());
+         endsEarly = (endTime - startTime) / 1000 < ms;
+       }
+       console.log(endsEarly);
+       await worker.terminate();`,
+    ],
+    env: { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "true\n",
+    stderr: expect.stringContaining("there was no room for more samples"),
+    exitCode: 0,
+  });
+});
+
 test.if(isLinux)("the profiles of a worker share the thread that samples it", async () => {
   await using proc = Bun.spawn({
     cmd: [

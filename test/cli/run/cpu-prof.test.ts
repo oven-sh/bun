@@ -525,7 +525,7 @@ describe.concurrent("--cpu-prof", () => {
   // https://github.com/oven-sh/bun/issues/44077
   // The timers in these fixtures are the waits being profiled.
   describe("time without a JavaScript frame", () => {
-    async function run(flags: string[], script: string, env = bunEnv) {
+    async function run(flags: string[], script: string, env = bunEnv, expectedStderr: unknown = "") {
       using dir = tempDir("cpu-prof-idle", {
         "test.js": `
           function busy(ms) {
@@ -545,15 +545,15 @@ describe.concurrent("--cpu-prof", () => {
         cwd: String(dir),
         env,
         stdout: "pipe",
-        stderr: "inherit",
+        stderr: "pipe",
       });
-      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect({ stdout, exitCode }).toEqual({ stdout: expect.any(String), exitCode: 0 });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.any(String), stderr: expectedStderr, exitCode: 0 });
       const read = (extension: string) => {
         const name = readdirSync(join(String(dir), "profiles")).find(name => name.endsWith(extension));
         return name && readFileSync(join(String(dir), "profiles", name), "utf-8");
       };
-      return { stdout, json: read(".cpuprofile")!, markdown: read(".md")! };
+      return { stdout, stderr, json: read(".cpuprofile")!, markdown: read(".md")! };
     }
 
     const kinds = { "(idle)": "idle", "(program)": "program", "(garbage collector)": "gc" } as const;
@@ -627,8 +627,8 @@ describe.concurrent("--cpu-prof", () => {
       return isSampled(result) ? result : attempt(long);
     }
 
-    async function runWithBothFormats(flags: string[], script: string) {
-      const profile = await run(["--cpu-prof", "--cpu-prof-md", ...flags], script);
+    async function runWithBothFormats(flags: string[], script: string, env = bunEnv, expectedStderr: unknown = "") {
+      const profile = await run(["--cpu-prof", "--cpu-prof-md", ...flags], script, env, expectedStderr);
       const json = readJSON(profile.json);
       const markdown = readMarkdown(profile.markdown);
       for (const kind of ["idle", "program", "gc", "functions"] as const) {
@@ -650,6 +650,7 @@ describe.concurrent("--cpu-prof", () => {
          });`,
       );
 
+      expect(profile.markdown).not.toContain("ends early");
       expect(profile.idle).toBeWithin(250, profile.duration - 375);
       expect(profile.functions).toBeWithin(200, profile.duration - 250);
 
@@ -782,6 +783,7 @@ describe.concurrent("--cpu-prof", () => {
         ["(root)", "processTicksAndRejections", "onWarning"],
         `process.on("warning", function onWarning() { work(); });
          process.emitWarning("warning");`,
+        expect.stringContaining("Warning: warning"),
       ],
       [
         "the function that resolves a promise has no frame, bound or not",
@@ -805,11 +807,12 @@ describe.concurrent("--cpu-prof", () => {
         `module._compile = function compile() { work(); };
          setImmediate(require.extensions[".js"], module, __filename);`,
       ],
-    ])("%s", async (_, callers, script) => {
+      // A fourth parameter would be done() for the rows that have three columns.
+    ])("%s", async (...[, callers, script, stderr]) => {
       const names = await againIfNotSampled(
         [100, 1000],
         async ms => {
-          const { json } = await run(["--cpu-prof"], `function work() { busy(${ms}); }\n${script}`);
+          const { json } = await run(["--cpu-prof"], `function work() { busy(${ms}); }\n${script}`, bunEnv, stderr);
           const { nodes } = JSON.parse(json);
           const names: string[] = [];
           let node = nodes.find(node => node.callFrame.functionName === "work");
@@ -902,6 +905,40 @@ describe.concurrent("--cpu-prof", () => {
       expect(nodes[0].children.flatMap(id => byId.get(id).children ?? [])).toEqual([]);
       expect(hitCount(nodes, "busy", "toJSON", "stringify")).toBe(0);
       expect(timeIn("outermost")).toBeGreaterThan(250);
+    });
+
+    test("a profile that is full ends there", async () => {
+      const result = await againIfNotSampled(
+        [500, 2000],
+        async ms => {
+          const { stdout, stderr, json, markdown, duration } = await runWithBothFormats(
+            ["--cpu-prof-interval=100"],
+            `busy(${ms});
+             console.log(Date.now());
+             busy(50);`,
+            { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "10" },
+            expect.any(String),
+          );
+          // One is cut off behind the first decimal, the other behind the microseconds.
+          const isDuration = (value: number, unit: number) => Math.abs(duration - value * unit) < unit / 10 + 0.002;
+          return {
+            stderr: stderr.replace(/([\d.]+)(us|ms|s)\b/, (time, value, unit) =>
+              isDuration(value, { us: 0.001, ms: 1, s: 1000 }[unit]) ? "its duration" : time,
+            ),
+            note: markdown.split("\n")[6],
+            endsEarly: JSON.parse(json).endTime / 1000 < Number(stdout),
+          };
+        },
+        result => result.endsEarly,
+      );
+
+      expect(result).toEqual({
+        stderr:
+          "warn: The CPU profile ends after its duration: there was no room for more samples\n" +
+          "note: A longer sampling interval covers more time\n",
+        note: "**This profile ends early:** there was no room for more samples.",
+        endsEarly: true,
+      });
     });
 
     test.each([

@@ -436,7 +436,7 @@ describe("node:inspector", () => {
   // https://github.com/oven-sh/bun/issues/44077
   // The timers in these fixtures are the waits being profiled.
   describe.concurrent("(idle)", () => {
-    async function run(script: string) {
+    async function run(script: string, env = bunEnv, expectedStderr: unknown = expect.any(String)) {
       const fixture = `
         import { Session } from "node:inspector";
 
@@ -490,9 +490,9 @@ describe("node:inspector", () => {
 
         ${script}
       `;
-      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stderr: "pipe" });
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env, stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderrIfFailed: exitCode === 0 ? "" : stderr, exitCode }).toEqual({ stderrIfFailed: "", exitCode: 0 });
+      expect({ stderr, exitCode }).toEqual({ stderr: expectedStderr, exitCode: 0 });
       return JSON.parse(stdout);
     }
 
@@ -584,6 +584,24 @@ describe("node:inspector", () => {
         console.log(JSON.stringify({ elapsed, ...(await stop()) }));
       `);
       expect(duration).toBeGreaterThan(elapsed - 1);
+    });
+
+    test("a profile that is full ends there", async () => {
+      const result = await run(
+        `let result;
+         for (let ms = 20; ms < 1000; ms *= 2) {
+           session.post("Profiler.start");
+           busy(ms);
+           await sleep(ms);
+           const { sampleCount, duration } = await stop();
+           result = { sampleCount, endsBeforeTheWait: duration < ms };
+           if (sampleCount === 5 && result.endsBeforeTheWait) break;
+         }
+         console.log(JSON.stringify(result));`,
+        { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
+        expect.stringContaining("there was no room for more samples"),
+      );
+      expect(result).toEqual({ sampleCount: 5, endsBeforeTheWait: true });
     });
 
     test("sessions do not share a profile or an interval", async () => {

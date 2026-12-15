@@ -230,6 +230,10 @@ Like in Node.js, time that does not belong to a JavaScript function has entries 
 
 A sample has the innermost 255 frames of the stack. Set `BUN_JSC_samplingProfilerMaxStackDepth` to change that.
 
+Bun keeps the samples in memory until it writes the profile. Each frame of a sample takes about 160 bytes. Waiting in the event loop takes next to nothing. Raise `--cpu-prof-interval` to profile for hours.
+
+Bun stops sampling after about 50 million samples of JavaScript. The profile ends there, and Bun prints a warning when it writes the file.
+
 ### Markdown output
 
 Use `--cpu-prof-md` to generate a markdown CPU profile, which is grep-friendly and designed for LLM analysis:

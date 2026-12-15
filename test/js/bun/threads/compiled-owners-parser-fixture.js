@@ -151,5 +151,37 @@ cases.lateFieldsOfOthersAreKept = () => {
   for (const node of marked) checkNode(node, 6);
 };
 
+function Scanner(input) {
+  this.input = input;
+  this.position = hide(0);
+  this.options = hide({ width: 1 });
+}
+const widthOf = options => (options === undefined ? 1 : options.width);
+Scanner.prototype.skip = function () {
+  let sum = widthOf(this.options) + this.input.charCodeAt(this.position) + widthOf(this.options);
+  for (let i = 0; i < this.input.length; i++) sum += widthOf(this.options);
+  return sum;
+};
+Scanner.prototype.nest = function (depth) {
+  return widthOf(this.options) + (depth ? this.nest(depth - 1) : 0) + widthOf(this.options);
+};
+
+// The compiler does not expect that of an instance, so it is done with the reader stopped.
+cases.fieldIsDeletedBetweenReads = () => {
+  const remove = hide((object, key) => delete object[key]);
+  const half = hide(Buffer.alloc(100, "a").toString());
+  let latest = new Scanner(half);
+  race(
+    () => {
+      const scanner = (latest = new Scanner(half + half));
+      for (let i = 0; i < 100; i++) {
+        same(scanner.skip(), 299);
+        same(scanner.nest(20), 42);
+      }
+    },
+    () => remove(latest, hide("options")),
+  );
+};
+
 cases[process.argv[2]]();
 console.log(process.argv[2]);

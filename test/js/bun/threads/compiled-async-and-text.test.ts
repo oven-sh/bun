@@ -6,6 +6,7 @@ const fixtures = Object.entries({
   "compiled-async-fixture.js": [
     "an async function goes on on the settling thread",
     "reactions race with settling",
+    "reactions under a store race with settling",
     "a callee ends before its caller awaits it",
     "a callee throws on another thread",
     "the elements of a combinator settle on several threads",
@@ -26,6 +27,7 @@ const fixtures = Object.entries({
     "fields leave their slots while JSON is written",
     "a replacer changes the fields that come later",
     "JSON of nested lists and records",
+    "nested lists and records change while JSON is written",
     "threads parse and write JSON",
   ],
 });

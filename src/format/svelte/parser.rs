@@ -1579,11 +1579,10 @@ impl<'a> Parser<'a, '_> {
         Ok(Some(Span::new(start, end)))
     }
 
-    fn add_block(&mut self, kind: Kind<'a>, start: usize, fragment: FragmentId) -> Result<()> {
+    fn add_block(&mut self, kind: Kind<'a>, start: usize, fragment: FragmentId) {
         let block = self.tree.add(kind, start, start);
         self.append(block);
         self.push(block, fragment);
-        Ok(())
     }
 
     /// Reads the expression of `{#each`.
@@ -1626,7 +1625,8 @@ impl<'a> Parser<'a, '_> {
                 consequent,
                 alternate: None,
             };
-            return self.add_block(kind, start, consequent);
+            self.add_block(kind, start, consequent);
+            return Ok(());
         }
         if self.eat(b"each") {
             self.require_whitespace()?;
@@ -1695,7 +1695,8 @@ impl<'a> Parser<'a, '_> {
                 body,
                 fallback: None,
             };
-            return self.add_block(kind, start, body);
+            self.add_block(kind, start, body);
+            return Ok(());
         }
         if self.eat(b"await") {
             self.require_whitespace()?;
@@ -1732,7 +1733,8 @@ impl<'a> Parser<'a, '_> {
                 then,
                 catch,
             };
-            return self.add_block(kind, start, fragment);
+            self.add_block(kind, start, fragment);
+            return Ok(());
         }
         if self.eat(b"key") {
             self.require_whitespace()?;
@@ -1744,7 +1746,8 @@ impl<'a> Parser<'a, '_> {
                 expression,
                 fragment,
             };
-            return self.add_block(kind, start, fragment);
+            self.add_block(kind, start, fragment);
+            return Ok(());
         }
         if self.eat(b"snippet") {
             self.require_whitespace()?;
@@ -1783,7 +1786,8 @@ impl<'a> Parser<'a, '_> {
                 end_of_parameters: parameters.end,
                 body,
             };
-            return self.add_block(kind, start, body);
+            self.add_block(kind, start, body);
+            return Ok(());
         }
         fail(Message::UnknownBlock, self.index)
     }

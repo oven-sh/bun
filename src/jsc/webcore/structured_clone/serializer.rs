@@ -1154,10 +1154,9 @@ impl<'a> Serializer<'_, 'a> {
     }
 
     #[inline]
-    fn close(&mut self) -> Result<()> {
+    fn close(&mut self) {
         self.out.writer.u32(TERMINATOR);
         self.depth -= 1;
-        Ok(())
     }
 
     #[inline]
@@ -1414,7 +1413,8 @@ impl<'a> Serializer<'_, 'a> {
             if LIST == TEMPORARY {
                 list.rewind(before.names);
             }
-            return self.close_object(IS_SHAPED);
+            self.close_object(IS_SHAPED);
+            return Ok(());
         }
         let left = Properties {
             indices: 0..0,
@@ -1434,10 +1434,10 @@ impl<'a> Serializer<'_, 'a> {
     }
 
     #[inline]
-    fn close_object(&mut self, is_shaped: bool) -> Result<()> {
+    fn close_object(&mut self, is_shaped: bool) {
         if is_shaped {
             self.depth -= 1;
-            return Ok(());
+            return;
         }
         self.close()
     }
@@ -1576,7 +1576,8 @@ impl<'a> Serializer<'_, 'a> {
         }
         self.lists.names[TEMPORARY].rewind(before.names);
         self.held.truncate(before.held as usize);
-        self.close_object(left.is_shaped)
+        self.close_object(left.is_shaped);
+        Ok(())
     }
 
     fn indexed_properties(
@@ -1809,7 +1810,8 @@ impl<'a> Serializer<'_, 'a> {
         by_name: Range<u32>,
     ) -> Result<()> {
         if by_name.is_empty() && !array.upcast::<Collection>().may_have_enumerable_names() {
-            return self.close();
+            self.close();
+            return Ok(());
         }
         self.names_of_array(number, array, by_name)
     }
@@ -1828,7 +1830,10 @@ impl<'a> Serializer<'_, 'a> {
                 self.out.writer.u32(NON_INDEX_PROPERTIES);
                 self.members(number, members)
             }
-            None => self.close(),
+            None => {
+                self.close();
+                Ok(())
+            }
         }
     }
 
@@ -1901,7 +1906,10 @@ impl<'a> Serializer<'_, 'a> {
         self.out.writer.u8(end_tag);
         match members {
             Some(members) => self.members(number, members),
-            None => self.close(),
+            None => {
+                self.close();
+                Ok(())
+            }
         }
     }
 

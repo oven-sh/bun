@@ -174,7 +174,7 @@ where
         }
 
         if LOG_ALLOCATIONS {
-            let _ = bun_core::output::File::stderr().write_fmt(format_args!(
+            bun_core::output::File::stderr().write_fmt(format_args!(
                 "Allocate {} - {} bytes\n",
                 core::any::type_name::<T>(),
                 core::mem::size_of::<T>()
@@ -198,7 +198,7 @@ where
             let mut d = cell.borrow_mut();
             if MAX_COUNT > 0 && d.count >= MAX_COUNT {
                 if LOG_ALLOCATIONS {
-                    let _ = bun_core::output::File::stderr().write_fmt(format_args!(
+                    bun_core::output::File::stderr().write_fmt(format_args!(
                         "Free {} - {} bytes\n",
                         core::any::type_name::<T>(),
                         core::mem::size_of::<T>()
@@ -323,7 +323,7 @@ macro_rules! __paste_storage {
 /// Init = `init2048`; reuse = `.reset()`.
 impl ObjectPoolType for bun_core::MutableString {
     fn init() -> Self {
-        bun_core::MutableString::init2048().expect("unreachable")
+        bun_core::MutableString::init2048()
     }
     #[inline]
     fn reset(&mut self) {

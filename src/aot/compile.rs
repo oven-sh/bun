@@ -554,7 +554,7 @@ impl<'a> Build<'a> {
         let mut steps_behind_link = None;
         let output = self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, loaded| {
             build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
-            let bound = build.bind_modules(&loaded)?;
+            let bound = build.bind_modules(&loaded);
             build.stop_if_errors(Stage::BindModules)?;
             let units = build.check_and_lower(&loaded, &bound);
             (loaded.finish_asset_reads)();

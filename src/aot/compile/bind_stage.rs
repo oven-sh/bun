@@ -1559,7 +1559,7 @@ impl Build<'_> {
             return Vec::new();
         }
         let found = contents.found_entry_points.iter();
-        let is_guess = found.map(|it| it.is_guess);
+        let is_guess = found.map(|it| it.is_guess || it.only_matches_pattern);
         let written = self.options.entry_points.iter().map(|_| false);
         let entry_points = files.entry_points().iter().zip(written.chain(is_guess));
         let sure = entry_points.filter(|it| !it.1).map(|it| *it.0).collect();

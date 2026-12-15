@@ -45,3 +45,17 @@ test.concurrent.each(Object.entries(cases))("%s", async (_, { files, builds = tr
   const runs = await Promise.all(["job", "broken"].map(name => run([executable, name], String(folder), env)));
   expect(runs.map(it => it.stdout)).toEqual(["SEEN job\n", "SEEN error\n"]);
 });
+
+test.concurrent("a file with a type error", async () => {
+  using folder = tempDir("aot-worker-beside-a-type-error", {
+    "main.js": start("`./jobs/${name}.ts`"),
+    "jobs/job.ts": `import { parentPort } from "node:worker_threads";\nconst text: number = "text";\nparentPort?.postMessage(text);\n`,
+  });
+  const executable = join(String(folder), isWindows ? "program.exe" : "program");
+  const command = [bunExe(), "build", "--compile", "--aot", "main.js", "--outfile", executable];
+  const built = await run(command, String(folder), env);
+  expect(built.exitCode, built.stderr).toBe(0);
+  expect(built.stderr).toContain("TS2322");
+  expect(built.stderr).not.toContain("error:");
+  expect((await run([executable, "job"], String(folder), env)).stdout).toBe("SEEN text\n");
+});

@@ -14,27 +14,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { endChildren, spawn } from "../children";
-import { cases as rowsOfESLint8 } from "./oracle/driver/eslintrc-cli-cases.mjs";
-import differencesFromESLint8 from "./oracle/driver/eslintrc-cli.differences.json";
-import expectedFromESLint8 from "./oracle/driver/eslintrc-cli.expected.json";
-import { argumentsOf, difference, environment, outcome, write } from "./oracle/driver/eslintrc-cli.mjs";
+import { command, env } from "./config-files";
 
 afterAll(endChildren);
-
-const command = [bunExe(), "lint"];
-
-// Disable AI agent and CI detection regardless of the environment the tests run in.
-const env = {
-  ...bunEnv,
-  AGENT: "0",
-  CLAUDECODE: undefined,
-  REPL_ID: undefined,
-  GITHUB_ACTIONS: undefined,
-  GITHUB_WORKSPACE: undefined,
-  NO_COLOR: undefined,
-  FORCE_COLOR: undefined,
-  ESLINT_USE_FLAT_CONFIG: undefined,
-};
 
 type Options = {
   cwd?: string;
@@ -5149,42 +5131,6 @@ export const p = \`a\${/* c */ 'x'}\`;
     const { stdout } = await lint(files, ["--print-config", "a.js"]);
     expect(Object.keys(JSON.parse(stdout).rules)).toEqual(["eqeqeq"]);
   });
-
-  // oracle/driver/eslintrc-cli.expected.json has ESLint 8.57.1's result for each row, recorded by eslintrc-cli.mjs in
-  // that directory. eslintrc-cli.differences.json lists the rows where `bun lint` behaves differently, and how.
-  const rows = rowsOfESLint8.filter(it => !(it.posix && isWindows));
-  // Each row starts two processes, which is too slow for a debug build. Each test runs four rows because eight take too
-  // long on a busy machine.
-  for (let start = 0; start < rows.length; start += 4) {
-    const some = rows.slice(start, start + 4);
-    test.skipIf(isDebug || isASAN)(
-      `matches ESLint 8.57.1: ${some[0].name} ..`,
-      async () => {
-        const differs: Record<string, string> = {};
-        for (const row of some) {
-          using dir = tempDir("bun-lint-eslintrc", {});
-          const directories = write(join(String(dir), "row"), row);
-          await using proc = spawn({
-            cmd: [...command, "--threads", "2", ...argumentsOf(row, directories.project)],
-            env: environment(row, directories.home, env),
-            cwd: directories.cwd,
-            stdin: Buffer.from(row.stdin ?? ""),
-            stdout: "pipe",
-            stderr: "pipe",
-          });
-          const [stdout, stderr, status] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-          const expected = expectedFromESLint8[row.name as keyof typeof expectedFromESLint8];
-          const what = difference(expected, outcome({ status, stdout, stderr }, directories, row));
-          if (what) differs[row.name] = what;
-        }
-        const known = differencesFromESLint8 as Record<string, string>;
-        expect(differs).toEqual(
-          Object.fromEntries(some.filter(it => it.name in known).map(it => [it.name, known[it.name]])),
-        );
-      },
-      30_000,
-    );
-  }
 });
 
 describe.concurrent("which tool's config files are used", () => {

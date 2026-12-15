@@ -9367,11 +9367,39 @@
     "windows-aarch64": 3600
   },
   "cli/lint/config-files.test.ts": {
-    "default": 7400,
+    "default": 4300,
     "asan": 45500,
-    "musl": 9000,
-    "windows": 20700,
-    "windows-aarch64": 28100
+    "musl": 5200,
+    "windows": 11200,
+    "windows-aarch64": 15200
+  },
+  "cli/lint/config-files-eslint8-1.test.ts": {
+    "default": 800,
+    "asan": 1000,
+    "musl": 1000,
+    "windows": 2400,
+    "windows-aarch64": 3200
+  },
+  "cli/lint/config-files-eslint8-2.test.ts": {
+    "default": 800,
+    "asan": 1000,
+    "musl": 1000,
+    "windows": 2400,
+    "windows-aarch64": 3200
+  },
+  "cli/lint/config-files-eslint8-3.test.ts": {
+    "default": 800,
+    "asan": 1000,
+    "musl": 1000,
+    "windows": 2400,
+    "windows-aarch64": 3200
+  },
+  "cli/lint/config-files-eslint8-4.test.ts": {
+    "default": 800,
+    "asan": 1000,
+    "musl": 1000,
+    "windows": 2400,
+    "windows-aarch64": 3200
   },
   "cli/lint/defaults.test.ts": {
     "default": 1300,

@@ -1601,7 +1601,7 @@ describe("bundler", () => {
         done([a, a === b, c, d, e])`;
       const { code } = await build({ "entry.js": entry, "dep.js": "", "dep.css": "" }, (build, root) => {
         build.onResolve({ filter: /dep\.js$/ }, args =>
-          args.with.x ? { path: join(root, "dep.js"), suffix: "?x" } : undefined,
+          args.with!.x ? { path: join(root, "dep.js"), suffix: "?x" } : undefined,
         );
         build.onLoad({ filter: /dep\.\w+$/ }, args => ({ contents: JSON.stringify(args.with), loader: "json" }));
       });
@@ -1668,7 +1668,7 @@ describe("bundler", () => {
       const files = { "entry.js": `import "./dep.js"; import "./dep.js" with { type: "text" }`, "dep.js": `` };
       const { code } = await build(files, build => {
         build.onLoad({ filter: /dep\.js$/ }, args =>
-          args.with.type ? { contents: "" } : { contents: `import "x"`, pluginData: "data" },
+          args.with!.type ? { contents: "" } : { contents: `import "x"`, pluginData: "data" },
         );
         build.onResolve({ filter: /^x$/ }, args => ({ path: args.pluginData, external: true }));
       });

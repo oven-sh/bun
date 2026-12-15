@@ -3067,7 +3067,7 @@ declare module "bun" {
    * tsconfig.json options supported by Bun
    */
   interface TSConfig {
-    extends?: string | string[];
+    extends?: string;
     compilerOptions?: {
       paths?: Record<string, string[]>;
       baseUrl?: string;
@@ -3929,7 +3929,7 @@ declare module "bun" {
      * });
      * ```
      */
-    tsconfigRaw?: string | TSConfig;
+    tsconfigRaw?: string | (Omit<TSConfig, "extends"> & { extends?: string | string[] });
 
     /**
      * JSX configuration options
@@ -7322,15 +7322,15 @@ declare module "bun" {
     /**
      * The `?query` or `#hash` that is not part of `path`, or `""`. Only in the bundler.
      */
-    suffix: string;
+    suffix?: string;
     /**
      * What the `onResolve` callback returned as `pluginData`. Only in the bundler.
      */
-    pluginData: any;
+    pluginData?: any;
     /**
      * The import attributes, except for a `type` that names the file's own loader. Only in the bundler.
      */
-    with: Record<string, string>;
+    with?: Record<string, string>;
   }
 
   /**
@@ -7340,9 +7340,9 @@ declare module "bun" {
    */
   type OnLoadResult = OnLoadResultSourceCode | OnLoadResultObject | undefined | null | void;
   type OnLoadMessages = PluginMessages & { contents?: undefined; loader?: undefined };
-  type OnLoadCallback = (args: OnLoadArgs) => OnLoadResult | OnLoadMessages | Promise<OnLoadResult | OnLoadMessages>;
-  type OnStartCallback = () => PluginMessages | void | Promise<PluginMessages | void>;
-  type OnEndCallback = (result: BuildOutput) => PluginMessages | void | Promise<PluginMessages | void>;
+  type OnLoadCallback<Result = OnLoadResult> = (args: OnLoadArgs) => Result | Promise<Result>;
+  type OnStartCallback<Result = void> = () => Result | Promise<Result>;
+  type OnEndCallback<Result = void> = (result: BuildOutput) => Result | Promise<Result>;
   type OnBeforeParseCallback = {
     napiModule: unknown;
     symbol: string;
@@ -7374,12 +7374,12 @@ declare module "bun" {
     /**
      * The import attributes, such as `{ type: "json" }`. Only in the bundler.
      */
-    with: Record<string, string>;
+    with?: Record<string, string>;
     /**
      * What the `onLoad` callback of the importer returned as `pluginData`, or what
      * {@link PluginBuilder.resolve} was given. Only in the bundler.
      */
-    pluginData: any;
+    pluginData?: any;
   }
 
   interface OnResolveResult extends PluginMessages {
@@ -7395,7 +7395,7 @@ declare module "bun" {
      * callbacks run on it once more. If one of them returns a path, the name is
      * the plugin's own and is never auto-installed.
      */
-    path?: string;
+    path: string;
     /**
      * The namespace of the destination
      * It is concatenated with `path` to form the final import specifier
@@ -7428,9 +7428,9 @@ declare module "bun" {
     kind: ImportKind | "entry-point";
   }
 
-  type OnResolveCallback = (
+  type OnResolveCallback<Result = OnResolveResult> = (
     args: OnResolveArgs,
-  ) => OnResolveResult | Promise<OnResolveResult | undefined | null> | undefined | null;
+  ) => Result | Promise<Result | undefined | null> | undefined | null;
 
   type FFIFunctionCallable = Function & {
     // Making a nominally typed function so that the user must get it from dlopen
@@ -7460,7 +7460,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onStart(callback: OnStartCallback): this;
+    onStart(callback: OnStartCallback<PluginMessages | void>): this;
     /**
      * Register a callback that runs when bundling ends, after all modules
      * have been bundled and the build is complete.
@@ -7479,7 +7479,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onEnd(callback: OnEndCallback): this;
+    onEnd(callback: OnEndCallback<PluginMessages | void>): this;
     /**
      * Register a callback that runs once the build is over and every
      * {@link onEnd} callback has finished, whether or not the build succeeded.
@@ -7506,7 +7506,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onLoad(constraints: PluginConstraints, callback: OnLoadCallback): this;
+    onLoad(constraints: PluginConstraints, callback: OnLoadCallback<OnLoadResult | OnLoadMessages>): this;
     /**
      * Register a callback to resolve imports matching a filter and/or namespace
      * @param constraints The constraints to apply the plugin to
@@ -7524,7 +7524,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onResolve(constraints: PluginConstraints, callback: OnResolveCallback): this;
+    onResolve(constraints: PluginConstraints, callback: OnResolveCallback<Partial<OnResolveResult>>): this;
     /**
      * Resolve a path as the build would: with the `onResolve` callbacks, then
      * with the bundler's resolver. Only in the bundler, and only while an

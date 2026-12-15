@@ -395,7 +395,7 @@ build.onLoad({ filter: /\.lang$/ }, args => ({
 ```ts
 // import sheet from "./app.css" with { type: "css" };
 build.onResolve({ filter: /\.css$/ }, args => {
-  if (args.with.type !== "css") return;
+  if (args.with?.type !== "css") return;
   return { path: Bun.resolveSync(args.path, args.resolveDir), namespace: "sheet" };
 });
 

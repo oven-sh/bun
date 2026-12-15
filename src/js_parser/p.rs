@@ -1399,6 +1399,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // escaped unless exactly the consumer of this expression (`s_local`,
             // `maybe_rewrite_property_access`, `.then`, …) notes a tracked use.
             let namespace_ref = if self.options.bundle
+                && state.import_phase != bun_ast::ImportPhase::Source
                 && self.options.output_format != options::Format::InternalBakeDev
             {
                 let path_name = fs::PathName::init(str_.slice(self.arena));

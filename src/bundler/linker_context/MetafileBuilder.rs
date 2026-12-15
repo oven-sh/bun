@@ -231,7 +231,12 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     // tree-shaken), which esbuild lists too.
     for source_index in c.graph.reachable_files.slice() {
         let i = source_index.get() as usize;
-        if i < sources.len() && i != 0 && c.graph.files_live.is_set(i) {
+        if i < sources.len()
+            && i != 0
+            && (c.graph.files_live.is_set(i)
+                || c.parse_graph().input_files.items_flags()[i]
+                    .contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE))
+        {
             seen_sources.set(i);
         }
     }
@@ -329,6 +334,10 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                 // Bundled imports use the target source's pretty path (same string as the
                 // "inputs" key). `record.path.text` is unreliable here: dedup can set
                 // `source_index` without rewriting the path. Externals/chunk refs fall through.
+                let is_bundled_source = record.phase == bun_ast::ImportPhase::Source
+                    && record
+                        .flags
+                        .contains(ImportRecordFlags::IMPORTS_BUNDLED_SOURCE);
                 let import_path: &[u8] = 'path: {
                     if record.source_index.is_valid()
                         && record.source_index.get() != Index::RUNTIME.get()
@@ -341,7 +350,11 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                             }
                         }
                     }
-                    record.path.text
+                    if is_bundled_source {
+                        record.path.pretty
+                    } else {
+                        record.path.text
+                    }
                 };
                 write_json_string(&mut import, import_path)?;
                 import.extend_from_slice(b",\n          \"kind\": \"");
@@ -364,10 +377,11 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                 }
 
                 // Add "external": true for external imports
-                if record
-                    .flags
-                    .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
-                    || !record.source_index.is_valid()
+                if !is_bundled_source
+                    && (record
+                        .flags
+                        .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
+                        || !record.source_index.is_valid())
                 {
                     import.extend_from_slice(b",\n          \"external\": true");
                 }

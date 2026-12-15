@@ -579,6 +579,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         scan_imports_and_exports(self, log)?;
+        if self.bundle.has_any_top_level_await_modules {
+            crate::source_phase_imports::report_sources_awaited_in_commonjs(self, log);
+        }
 
         // Stop now if there were errors
         if log.has_errors() {
@@ -1742,6 +1745,13 @@ impl<'a> LinkerContext<'_, 'a> {
                 Ref::NONE
             },
 
+            // A file that changed is loaded again without the `type` that it was imported with.
+            is_wasm_file_for_dev_server: self.options.output_format == Format::InternalBakeDev
+                && (self.bundle.is_wasm_file(source_index.get() as usize)
+                    || (source.contents.starts_with(b"\0asm")
+                        && self.parse_graph().input_files.items_loader()
+                            [source_index.get() as usize]
+                            == Loader::File)),
             input_files_for_dev_server: if self.options.output_format == Format::InternalBakeDev {
                 Some(self.parse_graph().input_files.items_source())
             } else {
@@ -1871,7 +1881,7 @@ impl<'a> LinkerContext<'_, 'a> {
             if let crate::chunk::IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
                 for piece in pieces.slice() {
                     match piece.query.kind() {
-                        crate::chunk::QueryKind::Asset => {
+                        crate::chunk::QueryKind::Asset | crate::chunk::QueryKind::ModuleSource => {
                             let from_chunk_dir = bun_paths::dirname_or_root(&chunk.final_rel_path);
                             let parse_graph = self.parse_graph();
                             let additional_files: &[AdditionalFile] =
@@ -4330,7 +4340,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
             // Validate the boundary
             match kind {
-                crate::chunk::QueryKind::Asset | crate::chunk::QueryKind::Scb => {
+                crate::chunk::QueryKind::Asset
+                | crate::chunk::QueryKind::ModuleSource
+                | crate::chunk::QueryKind::Scb => {
                     if index >= self.graph.files.len() {
                         if cfg!(debug_assertions) {
                             bun_core::debug_warn!("Invalid output piece boundary");

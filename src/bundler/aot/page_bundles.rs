@@ -168,6 +168,7 @@ fn run<'h>(
     bundle.fail_if_no_entry_points()?;
 
     bundle.scan_for_secondary_paths();
+    bundle.bundle_source_phase_imports()?;
     bundle.disambiguate_pretty_paths();
     bundle.process_server_component_manifest_files()?;
     let mut linker_graph = bundle.create_linker_graph()?;

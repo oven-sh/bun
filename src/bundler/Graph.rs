@@ -176,6 +176,8 @@ bitflags::bitflags! {
         const IS_EXPORT_STAR_TARGET = 1 << 1;
         /// `source.contents` is what an `onLoad` plugin returned, not what is in the file.
         const IS_LOADED_BY_PLUGIN = 1 << 2;
+        /// A source phase import names this WebAssembly file.
+        const IS_IMPORTED_AS_SOURCE = 1 << 3;
     }
 }
 

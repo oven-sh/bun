@@ -1968,7 +1968,8 @@ pub mod bv2_impl {
                             let target_is_bun = self.split_require
                                 && self.all_targets[source_index.get() as usize].is_bun();
                             let mut was_dynamic_import = CHECK_DYNAMIC_IMPORTS
-                                && import_record.kind.can_be_lazy_chunk(target_is_bun);
+                                && import_record.kind.can_be_lazy_chunk(target_is_bun)
+                                && import_record.phase != bun_ast::ImportPhase::Source;
                             // A `require()` splits only when it targets another ES
                             // module; the flag is the linker's and printer's signal.
                             if was_dynamic_import && import_record.kind == ImportKind::Require {
@@ -2128,6 +2129,7 @@ pub mod bv2_impl {
                 }
             }
 
+            self.point_source_phase_imports_at_copies(&reachable);
             self.validate_imports(&reachable)?;
 
             Ok(reachable.into_boxed_slice())
@@ -2359,7 +2361,9 @@ pub mod bv2_impl {
                 let path_to_source_index_map = &self.graph.build_graphs[*target];
                 for import_record in import_records.iter_mut() {
                     let source_index = import_record.source_index.get();
-                    if source_index >= max_valid_source_index.get() {
+                    if source_index >= max_valid_source_index.get()
+                        || import_record.phase == bun_ast::ImportPhase::Source
+                    {
                         continue;
                     }
                     // A second entry file of a package replaces the module of the default loader only.
@@ -3624,6 +3628,9 @@ pub mod bv2_impl {
                 for record in records {
                     if !record.source_index.is_valid()
                         && record.tag == bun_ast::ImportRecordTag::None
+                        && !record
+                            .flags
+                            .contains(bun_ast::ImportRecordFlags::IMPORTS_BUNDLED_SOURCE)
                     {
                         let path: &[u8] = record.path.text;
                         // Record the package name only: `lodash/debounce` is part of `lodash`.
@@ -3688,6 +3695,7 @@ pub mod bv2_impl {
             this.type_check()?;
 
             this.scan_for_secondary_paths();
+            this.bundle_source_phase_imports()?;
             this.disambiguate_pretty_paths();
 
             this.process_server_component_manifest_files()?;
@@ -3818,6 +3826,7 @@ pub mod bv2_impl {
             }
 
             this.scan_for_secondary_paths();
+            this.bundle_source_phase_imports()?;
             this.disambiguate_pretty_paths();
 
             this.process_server_component_manifest_files()?;
@@ -3982,9 +3991,14 @@ pub mod bv2_impl {
                     let loader = loaders[index];
                     {
                         let content_hash = content_hashes_for_additional_files[index];
+                        let is_imported_as_source = input_files.flags[index]
+                            .contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE);
                         let print = |template: &options::PathTemplate| -> Box<[u8]> {
                             let mut v = Vec::new();
                             template.print(&mut v, !is_executable).expect("oom");
+                            if is_imported_as_source {
+                                crate::source_phase_imports::make_importable(&mut v);
+                            }
                             // Like a chunk's `final_rel_path`: `/`-separated on every platform.
                             bun_paths::to_portable_in_place::<u8>(&mut v);
                             v.into_boxed_slice()
@@ -3998,6 +4012,13 @@ pub mod bv2_impl {
                         {
                             // An executable reads the loader of an embedded file when it runs.
                             if !is_executable || loaders[other] == loader {
+                                // The manifest of a page lists the copies of the modules in its own graph.
+                                if targets[index] == Target::Browser
+                                    && targets[other] != Target::Browser
+                                {
+                                    additional_output_files[output_file as usize].source_index =
+                                        crate::output_file::Index::init(index as u32).to_optional();
+                                }
                                 additional_files[index]
                                     .push(crate::AdditionalFile::OutputFile(output_file));
                                 continue;
@@ -4674,6 +4695,7 @@ pub mod bv2_impl {
             self.type_check()?;
 
             self.scan_for_secondary_paths();
+            self.bundle_source_phase_imports()?;
             self.disambiguate_pretty_paths();
 
             self.process_server_component_manifest_files()?;
@@ -5341,7 +5363,7 @@ pub mod bv2_impl {
             }
         }
 
-        fn path_with_pretty_initialized(
+        pub(crate) fn path_with_pretty_initialized(
             &self,
             path: &Fs::Path<'_>,
             target: options::Target,
@@ -5587,6 +5609,13 @@ pub mod bv2_impl {
                 .contains(bun_ast::ImportRecordFlags::WAS_UNRESOLVED);
         let condition = match format {
             Format::Esm if record.source_index.is_invalid() && !is_turned_off => return,
+            Format::Esm if record.phase == ImportPhase::Source => {
+                let specifier = bun_core::fmt::quote(record.original_path);
+                let text = format_args!(
+                    "Cannot import the source of {specifier} because it does not load as a WebAssembly file"
+                );
+                return log.add_range_error_fmt(Some(source), record.range, text);
+            }
             Format::Esm => "unless they are external",
             Format::Cjs => "with the \"cjs\" output format",
             Format::Iife => "with the \"iife\" output format",

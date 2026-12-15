@@ -1328,6 +1328,7 @@ pub struct Options<'a> {
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
     pub input_files_for_dev_server: Option<&'a [bun_ast::Source<'a>]>,
+    pub is_wasm_file_for_dev_server: bool,
 
     /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
     /// reads from it.
@@ -1410,6 +1411,7 @@ impl<'a> Default for Options<'a> {
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
+            is_wasm_file_for_dev_server: false,
             commonjs_named_exports: None,
             commonjs_named_exports_deoptimized: false,
             commonjs_module_exports_assigned_deoptimized: false,
@@ -2968,7 +2970,9 @@ pub(crate) mod __gated_printer {
             // A bundled target is now a JavaScript chunk: attributes such as
             // `with { type: "json" }` described the source file, not the chunk.
             if !import_options.is_missing()
-                && !record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK)
+                && !record.flags.intersects(
+                    ImportRecordFlags::IMPORTS_CHUNK | ImportRecordFlags::IMPORTS_BUNDLED_SOURCE,
+                )
             {
                 self.print_whitespacer(ws!(b", "));
                 self.print_expr(import_options, Level::Comma, ExprFlagSet::empty());
@@ -3635,6 +3639,29 @@ pub(crate) mod __gated_printer {
 
                         // TODO: leading_interior_comments
                         self.print(b")");
+                        if wrap {
+                            self.print(b")");
+                        }
+                    } else if let record = self.import_record(e.import_record_index as usize)
+                        && record
+                            .flags
+                            .contains(ImportRecordFlags::IMPORTS_BUNDLED_SOURCE)
+                        && record.phase == ImportPhase::Evaluation
+                    {
+                        let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
+                        if wrap {
+                            self.print(b"(");
+                        }
+                        self.add_source_mapping(expr.loc);
+                        self.print_require_or_import_expr(
+                            e.import_record_index,
+                            false,
+                            &[],
+                            e.options,
+                            Level::Postfix,
+                            ExprFlagSet::empty(),
+                        );
+                        self.print_whitespacer(ws!(b".then((m) => m.default)"));
                         if wrap {
                             self.print(b")");
                         }
@@ -6978,6 +7005,9 @@ pub(crate) mod __gated_printer {
                     .first()
                     .and_then(|stmt| stmt.data.s_lazy_export())
             {
+                if self.options.is_wasm_file_for_dev_server {
+                    self.print(b": Object.assign(function ");
+                }
                 self.print_fn_args(
                     Some(func.open_parens_loc),
                     slice_of(func.args),
@@ -7000,17 +7030,24 @@ pub(crate) mod __gated_printer {
                         ExprFlagSet::empty(),
                     );
                     self.print(b"; // bun .s_lazy_export\n");
-                    if self.dialect == Dialect::BunJs && source.path.text.ends_with(b".wasm") {
-                        self.print_indent();
-                        self.print_symbol(self.options.hmr_ref);
-                        self.print(b".wasmPath = ");
-                        self.print_string_literal_utf8(source.path.text, false);
-                        self.print(b";\n");
-                    }
                     self.unindent();
                 }
                 self.print_indent();
-                self.print(b"},\n");
+                if self.options.is_wasm_file_for_dev_server {
+                    self.print(b"}, { wasm: ");
+                    if self.dialect == Dialect::BunJs {
+                        self.print_string_literal_utf8(source.path.text, false);
+                    } else {
+                        let url = Expr {
+                            data: *lazy,
+                            loc: body_stmts[0].loc,
+                        };
+                        self.print_expr(url, Level::Comma, ExprFlagSet::empty());
+                    }
+                    self.print(b" }),\n");
+                } else {
+                    self.print(b"},\n");
+                }
                 return;
             }
             // ESM is represented by an array tuple [ dependencies, exports, starImports, load, async ];

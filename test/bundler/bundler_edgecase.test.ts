@@ -4579,6 +4579,7 @@ describe("bundler", () => {
   for (const format of ["esm", "cjs", "iife"] as const) {
     const reason = format === "esm" ? "unless they are external" : `with the "${format}" output format`;
     for (const [name, code, what] of phaseImports) {
+      if (format === "esm" && what === "source phase imports") continue;
       itBundled(`edgecase/${name}IsNotBundled+${format}`, {
         files: {
           "/entry.js": code,
@@ -4653,10 +4654,7 @@ describe("bundler", () => {
     files: computedPhaseImports,
     minifySyntax: true,
     bundleErrors: {
-      "/entry.js": [
-        "Bundling source phase imports is not supported unless they are external",
-        "Bundling deferred imports is not supported unless they are external",
-      ],
+      "/entry.js": ["Bundling deferred imports is not supported unless they are external"],
     },
   });
   // The "browser" map of package.json turns the file off. The statement would print as an empty object.
@@ -4668,7 +4666,7 @@ describe("bundler", () => {
     },
     target: "browser",
     bundleErrors: {
-      "/entry.js": ["Bundling source phase imports is not supported unless they are external"],
+      "/entry.js": ['Cannot import the source of "./add.wasm" because it does not load as a WebAssembly file'],
     },
   });
   itBundled("edgecase/SourcePhaseImportExternal", {

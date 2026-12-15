@@ -130,6 +130,10 @@ bitflags::bitflags! {
 
         /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
         const IS_PRELOADED_WORKER = 1 << 24;
+
+        /// A source phase import of a bundled WebAssembly file. Where `phase` is no longer
+        /// `Source`, the source is the default export of the module that it now imports.
+        const IMPORTS_BUNDLED_SOURCE = 1 << 25;
     }
 }
 

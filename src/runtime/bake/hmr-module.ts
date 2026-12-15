@@ -42,6 +42,9 @@ const sourceIdPrefix = "bun:source:";
 /** Keyed by the Id of a WebAssembly file, or by a URL that is not in the bundle. */
 const moduleSources = new Map<Id, ModuleSource>();
 
+/** https://webassembly.github.io/esm-integration/js-api/#parse-a-webassembly-module */
+const wasmCompileOptions = { builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants" };
+
 interface ModuleSource {
   /** What the bundle held for the Id when the source was made. */
   unloaded: UnloadedModule | undefined;
@@ -181,12 +184,12 @@ export class HMRModule {
   async importSource(specifier: unknown) {
     let id = `${specifier}`;
     // A plain import of the file gives its URL.
-    for (const file of registry.values()) {
-      if (file.id.endsWith(".wasm") && file.cjs?.exports === id) id = file.id;
+    for (const file of registry.keys()) {
+      if (locationOfWasmFile(file) === id) id = file;
     }
     if (moduleSources.get(id)?.failure) moduleSources.delete(id);
     for (let pending; (pending = ensureModuleSource(id).pending);) await pending;
-    return loadModuleSync(sourceIdPrefix + id, false, this).exports.default;
+    return (await loadModuleAsync(sourceIdPrefix + id, false, this)).exports.default;
   }
 
   reactRefreshAccept() {
@@ -295,8 +298,6 @@ export class HMRModule {
 
   declare indirectHot: any;
 
-  /** Server-only. The module of a `.wasm` file stores the path of the file here. */
-  declare wasmPath?: string;
   /** Server-only. Lowered from an `import` of a built-in module: the ESM namespace. */
   declare builtin: (id: string) => any;
   /** Server-only. Lowered from a `require()` of a built-in module: what Bun's `require()` returns. */
@@ -586,6 +587,11 @@ function getEsmExports(m: HMRModule) {
   return m.esm ? m.exports : (m.exports ??= toESM(m.cjs.exports));
 }
 
+/** The URL of a WebAssembly file of the bundle, or its path on the server. */
+function locationOfWasmFile(id: Id) {
+  return (unloadedModuleRegistry[id] as { wasm?: string } | undefined)?.wasm;
+}
+
 /** Starts to compile the current contents of `id`, and defines the module that exports the result. */
 function ensureModuleSource(id: Id): ModuleSource {
   const unloaded: UnloadedModule | undefined = unloadedModuleRegistry[id];
@@ -598,23 +604,22 @@ function ensureModuleSource(id: Id): ModuleSource {
     if (!source.module) throw source.failure ?? new Error(`Cannot load the source of "${id}" while it is compiled.`);
     mod.exports = { default: source.module };
   };
-  unloadedModuleRegistry[sourceIdPrefix + id] = [[], ["default"], [], load, false];
+  // In a production build for the browser it has a top-level await.
+  unloadedModuleRegistry[sourceIdPrefix + id] = [[], ["default"], [], load, side === "client"];
   const previous = registry.get(sourceIdPrefix + id);
   if (previous?.state === State.Error) previous.state = State.Stale;
 
   try {
-    // Not in `registry`: an update of a module that nothing imports reloads the page.
-    const file = new HMRModule(id, true);
-    if (typeof unloaded === "function" && id.endsWith(".wasm")) unloaded(file, file.cjs, file.cjs.exports);
     const isInBundle = unloaded || id.endsWith(".css");
-    const location = side === "server" ? file.wasmPath : isInBundle ? file.cjs.exports : id;
-    if (typeof location !== "string") {
+    const isUrl = side === "client" && !isInBundle && /^(\.{0,2}\/|(https?|data|blob):)/.test(id);
+    const location = isUrl ? id : locationOfWasmFile(id);
+    if (location === undefined) {
       throw Object.assign(new SyntaxError(`Source phase import object is not defined for module '${id}'`), {
         code: "ERR_SOURCE_PHASE_NOT_DEFINED",
       });
     }
     if (side === "server") {
-      source.module = new WebAssembly.Module(import.meta.require("node:fs").readFileSync(location));
+      source.module = new WebAssembly.Module(import.meta.require("node:fs").readFileSync(location), wasmCompileOptions);
     } else {
       source.pending = fetchModuleSource(location)
         .then(
@@ -632,7 +637,7 @@ function ensureModuleSource(id: Id): ModuleSource {
 async function fetchModuleSource(url: string) {
   const response = await fetch(url);
   if (!response.ok) throw new TypeError(`Failed to fetch WebAssembly module "${url}": ${response.status}`);
-  return WebAssembly.compile(await response.arrayBuffer());
+  return WebAssembly.compile(await response.arrayBuffer(), wasmCompileOptions);
 }
 
 /**
@@ -641,7 +646,7 @@ async function fetchModuleSource(url: string) {
  */
 export function compileModuleSources(modules: Record<Id, UnloadedModule>): Promise<void> | undefined {
   for (const [id, unloaded] of Object.entries(modules)) {
-    if (moduleSources.has(id)) {
+    if (moduleSources.has(id) && locationOfWasmFile(id)) {
       ensureModuleSource(id).blocksModules = true;
       modules[sourceIdPrefix + id] = unloadedModuleRegistry[sourceIdPrefix + id];
     }

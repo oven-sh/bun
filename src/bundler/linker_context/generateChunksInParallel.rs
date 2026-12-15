@@ -420,6 +420,22 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             }
         }
 
+        let input_files = &c.parse_graph().input_files;
+        for (index, flags) in input_files.items_flags().iter().enumerate() {
+            if flags.contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE)
+                && let Some(&crate::AdditionalFile::OutputFile(copy)) =
+                    input_files.items_additional_files()[index].last()
+            {
+                let path = &c.graph.additional_output_files[copy as usize].dest_path;
+                unique_key_to_path.put(
+                    c.bundle.placeholder_of_copy(index as u32).as_bytes(),
+                    cheap_prefix_normalizer(c.options.public_path, path)
+                        .concat()
+                        .into_boxed_slice(),
+                );
+            }
+        }
+
         // The printer's module info only covers the code it printed, but every chunk also
         // includes `--banner` and `--footer`.
         let raw_text = c.options.raw_text_module_syntax();

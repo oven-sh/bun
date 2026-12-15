@@ -1128,27 +1128,45 @@ devTest("importing bun on the client", {
 const wasmOf = (operator: string) =>
   `\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\0\x07\x07\x01\x03run\0\0\x0a\x09\x01\x07\0\x20\0\x20\x01${operator}\x0b`;
 const [addWasm, mulWasm] = [wasmOf("\x6a"), wasmOf("\x6c")];
-devTest("source phase imports share one module and keep their importers synchronous", {
+devTest("source phase imports share one module", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
     "index.ts": `
       import url from "./add.wasm";
       import source add from "./add.wasm";
-      import required from "./required.cjs";
       import { shared } from "./lib.ts";
       const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
       const calls = [await import.source("./add.wasm"), await import.source(url)];
-      const same = [shared, required, ...calls].map(module => module === add);
+      const same = [shared, ...calls].map(module => module === add);
       console.log([typeof url, run(add), run(await import.source("./mul.wasm")), ...same].join());
     `,
     "lib.ts": `import source shared from "./add.wasm"; export { shared };`,
-    "required.cjs": `module.exports = require("./lib.ts").shared;`,
     "add.wasm": Buffer.from(addWasm),
     "mul.wasm": Buffer.from(mulWasm),
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("string,7,12,true,true,true,true");
+    await c.expectMessage("string,7,12,true,true,true");
+  },
+});
+devTest("source phase importer cannot be required in the browser, as in a production build", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      try {
+        require("./lib.ts");
+      } catch (error) {
+        console.log(error.message);
+      }
+    `,
+    "lib.ts": `import source add from "./add.wasm"; export { add };`,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(
+      `Cannot require "lib.ts" because "bun:source:add.wasm" uses top-level await, but 'require' is a synchronous operation.`,
+    );
   },
 });
 devTest("source phase import is hot reloaded", {
@@ -1165,6 +1183,23 @@ devTest("source phase import is hot reloaded", {
     await using c = await dev.client("/");
     await c.expectMessage(7);
     await dev.write("op.wasm", mulWasm, { dedent: false });
+    await c.expectMessage(12);
+  },
+});
+devTest("source phase import with a type attribute is hot reloaded", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.bin" with { type: "wasm" };
+      console.log(new WebAssembly.Instance(op).exports.run(3, 4));
+      import.meta.hot.accept();
+    `,
+    "op.bin": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+    await dev.write("op.bin", mulWasm, { dedent: false });
     await c.expectMessage(12);
   },
 });
@@ -1225,6 +1260,7 @@ devTest("source phase import of a module without a source does not run it", {
         () => import.source("./esm.ts"),
         () => import.source("./cjs.cjs"),
         () => import.source("./style.css"),
+        () => import.source(["node", "fs"].join(":")),
         () => import("./statement.ts"),
         () => import.source("./invalid.wasm"),
       ]) {
@@ -1244,7 +1280,35 @@ devTest("source phase import of a module without a source does not run it", {
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage([...Array(4).fill("ERR_SOURCE_PHASE_NOT_DEFINED"), "CompileError"].join());
+    await c.expectMessage([...Array(5).fill("ERR_SOURCE_PHASE_NOT_DEFINED"), "CompileError"].join());
+  },
+});
+devTest("source phase import of a module without a source leaves its hot reload alone", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./dep.ts"; import.source("./dep.ts").catch(error => console.log(error.code));`,
+    "dep.ts": `export {}; import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ERR_SOURCE_PHASE_NOT_DEFINED");
+    await dev.write("dep.ts", `export {}; console.log("updated");`);
+    await c.expectMessage("updated");
+  },
+});
+devTest("source phase import in the browser compiles with the options of an ES module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const { compile } = WebAssembly;
+      WebAssembly.compile = (bytes, options) => (console.log(JSON.stringify(options)), compile(bytes));
+      await import.source("./add.wasm");
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`{"builtins":["js-string"],"importedStringConstants":"wasm:js/string-constants"}`);
   },
 });
 devTest("source phase imports on the server", {
@@ -1252,6 +1316,8 @@ devTest("source phase imports on the server", {
   files: {
     "routes/index.ts": `
       import source op from "../op.wasm";
+      import source strings from "../strings.wasm";
+      new WebAssembly.Instance(strings, {});
       export default async function () {
         const same = op === (await import.source("../op.wasm"));
         const builtin = await import.source("node:fs").catch(error => error.code);
@@ -1259,6 +1325,8 @@ devTest("source phase imports on the server", {
       }
     `,
     "op.wasm": Buffer.from(addWasm),
+    // (module (import "wasm:js/string-constants" "hi" (global externref)))
+    "strings.wasm": Buffer.from("\0asm\x01\0\0\0\x02\x20\x01\x18wasm:js/string-constants\x02hi\x03\x6f\0"),
   },
   async test(dev) {
     await dev.fetch("/").equals("7,true,ERR_SOURCE_PHASE_NOT_DEFINED");

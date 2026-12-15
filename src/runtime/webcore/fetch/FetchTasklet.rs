@@ -2242,7 +2242,7 @@ impl FetchTasklet {
                 let written = 18 - cursor.len();
                 &formated_size_buffer[..written]
             };
-            let _ = stream_buffer.ensure_unused_capacity(formated_size.len() + utf8_len + 2); // OOM/capacity: fire-and-forget
+            stream_buffer.ensure_unused_capacity(formated_size.len() + utf8_len + 2);
             stream_buffer.write_assume_capacity(formated_size);
             data.append_utf8_into(&mut stream_buffer.list);
             stream_buffer.write_assume_capacity(b"\r\n");
@@ -2318,8 +2318,7 @@ impl FetchTasklet {
                 let Some(buffer) = &*self.request_body_streaming_buffer.borrow() else {
                     return;
                 };
-                // OOM/capacity: fire-and-forget
-                let _ = buffer
+                buffer
                     .lock()
                     .write(http::END_OF_CHUNKED_HTTP1_1_ENCODING_RESPONSE_BODY);
             }

@@ -10152,6 +10152,20 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("--end-of-line auto: style sheets on one thread that share a declaration keep their own line breaks", async () => {
+    // Line breaks become \n before parsing, so the declaration has one text in all three files.
+    const each = (text: string) => ({
+      "a.css": text.replaceAll("\n", "\r\n"),
+      "b.css": text,
+      "c.css": text.replaceAll("\n", "\r"),
+    });
+    expect(await bytesAfter(each('a{content:"x\\\ny"}\n'), ["--threads=1", "--end-of-line", "auto"])).toEqual({
+      errors: [],
+      exitCode: 0,
+      files: each('a {\n  content: "x\\\ny";\n}\n'),
+    });
+  });
+
   test("a multi-line template as a computed key", async () => {
     const files = {
       "a.js": "const o = { [`a\r\nb`]: 1, c: 2 };\r\nclass A { [`a\r\nb`] = 1 }\r\n",

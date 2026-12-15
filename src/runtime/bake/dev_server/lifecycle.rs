@@ -351,10 +351,10 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
             dev.graphs.route_lookup.put(
                 server_file,
                 RouteIndexAndRecurseFlag::new(router::Type::root_route_index(type_index), true),
-            )?;
+            );
         }
 
-        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice())?;
+        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice());
     };
 
     // TODO: move scanning to be one tick after server startup. this way the
@@ -566,11 +566,12 @@ impl DevServer {
 
     /// Returns true if a catch-all handler was attached.
     #[inline(never)] // --trim cuts the routes of the development server at this call.
+    #[must_use]
     pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
         server: &crate::server::NewServer<SSL>,
         router: Router<'_, uws::NewApp<SSL>>,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         // TODO: all paths here must be prefixed with publicPath if set.
         self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
@@ -622,9 +623,9 @@ impl DevServer {
         // router types. Otherwise, this can just be Bun.serve's default handler.
         if !self.framework.file_system_router_types.is_empty() {
             route!(None, b"/*", DevHandlerId::Request);
-            Ok(true)
+            true
         } else {
-            Ok(false)
+            false
         }
     }
 }

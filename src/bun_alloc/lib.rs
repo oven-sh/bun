@@ -1575,17 +1575,14 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         bun_wyhash::hash(key)
     }
 
-    pub fn get_or_put(
-        &mut self,
-        denormalized_key: &[u8],
-    ) -> core::result::Result<Result, AllocError> {
+    pub fn get_or_put(&mut self, denormalized_key: &[u8]) -> Result {
         let _key = Self::key_hash(denormalized_key);
 
         let _guard = self.mutex.lock();
         match self.index.entry(_key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let v = *e.get();
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: v,
                     status: match v.index() {
@@ -1593,15 +1590,15 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
                         i if i == UNASSIGNED.index() => ItemStatus::Unknown,
                         _ => ItemStatus::Exists,
                     },
-                })
+                }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(UNASSIGNED);
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: UNASSIGNED,
                     status: ItemStatus::Unknown,
-                })
+                }
             }
         }
     }

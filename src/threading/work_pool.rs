@@ -159,9 +159,8 @@ impl WorkPool {
         Self::schedule_owned(Box::new(task));
     }
 
-    pub fn go<C: Send + 'static>(context: C, function: fn(C)) -> Result<(), bun_alloc::AllocError> {
+    pub fn go<C: Send + 'static>(context: C, function: fn(C)) {
         Self::go_in(Self::get(), context, function);
-        Ok(())
     }
 
     pub fn go_in<C: Send + 'static>(pool: &'static ThreadPool, context: C, function: fn(C)) {

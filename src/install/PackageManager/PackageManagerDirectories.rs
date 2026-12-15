@@ -1,5 +1,3 @@
-use bun_alloc::AllocError;
-
 use crate::Error;
 use crate::bun_fs::FileSystem;
 use crate::lockfile_real::package::PackageColumns;
@@ -1002,7 +1000,7 @@ pub(crate) fn folder_in<'a>(
     strings::copy_z(buf, &path).ok_or(bun_paths::NameTooLong)
 }
 
-/// this is copy pasted from `installPackageWithNameAndResolution()`
+/// this is copy pasted from `install_package_with_name()`
 /// it's not great to do this
 pub fn compute_cache_dir_and_subpath<'a>(
     manager: &mut PackageManager,
@@ -1171,7 +1169,7 @@ pub fn save_lockfile(
     // now that git dependnecies don't append to lockfile during installation.
     packages_len_before_install: usize,
     log_level: LogLevel,
-) -> Result<bool, AllocError> {
+) -> bool {
     if this.lockfile.is_empty() {
         if !this.options.dry_run {
             'delete: {
@@ -1194,7 +1192,7 @@ pub fn save_lockfile(
                         // we don't care
                         if err.get_errno() == sys::E::ENOENT {
                             if had_any_diffs {
-                                return Ok(false);
+                                return false;
                             }
                             break 'delete;
                         }
@@ -1202,7 +1200,7 @@ pub fn save_lockfile(
                         if log_level != LogLevel::Silent {
                             Output::err(err, "failed to delete empty lockfile", ());
                         }
-                        return Ok(false);
+                        return false;
                     }
                 }
             }
@@ -1220,7 +1218,7 @@ pub fn save_lockfile(
             }
         }
 
-        return Ok(false);
+        return false;
     }
 
     if log_level.show_progress() {
@@ -1232,8 +1230,7 @@ pub fn save_lockfile(
 
     if this.lockfile.converted_rows.take().is_some() {
         let packages_len = packages_len_before_install.min(this.lockfile.packages.len());
-        this.lockfile.meta_hash =
-            (this.lockfile.generate_meta_hash(false, packages_len)).unwrap_or_default();
+        this.lockfile.meta_hash = this.lockfile.generate_meta_hash(false, packages_len);
     }
 
     let wrote = this.lockfile.save_to_disk(load_result, &this.options);
@@ -1247,14 +1244,13 @@ pub fn save_lockfile(
         if !matches!(load_result, LoadResult::NotFound) {
             if load_result.loaded_from_text_lockfile() {
                 // Against itself: fails only if a placement uses a package appended during the install.
-                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install)? {
+                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install) {
                     Output::panic(format_args!("Lockfile non-deterministic after saving"));
                 }
             } else {
                 if this
                     .lockfile
                     .has_meta_hash_changed(false, packages_len_before_install)
-                    .unwrap_or(false)
                 {
                     Output::panic(format_args!(
                         "Lockfile metahash non-deterministic after saving"
@@ -1274,7 +1270,7 @@ pub fn save_lockfile(
         Output::flush();
     }
 
-    Ok(wrote)
+    wrote
 }
 
 pub fn update_lockfile_if_needed(
@@ -1282,7 +1278,7 @@ pub fn update_lockfile_if_needed(
     // The caller continues using
     // `load_result` after this call, so take it by shared reference.
     load_result: &LoadResult,
-) -> Result<(), Error> {
+) {
     if let LoadResult::Ok(ok) = load_result {
         if ok.serializer_result.packages_need_update {
             for meta in manager.lockfile.packages.items_meta_mut() {
@@ -1291,14 +1287,12 @@ pub fn update_lockfile_if_needed(
             }
         }
     }
-
-    Ok(())
 }
 
 pub fn write_yarn_lock(this: &mut PackageManager) -> Result<(), Error> {
     // Printed in the header. A lockfile that was loaded from bun.lock has none.
     let packages_len = this.lockfile.packages.len();
-    this.lockfile.meta_hash = this.lockfile.generate_meta_hash(false, packages_len)?;
+    this.lockfile.meta_hash = this.lockfile.generate_meta_hash(false, packages_len);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     crate::lockfile_real::printer::Yarn::print(&this.lockfile, &mut buf)?;
     crate::lockfile_real::replace_in_cwd(bun_core::zstr!("yarn.lock"), &buf, 0o666);

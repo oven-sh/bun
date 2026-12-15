@@ -78,39 +78,32 @@ pub(crate) fn record_workspace(
     name: &[u8],
     path: &[u8],
     version: Option<&[u8]>,
-) -> Result<(), AllocError> {
+) {
     let name_hash = string_hash(name);
-    let path = sbuf!(this).append(path)?;
-    this.workspace_paths.put(name_hash, path)?;
+    let path = sbuf!(this).append(path);
+    this.workspace_paths.put(name_hash, path);
     if let Some(version) = version {
-        let version = sbuf!(this).append(version)?;
+        let version = sbuf!(this).append(version);
         let parsed = Semver::Version::parse(version.sliced(string_bytes!(this)));
         if parsed.is_valid() && parsed.wildcard == Wildcard::None {
-            this.workspace_versions
-                .put(name_hash, parsed.version.min())?;
+            this.workspace_versions.put(name_hash, parsed.version.min());
         }
     }
-    Ok(())
 }
 
 /// The root's edge to a workspace.
-pub(crate) fn push_workspace_dependency(
-    this: &mut Lockfile,
-    name: &[u8],
-    path: &[u8],
-) -> Result<(), AllocError> {
+pub(crate) fn push_workspace_dependency(this: &mut Lockfile, name: &[u8], path: &[u8]) {
     let name_hash = string_hash(name);
     let dep = Dependency {
-        name: sbuf!(this).append_with_hash(name, name_hash)?,
+        name: sbuf!(this).append_with_hash(name, name_hash),
         name_hash,
         behavior: Behavior::WORKSPACE,
         version: dependency::Version {
-            value: dependency::Value::Workspace(sbuf!(this).append(path)?),
+            value: dependency::Value::Workspace(sbuf!(this).append(path)),
             ..Default::default()
         },
     };
     this.buffers.dependencies.push(dep);
-    Ok(())
 }
 
 /// Sorts the dependency rows appended since `off` and gives them to `pkg`.
@@ -133,7 +126,7 @@ pub(crate) fn parse_manifest_bin(
     if let Some(bin) = manifest.get(b"bin") {
         pkg.bin = Bin::parse_append(&bin, &mut sbuf!(this), &mut this.buffers.extern_strings)?;
     } else if let Some(bin) = manifest.get(b"directories").and_then(|d| d.get(b"bin")) {
-        pkg.bin = Bin::parse_append_from_directories(&bin, &mut sbuf!(this))?;
+        pkg.bin = Bin::parse_append_from_directories(&bin, &mut sbuf!(this));
     }
     Ok(())
 }
@@ -280,11 +273,11 @@ fn finish_migration(
             .workspace_package_json_cache
             .get_with_path(log, &path, Default::default())
     {
-        bun_core::handle_oom(crate::lockfile_real::package::append_patched_dependencies(
+        crate::lockfile_real::package::append_patched_dependencies(
             &mut manager.lockfile,
             root.root,
             &bun_alloc::Arena::new(),
-        ));
+        );
     }
     report_migrated(manager, log, timer, lockfile_name);
     Ok(ok)
@@ -529,7 +522,7 @@ fn migrate_npm_lockfile(
     if let Some(wksp) = &workspace_map {
         let this = &mut *manager.lockfile;
         for (path, workspace) in wksp.keys().iter().zip(wksp.values()) {
-            record_workspace(this, &workspace.name, path, workspace.version.as_deref())?;
+            record_workspace(this, &workspace.name, path, workspace.version.as_deref());
         }
     }
 

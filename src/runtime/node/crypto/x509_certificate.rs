@@ -379,7 +379,8 @@ fn add_ca_certificates<'a>(
             return Err(heap.type_error(format_args!("certificate is too large")));
         }
         x509::parse_all(cert.as_racy_bytes(), |x509| {
-            pems.insert(&x509.to_pem().ok_or(AllocError)?)
+            pems.insert(&x509.to_pem().ok_or(AllocError)?);
+            Ok(())
         })
     };
     parsed.map_err(|error| match error {

@@ -47,7 +47,7 @@ fn create_x509_name<'a>(heap: &JsHeap<'a>, name: &X509_NAME) -> Result<'a, JsLoc
     let mut attributes = StringArrayHashMap::<Vec<_>>::default();
     for entry in name.entries() {
         if let (Some(key), Some(value)) = (x509::attribute_type(entry), entry.value_to_utf8()) {
-            attributes.get_or_put(&key)?.value_ptr.push(value);
+            attributes.entry_ref(&key).or_default().push(value);
         }
     }
     create_record(heap, &attributes, |values| match values {
@@ -61,7 +61,7 @@ fn create_info_access<'a>(heap: &JsHeap<'a>, cert: &X509) -> Result<'a, JsLocal<
     let mut methods = StringArrayHashMap::<Vec<_>>::default();
     let ok = x509::for_each_info_access(cert, |method, location| {
         let key = try_concat(&[method, b" - ", location.prefix.as_bytes()])?;
-        let locations = methods.get_or_put(&key)?.value_ptr;
+        let locations = methods.entry_ref(&key).or_default();
         locations.try_reserve(1).map_err(|_| AllocError)?;
         locations.push((try_concat(&[&location.text])?, location.charset));
         Ok(())

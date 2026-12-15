@@ -1424,37 +1424,16 @@ fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JS
 // This is aliased to Bun.env
 pub(crate) mod environment_variables {
     use super::*;
+    use bun_core::ffi::FfiSlice;
 
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__getEnvCount(
-        global_object: &JSGlobalObject,
-        ptr: &mut core::mem::MaybeUninit<*const Box<[u8]>>,
-    ) -> usize {
-        let bun_vm = global_object.bun_vm();
-        let env = bun_vm.latest_env_loader();
-        let keys: &[Box<[u8]>] = env.map.map.keys();
-        // C++ declares this out-param as `void**` and only ever round-trips it
-        // back into `Bun__getEnvKey` below; the element layout is opaque to it.
-        // The backing Vec lives for the VM lifetime and is not reallocated
-        // between this call and `Bun__getEnvKey`.
-        ptr.write(keys.as_ptr());
-        keys.len()
+    extern "C" fn Bun__getEnvCount(global_object: &JSGlobalObject) -> usize {
+        global_object.bun_vm().latest_env_loader().map.map.count()
     }
 
-    /// # Safety
-    /// `ptr` must be the value written by `Bun__getEnvCount` and `i` must be
-    /// less than the count it returned; the backing storage must not have been
-    /// reallocated in between.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__getEnvKey(
-        ptr: *const Box<[u8]>,
-        i: usize,
-        data_ptr: &mut core::mem::MaybeUninit<*const u8>,
-    ) -> usize {
-        // SAFETY: ptr was returned from Bun__getEnvCount; i < count.
-        let item: &[u8] = unsafe { &**ptr.add(i) };
-        data_ptr.write(item.as_ptr());
-        item.len()
+    extern "C" fn Bun__getEnvKeyAt(global_object: &JSGlobalObject, i: usize) -> FfiSlice<'_> {
+        FfiSlice::new(&global_object.bun_vm().env_loader().map.map.keys()[i])
     }
 
     #[unsafe(no_mangle)]

@@ -477,10 +477,11 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                     continue;
                 }
                 // Nothing is used from it; skip it if loading it runs nothing.
-                if inert.is_none() {
-                    inert = Some(inert_chunks(c, chunks)?);
-                }
-                if inert.as_ref().unwrap().is_set(other_chunk_index) {
+                let inert = match &inert {
+                    Some(inert) => inert,
+                    None => inert.insert(inert_chunks(c, chunks)?),
+                };
+                if inert.is_set(other_chunk_index) {
                     continue;
                 }
                 let js = chunks[chunk_index].content.javascript_mut();
@@ -534,11 +535,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 
         debug_assert_eq!(chunks.len(), chunk_metas.len());
         for (chunk, chunk_meta) in chunks.iter_mut().zip(chunk_metas.iter_mut()) {
-            if !matches!(chunk.content, chunk::Content::Javascript(_)) {
+            let chunk::Content::Javascript(repr) = &mut chunk.content else {
                 continue;
-            }
-
-            let repr = chunk.content.javascript_mut();
+            };
 
             match c.options.output_format {
                 OutputFormat::Esm => {
@@ -601,15 +600,10 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         // (which only reads `chunks[other].exports_to_other_chunks` — disjoint), then write
         // the fields back at loop end.
         for chunk_index in 0..chunks.len() {
-            if !matches!(chunks[chunk_index].content, chunk::Content::Javascript(_)) {
+            let chunk::Content::Javascript(js) = &mut chunks[chunk_index].content else {
                 continue;
-            }
-            let mut imports_from_other_chunks = core::mem::take(
-                &mut chunks[chunk_index]
-                    .content
-                    .javascript_mut()
-                    .imports_from_other_chunks,
-            );
+            };
+            let mut imports_from_other_chunks = core::mem::take(&mut js.imports_from_other_chunks);
             let mut cross_chunk_imports =
                 core::mem::take(&mut chunks[chunk_index].cross_chunk_imports);
             // `take` expresses the move-out/move-in: mutate the Vec, then

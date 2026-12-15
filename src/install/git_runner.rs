@@ -14,7 +14,7 @@ use bun_io::ReaderFlags;
 use bun_io::max_buf::Kind;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
 use bun_paths as Path;
-use bun_ptr::{BackRef, JsCell, RefPtr, Unique};
+use bun_ptr::{BackRef, CellExt as _, OptionCellExt as _, RefPtr, Unique, VecCellExt as _};
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{ProcessHandle, Rusage, SpawnOptions, Status};
 use bun_sys::Fd;
@@ -44,7 +44,7 @@ impl PackageManager {
         while self.running_git_tasks.load(Ordering::Relaxed) < max {
             // The first task works out the environment that every git task shares. No other task
             // starts until that is done.
-            if !self.has_git_env() && self.running_git_tasks.load(Ordering::Relaxed) > 0 {
+            if self.git_env.get().is_none() && self.running_git_tasks.load(Ordering::Relaxed) > 0 {
                 break;
             }
             let Some(task) = self.git_tasks.pop_front() else {
@@ -52,13 +52,6 @@ impl PackageManager {
             };
             GitSubprocess::start(self, task);
         }
-    }
-
-    fn has_git_env(&self) -> bool {
-        self.git_env
-            .get()
-            .as_ref()
-            .is_some_and(|env| env.is_settled)
     }
 }
 
@@ -83,6 +76,14 @@ enum Step {
     /// `git restore --source=<resolved>` from the bare repository into `<tmp>` (checkout task).
     /// Holds the output of the `ListTree` step.
     Checkout(Vec<u8>),
+}
+
+/// What the owner of the task does next.
+enum Next {
+    /// Waits for this child, which is spawned and not watched yet.
+    Watch(ProcessHandle, Step),
+    FinishOnPool(Finalize),
+    FinishCommit(Option<Vec<u8>>),
 }
 
 /// The filesystem tail of a clone or checkout task; `Task::callback` runs it on a pool worker.
@@ -265,8 +266,7 @@ fn stays_in_checkout(path: &[u8]) -> bool {
     if cfg!(windows) {
         return bun_patch::is_safe_patch_path(path);
     }
-    !path.is_empty()
-        && path[0] != b'/'
+    path.first().is_some_and(|&it| it != b'/')
         && !strings::contains_char(path, 0)
         && !strings::split(path, b"/").any(|part| part == b"..")
 }
@@ -730,26 +730,24 @@ pub struct GitSubprocess {
     /// Held until `release`.
     owner: Cell<Option<RefPtr<GitSubprocess>>>,
     manager: BackRef<PackageManager, bun_ptr::Mut>,
-    /// Ours alone until `release` hands it on.
-    task: *mut Task::Task,
-    name: Box<[u8]>,
+    /// `Some` from `advance` until the child has exited and its output is read.
+    running: Cell<Option<(Unique<Task::Task>, Step)>>,
     event_loop: EventLoopHandle,
     cache_dir: &'static CacheDirectory,
 
-    step: JsCell<Step>,
     /// Clone URLs still to try, last first (https before ssh).
-    urls: JsCell<Vec<Vec<u8>>>,
+    urls: Cell<Vec<Vec<u8>>>,
     /// Every URL tried so far, each with git's stderr. Printed only after the last URL has failed.
-    clone_output: JsCell<Vec<u8>>,
-    read_error: JsCell<Option<bun_sys::Error>>,
+    clone_output: Cell<Vec<u8>>,
+    read_error: Cell<Option<bun_sys::Error>>,
 
-    process: JsCell<Option<ProcessHandle>>,
-    exit_status: JsCell<Option<Status>>,
+    process: Cell<Option<ProcessHandle>>,
+    exit_status: Cell<Option<Status>>,
     stdout: BufferedReader,
     stderr: BufferedReader,
     remaining_fds: Cell<i8>,
     /// Moves into the task's `Finalize`.
-    staging: JsCell<Option<CacheStaging>>,
+    staging: Cell<Option<CacheStaging>>,
 }
 
 impl Drop for GitSubprocess {
@@ -764,28 +762,20 @@ impl GitSubprocess {
     fn start(manager: &mut PackageManager, task: Unique<Task::Task>) {
         let cache_dir = manager.get_cache_directory();
         let event_loop = manager.event_loop;
-        let name = match &task.job {
-            Job::GitClone { request, .. } => &request.name,
-            Job::GitCommit { request, .. } => &request.name,
-            Job::GitCheckout { request, .. } => &request.name,
-            _ => unreachable!("not a git task"),
-        };
         manager.running_git_tasks.fetch_add(1, Ordering::Relaxed);
         let this = RefPtr::new(GitSubprocess {
             ref_count: Cell::new(1),
             owner: Cell::new(None),
             manager: BackRef::new_mut(manager),
-            name: name.slice().into(),
-            task: task.into_raw(),
+            running: Cell::new(None),
             event_loop,
             cache_dir,
-            step: JsCell::new(Step::Config),
-            urls: JsCell::new(Vec::new()),
-            clone_output: JsCell::new(Vec::new()),
-            staging: JsCell::new(None),
-            read_error: JsCell::new(None),
-            process: JsCell::new(None),
-            exit_status: JsCell::new(None),
+            urls: Cell::new(Vec::new()),
+            clone_output: Cell::new(Vec::new()),
+            staging: Cell::new(None),
+            read_error: Cell::new(None),
+            process: Cell::new(None),
+            exit_status: Cell::new(None),
             stdout: BufferedReader::init(),
             stderr: BufferedReader::init(),
             remaining_fds: Cell::new(0),
@@ -796,24 +786,43 @@ impl GitSubprocess {
             unsafe { this.reader(kind).set_owner(owner) };
         }
         this.owner.set(Some(this.clone()));
-        let result = if this.manager().has_git_env() {
-            this.begin()
+        let next = if this.manager().git_env.get().is_some() {
+            this.begin(&task)
         } else {
-            this.manager().git_env.set(Some(GitEnv::new(None)));
-            this.step.set(Step::Config);
-            this.spawn(GitEnv::CONFIG_QUERY)
+            let env = GitEnv::new(None);
+            this.spawn_with(&task, &env, GitEnv::CONFIG_QUERY, None)
+                .map(|process| Next::Watch(process, Step::Config))
         };
-        if let Err(err) = result {
-            this.fail(err);
+        this.advance(task, next);
+    }
+
+    fn begin(&self, task: &Task::Task) -> Result<Next, Error> {
+        match &task.job {
+            Job::GitClone { request } => self.begin_clone(task, request),
+            Job::GitCommit { request, .. } => self.begin_commit(task, request),
+            Job::GitCheckout { request, .. } => self.begin_checkout(task, request),
+            _ => unreachable!("not a git task"),
         }
     }
 
-    fn begin(self: &RefPtr<Self>) -> Result<(), Error> {
-        match self.task().job {
-            Job::GitClone { .. } => self.begin_clone(),
-            Job::GitCommit { .. } => self.begin_commit(),
-            Job::GitCheckout { .. } => self.begin_checkout(),
-            _ => unreachable!("not a git task"),
+    fn advance(self: &RefPtr<Self>, task: Unique<Task::Task>, next: Result<Next, Error>) {
+        match next {
+            Ok(Next::Watch(process, step)) => {
+                self.running.set(Some((task, step)));
+                process.set_exit_owner(self);
+                let mut rusage = bun_core::ffi::zeroed();
+                match process.watch_or_exit(&mut rusage) {
+                    Some(exit) => exit.dispatch(&rusage),
+                    None => self.process.set(Some(process)),
+                }
+            }
+            Ok(Next::FinishOnPool(finalize)) => self.finish_on_pool(task, finalize),
+            Ok(Next::FinishCommit(found)) => self.finish_commit(task, found),
+            Err(_) if matches!(task.job, Job::GitCommit { .. }) => self.finish_commit(task, None),
+            Err(err) => {
+                let staging = self.staging.take();
+                self.finish_on_pool(task, Finalize::Failed { staging, err });
+            }
         }
     }
 
@@ -821,48 +830,43 @@ impl GitSubprocess {
         self.manager.get()
     }
 
-    /// Call-scoped access to the task; see the field comment.
-    #[allow(clippy::mut_from_ref)]
-    fn task(&self) -> &mut Task::Task {
-        // SAFETY: the task is owned by `preallocated_resolve_tasks` and touched by
-        // nothing else while this runner holds it; every borrow here is call-scoped.
-        unsafe { &mut *self.task }
+    fn name(task: &Task::Task) -> &[u8] {
+        match &task.job {
+            Job::GitClone { request, .. } => request.name.slice(),
+            Job::GitCommit { request, .. } => request.name.slice(),
+            Job::GitCheckout { request, .. } => request.name.slice(),
+            _ => unreachable!("not a git task"),
+        }
     }
 
     /// A clone or commit lookup that only optional dependencies wait for fails with warnings.
-    fn is_required(&self) -> bool {
-        let task = self.task();
+    fn is_required(&self, task: &Task::Task) -> bool {
         matches!(task.job, Job::GitCheckout { .. })
             || self.manager().is_network_task_required(task.id)
     }
 
-    fn log_failure(&self, args: core::fmt::Arguments<'_>) {
-        let is_required = self.is_required();
-        let log = &self.task().log;
-        if is_required {
-            log.add_error_fmt(None, bun_ast::Loc::EMPTY, args);
+    fn log_failure(&self, task: &Task::Task, args: core::fmt::Arguments<'_>) {
+        if self.is_required(task) {
+            task.log.add_error_fmt(None, bun_ast::Loc::EMPTY, args);
         } else {
-            log.add_warning_fmt(None, bun_ast::Loc::EMPTY, args);
+            task.log.add_warning_fmt(None, bun_ast::Loc::EMPTY, args);
         }
     }
 
-    fn new_staging(&self) -> Result<Vec<u8>, Error> {
-        let staging = CacheStaging::new(self.cache_dir.handle.fd(), &self.cache_dir.path)?;
-        let tmp_path = staging.tmp_path.clone();
-        self.staging.set(Some(staging));
-        Ok(tmp_path)
+    fn new_staging(&self) -> Result<CacheStaging, Error> {
+        CacheStaging::new(self.cache_dir.handle.fd(), &self.cache_dir.path)
     }
 
     // ── clone ───────────────────────────────────────────────────────────────
 
-    fn begin_clone(self: &RefPtr<Self>) -> Result<(), Error> {
+    fn begin_clone(&self, task: &Task::Task, req: &Task::GitCloneRequest) -> Result<Next, Error> {
         bun_analytics::features::git_dependencies.fetch_add(1, Ordering::Relaxed);
         use bun_sys::{E, O};
-        let mut urls = clone_urls(self.task().request_git_clone().url.slice());
+        let mut urls = clone_urls(req.url.slice());
 
         let offline = self.manager().options.offline
             == crate::package_manager_real::options::OfflineMode::Offline;
-        let folder_name = bare_repo_folder_name(self.task().id);
+        let folder_name = bare_repo_folder_name(task.id);
         // If anything other than a usable clone has this name, clone again. `publish` replaces it.
         match (self.cache_dir.handle)
             .open_at_with(&folder_name, O::RDONLY | O::CLOEXEC | O::NOFOLLOW)
@@ -870,49 +874,47 @@ impl GitSubprocess {
             Ok(repo) => {
                 if !urls.is_empty() && is_own_clone(&repo) {
                     try_last_url_first(&repo, &mut urls);
-                    self.urls.set(urls);
                     // `--prefer-offline` still fetches, because a stale clone may not have the
                     // pinned commit.
                     if !offline {
-                        return self.fetch_next(repo);
+                        self.urls.set(urls);
+                        return self.fetch_next(task, repo);
                     }
-                    write_clone_config(&repo, self.urls.get().last().expect("is not empty"))?;
-                    self.finish_on_pool(Finalize::Repo);
-                    return Ok(());
+                    write_clone_config(&repo, urls.last().expect("is not empty"))?;
+                    return Ok(Next::FinishOnPool(Finalize::Repo));
                 }
             }
             Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ELOOP) => {}
             Err(err) => return Err(err.into()),
         }
-        self.urls.set(urls);
         if offline {
-            self.log_failure(format_args!(
-                "--offline: git repository for \"{}\" is not in the cache",
-                for_terminal(BStr::new(&self.name))
-            ));
+            self.log_failure(
+                task,
+                format_args!(
+                    "--offline: git repository for \"{}\" is not in the cache",
+                    for_terminal(BStr::new(Self::name(task)))
+                ),
+            );
             return Err(Error::InstallFailed);
         }
-        if self.urls.get().is_empty() {
+        if urls.is_empty() {
             return Err(Error::RepositoryNotFound);
         }
-        self.spawn_clone(false)
+        self.urls.set(urls);
+        self.spawn_clone(task, false)
     }
 
     /// Pops the next URL off `urls`, which must not be empty, and records it in `clone_output`.
     fn next_url(&self, command: &str) -> Vec<u8> {
-        let url = self
-            .urls
-            .with_mut(|urls| urls.pop())
-            .expect("a clone URL is left");
+        let url = self.urls.with_taken(Vec::pop).expect("a clone URL is left");
         let heading = format!("git {} {}\n", command, for_terminal(BStr::new(&url)));
-        self.clone_output
-            .with_mut(|output| output.extend_from_slice(heading.as_bytes()));
+        self.clone_output.extend_from_slice(heading.as_bytes());
         url
     }
 
     /// Appends git's stderr for the URL that `next_url` last returned to `clone_output`.
     fn hold_output(&self, stderr: &[u8]) {
-        self.clone_output.with_mut(|output| {
+        self.clone_output.with_taken(|output| {
             output.extend_from_slice(stderr);
             if output.last() != Some(&b'\n') {
                 output.push(b'\n');
@@ -921,11 +923,11 @@ impl GitSubprocess {
     }
 
     /// `urls` is not empty.
-    fn fetch_next(self: &RefPtr<Self>, repo: bun_sys::Dir) -> Result<(), Error> {
+    fn fetch_next(&self, task: &Task::Task, repo: bun_sys::Dir) -> Result<Next, Error> {
         let url = self.next_url("fetch");
         // Each attempt records its URL in `config`, so the URL that works is the one that remains.
         write_clone_config(&repo, &url)?;
-        self.spawn_fetch(repo, &url, false)
+        self.spawn_fetch(task, repo, url, false)
     }
 
     /// Builds `--git-dir=<bare clone>`. With `-C` instead, git would search the parent folders for
@@ -937,19 +939,15 @@ impl GitSubprocess {
     }
 
     fn spawn_fetch(
-        self: &RefPtr<Self>,
+        &self,
+        task: &Task::Task,
         repo: bun_sys::Dir,
-        url: &[u8],
+        url: Vec<u8>,
         is_retry: bool,
-    ) -> Result<(), Error> {
-        let git_dir = self.git_dir_arg(self.task().id);
-        self.step.set(Step::Fetch {
-            repo,
-            url: url.to_vec(),
-            is_retry,
-        });
+    ) -> Result<Next, Error> {
+        let git_dir = self.git_dir_arg(task.id);
         // `--prune` removes refs that were renamed or deleted upstream.
-        self.spawn(&[
+        let args: &[&[u8]] = &[
             &git_dir,
             b"-c",
             b"core.longpaths=true",
@@ -958,24 +956,27 @@ impl GitSubprocess {
             b"--prune",
             b"--no-recurse-submodules",
             b"--",
-            url,
+            &url,
             // A glob, unlike a plain `HEAD`, is allowed to match nothing. That matters when
             // the remote's HEAD does not name an existing branch.
             b"+HEAD*:refs/remotes/origin/HEAD*",
             b"+refs/heads/*:refs/heads/*",
             b"+refs/tags/*:refs/tags/*",
-        ])
+        ];
+        let process = self.spawn(task, args)?;
+        let step = Step::Fetch {
+            repo,
+            url,
+            is_retry,
+        };
+        Ok(Next::Watch(process, step))
     }
 
     /// `urls` is not empty.
-    fn spawn_clone(self: &RefPtr<Self>, replaces: bool) -> Result<(), Error> {
+    fn spawn_clone(&self, task: &Task::Task, replaces: bool) -> Result<Next, Error> {
         let url = self.next_url("clone");
-        let tmp_path = self.new_staging()?;
-        self.step.set(Step::Clone {
-            url: url.clone(),
-            replaces,
-        });
-        self.spawn(&[
+        let staging = self.new_staging()?;
+        let args: &[&[u8]] = &[
             b"clone",
             b"-c",
             b"core.longpaths=true",
@@ -984,21 +985,22 @@ impl GitSubprocess {
             b"--template=",
             b"--",
             &url,
-            &tmp_path,
-        ])
+            &staging.tmp_path,
+        ];
+        let process = self.spawn(task, args);
+        self.staging.set(Some(staging));
+        Ok(Next::Watch(process?, Step::Clone { url, replaces }))
     }
 
     // ── find commit ─────────────────────────────────────────────────────────
 
-    fn begin_commit(self: &RefPtr<Self>) -> Result<(), Error> {
-        let req = self.task().request_git_commit();
-        let committish = req.committish.slice().to_vec();
+    fn begin_commit(&self, task: &Task::Task, req: &Task::GitCommitRequest) -> Result<Next, Error> {
+        let committish = req.committish.slice();
         let git_dir = self.git_dir_arg(req.clone_id);
-        self.step.set(Step::Log);
-        if committish.is_empty() || committish == b"HEAD" {
+        let args: &[&[u8]] = if committish.is_empty() || committish == b"HEAD" {
             // Prints the first of the two refs that resolves. The fetched `origin/HEAD` comes first
             // because a fetch never updates the clone's own `HEAD`.
-            self.spawn(&[
+            &[
                 &git_dir,
                 b"log",
                 b"--format=%H",
@@ -1007,42 +1009,48 @@ impl GitSubprocess {
                 b"--ignore-missing",
                 b"refs/remotes/origin/HEAD",
                 b"HEAD",
-            ])
+            ]
         } else {
-            self.spawn(&[
+            &[
                 &git_dir,
                 b"log",
                 b"--format=%H",
                 b"-1",
                 b"--end-of-options",
-                &committish,
-            ])
-        }
+                committish,
+            ]
+        };
+        Ok(Next::Watch(self.spawn(task, args)?, Step::Log))
     }
 
     // ── checkout ────────────────────────────────────────────────────────────
 
-    fn begin_checkout(self: &RefPtr<Self>) -> Result<(), Error> {
+    fn begin_checkout(
+        &self,
+        task: &Task::Task,
+        req: &Task::GitCheckoutRequest,
+    ) -> Result<Next, Error> {
         bun_analytics::features::git_dependencies.fetch_add(1, Ordering::Relaxed);
-        let req = self.task().request_git_checkout();
         let clone_id = Task::Id::for_git_clone(req.url.slice());
-        let resolved = req.resolved.slice().to_vec();
-        if !is_safe_resolved_tag(&resolved) {
-            self.log_failure(format_args!(
-                "invalid git commit \"{}\" for \"{}\"",
-                bun_core::fmt::escape_control_chars(&resolved),
-                for_terminal(BStr::new(&self.name))
-            ));
+        let resolved = req.resolved.slice();
+        if !is_safe_resolved_tag(resolved) {
+            self.log_failure(
+                task,
+                format_args!(
+                    "invalid git commit \"{}\" for \"{}\"",
+                    bun_core::fmt::escape_control_chars(resolved),
+                    for_terminal(BStr::new(Self::name(task)))
+                ),
+            );
             return Err(Error::InstallFailed);
         }
 
-        match (self.cache_dir.handle).open_at(&checkout_folder_name(&resolved)) {
+        match (self.cache_dir.handle).open_at(&checkout_folder_name(resolved)) {
             Ok(dir) => {
                 if is_tagged_checkout(&dir) {
                     let json = read_package_json_in(&dir);
                     if !is_link(&json) {
-                        self.finish_on_pool(Finalize::CachedCheckout(json));
-                        return Ok(());
+                        return Ok(Next::FinishOnPool(Finalize::CachedCheckout(json)));
                     }
                 }
             }
@@ -1051,32 +1059,39 @@ impl GitSubprocess {
         }
 
         let git_dir = self.git_dir_arg(clone_id);
-        self.step.set(Step::ListTree(git_dir.clone()));
         // `is_safe_resolved_tag` rejects a leading `-`, so git cannot read `resolved` as an option.
-        self.spawn(&[&git_dir, b"ls-tree", b"-r", b"-z", &resolved])
+        let process = self.spawn(task, &[&git_dir, b"ls-tree", b"-r", b"-z", resolved])?;
+        Ok(Next::Watch(process, Step::ListTree(git_dir)))
     }
 
     /// `tree` is the output of `git ls-tree -r -z`.
-    fn spawn_checkout(self: &RefPtr<Self>, git_dir: &[u8], tree: Vec<u8>) -> Result<(), Error> {
-        let tmp_path = self.new_staging()?;
-        let staging = self.staging.get().as_ref();
-        staging.expect("`new_staging` has set it").create()?;
+    fn spawn_checkout(
+        &self,
+        task: &Task::Task,
+        git_dir: &[u8],
+        tree: Vec<u8>,
+    ) -> Result<Next, Error> {
+        let staging = self.new_staging()?;
+        if let Err(err) = staging.create() {
+            self.staging.set(Some(staging));
+            return Err(err.into());
+        }
         // `git restore` fails when no path matches, so an empty tree skips it.
         if tree.is_empty() {
-            let staging = self.staging.take().expect("`new_staging` has set it");
-            self.finish_on_pool(Finalize::PublishCheckout(staging, tree));
-            return Ok(());
+            return Ok(Next::FinishOnPool(Finalize::PublishCheckout(staging, tree)));
         }
 
         // This `git restore` never writes an index file, but it does lock one. Each checkout gets
         // its own index path, so parallel checkouts of one repository do not contend for the lock.
-        let index = [b"GIT_INDEX_FILE=".as_slice(), &tmp_path, b".index"].concat();
+        let index = [b"GIT_INDEX_FILE=".as_slice(), &staging.tmp_path, b".index"].concat();
+        let work_tree = [b"--work-tree=".as_slice(), &staging.tmp_path].concat();
+        self.staging.set(Some(staging));
         let index = CString::new(index).map_err(|_| Error::InvalidCharacter)?;
-        let work_tree = [b"--work-tree=".as_slice(), &tmp_path].concat();
-        let resolved = self.task().request_git_checkout().resolved.slice();
+        let resolved = task.request_git_checkout().resolved.slice();
         let source = [b"--source=".as_slice(), resolved].concat();
-        self.step.set(Step::Checkout(tree));
-        self.spawn_with(
+        let process = self.spawn_with(
+            task,
+            self.git_env(),
             &[
                 git_dir,
                 &work_tree,
@@ -1094,30 +1109,37 @@ impl GitSubprocess {
                 b".",
             ],
             Some(index.as_c_str()),
-        )
+        )?;
+        Ok(Next::Watch(process, Step::Checkout(tree)))
     }
 
     // ── the child ───────────────────────────────────────────────────────────
 
-    /// Spawns `git <args>` with stdout and stderr captured. On `Ok` the child
-    /// may already have exited.
-    fn spawn(self: &RefPtr<Self>, args: &[&[u8]]) -> Result<(), Error> {
-        self.spawn_with(args, None)
+    /// Spawns `git <args>` with stdout and stderr captured.
+    fn spawn(&self, task: &Task::Task, args: &[&[u8]]) -> Result<ProcessHandle, Error> {
+        self.spawn_with(task, self.git_env(), args, None)
+    }
+
+    fn git_env(&self) -> &GitEnv {
+        (self.manager().git_env.get()).expect("`Step::Config` precedes the other commands")
     }
 
     /// `variable` is an extra `KEY=VALUE` environment entry for this child only.
     fn spawn_with(
-        self: &RefPtr<Self>,
+        &self,
+        task: &Task::Task,
+        env: &GitEnv,
         args: &[&[u8]],
         variable: Option<&CStr>,
-    ) -> Result<(), Error> {
-        let env = self.manager().git_env.get().as_ref();
-        let env = env.expect("`start` sets the environment before any command");
+    ) -> Result<ProcessHandle, Error> {
         let Some(git) = &env.git else {
-            self.log_failure(format_args!(
-                "\"git\" is not installed (needed for \"{}\")",
-                for_terminal(BStr::new(&self.name))
-            ));
+            self.log_failure(
+                task,
+                format_args!(
+                    "\"git\" is not installed (needed for \"{}\")",
+                    for_terminal(BStr::new(Self::name(task)))
+                ),
+            );
             return Err(Error::Sys(bun_errno::SystemErrno::ENOENT));
         };
         let mut argv: Vec<CString> = Vec::with_capacity(args.len() + 5);
@@ -1156,9 +1178,6 @@ impl GitSubprocess {
 
         let (argv, env) = (CStrList::new(&argv), Some(CStrList::new(&envp)));
         let mut spawned = bun_spawn::spawn_process(&spawn_options, argv, env)??;
-        // `envp` borrows from `git_env`. The exit handler, which may run below, replaces `git_env`
-        // after `Step::Config`.
-        drop(envp);
 
         for (reader, pipe, _is_memfd) in [
             (&self.stdout, spawned.stdout.take(), spawned.memfds[1]),
@@ -1177,15 +1196,8 @@ impl GitSubprocess {
             self.note_read_result(result);
         }
 
-        debug_assert!(self.process.get().is_none());
-        let process = spawned.to_process_handle(self.event_loop);
-        process.set_exit_owner(self);
-        let mut rusage = bun_core::ffi::zeroed();
-        match process.watch_or_exit(&mut rusage) {
-            Some(exit) => exit.dispatch(&rusage),
-            None => self.process.set(Some(process)),
-        }
-        Ok(())
+        debug_assert!(self.process.is_none());
+        Ok(spawned.to_process_handle(self.event_loop))
     }
 
     /// The child has exited and both readers are done; ready for the next `spawn`.
@@ -1220,7 +1232,7 @@ impl GitSubprocess {
         match result {
             ReadResult::Pending => return false,
             ReadResult::Done => {}
-            ReadResult::Err(err) => self.read_error.with_mut(|e| _ = e.get_or_insert(err)),
+            ReadResult::Err(err) => self.read_error.with_taken(|e| _ = e.get_or_insert(err)),
         }
         debug_assert!(self.remaining_fds.get() > 0);
         self.remaining_fds.set(self.remaining_fds.get() - 1);
@@ -1238,14 +1250,22 @@ impl GitSubprocess {
         };
         let stdout = self.stdout.take_final_buffer();
         let stderr = self.stderr.take_final_buffer();
-        self.on_command_exit(&status, &stdout, &stderr);
+        let (task, step) = self.running.take().expect("`advance` has set it");
+        let next = self.on_command_exit(&task, step, &status, &stdout, &stderr);
+        self.advance(task, next);
     }
 
     /// The child has exited and its output is collected.
-    fn on_command_exit(self: &RefPtr<Self>, status: &Status, stdout: &[u8], stderr: &[u8]) {
-        let ok = matches!(status, Status::Exited(exit) if exit.code == 0)
-            && self.read_error.get().is_none();
-        let step = self.step.replace(Step::Config);
+    fn on_command_exit(
+        &self,
+        task: &Task::Task,
+        step: Step,
+        status: &Status,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> Result<Next, Error> {
+        let ok =
+            matches!(status, Status::Exited(exit) if exit.code == 0) && self.read_error.is_none();
         // "remote: Repository not found." / "fatal: repository '<url>' does not exist"
         let not_found = !ok
             && matches!(step, Step::Clone { .. })
@@ -1265,25 +1285,21 @@ impl GitSubprocess {
         // `Fetch` and `Clone` report later, because they hold on to git's output until the last URL
         // has failed.
         if !ok && matches!(step, Step::Log | Step::ListTree(_) | Step::Checkout(_)) {
-            self.report_failure(status, stderr);
+            self.report_failure(task, status, stderr);
         }
-        let name = for_terminal(BStr::new(&self.name));
+        let name = for_terminal(BStr::new(Self::name(task)));
         match step {
             Step::Config => {
                 // Exit code 1 means that neither setting is configured. Any other failure is
                 // treated the same way.
                 let configured: &[u8] = if ok { stdout } else { b"" };
-                let env = GitEnv::new(Some(configured));
-                self.manager().git_env.set(Some(env));
+                (self.manager().git_env).get_or_init(|| GitEnv::new(Some(configured)));
                 self.reset_polls();
-                if let Err(err) = self.begin() {
-                    self.fail(err);
-                }
+                self.begin(task)
             }
             Step::Fetch { repo, url, .. } => {
                 if ok {
-                    self.finish_on_pool(Finalize::Repo);
-                    return;
+                    return Ok(Next::FinishOnPool(Finalize::Repo));
                 }
                 self.reset_polls();
                 if !lost_a_ref {
@@ -1292,84 +1308,85 @@ impl GitSubprocess {
                 // git exits with 128 when it cannot reach the remote. Any other code, or an error
                 // message that names the clone's own folder, means the cached clone is damaged.
                 let is_damaged = matches!(status, Status::Exited(exit) if !matches!(exit.code, 0 | 128))
-                    || strings::contains(stderr, &bare_repo_folder_name(self.task().id));
-                let next = if lost_a_ref {
-                    self.spawn_fetch(repo, &url, true)
+                    || strings::contains(stderr, &bare_repo_folder_name(task.id));
+                if lost_a_ref {
+                    self.spawn_fetch(task, repo, url, true)
                 } else if is_damaged {
                     drop(repo);
-                    self.urls.with_mut(|urls| urls.push(url));
-                    self.spawn_clone(true)
-                } else if !self.urls.get().is_empty() {
-                    self.fetch_next(repo)
+                    self.urls.with_taken(|urls| urls.push(url));
+                    self.spawn_clone(task, true)
+                } else if self.urls.len() > 0 {
+                    self.fetch_next(task, repo)
                 } else {
-                    self.report_failure(status, &self.clone_output.take());
-                    self.log_failure(format_args!("\"git fetch\" for \"{}\" failed", name));
+                    self.report_failure(task, status, &self.clone_output.take());
+                    self.log_failure(task, format_args!("\"git fetch\" for \"{}\" failed", name));
                     Err(Error::InstallFailed)
-                };
-                if let Err(err) = next {
-                    self.fail(err);
                 }
             }
             Step::Clone { url, replaces } => {
                 if ok {
                     let staging = self.staging.take().expect("clone has a staging folder");
-                    self.finish_on_pool(Finalize::PublishRepo(staging, url, replaces));
-                    return;
+                    let finalize = Finalize::PublishRepo(staging, url, replaces);
+                    return Ok(Next::FinishOnPool(finalize));
                 }
                 self.hold_output(stderr);
-                if !self.urls.get().is_empty() {
+                if self.urls.len() > 0 {
                     // Try the next URL form (ssh after https), even after "not found": hosts also
                     // say that about a private repository that the login cannot access.
                     self.staging.set(None);
                     self.reset_polls();
-                    if let Err(err) = self.spawn_clone(replaces) {
-                        self.fail(err);
-                    }
+                    self.spawn_clone(task, replaces)
                 } else {
-                    self.report_failure(status, &self.clone_output.take());
-                    self.log_failure(format_args!("\"git clone\" for \"{}\" failed", name));
-                    self.fail(if not_found {
+                    self.report_failure(task, status, &self.clone_output.take());
+                    self.log_failure(task, format_args!("\"git clone\" for \"{}\" failed", name));
+                    Err(if not_found {
                         Error::RepositoryNotFound
                     } else {
                         Error::InstallFailed
-                    });
+                    })
                 }
             }
             Step::Log => {
                 let commit = strings::trim(stdout, b" \t\r\n");
                 // With `--ignore-missing`, git prints nothing and exits with 0 if no HEAD resolves.
-                self.finish_commit((ok && !commit.is_empty()).then(|| commit.to_vec()));
+                Ok(Next::FinishCommit(
+                    (ok && !commit.is_empty()).then(|| commit.to_vec()),
+                ))
             }
             Step::ListTree(git_dir) => {
                 if ok {
                     self.reset_polls();
-                    if let Err(err) = self.spawn_checkout(&git_dir, stdout.to_vec()) {
-                        self.fail(err);
-                    }
+                    self.spawn_checkout(task, &git_dir, stdout.to_vec())
                 } else {
-                    self.log_failure(format_args!("\"git ls-tree\" for \"{}\" failed", name));
-                    self.fail(Error::InstallFailed);
+                    self.log_failure(
+                        task,
+                        format_args!("\"git ls-tree\" for \"{}\" failed", name),
+                    );
+                    Err(Error::InstallFailed)
                 }
             }
             Step::Checkout(tree) => {
                 if ok {
                     let staging = self.staging.take().expect("checkout has a staging folder");
-                    self.finish_on_pool(Finalize::PublishCheckout(staging, tree));
+                    Ok(Next::FinishOnPool(Finalize::PublishCheckout(staging, tree)))
                 } else {
                     // An older git prints "git: 'restore' is not a git command."
                     if strings::contains(stderr, b"'restore'") {
                         bun_core::note!("git dependencies need git 2.24 or newer");
                     }
-                    self.log_failure(format_args!("\"git restore\" for \"{}\" failed", name));
-                    self.fail(Error::InstallFailed);
+                    self.log_failure(
+                        task,
+                        format_args!("\"git restore\" for \"{}\" failed", name),
+                    );
+                    Err(Error::InstallFailed)
                 }
             }
         }
     }
 
     /// Mirrors git's stderr and termination kind, which name the cause.
-    fn report_failure(&self, status: &Status, stderr: &[u8]) {
-        let is_required = self.is_required();
+    fn report_failure(&self, task: &Task::Task, status: &Status, stderr: &[u8]) {
+        let is_required = self.is_required(task);
         // `--silent` drops warnings.
         if !is_required && self.manager().options.log_level.is_silent() {
             return;
@@ -1401,37 +1418,24 @@ impl GitSubprocess {
         Output::flush();
     }
 
-    /// Fails the task with `err`.
-    fn fail(&self, err: Error) {
-        if matches!(self.task().job, Job::GitCommit { .. }) {
-            self.finish_commit(None);
-        } else {
-            let staging = self.staging.take();
-            self.finish_on_pool(Finalize::Failed { staging, err });
-        }
-    }
-
     /// Drops the owning ref: the process handle and readers are torn down on
     /// this (the event loop's) thread, and the git slot is free again.
-    fn release(&self) -> Unique<Task::Task> {
-        let task = self.task;
-        drop(self.owner.take().expect("git runner finished twice"));
-        // SAFETY: the one that `start` got, and this line is reached once.
-        unsafe { Unique::from_raw(task) }
+    fn release(&self) {
+        self.owner.set(None);
     }
 
     /// Hands a clone or checkout task to the thread pool for `finalize`.
     /// `Task::callback` pushes the task onto `resolve_tasks`.
-    fn finish_on_pool(&self, finalize: Finalize) {
-        let mut task = self.release();
+    fn finish_on_pool(&self, mut task: Unique<Task::Task>, finalize: Finalize) {
+        self.release();
         debug_assert!(!matches!(task.job, Job::GitCommit { .. }));
         task.git_finalize = Some(finalize);
         THREAD_POOL.schedule(task.into_batch());
     }
 
     /// Hands the finished commit lookup to `resolve_tasks`.
-    fn finish_commit(&self, found: Option<Vec<u8>>) {
-        let mut task = self.release();
+    fn finish_commit(&self, mut task: Unique<Task::Task>, found: Option<Vec<u8>>) {
+        self.release();
         let Job::GitCommit { sha, .. } = &mut task.job else {
             unreachable!("not a commit task");
         };

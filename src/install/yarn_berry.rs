@@ -22,11 +22,13 @@ use crate::migration::{
     string_bytes, string_hash, take_appended_dependencies,
 };
 use crate::npm;
+use crate::package_manager_real::Options;
 use crate::package_manager_real::add_remove_with_filter::{
     WorkspaceTarget, root_package_json_path, workspace_package_json_path,
 };
 use crate::package_manager_real::package_json_write_back;
 use crate::package_manager_real::update_package_json_and_install::save_entry;
+use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJSONCache;
 use crate::pnpm::e_object_mut;
 use crate::repository::Repository;
 use crate::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag, TaggedValue};
@@ -565,25 +567,23 @@ struct Workspace {
 }
 
 fn package_json<'a>(
-    manager: &'a mut PackageManager,
+    cache: &'a mut WorkspacePackageJSONCache,
     log: &bun_ast::Log,
     abs_path: &[u8],
     options: GetJsonOptions,
 ) -> Result<&'a mut WorkspacePackageJsonCacheEntry, Error> {
-    manager
-        .workspace_package_json_cache
+    cache
         .get_with_path(log, abs_path, options)
         .unwrap()
         .map_err(|_| Error::InvalidPackageJSON)
 }
 
 pub(crate) fn migrate_yarn_berry_lockfile(
-    this: &mut Lockfile,
     manager: &mut PackageManager,
     log: &bun_ast::Log,
     data: &[u8],
 ) -> Result<LoadResult, Error> {
-    this.init_empty();
+    manager.lockfile.init_empty();
     crate::initialize_store();
     bun_core::analytics::Features::yarn_migration_inc(1);
 
@@ -635,6 +635,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     }
 
     let yarnrc = read_yarnrc(log, manager)?;
+    let this = &mut *manager.lockfile;
+    let options = &manager.options;
+    let cache = &mut manager.workspace_package_json_cache;
 
     // `catalog:` ranges must resolve while this install parses package.json.
     for (group, names) in yarnrc.catalogs.iter() {
@@ -755,12 +758,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
     // -- 2. root + workspaces from disk ---------------------------------------
     let root_json_path = root_package_json_path();
-    let root_json = package_json(manager, log, &root_json_path, Default::default())?;
+    let root_json = package_json(cache, log, &root_json_path, Default::default())?;
     // `process_names_array` resolves globs relative to the source's directory.
     let (root_manifest, root_source) = (root_json.root, root_json.source.clone());
     let mut workspace_map = WorkspaceMap::init();
     workspace_map.process_manifest(
-        &mut manager.workspace_package_json_cache,
+        cache,
         log,
         &root_manifest,
         &root_source,
@@ -804,7 +807,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     let requested: Vec<(&[u8], Vec<u8>)> = manager
         .update_requests
         .iter()
-        .map(|r| (r.name, r.version.literal.slice(r.version_buf()).to_vec()))
+        .map(|r| (r.name, r.literal(this).to_vec()))
         .collect();
     let being_added = |name: &[u8], spec: &[u8]| -> bool {
         requested.iter().any(|(requested_name, literal)| {
@@ -857,7 +860,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
     for ws in workspaces.iter_mut() {
         let json_path = workspace_package_json_path(&ws.path);
-        let manifest = package_json(manager, log, &json_path, Default::default())?.root;
+        let manifest = package_json(cache, log, &json_path, Default::default())?.root;
         let name_hash = string_hash(&ws.name);
         let mut pkg = lockfile::Package {
             name: sbuf!(this).append_with_hash(&ws.name, name_hash)?,
@@ -909,16 +912,16 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             let url = match param(&params, b"__archiveUrl") {
                 Some(url) => {
                     let configured =
-                        registry_without_auth(manager.scope_for_package_name(name).url.href());
+                        registry_without_auth(options.scope_for_package_name(name).url.href());
                     // The integrity comes from the registry Bun is configured with. If Yarn uses a
                     // different one, report that.
                     if !lockfile::bun_lock::url_is_under_registry(url, &configured) {
-                        registry_for(manager, log, &yarnrc, name)?;
+                        registry_for(options, log, &yarnrc, name)?;
                     }
                     sbuf!(this).append(url)?
                 }
                 None => {
-                    let registry = registry_for(manager, log, &yarnrc, name)?;
+                    let registry = registry_for(options, log, &yarnrc, name)?;
                     let url = crate::extract_tarball::build_url(
                         &registry,
                         name,
@@ -1049,15 +1052,15 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 );
             }
             let mut paths = paths.unwrap_or_default();
-            if paths.is_empty() {
+            let Some(first) = paths.first() else {
                 continue;
-            }
+            };
             let Some(key) = patched_dependency_key(this, entries[inner_idx].name, pid) else {
                 bail!(
                     log,
                     "yarn.lock patches \"{}\" with \"{}\"; bun does not patch packages installed from a project folder",
                     shown(entries[inner_idx].name),
-                    shown(&paths[0]),
+                    shown(first),
                 );
             };
             if paths.len() > 1 {
@@ -1377,11 +1380,14 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     }
 
     // bins and os/cpu that older lockfiles did not record, and tarball integrity
-    this.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
-        manager, true, // update_os_cpu
+    manager.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
+        crate::migration::ManifestSource::Registry,
+        true, // update_os_cpu
         true, // fill_integrity
         None,
     )?;
+    let this = &mut *manager.lockfile;
+    let options = &manager.options;
     // Without an integrity, a tarball that an edge reaches would be installed unverified.
     let reached = reachable::packages(this, &this.buffers.resolutions, reachable::Options::all(0));
     for (pid, res) in this.packages.items_resolution().iter().enumerate() {
@@ -1391,7 +1397,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         {
             let name = this.packages.items_name()[pid].slice(string_bytes!(this));
             let url = npm.url.slice(string_bytes!(this));
-            let configured = registry_without_auth(manager.scope_for_package_name(name).url.href());
+            let configured = registry_without_auth(options.scope_for_package_name(name).url.href());
             if !url.is_empty() && !lockfile::bun_lock::url_is_under_registry(url, &configured) {
                 bail!(
                     log,
@@ -1448,9 +1454,10 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         init_reset_store: false,
         ..Default::default()
     };
-    if let Ok(root_json) = package_json(manager, log, &root_json_path, keep_store) {
+    let cache = &mut manager.workspace_package_json_cache;
+    if let Ok(root_json) = package_json(cache, log, &root_json_path, keep_store) {
         let (source, json) = (root_json.source.clone(), root_json.root);
-        crate::migration::parse_root_overrides(this, manager, log, &source, json, &workspace_map)?;
+        crate::migration::parse_root_overrides(manager, log, &source, json, &workspace_map)?;
     }
 
     for (target, changed) in edited {
@@ -1466,12 +1473,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
 /// A registry that yarn's configuration names for the package has to be the one bun uses.
 fn registry_for(
-    manager: &PackageManager,
+    options: &Options,
     log: &bun_ast::Log,
     yarnrc: &YarnRc,
     name: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let configured = registry_without_auth(manager.scope_for_package_name(name).url.href());
+    let configured = registry_without_auth(options.scope_for_package_name(name).url.href());
     let scope = (name.first() == Some(&b'@')).then(|| npm::registry::Scope::get_name(name));
     let from_yarn: Option<&[u8]> = match scope.and_then(|s| yarnrc.scope_registries.get(s)) {
         Some(url) => Some(&**url),
@@ -2124,7 +2131,8 @@ fn edit_package_json(
         guess_indentation: true,
         init_reset_store: false,
     };
-    let Ok(entry) = package_json(manager, log, abs_path, options) else {
+    let cache = &mut manager.workspace_package_json_cache;
+    let Ok(entry) = package_json(cache, log, abs_path, options) else {
         return Ok(None);
     };
     let mut json = entry.root;

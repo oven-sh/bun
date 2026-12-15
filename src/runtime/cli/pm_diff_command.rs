@@ -18,6 +18,7 @@ use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::tree;
+use bun_install::migration::ManifestSource;
 use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_install::package_manager::options::Do;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
@@ -424,25 +425,21 @@ fn root_package_name(pm: &PackageManager, original_cwd: &[u8]) -> Vec<u8> {
 /// Returns the npm package that `name` refers to in the folder the command was run in, and the
 /// version the lockfile resolved for it. `name` may be an alias of that package.
 fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Detach the lockfile while it loads so it and the manager are not borrowed through each other.
-    let mut lockfile = core::mem::take(&mut pm.lockfile);
     let log = bun_ast::Log::init();
     let log_level = pm.options.log_level;
-    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &log) {
-        LoadResult::Ok(_) => true,
-        LoadResult::NotFound => false,
+    let cwd = bun_core::top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    match pm.load_lockfile_from_dir(Fd::cwd(), cwd, &log, migrate) {
+        LoadResult::Ok(_) => {}
+        LoadResult::NotFound => return None,
         // A lockfile that exists but will not load is reported as that, not as "package not installed".
         broken @ LoadResult::Err(_) => {
             let _ = log.print(Output::error_writer());
             crate::cli::package_manager_command::PackageManagerCommand::handle_load_lockfile_errors_for(
                 &broken, log_level, "",
             );
-            false
+            return None;
         }
-    };
-    pm.lockfile = lockfile;
-    if !loaded {
-        return None;
     }
     let member = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
     let lockfile = &*pm.lockfile;
@@ -454,7 +451,7 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let own = lockfile.packages.items_dependencies().get(member as usize);
     let mut folders = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     let hoisted = folders
-        .next(None)
+        .next()
         .map(|root| root.dependencies)
         .unwrap_or_default();
     let by_installed_name = own

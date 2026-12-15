@@ -691,7 +691,7 @@ impl PackageManagerCommand {
             let mut installed_count: usize = 0;
 
             let mut directories: Vec<NodeModulesFolder> = Vec::new();
-            while let Some(node_modules) = iterator.next(None) {
+            while let Some(node_modules) = iterator.next() {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
@@ -802,19 +802,13 @@ impl PackageManagerCommand {
                 }
             }
             let log_level = pm.options.log_level;
-            let pm_raw: *mut PackageManager = pm;
-            // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
-            let load_lockfile = unsafe {
-                let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
-                let log = (*pm_raw).log;
-                migration::detect_and_load_other_lockfile(
-                    &mut *lockfile,
-                    Fd::cwd(),
-                    bun_core::top_level_dir(),
-                    &mut *pm_raw,
-                    log,
-                )
-            };
+            let load_lockfile = migration::detect_and_load_other_lockfile(
+                pm,
+                Fd::cwd(),
+                bun_core::top_level_dir(),
+                pm.log,
+                migration::ManifestSource::Registry,
+            );
             if matches!(load_lockfile, LoadResult::NotFound) {
                 bun_core::pretty_errorln!("<r><red>error<r>: could not find any other lockfile");
                 Global::exit(1);

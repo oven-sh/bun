@@ -249,19 +249,16 @@ pub(crate) fn run_tasks(
                             let mut installer = installer.leave_tree();
                             installer.node_modules.path = core::mem::take(&mut ctx.path);
                             installer.node_modules.tree_id = ctx.tree_id;
-                            let pkg_id = apply.pkg_id;
-                            let resolution =
-                                &manager.lockfile.packages.items_resolution()[pkg_id as usize];
 
                             // Downloaded, so already known to need an install.
                             let needs_verify = false;
                             let is_pending_package_install = false;
-                            installer.install_package_with_name_and_resolution(
+                            installer.install_package_with_name(
+                                manager,
                                 ctx.dependency_id,
-                                pkg_id,
+                                apply.pkg_id,
                                 log_level,
                                 apply.pkgname,
-                                resolution,
                                 needs_verify,
                                 is_pending_package_install,
                             );
@@ -900,9 +897,8 @@ pub(crate) fn run_tasks(
                 bun_core::analytics::Features::extracted_packages_inc();
 
                 if let Caller::HoistedLinker(installer) = &mut caller {
-                    installer.fix_cached_lockfile_package_slices();
                     installer.install_enqueued_packages_after_extraction(
-                        task.id, subject, data, log_level,
+                        manager, task.id, subject, data, log_level,
                     );
                 } else if let Caller::IsolatedLinker(installer) = &mut caller {
                     installer.on_package_extracted(task.id, data);
@@ -1141,10 +1137,8 @@ pub(crate) fn run_tasks(
 
                 // A linker has the package in memory already, so it enqueues no dependencies.
                 if let Caller::HoistedLinker(installer) = &mut caller {
-                    // TODO(dylan-conway) most likely not needed now that the package isn't appended
-                    installer.fix_cached_lockfile_package_slices();
-
                     installer.install_enqueued_packages_after_extraction(
+                        manager,
                         task.id,
                         git_checkout.subject,
                         data,
@@ -1267,7 +1261,7 @@ pub fn flush_dependency_queue(this: &mut PackageManager) {
 }
 
 pub fn schedule_tasks(manager: &mut PackageManager) -> usize {
-    let count = manager.task_batch.len
+    let count = manager.task_batch.len()
         + manager.network_resolve_batch.len()
         + manager.network_tarball_batch.len();
 

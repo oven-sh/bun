@@ -123,9 +123,12 @@ impl BuildCommand {
         // so use the shared CLI arena instead of allocating a fresh one.
         let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
         // In the arena: `exec` diverges, so it is never dropped.
-        let this_transpiler: &mut transpiler::Transpiler<'static> = arena.alloc(
-            transpiler::Transpiler::init(arena, log, ctx.args.clone(), None)?,
-        );
+        let this_transpiler = arena.alloc(transpiler::Transpiler::init(
+            arena,
+            log,
+            ctx.args.clone(),
+            None,
+        )?);
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -640,7 +643,7 @@ impl BuildCommand {
         let mut input_code_length: u64 = 0;
 
         // Note: `BundleV2::generate_from_cli` takes `&'a mut Transpiler<'a>`,
-        // which (with `'a = 'static` from the leaked arena) borrows
+        // which borrows
         // `this_transpiler` for the rest of its life. Snapshot every options
         // field read after that point so the borrow checker is satisfied.
         let opt_output_dir: Box<[u8]> = this_transpiler.options.output_dir.clone();
@@ -690,8 +693,7 @@ impl BuildCommand {
             }
 
             // Stack-owned Mini event loop so its tasks/concurrent_tasks queues
-            // drop at scope exit; the arena bulk-free skips Drop. Outlives the
-            // BACKREF passed to `generate_from_cli`.
+            // drop at scope exit; the arena bulk-free skips Drop.
             let event_loop = bun_event_loop::AnyEventLoop::init();
 
             if ctx.debug.hot_reload == HotReload::Watch {
@@ -708,7 +710,7 @@ impl BuildCommand {
             let build_result = match BundleV2::generate_from_cli(
                 this_transpiler,
                 arena,
-                Some(core::ptr::NonNull::from(&event_loop)),
+                &event_loop,
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
@@ -877,7 +879,10 @@ impl BuildCommand {
                 // https://github.com/oven-sh/bun/issues/8697
                 ctx.bundler_options.compile
                     || (output_files.len() == 1
-                        && matches!(output_files[0].value, options::OutputFileValue::Buffer { .. }));
+                        && matches!(
+                            output_files[0].value,
+                            options::OutputFileValue::Buffer { .. } | options::OutputFileValue::Copy
+                        ));
 
             if output_dir.is_empty() && !outfile.is_empty() && will_be_one_file {
                 output_dir = bun_paths::dirname(outfile).unwrap_or(b".");
@@ -893,8 +898,12 @@ impl BuildCommand {
                     && ctx.bundler_options.outdir.is_empty()
                 {
                     // if --no-bundle is passed, it won't have an output dir
-                    if let options::OutputFileValue::Buffer { bytes } = &output_files[0].value {
-                        writer.write_all(bytes)?;
+                    match &output_files[0].value {
+                        options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes)?,
+                        options::OutputFileValue::Copy => writer.write_all(
+                            &bun_sys::File::read_from(Fd::cwd(), &output_files[0].src_path)?,
+                        )?,
+                        options::OutputFileValue::Saved(_) | options::OutputFileValue::Noop => {}
                     }
                     Output::flush();
                     break 'dump;
@@ -1204,6 +1213,13 @@ impl BuildCommand {
                     "{}",
                     bun_fmt::size(f.size, Default::default())
                 )));
+            }
+
+            if let Err(err) =
+                bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
+            {
+                Output::err(err, "failed to read an entry point", ());
+                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
 
             for f in output_files.iter() {

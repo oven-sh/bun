@@ -473,8 +473,7 @@ impl Execution {
         // when using test.concurrent(), we can't do this because it could kill multiple tests at once.
         if let Some(current_group) = buntest.execution.active_group() {
             let sequences = current_group.sequences(&buntest.execution);
-            if sequences.len() == 1 {
-                let sequence = &sequences[0];
+            if let [sequence] = sequences {
                 if let Some(entry) = sequence.active_entry.get() {
                     let now = Timespec::now_force_real_time();
                     if buntest.sequence_entry(entry).timespec.get().order(&now) == core::cmp::Ordering::Less {
@@ -714,11 +713,9 @@ impl Execution {
 
             if entry.base.test_id_for_debugger.get() != 0 {
                 if let Some(debugger) = VirtualMachine::get().debugger.get() {
-                    if debugger.test_reporter_agent.is_enabled() {
-                        debugger
-                            .test_reporter_agent
-                            .report_test_start(entry.base.test_id_for_debugger.get());
-                    }
+                    debugger
+                        .test_reporter_agent
+                        .report_test_start(entry.base.test_id_for_debugger.get());
                 }
             }
         }
@@ -765,30 +762,28 @@ impl Execution {
         if let Some(entry) = sequence.test(buntest) {
             if entry.base.test_id_for_debugger.get() != 0 {
                 if let Some(debugger) = VirtualMachine::get().debugger.get() {
-                    if debugger.test_reporter_agent.is_enabled() {
-                        use bun_jsc::Debugger::TestStatus as S;
-                        debugger.test_reporter_agent.report_test_end(
-                            entry.base.test_id_for_debugger.get(),
-                            match sequence.result.get() {
-                                Result::Pass => S::Pass,
-                                Result::Fail => S::Fail,
-                                Result::Skip => S::Skip,
-                                Result::FailBecauseTimeout => S::Timeout,
-                                Result::FailBecauseTimeoutWithDoneCallback => S::Timeout,
-                                Result::FailBecauseHookTimeout => S::Timeout,
-                                Result::FailBecauseHookTimeoutWithDoneCallback => S::Timeout,
-                                Result::Todo => S::Todo,
-                                Result::SkippedBecauseLabel => S::SkippedBecauseLabel,
-                                Result::FailBecauseFailingTestPassed => S::Fail,
-                                Result::FailBecauseFailsTestPassed => S::Fail,
-                                Result::FailBecauseTodoPassed => S::Fail,
-                                Result::FailBecauseExpectedHasAssertions => S::Fail,
-                                Result::FailBecauseExpectedAssertionCount => S::Fail,
-                                Result::Pending => S::Timeout,
-                            },
-                            elapsed_ns as f64,
-                        );
-                    }
+                    use bun_jsc::Debugger::TestStatus as S;
+                    debugger.test_reporter_agent.report_test_end(
+                        entry.base.test_id_for_debugger.get(),
+                        match sequence.result.get() {
+                            Result::Pass => S::Pass,
+                            Result::Fail => S::Fail,
+                            Result::Skip => S::Skip,
+                            Result::FailBecauseTimeout => S::Timeout,
+                            Result::FailBecauseTimeoutWithDoneCallback => S::Timeout,
+                            Result::FailBecauseHookTimeout => S::Timeout,
+                            Result::FailBecauseHookTimeoutWithDoneCallback => S::Timeout,
+                            Result::Todo => S::Todo,
+                            Result::SkippedBecauseLabel => S::SkippedBecauseLabel,
+                            Result::FailBecauseFailingTestPassed => S::Fail,
+                            Result::FailBecauseFailsTestPassed => S::Fail,
+                            Result::FailBecauseTodoPassed => S::Fail,
+                            Result::FailBecauseExpectedHasAssertions => S::Fail,
+                            Result::FailBecauseExpectedAssertionCount => S::Fail,
+                            Result::Pending => S::Timeout,
+                        },
+                        elapsed_ns as f64,
+                    );
                 }
             }
         }

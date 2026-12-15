@@ -857,14 +857,6 @@ impl ConcurrentPoster {
         }
     }
 
-    /// Post a JS-loop `ConcurrentTask`. Panics (debug) if this poster is `Mini`.
-    pub fn post_js(&self, task: OwnedConcurrentTask) {
-        match self {
-            ConcurrentPoster::Js(t) => t.post(task),
-            ConcurrentPoster::Mini(_) => debug_assert!(false, "post_js on a Mini poster"),
-        }
-    }
-
     /// For a task that `node` returns a field of.
     pub fn post_intrusive<T: BoxedTask + MiniTask>(
         &self,

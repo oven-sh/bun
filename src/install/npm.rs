@@ -2251,9 +2251,9 @@ type ExternalStringMapDeduper = HashMap<u64, ExternalStringList, IdentityContext
 use bun_install_types::DependencyGroup;
 /// Abbreviated registry metadata never carries `devDependencies` — keep this 3-wide intentionally.
 const DEPENDENCY_GROUPS: [DependencyGroup; 3] = [
-    DependencyGroup::DEPENDENCIES,
-    DependencyGroup::OPTIONAL,
-    DependencyGroup::PEER,
+    DependencyGroup::Dependencies,
+    DependencyGroup::Optional,
+    DependencyGroup::Peer,
 ];
 
 /// npm accepts both spellings. `bundleDependencies` is the documented one.
@@ -2492,9 +2492,9 @@ impl PackageManifest {
                         .count();
                 }
 
-                for pair in &DEPENDENCY_GROUPS {
+                for group in DEPENDENCY_GROUPS {
                     if let Some(obj) = version_obj
-                        .and_then(|o| o.get(pair.prop))
+                        .and_then(|o| o.get(group.prop()))
                         .and_then(|deps| deps.as_object())
                     {
                         let properties = obj.properties();
@@ -2925,19 +2925,19 @@ impl PackageManifest {
 
                 let mut non_optional_peer_dependency_offset: usize = 0;
 
-                let groups: [_; DEPENDENCY_GROUPS.len()] = [
+                let maps: [_; DEPENDENCY_GROUPS.len()] = [
                     &mut package_version.dependencies,
                     &mut package_version.optional_dependencies,
                     &mut package_version.peer_dependencies,
                 ];
-                for (pair, group) in DEPENDENCY_GROUPS.iter().zip(groups) {
-                    let is_peer = pair.prop == b"peerDependencies";
+                for (group, map) in DEPENDENCY_GROUPS.into_iter().zip(maps) {
+                    let is_peer = group == DependencyGroup::Peer;
                     // For peer deps, fall through with an empty `items`
                     // slice when `peerDependencies` is absent so that
                     // `peerDependenciesMeta`-only entries (synthesised
                     // below) still get a build pass.
                     let items: &[JSON::E::PropertyJSON] = version_obj
-                        .and_then(|o| o.get(pair.prop))
+                        .and_then(|o| o.get(group.prop()))
                         .and_then(|deps| deps.as_object())
                         .map(JSON::E::ObjectJSON::properties)
                         .unwrap_or(&[]);
@@ -3134,7 +3134,7 @@ impl PackageManifest {
                             dependency_values_cursor += count;
                         }
 
-                        *group = ExternalStringMap {
+                        *map = ExternalStringMap {
                             name: name_list,
                             value: version_list,
                         };

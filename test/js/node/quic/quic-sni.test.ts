@@ -112,6 +112,8 @@ test("an identity with several cert/key pairs installs a matching pair", async (
 // The client destroys itself as soon as it has 1-RTT keys. The listener reads its Finished and
 // CONNECTION_CLOSE together, so lsquic frees the connection before the session reports the handshake.
 test("session.certificate returns the servername's identity after lsquic frees the connection", async () => {
+  // The answer fits one datagram. A client that reads it in two closes in a Handshake packet, which ends the handshake.
+  const small = { keys: [createPrivateKey(readKey("ec-key.pem"))], certs: [readKey("ec-cert.pem")] };
   const reported = Promise.withResolvers<unknown>();
   await using server = await listen(
     session => {
@@ -127,7 +129,7 @@ test("session.certificate returns the servername's identity after lsquic frees t
           peerMaxIdleTimeout: (session as any).remoteTransportParams?.maxIdleTimeout,
         });
     },
-    { sni: { "*": identity1, "agent2.example": identity2 }, alpn: ["quic-test"] },
+    { sni: { "*": identity1, "agent2.example": small }, alpn: ["quic-test"] },
   );
 
   const client = await connect(server.address!, {

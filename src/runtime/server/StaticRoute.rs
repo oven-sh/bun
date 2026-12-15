@@ -17,7 +17,7 @@ use crate::server::file_route::{status_for_preconditions, write_route_headers};
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult};
 use crate::server::{AnyServer, HTTPStatusText, RangeRequest, write_status};
 use crate::webcore::blob::BodyFacts;
-use crate::webcore::body::{BodyMixin as _, Value as BodyValue};
+use crate::webcore::body::Value as BodyValue;
 use crate::webcore::headers_ref::any_blob_content_type;
 use crate::webcore::{AnyBlob, Blob, FetchHeaders, InternalBlob, Response};
 
@@ -130,8 +130,8 @@ impl StaticRoute {
         temp_route.on(resp);
     }
 
-    pub(crate) fn clone(&mut self, global_this: &JSGlobalObject) -> RefPtr<StaticRoute> {
-        let blob = self.blob.to_blob(global_this);
+    pub(crate) fn dupe(&mut self) -> RefPtr<StaticRoute> {
+        let blob = self.blob.to_blob();
         let duped = blob.dupe();
         self.blob = AnyBlob::Blob(blob);
 
@@ -191,7 +191,6 @@ impl StaticRoute {
                             }
                         }
                         let blob = body_value.use_();
-                        blob.set_global_this(global_this);
                         *body_value = BodyValue::Blob(blob.dupe());
 
                         break 'brk AnyBlob::Blob(blob);
@@ -210,15 +209,11 @@ impl StaticRoute {
             // headers so re-registering the same `Response` serves the same type.
             if was_string {
                 let text_mime = bun_http_types::MimeType::TEXT;
-                response.ensure_headers(global_this)?;
-                let headers = response.swap_init_headers().unwrap();
-                let result = headers.put_default(
+                response.get_or_create_headers(global_this)?.put_default(
                     HTTPHeaderName::ContentType,
                     &bun_core::StringView::ascii(text_mime.value.as_ref()),
                     global_this,
-                );
-                response.set_init_headers(Some(headers));
-                result?;
+                )?;
             }
 
             return Ok(Some(Self::init_from_any_blob_with_headers(
@@ -234,11 +229,9 @@ impl StaticRoute {
             && !blob.needs_to_read_file()
             && !blob.is_s3()
         {
-            let blob = blob.dupe();
-            blob.set_global_this(global_this);
             return Ok(Some(Self::init_from_any_blob_with_headers(
                 global_this,
-                AnyBlob::Blob(blob),
+                AnyBlob::Blob(blob.dupe()),
                 None,
                 200,
             )?));

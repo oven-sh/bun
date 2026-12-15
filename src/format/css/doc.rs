@@ -1159,9 +1159,9 @@ pub(crate) struct Printer<'o> {
     pub(crate) width: usize,
     indent_style: IndentStyle,
     tab_width: usize,
-    new_line: &'static [u8],
+    new_line: LineEnding,
     /// Printed for a line break inside a text and for a literal line. See `FormatOptions::is_in_markdown`.
-    literal_new_line: &'static [u8],
+    literal_new_line: LineEnding,
     pub(crate) out: &'o mut Vec<u8>,
     /// Trailing whitespace isn't trimmed past this offset. Starts as `out`'s initial length.
     start: usize,
@@ -1194,20 +1194,15 @@ impl<'o> Printer<'o> {
     /// `text` is the source being formatted, for `endOfLine: "auto"`.
     pub(crate) fn new(options: &FormatOptions, text: &[u8], out: &'o mut Vec<u8>) -> Self {
         let start = out.len();
+        let new_line = options.line_ending.resolve(text);
         Printer {
             width: options.line_width.value() as usize,
             indent_style: options.indent_style,
             tab_width: options.indent_width.value() as usize,
-            new_line: match options.line_ending.resolve(text) {
-                LineEnding::Crlf => b"\r\n",
-                LineEnding::Cr => b"\r",
-                _ => b"\n",
-            },
-            literal_new_line: match options.line_ending.resolve(text) {
-                _ if options.is_in_markdown => b"\r\n",
-                LineEnding::Crlf => b"\r\n",
-                LineEnding::Cr => b"\r",
-                _ => b"\n",
+            new_line,
+            literal_new_line: match options.is_in_markdown {
+                true => LineEnding::Crlf,
+                false => new_line,
             },
             out,
             start,
@@ -1256,7 +1251,7 @@ impl<'o> Printer<'o> {
     /// Prints a `hardline`. Returns the column after the indentation.
     pub(crate) fn write_hard_line(&mut self, indent: u32) -> usize {
         self.trim();
-        self.out.extend_from_slice(self.new_line);
+        self.out.extend_from_slice(self.new_line.as_bytes());
         self.write_indent(indent)
     }
 
@@ -1376,14 +1371,13 @@ impl<'o> Printer<'o> {
 
     #[inline]
     pub(crate) fn write_text(&mut self, text: &[u8]) {
-        if matches!(self.literal_new_line, [b'\n'])
-            || !bun_core::strings::contains_char(text, b'\n')
+        if self.literal_new_line == LineEnding::Lf || !bun_core::strings::contains_char(text, b'\n')
         {
             return self.out.extend_from_slice(text);
         }
         for (index, line) in bun_core::strings::split(text, b"\n").enumerate() {
             if index > 0 {
-                self.out.extend_from_slice(self.literal_new_line);
+                self.out.extend_from_slice(self.literal_new_line.as_bytes());
             }
             self.out.extend_from_slice(line);
         }
@@ -1706,11 +1700,11 @@ impl<'o> Printer<'o> {
                         self.tasks.extend(self.line_suffixes.drain(..).rev());
                         at = end;
                     } else if line == Line::Literal {
-                        self.out.extend_from_slice(self.literal_new_line);
+                        self.out.extend_from_slice(self.literal_new_line.as_bytes());
                         position = self.write_indent(self.indents[indent as usize].root);
                     } else {
                         self.trim();
-                        self.out.extend_from_slice(self.new_line);
+                        self.out.extend_from_slice(self.new_line.as_bytes());
                         position = self.write_indent(indent);
                     }
                 }

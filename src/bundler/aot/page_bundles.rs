@@ -1,4 +1,3 @@
-use core::ptr::NonNull;
 use std::borrow::Cow;
 
 use bun_alloc::Arena;
@@ -64,8 +63,8 @@ fn create_page_outputs(
             &mut transpiler,
             None,
             heap,
-            Some(NonNull::from(&any_loop)),
-            Some(NonNull::from(carrier.graph.pool().worker_pool())),
+            &any_loop,
+            Some(carrier.graph.pool().worker_pool()),
             heap,
         );
         bundle.plugins = carrier.plugins;
@@ -183,7 +182,7 @@ fn run<'h>(
         return Err(crate::Error::BuildFailed);
     }
 
-    let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
+    let output_files = crate::linker_context_mod::generate_chunks_in_parallel(
         &mut linker,
         bundle.transpiler.log(),
         &mut chunks,

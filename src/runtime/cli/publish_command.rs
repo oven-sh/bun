@@ -52,7 +52,7 @@ impl PackageFiles<'_> {
                 let subpath = path::without_trailing_sep(subpath.as_bytes());
                 let is_at_or_below = |path: &Vec<u8>| {
                     (path.strip_prefix(subpath))
-                        .is_some_and(|below| below.is_empty() || below[0] == b'/')
+                        .is_some_and(|below| matches!(below.first(), None | Some(b'/')))
                 };
                 paths.iter().any(is_at_or_below)
             }
@@ -1298,7 +1298,7 @@ impl PublishCommand {
             PackageFiles::Tarball(paths) => {
                 for path in paths.iter() {
                     if (path.strip_prefix(normalized_bin_dir.as_bytes()))
-                        .is_some_and(|below| below.len() > 1 && below[0] == b'/')
+                        .is_some_and(|below| matches!(below, [b'/', _, ..]))
                     {
                         bin_props.push(string_property(
                             cli_dupe(bun_paths::basename(path)),

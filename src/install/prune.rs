@@ -24,7 +24,7 @@ use crate::lockfile::reachable::Skip;
 use crate::lockfile::tree::is_filtered_dependency_or_workspace;
 use crate::lockfile::{LoadResult, Lockfile, print_log_errors, reachable, tree};
 use crate::lockfile_real::LinkedMembers;
-use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package};
+use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package, PackageKind};
 use crate::package_install::{StagingLock, StagingPath};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::package_manager::WorkspaceFilter;
@@ -604,37 +604,29 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
     let mut to_lockfile = Lockfile::default();
     let mut to_root = Package::default();
     let mut resolver: () = ();
-    let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `hoist_tree`. `from_lockfile` is only live for `Diff::generate`, which
-    // does not reach `lockfile` through `pm`.
-    let summary = unsafe {
-        let parsed = to_root.parse_with_json(
-            &mut to_lockfile,
-            &mut *pm,
+    let (root_ctx, ctx) = manager.root_parse_context();
+    let parsed = to_root.parse_with_json(
+        &mut to_lockfile,
+        ctx,
+        log,
+        &source,
+        json,
+        &mut resolver,
+        PackageKind::Main(root_ctx),
+        Features::main(),
+    );
+    let summary = parsed.and_then(|()| {
+        let mut mapping = vec![invalid_package_id; to_root.dependencies.len as usize];
+        Diff::generate(
+            manager,
             log,
-            &source,
-            json,
-            &mut resolver,
-            Features::main(),
-        );
-        match parsed {
-            Ok(()) => {
-                let mut mapping = vec![invalid_package_id; to_root.dependencies.len as usize];
-                let from_lockfile: *mut Lockfile = &raw mut *(*pm).lockfile;
-                Diff::generate(
-                    &mut *pm,
-                    log,
-                    &mut *from_lockfile,
-                    &mut to_lockfile,
-                    &root,
-                    &to_root,
-                    false,
-                    Some(&mut mapping[..]),
-                )
-            }
-            Err(err) => Err(err),
-        }
-    };
+            &mut to_lockfile,
+            &root,
+            &to_root,
+            false,
+            Some(&mut mapping[..]),
+        )
+    });
     let summary = match summary {
         Ok(summary) => summary,
         Err(err) => {
@@ -810,7 +802,7 @@ struct SavedTree {
 }
 
 /// Replaces the tree in `manager.lockfile` with the one that an install of every workspace uses
-/// (see `Lockfile::filter`), and returns the old tree. `all_rows` also keeps what this run skips.
+/// (see `filter_lockfile`), and returns the old tree. `all_rows` also keeps what this run skips.
 fn hoist_install_tree(
     manager: &mut PackageManager,
     all_rows: bool,
@@ -825,32 +817,28 @@ fn hoist_tree(
     workspace_filters: &[WorkspaceFilter],
     layout: tree::Layout,
 ) -> Result<SavedTree, tree::SubtreeError> {
-    let saved = SavedTree {
-        trees: core::mem::take(&mut manager.lockfile.buffers.trees),
-        hoisted_dependencies: core::mem::take(&mut manager.lockfile.buffers.hoisted_dependencies),
-        resolutions: manager.lockfile.buffers.resolutions.clone(),
-    };
-    let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `PackageManager::load_lockfile_from_cwd` — `lockfile` is its own `Box`
-    // allocation and the Filter builder only reads `manager.options`/`subcommand`/`summary`.
-    let result = unsafe {
-        let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
-        let log = (*pm).log;
-        let filter = (!all_rows).then_some(tree::InstallFilter {
-            manager: &*pm,
-            workspace_filters,
-            install_root_dependencies,
-            packages_to_install: None,
-        });
-        (*lf).hoist::<{ tree::BuilderMethod::Filter }>(log, filter, layout)
-    };
-    match result {
-        Ok(_) => Ok(saved),
-        Err(err) => {
-            restore_tree(&mut manager.lockfile, saved);
-            Err(err)
-        }
-    }
+    let mut resolutions = manager.lockfile.buffers.resolutions.clone();
+    let filter = (!all_rows).then_some(tree::InstallFilter {
+        manager,
+        workspace_filters,
+        install_root_dependencies,
+        packages_to_install: None,
+    });
+    let (cleaned, _) = manager.lockfile.hoist::<{ tree::BuilderMethod::Filter }>(
+        &mut resolutions,
+        manager.log,
+        filter,
+        layout,
+    )?;
+    let buffers = &mut manager.lockfile.buffers;
+    Ok(SavedTree {
+        trees: core::mem::replace(&mut buffers.trees, cleaned.trees),
+        hoisted_dependencies: core::mem::replace(
+            &mut buffers.hoisted_dependencies,
+            cleaned.dep_ids,
+        ),
+        resolutions: core::mem::replace(&mut buffers.resolutions, resolutions),
+    })
 }
 
 fn restore_tree(lockfile: &mut Lockfile, saved: SavedTree) {
@@ -933,7 +921,7 @@ impl<'a> HoistedTree<'a> {
 
         let mut scratch: Vec<(&'a [u8], PackageID)> = Vec::new();
         let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(folder) = it.next(None) {
+        while let Some(folder) = it.next() {
             let path_start = paths.len();
             paths.extend_from_slice(folder.relative_path.as_bytes());
 

@@ -16,10 +16,10 @@ use crate::config_version::ConfigVersion;
 use crate::extract_tarball as ExtractTarball;
 use crate::integrity::Integrity;
 use crate::npm::Negatable;
+use crate::package_manager_real::Options as PackageManagerOptions;
 use crate::repository::RepositoryExt as _;
 use crate::{
-    DependencyID, Npm, Origin, PackageID, PackageManager, PackageNameHash, Resolution,
-    TruncatedPackageNameHash,
+    DependencyID, Npm, Origin, PackageID, PackageNameHash, Resolution, TruncatedPackageNameHash,
     bin::{Bin, Tag as BinTag},
     dependency,
     dependency::{
@@ -216,7 +216,7 @@ impl Stringifier {
             buf,
         );
 
-        while let Some(node) = iter.next(None) {
+        while let Some(node) = iter.next() {
             for &dep_id in node.dependencies {
                 let pkg_id = resolution_buf[dep_id as usize];
                 if pkg_id == invalid_package_id {
@@ -335,7 +335,7 @@ impl Stringifier {
         // peer dependencies have resolutions, and mark them optional if they don't. This leaves the
         // "workspaces" section alone, because the next install compares it with package.json.
         if load_result.loaded_from_binary_lockfile() || load_result.migrated_from_pnpm() {
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 for &dep_id in node.dependencies {
                     let dep = &deps_buf[dep_id as usize];
 
@@ -430,7 +430,7 @@ impl Stringifier {
             let mut tree_sort_buf: Vec<(Box<[DependencyID]>, Box<[u8]>, usize)> = Vec::new();
 
             // find trusted and patched dependencies. also overrides
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 tree_sort_buf.push((
                     Box::<[DependencyID]>::from(node.dependencies),
                     Box::<[u8]>::from(node.relative_path.as_bytes()),
@@ -1790,7 +1790,7 @@ pub(crate) fn parse_into_binary_lockfile(
     root: JSON::Expr,
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    manager: Option<&PackageManager>,
+    options: Option<&PackageManagerOptions>,
 ) -> Result<(), ParseError> {
     let at_value = |key_loc| value_loc_of(source, key_loc);
     let at_item = |key_loc, index| item_loc(source, key_loc, index);
@@ -2437,9 +2437,9 @@ pub(crate) fn parse_into_binary_lockfile(
                 };
 
                 // Use scope-specific registry if available, otherwise fall back to default
-                let configured_registry = manager
-                    .map_or(Npm::Registry::DEFAULT_URL.as_bytes(), |mgr| {
-                        mgr.scope_for_package_name(name_str).url.href()
+                let configured_registry = options
+                    .map_or(Npm::Registry::DEFAULT_URL.as_bytes(), |options| {
+                        options.scope_for_package_name(name_str).url.href()
                     });
                 if registry_str.is_empty() {
                     let url = ExtractTarball::build_url(
@@ -2771,8 +2771,7 @@ pub(crate) fn parse_into_binary_lockfile(
         let string_buf: &[u8] = buffers.string_bytes.as_slice();
         let dependencies: &[Dependency] = buffers.dependencies.as_slice();
         let resolutions: &mut [PackageID] = buffers.resolutions.as_mut_slice();
-        let link_workspace_packages =
-            manager.is_none_or(|manager| manager.options.link_workspace_packages);
+        let link_workspace_packages = options.is_none_or(|options| options.link_workspace_packages);
         let workspace_paths = &lockfile.workspace_paths;
         let workspace_versions = &lockfile.workspace_versions;
         // Returns the workspace that a peer's range matches. `Package::parse` turns such a peer of

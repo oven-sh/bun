@@ -1776,7 +1776,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // substituted the expression into a later use): the import record and
         // its namespace tracking stand; transposing again would mint a second
         // record for the same call.
-        if e_.import_record_index != u32::MAX {
+        if !e_.is_import_record_null() {
             p.should_fold_typescript_constant_expressions =
                 prev_should_fold_typescript_constant_expressions;
             return;
@@ -1803,6 +1803,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let state = TransposeState {
                 consumer,
                 import_options: e_.options,
+                import_phase: e_.phase_without_record().unwrap_or_default(),
                 loc: e.loc,
                 import_loader: e_.import_record_loader(),
             };
@@ -1814,6 +1815,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             return;
         }
+        // The call is not transposed, so it stays without an import record.
+        p.reject_phase_import_without_record_in_dev_server(
+            e_.phase_without_record().unwrap_or_default(),
+            e.loc,
+        );
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
     }

@@ -29,7 +29,7 @@ export const tinycc: Dependency = {
     sha256: TINYCC_SHA256,
   }),
 
-  patches: ["patches/tinycc/tcc.h.patch", "patches/tinycc/check-getcwd.patch"],
+  patches: ["patches/tinycc/tcc.h.patch", "patches/tinycc/check-getcwd.patch", "patches/tinycc/xcselect-path.patch"],
 
   build: cfg => {
     const sources = ["libtcc.c", "tccpp.c", "tccgen.c", "tccdbg.c", "tccelf.c", "tccasm.c", "tccrun.c"];

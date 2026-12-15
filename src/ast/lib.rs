@@ -2656,7 +2656,9 @@ pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
-pub use import_record::{Flags as ImportRecordFlags, ImportRecord, Tag as ImportRecordTag};
+pub use import_record::{
+    Flags as ImportRecordFlags, ImportPhase, ImportRecord, Tag as ImportRecordTag,
+};
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
 

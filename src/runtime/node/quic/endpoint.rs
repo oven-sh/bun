@@ -8,8 +8,11 @@ use std::rc::Rc;
 
 use bun_collections::smallvec::SmallVec;
 use bun_io::KeepAlive;
-use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, StringJsc};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsStructure, JsWrapper, StrongWrapper};
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::{
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, StringJsc, WrapperGuard,
+};
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
 use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
 use bun_uws as uws;
@@ -201,9 +204,10 @@ pub(crate) struct QuicEndpoint {
     /// When `process` has to run again whatever lsquic wants, on the `now_ns` clock. `u64::MAX` is never.
     next_pass_at_ns: Cell<u64>,
     follow_up: Cell<FollowUp>,
-    sessions: JsCell<Vec<*mut QuicSession>>,
-    pending_new_sessions: JsCell<Vec<*mut QuicSession>>,
-    pending_verneg: JsCell<Vec<(*mut QuicSession, [u8; VERNEG_PROBE_CID_LEN], u64)>>,
+    /// The address of a session is its key, here and in the two lists below.
+    sessions: JsCell<Vec<(*const QuicSession, StrongWrapper<QuicSession>)>>,
+    pending_new_sessions: JsCell<Vec<*const QuicSession>>,
+    pending_verneg: JsCell<Vec<(*const QuicSession, [u8; VERNEG_PROBE_CID_LEN], u64)>>,
     block_list: Option<RefPtr<crate::node::net::block_list::BlockList>>,
     block_list_allow: Cell<bool>,
     pending_endpoint_close: Cell<bool>,
@@ -215,8 +219,6 @@ pub(crate) struct QuicEndpoint {
     /// flush when it unwinds -- JS it dispatches (onSessionNew and friends) must
     /// not re-enter lsquic mid-callback.
     send_scope_depth: Cell<u32>,
-
-    global: Cell<*const JSGlobalObject>,
 }
 
 /// A handler's `schedule_process` asks for a pass after the loop's next poll. It applies a close the handler asked for, once a peer on this loop has read the handler's own flight.
@@ -277,14 +279,13 @@ impl QuicEndpoint {
     fn run_driver_pass(&self, point: PassPoint) -> c_int {
         // A session must not end in the middle of a microtask chain.
         let draining = point == PassPoint::AfterMicrotasks;
-        let global_ptr = self.global.get();
         // A pass that's already on the stack flushes at its end.
-        if self.scope_held() || global_ptr.is_null() {
+        if self.scope_held() {
             return 0;
         }
-        // SAFETY: `global_ptr` is the realm that created this endpoint and outlives it.
-        let global = unsafe { &*global_ptr };
-        debug_assert!(!global.vm().is_entered() || !global.bun_vm().script_allowed());
+        debug_assert!(
+            !VirtualMachine::get().jsc_vm().is_entered() || !VirtualMachine::get().script_allowed()
+        );
         let follow_up_is_due = match (point, self.follow_up.get()) {
             (PassPoint::BeforePoll, FollowUp::Requested) => {
                 self.follow_up.set(FollowUp::AfterNextPoll);
@@ -298,13 +299,16 @@ impl QuicEndpoint {
         };
         let mut ran = false;
         if self.closed.get() {
-            if !draining && self.pending_endpoint_close.replace(false) {
-                self.deliver_endpoint_close(global, CLOSECONTEXT_CLOSE, 0);
+            if !draining
+                && self.pending_endpoint_close.replace(false)
+                && let Some(global) = self.this_value.global_if_strong()
+            {
+                self.deliver_endpoint_close(&global, CLOSECONTEXT_CLOSE, 0);
                 ran = true;
             }
         } else if follow_up_is_due || self.driver().is_pending() || self.next_pass_us() == 0 {
             self.defer_closes.set(draining);
-            self.process(global);
+            self.process();
             self.defer_closes.set(false);
             ran = true;
         }
@@ -381,19 +385,12 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
     let udp = socket.user();
     // SAFETY: the owner of the socket's `Udp` is the endpoint, which closes the socket before it's freed.
     let this = unsafe { &*udp.owner().cast::<QuicEndpoint>() };
-    let global_ptr = this.global.get();
-    if global_ptr.is_null() {
-        return;
-    }
-    // SAFETY: endpoints only exist on the JS thread of this realm and the
-    // global outlives every live endpoint.
-    let global = unsafe { &*global_ptr };
     let local = this.local_addr.get();
     // Apply a stashed close before feeding: a closing peer discards new
     // streams rather than announcing them (RFC 9000 s10.2.1), and ci_close
     // only schedules, so the engines have to run for it to take effect.
     let mut closed_any = false;
-    for session in this.sessions.get().clone() {
+    for session in this.session_keys() {
         if let Some(session) = this.live_session(session) {
             closed_any |= session.flush_pending_graceful();
         }
@@ -434,7 +431,7 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
                 if !other.peer_blocked(peer_sa) {
                     // `local` is this endpoint's address, the one the connection migrates to.
                     other.feed(Some(engine), payload, &local, peer);
-                    other.process(global);
+                    other.process();
                 }
                 continue;
             }
@@ -459,7 +456,7 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
                         continue;
                     }
                     other.feed(None, payload, &local, peer);
-                    other.process(global);
+                    other.process();
                 }
             }
         }
@@ -476,7 +473,7 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
     // Keep the scope through the tail pass: a graceful close a handler queued
     // during this dispatch must not join the same flight as the data the
     // handlers wrote (sessions stash it; the next depth-0 pass applies it).
-    this.process(global);
+    this.process();
 }
 
 /// Node's SNI resolution order: exact hostname, then a `*.suffix` wildcard,
@@ -813,7 +810,6 @@ impl QuicEndpoint {
             pending_endpoint_close: Cell::new(false),
             defer_closes: Cell::new(false),
             send_scope_depth: Cell::new(0),
-            global: Cell::new(core::ptr::from_ref(cx.global())),
         };
         let this_value = structure.create(&cx.heap, this);
         let this = this_value.payload_guard();
@@ -851,13 +847,19 @@ impl QuicEndpoint {
         Ok(this_value)
     }
 
-    /// Upgrade a session pointer to a reference, verifying it is still in
-    /// the `sessions` registry — `unregister_session` always precedes the
-    /// session's teardown and `Drop`, so a registered pointer is live on the
-    /// JS thread.
-    fn live_session(&self, p: *mut QuicSession) -> Option<&QuicSession> {
-        // SAFETY: see doc comment.
-        self.sessions.get().contains(&p).then(|| unsafe { &*p })
+    fn register_session(&self, global: &JSGlobalObject, session: JsWrapper<'_, QuicSession>) {
+        let key = session.payload_ptr().as_ptr().cast_const();
+        let root = StrongWrapper::new(session, global);
+        self.sessions.with_mut(|v| v.push((key, root)));
+    }
+    fn session_keys(&self) -> Vec<*const QuicSession> {
+        self.sessions.get().iter().map(|&(key, _)| key).collect()
+    }
+    fn live_session(&self, key: *const QuicSession) -> Option<WrapperGuard<'_, QuicSession>> {
+        let mut sessions = self.sessions.get().iter();
+        sessions.find_map(|(session_key, session)| {
+            (*session_key == key).then(|| session.payload_guard())
+        })
     }
     /// Returns true if `peer`'s IP address has `maxConnectionsPerHost` server sessions. Like Node, it ignores the port.
     /// Anyone can forge the address of a handshake's first packet, so only a finished handshake counts.
@@ -868,8 +870,7 @@ impl QuicEndpoint {
                 self.sessions
                     .get()
                     .iter()
-                    // SAFETY: a registered session is live on the JS thread, see `live_session`.
-                    .map(|&session| unsafe { &*session })
+                    .map(|(_, session)| session.payload())
                     .filter(|session| {
                         session.is_server()
                             && session.conn.get().is_some()
@@ -975,12 +976,12 @@ impl QuicEndpoint {
         }
     }
 
-    fn process(&self, global: &JSGlobalObject) {
+    fn process(&self) {
         if self.closed.get() {
             return;
         }
         if self.send_scope_depth.get() == 0 && self.follow_up.get() == FollowUp::None {
-            for session in self.sessions.get().clone() {
+            for session in self.session_keys() {
                 if let Some(session) = self.live_session(session) {
                     session.flush_pending_graceful();
                 }
@@ -992,7 +993,7 @@ impl QuicEndpoint {
         // a later stream writes first, and node decides that over the whole
         // turn -- flushing mid-chain puts a RESET on the wire node never sends.
         if !self.defer_closes.get() {
-            for session in self.sessions.get().clone() {
+            for session in self.session_keys() {
                 if let Some(session) = self.live_session(session) {
                     session.flush_deferred_aborts();
                 }
@@ -1007,8 +1008,10 @@ impl QuicEndpoint {
 
         // Every callback below runs user JS that can synchronously destroy
         // sessions and (via close()) drop the endpoint's wrapper Strong;
-        // hold one for the duration so `self` survives GC.
-        let _keep_alive = bun_jsc::Strong::create(self.this_value.get_or_undefined(), global);
+        // the guard in `global` keeps `self` alive for the duration.
+        let Some(global) = &self.this_value.global_if_strong() else {
+            return;
+        };
 
         loop {
             // In the order the ClientHellos were parsed.
@@ -1024,7 +1027,7 @@ impl QuicEndpoint {
             let Some(session) = self.live_session(session) else {
                 continue;
             };
-            let handle = session.handle();
+            let handle = session.to_js();
             callbacks::call(
                 global,
                 "onSessionNew",
@@ -1032,8 +1035,7 @@ impl QuicEndpoint {
                 &[handle],
             );
         }
-        let sessions: Vec<*mut QuicSession> = self.sessions.get().clone();
-        for session in sessions {
+        for session in self.session_keys() {
             let Some(session) = self.live_session(session) else {
                 continue;
             };
@@ -1161,7 +1163,7 @@ impl QuicEndpoint {
     }
 
     /// Queues the handshake-failure close of a probe that got no reply.
-    fn expire_session(&self, session: *mut QuicSession) -> bool {
+    fn expire_session(&self, session: *const QuicSession) -> bool {
         let Some(session) = self.live_session(session) else {
             return false;
         };
@@ -1177,7 +1179,7 @@ impl QuicEndpoint {
     fn sweep_verneg_probes(&self) {
         let now = now_ns();
         let mut next_pass_at = u64::MAX;
-        let mut expired: Vec<*mut QuicSession> = Vec::new();
+        let mut expired: Vec<*const QuicSession> = Vec::new();
         // A probe has no lsquic conn, so no handshake or idle timeout covers
         // it, and RFC 9000 s6.1 makes the reply optional with no retransmit:
         // without this a dropped reply hangs `opened` and `close()` forever.
@@ -1210,13 +1212,20 @@ impl QuicEndpoint {
     /// SAFETY: lsquic stores the result as the ctx of `conn`, and promotes `conn` or calls `on_mini_conn_failed`
     /// before it frees `conn`.
     unsafe extern "C" fn on_new_mini_conn(&self, conn: &lsquic::MiniConn) -> *mut QuicSession {
-        let global_ptr = self.global.get();
         // A session accepted during close() would keep `sessions` non-empty, and the close would never finish.
-        if global_ptr.is_null() || self.closing.get() {
+        if self.closing.get() {
             return Self::refuse_mini_conn(conn);
         }
-        // SAFETY: as in `on_data`.
-        let global = unsafe { &*global_ptr };
+        let Some(global) = &self.this_value.global_if_strong() else {
+            return Self::refuse_mini_conn(conn);
+        };
+        let this_value = JsLocal::new(
+            JsHeap::from_global(global),
+            self.this_value.get_or_undefined(),
+        );
+        let Some(this_value) = this_value.as_wrapper() else {
+            return Self::refuse_mini_conn(conn);
+        };
         let (local, peer) = conn.sockaddrs();
         // As Node.js does: https://github.com/nodejs/node/blob/v26.3.0/src/quic/endpoint.cc#L1503
         if self.refuses_new_session(&peer) {
@@ -1226,11 +1235,11 @@ impl QuicEndpoint {
         match QuicSession::create(
             global,
             self.vtable_ptr.get(),
-            self,
-            self.this_value.get_or_undefined(),
+            this_value,
             self.server_engine(),
         ) {
-            Ok(session) => {
+            Ok(session_wrapper) => {
+                let session = session_wrapper.payload_guard();
                 if let Err(err) = self.apply_server_session_options(global, &session) {
                     crate::dispatch::fold(Err(err));
                 }
@@ -1238,9 +1247,8 @@ impl QuicEndpoint {
                 // pass the handle to one call that does not drive the engine. Other readers only check `is_some`.
                 unsafe { session.mini_conn.set(conn) };
                 session.cache_sockaddrs((local, peer));
-                let session_ptr = session.as_ptr();
-                self.sessions.with_mut(|v| v.push(session_ptr));
-                session_ptr
+                self.register_session(global, session_wrapper);
+                session.as_ptr()
             }
             Err(e) => {
                 crate::dispatch::fold(Err(e));
@@ -1250,7 +1258,7 @@ impl QuicEndpoint {
     }
 
     /// Queues the listen callback for a server session.
-    pub(super) fn announce(&self, session: *mut QuicSession) {
+    pub(super) fn announce(&self, session: *const QuicSession) {
         self.pending_new_sessions.with_mut(|v| v.push(session));
         self.state_and_stats.stats[IDX_STATS_SERVER_SESSIONS].add(1);
     }
@@ -1305,8 +1313,9 @@ impl QuicEndpoint {
         drop(send_scope);
     }
 
-    pub(super) fn unregister_session(&self, session: *mut QuicSession) {
-        self.sessions.with_mut(|v| v.retain(|&s| s != session));
+    pub(super) fn unregister_session(&self, session: *const QuicSession) {
+        self.sessions
+            .with_mut(|v| v.retain(|&(key, _)| key != session));
         self.pending_new_sessions
             .with_mut(|v| v.retain(|&s| s != session));
         self.pending_verneg
@@ -1581,13 +1590,7 @@ impl QuicEndpoint {
         {
             let min_version = read_u64_option(global, options, "minVersion")?
                 .map_or(QUIC_VERSION_1, |v| v as u32);
-            return self.connect_verneg_probe(
-                global,
-                this_value.to_js(),
-                remote,
-                version,
-                min_version,
-            );
+            return self.connect_verneg_probe(global, this_value, remote, version, min_version);
         }
         let tls = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
         let config = TlsConfig::from_js(global, tls, TlsRole::Client)?;
@@ -1599,14 +1602,13 @@ impl QuicEndpoint {
         // point has to unwind state that a plain `?` here avoids creating.
         let use_preferred = read_u64_option(global, options, "preferredAddressPolicy")?
             == Some(PREFERRED_ADDRESS_USE);
-        let session = QuicSession::create(
+        let session_wrapper = QuicSession::create(
             global,
             self.vtable_ptr.get(),
-            self,
-            this_value.to_js(),
+            this_value,
             Some(Rc::clone(&engine)),
         )?;
-        let session_ptr = session.as_ptr();
+        let session = session_wrapper.payload_guard();
         let resume_blob: Vec<u8> = if config.enable_early_data {
             session_ticket
                 .as_array_buffer(global)
@@ -1635,7 +1637,7 @@ impl QuicEndpoint {
                 engine.raw.get().cast(),
                 remote.as_ptr().cast(),
                 tls.raw(),
-                session_ptr.cast(),
+                session.as_ptr().cast(),
                 config.servername.as_ptr().cast(),
                 &resume_blob,
             );
@@ -1660,7 +1662,7 @@ impl QuicEndpoint {
         if use_preferred {
             conn.use_preferred_address(true);
         }
-        self.sessions.with_mut(|v| v.push(session_ptr));
+        self.register_session(global, session_wrapper);
         self.state_and_stats.stats[IDX_STATS_CLIENT_SESSIONS].add(1);
         self.schedule_process();
         Ok(session.to_js())
@@ -1669,12 +1671,13 @@ impl QuicEndpoint {
     fn connect_verneg_probe(
         &self,
         global: &JSGlobalObject,
-        this_value: JSValue,
+        this_value: JsWrapper<'_, Self>,
         remote: PathAddr,
         version: u32,
         min_version: u32,
     ) -> JsResult<JSValue> {
-        let session = QuicSession::create(global, self.vtable_ptr.get(), self, this_value, None)?;
+        let session_wrapper = QuicSession::create(global, self.vtable_ptr.get(), this_value, None)?;
+        let session = session_wrapper.payload_guard();
         let mut dcid = [0u8; VERNEG_PROBE_CID_LEN];
         let mut scid = [0u8; VERNEG_PROBE_CID_LEN];
         bun_boringssl_sys::rand_bytes(&mut dcid);
@@ -1699,7 +1702,7 @@ impl QuicEndpoint {
         // A probe has no engine, so nothing else would ever arm the timer that
         // runs the sweep expiring it.
         self.schedule_process();
-        self.sessions.with_mut(|v| v.push(session.as_ptr()));
+        self.register_session(global, session_wrapper);
         self.state_and_stats.stats[IDX_STATS_CLIENT_SESSIONS].add(1);
         if let Some(socket) = self.udp().unwrap().socket() {
             socket.send(&[uws::udp::Datagram {
@@ -1736,7 +1739,9 @@ impl QuicEndpoint {
                 .position(|(_, probe_scid, _)| probe_scid.as_slice() == dcid)
                 .map(|i| v.swap_remove(i).0)
         });
-        let Some(session) = session else { return false };
+        let Some(session) = session.and_then(|session| self.live_session(session)) else {
+            return false;
+        };
         let mut server_versions = Vec::new();
         while off + VERSION_FIELD_LEN <= payload.len() {
             server_versions.push(u32::from_be_bytes([
@@ -1747,11 +1752,7 @@ impl QuicEndpoint {
             ]));
             off += VERSION_FIELD_LEN;
         }
-        // SAFETY: pending entries are pruned in `unregister_session`, so a
-        // matched pointer is live.
-        unsafe {
-            (*session).push_event(session::SessionEvent::VersionNegotiation { server_versions })
-        };
+        session.push_event(session::SessionEvent::VersionNegotiation { server_versions });
         self.schedule_process();
         true
     }
@@ -1768,7 +1769,7 @@ impl QuicEndpoint {
         if self.this_value.is_empty() {
             this_value.set_js_ref_strong(cx.global());
         }
-        for session in self.sessions.get().clone() {
+        for session in self.session_keys() {
             let is_queued = self.pending_new_sessions.get().contains(&session);
             if let Some(session) = self.live_session(session)
                 && (is_queued || session.waits_for_client_hello())
@@ -1856,24 +1857,6 @@ impl QuicEndpoint {
         });
         Ok(())
     }
-
-    /// Swaps in close callbacks that are safe to run during VM teardown.
-    ///
-    /// Teardown finalizes endpoints, sessions and streams in any order, so
-    /// `lsquic_engine_destroy` can call back for a session or stream that's already freed.
-    /// `Drop` nulls a freed object's lsquic ctx, and for a live one these callbacks
-    /// don't dereference session or endpoint pointers.
-    fn detach_for_finalize(&mut self) {
-        self.sessions.with_mut(Vec::clear);
-        self.pending_new_sessions.with_mut(Vec::clear);
-        self.pending_verneg.with_mut(Vec::clear);
-        if let Some(vt) = self.vtable.get_mut() {
-            vt.owner = null_mut();
-            vt.on_stream_close = QuicStream::on_close_detached;
-            vt.on_conn_closed = QuicSession::on_closed_detached;
-            vt.on_mini_conn_failed = QuicSession::on_mini_conn_failed_detached;
-        }
-    }
 }
 
 struct SendScope<'a>(&'a Cell<u32>);
@@ -1886,7 +1869,10 @@ impl Drop for SendScope<'_> {
 
 impl Drop for QuicEndpoint {
     fn drop(&mut self) {
-        self.detach_for_finalize();
+        // Only VM teardown drops an endpoint that still has engines, so its callbacks get `None` from every GC root.
+        if let Some(vt) = self.vtable.get_mut() {
+            vt.owner = null_mut();
+        }
         self.release_native();
         self.driver.set(None);
     }

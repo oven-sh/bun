@@ -12,8 +12,8 @@ use crate::js_value::Iteration;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     ArrayBuffer, CommonString, ErrorCode, ForEachCallback, JSArray, JSGlobalObject, JSObject,
-    JSString, JSValue, JsClass, JsError, JsThread, PinnedArrayBuffer, Stopped, Strong,
-    ThreadIsolated, ThreadIsolatedArg, WrapperGuard,
+    JSString, JSValue, JsClass, JsError, JsRef, JsThread, PinnedArrayBuffer, Stopped, Strong,
+    StrongOptional, ThreadIsolated, ThreadIsolatedArg, WrapperGuard,
 };
 
 #[path = "bindgen/cells.rs"]
@@ -1632,7 +1632,11 @@ impl<'a, T> JsWrapper<'a, T> {
     #[inline]
     pub fn realm<'heap>(self, _: &'heap JsHeap<'a>) -> &'heap JsHeap<'a> {
         // SAFETY: a `JsHeap` is a global object, and every structure that the cell takes holds this one.
-        unsafe { &*extern_types::Bun__Bindgen__globalObjectOf(self.0.as_ptr()).cast() }
+        unsafe {
+            extern_types::Bun__Bindgen__globalObjectOf(self.0.as_ptr())
+                .cast()
+                .as_ref()
+        }
     }
 }
 
@@ -1764,11 +1768,16 @@ impl<'a, T> JsLocal<'a, T> {
     }
 }
 
-/// A [`JsWrapper`] that outlives its call, as a GC root. The accessors panic once the VM is closed: the rest of its teardown destroys rooted cells too.
+/// A [`JsWrapper`] that outlives its call, as a GC root. Accessors panic once teardown starts to destroy the JSC VM.
 pub struct StrongWrapper<T>(Strong, PhantomData<*const T>);
 
+/// True once teardown starts to destroy the JSC VM of this thread, or if this thread has no VM.
+fn global_is_going() -> bool {
+    VirtualMachine::get_or_null().is_none_or(|vm| vm.event_loop.global_is_going())
+}
+
 fn rooted_value(root: &Strong) -> JSValue {
-    assert!(VirtualMachine::get_or_null().is_some_and(|vm| !vm.closed()));
+    assert!(!global_is_going());
     root.get()
 }
 
@@ -1789,12 +1798,61 @@ impl<T: JsPayload> StrongWrapper<T> {
         unsafe { &*(self.to_js().encoded() as *const T).byte_add(T::PAYLOAD_OFFSET) }
     }
 
+    /// As [`payload`](Self::payload), but the guard keeps the object alive. It holds no reference into `self`.
+    pub fn payload_guard(&self) -> WrapperGuard<'_, T> {
+        let payload = NonNull::from(self.payload());
+        // SAFETY: as `payload`.
+        unsafe { WrapperGuard::from_parts(self.0.get(), payload) }
+    }
+
     /// The global object of the wrapper's class. In a `ShadowRealm` it is not the VM's.
     pub fn global(&self) -> &JSGlobalObject {
         // SAFETY: as `payload`. Every structure that the cell takes holds this global object.
         unsafe {
-            &*extern_types::Bun__Bindgen__globalObjectOf(self.to_js().encoded() as *mut c_void)
+            extern_types::Bun__Bindgen__globalObjectOf(self.to_js().encoded() as *mut c_void)
+                .as_ref()
         }
+    }
+}
+
+/// A [`StrongWrapper`] that can be taken through a shared reference.
+pub struct StrongWrapperCell<T>(StrongOptional, PhantomData<*const T>);
+
+impl<T: JsPayload> StrongWrapperCell<T> {
+    pub fn new(wrapper: JsWrapper<'_, T>, global: &JSGlobalObject) -> Self {
+        Self(StrongOptional::create(wrapper.to_js(), global), PhantomData)
+    }
+
+    /// `None` once taken, or once teardown starts to destroy the JSC VM. The guard keeps the object alive.
+    pub fn get(&self) -> Option<WrapperGuard<'_, T>> {
+        if global_is_going() {
+            return None;
+        }
+        let cell = NonNull::new(self.0.get().unwrap_or_default().encoded() as *mut c_void)?;
+        Some(JsWrapper(cell, PhantomData, PhantomData).payload_guard())
+    }
+
+    /// Releases the GC root: only the returned guard keeps the object alive.
+    pub fn take(&self) -> Option<WrapperGuard<'_, T>> {
+        let guard = self.get();
+        self.0.clear();
+        guard
+    }
+}
+
+impl JsRef {
+    /// As [`StrongWrapper::global`], but `None` where that panics. The guard keeps the object alive.
+    pub fn global_if_strong(&self) -> Option<WrapperGuard<'_, JSGlobalObject>> {
+        if global_is_going() {
+            return None;
+        }
+        let object = self.get_if_strong()?;
+        // SAFETY: `object` is rooted, and every structure that it takes holds this global object.
+        Some(unsafe {
+            let global =
+                extern_types::Bun__Bindgen__globalObjectOf(object.encoded() as *mut c_void);
+            WrapperGuard::from_parts(object, global)
+        })
     }
 }
 

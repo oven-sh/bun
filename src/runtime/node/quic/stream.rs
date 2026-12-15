@@ -3,10 +3,11 @@ use core::ffi::c_int;
 use core::ptr::null_mut;
 use std::collections::VecDeque;
 
-use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
+use bun_jsc::bindgen::{
+    self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, StrongWrapperCell,
+};
 use bun_jsc::{
-    ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
-    Strong, StrongOptional, WrapperGuard,
+    ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, JsCell, JsResult, StringJsc, Strong,
 };
 use bun_lsquic_sys as lsquic;
 
@@ -150,11 +151,9 @@ pub(crate) struct QuicStream {
     vtable: *const lsquic::NqVtable,
     /// Empty while pending or closed: `on_stream_close` clears it before lsquic frees the stream.
     raw: lsquic::HandleCell<lsquic::Stream>,
-    /// Owning session (raw pointer; the JS-side Strong keeps it alive).
-    session: Cell<*mut QuicSession>,
+    /// The owning session, until `teardown`.
+    session: StrongWrapperCell<QuicSession>,
     pub(super) key: Key,
-    session_js: StrongOptional,
-    pub(crate) this_value: JsRef,
     pub(super) state_and_stats: StateAndStatsBuffer<StreamState, { STREAM_STATS_FIELDS.len() }>,
     pub(super) outbound: JsCell<Outbound>,
     inbound: JsCell<Inbound>,
@@ -193,17 +192,14 @@ impl QuicStream {
     pub(super) fn create<'a>(
         global: &'a JSGlobalObject,
         vtable: *const lsquic::NqVtable,
-        session: &QuicSession,
+        session: JsWrapper<'_, QuicSession>,
         key: Key,
-        session_handle: JSValue,
-    ) -> JsResult<WrapperGuard<'a, QuicStream>> {
+    ) -> JsResult<JsWrapper<'a, QuicStream>> {
         let stream = QuicStream {
             vtable,
             raw: lsquic::HandleCell::empty(),
-            session: Cell::new(core::ptr::from_ref(session).cast_mut()),
+            session: StrongWrapperCell::new(session, global),
             key,
-            session_js: StrongOptional::create(session_handle, global),
-            this_value: JsRef::empty(),
             state_and_stats: StateAndStatsBuffer::new(global)?,
             outbound: JsCell::new(Outbound::default()),
             inbound: JsCell::new(Inbound::default()),
@@ -226,9 +222,9 @@ impl QuicStream {
             unfinished_at_close: Cell::new(false),
             destroyed: Cell::new(false),
         };
-        let this = stream.into_js_wrapper(global).payload_guard();
+        let this_value = stream.into_js_wrapper(global);
+        let this = this_value.payload_guard();
         this.state_and_stats.expose_on(global, this.to_js());
-        this.set_js_ref_strong(global);
         let _ = this.vtable;
         let now = super::now_ns();
         this.state_and_stats.stats[IDX_STATS_CREATED_AT].set(now);
@@ -237,7 +233,7 @@ impl QuicStream {
             s.pending = 1;
             s.high_water_mark = DEFAULT_HIGH_WATER_MARK;
         });
-        Ok(this)
+        Ok(this_value)
     }
 
     fn on_open(&self, s: &lsquic::Stream) {
@@ -266,7 +262,7 @@ impl QuicStream {
         }
         let want_write = self.send_pending_headers(s);
         // Not on HTTP/3, where either frame would get ahead of the stream's header blocks.
-        if !self.session_ref().is_some_and(QuicSession::is_http) {
+        if !self.session.get().is_some_and(|session| session.is_http()) {
             if let Some(code) = self.stop_sending_at_open.take() {
                 s.stop_sending(code);
             }
@@ -290,16 +286,6 @@ impl QuicStream {
         }
     }
 
-    /// The owning session, if still attached. The `session_js` Strong keeps
-    /// the session's JS wrapper (and thus the `QuicSession` inside it) alive
-    /// while this stream holds the back-pointer; `teardown()` nulls the
-    /// pointer before that Strong is dropped, so a non-null pointer is
-    /// always dereferenceable on the JS thread.
-    fn session_ref(&self) -> Option<&QuicSession> {
-        let p = self.session.get();
-        // SAFETY: see doc comment.
-        (!p.is_null()).then(|| unsafe { &*p })
-    }
     /// The result must not be used after a call that drives the engine.
     fn ls(&self) -> Option<&lsquic::Stream> {
         self.raw.get()
@@ -363,9 +349,6 @@ impl QuicStream {
         want_write
     }
 
-    pub(super) fn handle(&self) -> JSValue {
-        self.this_value.get_or_undefined()
-    }
     pub(super) fn pre_reset_code(&self) -> Option<u64> {
         let state = self.state_and_stats.state.get();
         (state.reset != 0).then_some(state.reset_code)
@@ -384,9 +367,6 @@ impl QuicStream {
     }
     pub(super) fn was_pending(&self) -> bool {
         self.was_pending.get()
-    }
-    pub(super) fn release_close_root(&self) {
-        self.this_value.downgrade();
     }
 
     pub(super) fn mark_wrote_to_lsquic(&self) {
@@ -432,7 +412,8 @@ impl QuicStream {
         id >= 0
             && id & STREAM_ID_UNI_BIT != 0
             && self
-                .session_ref()
+                .session
+                .get()
                 .is_some_and(|session| (id & 1 == 0) == session.is_server())
     }
 
@@ -479,7 +460,7 @@ impl QuicStream {
         s.hold_window(hold);
         if !hold {
             // Sends the MAX_STREAM_DATA that the release queued.
-            if let Some(session) = self.session_ref() {
+            if let Some(session) = self.session.get() {
                 session.schedule_process();
             }
         }
@@ -580,12 +561,8 @@ impl QuicStream {
         if self.blocked_reported.replace(true) {
             return;
         }
-        let session = self.session.get();
-        if !session.is_null() {
-            // SAFETY: the session outlives its streams.
-            unsafe {
-                (*session).push_event(SessionEvent::StreamBlocked { stream: self.key });
-            }
+        if let Some(session) = self.session.get() {
+            session.push_event(SessionEvent::StreamBlocked { stream: self.key });
         }
     }
 
@@ -654,7 +631,7 @@ impl QuicStream {
                 self.send_fin(s);
             } else if end == PendingEnd::Trailers && !self.trailers_requested.replace(true) {
                 self.outbound.with_mut(Outbound::free);
-                if let Some(session) = self.session_ref() {
+                if let Some(session) = self.session.get() {
                     session.push_event(SessionEvent::StreamWantsTrailers { stream: self.key });
                 }
             }
@@ -668,7 +645,7 @@ impl QuicStream {
             (was_full, s.high_water_mark)
         });
         if was_full && pending < hwm {
-            if let Some(session) = self.session_ref() {
+            if let Some(session) = self.session.get() {
                 session.push_event(SessionEvent::StreamDrain { stream: self.key });
             }
         }
@@ -693,7 +670,7 @@ impl QuicStream {
         // HTTP/3 waits for the write event, because headers or trailers can still follow an ended body in the same turn.
         if bare_fin
             && self.state_and_stats.state.get().write_ended == 0
-            && !self.session_ref().is_some_and(QuicSession::is_http)
+            && !self.session.get().is_some_and(|session| session.is_http())
             && s.write_avail() == 0
         {
             self.send_fin(s);
@@ -706,7 +683,18 @@ impl QuicStream {
         if let Some(s) = self.ls() {
             self.request_write(s);
         }
-        if let Some(session) = self.session_ref() {
+        if let Some(session) = self.session.get() {
+            session.schedule_process();
+        }
+    }
+
+    /// As [`Self::kick_write`], and calls `note_stream_write` on the same read of `session`.
+    fn note_and_kick_write(&self) {
+        if let Some(s) = self.ls() {
+            self.request_write(s);
+        }
+        if let Some(session) = self.session.get() {
+            session.note_stream_write();
             session.schedule_process();
         }
     }
@@ -731,19 +719,14 @@ impl QuicStream {
             return;
         }
         self.state_and_stats.stats[IDX_STATS_DESTROYED_AT].set(super::now_ns());
-        // Clear lsquic's stream-ctx before dropping the wrapper Strong:
+        // Clear lsquic's stream-ctx before `remove_stream` drops the GC root:
         // lsquic's `on_close` (and `on_reset`) can fire after this object is
         // GC'd; the shim skips when ctx is null.
         self.raw.detach();
-        // SAFETY: streams are kept alive by their wrapper Strong; the
-        // session is alive (session_js Strong still held below).
-        let session = self.session.replace(null_mut());
-        if !session.is_null() {
-            // The session's `streams` Vec is the only other holder; remove
-            // it before downgrading so process_events can't iterate a freed
-            // stream. SAFETY: as above.
-            unsafe { (*session).remove_stream(self.key) };
+        if let Some(session) = self.session.take() {
+            session.remove_stream(self.key);
         }
+        // From here on only the caller keeps `self` alive.
         self.outbound.with_mut(Outbound::free);
         self.pending_headers.set(Vec::new());
         // Received bytes stay readable, as in Node. Only a peer's reset discards them.
@@ -760,15 +743,6 @@ impl QuicStream {
             );
         }
         self.wakeup.set(None);
-        self.session_js.clear();
-        self.this_value.downgrade();
-    }
-
-    /// Replaces `on_stream_close` after `QuicEndpoint::detach_for_finalize`.
-    /// SAFETY: as `on_stream_close`.
-    pub(super) unsafe extern "C" fn on_close_detached(&self, _s: &lsquic::Stream) {
-        // `session` may be freed, so only touch `raw`.
-        self.raw.clear();
     }
 
     pub(crate) fn get_reader<'a>(&self, this_value: JsWrapper<'a, Self>) -> JsWrapper<'a, Self> {
@@ -896,10 +870,7 @@ impl QuicStream {
         let pending = self.outbound.get().data.len() as u32;
         self.state_and_stats
             .with_state(|s| s.write_desired_size = s.high_water_mark.saturating_sub(pending));
-        if let Some(session) = self.session_ref() {
-            session.note_stream_write();
-        }
-        self.kick_write();
+        self.note_and_kick_write();
         Ok(JSValue::js_number(queued as f64))
     }
 
@@ -916,10 +887,7 @@ impl QuicStream {
                 PendingEnd::Fin
             };
         });
-        if let Some(session) = self.session_ref() {
-            session.note_stream_write();
-        }
-        self.kick_write();
+        self.note_and_kick_write();
     }
 
     pub(crate) fn destroy(&self, cx: &mut JsScope<'_>, error: JsLocal<'_>) -> JsResult<()> {
@@ -940,7 +908,8 @@ impl QuicStream {
         if !cascading {
             if let Some(s) = self.ls() {
                 let deferred = self
-                    .session_ref()
+                    .session
+                    .get()
                     .is_some_and(|session| session.has_deferred_abort(s));
                 if !deferred {
                     let send_ended = write_done || self.outbound.get().end != PendingEnd::None;
@@ -966,11 +935,8 @@ impl QuicStream {
         }
         let session = self.session.get();
         self.teardown(global);
-        if !session.is_null() {
-            // SAFETY: the session outlives its streams -- it stays registered
-            // on the endpoint while any stream exists, so it cannot have been
-            // finalized between teardown and here.
-            unsafe { (*session).schedule_process() };
+        if let Some(session) = session {
+            session.schedule_process();
         }
         Ok(())
     }
@@ -1059,7 +1025,7 @@ impl QuicStream {
                 if let Some(code) = reset {
                     s.reset(code);
                 }
-            } else if let Some(session) = self.session_ref() {
+            } else if let Some(session) = self.session.get() {
                 // SAFETY: unchecked invariant: the stream is not closed while its abort is deferred.
                 unsafe { session.defer_stream_abort(s, reset, stop) };
                 session.schedule_process();
@@ -1146,7 +1112,7 @@ impl QuicStream {
                     s.write_ended = 1;
                 });
                 s.shutdown(1);
-                if let Some(session) = self.session_ref() {
+                if let Some(session) = self.session.get() {
                     session.schedule_process();
                 }
             } else {
@@ -1179,7 +1145,7 @@ pub(super) unsafe extern "C" fn on_new_stream(
 ) -> *mut QuicStream {
     let id = s.id();
     let is_local = (id & 1 == 0) != session.is_server();
-    let remote_stream;
+    let global;
     let qs = if is_local {
         let kind = match id & STREAM_ID_UNI_BIT as u64 {
             0 => lsquic::StreamKind::Bidirectional,
@@ -1189,14 +1155,14 @@ pub(super) unsafe extern "C" fn on_new_stream(
             s.shutdown_internal();
             return null_mut();
         };
-        // SAFETY: pending streams are kept alive by their wrapper Strong.
-        unsafe { &*qs }
+        qs
     } else {
-        let Some(qs) = session.create_remote_stream() else {
+        global = session.this_value.global_if_strong();
+        let Some(qs) = (global.as_deref()).and_then(|global| session.create_remote_stream(global))
+        else {
             return null_mut();
         };
-        remote_stream = qs;
-        &*remote_stream
+        qs
     };
     // SAFETY: an `on_stream_close` callback clears `raw`. Unchecked invariant: see `QuicStream::ls`.
     unsafe { qs.raw.set(s) };
@@ -1207,9 +1173,9 @@ pub(super) unsafe extern "C" fn on_new_stream(
             initiator: Initiator::Local,
         });
     } else {
-        session.on_remote_stream(qs, id);
+        session.on_remote_stream(&qs, id);
     }
-    core::ptr::from_ref(qs).cast_mut()
+    qs.as_ptr()
 }
 
 pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream) {
@@ -1225,7 +1191,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
             // A :status in a request is malformed: node's nghttp3 resets the
             // stream (RFC 9114 §4.1.2), and routing it to `oninfo` would leave
             // the request unanswered until the idle timeout.
-            let peer_is_client = qs.session_ref().is_some_and(|s| s.is_server());
+            let peer_is_client = qs.session.get().is_some_and(|s| s.is_server());
             if peer_is_client && has_status.is_some() {
                 qs.reset_malformed();
                 return false;
@@ -1245,7 +1211,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
             } else {
                 QUIC_STREAM_HEADERS_KIND_TRAILING
             };
-            if let Some(session) = qs.session_ref() {
+            if let Some(session) = qs.session.get() {
                 session.push_event(SessionEvent::StreamHeaders {
                     stream: qs.key,
                     pairs,
@@ -1256,9 +1222,9 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
         true
     };
     let connection_failed = || {
-        qs.session_ref()
-            .and_then(|session| session.conn())
-            .is_none_or(|conn| conn.status().0 == lsquic::LSCONN_ST_ERROR)
+        qs.session.get().is_none_or(|session| {
+            (session.conn()).is_none_or(|conn| conn.status().0 == lsquic::LSCONN_ST_ERROR)
+        })
     };
     if stream.received_early_data() {
         qs.state_and_stats.with_state(|s| s.received_early_data = 1);
@@ -1313,7 +1279,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
                     const H3_REQUEST_REJECTED: u64 = 0x10b;
                     qs.mark_reset(H3_REQUEST_REJECTED);
                     stream.close();
-                    if let Some(session) = qs.session_ref() {
+                    if let Some(session) = qs.session.get() {
                         session.push_event(SessionEvent::StreamReset {
                             stream: qs.key,
                             code: H3_REQUEST_REJECTED,
@@ -1330,7 +1296,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
     }
     if got_any {
         qs.update_window_hold();
-        if let Some(session) = qs.session_ref() {
+        if let Some(session) = qs.session.get() {
             session.push_event(SessionEvent::StreamWake { stream: qs.key });
         }
     }
@@ -1346,7 +1312,7 @@ impl QuicStream {
         self.unfinished_at_close
             .set(self.ls().is_some_and(|s| !s.is_finished()));
         self.raw.clear();
-        if let Some(session) = self.session_ref() {
+        if let Some(session) = self.session.get() {
             session.push_event(SessionEvent::StreamClosed { stream: self.key });
         }
     }
@@ -1363,7 +1329,7 @@ impl QuicStream {
                     s.close();
                 }
             }
-            if let Some(session) = self.session_ref() {
+            if let Some(session) = self.session.get() {
                 session.push_event(SessionEvent::StreamReset {
                     stream: self.key,
                     code,
@@ -1374,7 +1340,7 @@ impl QuicStream {
         if how == 1 || how == 2 {
             // Node rejects only the STOP_SENDING caller's `closed`.
             self.peer_stop_sending_code.set(Some(code));
-            if let Some(session) = self.session_ref() {
+            if let Some(session) = self.session.get() {
                 // Node's `onstream` still observes a live writer.
                 session.push_event(SessionEvent::StreamStopSending {
                     stream: self.key,

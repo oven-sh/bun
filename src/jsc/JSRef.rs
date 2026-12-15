@@ -109,6 +109,10 @@ impl JsRef {
         (self.is_strong() || (self.is_not_empty() && value.is_live_cell())).then_some(value)
     }
 
+    pub(crate) fn get_if_strong(&self) -> Option<JSValue> {
+        self.is_strong().then(|| self.value.get())
+    }
+
     pub fn get_or_undefined(&self) -> JSValue {
         self.try_get().unwrap_or(JSValue::UNDEFINED)
     }

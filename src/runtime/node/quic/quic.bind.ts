@@ -50,7 +50,6 @@ export const QuicSession = b.class({
 
 export const QuicStream = b.class({
   rustPath: "crate::node::quic::QuicStream",
-  thisValue: "this_value",
   proto: {
     abortForDestroy: { args: { stopSendingCode: b.any, resetCode: b.any }, capability: "js" },
     attachSource: { ...js, args: { source: b.any } },

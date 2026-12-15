@@ -259,7 +259,7 @@ unsafe extern "C" {
     /// `unthrown`, or what is pending if that is empty. False if it took a termination.
     pub(super) safe fn WebCore__reportException(global: &JSGlobalObject, unthrown: JSValue)
     -> bool;
-    pub(super) fn Bun__Bindgen__globalObjectOf(wrapper: *mut c_void) -> *mut JSGlobalObject;
+    pub(super) fn Bun__Bindgen__globalObjectOf(wrapper: *mut c_void) -> NonNull<JSGlobalObject>;
     pub(super) fn Bun__Bindgen__notifyInitialized(
         global: *mut JSGlobalObject,
         cell: *mut c_void,

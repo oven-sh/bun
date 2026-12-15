@@ -2,15 +2,16 @@
 
 use core::cell::{Cell, OnceCell};
 use core::ffi::{c_int, c_uint, c_void};
-use core::ptr::null_mut;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bun_core::ffi::FfiSlice;
-use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
+use bun_jsc::bindgen::{
+    JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, StrongWrapper, StrongWrapperCell,
+};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
+    ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc,
     StrongOptional, WrapperGuard,
 };
 
@@ -319,9 +320,8 @@ pub(crate) struct QuicSession {
     pub(super) conn: lsquic::HandleCell<lsquic::Conn>,
     /// A server session's handshake conn, until lsquic promotes or destroys it.
     pub(super) mini_conn: lsquic::HandleCell<lsquic::MiniConn>,
-    /// The owning endpoint (raw pointer; the JS-side Strong keeps it alive).
-    endpoint: Cell<*mut QuicEndpoint>,
-    endpoint_js: StrongOptional,
+    /// The owning endpoint, until `teardown`.
+    endpoint: StrongWrapperCell<QuicEndpoint>,
     /// `None` for a version negotiation probe, which never handshakes.
     engine: Option<Rc<Engine>>,
     local_addr: Cell<PathAddr>,
@@ -351,7 +351,7 @@ pub(crate) struct QuicSession {
     final_conn_status: Cell<Option<(c_int, Vec<u8>, Option<u64>)>>,
     pending_local_bidi: JsCell<VecDeque<super::stream::Key>>,
     pending_local_uni: JsCell<VecDeque<super::stream::Key>>,
-    streams: JsCell<Vec<(super::stream::Key, *mut super::stream::QuicStream)>>,
+    streams: JsCell<Vec<(super::stream::Key, StrongWrapper<super::stream::QuicStream>)>>,
     next_stream_key: Cell<u64>,
     handshake_reported: Cell<bool>,
     new_token_reported: Cell<bool>,
@@ -367,23 +367,20 @@ pub(crate) struct QuicSession {
     destroyed: Cell<bool>,
     application_options_js: StrongOptional,
     pub(crate) this_value: JsRef,
-    global: Cell<*const JSGlobalObject>,
 }
 
 impl QuicSession {
     pub(super) fn create<'a>(
         global: &'a JSGlobalObject,
         vtable: *const lsquic::NqVtable,
-        endpoint: &QuicEndpoint,
-        endpoint_handle: JSValue,
+        endpoint: JsWrapper<'_, QuicEndpoint>,
         engine: Option<Rc<Engine>>,
-    ) -> JsResult<WrapperGuard<'a, QuicSession>> {
+    ) -> JsResult<JsWrapper<'a, QuicSession>> {
         let session = QuicSession {
             vtable,
             conn: lsquic::HandleCell::empty(),
             mini_conn: lsquic::HandleCell::empty(),
-            endpoint: Cell::new(null_mut()),
-            endpoint_js: StrongOptional::empty(),
+            endpoint: StrongWrapperCell::new(endpoint, global),
             engine,
             local_addr: Cell::new(PathAddr::default()),
             remote_addr: Cell::new(PathAddr::default()),
@@ -422,9 +419,9 @@ impl QuicSession {
             destroyed: Cell::new(false),
             application_options_js: StrongOptional::empty(),
             this_value: JsRef::empty(),
-            global: Cell::new(core::ptr::from_ref(global)),
         };
-        let this = session.into_js_wrapper(global).payload_guard();
+        let this_value = session.into_js_wrapper(global);
+        let this = this_value.payload_guard();
         this.state_and_stats.expose_on(global, this.to_js());
         // This is the only write to the application fields, like node's `Session::SetApplication`.
         this.state_and_stats.with_state(|s| {
@@ -446,12 +443,10 @@ impl QuicSession {
                 }
             }
         });
-        this.endpoint.set(core::ptr::from_ref(endpoint).cast_mut());
-        this.endpoint_js.set(global, endpoint_handle);
         this.set_js_ref_strong(global);
         this.state_and_stats.stats[IDX_STATS_SESSION_CREATED_AT].set(now_ns());
         let _ = this.vtable;
-        Ok(this)
+        Ok(this_value)
     }
 
     /// Node announces a session at its first Initial, after a Retry validated the address. Bun sends no Retry.
@@ -459,8 +454,8 @@ impl QuicSession {
         if self.announced.replace(true) {
             return;
         }
-        if let Some(endpoint) = self.endpoint_ref() {
-            endpoint.announce(core::ptr::from_ref(self).cast_mut());
+        if let Some(endpoint) = self.endpoint.get() {
+            endpoint.announce(self);
         }
     }
 
@@ -480,9 +475,8 @@ impl QuicSession {
 
     /// Frees a server session that was never announced.
     fn discard(&self) {
-        // SAFETY: sessions only exist on the JS thread of this realm, which the global outlives.
-        if let Some(global) = unsafe { self.global.get().as_ref() } {
-            self.teardown(global);
+        if let Some(global) = self.this_value.global_if_strong() {
+            self.teardown(&global);
         }
     }
 
@@ -508,7 +502,7 @@ impl QuicSession {
     fn has_listener(&self, flag: u32) -> bool {
         self.state_and_stats.state.get().listener_flags & flag != 0
     }
-    pub(super) fn handle(&self) -> JSValue {
+    fn handle(&self) -> JSValue {
         self.this_value.get_or_undefined()
     }
     pub(super) fn apply_options(&self, global: &JSGlobalObject, options: JSValue) -> JsResult<()> {
@@ -551,17 +545,8 @@ impl QuicSession {
         self.capture_hsk_snapshot(conn);
         self.push_event(SessionEvent::HandshakeDone { ok: true });
     }
-    /// The `endpoint_js` Strong keeps it alive while this session holds the
-    /// back-pointer; teardown nulls the pointer before that Strong is
-    /// dropped, so a non-null pointer is always dereferenceable on the JS
-    /// thread.
-    fn endpoint_ref(&self) -> Option<&super::endpoint::QuicEndpoint> {
-        let p = self.endpoint.get();
-        // SAFETY: see doc comment.
-        (!p.is_null()).then(|| unsafe { &*p })
-    }
     pub(super) fn schedule_process(&self) {
-        if let Some(ep) = self.endpoint_ref() {
+        if let Some(ep) = self.endpoint.get() {
             ep.schedule_process();
         }
     }
@@ -625,9 +610,9 @@ impl QuicSession {
     pub(super) fn take_pending_local_stream(
         &self,
         kind: StreamKind,
-    ) -> Option<*mut super::stream::QuicStream> {
+    ) -> Option<WrapperGuard<'_, super::stream::QuicStream>> {
         let key = self.pending_local(kind).with_mut(VecDeque::pop_front)?;
-        self.stream_ptr(key)
+        self.live_stream(key)
     }
     /// One key per stream request that lsquic still counts as delayed, oldest first.
     fn pending_local(&self, kind: StreamKind) -> &JsCell<VecDeque<super::stream::Key>> {
@@ -640,12 +625,13 @@ impl QuicSession {
     fn create_stream<'a>(
         &self,
         global: &'a JSGlobalObject,
-        session_handle: JSValue,
+        this_value: JsWrapper<'_, Self>,
     ) -> JsResult<WrapperGuard<'a, super::stream::QuicStream>> {
         let key = super::stream::Key(self.next_stream_key.replace(self.next_stream_key.get() + 1));
-        let qs = super::stream::QuicStream::create(global, self.vtable, self, key, session_handle)?;
-        self.streams.with_mut(|v| v.push((key, qs.as_ptr())));
-        Ok(qs)
+        let qs = super::stream::QuicStream::create(global, self.vtable, this_value, key)?;
+        let root = StrongWrapper::new(qs, global);
+        self.streams.with_mut(|v| v.push((key, root)));
+        Ok(qs.payload_guard())
     }
     pub(super) fn remove_stream(&self, key: super::stream::Key) {
         self.streams.with_mut(|v| v.retain(|&(k, _)| k != key));
@@ -672,12 +658,12 @@ impl QuicSession {
         stat.add(1);
     }
 
-    pub(super) fn create_remote_stream(
+    pub(super) fn create_remote_stream<'a>(
         &self,
-    ) -> Option<WrapperGuard<'_, super::stream::QuicStream>> {
-        // SAFETY: sessions only exist on the JS thread of this realm.
-        let global = unsafe { self.global.get().as_ref() }?;
-        match self.create_stream(global, self.handle()) {
+        global: &'a JSGlobalObject,
+    ) -> Option<WrapperGuard<'a, super::stream::QuicStream>> {
+        let this_value = JsLocal::new(JsHeap::from_global(global), self.handle()).as_wrapper()?;
+        match self.create_stream(global, this_value) {
             Ok(qs) => Some(qs),
             Err(e) => {
                 crate::dispatch::fold(Err(e));
@@ -728,14 +714,13 @@ impl QuicSession {
         }
     }
 
-    fn stream_ptr(&self, key: super::stream::Key) -> Option<*mut super::stream::QuicStream> {
-        let streams = self.streams.get();
-        streams.iter().find_map(|&(k, s)| (k == key).then_some(s))
-    }
-    fn live_stream(&self, key: super::stream::Key) -> Option<&super::stream::QuicStream> {
-        // SAFETY: teardown unregisters a stream before freeing it, so a
-        // registered pointer is live on the JS thread.
-        self.stream_ptr(key).map(|stream| unsafe { &*stream })
+    fn live_stream(
+        &self,
+        key: super::stream::Key,
+    ) -> Option<WrapperGuard<'_, super::stream::QuicStream>> {
+        let mut streams = self.streams.get().iter();
+        streams
+            .find_map(|(stream_key, stream)| (*stream_key == key).then(|| stream.payload_guard()))
     }
 
     pub(super) fn apply_peer_datagram_budget(&self) {
@@ -778,7 +763,7 @@ impl QuicSession {
             callbacks::call(global, "onSessionTicket", self.handle(), &[buf]);
         }
         if let (Some(&(at, _)), Some(endpoint)) =
-            (self.pending_tickets.get().front(), self.endpoint_ref())
+            (self.pending_tickets.get().front(), self.endpoint.get())
         {
             endpoint.request_pass_at(at);
         }
@@ -786,10 +771,6 @@ impl QuicSession {
 
     pub(super) fn process_events(&self, global: &JSGlobalObject, mut defer_closes: bool) {
         self.refresh_conn_stats();
-        // Every callback below can run user JS that destroys this session
-        // (dropping the wrapper Strong) and can trigger GC, so hold a Strong
-        // for the duration -- `deliver_pending_tickets` touches `self` after.
-        let _keep_alive = Strong::create(self.handle(), global);
         self.deliver_pending_tickets(global);
         // node leaves a microtask window between a session's lifecycle events
         // and its close; the loop driver can batch a whole exchange into one
@@ -889,7 +870,7 @@ impl QuicSession {
                 if let Some(stream) = self.live_stream(stream)
                     && stream.was_pending()
                 {
-                    let handle = stream.handle();
+                    let handle = stream.to_js();
                     callbacks::call(global, "onStreamAvailable", handle, &[]);
                 }
             }
@@ -922,7 +903,7 @@ impl QuicSession {
                 if stream.is_announce_suppressed() {
                     return Ok(());
                 }
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 // Direction (0=bidi, 1=uni) is bit 1 of the stream id
                 // (RFC 9000 §2.1).
                 let id = stream.stream_id();
@@ -978,7 +959,7 @@ impl QuicSession {
                 else {
                     return Ok(());
                 };
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 let err = make_application_error(global, code)?;
                 {
                     callbacks::call(global, "onStreamReset", handle, &[err]);
@@ -994,7 +975,7 @@ impl QuicSession {
                 let Some(stream) = self.live_stream(stream) else {
                     return Ok(());
                 };
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 callbacks::call(global, "onStreamTrailers", handle, &[]);
             }
             SessionEvent::StreamHeaders {
@@ -1005,7 +986,7 @@ impl QuicSession {
                 let Some(stream) = self.live_stream(stream).filter(|s| s.wants_headers()) else {
                     return Ok(());
                 };
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 // Latin-1, as node does for HTTP headers. Allocate inside
                 // the closure: a collected `Vec<JSValue>` is not GC-scanned,
                 // so early strings would be collectible.
@@ -1026,14 +1007,14 @@ impl QuicSession {
                 let Some(stream) = self.live_stream(stream) else {
                     return Ok(());
                 };
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 callbacks::call(global, "onStreamDrain", handle, &[]);
             }
             SessionEvent::StreamBlocked { stream } => {
                 let Some(stream) = self.live_stream(stream).filter(|s| s.wants_block()) else {
                     return Ok(());
                 };
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 callbacks::call(global, "onStreamBlocked", handle, &[]);
             }
             SessionEvent::StreamWake { stream } => {
@@ -1216,7 +1197,7 @@ impl QuicSession {
                 if !stream.wants_stop_sending() || stream.is_announce_suppressed() {
                     return Ok(());
                 }
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 let err = make_application_error(global, code)?;
                 callbacks::call(global, "onStreamStopSending", handle, &[err]);
             }
@@ -1228,36 +1209,23 @@ impl QuicSession {
                     return Ok(());
                 }
                 // A suppressed stream was never surfaced to JS, so it gets
-                // no onStreamClose -- but it still has to leave `streams`
-                // and drop its self-root, or it lives until teardown.
+                // no onStreamClose -- but it still has to leave `streams`, or it lives until teardown.
                 if stream.is_announce_suppressed() {
                     self.remove_stream(key);
-                    stream.release_close_root();
                     return Ok(());
                 }
                 // lsquic tore it down with its connection. Leave it registered so session.destroy(error) gives it the connection's error, as in Node.
                 if self.conn.get().is_none() && stream.unfinished_at_close() {
                     return Ok(());
                 }
-                // Runs the parked reader wakeup — user JS, which may destroy
-                // this stream and let GC free it. Re-acquire before any
-                // further use; `mark_close_reported` above already fired.
+                // Runs the parked reader wakeup: user JS, which may destroy this stream.
                 stream.end_read_side(global);
                 let Some(stream) = self.live_stream(key) else {
                     return Ok(());
                 };
-                let handle = stream.handle();
+                let handle = stream.to_js();
                 callbacks::call(global, "onStreamClose", handle, &[JSValue::UNDEFINED]);
-                // onStreamClose is user JS too: re-acquire before the
-                // `release_close_root` below, as above.
-                let Some(stream) = self.live_stream(key) else {
-                    return Ok(());
-                };
                 self.remove_stream(key);
-                // Nothing else reaches this stream now, so drop the
-                // self-root; `stream` stays valid because the retain above
-                // only dropped a pointer.
-                stream.release_close_root();
             }
         }
         Ok(())
@@ -1268,7 +1236,7 @@ impl QuicSession {
             return;
         }
         let cert_ok = {
-            if let Some(endpoint) = self.endpoint_ref().filter(|_| ok && self.is_server()) {
+            if let Some(endpoint) = self.endpoint.get().filter(|_| ok && self.is_server()) {
                 let verify_client = endpoint.server_verify_client.get();
                 !verify_client
                     || self
@@ -1483,10 +1451,8 @@ impl QuicSession {
             .filter(|r| !r.is_empty())
             .map(|r| bun_string_jsc::create_utf8_for_js(global, &r).or_report())
             .unwrap_or(JSValue::UNDEFINED);
-        let endpoint = self.endpoint.get();
-        if !endpoint.is_null() {
-            // SAFETY: endpoint is alive (endpoint_js Strong still held).
-            unsafe { (*endpoint).unregister_session(core::ptr::from_ref(self).cast_mut()) };
+        if let Some(endpoint) = self.endpoint.get() {
+            endpoint.unregister_session(self);
         }
         callbacks::call(
             global,
@@ -1501,26 +1467,12 @@ impl QuicSession {
         );
     }
 
-    pub(super) fn teardown(&self, _global: &JSGlobalObject) {
+    pub(super) fn teardown(&self, global: &JSGlobalObject) {
         if self.destroyed.replace(true) {
             return;
         }
-        let streams = self.streams.with_mut(core::mem::take);
-        // Each `teardown` can run user JS that destroys a later entry and
-        // lets GC free it mid-loop; the taken Vec is not a GC root, so
-        // root every wrapper up front.
-        let rooted: Vec<_> = streams
-            .into_iter()
-            .map(|(_, qs)| {
-                // SAFETY: entries are live here -- a stream is only downgraded
-                // after `remove_stream` drops it from `self.streams`.
-                // The reference is kept next to the root that holds the stream from here on.
-                let qs = unsafe { &*qs };
-                (Strong::create(qs.handle(), _global), qs)
-            })
-            .collect();
-        for (_, qs) in &rooted {
-            qs.teardown(_global);
+        for (_, stream) in &self.streams.with_mut(core::mem::take) {
+            stream.payload().teardown(global);
         }
         self.pending_local_bidi.with_mut(VecDeque::clear);
         self.pending_local_uni.with_mut(VecDeque::clear);
@@ -1528,14 +1480,9 @@ impl QuicSession {
         // Without a ctx, the handshake logs no keys and `on_new_conn` drops the promoted conn.
         self.mini_conn.detach();
         self.events.with_mut(Vec::clear);
-        let ep = self.endpoint.replace(null_mut());
-        if !ep.is_null() {
-            // SAFETY: endpoint is alive (endpoint_js Strong held below). Its
-            // `process()` re-validates against this set, so removing here is
-            // what makes the pointer it snapshotted safe to skip.
-            unsafe { (*ep).unregister_session(core::ptr::from_ref(self).cast_mut()) };
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.unregister_session(self);
         }
-        self.endpoint_js.clear();
         self.application_options_js.clear();
         self.this_value.downgrade();
     }
@@ -1626,17 +1573,13 @@ impl QuicSession {
 
     /// True if lsquic has opened a stream. Like Node, pending streams don't delay a graceful close.
     fn has_opened_stream(&self) -> bool {
-        self.streams.get().iter().any(|&(_, s)| {
-            // SAFETY: pointers in `streams` are unregistered before their
-            // owner is destroyed (registry invariant).
-            unsafe { !(*s).is_pending() }
-        })
+        (self.streams.get().iter()).any(|(_, stream)| !stream.payload().is_pending())
     }
 
     fn any_stream_undelivered(&self) -> bool {
-        self.streams.get().iter().any(|&(_, s)| {
-            // SAFETY: as in `has_opened_stream`.
-            unsafe { !(*s).is_pending() && (*s).has_undelivered_outbound() }
+        self.streams.get().iter().any(|(_, stream)| {
+            let stream = stream.payload();
+            !stream.is_pending() && stream.has_undelivered_outbound()
         })
     }
 
@@ -1676,7 +1619,7 @@ impl QuicSession {
                     self.report_close(global);
                 }
             } else {
-                let scope_held = self.endpoint_ref().is_some_and(|ep| ep.scope_held());
+                let scope_held = self.endpoint.get().is_some_and(|ep| ep.scope_held());
                 if scope_held {
                     self.pending_graceful.set(Some((kind, code, reason)));
                 } else {
@@ -1703,7 +1646,7 @@ impl QuicSession {
                 // close was applied then, so the engines are not driven.
                 match self.close_with_options(global, options) {
                     Ok(()) => {
-                        if let Some(endpoint) = self.endpoint_ref() {
+                        if let Some(endpoint) = self.endpoint.get() {
                             endpoint.drive_engines_once();
                         }
                     }
@@ -1713,7 +1656,7 @@ impl QuicSession {
                 // Node's server acks the packet that triggered the destroying
                 // callback.
                 c.ack_now();
-                if let Some(endpoint) = self.endpoint_ref() {
+                if let Some(endpoint) = self.endpoint.get() {
                     endpoint.drive_engines_once();
                 }
                 if let Some(c) = self.conn() {
@@ -1743,7 +1686,7 @@ impl QuicSession {
         let direction = direction.to_js();
         let body = body.to_js();
         let unidirectional = direction.get_number() == Some(1.0);
-        let qs = self.create_stream(global, this_value.to_js())?;
+        let qs = self.create_stream(global, this_value)?;
         let key = qs.key;
         if unidirectional {
             self.pending_local_uni.with_mut(|q| q.push_back(key));
@@ -2036,19 +1979,6 @@ impl QuicSession {
             Some(tp) => Self::transport_params_to_js(global, tp),
             None => Ok(JSValue::UNDEFINED),
         }
-    }
-
-    /// Replaces `on_conn_closed` after `QuicEndpoint::detach_for_finalize`.
-    /// SAFETY: as `on_conn_closed`.
-    pub(super) unsafe extern "C" fn on_closed_detached(&self) {
-        // `endpoint` and `streams` may be freed, so only touch `conn`.
-        self.conn.clear();
-    }
-
-    /// Replaces `on_mini_conn_failed` after `QuicEndpoint::detach_for_finalize`.
-    /// SAFETY: as `on_mini_conn_failed`.
-    pub(super) unsafe extern "C" fn on_mini_conn_failed_detached(&self, _code: u64) {
-        self.mini_conn.clear();
     }
 }
 

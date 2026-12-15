@@ -182,7 +182,7 @@ fn create_embedded_template(
     Some(template)
 }
 
-/// A native addon may load libraries by a path relative to itself, so it keeps its path from the root directory.
+/// A native addon may load libraries by a path relative to itself, and code may look for it with `node:fs`, so it keeps its path from the root directory, also above it.
 fn name_under_root(
     context: &BuildContext,
     file: &SourceFile<'_>,
@@ -191,7 +191,7 @@ fn name_under_root(
     let path_from_root = || {
         let working_directory = Fs::FileSystem::get().top_level_dir();
         let relative = relative_path(working_directory, &context.options().root_dir, file.path)?;
-        (!relative.starts_with(b"..")).then(|| posix_path(&relative))
+        (!bun_paths::is_absolute(&relative)).then(|| posix_path(&relative))
     };
     let kept = Some(())
         .filter(|()| file.loader == Loader::Napi)
@@ -364,6 +364,29 @@ mod tests {
         assert!(name.starts_with(b"./a-"));
         assert!(name.ends_with(b".png"));
         assert_eq!(name.len(), b"./a-".len() + 8 + b".png".len());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn addon_keeps_its_path_from_the_root() {
+        let name_of_addon = |path: &'static [u8]| {
+            let configure = |options: &mut BundleOptions<'_>| {
+                options.root_dir = Box::from(&b"/p/src"[..]);
+            };
+            with_test_context(configure, |context| {
+                let file = SourceFile {
+                    path,
+                    contents: b"addon",
+                    loader: Loader::Napi,
+                };
+                embedded_name(context, &file, ContentHasher::run(file.contents))
+            })
+        };
+        assert_eq!(name_of_addon(b"/p/src/lib/a.node"), b"lib/a.node");
+        assert_eq!(
+            name_of_addon(b"/p/node_modules/a/a.node"),
+            b"../node_modules/a/a.node"
+        );
     }
 
     #[test]

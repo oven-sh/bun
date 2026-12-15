@@ -38,17 +38,16 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         unsafe { (bun_ptr::detach_lifetime_ref(options.arena), &*log.as_ptr()) };
     let unresolved_view = options.framework.as_bundler_view();
     let init_transpiler = |renderer, bundler_options| {
-        (options.framework)
-            .init_transpiler(
-                arena,
-                transpiler_log,
-                bake::Mode::Development,
-                renderer,
-                &unresolved_view,
-                bundler_options,
-                global.bun_vm().transpiler.get().options.cli_args(),
-            )
-            .map_err(|err| global.throw_error(err, generic_action))
+        let initialized = options.framework.init_transpiler(
+            arena,
+            transpiler_log,
+            bake::Mode::Development,
+            renderer,
+            &unresolved_view,
+            bundler_options,
+            global.bun_vm().transpiler.borrow().options.cli_args(),
+        );
+        initialized.map_err(|err| global.throw_error(err, generic_action))
     };
     let server_transpiler = init_transpiler(bake::Graph::Server, &options.bundler_options.server)?;
     let client_transpiler = init_transpiler(bake::Graph::Client, &options.bundler_options.client)?;

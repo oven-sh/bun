@@ -577,7 +577,7 @@ impl ServerConfig {
             bundler_options,
         };
 
-        let o = &vm.transpiler.get().options.transform_options;
+        let o = &vm.transpiler.borrow().options.transform_options;
 
         match o.serve_env_behavior {
             DotEnvBehavior::prefix => {
@@ -621,10 +621,8 @@ impl ServerConfig {
         }
         self.bake = new_config.bake.take();
         if self.bake.is_none() {
-            let framework = global
-                .bun_vm()
-                .transpiler
-                .with_mut(|t| crate::bake::Framework::auto(&mut t.resolver, Vec::new()));
+            let framework =
+                crate::bake::Framework::auto(&mut global.bun_vm().resolver_mut(), Vec::new());
             self.bake = Some(Self::dev_server_options(
                 global.bun_vm(),
                 framework,
@@ -650,7 +648,8 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: if let Some(hmr) = vm.transpiler.get().options.transform_options.serve_hmr
+            development: if let Some(hmr) =
+                vm.transpiler.borrow().options.transform_options.serve_hmr
             {
                 if !hmr {
                     DevelopmentOption::DevelopmentWithoutHmr
@@ -673,7 +672,7 @@ impl ServerConfig {
             args.development = DevelopmentOption::Production;
         }
 
-        if vm.transpiler.get().options.production || process_env_is_production(global)? {
+        if vm.transpiler.borrow().options.production || process_env_is_production(global)? {
             args.development = DevelopmentOption::Production;
         }
 
@@ -689,14 +688,14 @@ impl ServerConfig {
                 }
             }
 
-            if let Some(port) = vm.transpiler.get().options.transform_options.port {
+            if let Some(port) = vm.transpiler.borrow().options.transform_options.port {
                 break 'brk port;
             }
 
             3000
         };
 
-        if let Some(origin) = &vm.transpiler.get().options.transform_options.origin {
+        if let Some(origin) = &vm.transpiler.borrow().options.transform_options.origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
         }
 
@@ -957,19 +956,17 @@ impl ServerConfig {
                 if args.development.is_hmr_enabled() {
                     let mut bundler_options = crate::bake::SplitBundlerOptions::default();
                     let bake_framework = vm.bake_framework.get();
-                    let transpiler = &vm.transpiler;
                     let framework = match bake_framework {
                         Some(object) if bake_pages => {
                             crate::bake::Framework::from_js(object, global, &mut bundler_options)?
                         }
-                        _ if bake_pages => transpiler
-                            .with_mut(|t| crate::bake::Framework::bake_pages(&mut t.resolver)),
-                        _ => transpiler.with_mut(|t| {
-                            crate::bake::Framework::auto(
-                                &mut t.resolver,
-                                core::mem::take(&mut init_ctx.framework_router_list),
-                            )
-                        }),
+                        _ if bake_pages => {
+                            crate::bake::Framework::bake_pages(&mut vm.resolver_mut())
+                        }
+                        _ => crate::bake::Framework::auto(
+                            &mut vm.resolver_mut(),
+                            core::mem::take(&mut init_ctx.framework_router_list),
+                        ),
                     };
 
                     args.bake = Some(Self::dev_server_options(vm, framework, bundler_options));

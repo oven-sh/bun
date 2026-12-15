@@ -435,9 +435,8 @@ impl Snapshots {
     }
 
     fn parse_file(&mut self, snapshot_file_path: &[u8]) -> Result<(), Error> {
-        let vm = VirtualMachine::get();
-        let mut opts =
-            js_parser::ParserOptions::init(vm.transpiler.get().options.jsx.clone(), bun_ast::Loader::Js);
+        let options = &VirtualMachine::get().transpiler.borrow().options;
+        let mut opts = js_parser::ParserOptions::init(options.jsx.clone(), bun_ast::Loader::Js);
         opts.features.no_macros = true;
         // Thread a per-call arena — js_parser is bump-allocated.
         let arena = bun_alloc::Arena::new();
@@ -449,7 +448,7 @@ impl Snapshots {
             opts,
             &temp_log,
             &source,
-            &vm.transpiler.get().options.define,
+            &options.define,
             &arena,
         )?;
 
@@ -845,15 +844,16 @@ impl Snapshots {
                         lexer.step();
                     }
                     lexer.next()?;
+                    let options = &vm.transpiler.borrow().options;
                     // `ParserOptions` isn't `Clone`; rebuild per-iteration.
                     let opts = js_parser::ParserOptions::init(
-                        vm.transpiler.get().options.jsx.clone(),
+                        options.jsx.clone(),
                         bun_ast::Loader::Js,
                     );
                     let mut parser = js_parser::TSXParser::init(
                         &arena,
                         &source,
-                        &vm.transpiler.get().options.define,
+                        &options.define,
                         lexer,
                         opts,
                     );

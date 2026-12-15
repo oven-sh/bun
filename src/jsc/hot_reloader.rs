@@ -42,11 +42,10 @@ pub fn enable_hot_module_reloading(
             trigger_file,
             ..Default::default()
         },
-        ..HotReloader::new(vm.transpiler.get())
+        ..HotReloader::new(&vm.transpiler.borrow())
     };
     let watcher = reloader.start();
-    vm.transpiler
-        .with_mut(|t| t.resolver.watcher = Some(Arc::clone(&watcher)));
+    vm.resolver_mut().watcher = Some(Arc::clone(&watcher));
     vm.bun_watcher.set(Some(watcher));
 }
 

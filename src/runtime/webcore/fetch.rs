@@ -140,7 +140,7 @@ fn s3_credentials_for_fetch(global_this: &JSGlobalObject) -> bun_s3_signing::S3C
         global_this
             .bun_vm()
             .transpiler
-            .get()
+            .borrow()
             .env_mut()
             .get_s3_credentials(),
     )

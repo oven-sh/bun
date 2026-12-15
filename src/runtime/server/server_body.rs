@@ -33,7 +33,7 @@ use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
-    PendingAbortSignal, StringJsc as _, VirtualMachine,
+    PendingAbortSignal, StringJsc as _,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -153,9 +153,8 @@ pub(crate) mod BunInfo {
         }
     }
 
-    /// `_transpiler` is an unused witness; expressions allocate from the
-    /// global expr `Store` used by `Expr::init`.
-    pub(crate) fn generate<B>(_transpiler: B) -> Result<Expr, crate::Error> {
+    /// Expressions allocate from the global expr `Store` used by `Expr::init`.
+    pub(crate) fn generate() -> Expr {
         let info = BunInfo {
             bun_version: Global::package_json_version.as_bytes(),
             platform: generate_platform::for_os(),
@@ -183,14 +182,14 @@ pub(crate) mod BunInfo {
             prop(b"bun_version", str_expr(info.bun_version)),
             prop(b"platform", platform_expr),
         ]);
-        Ok(Expr::init(
+        Expr::init(
             E::Object {
                 properties: root_props,
                 is_single_line: false,
                 ..E::Object::default()
             },
             Loc::EMPTY,
-        ))
+        )
     }
 }
 
@@ -611,14 +610,6 @@ impl ServePlugins {
         let ServePluginsState::Unqueued(plugin_list) = &unqueued else {
             unreachable!()
         };
-        let bunfig_path: &[u8] = &global.bun_vm().transpiler.get().options.bunfig_path;
-        // With no bunfig.toml, only `bake.config.ts` has plugins: their root is the project.
-        let bunfig_folder: &[u8] = if bunfig_path.is_empty() {
-            FileSystem::get().top_level_dir()
-        } else {
-            bun_paths::dirname_or_root(bunfig_path)
-        };
-
         let plugin = JSBundler::OwnedPlugin::new(global, JSBundler::BunPluginTarget::Browser);
         let mut bunstring_array: Vec<StringView<'_>> = Vec::with_capacity(plugin_list.len());
         for raw_plugin in plugin_list {
@@ -633,12 +624,21 @@ impl ServePlugins {
                 plugin_js_array.push(global, config_plugin)?;
             }
         }
-        let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
+        let bunfig_folder = {
+            let bunfig_path: &[u8] = &global.bun_vm().transpiler.borrow().options.bunfig_path;
+            // With no bunfig.toml, only `bake.config.ts` has plugins: their root is the project.
+            BunString::clone_utf8(if bunfig_path.is_empty() {
+                FileSystem::get().top_level_dir()
+            } else {
+                bun_paths::dirname_or_root(bunfig_path)
+            })
+        };
+        let bunfig_folder = bunfig_folder.into_js(global)?;
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
             jsc::host_fn::from_js_host_call(global, || {
-                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
+                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder)
             })?
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {
@@ -1960,10 +1960,9 @@ impl<const SSL: bool> NewServer<SSL> {
         let buffer_writer = bun_js_printer::BufferWriter::init();
         let mut writer = bun_js_printer::BufferPrinter::init(buffer_writer);
         let source = bun_ast::Source::init_empty_file(b"info.json");
-        let transpiler = VirtualMachine::VirtualMachine::get().transpiler.get();
         let _ = bun_js_printer::print_json(
             &mut writer,
-            BunInfo::generate(transpiler).expect("unreachable"),
+            BunInfo::generate(),
             &source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,
@@ -2069,7 +2068,7 @@ impl<const SSL: bool> NewServer<SSL> {
         self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !self.vm().transpiler.get().options.cli_args().silent
+            && !self.vm().transpiler.borrow().options.cli_args().silent
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.

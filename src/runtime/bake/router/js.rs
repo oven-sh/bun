@@ -87,8 +87,11 @@ impl JSFrameworkRouter {
                 files,
                 stored_parse_errors,
             };
-            (global.bun_vm().transpiler)
-                .with_mut(|t| router.scan(TypeIndex::init(0), &mut t.resolver, &mut ctx))?;
+            router.scan(
+                TypeIndex::init(0),
+                &mut global.bun_vm().resolver_mut(),
+                &mut ctx,
+            )?;
         }
 
         if !jsfr.stored_parse_errors.is_empty() {

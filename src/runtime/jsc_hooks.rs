@@ -503,8 +503,9 @@ fn load_preloads(
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
 
-    let options = &vm.transpiler.get().options;
-    if options.rewrite_jest_for_tests && options.vitest_globals {
+    if vm.transpiler.borrow().options.rewrite_jest_for_tests
+        && vm.transpiler.borrow().options.vitest_globals
+    {
         bun_removable_features::call_removable!(
             Test,
             Abort,
@@ -552,7 +553,6 @@ fn continue_load<'a>(
         return Ok(load);
     }
     let kept_for_this_run = vm.end_preloads();
-    let transpiler = vm.transpiler.as_ptr();
 
     // Under --isolate each test file gets
     // a fresh global, so preloads must re-execute for every file. Otherwise,
@@ -567,15 +567,13 @@ fn continue_load<'a>(
         vm.preload.with_mut(Vec::clear);
     }
 
-    // SAFETY: nothing up the stack borrows the options; each access ends within its statement.
-    unsafe {
-        (*transpiler).options.test_file_imports_vitest = false;
-        if (*transpiler).options.rewrite_jest_for_tests {
-            (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
-                crate::test_runner::jest::Jest::own_globals(global)
-            })
-            .map_err(|_| bun_jsc::CrateError::JSError)?;
-        }
+    vm.transpiler.borrow_mut().options.test_file_imports_vitest = false;
+    if vm.transpiler.borrow().options.rewrite_jest_for_tests {
+        let own_globals = removable_body_behind_value!(Test, {
+            crate::test_runner::jest::Jest::own_globals(global)
+        })
+        .map_err(|_| bun_jsc::CrateError::JSError)?;
+        vm.transpiler.borrow_mut().options.own_test_globals = own_globals;
     }
 
     vm.load_after_preloads(then)
@@ -629,7 +627,6 @@ fn import_preload<'a>(
     top_level_dir: &[u8],
 ) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
     let global = vm.global();
-    let transpiler = vm.transpiler.as_ptr();
     let global_cache = if vm.standalone_module_graph.is_none() {
         GlobalCache::read_only
     } else {
@@ -647,15 +644,13 @@ fn import_preload<'a>(
         bun_core::StringView::from_bytes(normalized)
     } else {
         // ── resolve ─────────────────────────────────────────────────────
-        // SAFETY: nothing up the stack borrows the resolver.
-        let mut result = match unsafe {
-            (*transpiler).resolver.resolve_and_auto_install(
-                top_level_dir,
-                normalized,
-                ImportKind::Stmt,
-                global_cache,
-            )
-        } {
+        let resolved = vm.resolver_mut().resolve_and_auto_install(
+            top_level_dir,
+            normalized,
+            ImportKind::Stmt,
+            global_cache,
+        );
+        let mut result = match resolved {
             ResolveResultUnion::Success(r) => r,
             ResolveResultUnion::Failure(e) => {
                 vm.log.add_error_fmt(
@@ -691,8 +686,7 @@ fn import_preload<'a>(
             .set(bun_watcher::Watcher::get_hash(path_text));
         let imports_vitest =
             crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
-        // SAFETY: nothing up the stack borrows the options.
-        unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        vm.transpiler.borrow_mut().options.test_file_imports_vitest = imports_vitest;
         bun_core::StringView::from_bytes(path_text)
     };
     // Report a preload that fails to resolve the same way as one that fails to load.
@@ -1088,8 +1082,7 @@ mod without_on_load_plugins {
             normalize_specifier(jsc_vm, specifier_str);
         let mut path = Fs::Path::init(normalized_file_path_from_specifier);
 
-        // SAFETY: this runs on the JS thread, and the borrow of `loaders` ends with this statement.
-        let mut loader = path.loader(unsafe { &(*jsc_vm.transpiler.as_ptr()).options.loaders });
+        let mut loader = path.loader(&jsc_vm.transpiler.borrow().options.loaders);
         let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
         let suffix = ImportSuffix::find(query, loader);
 
@@ -1941,7 +1934,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             let mut cache = RuntimeTranspilerCache::default();
 
-            let transpiler = jsc_vm.transpiler.as_ptr();
             let is_node_override = !DATA_ONLY && specifier.starts_with(node_fallbacks::IMPORT_PATH);
 
             let has_any_macro_remappings = !DATA_ONLY && jsc_vm.has_any_macro_remappings.get();
@@ -1954,7 +1946,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // the outer map can't be `clone()`d generically. Re-key
                 // shallowly here matching `bun_bundler::transpiler` and treat
                 // the inner OOM as a process-fatal alloc failure.
-                let src = &jsc_vm.transpiler.get().options.macro_remap;
+                let src = &jsc_vm.transpiler.borrow().options.macro_remap;
                 if src.is_empty() {
                     // Hot path: a module with no `--define`/`with { type: "macro" }`
                     // remappings skips the per-entry re-key + per-value fallible
@@ -2014,8 +2006,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         .is_some_and(|d| d.set_breakpoint_on_first_line)
                     && bun_jsc::runtime_transpiler_store::set_break_point_on_first_line();
 
-                let options = &jsc_vm.transpiler.get().options;
                 let mut data_url_body = Vec::new();
+                let mut transpiler = jsc_vm.transpiler.borrow_mut();
+                let options = &transpiler.options;
                 let mut parse_options = ParseOptions {
                     arena: &arena_guard.1,
                     log: args.log,
@@ -2060,7 +2053,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     replace_exports: None,
                 };
                 let own = jsc_vm.log.redirect_to(args.log, || {
-                    (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path.text, loader))
+                    transpiler.find_aot_package_config(path.text, loader)
                 });
                 if let Some(own) = own {
                     parse_options.apply_aot_package_config(&own);
@@ -2071,24 +2064,17 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // dispatch at runtime via the const-generic bool.
                 let return_file_only = disable_transpilying || loader == L::Json;
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
-                    // SAFETY: JS thread; a data file runs no script.
-                    let transpiler = unsafe { &mut *transpiler };
                     if return_file_only {
                         transpiler.parse_data_file::<true>(parse_options)
                     } else {
                         transpiler.parse_data_file::<false>(parse_options)
                     }
                 } else if return_file_only {
-                    // SAFETY: JS thread; reading the file runs no script.
-                    unsafe {
-                        (*transpiler).parse_maybe_return_file_only::<true>(parse_options, None)
-                    }
+                    transpiler.parse_maybe_return_file_only::<true>(parse_options, None)
                 } else {
-                    // SAFETY: JS thread, and a parse runs no script on it.
-                    unsafe {
-                        (*transpiler).parse_maybe_return_file_only::<false>(parse_options, None)
-                    }
+                    transpiler.parse_maybe_return_file_only::<false>(parse_options, None)
                 };
+                drop(transpiler);
 
                 // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
                 let Some(mut parse_result) = ({ parse_result }) else {
@@ -2149,7 +2135,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 if is_main && !disable_transpilying {
                     jsc_vm.has_loaded.set(true);
                 }
-                let is_bun_test = jsc_vm.transpiler.get().options.rewrite_jest_for_tests;
+                let is_bun_test = jsc_vm.transpiler.borrow().options.rewrite_jest_for_tests;
                 if (is_main || is_preload) && !disable_transpilying && is_bun_test {
                     let imports_vitest = cache.imports_vitest()
                         || parse_result
@@ -2158,8 +2144,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                             .as_slice()
                             .iter()
                             .any(|record| record.path.text == b"vitest");
-                    // SAFETY: a field write on the JS thread.
-                    unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+                    let options = &mut jsc_vm.transpiler.borrow_mut().options;
+                    options.test_file_imports_vitest = imports_vitest;
                 }
 
                 let source = &parse_result.source;
@@ -2341,10 +2327,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // correct evaluation context on cache hits.
                     let tag = if system == ModuleSystem::CommonJs && source.path.is_file() {
                         let dir_info = jsc_vm.log.redirect_to(args.log, || {
-                            // SAFETY: JS thread;
-                            // `read_dir_info` is re-entrant on the JS
-                            // thread and returns a stable cache slot.
-                            unsafe { (*transpiler).resolver.read_dir_info(source.path.name().dir) }
+                            jsc_vm.resolver_mut().read_dir_info(source.path.name().dir)
                         });
                         let pkg = match dir_info {
                             Ok(Some(dir_info)) => {
@@ -2377,7 +2360,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // Link import records.
                 bun_bundler::Linker::link::<false, true>(
                     args.log,
-                    &jsc_vm.transpiler.get().options,
+                    &jsc_vm.transpiler.borrow().options,
                     path,
                     &mut parse_result,
                     &jsc_vm.origin,
@@ -2417,7 +2400,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 printer.ctx.reset();
                 {
                     let mapper = jsc_vm.source_map_handler(&cache);
-                    let print_result = jsc_vm.transpiler.get().print_with_source_map(
+                    let print_result = jsc_vm.transpiler.borrow().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
                         parse_result,
@@ -2473,12 +2456,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         // A `.cjs` under `"type":"module"` still tags as `PackageJsonTypeModule`.
                         let dir = path.name().dir;
                         let module_type_ = if path.is_file() && bun_paths::is_absolute(dir) {
-                            let dir_info = jsc_vm.log.redirect_to(args.log, || {
-                                // SAFETY: JS thread; `read_dir_info` is
-                                // re-entrant on the JS thread and returns a
-                                // stable cache slot.
-                                unsafe { (*transpiler).resolver.read_dir_info(dir) }
-                            });
+                            let dir_info = jsc_vm
+                                .log
+                                .redirect_to(args.log, || jsc_vm.resolver_mut().read_dir_info(dir));
                             match dir_info {
                                 Ok(Some(dir_info)) => dir_info
                                     .package_json
@@ -2644,7 +2624,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             }
 
             if args.virtual_source.is_none() {
-                auto_watch_file(jsc_vm, path.text);
+                auto_watch_file(&jsc_vm.transpiler.borrow(), path.text);
             }
 
             // `export default <path string>`.
@@ -2742,8 +2722,8 @@ fn maybe_watch_file(
 }
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
-fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
-    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+fn auto_watch_file(transpiler: &Transpiler<'_>, path_text: &[u8]) {
+    let Some(watcher) = &transpiler.resolver.watcher else {
         return;
     };
     if !bun_paths::is_absolute(path_text) || bun_core::strings::contains(path_text, b"node_modules")
@@ -2764,12 +2744,11 @@ fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
     let _ = watcher.add_file(file, path_text, hash);
 }
 
-struct CssModuleHost<'a>(&'a VirtualMachine);
+struct CssModuleHost<'a>(&'a mut Transpiler<'static>);
 
 impl bun_bundler::css_module_graph::Host for CssModuleHost<'_> {
     fn transpiler(&mut self) -> &mut Transpiler<'static> {
-        // SAFETY: loading a CSS module runs no script, and `&mut self` bounds the borrow.
-        unsafe { self.0.transpiler.get_mut() }
+        self.0
     }
 
     fn watch(&mut self, path: &[u8]) {
@@ -2798,7 +2777,12 @@ fn css_module_exports(
         Some(source) => std::borrow::Cow::Borrowed(&*source.contents),
         None => read(path_text, log).ok_or(crate::Error::ParseError)?.into(),
     };
-    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, &contents) {
+    let loaded = load_exports(
+        &mut CssModuleHost(&mut jsc_vm.transpiler.borrow_mut()),
+        path_text,
+        &contents,
+    );
+    let exports = match loaded {
         Ok(exports) => exports,
         Err(Failure::StackOverflow) => return Err(global.throw_stack_overflow().into()),
         Err(Failure::Path(error)) => return Err(error.into()),
@@ -3234,7 +3218,7 @@ fn get_loader_and_virtual_source<'a>(
     let mut loader: Option<Loader> = if path.text.starts_with(b"data:") {
         None
     } else {
-        loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
+        loader_for_path(&path, &jsc_vm.transpiler.borrow().options.loaders)
     };
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
     let attribute_loader = type_attribute_str.and_then(Loader::from_string);
@@ -3369,8 +3353,7 @@ fn package_json_of<'a>(
     if !bun_paths::is_absolute(dir) {
         return None;
     }
-    // SAFETY: `read_dir_info` is re-entrant on the JS thread.
-    match unsafe { (*jsc_vm.transpiler.as_ptr()).resolver.read_dir_info(dir) } {
+    match jsc_vm.resolver_mut().read_dir_info(dir) {
         Ok(Some(dir_info)) => dir_info.package_json.or(dir_info.enclosing_package_json),
         _ => None,
     }
@@ -3771,8 +3754,8 @@ fn transpile_file<const DATA_ONLY: bool>(
         && !jsc_vm.runs_macros()
         && !jsc_vm.has_any_macro_remappings.get()
         && !bun_jsc::node_compile_cache::is_enabled()
-        && (jsc_vm.transpiler)
-            .with_mut(|t| t.find_aot_package_config(lr.path.text, loader))
+        && (jsc_vm.transpiler.borrow_mut())
+            .find_aot_package_config(lr.path.text, loader)
             .is_none()
     {
         let tag = match lr.package_json.map_or(module_type, |it| it.module_type) {
@@ -3821,10 +3804,11 @@ fn transpile_file<const DATA_ONLY: bool>(
                 }
             }
 
-            let aot_package_config = (jsc_vm.transpiler)
-                .with_mut(|t| t.find_aot_package_config(lr.path.text, concurrent_loader));
-            let extra_cjs_extensions =
-                (jsc_vm.transpiler.get().resolver.opts.extra_cjs_extensions).clone();
+            let mut transpiler = jsc_vm.transpiler.borrow_mut();
+            let aot_package_config =
+                transpiler.find_aot_package_config(lr.path.text, concurrent_loader);
+            let extra_cjs_extensions = transpiler.resolver.opts.extra_cjs_extensions.clone();
+            drop(transpiler);
             return jsc_vm.transpiler_store.transpile(
                 jsc_vm,
                 global,
@@ -3976,8 +3960,7 @@ pub(crate) fn transpile_as_loaded(
     let virtual_source = bun_ast::Source::init_path_string(path, source);
     let log = bun_ast::Log::init();
     let fs_path = Fs::Path::init(path);
-    let loaders = &jsc_vm.transpiler.get().options.loaders;
-    let loader = loaders.get(fs_path.name().ext).copied()?;
+    let loader = *(jsc_vm.transpiler.borrow().options.loaders).get(fs_path.name().ext)?;
     if !loader.is_java_script_like() {
         return None;
     }
@@ -4054,7 +4037,7 @@ pub(crate) extern "C" fn Bun__compiledProgramDataFileIsPrintedAsJavaScript(
     path: &bun_core::String,
 ) -> bool {
     let path = path.to_utf8();
-    let loaders = &global.bun_vm().transpiler.get().options.loaders;
+    let loaders = &global.bun_vm().transpiler.borrow().options.loaders;
     matches!(
         loader_for_path(&Fs::Path::init(path.slice()), loaders),
         Some(Loader::Text | Loader::Md)
@@ -4092,7 +4075,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     } else {
         let opt = jsc_vm
             .transpiler
-            .get()
+            .borrow()
             .options
             .loaders
             .get(path.name().ext)

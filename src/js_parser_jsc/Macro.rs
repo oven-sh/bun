@@ -299,7 +299,7 @@ fn init_vm(
     };
     let vm = VirtualMachine::init(log, options)?;
     vm.become_macro_vm();
-    vm.transpiler.with_mut(|t| t.configure_defines())?;
+    vm.transpiler.borrow_mut().configure_defines()?;
     vm.load_extra_env();
     Ok(vm)
 }

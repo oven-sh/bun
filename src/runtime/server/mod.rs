@@ -1607,7 +1607,7 @@ impl<const SSL: bool> NewServer<SSL> {
             let vm = jsc::VirtualMachine::get();
             let names = vm
                 .transpiler
-                .get()
+                .borrow()
                 .options
                 .serve_plugins
                 .clone()

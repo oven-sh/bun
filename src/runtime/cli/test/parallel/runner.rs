@@ -62,8 +62,9 @@ pub(crate) fn run_as_coordinator(
     ctx: Command::Context,
     coverage_opts: &mut CodeCoverageOptions,
 ) -> crate::Result<bool> {
+    let env = vm.transpiler.borrow().env;
     // SAFETY: env loader is initialized before the test runner runs.
-    let env = unsafe { &mut *vm.transpiler.get().env };
+    let env = unsafe { &mut *env };
     let n: u32 = u32::try_from(files.len()).unwrap();
     let k: u32 = ctx.test_options.parallel.min(n);
     if k <= 1 {

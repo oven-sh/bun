@@ -633,7 +633,7 @@ pub(crate) fn open_in_editor<'a>(
 
     EDITOR_CONTEXT.with(|cell| {
         let edit = &mut *cell.borrow_mut();
-        let env = vm.transpiler.get().env_mut();
+        let env = vm.transpiler.borrow().env_mut();
         let mut editor_choice: Option<Editor> = None;
 
         if let Some(name) = editor_name {
@@ -912,14 +912,14 @@ pub(crate) fn bun_resolve_sync_with_paths(
         return JSValue::ZERO;
     };
 
-    let transpiler = &global.bun_vm().transpiler;
-    debug_assert!(transpiler.get().resolver.custom_dir_paths.is_none());
+    let vm = global.bun_vm();
+    debug_assert!(vm.transpiler.borrow().resolver.custom_dir_paths.is_none());
     // SAFETY: `paths` borrows C++-owned BunStrings valid for the duration of
     // this synchronous resolve call; lifetime is erased for the resolver slot.
     let paths = unsafe { bun_ptr::detach_lifetime(paths) };
-    transpiler.with_mut(|t| t.resolver.custom_dir_paths = Some(paths));
+    vm.resolver_mut().custom_dir_paths = Some(paths);
     scopeguard::defer! {
-        transpiler.with_mut(|t| t.resolver.custom_dir_paths = None);
+        vm.resolver_mut().custom_dir_paths = None;
     }
 
     jsc::to_js_host_call(global, || {
@@ -1287,7 +1287,7 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
     // SAFETY: `transpiler.env` is the VM's dotenv loader, which outlives the call.
     let env_creds = crate::webcore::fetch::s3_credentials_from_env(unsafe {
-        (*vm.transpiler.get().env).get_s3_credentials()
+        (*vm.transpiler.borrow().env).get_s3_credentials()
     });
     let aws_options = match crate::webcore::s3::credentials_jsc::get_credentials_with_options(
         &env_creds,
@@ -1470,7 +1470,7 @@ pub(crate) mod environment_variables {
         // bytes stay alive; if not, they're freed now.
         *slot.ptr = None;
 
-        let env_map = &mut vm.transpiler.get().env_mut().map;
+        let env_map = &mut vm.transpiler.borrow().env_mut().map;
 
         // `delete process.env.X`
         if value.tag() == bun_core::Tag::Dead {

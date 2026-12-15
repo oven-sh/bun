@@ -1,9 +1,9 @@
+use core::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use bun_alloc::AllocError;
 use bun_bundler::Transpiler;
-use bun_bundler::options::BundleOptions;
 use bun_collections::{StringSet, index_sort};
 use bun_core::{StringOrTinyString, UnwrapOrOom as _, strings};
 use bun_output::{declare_scope, scoped_log};
@@ -26,7 +26,7 @@ pub(crate) struct Scanner<'a> {
     pub(crate) dirs_to_scan: Fifo,
     /// Paths to test files found while scanning.
     pub(crate) test_files: Vec<Interned>,
-    pub(crate) options: &'a BundleOptions<'a>,
+    transpiler: &'a RefCell<Transpiler<'static>>,
     pub(crate) has_iterated: bool,
     pub(crate) search_count: usize,
     /// The directory being iterated; its fd closes once every child `ScanEntry` has been opened.
@@ -119,7 +119,7 @@ impl DirEntryIterator for Scanner<'_> {
 
 impl<'a> Scanner<'a> {
     pub(crate) fn init(
-        transpiler: &'a Transpiler,
+        transpiler: &'a RefCell<Transpiler<'static>>,
         initial_results_capacity: usize,
     ) -> Result<Scanner<'a>, AllocError> {
         let results = Vec::with_capacity(initial_results_capacity);
@@ -128,7 +128,7 @@ impl<'a> Scanner<'a> {
             filter_names: &[],
             path_ignore_patterns: &[],
             dirs_to_scan: Fifo::new(),
-            options: &transpiler.options,
+            transpiler,
             test_files: results,
             has_iterated: false,
             search_count: 0,
@@ -382,7 +382,9 @@ impl<'a> Scanner<'a> {
 
     pub(crate) fn could_be_test_file<const NEEDS_TEST_SUFFIX: bool>(&self, name: &[u8]) -> bool {
         let extname = bun_paths::extension(name);
-        if extname.is_empty() || !self.options.loader(extname).is_javascript_like() {
+        if extname.is_empty()
+            || !(self.transpiler.borrow().options.loader(extname)).is_javascript_like()
+        {
             return false;
         }
         if !NEEDS_TEST_SUFFIX {

@@ -275,7 +275,7 @@ impl S3Client {
             global
                 .bun_vm()
                 .transpiler
-                .get()
+                .borrow()
                 .env_mut()
                 .get_s3_credentials(),
         );
@@ -707,7 +707,7 @@ impl S3Client {
             global
                 .bun_vm()
                 .transpiler
-                .get()
+                .borrow()
                 .env_mut()
                 .get_s3_credentials(),
         );

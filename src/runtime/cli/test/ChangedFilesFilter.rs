@@ -123,17 +123,17 @@ pub(crate) fn filter<'a>(
     let arena: &'static Arena = crate::cli::cli_arena();
     let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
-    let mut scan_transpiler =
-        match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
-            Ok(t) => t,
-            Err(err) => {
-                Output::err_generic(
-                    "Failed to initialize module graph scanner for --changed: {s}",
-                    (err.name(),),
-                );
-                Global::exit(1);
-            }
-        };
+    let env = vm.transpiler.borrow().env;
+    let mut scan_transpiler = match Transpiler::init(arena, log, ctx.args.clone(), Some(env)) {
+        Ok(t) => t,
+        Err(err) => {
+            Output::err_generic(
+                "Failed to initialize module graph scanner for --changed: {s}",
+                (err.name(),),
+            );
+            Global::exit(1);
+        }
+    };
     scan_transpiler.options.target = bun_ast::Target::Bun;
     // Do not follow bare specifiers into node_modules; changes there are not
     // considered local edits.

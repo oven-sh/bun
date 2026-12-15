@@ -263,17 +263,15 @@ fn start_vm(
     let vm = VirtualMachine::init(log, options).map_err(|error| failed(error.name()))?;
     // Transpile on this thread. It would only wait for the result anyway.
     vm.transpiler_store.enabled.set(false);
-    vm.transpiler
-        .with_mut(|t| {
-            t.resolver.env_loader = NonNull::new(t.env);
-            t.options.env.behavior =
-                bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
-            // Same as for config files: see `run_script` in `lint_command.rs`.
-            t.options.env.disable_default_env_files = true;
-            t.resolver.opts.packages_require_like_node();
-            t.configure_defines()
-        })
-        .map_err(|error| failed(error.name()))?;
+    let mut transpiler = vm.transpiler.borrow_mut();
+    transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+    transpiler.options.env.behavior =
+        bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
+    // Same as for config files: see `run_script` in `lint_command.rs`.
+    transpiler.options.env.disable_default_env_files = true;
+    transpiler.resolver.opts.packages_require_like_node();
+    (transpiler.configure_defines()).map_err(|error| failed(error.name()))?;
+    drop(transpiler);
     vm.load_extra_env();
     Ok(())
 }

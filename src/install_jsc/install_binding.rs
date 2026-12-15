@@ -27,11 +27,11 @@ pub(crate) fn parse_lockfile(cx: &mut JsScope<'_>, cwd: &[u8]) -> bun_jsc::JsRes
     let lockfile_path = bun_paths::Path::resolve(&[cwd, b"bun.lockb"]);
 
     let vm = global.bun_vm();
-    vm.transpiler.with_mut(|t| {
-        if t.resolver.env_loader.is_none() {
-            t.resolver.env_loader = NonNull::new(t.env);
-        }
-    });
+    let mut transpiler = vm.transpiler.borrow_mut();
+    if transpiler.resolver.env_loader.is_none() {
+        transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+    }
+    drop(transpiler);
 
     let manager = vm
         .package_manager()

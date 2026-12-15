@@ -105,34 +105,35 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     let vm = VirtualMachine::init_bake(ctx.log, vm_options)?;
 
     vm.preload.set(ctx.preloads.clone());
-    vm.transpiler.with_mut(|b| {
-        b.resolver.install = ctx.install.take();
-        b.resolver.opts.global_cache = ctx.debug.global_cache;
-        b.resolver.package_manager_log = Some(ctx.log);
+    {
+        let transpiler = &mut *vm.transpiler.borrow_mut();
+        transpiler.resolver.install = ctx.install.take();
+        transpiler.resolver.opts.global_cache = ctx.debug.global_cache;
+        transpiler.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
-        b.resolver.opts.install_preference = offline;
-        b.options.global_cache = b.resolver.opts.global_cache;
-        b.options.install_preference = offline;
-        // SAFETY: `b.env` is the Transpiler-owned `*mut Loader`; store it
+        transpiler.resolver.opts.install_preference = offline;
+        transpiler.options.global_cache = transpiler.resolver.opts.global_cache;
+        transpiler.options.install_preference = offline;
+        // SAFETY: `transpiler.env` is the Transpiler-owned `*mut Loader`; store it
         // as `NonNull` (not `&Loader`) because `configure_defines()` below
         // reborrows the same allocation as `&mut Loader` via `run_env_loader()`,
         // which would alias a live `&Loader` here. The Loader outlives the
         // resolver (process-lifetime singleton).
-        b.resolver.env_loader = NonNull::new(b.env);
-        b.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
-        b.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
-        b.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
+        transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+        transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
+        transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
+        transpiler.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
         // Note: `bun_resolver::options::BundleOptions` has no
         // `minify_identifiers`/`minify_whitespace` fields; resolver.opts does
         // not carry them (the resolver never reads them).
-        b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
-    });
+        transpiler.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
+    }
     match &ctx.debug.macros {
         MacroOptions::Disable => {
-            vm.transpiler.with_mut(|t| t.options.no_macros = true);
+            vm.transpiler.borrow_mut().options.no_macros = true;
         }
         MacroOptions::Map(macros) => {
             // Note: the two map types are nominally
@@ -147,11 +148,11 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
                 }
                 remap.insert(pkg.as_ref(), entry);
             }
-            vm.transpiler.with_mut(|t| t.options.macro_remap = remap);
+            vm.transpiler.borrow_mut().options.macro_remap = remap;
         }
         MacroOptions::Unspecified => {}
     }
-    if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
+    if vm.transpiler.borrow_mut().configure_defines().is_err() {
         fail_with_build_error(vm);
     }
     bun_http::async_http::load_env(vm.log, vm.env_loader());
@@ -235,13 +236,12 @@ fn build_with_vm(
         unresolved_config_entry_point = prefixed;
     }
 
-    let config_entry_point = match vm.transpiler.with_mut(|t| {
-        t.resolver.resolve(
-            cwd,
-            &unresolved_config_entry_point,
-            bun_ast::ImportKind::EntryPointBuild,
-        )
-    }) {
+    let resolved = vm.resolver_mut().resolve(
+        cwd,
+        &unresolved_config_entry_point,
+        bun_ast::ImportKind::EntryPointBuild,
+    );
+    let config_entry_point = match resolved {
         Ok(r) => r,
         Err(err) => {
             if err == bun_resolver::Error::ModuleNotFound {
@@ -360,7 +360,7 @@ fn build_with_vm(
             renderer,
             &unresolved_view,
             bundler_options,
-            vm.transpiler.get().options.cli_args(),
+            vm.transpiler.borrow().options.cli_args(),
         )
     };
     let mut server_transpiler =

@@ -194,7 +194,7 @@ impl JSBundleCompletionTask {
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
             env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
-            cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
+            cli_args: Arc::clone(vm.transpiler.borrow().options.cli_args()),
             log: bun_ast::Log::init(),
             result: Err(bun_bundler::Error::BuildFailed),
             plugins,

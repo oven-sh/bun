@@ -1978,9 +1978,8 @@ impl<'a> Repl<'a> {
         // Create arena for parsing
         let arena = bun_alloc::Arena::new();
 
-        // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
-        let transpiler = unsafe { vm.transpiler.get_mut() };
-        let mut host = ParserHost::new(transpiler, None, vm.log, None);
+        let mut transpiler = vm.transpiler.borrow_mut();
+        let mut host = ParserHost::new(&mut transpiler, None, vm.log, None);
         let options = host.options;
 
         // Set up parser options with repl_mode enabled

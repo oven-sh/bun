@@ -277,16 +277,11 @@ impl Config {
                 self.tsconfig_buf = out.to_owned_slice().into();
 
                 // TODO: JSC -> Ast conversion
-                let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
-                    TSConfigJSON::parse(
-                        &self.log,
-                        &bun_ast::Source::init_path_string(
-                            b"tsconfig.json",
-                            &self.tsconfig_buf[..],
-                        ),
-                        &mut t.resolver.caches.json,
-                    )
-                });
+                let parsed = TSConfigJSON::parse(
+                    &self.log,
+                    &bun_ast::Source::init_path_string(b"tsconfig.json", &self.tsconfig_buf[..]),
+                    &mut global.bun_vm().resolver_mut().caches.json,
+                );
                 if let Ok(Some(parsed_tsconfig)) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
@@ -326,13 +321,11 @@ impl Config {
                 self.macros_buf = out.to_owned_slice().into();
                 let source =
                     bun_ast::Source::init_path_string(b"macros.json", &self.macros_buf[..]);
-                let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
-                    t.resolver.caches.json.parse_json(
-                        &self.log,
-                        &source,
-                        bun_resolver::tsconfig_json::JsonMode::Json,
-                    )
-                });
+                let parsed = global.bun_vm().resolver_mut().caches.json.parse_json(
+                    &self.log,
+                    &source,
+                    bun_resolver::tsconfig_json::JsonMode::Json,
+                );
                 let Ok(Some(json)) = parsed else {
                     break 'macros;
                 };
@@ -894,7 +887,7 @@ impl JSTranspiler {
                 arena_ref,
                 vm.log,
                 config.transform.clone(),
-                Some(vm.transpiler.get().env),
+                Some(vm.transpiler.borrow().env),
             )
         }) {
             Ok(t) => t,
@@ -908,7 +901,7 @@ impl JSTranspiler {
                 return Err(global.throw_error(err, "Failed to create the transpiler"));
             }
         };
-        transpiler.options.cli_args = Some(Arc::clone(vm.transpiler.get().options.cli_args()));
+        transpiler.options.cli_args = Some(Arc::clone(vm.transpiler.borrow().options.cli_args()));
 
         let mut this: Box<JSTranspiler> = Box::new(JSTranspiler {
             config,

@@ -189,11 +189,9 @@ fn find_without_plugins(
     unsafe extern "C" {
         safe fn Bun__AOT__setPluginsSilent(are_silent: bool);
     }
-    let transpiler = global.bun_vm().transpiler.as_ptr();
-    // SAFETY: nothing else holds the resolver's options here.
-    let options = unsafe { &mut (*transpiler).resolver.opts };
+    let vm = global.bun_vm();
     let installs = core::mem::replace(
-        &mut options.global_cache,
+        &mut vm.resolver_mut().opts.global_cache,
         bun_resolver::GlobalCache::disable,
     );
     Bun__AOT__setPluginsSilent(true);
@@ -205,8 +203,7 @@ fn find_without_plugins(
         ResolveMode::Esm,
     );
     Bun__AOT__setPluginsSilent(false);
-    // SAFETY: as above.
-    unsafe { (*transpiler).resolver.opts.global_cache = installs };
+    vm.resolver_mut().opts.global_cache = installs;
     match found {
         Ok(Ok(found)) => Some(found),
         _ => None,
@@ -1033,8 +1030,10 @@ pub extern "C" fn Bun__AOT__setResolvesForCodeFromDisk(
     global: &JSGlobalObject,
     value: bool,
 ) -> bool {
-    (global.bun_vm().transpiler)
-        .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
+    core::mem::replace(
+        &mut global.bun_vm().resolver_mut().resolves_for_code_from_disk,
+        value,
+    )
 }
 
 /// BunCompiledModules.cpp

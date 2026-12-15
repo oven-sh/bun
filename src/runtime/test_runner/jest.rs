@@ -546,7 +546,7 @@ pub(crate) fn jest(cx: &mut JsScope<'_>, path: Option<&[u8]>) -> JsResult<JSValu
 pub(crate) fn asked_by_compiled_test_file(own_globals: bool) -> u32 {
     let vm = VirtualMachine::get();
     match own_globals {
-        true => vm.transpiler.get().options.own_test_globals,
+        true => vm.transpiler.borrow().options.own_test_globals,
         false => u32::from(is_loading_under_vitest(vm)),
     }
 }

@@ -364,7 +364,7 @@ impl WebWorker {
 
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
-        let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
+        let mut transform_options = (*parent.transpiler.borrow().options.transform_options).clone();
         if let Some(exec_argv) = &plan.options.exec_argv {
             let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
@@ -393,7 +393,7 @@ impl WebWorker {
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {
             transform_options,
-            cli_args: Arc::clone(parent.transpiler.get().options.cli_args()),
+            cli_args: Arc::clone(parent.transpiler.borrow().options.cli_args()),
             env_loader,
             proxy_env_slots,
             process_env: plan.env,
@@ -760,17 +760,18 @@ impl WebWorker {
         // can wake us once JS starts running.
         *self.vm_handle.lock() = Some(vm.handle());
 
-        vm.transpiler.with_mut(|b| {
-            b.resolver.env_loader = NonNull::new(b.env);
-            b.options.env.behavior =
-                bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
+        let mut transpiler = vm.transpiler.borrow_mut();
+        transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+        transpiler.options.env.behavior =
+            bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
 
-            if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
-                bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
-                    b, graph,
-                );
-            }
-        });
+        if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
+                &mut transpiler,
+                graph,
+            );
+        }
+        drop(transpiler);
 
         // Making the VM took the bulk of startup time;
         // if terminate arrived during it, skip configureDefines() (which
@@ -780,7 +781,7 @@ impl WebWorker {
             return;
         }
 
-        if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
+        if vm.transpiler.borrow_mut().configure_defines().is_err() {
             // `spin()` sees this at once; `vm.log` has the error.
             vm.exit_handler.exit_code.set(1);
             let _ = self.set_requested_terminate();
@@ -1152,7 +1153,7 @@ enum Unresolved {
 pub fn find_module_in_executable(vm: &VirtualMachine, specifier: &[u8]) -> Option<&'static [u8]> {
     // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
     // that folder, as under `bun run`, before it names what the root holds.
-    let resolver = &vm.transpiler.get().resolver;
+    let resolver = &vm.transpiler.borrow().resolver;
     if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(specifier)
         && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
     {
@@ -1196,7 +1197,6 @@ fn resolve_entry_point_specifier<'s>(
     if let Some(module) = find_module_in_executable(parent, str) {
         return Ok(module);
     }
-    let resolver = &parent.transpiler.get().resolver;
 
     // The disk does not answer to `a\b` for what the executable holds as `a/b`. A compiled program does as `bun run`.
     if let Some(graph) = parent.standalone_module_graph
@@ -1208,6 +1208,7 @@ fn resolve_entry_point_specifier<'s>(
         {
             return Ok(file);
         }
+        let resolver = &parent.transpiler.borrow().resolver;
         if file.is_some()
             || resolver.resolve_embedded_entry_point(&converted).is_some()
             || (resolver.resolve_embedded_entry_point_from_working_directory(&converted)).is_some()
@@ -1242,7 +1243,7 @@ fn resolve_entry_point_specifier<'s>(
 
     let log = parent.log;
     let said_before = (log.msgs.len(), log.errors.get());
-    let resolved = (parent.transpiler).with_mut(|it| it.resolve_entry_point(str, dot_slash));
+    let resolved = (parent.transpiler.borrow_mut()).resolve_entry_point(str, dot_slash);
     let resolved_entry_point = match resolved {
         Ok(resolved) => resolved,
         Err(error) => {

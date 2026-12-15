@@ -1013,8 +1013,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 .interactive_eval_script
                 .set(ctx.runtime_options.eval.interactive_script.take());
             if ctx.runtime_options.eval.eval_and_print {
-                vm.transpiler
-                    .with_mut(|t| t.options.dead_code_elimination = false);
+                vm.transpiler.borrow_mut().options.dead_code_elimination = false;
             }
         } else if let Some(entry) = entry
             && !ctx.runtime_options.cron_title.is_empty()
@@ -1053,11 +1052,12 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
 
         // ctx → transpiler/resolver option mapping.
-        let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
-            b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
-            b.configure_defines().is_ok()
-        });
+        let defines_ok = {
+            let transpiler = &mut *vm.transpiler.borrow_mut();
+            Self::wire_transpiler_from_ctx(transpiler, ctx);
+            transpiler.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
+            transpiler.configure_defines().is_ok()
+        };
         if !defines_ok {
             crate::run_main::fail_with_build_error(vm);
         }
@@ -1084,7 +1084,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             None => MainEntryPoint::Bake,
             Some(entry)
                 if loader.unwrap_or_else(|| {
-                    vm.transpiler.get().options.loader(paths::extension(entry))
+                    (vm.transpiler.borrow().options).loader(paths::extension(entry))
                 }) == Loader::Html =>
             {
                 MainEntryPoint::Html
@@ -1187,17 +1187,21 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let entry: &'static [u8] = Box::leak(entry_path);
         vm.set_main(Some(entry));
 
-        let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
+        let defines_ok = {
+            let transpiler = &mut *vm.transpiler.borrow_mut();
+            Self::wire_transpiler_from_ctx(transpiler, ctx);
 
             // `serve_plugins` / `bunfig_path` (standalone-only).
-            b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
-            b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
+            transpiler.options.serve_plugins =
+                ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
+            transpiler.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
 
-            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
+                transpiler, graph,
+            );
 
-            b.configure_defines().is_ok()
-        });
+            transpiler.configure_defines().is_ok()
+        };
         if !defines_ok {
             crate::run_main::fail_with_build_error(vm);
         }

@@ -47,13 +47,12 @@ fn has_changed_extensions(vm: &VirtualMachine) -> bool {
 }
 
 pub(crate) fn is_enabled(vm: &VirtualMachine) -> bool {
-    if !vm.transpiler.get().options.defers_requires {
+    if !vm.transpiler.borrow().options.defers_requires {
         return false;
     }
     // A hook gets to see the code, and can save what it makes of it for other runtimes.
     if has_changed_extensions(vm) {
-        vm.transpiler
-            .with_mut(|it| it.options.defers_requires = false);
+        vm.transpiler.borrow_mut().options.defers_requires = false;
         return false;
     }
     true
@@ -138,7 +137,7 @@ unsafe impl Send for Template {}
 
 impl Template {
     fn new(vm: &VirtualMachine) -> Option<Template> {
-        let mut copy = copy_of(vm.transpiler.get());
+        let mut copy = copy_of(&vm.transpiler.borrow());
         // An assignment to `process.env` can change the one of the VM.
         let env = bun_core::handle_oom(vm.env_loader().clone_loaded());
         let env = core::ptr::NonNull::from(Box::leak(Box::new(env)));
@@ -223,8 +222,7 @@ fn start(vm: &VirtualMachine, reads_configuration: bool) {
     if !unsafe { Bun__Lint__deferRequires(vm.global(), source.as_ptr(), source.len()) } {
         return;
     }
-    vm.transpiler
-        .with_mut(|it| it.options.defers_requires = true);
+    vm.transpiler.borrow_mut().options.defers_requires = true;
     vm.transpiler_store.enabled.set(false);
     if reads_configuration {
         make_bytecode();

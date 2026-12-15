@@ -1344,7 +1344,7 @@ fn find_or_insert<'a>(
     // `node:inspector` turns the profiler on too. Nothing is marked for it.
     if bun_jsc::VirtualMachine::VirtualMachine::get()
         .transpiler
-        .get()
+        .borrow()
         .options
         .code_coverage
     {

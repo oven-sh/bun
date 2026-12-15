@@ -429,10 +429,7 @@ fn find_all_that_is_reached_from(
                     continue;
                 }
                 let kind = bun_ast::ImportKind::Stmt;
-                let result = vm
-                    .transpiler
-                    .with_mut(|t| t.resolver.resolve(&folder, name, kind))
-                    .ok();
+                let result = vm.resolver_mut().resolve(&folder, name, kind).ok();
                 let path = result.as_ref().map(|it| it.path_pair.primary.text());
                 let is_code = |path: &&[u8]| {
                     bun_path::is_absolute(path)
@@ -567,10 +564,7 @@ fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Bo
     let top = FileSystem::get().top_level_dir();
     let file_of = |name: &[u8]| -> Box<[u8]> {
         let kind = bun_ast::ImportKind::Stmt;
-        match vm
-            .transpiler
-            .with_mut(|t| t.resolver.resolve(top, name, kind))
-        {
+        match vm.resolver_mut().resolve(top, name, kind) {
             Ok(found) if bun_path::is_absolute(found.path_pair.primary.text()) => {
                 Box::from(found.path_pair.primary.text())
             }
@@ -2549,7 +2543,7 @@ fn is_covered(test_name_str: &bun_core::String) -> bool {
         return false;
     }
 
-    let options = &VirtualMachine::get().transpiler.get().options;
+    let options = &VirtualMachine::get().transpiler.borrow().options;
 
     // Skip the wrapper modules Bun generates for these suffixes. Other queries (a plugin's `./a.vue?x`) are user code.
     if let Some(query) = strings::index_of_char_usize(slice, b'?') {
@@ -2761,18 +2755,19 @@ impl TestCommand {
             vm.on_print_error_zig_exception
                 .set(Some(bun_test::BunTest::record_printed_error));
         }
-        vm.transpiler.with_mut(|t| {
-            t.options.rewrite_jest_for_tests = true;
-            t.options.vitest_globals = ctx.test_options.globals == Some(TestGlobals::Vitest);
+        {
+            let options = &mut vm.transpiler.borrow_mut().options;
+            options.rewrite_jest_for_tests = true;
+            options.vitest_globals = ctx.test_options.globals == Some(TestGlobals::Vitest);
             if let Some(scope) = &ctx.test_options.react_compiler {
-                t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
-                t.options.react_compiler_filter = Some(react_compiler_filter(
+                options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
+                options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
                     FileSystem::get().top_level_dir(),
                 ));
             }
-            t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
-        });
+            options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
+        }
         bun_http::EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.store(
             ctx.runtime_options.experimental_http2_fetch,
             core::sync::atomic::Ordering::Relaxed,
@@ -2790,7 +2785,7 @@ impl TestCommand {
             };
         }
 
-        vm.transpiler.with_mut(|t| t.configure_defines())?;
+        vm.transpiler.borrow_mut().configure_defines()?;
         if run_compiled::is_requested(ctx) {
             run_compiled::hand_on_environment(&env_loader.map);
         }
@@ -2810,13 +2805,14 @@ impl TestCommand {
             .set(true);
 
         if ctx.test_options.coverage.enabled {
-            vm.transpiler.with_mut(|t| {
-                t.options.code_coverage = true;
-                t.options.minify_syntax = false;
-                t.options.minify_identifiers = false;
-                t.options.minify_whitespace = false;
-                t.options.dead_code_elimination = false;
-            });
+            {
+                let options = &mut vm.transpiler.borrow_mut().options;
+                options.code_coverage = true;
+                options.minify_syntax = false;
+                options.minify_identifiers = false;
+                options.minify_whitespace = false;
+                options.dead_code_elimination = false;
+            }
             bun_removable_features::removable_body!(CodeCoverage, Abort, {
                 vm.global().vm().enable_control_flow_profiler();
             });
@@ -2828,8 +2824,7 @@ impl TestCommand {
             // We use the string "Etc/UTC" instead of "UTC" so there is no normalization difference.
             b"Etc/UTC";
 
-        // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
-        if let Some(tz) = unsafe { (*vm.transpiler.get().env).get(b"TZ") } {
+        if let Some(tz) = vm.env_loader().get(b"TZ") {
             tz_name = tz;
         }
 
@@ -2869,7 +2864,7 @@ impl TestCommand {
         #[cfg(windows)]
         let filter_names_normalized: Vec<Box<[u8]>>;
 
-        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len()).expect("oom");
+        let mut scanner = Scanner::init(&vm.transpiler, ctx.positionals.len()).expect("oom");
         scanner.path_ignore_patterns = &path_ignore_patterns;
         if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg)) {
             // One of the files is a filepath. Instead of treating the
@@ -3169,7 +3164,9 @@ impl TestCommand {
                 )?;
             } else {
                 // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
-                ParallelRunner::set_ids_without_workers(unsafe { &mut *vm.transpiler.get().env });
+                ParallelRunner::set_ids_without_workers(unsafe {
+                    &mut *vm.transpiler.borrow().env
+                });
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
@@ -3705,9 +3702,7 @@ impl TestCommand {
     #[inline(never)]
     fn resolve_test_file(vm: &VirtualMachine, file_name: &[u8]) -> crate::Result<&'static [u8]> {
         let dot_slash = core::cell::OnceCell::new();
-        let resolution = vm
-            .transpiler
-            .with_mut(|t| t.resolve_entry_point(file_name, &dot_slash))?;
+        let resolution = (vm.transpiler.borrow_mut()).resolve_entry_point(file_name, &dot_slash)?;
         // `append_slice` interns into the process-static `FilenameStore` and
         // returns `&'static [u8]`.
         Ok(FileSystem::get()

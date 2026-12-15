@@ -297,7 +297,7 @@ extern "C" fn Bun__getDefaultLoader(
                 match global
                     .bun_vm()
                     .transpiler
-                    .get()
+                    .borrow()
                     .options
                     .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
                 {

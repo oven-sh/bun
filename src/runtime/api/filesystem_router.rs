@@ -67,13 +67,13 @@ fn load_router(
     load: Load,
 ) -> JsResult<Option<(Router::Router, bun_resolver::DirInfoRef)>> {
     let vm = VirtualMachine::get();
-    let transpiler = &vm.transpiler;
     let log = vm.log.set_for_scope(Log::Log::new());
     if load == Load::FromDisk {
         FileSystemRouter::bust_dir_cache_recursive(path::without_trailing_sep(&config.dir));
     }
 
-    let root_dir_info = match transpiler.with_mut(|t| t.resolver.read_dir_info(&config.dir)) {
+    let dir_info = vm.resolver_mut().read_dir_info(&config.dir);
+    let root_dir_info = match dir_info {
         Ok(Some(info)) => info,
         Ok(None) => return Ok(None),
         Err(_) => {
@@ -84,14 +84,12 @@ fn load_router(
 
     let mut router = Router::Router::init(config).expect("unreachable");
     let config_dir = router.config.dir.clone();
-    let loaded = transpiler.with_mut(|t| {
-        router.load_routes(
-            vm.log,
-            root_dir_info,
-            &mut RouterResolver(&mut t.resolver),
-            &config_dir,
-        )
-    });
+    let loaded = router.load_routes(
+        vm.log,
+        root_dir_info,
+        &mut RouterResolver(&mut vm.resolver_mut()),
+        &config_dir,
+    );
     let log = log.end();
     if loaded.is_err() || (load == Load::Cached && log.has_any()) {
         let error = log.to_js(global, format_args!("loading routes"))?;
@@ -103,7 +101,7 @@ fn load_router(
 impl FileSystemRouter {
     fn bust_dir_cache_recursive(path: &[u8]) {
         let vm = VirtualMachine::get();
-        let root_dir_info = match vm.transpiler.with_mut(|t| t.resolver.read_dir_info(path)) {
+        let root_dir_info = match vm.resolver_mut().read_dir_info(path) {
             Ok(v) => v,
             Err(_) => return,
         };
@@ -133,16 +131,14 @@ impl FileSystemRouter {
                         let Some(full_path) = entry.build_abs_path() else {
                             continue 'outer;
                         };
-                        let _ = vm
-                            .transpiler
-                            .with_mut(|t| t.resolver.bust_dir_cache(&full_path));
+                        let _ = vm.resolver_mut().bust_dir_cache(&full_path);
                         Self::bust_dir_cache_recursive(&full_path);
                     }
                 }
             }
         }
 
-        let _ = vm.transpiler.with_mut(|t| t.resolver.bust_dir_cache(path));
+        let _ = vm.resolver_mut().bust_dir_cache(path);
     }
 }
 

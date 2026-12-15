@@ -111,8 +111,8 @@ fn resolve_script(global: &JSGlobalObject, path: &[u8]) -> Option<Vec<u8>> {
     let caller = caller.str.to_utf8();
     let dir = bun_paths::dirname_or_root(caller.slice());
     let dir: &[u8] = if dir.is_empty() { b"." } else { dir };
-    let mut resolved = (global.bun_vm().transpiler)
-        .with_mut(|t| (t.resolver).resolve(dir, path, bun_ast::ImportKind::EntryPointRun))
+    let mut resolved = (global.bun_vm().resolver_mut())
+        .resolve(dir, path, bun_ast::ImportKind::EntryPointRun)
         .ok()?;
     Some(resolved.path()?.text.to_vec())
 }

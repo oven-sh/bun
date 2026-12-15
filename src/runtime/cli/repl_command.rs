@@ -91,21 +91,22 @@ impl ReplCommand {
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
-        let configured = vm.transpiler.with_mut(|b| {
-            b.resolver.install = ctx.install.take();
-            b.resolver.opts.install_preference = offline;
-            b.options.install_preference = offline;
-            b.resolver.env_loader = NonNull::new(b.env);
-            b.options.env.behavior = EnvBehavior::LoadAllWithoutInlining;
-            b.options.dead_code_elimination = false; // REPL needs all code
-            b.configure_defines()
-        });
+        let configured = {
+            let transpiler = &mut *vm.transpiler.borrow_mut();
+            transpiler.resolver.install = ctx.install.take();
+            transpiler.resolver.opts.install_preference = offline;
+            transpiler.options.install_preference = offline;
+            transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+            transpiler.options.env.behavior = EnvBehavior::LoadAllWithoutInlining;
+            transpiler.options.dead_code_elimination = false; // REPL needs all code
+            transpiler.configure_defines()
+        };
         if configured.is_err() {
             Self::dump_build_error(vm);
             Global::exit(1);
         }
 
-        bun_http::async_http::load_env(vm.log, vm.transpiler.get().env());
+        bun_http::async_http::load_env(vm.log, vm.env_loader());
         vm.load_extra_env();
 
         bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -204,8 +205,7 @@ impl<'a, 'r> ReplRunner<'a, 'r> {
         bun_jsc::cpp::Bun__REPL__setupGlobalRequire(global, cwd)?;
 
         // Set timezone if specified
-        // SAFETY: transpiler.env is a valid *mut Loader set during VM init.
-        if let Some(tz) = unsafe { (*vm.transpiler.get().env).get(b"TZ") } {
+        if let Some(tz) = vm.env_loader().get(b"TZ") {
             if !tz.is_empty() {
                 let _ = global.set_time_zone(&EncodedSlice::from_bytes(tz));
             }

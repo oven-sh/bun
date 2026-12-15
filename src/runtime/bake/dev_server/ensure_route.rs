@@ -103,7 +103,7 @@ pub(super) fn ensure_route_is_bundled(
                                 let vm = dev.vm();
                                 let has_tailwind = vm
                                     .transpiler
-                                    .get()
+                                    .borrow()
                                     .options
                                     .serve_plugins
                                     .iter()

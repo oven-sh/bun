@@ -330,7 +330,7 @@ impl Debugger {
             // That includes the environment: the debugger VM builds its
             // `process.env` from this copy, not from this thread's loader.
             let env_map = vm.env_loader().map.clone_with_allocator()?;
-            let cli_args = Arc::clone(vm.transpiler.get().options.cli_args());
+            let cli_args = Arc::clone(vm.transpiler.borrow().options.cli_args());
             let init = DebuggerThreadInit {
                 debuggee: vm.handle(),
                 ctx_id: self.script_execution_context_id.get(),
@@ -488,13 +488,13 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     // reopen, so modules loaded between close() and a later open() must still
     // have unminified positions.
     crate::runtime_transpiler_cache::IS_DISABLED.store(true, Ordering::Relaxed);
-    this.transpiler.with_mut(|transpiler| {
-        let opts = &mut transpiler.options;
+    {
+        let opts = &mut this.transpiler.borrow_mut().options;
         opts.minify_identifiers = false;
         opts.minify_syntax = false;
         opts.minify_whitespace = false;
         opts.debugger = true;
-    });
+    }
 
     if dbg.create(this, this.global()).is_err() {
         this.debugger.set(None);

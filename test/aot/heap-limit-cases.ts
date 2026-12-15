@@ -1196,7 +1196,7 @@ ${Object.entries(made)
 }
 `,
   )
-  .join("")}const answers: string[] = [];
+  .join("")}${keepsRoomForTexts}const answers: string[] = [];
 for (const fill of [${Object.keys(made)
             .map(name => "fill_" + name)
             .join(", ")}]${ofThisProcess}) {
@@ -1958,7 +1958,7 @@ function fillOwnList(): boolean {
   }
   return kept.length > 1000;
 }
-${farDown}const filledOwnList = farDown(4000, fillOwnList);
+${farDown}${keepsRoomForTexts}const filledOwnList = farDown(4000, fillOwnList);
 function fill(kept: unknown[]): boolean {
   try {
     for (let n = 0; ; n++) {

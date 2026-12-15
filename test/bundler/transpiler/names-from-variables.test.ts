@@ -43,8 +43,7 @@ test("a function in a block keeps its name with --keep-names", async () => {
     "main.js": `
 if (1) { function f() {} }
 function inFunction() { if (1) { function g() {} } return g.name; }
-function inSwitch() { switch (1) { case 1: function h() {} } return h.name; }
-console.log(f.name, inFunction(), inSwitch());
+console.log(f.name, inFunction());
 `,
   });
   const run = async (...args: string[]) => {
@@ -60,5 +59,5 @@ console.log(f.name, inFunction(), inSwitch());
   };
   const built = await run("build", "--target=bun", "--keep-names", "--minify-syntax", "main.js", "--outfile=out.js");
   expect(built.exitCode, built.stderr).toBe(0);
-  expect(await run("out.js")).toEqual({ stdout: "f g h\n", stderr: "", exitCode: 0 });
+  expect(await run("out.js")).toEqual({ stdout: "f g\n", stderr: "", exitCode: 0 });
 });

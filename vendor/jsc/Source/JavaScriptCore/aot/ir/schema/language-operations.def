@@ -1,0 +1,68 @@
+enum IteratorResumeResult { Done Value }
+enum ForInStepResult { Done Key | engine Position CurrentNames }
+enum ForInOpenResult { | engine Enumerator CurrentNames }
+enum YieldResult { Sent Mode }
+
+family Class AsRead..Placed
+operation ResolveHeritage (heritage: Any/inspects+runs(Named(prototype))) -> natural(object | null) ; Allocates reads(NamedProperties) throws ; runtime = ResolveHeritage ; flow = TableProves ; flowRule = ReadOfPrototypeProperty ; form = Runtime
+operation NewClass (layout: Layout, constructor: Callable/returns+definesName, heritage?: Any/retains(constructor)+becomesPrototype, prototypeParent?: Any/retains(constructor)+becomesPrototype) -> natural(same(constructor)) ; Allocates DefinesMemberOfClass reads(PrototypeLinks, MemberGuards[layout]) writes(PrototypeLinks, MemberGuards) ; runtime = NewClass ; flow = Copies ; flowRule = NewClass ; form = Runtime
+operation GetClassPrototype (classObject: Callable/inspects, layout: Layout) [| engine readsClassObjectItself] -> natural(object) ; reads(NamedProperties) writes(ClassObjects) ; runtime = GetClassPrototype ; flow = TableProves ; flowRule = ReadOfPrototypeProperty ; runtimeUnder = Always ; openUnder = PrototypeInTable
+operation BeginMemberGuards (layout: Layout) [| engine endsTopLevelOfModule] -> none ; AllocatesCells reads(ShapeWords, NamedProperties, PrototypeLinks) writes(MemberGuards) ; Prepared..Placed ; runtime = BeginMemberGuards ; form = Open
+operation DefineMethod (classObject: Callable/inspects+definesName, function: Callable/retains(classObject), computedKey?: PropertyKey/inspects, layout: Layout, side: ClassSide, methodKind: MethodKind, index: UInt32, key?: PropertyKey) -> none ; DefinesMemberOfClass ResolvesRopes writes(MemberGuards, ArrayStorage, Elements) ; exactlyOneOf = key, computedKey ; runtime = DefineMethod ; flow = Copies ; flowRule = DefineMethod ; form = Runtime
+operation FinishClass (classObject: Callable/returns, layout: Layout) -> natural(same(classObject)) ; none ; flow = Copies ; passThrough = Mark ; form = Open
+operation NewClassToken (layout: Layout) -> natural(ClassToken) ; Allocates ; runtime = NewClassToken ; flow = Allocates ; form = Runtime
+operation GetConstructPrototype (newTarget: Any/inspects+runs(Named(prototype)), layout: Layout) -> natural(object) ; Allocates reads(NamedProperties) throws ; runtime = GetConstructPrototype ; flow = TableProves ; flowRule = ReadOfPrototypeProperty ; runtimeUnder = Always ; openUnder = PrototypeInTable ; closedUnder = PrototypeReadByName
+operation SuperConstruct (layout: Layout, parent: Any/calls, newTarget: Any/retains, arguments...: Any/retains, with CallStamp) -> unknown => declared(layout) ; unknownCode by Call ; accessClass = IndirectCall ; runtime = SuperConstruct ; flow = Copies ; flowRule = Call ; form = Closed
+operation SuperConstructList (layout: Layout, parent: Any/calls, newTarget: Any/retains, list: Array/Listed, with CallStamp) -> unknown => declared(layout) ; unknownCode by Call ; accessClass = IndirectCall ; interpreted = List ; runtime = SuperConstructList ; flow = Copies ; flowRule = Call ; form = Closed
+
+family PrivateAccess AsRead..Placed
+operation PrivateGet (object: Any/inspects, token: ClassToken/inspects, layout: Layout, field: Field, with AccessStamp) -> unknown => declared(field) ; reads(ObjectFields, NamedProperties, ShapeWords) throws by Access ; access = Read ; receiver = object ; interpreted = Read ; accessClass = ByName ; runtime = PrivateGet ; flow = Copies ; flowRule = Heap ; closedUnder = Always ; openUnder = NameInCell
+operation PrivateSet (object: Any/inspects, token: ClassToken/inspects, layout: Layout, field: Field, value: Any/retains(object), with AccessStamp) -> none ; DefinesProperty by Access ; access = Store ; receiver = object ; stored = value ; interpreted = Store ; accessClass = ByName ; runtime = PrivateSet ; flow = Copies ; flowRule = Heap ; runtimeUnder = Always ; openUnder = NameInCell
+operation PrivateDefine (object: Any/inspects, token: ClassToken/inspects, layout: Layout, field: Field, value: Declared/retains(object), with AccessStamp) -> none ; DefinesProperty writes(ArrayStorage, Elements) by Access ; access = Define ; receiver = object ; stored = value ; interpreted = Store ; accessClass = ByName ; runtime = PrivateDefine ; flow = Copies ; flowRule = Heap ; runtimeUnder = Always ; openUnder = NameInCell
+operation PrivateHas (object: Any/inspects, token: ClassToken/inspects, layout: Layout, field: Field, with AccessStamp) -> natural(boolean) ; reads(ObjectFields, NamedProperties, ShapeWords) throws by Access ; access = Has ; receiver = object ; interpreted = Test ; accessClass = ByName ; runtime = PrivateHas ; branches = May ; flow = TableProves ; flowRule = Heap ; runtimeUnder = Always ; openUnder = NameInCell
+
+family Iteration AsRead..AsRead
+operation IteratorOpen (iterable: Any/retains(result)+runs(Iterate), iteratorKind: IteratorKind, elementCount?: UInt32) [isDestructuring hasRest isDelegating] -> natural(IteratorState) ; Allocates throws ; flow = Copies ; flowRule = Iteration
+operation IteratorResume (iterator: IteratorState/inspects+runs(Iterate), sent?: Any/retains, iteratorKind: IteratorKind, resumeMode: ResumeMode, stepIndex?: UInt32, held...: Convertible/retains) [readsValueWhenDone] -> results(IteratorResumeResult: natural(boolean), unknown) ; unknownCode suspends ; flow = Copies ; flowRule = Iteration
+operation IteratorClose (iterator: IteratorState/inspects+runs(Iterate), iteratorKind: IteratorKind, completion: IteratorCompletion, held...: Convertible/retains) -> none ; unknownCode suspends ; flow = Copies ; flowRule = Iteration
+
+family ForIn AsRead..Placed
+operation ForInOpen (object: Any/retains(result)+runs(OwnKeys+PrototypeChain)) -> natural(Enumerator) ; Allocates UsesRuntime reads(ShapeWords, OrderWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, Elements) ; runtime = GetPropertyEnumerator ; flow = TableProves ; flowRule = Heap ; form = Runtime
+engine operation ForInOpenCountingNames (object: Any/retains(result)+runs(OwnKeys+PrototypeChain)) -> results(ForInOpenResult: natural(Enumerator), natural(uint32)) ; Allocates UsesRuntime reads(ShapeWords, OrderWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, Elements) ; Selected..Placed ; replaces = ForInOpen ; runtime = GetPropertyEnumerator ; form = Runtime
+operation ForInStep (enumerator: Enumerator/inspects, object: Any/inspects+runs(OwnKeys+PrototypeChain), engine position?: Integer/inspects, engine currentNames?: Integer/inspects) -> results(ForInStepResult: natural(boolean), natural(string), natural(int[0, 8589934590]), natural(uint32)) ; Allocates UsesRuntime reads(ShapeWords, OrderWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, Elements, StringStorage) writes(StringStorage) ; runtime = EnumeratorNext ; flow = TableProves ; flowRule = Heap ; form = Runtime
+
+family Coroutine AsRead..Prepared
+operation Await (value: Any/retains+runs(Thenable), held...: Convertible/retains) -> unknown => declared(value) ; unknownCode suspends ; requires = IsAsync ; boundTo = Frame ; flow = Copies ; flowRule = Await
+operation Yield (value: Any/retains, held...: Convertible/retains) -> results(YieldResult: unknown, natural(ResumeMode)) ; unknownCode suspends ; requires = IsGenerator ; boundTo = Frame ; slotOfHolder = Element ; flow = Copies
+operation InitialYield (held...: Convertible/retains) -> none ; unknownCode suspends ; requires = IsGenerator ; boundTo = Frame ; flow = Copies
+operation ReadScope (values...: Convertible/inspects) -> none ; none ; AsRead..AsRead ; flow = Copies
+
+family Module AsRead..Placed
+operation ModuleNamespace (module: Module(Target), phase: ImportPhase) [ofModuleItself asksAnew] -> declared(module) ; unknownCode ; runtime = GetModuleNamespace ; flow = Copies ; flowRule = Module ; form = Open
+operation ImportModule (module: Module(Target), options?: Any/retains, referrer: Module(Referrer)) -> allocation(Promise) ; unknownCode ; runtime = ImportModule ; flow = Allocates ; flowRule = Module ; form = Runtime
+operation RequireModule (module: Module(Target), referrer: Module(Referrer), specifier: String, requirerObject?: Any/retains) [onlyIfImported] -> unknown ; unknownCode ; runtime = RequireModule ; flow = Copies ; flowRule = Module ; form = Open
+operation EvaluateModule (module: Module(Target), referrer: Module(Referrer)) [isBare isCallOfRequire] -> none ; unknownCode ; AsRead..Prepared ; flow = Copies ; flowRule = Module
+operation RecordRequire (module: Module(Target), referrer: Module(Referrer), requirerObject?: Any/retains) [fromCreatedRequire followsLoad] -> none ; unknownCode ; runtime = RecordRequire ; flow = Copies ; form = Runtime
+operation WasLoadedSynchronously (module: Module(Referrer)) -> natural(boolean) ; reads(ExternalState) writes(ExternalState) ; runtime = WasLoadedSynchronously ; flow = TableProves ; form = Runtime
+operation SeesMockOf (module: Module(Target), referrer: Module(Referrer), reader: Module(Referrer)) [keepingOriginalNames] -> natural(boolean) ; reads(ExternalState) writes(ExternalState) ; runtime = SeesMockOf ; flow = TableProves ; form = Runtime
+operation IsLinkedBelow (module: Module(Referrer), referrer: Module(Referrer)) -> natural(boolean) ; reads(ExternalState) writes(ExternalState) ; runtime = IsLinkedBelow ; flow = TableProves ; form = Runtime
+operation MockSeenBy (module: Module(Target), referrer: Module(Referrer), reader: Module(Referrer)) -> unknown ; reads(ExternalState) writes(ExternalState) ; runtime = MockSeenBy ; flow = Unsound ; form = Runtime
+operation NamespaceSeenBy (module: Module(Target), referrer: Module(Referrer), reader: Module(Referrer)) -> unknown ; unknownCode ; runtime = NamespaceSeenBy ; flow = Unsound ; form = Runtime
+operation InstanceNamespace (instance: Layout/inspects, layout: Layout, module: Module(Target), phase: ImportPhase) -> unknown ; unknownCode ; runtime = InstanceNamespace ; flow = Unsound ; form = Runtime
+operation InstanceImportMeta (instance: Layout/inspects, layout: Layout, module: Module(Referrer)) -> unknown ; unknownCode ; runtime = InstanceImportMeta ; flow = Unsound ; form = Runtime
+operation OriginalArgument (module: Module(Referrer), index: UInt32) -> unknown ; reads(ExternalState) writes(ExternalState) ; runtime = OriginalArgument ; flow = Unsound ; form = Runtime
+operation LinkedMock (word: Any/inspects) -> unknown ; reads(ExternalState) ; runtime = LinkedMock ; flow = Unsound ; form = Runtime
+operation KeepsOriginalNames (word: Any/inspects) -> natural(boolean) ; reads(ExternalState) ; runtime = KeepsOriginalNames ; flow = TableProves ; form = Runtime
+operation HasNameInMock (word: Any/inspects, key: PropertyKey) [outsideCycles] -> natural(boolean) ; unknownCode ; runtime = HasNameInMock ; flow = TableProves ; form = Runtime
+operation AreLoaderFunctionsStored () -> natural(boolean) ; reads(ExternalState) ; runtime = AreLoaderFunctionsStored ; flow = TableProves ; form = Runtime
+operation CountExecution (module: Module(Referrer), description: String, counter: UInt32) -> none ; writes(ExternalState) ; runtime = CountExecution ; flow = TableProves ; form = Runtime
+operation ResolveModule (module: Module(Referrer), referrer: Module(Referrer), specifier: String) [isURL] -> unknown ; unknownCode ; runtime = ResolveModule ; flow = Unsound ; form = Runtime
+operation ThrowModuleFailure (failure: ModuleFailure) [isForRequire] -> natural(never) ; Allocates UsesRuntime throws ; runtime = ThrowModuleFailure ; flow = TableProves ; form = Runtime
+operation ImportDynamic (specifier: Any/Converted, options?: Any/retains, referrer: Module(Referrer)) [allNamesAreKnown namesNoLibraryModule] -> allocation(Promise) ; unknownCode ; raises = LoadsModule ; runtime = ImportDynamic ; flow = Allocates ; flowRule = Module ; form = Runtime
+operation RequireDynamic (specifier: Any/Converted, referrer: Module(Referrer), requirerObject?: Any/retains) [allNamesAreKnown namesNoLibraryModule] -> unknown ; unknownCode ; raises = LoadsModule ; runtime = RequireDynamic ; flow = Copies ; flowRule = Module ; form = Runtime
+operation ResolveDynamic (specifier: Any/Converted, referrer: Module(Referrer)) [isURL isForRequire] -> unknown ; unknownCode ; runtime = ResolveDynamic ; flow = Unsound ; flowRule = Module ; form = Runtime
+
+family Eval AsRead..Placed
+operation DirectEval (evalScope: EvalScope, text: Any/returns, thisValue: Any/retains, newTarget?: Any/retains, environments...: EvalOperand/retains) -> unknown ; unknownCode ; raises = EvaluatesText ; boundTo = Frame ; runtime = DirectEval ; flow = Unsound ; flowRule = Module ; form = Runtime
+operation DeclareGlobal (key: PropertyKey, step: GlobalDeclarationStep) [isFunction] -> none ; unknownCode ; runtime = DeclareGlobal ; flow = TableProves ; form = Runtime
+operation CheckEvaluation () [ofFunction] -> none ; Allocates UsesRuntime reads(ExternalState) throws ; runtime = CheckEvaluation ; flow = TableProves ; form = Runtime

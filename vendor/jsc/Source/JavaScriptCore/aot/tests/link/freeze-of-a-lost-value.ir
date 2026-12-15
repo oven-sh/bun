@@ -1,0 +1,106 @@
+# If a freeze through a lost value marked only the layouts that were lost when the freeze was looked at, a layout that joins later would count as never frozen, and a store to it would be compiled as a plain write of the slot
+# function ice(o) { Object.freeze(o); }  function look(o) { }  function alone(o) { }  const a = { a: "s" }, b = { b: "s" }, c = { c: "s" }, d = { d: "s" }, e = { e: "s" }, f = { f: "s" }, g = { g: "s" };  ice(a); ice(b); ice(e); ice(f); ice(g);  look(b); look(c); look(e); look(f); look(g);  alone(d);
+# At `ice` nine layouts meet, one more than a set takes, and are lost. A tenth is lost elsewhere, at `look`, where it meets eight of them. A lost value is an object of some member, so the freeze counts for all six, in whichever order the worklist comes to them: the type at `ice` does not climb again when a member joins. What is not lost is not touched.
+# RUN: link fields layouts mechanisms=all
+# CHECK: field L0.0 "a" proven=string writers-known
+# CHECK: field L1.0 "b" proven=string writers-known
+# CHECK: field L2.0 "c" proven=string writers-known
+# CHECK: field L3.0 "d" proven=string writers-known
+# CHECK: field L4.0 "e" proven=string writers-known
+# CHECK: field L5.0 "f" proven=string writers-known
+# CHECK: field L6.0 "g" proven=string writers-known
+# CHECK: layout L0 {{*}}changes=[IsFrozen]
+# CHECK: layout L1 {{*}}changes=[IsFrozen]
+# CHECK: layout L2 {{*}}changes=[IsFrozen]
+# CHECK: layout L3 {{*}}changes=[]
+# CHECK: layout L4 {{*}}changes=[IsFrozen]
+# CHECK: layout L5 {{*}}changes=[IsFrozen]
+# CHECK: layout L6 {{*}}changes=[IsFrozen]
+# RUN(LOST): link functions mechanisms=all
+# LOST: function f1 callers-known one-callee
+# LOST-NEXT: parameter 0 {{*}}proven=L0|L1|L2|L4|L5|L6|L7|L8|L9|L10
+# LOST: function f2 callers-known one-callee
+# LOST-NEXT: parameter 0 {{*}}proven=L0|L1|L2|L4|L5|L6|L7|L8|L9|L10
+# LOST: function f3 callers-known one-callee
+# LOST-NEXT: parameter 0 {{*}}proven=L3
+
+layout L0 module=m0 fields=[{key="a" declared={type=anything} flags=[IsRequired]}]
+layout L1 module=m0 fields=[{key="b" declared={type=anything} flags=[IsRequired]}]
+layout L2 module=m0 fields=[{key="c" declared={type=anything} flags=[IsRequired]}]
+layout L3 module=m0 fields=[{key="d" declared={type=anything} flags=[IsRequired]}]
+layout L4 module=m0 fields=[{key="e" declared={type=anything} flags=[IsRequired]}]
+layout L5 module=m0 fields=[{key="f" declared={type=anything} flags=[IsRequired]}]
+layout L6 module=m0 fields=[{key="g" declared={type=anything} flags=[IsRequired]}]
+layout L7 module=m0 fields=[{key="h" declared={type=anything} flags=[IsRequired]}]
+layout L8 module=m0 fields=[{key="i" declared={type=anything} flags=[IsRequired]}]
+layout L9 module=m0 fields=[{key="j" declared={type=anything} flags=[IsRequired]}]
+layout L10 module=m0 fields=[{key="k" declared={type=anything} flags=[IsRequired]}]
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="s"
+    v1 = NewObject -, v0 layout=L0 fields=[0]
+    v2 = FinishObject v1
+    v3 = NewObject -, v0 layout=L1 fields=[0]
+    v4 = FinishObject v3
+    v5 = NewObject -, v0 layout=L2 fields=[0]
+    v6 = FinishObject v5
+    v7 = NewObject -, v0 layout=L3 fields=[0]
+    v8 = FinishObject v7
+    v9 = NewObject -, v0 layout=L4 fields=[0]
+    v10 = FinishObject v9
+    v11 = NewObject -, v0 layout=L5 fields=[0]
+    v12 = FinishObject v11
+    v13 = NewObject -, v0 layout=L6 fields=[0]
+    v14 = FinishObject v13
+    v15 = NewClosure function=f1
+    v16 = Call v15, -, v2 calleeName="ice"
+    v17 = Call v15, -, v4 calleeName="ice"
+    v18 = Call v15, -, v10 calleeName="ice"
+    v19 = Call v15, -, v12 calleeName="ice"
+    v20 = Call v15, -, v14 calleeName="ice"
+    v21 = NewClosure function=f2
+    v22 = Call v21, -, v4 calleeName="look"
+    v23 = Call v21, -, v6 calleeName="look"
+    v24 = Call v21, -, v10 calleeName="look"
+    v25 = Call v21, -, v12 calleeName="look"
+    v26 = Call v21, -, v14 calleeName="look"
+    v27 = NewClosure function=f3
+    v28 = Call v27, -, v8 calleeName="alone"
+    v29 = NewObject -, v0 layout=L7 fields=[0]
+    v30 = FinishObject v29
+    v31 = NewObject -, v0 layout=L8 fields=[0]
+    v32 = FinishObject v31
+    v33 = NewObject -, v0 layout=L9 fields=[0]
+    v34 = FinishObject v33
+    v35 = NewObject -, v0 layout=L10 fields=[0]
+    v36 = FinishObject v35
+    v37 = Call v15, -, v30 calleeName="ice"
+    v38 = Call v15, -, v32 calleeName="ice"
+    v39 = Call v15, -, v34 calleeName="ice"
+    v40 = Call v15, -, v36 calleeName="ice"
+    v41 = Call v21, -, v30 calleeName="look"
+    v42 = Call v21, -, v32 calleeName="look"
+    v43 = Call v21, -, v34 calleeName="look"
+    v44 = Call v21, -, v36 calleeName="look"
+    v45 = Undefined
+    Return v45
+}
+function f1 name="ice" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=ObjectFreeze [isNotReadFromHolder]
+    v2 = Call v1, -, v0
+    v3 = Undefined
+    Return v3
+}
+function f2 name="look" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Undefined
+    Return v1
+}
+function f3 name="alone" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Undefined
+    Return v1
+}

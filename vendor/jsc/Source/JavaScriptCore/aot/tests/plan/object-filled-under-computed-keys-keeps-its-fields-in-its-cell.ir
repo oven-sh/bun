@@ -1,0 +1,43 @@
+# function fill(names) { const all = {}; for (let i = 0; i < 3; i++) all[names[i]] = i; return all.days; }
+# No literal gives the object a name, and a loop stores into it under computed keys: the names that it may get lie in its cell, as every object that is filled would have an extension otherwise.
+# RUN: plan layouts mechanisms=all
+# CHECK: layout L0 CompiledObject
+# CHECK: slot {{*}} "days" {{*}} Inline
+# CHECK: slot {{*}} "weeks" {{*}} Inline
+
+layout L0 module=m0 fields=[{key="days" declared={type=anything}}, {key="hours" declared={type=anything}}, {key="minutes" declared={type=anything}}, {key="seconds" declared={type=anything}}, {key="weeks" declared={type=anything}}] ownFieldCount=5
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = PropGet v0 key="names" [isFreeName]
+    v3 = NewClosure function=f1
+    v4 = Call v3, -, v2 calleeName="fill"
+    v5 = Call v1, -, v4 calleeName="print"
+    Return v5
+}
+function f1 name="fill" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = NewObject layout=L0
+    v2 = FinishObject v1
+    v3 = Integer
+    v4 = Integer integer=1
+    v5 = Integer integer=3
+    Jump -> next b1(v3)
+  b1(v6):
+    LoopHint
+    v8 = Less v6, v5
+    Branch v8 -> taken b2(), notTaken b3()
+  b2():
+    v9 = ElemGet v0, v6
+    ElemSet v2, v9, v6
+    v11 = Add v6, v4
+    Jump -> next b1(v11)
+  b3():
+    v12 = PropGet v2 key="days"
+    v13 = PropGet v2 key="weeks"
+    v14 = Add v12, v13
+    Return v14
+}

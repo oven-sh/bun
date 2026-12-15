@@ -91,3 +91,6 @@ src/cli/init/tsconfig.default.json linguist-language=JSON-with-Comments
 
 # Every byte of these files is part of a CI image's name (scripts/build/ci-images/spec.ts).
 scripts/build/ci-images/** text eol=lf
+
+# Byte for byte what oven-sh/WebKit has: the blob ids choose the prebuilt (scripts/build/jsc-tree.ts).
+vendor/jsc/** -text !eol !whitespace

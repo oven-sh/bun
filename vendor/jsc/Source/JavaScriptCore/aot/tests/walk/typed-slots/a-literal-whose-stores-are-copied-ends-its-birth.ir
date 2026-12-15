@@ -1,0 +1,88 @@
+# A literal of many names is made with the values that come first, and the rest are defined one by one. The walk copies the stores behind a test of `options`, so where the copies meet it no longer knows what each slot holds.
+# The birth is still finished where the literal ends. Otherwise the record bears the mark of its birth for life, and every read that refuses marked objects goes the long way.
+# function make(options) { return { a1: options.a, b1: options.b, .., b6: options.b, length: options.b !== null ? options.b.length : 0 }; }
+# report(make({ a: input, b: input, c: input })); report(make(input));
+# RUN(PLAN): plan layouts
+# PLAN: "length" {{*}}filled-at-birth
+# RUN: walk f1
+# CHECK-LABEL: code f1:Body
+# CHECK: [[record]]: L1 @Cell = NewObject
+# CHECK: PutSlotOrAdd [[record]], {{*}}key="b6"
+# CHECK: PutSlotOrAdd [[record]], {{*}}key="b6"
+# CHECK: PutSlotOrAdd [[record]], {{*}}key="length"
+# CHECK-NEXT: HasKeyOrder [[record]] layout=L1
+# CHECK: FinishBirth [[record]]
+
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 module=m0 fields=[{key="a" declared={type=anything}}, {key="b" declared={type=anything} flags=[IsRequired]}, {key="c" declared={type=anything}}] ownFieldCount=3
+layout L1 module=m0 fields=[{key="a1" declared={type=anything} flags=[IsRequired]}, {key="a2" declared={type=anything} flags=[IsRequired]}, {key="a3" declared={type=anything} flags=[IsRequired]}, {key="a4" declared={type=anything} flags=[IsRequired]}, {key="a5" declared={type=anything} flags=[IsRequired]}, {key="a6" declared={type=anything} flags=[IsRequired]}, {key="b1" declared={type=anything} flags=[IsRequired]}, {key="b2" declared={type=anything} flags=[IsRequired]}, {key="b3" declared={type=anything} flags=[IsRequired]}, {key="b4" declared={type=anything} flags=[IsRequired]}, {key="b5" declared={type=anything} flags=[IsRequired]}, {key="b6" declared={type=anything} flags=[IsRequired]}, {key="c1" declared={type=anything} flags=[IsRequired]}, {key="c2" declared={type=anything} flags=[IsRequired]}, {key="c3" declared={type=anything} flags=[IsRequired]}, {key="c4" declared={type=anything} flags=[IsRequired]}, {key="c5" declared={type=anything} flags=[IsRequired]}, {key="length" declared={type=anything} flags=[IsRequired]}] declaredOrder=[0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 4, 10, 16, 5, 11, 17] ownFieldCount=18
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="report" [isFreeName]
+    v4 = Builtin builtin=GlobalThis
+    v5 = PropGet v4 key="input" [isFreeName]
+    v6 = Builtin builtin=GlobalThis
+    v7 = PropGet v6 key="input" [isFreeName]
+    v8 = Builtin builtin=GlobalThis
+    v9 = PropGet v8 key="input" [isFreeName]
+    v10 = NewObject -, v5, v7, v9 layout=L0 fields=[0, 1, 2]
+    v11 = FinishObject v10
+    v12 = Call v1, -, v11 calleeName="make"
+    v13 = Call v3, -, v12 calleeName="report"
+    v14 = Builtin builtin=GlobalThis
+    v15 = PropGet v14 key="report" [isFreeName]
+    v16 = Builtin builtin=GlobalThis
+    v17 = PropGet v16 key="input" [isFreeName]
+    v18 = Call v1, -, v17 calleeName="make"
+    v19 = Call v15, -, v18 calleeName="report"
+    v20 = Undefined
+    Return v20
+}
+function f1 name="make" module=m0 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|L0 flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: undefined|null|L0):
+    v1 = PropGet v0 key="a"
+    v2 = PropGet v0 key="b"
+    v3 = PropGet v0 key="c"
+    v4 = PropGet v0 key="a"
+    v5 = PropGet v0 key="b"
+    v6 = PropGet v0 key="c"
+    v7 = PropGet v0 key="a"
+    v8 = PropGet v0 key="b"
+    v9 = PropGet v0 key="c"
+    v10 = NewObject -, v1, v2, v3, v4, v5, v6, v7, v8 layout=L1 fields=[0, 6, 12, 1, 7, 13, 2, 8]
+    PropDefine v10, v9 key="c3"
+    v12 = PropGet v0 key="a"
+    PropDefine v10, v12 key="a4"
+    v14 = PropGet v0 key="b"
+    PropDefine v10, v14 key="b4"
+    v16 = PropGet v0 key="c"
+    PropDefine v10, v16 key="c4"
+    v18 = PropGet v0 key="a"
+    PropDefine v10, v18 key="a5"
+    v20 = PropGet v0 key="b"
+    PropDefine v10, v20 key="b5"
+    v22 = PropGet v0 key="c"
+    PropDefine v10, v22 key="c5"
+    v24 = PropGet v0 key="a"
+    PropDefine v10, v24 key="a6"
+    v26 = PropGet v0 key="b"
+    PropDefine v10, v26 key="b6"
+    v28 = PropGet v0 key="b"
+    v29 = TypeTest v28 testedType=null
+    Branch v29 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v30):
+    v31 = Integer
+    Jump -> next b3(v31)
+  b2(v32):
+    v33 = PropGet v0 key="b"
+    v34 = PropGet v33 key="length"
+    Jump -> next b3(v34)
+  b3(v35):
+    PropDefine v10, v35 key="length"
+    v37 = FinishObject v10
+    Return v37
+}

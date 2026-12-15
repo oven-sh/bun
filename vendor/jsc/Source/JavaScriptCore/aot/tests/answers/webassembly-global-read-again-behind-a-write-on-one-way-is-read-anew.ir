@@ -1,0 +1,31 @@
+# one of the two ways between the tests of p writes it, so what the first read gave holds on the other way alone
+# (module (memory 1)
+#   (global (mut i32) (i32.const 9))
+#   (global $p (export "p") (mut i32) (i32.const 3))
+#   (global $q (export "q") (mut i32) (i32.const 0))
+#   (func (export "f") (param $a i32) (param $b i32) (param $c i32) (result i32) (local $x i32) (local $g i32)
+#     (if (local.get $c) (then
+#       (if (i32.lt_u (i32.and (global.get $p) (i32.const 255)) (i32.const 5)) (then
+#         (if (local.get $a) (then (local.set $g (i32.const 1))) (else (local.set $g (i32.const 2))))
+#         (if (local.get $b)
+#           (then (local.set $x (i32.const 5)))
+#           (else (global.set $p (i32.const 77)) (global.set $q (i32.const 0)) (local.set $x (i32.const 1000))))
+#         (if (i32.ne (local.get $x) (i32.const 7)) (then
+#           (if (i32.lt_u (i32.and (global.get $p) (i32.const 255)) (local.get $x))
+#             (then (return (i32.add (i32.mul (global.get $p) (i32.const 3)) (local.get $g)))))))))))
+#     (i32.const -1)))
+# RUN: run-in-shell --useBBQJIT=0 --useOMGJIT=0 --crashIfInterpreterIsUsed=1 globalThis.sink = text => { const e = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.fromBase64(text))).exports; print(e.f(1, 1, 1)); e.p.value = 3; print(e.f(1, 0, 1)); };
+# CHECK: 10
+# CHECK-NEXT: 232
+# CHECK-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = String string="AGFzbQEAAAABCAFgA39/fwF/AwIBAAUDAQABBhADfwFBCQt/AUEDC38BQQALBw0DAXADAQFxAwIBZgAAClwBWgECfyACBEAjAUH/AXFBBUkEQCAABEBBASEEBUECIQQLIAEEQEEFIQMFQc0AJAFBACQCQegHIQMLIANBB0cEQCMBQf8BcSADSQRAIwFBA2wgBGoPCwsLC0F/CwAiBG5hbWUCEgEABQABYQEBYgIBYwMBeAQBZwcHAgEBcAIBcQ=="
+    v3 = Call v1, -, v2
+    Return
+}

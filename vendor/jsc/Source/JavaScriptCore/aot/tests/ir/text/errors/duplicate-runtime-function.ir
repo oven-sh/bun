@@ -1,0 +1,9 @@
+# Two runtimefunction lines with one id
+# RUN: verify
+# DIAGNOSTIC: UnsortedList
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="f" role=Library results=[{type=undefined}]
+runtimefunction id=PromiseConstructorPromise function=f0
+runtimefunction id=PromiseConstructorPromise function=f0
+entry module=m0

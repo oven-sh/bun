@@ -1,0 +1,171 @@
+runtime ArraySplice : EncodedJSValue (JSCell* array, int32_t start, int32_t deleteCount, uint32_t count, const EncodedJSValue* items) ; unknownCode
+runtime ArraySpliceDiscarding : size_t (JSCell* array, int32_t start, int32_t deleteCount, uint32_t count, const EncodedJSValue* items) ; unknownCode
+runtime ArrayUnshift : EncodedJSValue (JSCell* array, EncodedJSValue item) ; unknownCode
+runtime ArrayPushTwo : EncodedJSValue (JSCell* array, EncodedJSValue first, EncodedJSValue second) ; unknownCode
+runtime ArrayPushThree : EncodedJSValue (JSCell* array, EncodedJSValue first, EncodedJSValue second, EncodedJSValue third) ; unknownCode
+runtime ArrayPushFour : EncodedJSValue (JSCell* array, EncodedJSValue first, EncodedJSValue second, EncodedJSValue third, EncodedJSValue fourth) ; unknownCode
+runtime ArrayIndexOfDouble : size_t (JSCell* array, double searched) ; reads(all)
+runtime ArrayIndexOfInt32 : size_t (JSCell* array, EncodedJSValue searched) ; reads(all)
+runtime ArrayIndexOfString : size_t (JSCell* array, JSCell* searched, uint64_t start) ; RuntimeCreatesString
+runtime ArrayJoin : JSCell* (JSCell* array, JSCell* separator) ; RuntimeCreatesString
+runtime ArrayJoinOfAnyReceiver : EncodedJSValue (EncodedJSValue receiver, EncodedJSValue separator, JSCell* function) ; unknownCode
+runtime ArrayToStringOfAnyReceiver : EncodedJSValue (EncodedJSValue receiver, JSCell* function) ; unknownCode
+runtime ArraySortInDefaultOrder : EncodedJSValue (JSCell* array) ; unknownCode
+runtime ArrayAtGeneric : EncodedJSValue (JSCell* array, EncodedJSValue position) ; unknownCode
+runtime ArrayConcatGeneric : EncodedJSValue (JSCell* array, EncodedJSValue value) ; unknownCode
+runtime ArrayPopGeneric, ArrayShiftGeneric, MapClearGeneric, SetClearGeneric : EncodedJSValue (JSCell* receiver) ; unknownCode
+runtime ArrayUnshiftGeneric : EncodedJSValue (JSCell* array, EncodedJSValue item) ; unknownCode
+runtime ArrayUnshiftTwo : EncodedJSValue (JSCell* array, EncodedJSValue first, EncodedJSValue second) ; unknownCode
+runtime ArrayUnshiftThree : EncodedJSValue (JSCell* array, EncodedJSValue first, EncodedJSValue second, EncodedJSValue third) ; unknownCode
+runtime ArrayUnshiftFour : EncodedJSValue (JSCell* array, EncodedJSValue first, EncodedJSValue second, EncodedJSValue third, EncodedJSValue fourth) ; unknownCode
+runtime ArraySpliceGeneric : EncodedJSValue (JSCell* array, EncodedJSValue start, EncodedJSValue deleteCount) ; unknownCode
+runtime ArraySpliceItemGeneric : EncodedJSValue (JSCell* array, EncodedJSValue start, EncodedJSValue deleteCount, EncodedJSValue item) ; unknownCode
+runtime ArraySpliceTwoItemsGeneric : EncodedJSValue (JSCell* array, EncodedJSValue start, EncodedJSValue deleteCount, EncodedJSValue first, EncodedJSValue second) ; unknownCode
+runtime ArrayOfLengthOrElement : JSCell* (EncodedJSValue lengthOrElement) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NumberOfAnyValue : EncodedJSValue (EncodedJSValue value) ; unknownCode
+runtime StringOfAnyValue : EncodedJSValue (EncodedJSValue value) ; unknownCode
+runtime NewStringObject : JSCell* (EncodedJSValue string) ; RuntimeAllocates
+runtime ObjectToStringOfAnyValue : EncodedJSValue (EncodedJSValue value) ; unknownCode
+runtime TextOfBytes : EncodedJSValue (EncodedJSValue receiver, EncodedJSValue encoding, EncodedJSValue start, EncodedJSValue end) ; unknownCode
+runtime TypedArraySetOfAnyValue : EncodedJSValue (EncodedJSValue receiver, EncodedJSValue source, EncodedJSValue offset) ; unknownCode
+runtime TypedArraySubarrayOfAnyValue : EncodedJSValue (EncodedJSValue receiver, EncodedJSValue begin, EncodedJSValue end) ; unknownCode
+runtime TypedArrayOfPlainArray : EncodedJSValue (EncodedJSValue source, uint32_t type) ; unknownCode
+runtime CodeURIOfAnyValue : EncodedJSValue (EncodedJSValue value, uint32_t coding) ; unknownCode
+runtime ArraySearchOfAnyValue : EncodedJSValue (EncodedJSValue receiver, EncodedJSValue searched, EncodedJSValue fromIndex, uint32_t answersIndex) ; unknownCode
+runtime ByteLengthOfAnyValue : EncodedJSValue (EncodedJSValue value, EncodedJSValue encoding) ; unknownCode
+runtime MoveBytes : void (uint8_t* target, const uint8_t* source, uint64_t count) ; reads(TypedArrayElements) writes(TypedArrayElements) ; leaf
+runtime NewArrayWithIndexingType : JSCell* (uint32_t count, const EncodedJSValue* values, uint32_t indexingType) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewArrayFromDoubles : JSCell* (uint32_t countAndNumberMask, double, double, double, double) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewArrayIterator : JSCell* (JSCell* array, uint32_t kind) ; RuntimeAllocates
+runtime ShiftArrayStart : void (JSCell* array) ; RuntimeGrowsArray writes(ShapeWords)
+runtime SortNumbers : size_t (JSCell* array, int32_t direction) ; reads(all) writes(Elements)
+runtime SortByKeys : size_t (JSCell* array, JSCell* keys, int32_t direction) ; reads(all) writes(Elements)
+runtime SortKeyArray : JSCell* (uint64_t length) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime TruncateNewArray : JSCell* (JSCell* array, uint32_t length) ; RuntimeGrowsArray writes(ShapeWords)
+runtime NewArrayWithHoles : JSCell* (JSCell* source, uint64_t length, uint32_t indexingType, uint32_t flags) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewArrayWithHolesAtSite : JSCell* (void* profile, JSCell* source, uint64_t length, uint32_t seedIndexingType) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ReviewArraySite : void (void* profile, JSCell* array) ; reads(all) writes(AllocatorState, RuntimeState)
+
+runtime OwnPropertyKeys : JSCell* (EncodedJSValue object, uint32_t kind) ; unknownCode
+runtime ObjectValues, ObjectEntries : JSCell* (EncodedJSValue object) ; unknownCode
+runtime NewSetFromIterable, NewMapFromEntries : JSCell* (EncodedJSValue iterable) ; unknownCode
+runtime PropertyIsEnumerable : size_t (EncodedJSValue object, EncodedJSValue property) ; unknownCode
+runtime IsPrototypeOf : size_t (EncodedJSValue prototype, EncodedJSValue value) ; unknownCode
+runtime GetOwnPropertyDescriptor : EncodedJSValue (EncodedJSValue object, EncodedJSValue property) ; unknownCode
+runtime ObjectDefineProperty : EncodedJSValue (EncodedJSValue object, EncodedJSValue property, EncodedJSValue descriptor) ; unknownCode
+runtime ObjectAssignWithoutCode, ObjectAssignWithoutGetters : size_t (JSCell* target, EncodedJSValue source) ; unknownCode
+runtime ObjectCreate : JSCell* (JSCell* prototype, uint32_t isSmall) ; reads(all) writes(PrototypeLinks, ShapeWords, AllocatorState, RuntimeState) collects
+
+runtime IsConstructor : size_t (EncodedJSValue value) ; reads(all)
+runtime ReadsIteratorOfListUnseen : size_t (EncodedJSValue value) ; reads(all)
+runtime ArraySpeciesCreate : EncodedJSValue (EncodedJSValue length, JSCell* array) ; unknownCode
+runtime ResumeGenerator : EncodedJSValue (EncodedJSValue generator, int32_t mode, EncodedJSValue value) ; unknownCode
+runtime StepMatchIterator : EncodedJSValue (EncodedJSValue iterator) ; unknownCode
+runtime IsGeneratorSuspendedAtStart : size_t (JSCell* generator) ; reads(all)
+runtime ToLength : EncodedJSValue (EncodedJSValue value) ; unknownCode
+runtime RequireBuiltinModule : EncodedJSValue (uint32_t id) ; unknownCode
+runtime NativeBinding : EncodedJSValue (uint32_t index) ; unknownCode
+runtime LinkTimeConstant : JSCell* (uint32_t constant) ; RuntimeCreatesConstant
+
+runtime NewBigInt64 : JSCell* (uint64_t bits, uint32_t isSigned) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime DateNow : double () ; reads(all) writes(ExternalState)
+runtime DateToISOString : JSCell* (double timeValue) ; RuntimeAllocates
+runtime PrepareBoundFunctionAllocation : void () ; RuntimeAllocates
+runtime PrepareProxyAllocation : void () ; RuntimeAllocates
+runtime NewError : JSCell* (uint32_t errorKind, EncodedJSValue message, EncodedJSValue options) ; unknownCode
+runtime FormatDateTime : JSCell* (EncodedJSValue formatter, double timeValue) ; RuntimeAllocates
+runtime FormatNumber : JSCell* (EncodedJSValue formatter, double number) ; RuntimeAllocates
+runtime FormatWithPattern : EncodedJSValue (uint32_t request, EncodedJSValue value) ; RuntimeAllocates
+runtime NewFormatterWithPattern : JSCell* (uint32_t request) ; RuntimeAllocates
+runtime SetUpFormatterWithOptions : void (JSCell* formatter, EncodedJSValue options) ; unknownCode
+runtime AppendNumberWithRadix : void (JSCell* builder, double value, int32_t radix) ; reads(all) writes(StringBuilderContents, AllocatorState, RuntimeState) throws collects
+
+runtime NumberToStringWithRadix : JSCell* (double value, int32_t radix) ; RuntimeAllocates
+runtime Int32ToStringWithRadix : JSCell* (int32_t value, int32_t radix) ; RuntimeAllocates
+runtime MathSin, MathSinh, MathCos, MathCosh, MathTan, MathTanh, MathASin, MathASinh, MathACos, MathACosh, MathATan, MathATanh : double (double x) ; none ; leaf
+runtime MathLog, MathLog10, MathLog2, MathCbrt, MathExp, MathExpm1, MathLog1p, MathF16Round : double (double x) ; none ; leaf
+runtime MathATan2 : double (double y, double x) ; none ; leaf
+runtime MathHypot : double (double x, double y) ; none ; leaf
+runtime MathHypot3 : double (double x, double y, double z) ; none ; leaf
+
+runtime ParseInt8 : double (const Latin1Character* characters, uint32_t length, int32_t radix) ; reads(StringStorage) ; leaf preserveMost
+runtime ParseIntNumber : double (double number) ; none ; leaf
+runtime ParseInt16 : double (const char16_t* characters, uint32_t length, int32_t radix) ; reads(StringStorage) ; leaf preserveMost
+runtime StringToNumber8 : double (const Latin1Character* characters, uint32_t length) ; reads(StringStorage) ; leaf preserveMost
+runtime StringToNumber16 : double (const char16_t* characters, uint32_t length) ; reads(StringStorage) ; leaf preserveMost
+runtime FindCharacters8InMap : int64_t (JSCell* map, const Latin1Character* characters, uint32_t length) ; reads(CollectionStorage, CollectionEntries, StringStorage) ; leaf
+runtime FindCharacters16InMap : int64_t (JSCell* map, const char16_t* characters, uint32_t length) ; reads(CollectionStorage, CollectionEntries, StringStorage) ; leaf
+runtime StringFindCharacter8 : size_t (const Latin1Character* characters, uint32_t length, uint32_t character, uint32_t start) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFindCharacter16 : size_t (const char16_t* characters, uint32_t length, uint32_t character, uint32_t start) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFindSeparators8 : size_t (const Latin1Character* characters, uint32_t length, uint32_t separator, uint32_t countAndWhetherAllAreCounted, uint32_t* bounds) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFindSeparators16 : size_t (const char16_t* characters, uint32_t length, uint32_t separator, uint32_t countAndWhetherAllAreCounted, uint32_t* bounds) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFindLongSeparators8 : size_t (const Latin1Character* characters, uint32_t length, uint32_t text, uint32_t countAndWhetherAllAreCounted, uint32_t* bounds) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFindLongSeparators16 : size_t (const char16_t* characters, uint32_t length, uint32_t text, uint32_t countAndWhetherAllAreCounted, uint32_t* bounds) ; reads(StringStorage) ; leaf preserveMost
+runtime StringReverseFindCharacter8 : size_t (const Latin1Character* characters, uint32_t length, uint32_t character, int32_t position) ; reads(StringStorage) ; leaf preserveMost
+runtime StringReverseFindCharacter16 : size_t (const char16_t* characters, uint32_t length, uint32_t character, int32_t position) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFind8 : size_t (const Latin1Character* characters, uint32_t length, const Latin1Character* other, uint32_t otherLength, uint32_t start) ; reads(StringStorage) ; leaf preserveMost
+runtime StringFind16 : size_t (const char16_t* characters, uint32_t length, const char16_t* other, uint32_t otherLength, uint32_t start) ; reads(StringStorage) ; leaf preserveMost
+runtime StringReverseFind8 : size_t (const Latin1Character* characters, uint32_t length, const Latin1Character* other, uint32_t otherLength, int32_t position) ; reads(StringStorage) ; leaf preserveMost
+runtime StringReverseFind16 : size_t (const char16_t* characters, uint32_t length, const char16_t* other, uint32_t otherLength, int32_t position) ; reads(StringStorage) ; leaf preserveMost
+runtime StringUTF8Length8 : size_t (const Latin1Character* characters, uint32_t length) ; reads(StringStorage) ; leaf preserveMost
+runtime StringUTF8Length16 : size_t (const char16_t* characters, uint32_t length) ; reads(StringStorage) ; leaf preserveMost
+runtime StringImplsAreEqual : size_t (void* first, void* second) ; reads(StringStorage) ; leaf preserveMost
+runtime CompareStringImpls : int64_t (void* first, void* second) ; reads(StringStorage) ; leaf preserveMost
+runtime StackStringBuilderAppendWide : size_t (void* instance, uint8_t* builder, uint8_t* cursor, JSCell* string) ; reads(StringStorage, RuntimeState) ; leaf preserveMost
+runtime CompareStringsInPlace : int64_t (JSCell* first, JSCell* second) ; reads(StringStorage) ; leaf preserveMost
+runtime StringImplEqualsImageString : size_t (void* impl, uint32_t string) ; reads(StringStorage) ; leaf preserveMost
+runtime CharactersEqualImageString : size_t (const Latin1Character* characters, uint32_t length, uint32_t string) ; reads(StringStorage) ; leaf preserveMost
+runtime HashStringImpl : size_t (void* impl) ; reads(StringStorage) writes(StringStorage) ; leaf preserveMost
+runtime FindKeptStringOfTwoCharacters : size_t (void* vm, uint32_t units) ; reads(StringStorage, RuntimeState) ; leaf preserveMost
+runtime NarrowSubject : size_t (void* instance, const char16_t* characters, uint32_t length) ; reads(StringStorage, RuntimeState) ; leaf preserveMost
+
+runtime StringFindLiteral8 : size_t (const Latin1Character* characters, uint32_t length, uint32_t text, uint32_t start) ; reads(all)
+runtime StringReverseFindLiteral8 : size_t (const Latin1Character* characters, uint32_t length, uint32_t text, int32_t position) ; reads(all)
+runtime StringFindLiteral16 : size_t (const char16_t* characters, uint32_t length, uint32_t text, uint32_t start) ; reads(all)
+runtime StringReverseFindLiteral16 : size_t (const char16_t* characters, uint32_t length, uint32_t text, int32_t position) ; reads(all)
+runtime StringEqualsLiteral : size_t (JSCell* string, uint32_t text) ; reads(all)
+runtime StringEqualsCharacters : size_t (JSCell* string, uint64_t placeAndLength) ; reads(all)
+runtime StringEqualsLiteralInRegister : size_t (JSCell* string, uint64_t text) ; reads(all)
+runtime StringIndexOfLiteral, StringLastIndexOfLiteral : size_t (JSCell* string, uint32_t text, int32_t position) ; RuntimeCreatesString
+runtime StringIndexOfCharacter : size_t (JSCell* string, uint32_t character, int32_t position) ; RuntimeCreatesString
+runtime StringsAreEqual : size_t (JSCell* first, JSCell* second) ; reads(all) writes(StringStorage, AllocatorState, RuntimeState) collects
+runtime StringTrim : JSCell* (JSCell* string, uint32_t ends) ; RuntimeCreatesString
+runtime StringLastIndexOf : size_t (JSCell* string, JSCell* other, int32_t position) ; RuntimeCreatesString
+runtime StringIncludes, StringEndsWith : EncodedJSValue (JSCell* string, JSCell* other) ; RuntimeCreatesString
+runtime StringLocaleCompare : size_t (JSCell* string, JSCell* other) ; RuntimeCreatesString
+runtime StringToLowerCase, StringToUpperCase : JSCell* (JSCell* string) ; RuntimeCreatesString
+runtime StringRepeat : JSCell* (JSCell* string, uint32_t count) ; RuntimeCreatesString
+runtime StringPad : JSCell* (JSCell* string, uint32_t length, JSCell* filler, uint32_t isAtStart) ; RuntimeCreatesString
+runtime NarrowCharactersOfString : size_t (JSCell* string) ; reads(all) writes(StringStorage, AllocatorState)
+runtime StringSwitchCase : size_t (JSCell* string, void* table) ; reads(all) writes(StringStorage, AllocatorState)
+runtime StringCodeUnitAt : size_t (JSCell* string, uint32_t index) ; reads(all) writes(StringStorage, AllocatorState)
+runtime TryResolveRope : size_t (JSCell* string) ; reads(all) writes(StringStorage, AllocatorState)
+
+effects RuntimeMatchesRegExp = reads(all) writes(RegExpState, StringStorage, AllocatorState, RuntimeState) throws collects
+runtime RegExpExec : EncodedJSValue (JSCell* regExp, JSCell* string) ; unknownCode
+runtime RegExpTest : size_t (JSCell* regExp, JSCell* string) ; unknownCode
+runtime RegExpMatchFlatProgram8 : int64_t (void* program, const Latin1Character* characters, uint32_t length, uint32_t* output, void* instance) ; none ; leaf
+runtime RegExpMatchFlatProgram16 : int64_t (void* program, const char16_t* characters, uint32_t length, uint32_t* output, void* instance) ; none ; leaf
+runtime RegExpTestBoxed : EncodedJSValue (JSCell* regExp, JSCell* string) ; unknownCode
+runtime RegExpTestOfObject : EncodedJSValue (JSCell* regExp, JSCell* operand) ; unknownCode
+runtime RegExpMatchLiteral : EncodedJSValue (JSCell* regExp, JSCell* string, uint32_t regExpRecord, uint32_t form) ; RuntimeMatchesRegExp
+runtime RegExpMatchLiteralWithoutObject : EncodedJSValue (JSCell* string, uint32_t regExpRecord, uint32_t form) ; RuntimeMatchesRegExp
+runtime RegExpMatchArray : EncodedJSValue (JSCell* regExp, JSCell* string, void* record) ; RuntimeMatchesRegExp
+runtime CopyRegExpMatch : void* (uint32_t count) ; RuntimeMatchesRegExp
+runtime RegExpMatchInParts : EncodedJSValue (JSCell* regExp, JSCell* string) ; unknownCode
+runtime NewRegExpLiteral : JSCell* (uint32_t regExpRecord, uint32_t flags, uint32_t staticsOffset) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime SharedRegExpLiteral : JSCell* (uint32_t staticsOffset, uint32_t regExpRecord, uint32_t flags) ; RuntimeCreatesConstant
+runtime CopyOfSharedRegExpLiteral : JSCell* (JSCell* shared) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewRegExp : JSCell* (JSCell* pattern, uint32_t flags) ; RuntimeCreatesString
+runtime RegExpFlags, RegExpSource : JSCell* (JSCell* regExp) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime SymbolDescription, SymbolToString : EncodedJSValue (JSCell* symbol) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime StringReplaceString, StringReplaceAllString : JSCell* (JSCell* string, JSCell* search, JSCell* replacement) ; RuntimeCreatesString
+runtime StringReplaceRegExp, StringReplaceAllRegExp : JSCell* (JSCell* string, JSCell* regExp, EncodedJSValue replacement) ; unknownCode
+runtime StringReplaceRegExpString : JSCell* (JSCell* string, JSCell* regExp, JSCell* replacement, uint32_t startOfFirstMatchPlusOne) ; unknownCode
+runtime StringLengthWithoutMatches : size_t (JSCell* string, JSCell* regExp, uint32_t startOfFirstMatchPlusOne) ; unknownCode
+runtime StringReplaceRegExpWithFunction : JSCell* (JSCell* string, JSCell* regExp, JSCell* replacement) ; unknownCode
+runtime StringSplitString, StringSplitWithOwnStorage : JSCell* (JSCell* string, JSCell* separator, uint32_t limit) ; RuntimeCreatesString
+runtime StringSplitRegExp : JSCell* (JSCell* string, JSCell* regExp, uint32_t limit) ; unknownCode
+runtime StringMatchRegExp, StringSearchRegExp : EncodedJSValue (JSCell* string, JSCell* regExp) ; unknownCode
+
+runtime JSONStringifyPrimitive : JSCell* (EncodedJSValue value) ; RuntimeCreatesString

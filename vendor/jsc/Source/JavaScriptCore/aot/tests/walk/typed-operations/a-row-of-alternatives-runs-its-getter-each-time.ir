@@ -1,0 +1,150 @@
+# A getter that answers with a slot of the same name in another object is no read that a row of alternatives may make once.
+# -- source: main.mjs
+# class Token { constructor(kind) { this.kind = kind; } }
+# class Cursor { constructor(token) { this.reads = 0; this.token = token; } get kind() { this.reads++; return this.token.kind; } }
+# function isOneOf(cursor) { return cursor.kind === 1 || cursor.kind === 2 || cursor.kind === 3 || cursor.kind === 7; }
+# const cursors = [];
+# for (let kind = 0; kind < 4; kind++) cursors.push(new Cursor(new Token(kind)));
+# for (let place = 0; place < cursors.length; place++) console.log(isOneOf(cursors[place]), cursors[place].reads);
+# -- end of source
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK-COUNT-4: = PutSlot
+# RUN(NEVER): walk f1 mechanisms=all
+# NEVER-NOT: Switch
+
+module m0 path="main.mjs" displayPath="main.mjs" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 kind=Instance name="Token" module=m0 position=6 constructor=f2 fields=[{key="kind" declared={type=anything} flags=[IsRequired]}] place=6 ownFieldCount=1
+layout L1 kind=Instance name="Cursor" module=m0 position=62 constructor=f3 fields=[{key="reads" declared={type=anything} flags=[IsRequired]}, {key="token" declared={type=anything} flags=[IsRequired]}] place=62 ownFieldCount=2
+data d0 root=Array{contents=anything} module=m0
+variable g0 module=m0 declared={type=f2 flags=[IsFromCompiler]} flags=[IsImmutable] place=35
+variable g1 module=m0 declared={type=f3 flags=[IsFromCompiler]} flags=[IsImmutable] place=43
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = NewClosure function=f2 @0
+    v3 = NewClass v2 layout=L0 @0
+    PutModuleVariable v3 variable=g0 @0
+    v5 = FinishClass v3 layout=L0 @0
+    v6 = Convert v5 declared={type=f2 flags=[IsFromCompiler]} @0
+    v7 = Convert v5 declared={type=f2 flags=[IsFromCompiler]} @0
+    v8 = NewClosure function=f3 @56
+    v9 = NewClass v8 layout=L1 @56
+    PutModuleVariable v9 variable=g1 @56
+    v11 = NewClosure function=f4 @134
+    DefineMethod v9, v11 layout=L1 methodKind=Getter key="kind" @134
+    v13 = FinishClass v9 layout=L1 @56
+    v14 = Convert v13 declared={type=f3 flags=[IsFromCompiler]} @56
+    v15 = Convert v13 declared={type=f3 flags=[IsFromCompiler]} @56
+    v16 = Data data=d0 @319
+    v17 = Integer @339
+    v18 = Convert v17 declared={type=number flags=[IsExpected]} @339
+    Jump -> next b1(v18) @332
+  b1(v19):
+    LoopHint @332
+    v21 = Integer integer=4 @349
+    v22 = Less v19, v21 @342
+    Branch v22 -> taken b2(), notTaken b3() @342
+  b2():
+    v23 = PropGet v16 key="push" @360
+    v24 = Construct v7, -, v19 calleeName="Token" @388 @384
+    v25 = Construct v15, -, v24 calleeName="Cursor" @377 @373
+    v26 = Call v23, v16, v25 calleeKey="push" calleeName="cursors.push" @368
+    v27 = Increment v19 @352
+    v28 = Convert v27 declared={type=number flags=[IsExpected]} @352
+    Jump -> next b1(v28) @352
+  b3():
+    v29 = Integer @420
+    v30 = Convert v29 declared={type=i32 flags=[IsExpected]} @420
+    Jump -> next b4(v30) @412
+  b4(v31):
+    LoopHint @412
+    v33 = PropGet v16 key="length" @431
+    v34 = Less v31, v33 @423
+    Branch v34 -> taken b5(), notTaken b6() @423
+  b5():
+    v35 = Builtin builtin=GlobalThis @456
+    v36 = PropGet v35 key="console" [isFreeName] @456
+    v37 = Convert v36 declared={type=builtin(Console) flags=[IsExpected]} @456
+    v38 = PropGet v37 key="log" @456
+    v39 = PropGet v37 key="log" @456
+    v40 = ElemGet v16, v31 @476
+    v41 = Call v1, -, v40 calleeName="isOneOf" @468
+    v42 = ElemGet v16, v31 @493
+    v43 = PropGet v42 key="reads" @501
+    v44 = Call v39, v37, v41, v43 calleeKey="log" calleeName="console.log" @464
+    v45 = Increment v31 @447
+    v46 = Convert v45 declared={type=i32 flags=[IsExpected]} @447
+    Jump -> next b4(v46) @447
+  b6():
+    v47 = Undefined @447
+    Return v47 @447
+}
+function f1 name="isOneOf" module=m0 position=185 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|L1 flags=[IsFromCompiler, IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|L1):
+    v1 = PropGet v0 key="kind" @219
+    v2 = Integer integer=1 @235
+    v3 = StrictEq v1, v2 @219
+    v4 = ToBoolean v3 @219
+    Branch v4 -> taken b1(| 0), notTaken b2(| 0) @219
+  b1(v5):
+    Jump -> next b3(v5) @219
+  b2(v6):
+    v7 = PropGet v0 key="kind" @240
+    v8 = Integer integer=2 @256
+    v9 = StrictEq v7, v8 @240
+    Jump -> next b3(v9) @240
+  b3(v10):
+    v11 = ToBoolean v10 @219
+    Branch v11 -> taken b4(| 0), notTaken b5(| 0) @219
+  b4(v12):
+    Jump -> next b6(v12) @219
+  b5(v13):
+    v14 = PropGet v0 key="kind" @261
+    v15 = Integer integer=3 @277
+    v16 = StrictEq v14, v15 @261
+    Jump -> next b6(v16) @261
+  b6(v17):
+    v18 = ToBoolean v17 @219
+    Branch v18 -> taken b7(| 0), notTaken b8(| 0) @219
+  b7(v19):
+    Jump -> next b9(v19) @219
+  b8(v20):
+    v21 = PropGet v0 key="kind" @282
+    v22 = Integer integer=7 @298
+    v23 = StrictEq v21, v22 @282
+    Jump -> next b9(v23) @282
+  b9(v24):
+    Return v24 @282
+}
+function f2 name="Token" module=m0 position=25 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: anything, v1: anything):
+    v2 = GetConstructPrototype v0 layout=L0 @25
+    v3 = NewObject v2 layout=L0 @25
+    v4 = Convert v3 declared={type=L0} @25
+    PropSet v4, v1 key="kind" @34
+    v6 = Undefined @34
+    Return v4 @34
+}
+function f3 name="Cursor" module=m0 position=82 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L1 {
+  b0(v0: anything, v1: anything):
+    v2 = GetConstructPrototype v0 layout=L1 @82
+    v3 = NewObject v2 layout=L1 @82
+    v4 = Convert v3 declared={type=L1} @82
+    v5 = Integer @105
+    PropSet v4, v5 key="reads" @92
+    PropSet v4, v1 key="token" @108
+    v8 = Undefined @108
+    Return v4 @108
+}
+function f4 name="kind" module=m0 position=130 kind=Getter flags=[HasThis, HasExplicitName] thisType={type=L1 flags=[IsExpected]} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L1):
+    v1 = PropGet v0 key="reads" @143
+    v2 = Increment v1 @143
+    PropSet v0, v2 key="reads" @143
+    v4 = PropGet v0 key="token" @164
+    v5 = PropGet v4 key="kind" @169
+    Return v5 @164
+}

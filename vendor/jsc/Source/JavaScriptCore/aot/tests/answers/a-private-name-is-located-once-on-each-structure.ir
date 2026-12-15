@@ -1,0 +1,83 @@
+# A class whose base hands back an object of its own lays its private names on objects of any structure. The token of the class keeps four places of each name. The run time keeps the places behind those four too, so a name is located once on each structure and no more.
+# class Stamped extends Base { #mark = 0; constructor(object, mark) { super(object); this.#mark = mark; } static read(object) { return object.#mark; } static write(object, mark) { object.#mark = mark; } static has(object) { return #mark in object; } }
+# function define(Base) { return Stamped; } publish(define);
+# RUN(RUNS): run-in-shell --aotCountsPath=/dev/null publish = function (define) { class Base { constructor(object) { return object; } } const Stamped = define(Base), Other = define(Base), objects = []; for (let i = 0; i < 40; i++) { const object = Object.create({}); new Stamped(object, i); if (i < 20) objects.push(object); } const located = () => +/(\d+)\tcounter:PrivateNamesLocated/.exec(aotRuntimeCounters())[1]; const before = located(); let sum = 0; for (let turn = 0; turn < 50; turn++) for (const object of objects) { Stamped.write(object, Stamped.read(object) + 1); sum += Stamped.read(object); } print(sum, located() - before < 800); const [first] = objects; print(Stamped.has(first), Other.has(first)); try { Other.read(first); } catch (error) { print(error.constructor.name); } new Other(first, "other"); print(Stamped.read(first), Other.read(first)); first.added = 1; first.more = 2; delete first.added; print(Stamped.read(first), Other.read(first)); for (let i = 0; i < 2000; i++) first["more" + i] = i; Stamped.write(first, "last"); print(Stamped.read(first), Other.read(first)); gc(); print(Stamped.read(objects[19]), Other.has(objects[19])); };
+# RUNS: 35000 true
+# RUNS-NEXT: true false
+# RUNS-NEXT: TypeError
+# RUNS-NEXT: 50 other
+# RUNS-NEXT: 50 other
+# RUNS-NEXT: last other
+# RUNS-NEXT: 69 false
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+layout L0 kind=Instance name="Stamped" module=m0 constructor=f2 fields=[{key=#"class brand"@L0 declared={type=classtoken flags=[IsFromCompiler]} flags=[IsRequired, IsPrivate, IsImmutable, IsBrand, IsHidden]}, {key=#"#mark"@L0 declared={type=anything} flags=[IsRequired, IsPrivate]}] flags=[HasHeritage] ownFieldCount=2
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="publish" [isFreeName]
+    v4 = Call v3, -, v1 calleeName="publish"
+    v5 = Undefined
+    Return v5
+}
+function f1 name="define" module=m0 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = ResolveHeritage v0
+    v2 = NewClassToken layout=L0
+    v3 = NewClosure v2 function=f2
+    v4 = NewClass v3, v0, v1 layout=L0
+    v5 = NewClosure v2 function=f3
+    DefineMethod v4, v5 layout=L0 side=Static key="read"
+    v7 = NewClosure v2 function=f4
+    DefineMethod v4, v7 layout=L0 side=Static index=1 key="write"
+    v9 = NewClosure v2 function=f5
+    DefineMethod v4, v9 layout=L0 side=Static index=2 key="has"
+    v11 = FinishClass v4 layout=L0
+    v12 = Convert v11 declared={type=f2 flags=[IsFromCompiler]}
+    v13 = Convert v11 declared={type=f2 flags=[IsFromCompiler]}
+    Return v13
+}
+function f2 name="Stamped" module=m0 kind=DerivedConstructor flags=[HasNewTarget, TakesCallee, HasExplicitName] length=2 captures=[{type=classtoken flags=[IsFromCompiler]}] thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=object flags=[IsFromCompiler]}] constructedClass=L0 {
+  b0(v0: classtoken, v1: function, v2: anything, v3: anything, v4: anything):
+    v5 = Absent
+    v6 = GetSuperBase v1
+    v7 = SuperConstruct v6, v2, v3 layout=L0
+    v8 = Convert v7 declared={type=L0}
+    v9 = CallDirect v0, v8 function=f6
+    PrivateSet v8, v0, v4 layout=L0 field=1
+    v11 = Undefined
+    Return v8
+}
+function f3 name="read" module=m0 kind=Method flags=[HasExplicitName] length=1 captures=[{type=classtoken flags=[IsFromCompiler]}] thisType={type=anything} parameters=[{type=undefined|null|object flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: classtoken, v1: undefined|null|object):
+    v2 = PrivateGet v1, v0 layout=L0 field=1
+    Return v2
+}
+function f4 name="write" module=m0 kind=Method flags=[HasExplicitName] length=2 captures=[{type=classtoken flags=[IsFromCompiler]}] thisType={type=anything} parameters=[{type=undefined|null|object flags=[IsExpected]}, {type=anything}] results=[{type=anything}] {
+  b0(v0: classtoken, v1: undefined|null|object, v2: anything):
+    PrivateSet v1, v0, v2 layout=L0 field=1
+    v4 = Undefined
+    Return v4
+}
+function f5 name="has" module=m0 kind=Method flags=[HasExplicitName] length=1 captures=[{type=classtoken flags=[IsFromCompiler]}] thisType={type=anything} parameters=[{type=undefined|null|object flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: classtoken, v1: undefined|null|object):
+    v2 = PrivateHas v1, v0 layout=L0 field=1
+    Return v2
+}
+function f6 module=m0 kind=Initializer flags=[HasThis, IsHiddenInStackTraces] captures=[{type=classtoken flags=[IsFromCompiler]}] thisType={type=L0} results=[{type=anything}] {
+  b0(v0: classtoken, v1: L0):
+    v2 = Convert v1 declared={type=object flags=[IsFromCompiler, IsClaim]}
+    v3 = PrivateHas v2, v0 layout=L0
+    Branch v3 -> taken b2(), notTaken b1()
+  b1():
+    PrivateDefine v2, v0, v0 layout=L0
+    Jump -> next b2()
+  b2():
+    v5 = Integer
+    PrivateDefine v2, v0, v5 layout=L0 field=1
+    v7 = Undefined
+    Return v7
+}

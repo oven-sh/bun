@@ -1,0 +1,263 @@
+/*
+ * Copyright (C) 2026 Oven, Inc. All rights reserved.
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+v(CallOperation, CalledByCode, (ValueWithInstance, ValueWithGlobalObject, ValueWithVM, Value, VoidWithInstance, VoidWithGlobalObject, VoidWithVM, Void, DoubleWithInstance, DoubleWithGlobalObject, DoubleWithVM, Double, PairWithInstance, ValueWithInstanceMayFailToAllocate, VoidWithInstanceMayFailToAllocate, ValueWithInstanceWithoutPoll, VoidWithInstanceWithoutPoll, DoubleWithInstanceWithoutPoll, DoubleWithInstanceMayFailToAllocate, PairWithInstanceMayFailToAllocate), FormAxis | ImmediateAxis, 0, 0, AllISAs, NoISA, NoChoice, OperationOffset, MayCall, ClobbersLikeCall, NoEffects, CallOperation)
+v(TailCallOperation, CalledByCode, (Instance, GlobalObject, VM, None), FormAxis | ImmediateAxis, 0, 0, AllISAs, NoISA, NoChoice, OperationOffset, MayCall, ClobbersLikeCall, NoEffects, TailCallOperation)
+v(CallOperationPreservingRegisters, CalledByCode, (VoidWithInstance, VoidWithInstanceOnlyGPRs, ValueWithInstance, ValueWithInstanceOnlyGPRs, ValueWithInstanceNoExceptionCheck, ValueWithInstanceOnlyGPRsNoExceptionCheck, ValueNoExceptionCheck, DoubleNoExceptionCheck, DoubleWithInstance, ValueWithInstanceMayFailToAllocate, ValueWithInstanceOnlyGPRsMayFailToAllocate, VoidWithInstanceWithoutPoll, VoidWithInstanceOnlyGPRsWithoutPoll, ValueWithInstanceWithoutPoll, ValueWithInstanceOnlyGPRsWithoutPoll, DoubleWithInstanceWithoutPoll), FormAxis | ImmediateAxis, 0, 0, AllISAs, NoISA, NoChoice, OperationOffset, MayCall, ClobbersOnlyScratch, NoEffects, CallOperationPreservingRegisters)
+v(ThrowAtSite, CalledByCode, (WordsAfterCall, WordInRegister), FormAxis | NeverReturns, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, ThrowAtSite)
+v(ThrowAtFault, EnteredByRuntime, (), CallerFrameAxis | NeverReturns, 0, 0, AllISAs, AllISAs, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, ThrowAtFault)
+
+v(HandleException, EnteredByRuntime, (), NeverReturns, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, HandleException)
+v(HandleExceptionPreservingRegisters, CalledByCode, (), NeverReturns, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, HandleExceptionPreservingRegisters)
+v(HandleExceptionAtPrologue, CalledByCode, (), NeverReturns, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, HandleExceptionAtPrologue)
+v(ThrowStackOverflow, CalledByCode, (InBody, AtPrologue), FormAxis | NeverReturns, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, ThrowStackOverflow)
+v(Catch, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, Catch)
+v(RejectInFrame, EnteredByRuntime, (Plain, BelowSpilledArguments), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RejectInFrame)
+v(RejectAwaitedCall, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RejectAwaitedCall)
+
+v(PollAtPrologue, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, PollAtPrologue)
+v(PollAtPrologueWithoutCollecting, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, PollAtPrologueWithoutCollecting)
+v(PollAtLoop, EnteredByRuntime, (), CallerFrameAxis, 0, 0, AllISAs, AllISAs, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, PollAtLoop)
+v(PollBeforeEntering, InternalEntry, (Plain, FunctionObject), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, PollBeforeEntering)
+
+v(WriteBarrier, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(RuntimeState), WriteBarrier)
+v(RememberElement, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(RuntimeState, ArrayStorage) | writes(RuntimeState), RememberElement)
+
+v(AllocateCell, CalledByCode, (Header, HeaderAndWords, HeaderAndZeros, HeaderAndWordsAndZeros), FormAxis | CountAxis | OperandRegisterAxis | SlowPathRecurs, 0, 5, AllISAs, NoISA, AlternateResults, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), AllocateCell)
+v(AllocateCellFromTemplate, CalledByCode, (Header, HeaderAndWords), FormAxis | CountAxis | OperandRegisterAxis | SlowPathRecurs, 2, 16, AllISAs, NoISA, FewAlternateResults, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), AllocateCellFromTemplate)
+v(InitializeObjectInFrame, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), InitializeObjectInFrame)
+v(AllocateInstance, CalledByCode, (), CountAxis, 0, 5, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState) | writes(AllocatorState), AllocateInstance)
+v(AllocateInstanceOutOfLine, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, AllocateInstanceOutOfLine)
+v(AllocateExtension, CalledByCode, (), CountAxis, 1, 16, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(ObjectFields, AllocatorState) | writes(ObjectFields, AllocatorState), AllocateExtension)
+v(AllocateExtensionSlow, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, AllocateExtensionSlow)
+v(NewTypedArray, CalledByCode, (OfNumber, OfWholeNumber), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(AllocatorState) | writes(AllocatorState), NewTypedArray)
+v(NewTypedArrayOfArray, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, NewTypedArrayOfArray)
+v(NewDictionary, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewDictionary)
+
+v(NewClosure, CalledByCode, (), CountAxis | OperandRegisterAxis | SlowPathRecurs, 0, ClosureRequest::maxNumberOfCaptures, AllISAs, NoISA, FewAlternateResults, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewClosure)
+v(NewSlimClosure, CalledByCode, (Plain, Async), FormAxis | CountAxis | OperandRegisterAxis | SlowPathRecurs, 0, ClosureRequest::maxSlimClosureCaptures, AllISAs, NoISA, FewAlternateResults, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewSlimClosure)
+v(NewSlimClosureInFrame, CalledByCode, (Plain, Async), FormAxis | CountAxis, 0, ClosureRequest::maxSlimClosureCaptures, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, writes(ShapeWords), NewSlimClosureInFrame)
+v(MakeClosureOfField, CalledByCode, (Plain, Async), FormAxis | CountAxis, 0, 2, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState, ObjectFields) | writes(AllocatorState, ObjectFields), MakeClosureOfField)
+v(ClosureOfTable, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(RuntimeState, AllocatorState) | writes(RuntimeState, AllocatorState), ClosureOfTable)
+
+v(CreateConstant, CalledByCode, (String, Key), FormAxis | OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, NoEffects, CreateConstant)
+v(BuiltinCell, CalledByCode, (), ImmediateAxis, 0, 0, AllISAs, NoISA, NoChoice, Every, MayCall, ClobbersOnlyScratch, NoEffects, BuiltinCell)
+v(CreateConstantAtSite, CalledByCode, (String, Key, BuiltinCell), FormAxis | OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, NoEffects, CreateConstantAtSite)
+v(StoreStringConstant, CalledByCode, (), CountAxis | OperandRegisterAxis, 0, StubKey::maxCount, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, writes(ObjectFields), StoreStringConstant)
+
+v(ToBoolean, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, Leaf, ClobbersOnlyScratch, reads(StringStorage), ToBoolean)
+v(ValueIsTruthy, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, Leaf, ClobbersOnlyScratch, reads(StringStorage), ValueIsTruthy)
+v(LargeValueIsTruthy, InternalEntry, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, Leaf, ClobbersOnlyScratch, reads(StringStorage), ValueIsTruthy)
+v(IsCallableCell, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, NoEffects, IsCallableCell)
+v(TypeOf, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, TypeOf)
+v(ThrowUnlessCallable, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ThrowUnlessCallable)
+v(CheckProofOfKinds, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, NoEffects, CheckProofOfKinds)
+v(CheckProofOfType, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, AsOperation, CheckProofOfType)
+v(ThrowUnlessForwardedCallCanBeMade, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ThrowUnlessForwardedCallCanBeMade)
+
+v(GetGlobalBinding, CalledByCode, (ScriptsAndGlobalObject, GlobalObject), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, InThunk, MayCall, ClobbersOnlyScratch, AsOperation, GetGlobalBinding)
+v(SetGlobalBinding, CalledByCode, (ScriptsAndGlobalObject, ScriptsAndGlobalObjectSloppy, GlobalObject, GlobalObjectSloppy), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, SetGlobalBinding)
+v(Equal, CalledByCode, (Loose, Strict, StrictInFlags), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(StringStorage), Equal)
+
+v(RemainderTruth, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(StringStorage, AllocatorState) | writes(AllocatorState), RemainderTruth)
+v(BinaryOperation, CalledByCode, (Add, Sub, Mul, Div, BitAnd, BitOr, BitXor, LShift, RShift, URShift, Mod, Less, LessEq, Greater, GreaterEq, AddAfterInt32Check, SubAfterInt32Check, MulAfterInt32Check, BitAndAfterInt32Check, BitOrAfterInt32Check, BitXorAfterInt32Check, LShiftAfterInt32Check, RShiftAfterInt32Check, URShiftAfterInt32Check, LessAfterInt32Check, LessEqAfterInt32Check, GreaterAfterInt32Check, GreaterEqAfterInt32Check), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(StringStorage, AllocatorState) | writes(AllocatorState), BinaryOperation)
+v(BinaryWithDouble, CalledByCode, (Add, Mul, Sub, SubWithNumberOnRight, Div, DivWithNumberOnRight), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, BinaryWithDouble)
+v(UnaryOperation, CalledByCode, (Negate, Increment, Decrement, BitNot, ToNumeric, AddToEmptyString, ToString), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, UnaryOperation)
+v(BoxNumber, CalledByCode, (Double, OptionalDouble, Integer, OptionalInteger), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, NoEffects, BoxNumber)
+
+v(ToNumberAsDouble, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, NoEffects, ToNumberAsDouble)
+v(NumberOfAnyValue, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, NoEffects, NumberOfAnyValue)
+v(ToStringFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ToStringFrontEnd)
+AOT_STUB_FRONT_END(ToString, ToStringFrontEnd)
+v(StringOfAnyValueFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StringOfAnyValueFrontEnd)
+AOT_STUB_FRONT_END(StringOfAnyValue, StringOfAnyValueFrontEnd)
+
+v(SaveFPRs, InternalEntry, (), NoAxis, 0, 0, X86_64Only, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, NoEffects, SaveFPRs)
+v(RestoreFPRs, InternalEntry, (), NoAxis, 0, 0, X86_64Only, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, NoEffects, RestoreFPRs)
+v(MoveFewBytes, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, reads(TypedArrayElements) | writes(TypedArrayElements), MoveFewBytes)
+v(ShiftFewElements, CalledByCode, (Values, Doubles), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, AsOperation, ShiftFewElements)
+v(ShiftArrayStart, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ShiftArrayStart)
+v(GetByVal, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetByVal)
+v(GetByValAtIndex, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetByVal)
+v(GetByValAskingViewsFirst, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetByVal)
+v(GetByValKeepingRegisters, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, GetByValKeepingRegisters)
+v(GetByValAtConstantIndex, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, GetByValKeepingRegisters)
+v(GetByValAtKnownIndex, CalledByCode, (), CountAxis, 0, StubKey::maxCount, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetByValAtKnownIndex)
+v(PutByVal, CalledByCode, (Strict, Sloppy), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PutByVal)
+v(PutByValAtIndex, CalledByCode, (Strict, Sloppy), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PutByVal)
+v(PutByValAtConstantIndex, CalledByCode, (Strict, Sloppy), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PutByVal)
+v(PutByValAtKnownIndex, CalledByCode, (Strict, Sloppy), FormAxis | CountAxis, 0, StubKey::maxCount, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PutByValAtKnownIndex)
+v(StoreElementOfCompiledObject, InternalEntry, (Strict, Sloppy, Define), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StoreElementOfCompiledObject)
+v(GetByValExpecting, CalledByCode, (Int32Array, Uint8Array, Float64Array, Uint16Array, Float32Array, Characters), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetByValExpecting)
+v(GetByValAtIndexExpecting, CalledByCode, (Int32Array, Uint8Array, Float64Array, Uint16Array, Float32Array, Characters), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetByValExpecting)
+v(PutByValExpecting, CalledByCode, (StrictInt32Array, StrictUint8Array, StrictFloat64Array, StrictUint16Array, StrictFloat32Array, SloppyInt32Array, SloppyUint8Array, SloppyFloat64Array, SloppyUint16Array, SloppyFloat32Array), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PutByValExpecting)
+v(PutByValAtIndexExpecting, CalledByCode, (StrictInt32Array, StrictUint8Array, StrictFloat64Array, StrictUint16Array, StrictFloat32Array, SloppyInt32Array, SloppyUint8Array, SloppyFloat64Array, SloppyUint16Array, SloppyFloat32Array), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PutByValExpecting)
+
+v(ConstructFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ConstructFrontEnd)
+v(SuperConstructFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, SuperConstructFrontEnd)
+AOT_STUB_FRONT_END(Construct, ConstructFrontEnd)
+AOT_STUB_FRONT_END(SuperConstruct, SuperConstructFrontEnd)
+
+#define AOT_FORMS_OF_BOXED_CALLS ( \
+    ArrayConcat, \
+    ArrayIncludes, \
+    ArrayIndexOf, \
+    ArrayIsArray, \
+    ArrayJoin, \
+    ArrayPop, \
+    ArrayPush, \
+    ArrayReverse, \
+    ArrayShift, \
+    ArraySlice, \
+    ArraySort, \
+    ArraySplice, \
+    ArrayToString, \
+    ArrayUnshift, \
+    DataViewGetFloat32, \
+    DataViewGetFloat64, \
+    DataViewGetInt16, \
+    DataViewGetInt32, \
+    DataViewGetInt8, \
+    DataViewGetUint16, \
+    DataViewGetUint32, \
+    DataViewGetUint8, \
+    DataViewSetFloat32, \
+    DataViewSetFloat64, \
+    DataViewSetInt16, \
+    DataViewSetInt32, \
+    DataViewSetInt8, \
+    DataViewSetUint16, \
+    DataViewSetUint32, \
+    DataViewSetUint8, \
+    DateGetDate, \
+    DateGetDay, \
+    DateGetFullYear, \
+    DateGetHours, \
+    DateGetMinutes, \
+    DateGetMonth, \
+    DateGetSeconds, \
+    DateGetTime, \
+    FunctionBind, \
+    IsNaN, \
+    JSONStringify, \
+    MapClear, \
+    MapDelete, \
+    MapGet, \
+    MapHas, \
+    MapSet, \
+    MapSize, \
+    MathMax, \
+    MathMin, \
+    ObjectFreeze, \
+    ObjectGetPrototypeOf, \
+    ObjectHasOwnProperty, \
+    ObjectIs, \
+    ObjectIsExtensible, \
+    ObjectIsFrozen, \
+    ObjectIsSealed, \
+    ObjectSetPrototypeOf, \
+    PromiseCatch, \
+    PromiseResolve, \
+    PromiseThen, \
+    RegExpExec, \
+    RegExpTest, \
+    SetAdd, \
+    SetClear, \
+    SetDelete, \
+    SetHas, \
+    SetSize, \
+    StringAt, \
+    StringCharAt, \
+    StringCharCodeAt, \
+    StringCodePointAt, \
+    StringEndsWith, \
+    StringIncludes, \
+    StringIndexOf, \
+    StringIsWellFormed, \
+    StringLastIndexOf, \
+    StringLocaleCompare, \
+    StringMatch, \
+    StringReplace, \
+    StringReplaceAll, \
+    StringSlice, \
+    StringSplit, \
+    StringStartsWith, \
+    StringSubstr, \
+    StringSubstring, \
+    StringToLowerCase, \
+    StringToUpperCase, \
+    StringTrim, \
+    StringTrimEnd, \
+    StringTrimStart, \
+    TypedArrayLength, \
+    WeakMapGet, \
+    WeakMapHas, \
+    WeakMapSet, \
+    WeakSetAdd, \
+    WeakSetHas)
+v(CallBoxedBuiltin, Handler, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallBoxedBuiltin)
+v(CallMethodOfBuiltinClass, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis | ImmediateAxis, 0, 4, AllISAs, NoISA, NoChoice, Every, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClass)
+v(TryCallMethodOfBuiltinClass, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, TryCallMethodOfBuiltinClass)
+v(CallMethodOfBuiltinClassAtSite, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClass)
+v(CallFunctionOfBuiltinAtSite, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallFunctionOfBuiltinAtSite)
+v(CallMethodOfBuiltinClassWithSharedPattern, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClassWithSharedPattern)
+v(CallMethodOfBuiltinClassAtSiteWithSharedPattern, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClassWithSharedPattern)
+v(CallMethodOfBuiltinClassByValue, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClassByValue)
+v(CallMethodOfProvenBuiltinClass, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis | ImmediateAxis, 0, 4, AllISAs, NoISA, NoChoice, Every, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClass)
+v(CallMethodOfProvenBuiltinClassByValue, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfBuiltinClassByValue)
+v(CallMethodThatMayBeUnread, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodThatMayBeUnread)
+v(CallMethodThatMayBeUnreadInTailPosition, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodThatMayBeUnread)
+v(CallMethodOfAnyReceiverThatMayBeUnread, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallMethodThatMayBeUnread)
+v(ReadMethodAtSiteUnlessReceiverFindsIt, CalledByCode, AOT_FORMS_OF_BOXED_CALLS, FormAxis | CountAxis, 0, 1, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ReadMethodAtSiteUnlessReceiverFindsIt)
+#undef AOT_FORMS_OF_BOXED_CALLS
+v(CallMethodOfTable, CalledByCode, (MapDeleteAnyValue, MapDeleteString, MapDeleteBits, MapGetAnyValue, MapGetString, MapGetBits, MapHasAnyValue, MapHasString, MapHasBits, MapSetAnyValue, MapSetString, MapSetBits, SetAddAnyValue, SetAddString, SetAddBits, SetDeleteAnyValue, SetDeleteString, SetDeleteBits, SetHasAnyValue, SetHasString, SetHasBits), FormAxis | ImmediateAxis, 0, 0, AllISAs, NoISA, NoChoice, Every, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfTable)
+v(CallMethodOfProvenTable, CalledByCode, (MapDeleteAnyValue, MapDeleteString, MapDeleteBits, MapGetAnyValue, MapGetString, MapGetBits, MapHasAnyValue, MapHasString, MapHasBits, MapSetAnyValue, MapSetString, MapSetBits, SetAddAnyValue, SetAddString, SetAddBits, SetDeleteAnyValue, SetDeleteString, SetDeleteBits, SetHasAnyValue, SetHasString, SetHasBits), FormAxis | ImmediateAxis, 0, 0, AllISAs, NoISA, NoChoice, Every, MayCall, ClobbersLikeCall, AsOperation, CallMethodOfTable)
+v(CallCompiledMethodOfArray, CalledByCode, (At, Every, Filter, Find, FindIndex, FindLast, FindLastIndex, FlatMap, ForEach, Map, Reduce, ReduceRight, Some), FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallCompiledMethodOfArray)
+v(CallCompiledMethodOfArrayLending, CalledByCode, (At, Every, Filter, Find, FindIndex, FindLast, FindLastIndex, FlatMap, ForEach, Map, Reduce, ReduceRight, Some), FormAxis | CountAxis, 1, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallCompiledMethodOfArrayLending)
+v(SearchArray, CalledByCode, (ElementIsTrue, ElementEquals, ElementIsLess, ElementIsLessOrEqual, ElementStartsWith, ElementHasType, FieldIsTrue, FieldEquals, FieldIsLess, FieldIsLessOrEqual, FieldStartsWith, FieldHasType), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, SearchArray)
+v(FilterArray, CalledByCode, (ElementIsTrue, ElementEquals, ElementIsLess, ElementIsLessOrEqual, ElementStartsWith, ElementHasType, FieldIsTrue, FieldEquals, FieldIsLess, FieldIsLessOrEqual, FieldStartsWith, FieldHasType), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, FilterArray)
+v(MapArrayToTest, CalledByCode, (ElementIsTrue, ElementEquals, ElementIsLess, ElementIsLessOrEqual, ElementStartsWith, ElementHasType, FieldIsTrue, FieldEquals, FieldIsLess, FieldIsLessOrEqual, FieldStartsWith, FieldHasType), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, MapArrayToTest)
+v(FoldArray, CalledByCode, (SumOfElements, GreatestElement, LeastElement, SumOfFields, GreatestField, LeastField), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, FoldArray)
+v(MapArrayToField, CalledByCode, (Field, LengthOfElement, LengthOfField, FieldOfField), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, MapArrayToField)
+v(FoldFieldPairs, CalledByCode, (Sum, Difference, Product, FieldOfField), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, FoldFieldPairs)
+v(FilterFieldPairs, CalledByCode, (IsLess, IsLessOrEqual, Equals), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, FilterFieldPairs)
+v(SearchFieldPairs, CalledByCode, (IsLess, IsLessOrEqual, Equals), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, SearchFieldPairs)
+v(MapFieldPairs, CalledByCode, (Sum, Difference, Product), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, MapFieldPairs)
+v(MapArrayToNumber, CalledByCode, (SumOfElement, ProductOfElement, QuotientOfElement, SumOfField, ProductOfField, QuotientOfField), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, MapArrayToNumber)
+v(WeakMapSet, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, WeakMapSet)
+v(WeakSetAdd, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, WeakSetAdd)
+v(StringStartsWith, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StringStartsWith)
+v(StringIndexOf, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StringIndexOf)
+
+v(MapGet, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage), MapGet)
+v(FindKeyInMap, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage), FindKeyInMap)
+v(FindCharactersInMap, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage), FindCharactersInMap)
+v(MapHas, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage), MapHas)
+v(MapSet, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage, RuntimeState) | writes(CollectionStorage, CollectionEntries), MapSet)
+v(SetAdd, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage, RuntimeState) | writes(CollectionStorage, CollectionEntries), SetAdd)
+v(MapDelete, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage) | writes(CollectionStorage, CollectionEntries), MapDelete)
+v(SetDelete, CalledByCode, (AnyValue, String, Bits), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage) | writes(CollectionStorage, CollectionEntries), SetDelete)
+v(NewCompactTable, InternalEntry, (Map, Set), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(AllocatorState, RuntimeState) | writes(CollectionStorage, CollectionEntries, AllocatorState), NewCompactTable)
+v(GrowCompactTable, InternalEntry, (Map, Set), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, CollectionEntries, StringStorage, AllocatorState, RuntimeState) | writes(CollectionStorage, CollectionEntries, AllocatorState), GrowCompactTable)
+v(WeakMapGet, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, reads(CollectionStorage, CollectionEntries), WeakMapGet)
+v(WeakMapHas, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, reads(CollectionStorage, CollectionEntries), WeakMapHas)
+v(WeakSetHas, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, reads(CollectionStorage, CollectionEntries), WeakSetHas)
+v(NewMap, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(AllocatorState) | writes(AllocatorState), NewMap)
+v(NewSet, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(AllocatorState) | writes(AllocatorState), NewSet)
+v(NewWeakMap, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(AllocatorState) | writes(AllocatorState), NewWeakMap)
+v(NewWeakSet, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(AllocatorState) | writes(AllocatorState), NewWeakSet)
+v(NewIterator, CalledByCode, (Map, Set, Array), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, reads(CollectionStorage, AllocatorState) | writes(AllocatorState), NewIterator)
+v(MapNextFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, MapNextFrontEnd)
+v(SetNextFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, SetNextFrontEnd)
+v(NextSetElement, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NextSetElement)
+AOT_STUB_FRONT_END(MapNext, MapNextFrontEnd)
+AOT_STUB_FRONT_END(SetNext, SetNextFrontEnd)
+
+v(RegExpMatch, CalledByCode, (Array, Boolean, BoxedBoolean, ArrayForStringMatch, IndexForStringSearch, Parts, PartsInFrame, Record), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RegExpMatch)
+v(FinishRegExpExec, CalledByCode, (WithObject, WithoutObject, OnSubstringWithObject, OnSubstringWithoutObject), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, FinishRegExpExec)
+v(StringReplaceRegExpMayNotMatch, CalledByCode, (TextOrFunction, AnyValue, NothingForLength), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StringReplaceRegExpMayNotMatch)
+v(NewRegExpLiteral, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, NewRegExpLiteral)
+v(RegExpMatchLiteral, CalledByCode, (TestWithoutObject, ExecWithoutObject, SearchWithoutObject, MatchWithoutObject, PartsWithoutObject, Test, Exec, Search, Match, Parts, TestGlobal, ExecGlobal, SearchGlobal, MatchGlobal, PartsGlobal, TestRecorded, ExecRecorded, SearchRecorded, MatchRecorded, PartsRecorded, TestGlobalRecorded, ExecGlobalRecorded, SearchGlobalRecorded, MatchGlobalRecorded, PartsGlobalRecorded), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RegExpMatchLiteral)
+v(RegExpTest, CalledByCode, (Literal, Object, LiteralRecorded, ObjectRecorded), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RegExpTest)

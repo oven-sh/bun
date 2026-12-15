@@ -1,0 +1,51 @@
+/*
+ * Copyright (C) 2026 Oven, Inc. All rights reserved.
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+v(ArrayLiteral, CalledByCode, (), CountAxis | SlowPathRecurs, 0, maxArrayElementsInRegisters, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteral)
+v(ArrayLiteralWithInt32, CalledByCode, (), CountAxis | SlowPathRecurs, 1, maxArrayElementsInRegisters, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteralWithInt32)
+v(ArrayLiteralOfNumbers, CalledByCode, (), CountAxis | SlowPathRecurs, 1, maxArrayElementsInRegisters, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteralOfNumbers)
+v(ArrayLiteralWithRoom, CalledByCode, (Values, Int32), FormAxis | CountAxis | SlowPathRecurs, 1, maxArrayElementsInRegisters, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteralWithRoom)
+v(ArrayLiteralToGrow, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteralToGrow)
+v(ArrayLiteralWithDouble, CalledByCode, (), CountAxis, 1, maxArrayElementsInRegisters, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteralWithDouble)
+v(ArrayLiteralWithDoubleSlow, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), ArrayLiteralWithDoubleSlow)
+v(NewCopyOnWriteArray, CalledByCode, (Int32InImage, DoubleInImage, ContiguousInImage, Int32InStorageOfSite, DoubleInStorageOfSite, ContiguousInStorageOfSite), FormAxis | OperandRegisterAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, AlternateResults, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewCopyOnWriteArray)
+v(ListOwnKeys, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ListOwnKeys)
+v(NewEmptyArray, CalledByCode, (ContiguousCapacity1, ContiguousCapacity3, DoubleCapacity1, DoubleCapacity3, DoubleDefaultCapacity, Int32DefaultCapacity, Int32Capacity1, Int32Capacity3, ContiguousCapacity5, ContiguousCapacity7, ContiguousCapacity9, ContiguousCapacity13, ContiguousCapacity17), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewEmptyArray)
+
+v(NewEmptyArrayWithCapacity, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewEmptyArrayWithCapacity)
+v(NewArrayWithLength, CalledByCode, (Int32, Double, Contiguous), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewArrayWithLength)
+v(NewArrayOfLength, CalledByCode, (Int32, Double, Contiguous), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState) | writes(AllocatorState, RuntimeState), NewArrayOfLength)
+v(NewArrayOfGiven, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState) | writes(AllocatorState, RuntimeState), NewArrayOfGiven)
+v(NewArrayFromBuffer, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NewArrayFromBuffer)
+v(NewArrayOfList, CalledByCode, (ByWhatItHolds, Contiguous), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState, ArrayStorage, TypedArrayStorage, TypedArrayElements) | writes(AllocatorState), NewArrayOfList)
+v(NewArrayOfHolesSlow, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState) | writes(AllocatorState), NewArrayOfHolesSlow)
+v(NewArrayFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, NewArrayFrontEnd)
+AOT_STUB_FRONT_END(NewArray, NewArrayFrontEnd)
+v(NewEmptyArrayAtSite, CalledByCode, (Int32, Double, Contiguous), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState) | writes(AllocatorState, RuntimeState), NewEmptyArrayAtSite)
+v(NewArrayWithLengthAtSite, CalledByCode, (Int32, Double), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, reads(AllocatorState, RuntimeState) | writes(AllocatorState, RuntimeState), NewArrayWithLengthAtSite)
+
+v(ArraySlice, CalledByCode, (Bounded, Whole, BoundedWithPropertyRoom, WholeWithPropertyRoom, BoundedAsDoubles, WholeAsDoubles), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArraySlice)
+v(CreateArguments, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, CreateArguments)
+v(CreateMappedArguments, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, CreateMappedArguments)
+
+v(ArrayPush, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArrayPush)
+v(ArrayPushOfKnownKind, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArrayPush)
+v(AppendElements, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, AppendElements)
+v(AppendMembers, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, AppendMembers)
+v(AppendValuesOfMap, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, AppendValuesOfMap)
+v(ListOfIterable, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ListOfIterable)
+v(AppendIterable, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, AppendIterable)
+v(DestructureIterable, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, DestructureIterable)
+
+v(ArrayPutAtIndex, CalledByCode, (Value, Number, ValueInSloppyCode), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArrayPutAtIndex)
+v(StoreWideningIntegers, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, StoreWideningIntegers)
+v(ArrayPutAtNumber, CalledByCode, (Value, Number), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArrayPutAtNumber)
+v(ReserveArrayCapacity, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ReserveArrayCapacity)
+v(SetArrayLength, CalledByCode, (InStrictCode, InSloppyCode), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, SetArrayLength)
+
+v(ArrayGetAtIndex, CalledByCode, (OfListAsMade, OfAnyList, OfPlainList), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArrayGetAtIndex)
+v(ArrayGetAtNumber, CalledByCode, (OfListAsMade, OfAnyList, OfPlainList), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ArrayGetAtNumber)
+v(ArrayIndexOfString, CalledByCode, (Values, ValuesFromStart), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ArrayIndexOfString)
+v(ArrayIndexOfValue, CalledByCode, (Values, ValuesAndHoles), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ArrayIndexOfValue)

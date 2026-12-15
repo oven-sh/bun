@@ -1,0 +1,137 @@
+# function f(a, n) { let hits = 0, g = 0, i = 0;
+#   while (i < n) { let j = 0; while (j !== a.length) { let k = a.length - 1; for (; k >= 1; k--) hits++; if (++g > 8) break; j++; } i++; }
+#   for (let m = 3; m > 0; --m) { try { if (a[m] === 1) throw m; } catch { hits += 2; break; } }
+#   return hits + g; }                                     f is handed a list, a Float64Array and an Int8Array.
+# The loop in the middle asks which of the three it has. What the look at one of them narrows, of what the look at the outermost loop has settled of the heads inside, holds for that one alone.
+# What the list's copy had settled of k, the length of a list less one, used to stay for the copy of the Float64Array, whose lengths reach further: what entered the innermost head lay outside its type,
+# the unit was walked again, and the verifier stopped the build.
+# f1 = f
+# OPTIONS: check=Validate
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: int[-1, 4294967294] @{{*}} = Sub
+# CHECK: = GetTypedArrayLength
+# CHECK: int[-1, 536870911] @{{*}} = Sub
+# CHECK: int[-1, 4294967294] @{{*}}isLoopHead=true
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="f" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable]
+data d0 root=Array{contents=anything elements=[Number{value=1}, Number{value=2}, Number{value=3}]} module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f2
+    v1 = Convert v0 declared={type=f2 flags=[IsFromCompiler]}
+    v2 = Builtin builtin=Float64Array
+    v3 = Integer integer=5
+    v4 = Construct v2, -, v3 calleeName="Float64Array"
+    v5 = Integer integer=2
+    v6 = Call v1, -, v4, v5 calleeName="go"
+    v7 = Data data=d0
+    v8 = Integer integer=2
+    v9 = Call v1, -, v7, v8 calleeName="go"
+    v10 = Builtin builtin=Int8Array
+    v11 = Integer integer=2
+    v12 = Construct v10, -, v11 calleeName="Int8Array"
+    v13 = Integer integer=3
+    v14 = Call v1, -, v12, v13 calleeName="go"
+    v15 = Undefined
+    Return v15
+}
+function f1 name="f" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|Array<number>|Float64Array|Int8Array flags=[IsExpected]}, {type=anything}] results=[{type=anything}] {
+  b0(v0: undefined|null|Array<number>|Float64Array|Int8Array, v1: anything):
+    v2 = Integer
+    v3 = Convert v2 declared={type=number flags=[IsExpected]}
+    v4 = Integer
+    v5 = Convert v4 declared={type=number flags=[IsExpected]}
+    v6 = Integer
+    v7 = Convert v6 declared={type=number flags=[IsExpected]}
+    Jump -> next b1(v3, v5, v7)
+  b1(v8, v9, v10):
+    LoopHint
+    v12 = Less v10, v1
+    Branch v12 -> taken b2(), notTaken b10()
+  b2():
+    v13 = Integer
+    v14 = Convert v13 declared={type=number flags=[IsExpected]}
+    Jump -> next b3(v8, v9, v14)
+  b3(v15, v16, v17):
+    LoopHint
+    v19 = PropGet v0 key="length"
+    v20 = StrictEq v17, v19
+    Branch v20 -> taken b8(v15, v16), notTaken b4()
+  b4():
+    v21 = PropGet v0 key="length"
+    v22 = Integer integer=1
+    v23 = Sub v21, v22
+    v24 = Convert v23 declared={type=number flags=[IsExpected]}
+    Jump -> next b5(v15, v24)
+  b5(v25, v26):
+    LoopHint
+    v28 = Integer integer=1
+    v29 = GreaterEq v26, v28
+    Branch v29 -> taken b6(), notTaken b7()
+  b6():
+    v30 = Increment v25
+    v31 = Convert v30 declared={type=number flags=[IsExpected]}
+    v32 = Decrement v26
+    v33 = Convert v32 declared={type=number flags=[IsExpected]}
+    Jump -> next b5(v31, v33)
+  b7():
+    v34 = Increment v16
+    v35 = Convert v34 declared={type=number flags=[IsExpected]}
+    v36 = Integer integer=8
+    v37 = Greater v35, v36
+    Branch v37 -> taken b8(v25, v35), notTaken b9()
+  b8(v38, v39):
+    v40 = Increment v10
+    v41 = Convert v40 declared={type=number flags=[IsExpected]}
+    Jump -> next b1(v38, v39, v41)
+  b9():
+    v42 = Increment v17
+    v43 = Convert v42 declared={type=number flags=[IsExpected]}
+    Jump -> next b3(v25, v35, v43)
+  b10():
+    v44 = Integer integer=3
+    v45 = Convert v44 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b11(v8, v45)
+  b11(v46, v47):
+    LoopHint
+    v49 = Integer
+    v50 = Greater v47, v49
+    Branch v50 -> taken b12(), notTaken b18(v46)
+  b12():
+    Jump -> next b13()
+  b13() handler=b17():
+    v51 = ElemGet v0, v47
+    v52 = Integer integer=1
+    v53 = StrictEq v51, v52
+    Branch v53 -> taken b14(), notTaken b15()
+  b14() handler=b17():
+    Throw v47
+  b15() handler=b17():
+    Jump -> next b16()
+  b16():
+    v54 = Decrement v47
+    v55 = Convert v54 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b11(v46, v55)
+  b17() role=CatchHandler:
+    v56 = CatchValue
+    v57 = Integer integer=2
+    v58 = Add v46, v57
+    v59 = Convert v58 declared={type=number flags=[IsExpected]}
+    Jump -> next b18(v59)
+  b18(v60):
+    v61 = Add v60, v9
+    Return v61
+}
+function f2 name="go" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|Array<number>|Float64Array|Int8Array flags=[IsExpected]}, {type=anything}] results=[{type=anything}] {
+  b0(v0: undefined|null|Array<number>|Float64Array|Int8Array, v1: anything):
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="sink" [isFreeName]
+    v4 = GetModuleVariable variable=g0
+    v5 = Call v4, -, v0, v1 calleeName="f"
+    v6 = Call v3, -, v5
+    v7 = Undefined
+    Return v7
+}

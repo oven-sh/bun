@@ -1,0 +1,51 @@
+/*
+ * Copyright (C) 2026 Oven, Inc. All rights reserved.
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+v(EnterClosure, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterClosure)
+v(EnterSlimClosure, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterClosure)
+v(EnterModuleBody, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterClosure)
+v(EnterClosureWithLoadedArguments, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterClosure)
+v(EnterClosureForConstruct, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterClosureForConstruct)
+v(StartModuleThatRunTimeNames, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StartModuleThatRunTimeNames)
+v(StartModule, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StartModule)
+
+v(CallValue, CalledByCode, (Ordinary, InTailPosition, FirstCopy, SecondCopy, ThirdCopy, FourthCopy, FifthCopy, SixthCopy, SeventhCopy, Delegated), FormAxis | CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValue)
+v(CallValueWithoutThis, CalledByCode, (Ordinary, InTailPosition, FirstCopy, SecondCopy, ThirdCopy, FourthCopy, FifthCopy, SixthCopy, SeventhCopy, Delegated), FormAxis | CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValue)
+v(CallValueCell, CalledByCode, (Ordinary, InTailPosition, FirstCopy, SecondCopy, ThirdCopy, FourthCopy, FifthCopy, SixthCopy, SeventhCopy, Delegated), FormAxis | CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValue)
+v(CallValueCellWithoutThis, CalledByCode, (Ordinary, InTailPosition, FirstCopy, SecondCopy, ThirdCopy, FourthCopy, FifthCopy, SixthCopy, SeventhCopy, Delegated), FormAxis | CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValue)
+v(CallValueFunctionOfEngine, InternalEntry, (Ordinary, InTailPosition, FirstCopy, SecondCopy, ThirdCopy, FourthCopy, FifthCopy, SixthCopy, SeventhCopy, Delegated), FormAxis | CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValue)
+v(CallValueLending, CalledByCode, (First, Second, FirstAndSecond, FirstInTailPosition, SecondInTailPosition, FirstAndSecondInTailPosition), FormAxis | CountAxis, 1, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValueLending)
+v(CallValueWithCount, CalledByCode, (Ordinary, InTailPosition), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValueWithCount)
+v(CallCellWithCount, CalledByCode, (Ordinary, InTailPosition), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallValueWithCount)
+v(CallNotClosureWithCount, InternalEntry, (Ordinary, InTailPosition), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallNotClosureWithCount)
+v(CallBoundFunction, InternalEntry, (Ordinary, InTailPosition), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallNotClosureWithCount)
+v(ConstructValue, CalledByCode, (NewExpression, SuperCall), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ConstructValue)
+v(ResolveCallValue, CalledByCode, (), CountAxis, 0, N + 1, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, NoEffects, ResolveCallValue)
+v(CallEngineCallee, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallEngineCallee)
+v(CallEngineFunction, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallEngineCallee)
+
+v(CallWithArray, CalledByCode, (Ordinary, InTailPosition), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallWithArray)
+v(CallWithList, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallWithList)
+v(CallWithWordsAndArray, CalledByCode, (Ordinary, InTailPosition), FormAxis | CountAxis, 1, N - 1, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallWithWordsAndArray)
+v(TailCallWithList, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, TailCallWithList)
+v(ConstructWithArray, CalledByCode, (NewExpression, SuperCall), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ConstructWithArray)
+v(CallFromArgumentListFrame, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallFromArgumentListFrame)
+v(CallFromArgumentListFrameWithWords, CalledByCode, (NothingAboveFrameRecord, ArgumentRegistersAboveFrameRecord), FormAxis | CountAxis, 1, StubKey::maxCount, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallFromArgumentListFrameWithWords)
+v(ReturnFromArgumentListFrame, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallFromArgumentListFrame)
+
+v(CallHostFunction, CalledByCode, (), CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostFunction)
+v(CallHostFunctionWithoutBoxedCall, CalledByCode, (), CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostFunction)
+v(CallHostFunctionThatMayBeUnfetched, InternalEntry, (), CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostFunction)
+v(CallHostFunctionCheckingResult, CalledByCode, (Boolean, String, Symbol, Object, Array), FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostFunctionThatMayBeUnfetchedCheckingResult)
+v(CallHostFunctionThatMayBeUnfetchedCheckingResult, InternalEntry, (Boolean, String, Symbol, Object, Array), FormAxis | CountAxis, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostFunctionThatMayBeUnfetchedCheckingResult)
+v(CallHostFunctionWithCount, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostFunctionWithCount)
+v(CallHostGetter, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallHostGetter)
+v(FindBoxedCall, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, FindBoxedCall)
+v(CallInternalFunction, CalledByCode, (Call, Construct), FormAxis | CountAxis, 0, N, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallInternalFunction)
+v(CallDirectFunction, CalledByCode, (WithFrame, Leaf, WithHostFrame, LeafReturningNumber), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, CallDirectFunction)
+
+v(ChangedClosureHasNumber, CalledByCode, (Slim, Full), FormAxis | OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, Leaf, ClobbersOnlyScratch, NoEffects, ChangedClosureHasNumber)
+v(NumberOfChangedClosure, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, Leaf, ClobbersOnlyScratch, NoEffects, NumberOfChangedClosure)
+v(CheckProofOfClosure, CalledByCode, (), OperandRegisterAxis, 0, 0, AllISAs, NoISA, AnyAllocatableRegister, Never, MayCall, ClobbersOnlyScratch, NoEffects, CheckProofOfClosure)

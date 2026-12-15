@@ -1,0 +1,71 @@
+# If the ninth member lost a set whose members one declared family holds, nine classes below one class would be strangers to each other, as if nothing were declared. The set gives way to the nearest declared family that holds all nine, and none of them is lost
+# abstract class Shape { }  class A, B, C, D, E, F extends Shape  function area(s) { return 1; }  function same(s) { return s; }  area(a); area(b); area(c); area(d); area(same(e));
+# The ninth has the longer way, so the eight are a set when it comes. F never comes and is named all the same: the type is the family, not the nine.
+# RUN: link families functions layouts mechanisms=all
+# CHECK: family [[shape]] [L1, L2, L3, L4, L5, L6, L7, L8, L9, L10]
+# CHECK: function f1 callers-known one-callee
+# CHECK-NEXT: parameter 0 {{*}}proven=L1|L2|L3|L4|L5|L6|L7|L8|L9|L10
+# CHECK: layout L1 family=[[shape]] changes=[] stays-with-compiled-code
+# CHECK: layout L2 family=[[shape]] changes=[] stays-with-compiled-code
+# CHECK: layout L3 family=[[shape]] changes=[] stays-with-compiled-code
+# CHECK: layout L4 family=[[shape]] changes=[] stays-with-compiled-code
+# CHECK: layout L5 family=[[shape]] changes=[] stays-with-compiled-code
+
+layout L0 kind=Instance name="Shape" module=m0 flags=[IsNeverAllocated]
+layout L1 name="A" module=m0 fields=[{key="a" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L2 name="B" module=m0 fields=[{key="b" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L3 name="C" module=m0 fields=[{key="c" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L4 name="D" module=m0 fields=[{key="d" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L5 name="E" module=m0 fields=[{key="e" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L6 name="F" module=m0 fields=[{key="f" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L7 name="G" module=m0 fields=[{key="g" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L8 name="H" module=m0 fields=[{key="h" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L9 name="I" module=m0 fields=[{key="i" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+layout L10 name="J" module=m0 fields=[{key="j" declared={type=anything} flags=[IsRequired]}] supertypes=[L0]
+module m0 path="main.ts" displayPath="main.ts" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=1
+    v1 = NewObject -, v0 layout=L1 fields=[0]
+    v2 = FinishObject v1
+    v3 = NewObject -, v0 layout=L2 fields=[0]
+    v4 = FinishObject v3
+    v5 = NewObject -, v0 layout=L3 fields=[0]
+    v6 = FinishObject v5
+    v7 = NewObject -, v0 layout=L4 fields=[0]
+    v8 = FinishObject v7
+    v9 = NewObject -, v0 layout=L5 fields=[0]
+    v10 = FinishObject v9
+    v11 = NewClosure function=f1
+    v12 = Call v11, -, v2 calleeName="area"
+    v13 = Call v11, -, v4 calleeName="area"
+    v14 = Call v11, -, v6 calleeName="area"
+    v15 = Call v11, -, v8 calleeName="area"
+    v16 = NewClosure function=f2
+    v17 = Call v16, -, v10 calleeName="same"
+    v18 = Call v11, -, v17 calleeName="area"
+    v19 = NewObject -, v0 layout=L7 fields=[0]
+    v20 = FinishObject v19
+    v21 = NewObject -, v0 layout=L8 fields=[0]
+    v22 = FinishObject v21
+    v23 = NewObject -, v0 layout=L9 fields=[0]
+    v24 = FinishObject v23
+    v25 = NewObject -, v0 layout=L10 fields=[0]
+    v26 = FinishObject v25
+    v27 = Call v11, -, v20 calleeName="area"
+    v28 = Call v11, -, v22 calleeName="area"
+    v29 = Call v11, -, v24 calleeName="area"
+    v30 = Call v11, -, v26 calleeName="area"
+    v31 = Undefined
+    Return v31
+}
+function f1 name="area" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=1
+    Return v1
+}
+function f2 name="same" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}

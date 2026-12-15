@@ -1,0 +1,173 @@
+enum LayoutKind (| engine isEnvironmentKind: Bool, canHaveExtraKeys: Bool, isObjectLayout: Bool) {
+    Record(false, true, true) Instance(false, false, true) Container(false, false, true) Environment(true, false, false)
+    | engine Closure(true, false, false) CoroutineFrame(true, false, false) BuiltinResult(false, false, true) ModuleNamespace(false, false, false)
+}
+flags LayoutFlags { HasHeritage IsConstructorFunction HasMembersWithoutLayout IsTypeParameter IsNeverAllocated IsWrittenUnderDictionaryType IsOfCreatedObject | engine IsDerived }
+flags FieldFlags { IsRequired IsMethod IsPrivate IsImmutable IsBrand IsHidden IsNeverWritten MayBeDefinedAbove IsBrandOfMethods WasRequiredAndRead IsReplaceable | engine IsInherited IsAddedLate IsRemovedAsUnread IsEnforced IsRequiredUntilDeleted }
+flags FieldForm { IsReadOnly IsNotEnumerable IsNotConfigurable IsAccessor }
+enum MethodKind { Method Getter Setter }
+enum ClassSide { Prototype Static }
+record Field wire {
+    key: PropertyKey? computedKey: UInt32? declared: DeclaredType flags: FieldFlags form: FieldForm originLayout: Layout? originField: UInt32?
+    variableName: String?
+}
+record StaticField wire { key: PropertyKey variable: Variable }
+record Layout wire extendedEngine {
+    kind: LayoutKind name: String? module: Module(Referrer)? position: UInt32 base: Layout? constructor: Function(Constructor)?
+    fields: Span<Field> staticFields: Span<StaticField> supertypes: Span<Layout> sorted computedKeyCount: UInt32 flags: LayoutFlags
+    declaredOrder: Span<UInt32> place: UInt32?
+    | engine builtinLayout: BuiltinLayout? namespaceOf: Module(Referrer)? ownFieldCount: UInt32 writtenBuiltinBase: BuiltinClass?
+}
+
+enum VariableInitialization { Uninitialized Undefined Function }
+flags VariableFlags { IsImmutable IsReplaceable HoldsMock OriginalMayRun HoldsInstance GuardsInstance AllocatesInstance HasSeveralInstances MarksEvaluation }
+record Variable wire {
+    name: String? module: Module(Referrer) declared: DeclaredType initialization: VariableInitialization function: Function(Closure)? owner: Layout?
+    flags: VariableFlags place: UInt32?
+}
+
+enum FunctionKind (| engine isClassConstructor: Bool) {
+    Plain(false) Arrow(false) Method(false) Getter(false) Setter(false) BaseConstructor(true) DerivedConstructor(true) Initializer(false) Module(false) CommonJsModule(false)
+}
+flags FunctionFlags {
+    IsAsync IsGenerator IsSloppy HasRestParameter HasThis HasNewTarget TakesCallee HasArgumentCount HasHiddenRest IsChecked IsHiddenInStackTraces
+    HasExplicitName IsNakedConstructor IsNamedByComputedKey IsAlwaysInlined
+}
+flags FunctionSyntax { HasLiveAwait IsEvaluatedScript IsShownAsNativeCode IsShownInHelperModule MayImportOwnOriginal MayRunAsOriginal IsWrappedModuleBody RunsOncePerClosure }
+enum EntryParameter (presentWith: FunctionFlags) {
+    Capture(none) This(HasThis) Callee(TakesCallee) NewTarget(HasNewTarget) ArgumentCount(HasArgumentCount) Parameter(none) HiddenRest(HasHiddenRest)
+}
+record SourceRange wire { start: UInt32 end: UInt32 }
+record Body wire customEngine customText { code: Span<CodeWord> blockCount: UInt32 valueCount: UInt32 }
+record DeclaredCapture wire handwrittenStruct { type: Type site: TypeSite? flags: PositionFlags variableName: String? }
+record Function wire extendedEngine {
+    name: String? module: Module(Referrer) position: UInt32 sourceRange: SourceRange kind: FunctionKind role: FunctionRole flags: FunctionFlags length: UInt32 syntax: FunctionSyntax
+    enclosingRuntimeFunction: RuntimeFunction? captures: Span<DeclaredCapture> thisType: DeclaredType parameters: Span<DeclaredType>
+    results: Span<DeclaredType> body: Body functionTypes: Span<Function(Dispatch)> sorted builtinMembers: Span<Builtin> sorted
+    requestedOriginals: Span<String>
+    | engine capabilities: FunctionCapabilities constructedClass: Layout?
+}
+
+enum ECMAMode { Strict Sloppy }
+enum GlobalDeclarationStep { FindDuplicate CheckProperty Create }
+flags EvalScopeFlags { IsInFunction IsInArrowFunction IsInFieldInitializer IsInDerivedConstructor AllowsSuperProperty AllowsSuperCall AllowsNewTarget }
+enum EvalBindingKind {
+    Variable Constant FunctionName This NewTarget HomeObject ClassObject Arguments PrivateName PrivateMethod PrivateAccessor WithObject EvalVariables
+    MappedArgument SimpleCatchParameter PrivateFunction PrivateAccessorPair
+}
+record EvalBinding wire {
+    name: String? kind: EvalBindingKind depth: UInt32 layout: Layout? field: UInt32? variable: Variable? operand: UInt32? function: UInt32?
+    setter: UInt32?
+}
+record EvalScope wire { mode: ECMAMode flags: EvalScopeFlags bindings: Span<EvalBinding> outer: EvalScope? }
+
+enum ModuleKind (| engine hoistsFunctionsIntoVariables: Bool, isFoundByPath: Bool, isProgramModule: Bool, isEvaluatedAtMostOnce: Bool, hasExportTable: Bool) {
+    SourceText(true, true, true, true, true) CommonJs(true, true, true, true, false) Data(false, true, true, true, true) RuntimeSource(true, true, false, true, false) Runtime(false, true, false, false, false) External(false, false, false, false, false)
+}
+enum CommonJsParameter { Exports Require Module Filename Dirname }
+enum ExternalKind { UncompiledCode HostValue }
+enum SyntheticExportRule { None CommonJs CommonJsIgnoringAnnotation RuntimeModule }
+enum RequireResult { Namespace ModuleExports DefaultExport NamespaceIfImported }
+enum ImportPhase { Evaluation Defer }
+enum ModuleRequestKind { Import Require }
+enum ModuleExportKind { Variable Namespace Indirect Field }
+flags ModuleFlags {
+    HasTopLevelAwait IsLibrary IsLoadedByImportOnly HasNoSideEffects CachesEvaluationError IsBundlerHelper ReachesModuleObjects HasInstalledPositions IsLoadedByLoader IsRequiredDuringLoad IsImportableDuringEvaluation IsImportedAsNamespace IsFoundByName MayBeMocked MayBeEvicted IsListedInCache MayBeReevaluated LoaderReturnsNamespace RejectsRequireCacheOverride IsChangedOnDiskByRun IsExposedByRequireCache RejectsUncompiledCode HasReadOnlyBuiltins IsExposedByTestRunner IsImportedWithoutExtension IsImportedWithOtherExtension IsImportedAsDirectory ThrowsAtLoad IsImportedAsESModule DependsOnMoreThanSource IsReloadable
+    | engine EvaluatesItself
+}
+record ColumnAdjustment wire { offset: UInt32 line: UInt32 column: UInt32 }
+record QuotedSource wire { position: UInt32 start: UInt32 end: UInt32 }
+record SourcePositions wire { lineStarts: Span<Word> columnAdjustments: Span<ColumnAdjustment> quotedSources: Span<QuotedSource> sorted by position quotedSourceText: Span<Byte> }
+record ModuleRequest wire { target: Module(Target) phase: ImportPhase isDynamicStarExport: Bool kind: ModuleRequestKind completes: Bool isHoisted: Bool starPlace: UInt32? }
+record ModuleExport wire {
+    name: String kind: ModuleExportKind variable: Variable? module: Module(Target)? importName: String? phase: ImportPhase isFromStarExport: Bool
+    isHiddenUntilInitialized: Bool isOmitted: Bool writer: Module(Referrer)? layout: Layout? field: UInt32? link: UInt32? requested: Module(Target)?
+}
+record SyntheticExport wire { name: String variable: Variable? isKnownMember: Bool isReplaceable: Bool }
+record RequiredName wire { module: Module(Target) name: String mayBeAbsent: Bool exportName: String? specifier: String? dropsExportIfAbsent: Bool isRequestedByStarExport: Bool }
+record ModuleFailure wire { importer: Module(Referrer) specifier: String exporter: Module(Target)? exportSpecifier: String? failedLoadRoot: Module(Referrer)? }
+record AmbiguousExport wire { module: Module(Referrer) name: String }
+record SourceStamp wire { module: Module(Referrer) low: UInt32 high: UInt32 }
+record ModuleInstance wire { module: Module(Referrer) layout: Layout namespaceField: UInt32 deferredNamespaceField: UInt32 }
+record ModuleLink wire { module: Module(Referrer) target: Module(Target) link: UInt32? mock: UInt32? path: Span<Module(Target)> rest: UInt32? }
+record DeclaredRecord wire { module: Module(Referrer) position: UInt32 parameter: UInt32 names: Span<PropertyKey> sorted }
+record Module wire {
+    path: String displayPath: String kind: ModuleKind flags: ModuleFlags exportRule: SyntheticExportRule requireResult: RequireResult
+    externalKind: ExternalKind typeAttribute: String? runtimeModule: RuntimeModule? referrer: Module(Referrer)? body: Function(Call)? exportsVariable: Variable? data: Data? exposesGlobalObject: Bool exportsAreReadOffModuleObject: Bool
+    requests: Span<ModuleRequest> exports: Span<ModuleExport> sorted by name syntheticExports: Span<SyntheticExport> sorted by name
+    requiredNames: Span<RequiredName> otherNames: Span<String> namesOfStatements: Span<String> positions: SourcePositions functionSource: Span<Byte>
+    | engine namespaceLayout: Layout?
+}
+record HostRead wire { exportName: String builtin: Builtin? parameter: UInt32 namesLookedFor: Span<String> }
+record Entry wire { module: Module(Target) hostReads: Span<HostRead> }
+
+variant DataNode wire {
+    Undefined Null Hole Boolean { value: Bool } Number { value: Double } String { value: String } BigInt { digits: String }
+    Array { contents: Type elements: Span<DataNode> } Object { layout: Layout members: Span<DataMember> }
+}
+record DataMember wire { key: PropertyKey value: DataNode }
+record Data wire { root: DataNode module: Module(Referrer)? }
+
+record TemplateString wire { cooked: String? raw: String }
+enum FunctionVisibility { Public Private PrivateRecursive }
+record RuntimeFunctionEntry wire { id: RuntimeFunction function: Function(Closure) visibility: FunctionVisibility }
+record WebAssemblyModule wire { module: Module(Target) bytes: Span<Byte> }
+record ReplaceableBuiltin wire { member: Builtin staysLocked: Bool }
+record OpenedName wire { holder: Builtin name: String }
+record BuiltinUsedAtStart wire { builtin: Builtin }
+
+enum ResumeMode { Next Throw Return }
+enum IteratorKind { Sync Async }
+enum IteratorCompletion { Normal Throw }
+enum HomeObjectKind { Object ClassPrototype }
+enum NullishAccess { Read Write Iterate Spread Update }
+enum ErrorKind { Error EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError }
+enum RuntimeErrorKind {
+    UninitializedBinding ConstantAssignment UninitializedThis ThisAlreadyBound DeleteSuperProperty UnresolvableReference ImportAssignment NotDestructurable
+    DerivedConstructorResult StaticPrototypeKey IteratorResultNotObject IteratorWithoutThrowMethod IteratorNotObject InvalidPrivateRead
+    InvalidPrivateWrite InvalidPrivateBrand PrivateFieldExists PrivateMethodWrite PrivateAccessorWithoutGetter PrivateAccessorWithoutSetter StaticPrivateInNotObject
+    SpreadResultNotObject OmittedFromExecutable FunctionNotCompiled AsyncFromSyncIteratorMissing AsyncFromSyncIteratorNotObject
+    ResourceNotObject DisposeMethodAbsent DisposeMethodNotCallable
+}
+flags RegExpFlags { HasIndices Global IgnoreCase Multiline DotAll Unicode UnicodeSets Sticky }
+
+list layouts : Layout as layout prefix L
+list fields : Field
+list staticFields : StaticField
+list variables : Variable as variable prefix g
+list modules : Module as module prefix m
+list moduleRequests : ModuleRequest
+list moduleExports : ModuleExport
+list syntheticExports : SyntheticExport
+list requiredNames : RequiredName
+list columnAdjustments : ColumnAdjustment
+list quotedSources : QuotedSource
+list moduleFailures : ModuleFailure as modulefailure prefix q
+list ambiguousExports : AmbiguousExport as ambiguousexport
+list sourceStamps : SourceStamp as sourcestamp
+list declaredRecords : DeclaredRecord as declaredrecord
+list moduleInstances : ModuleInstance as moduleinstance
+list moduleLinks : ModuleLink as modulelink
+list evalScopes : EvalScope as evalscope prefix e
+list evalBindings : EvalBinding
+list declaredCaptures : DeclaredCapture
+list functions : Function as function prefix f
+list code : CodeWord
+list dataNodes : DataNode
+list dataMembers : DataMember
+list data : Data as data prefix d
+list entries : Entry as entry
+list hostReads : HostRead
+list runtimeFunctions : RuntimeFunctionEntry as runtimefunction sorted by id
+list webAssemblyModules : WebAssemblyModule as webassemblymodule
+list replaceableBuiltins : ReplaceableBuiltin as replaceablebuiltin sorted by member
+list openedNames : OpenedName as openedname
+list builtinsUsedAtStart : BuiltinUsedAtStart as usedatstart
+
+enum BlockRole { Ordinary CatchHandler CleanupHandler IterationCleanup DisposalCleanup }
+enum BlockFrequency { Normal Unlikely | engine Rare }
+record BlockHead wire wireOnly { parameterCount: UInt32 valueCount: UInt32 role: BlockRole subject: Value? hasHandler: Bool frequency: BlockFrequency }
+record ParameterHead wire wireOnly { type: Type? }
+record ValueHead wire wireOnly { opcode: UInt32 position: UInt32? }
+record TerminatorHead wire wireOnly { kind: UInt32 position: UInt32? targetCount: UInt32 }
+record TargetHead wire wireOnly { block: Block argumentCount: UInt32 proofCount: UInt32 }

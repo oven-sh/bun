@@ -1,0 +1,2376 @@
+# Copyright (C) 2015-2017 Apple Inc. All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+# THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+# PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+# BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+# THE POSSIBILITY OF SUCH DAMAGE.
+
+# Syllabus:
+#
+# Examples of some roles, types, and widths:
+# U:G:32 => use of the low 32 bits of a general-purpose register or value
+# D:G:32 => def of the low 32 bits of a general-purpose register or value
+# UD:G:32 => use and def of the low 32 bits of a general-purpose register or value
+# U:G:64 => use of the low 64 bits of a general-purpose register or value
+# ZD:G:32 => def of all bits of a general-purpose register, where all but the low 32 bits are guaranteed to be zeroed.
+# UA:G:Ptr => UseAddr (see comment in Arg.h)
+# U:F:32 => use of a float register or value
+# U:F:64 => use of a double register or value
+# D:F:32 => def of a float register or value
+# UD:F:32 => use and def of a float register or value
+# S:F:32 => scratch float register.
+#
+# Argument kinds:
+# Tmp => temporary or register
+# Imm => 32-bit immediate int
+# BigImm => TrustedImm64 on 64-bit targets, TrustedImm32 on 32-bit targets
+# Addr => address as temporary/register+offset
+# Index => BaseIndex address
+# Abs => AbsoluteAddress
+#
+# The parser views these things as keywords, and understands that they fall into two distinct classes
+# of things. So, although this file uses a particular indentation style, none of the whitespace or
+# even newlines are meaningful to the parser. For example, you could write:
+#
+# Foo42 U:G:32, UD:F:32 Imm, Tmp Addr, Tmp
+#
+# And the parser would know that this is the same as:
+#
+# Foo42 U:G:32, UD:F:32
+#     Imm, Tmp
+#     Addr, Tmp
+#
+# I.e. a two-form instruction that uses a GPR or an int immediate and uses+defs a float register.
+#
+# Any opcode or opcode form can be preceded with an architecture list, which restricts the opcode to the
+# union of those architectures. For example, if this is the only overload of the opcode, then it makes the
+# opcode only available on x86_64:
+#
+# x86_64: Fuzz UD:G:64, D:G:64
+#     Tmp, Tmp
+#     Tmp, Addr
+#
+# But this only restricts the two-operand form, the other form is allowed on all architectures:
+#
+# x86_64: Fuzz UD:G:64, D:G:64
+#     Tmp, Tmp
+#     Tmp, Addr
+# Fuzz UD:G:Ptr, D:G:Ptr, U:F:Ptr
+#     Tmp, Tmp, Tmp
+#     Tmp, Addr, Tmp
+#
+# And you can also restrict individual forms:
+#
+# Thingy UD:G:32, D:G:32
+#     Tmp, Tmp
+#     arm64: Tmp, Addr
+#
+# Additionally, you can have an intersection between the architectures of the opcode overload and the
+# form. In this example, the version that takes an address is only available on arm64 while the other
+# versions are available on arm64 or x86_64:
+#
+# x86_64 arm64: Buzz U:G:32, UD:F:32
+#     Tmp, Tmp
+#     Imm, Tmp
+#     arm64: Addr, Tmp
+#
+# Finally, you can specify architectures using helpful architecture groups. Here are all of the
+# architecture keywords that we support:
+#
+# x86_64: means just x86-64.
+# arm64: means just arm64.
+# 64: means x86-64 or arm64.
+#
+# Directives describe what an opcode does to the condition flags. Put them on the first overload. They
+# apply to every overload and every form of the opcode:
+#
+# /definesFlags: sets the flags to the result of a comparison.
+# /usesFlags: reads the flags.
+# /preservesFlags: no form touches the flags, on any architecture that has the opcode.
+# /preservesFlagsOnARM64: no arm64 form touches the flags.
+#
+# An opcode that neither defines nor preserves the flags clobbers them. Air::validate() requires that on
+# every path to a use, the flags are defined and nothing clobbers them in between.
+#
+# Two more directives describe where an opcode can fault. They too go on the first overload and apply to
+# every overload and every form:
+#
+# /accessesMemoryFirst: a form with one memory operand accesses it in its first machine instruction.
+# /mayFault: some operand values fault though no form accesses memory.
+#
+# B3::LowerToAir and the register allocators pick any valid form. When you add a form to an opcode that the
+# JIT tiers already use, also list it in AirExtendedForms.h. That restricts it to procedures whose policy sets
+# extendsInstructionSelection, so the code the JIT tiers emit does not change.
+
+# Note that the opcodes here have a leading capital (Add32) but must correspond to MacroAssembler
+# API that has a leading lower-case (add32).
+
+# The default Kind, so a deleted Inst becomes Padding, and it is also what padInterference() inserts
+# where two instructions must not be adjacent for liveness analysis to be sound.
+Padding /nocode /preservesFlags
+
+Nop /preservesFlags
+
+Add32 U:G:32, U:G:32, ZD:G:32 /accessesMemoryFirst
+    Imm, Tmp, Tmp
+    Tmp, Tmp, Tmp
+
+Add32 U:G:32, UZD:G:32
+    Tmp, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+    Imm, Tmp
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+
+arm64: AddZeroExtend64 U:G:64, U:G:32, D:G:64
+    Tmp, Tmp*, Tmp
+
+arm64: AddSignExtend64 U:G:64, U:G:32, D:G:64
+    Tmp, Tmp*, Tmp
+
+x86_64: Add8 U:G:8, UD:G:8
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: Add16 U:G:16, UD:G:16
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+64: Add64 U:G:64, UD:G:64 /preservesFlagsOnARM64 /accessesMemoryFirst
+    Tmp, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+    Imm, Tmp
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+
+64: Add64 U:G:64, U:G:64, D:G:64
+    Imm, Tmp, Tmp
+    Tmp, Tmp, Tmp
+
+AddDouble U:F:64, U:F:64, D:F:64 /accessesMemoryFirst
+    Tmp, Tmp, Tmp
+    x86_64: Addr, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Index, Tmp, Tmp
+
+x86_64: AddDouble U:F:64, UD:F:64
+    Tmp, Tmp
+    Addr, Tmp
+
+AddFloat U:F:32, U:F:32, D:F:32 /accessesMemoryFirst
+    Tmp, Tmp, Tmp
+    x86_64: Addr, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Index, Tmp, Tmp
+
+x86_64: AddFloat U:F:32, UD:F:32
+    Tmp, Tmp
+    Addr, Tmp
+
+Sub32 U:G:32, UZD:G:32 /accessesMemoryFirst
+    Tmp, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+    Imm, Tmp
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+
+arm64: Sub32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+64: Sub64 U:G:64, UD:G:64 /accessesMemoryFirst
+    Tmp, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+    Imm, Tmp
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+
+arm64: Sub64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+SubDouble U:F:64, U:F:64, D:F:64
+    arm64 x86_64_avx: Tmp, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Tmp, Index, Tmp
+
+x86_64: SubDouble U:F:64, UD:F:64
+    Tmp, Tmp
+    Addr, Tmp
+
+SubFloat U:F:32, U:F:32, D:F:32
+    arm64 x86_64_avx: Tmp, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Tmp, Index, Tmp
+
+x86_64: SubFloat U:F:32, UD:F:32
+    Tmp, Tmp
+    Addr, Tmp
+
+Neg32 UZD:G:32
+    Tmp
+    x86_64: Addr
+    x86_64: Index
+
+64: Neg64 UD:G:64
+    Tmp
+    x86_64: Addr
+    x86_64: Index
+
+arm64: NegateDouble U:F:64, D:F:64
+    Tmp, Tmp
+
+arm64: NegateFloat U:F:32, D:F:32
+    Tmp, Tmp
+
+Mul32 U:G:32, UZD:G:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+Mul32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    x86_64: Addr, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Imm, Tmp, Tmp
+
+64: Mul64 U:G:64, UD:G:64
+    Tmp, Tmp
+
+64: Mul64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    x86_64: Imm, Tmp, Tmp
+
+arm64: MultiplyAdd32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplyAdd64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplyAddSignExtend32 U:G:32, U:G:32, U:G:64, D:G:64
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplyAddZeroExtend32 U:G:32, U:G:32, U:G:64, D:G:64
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplySub32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplySub64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplySubSignExtend32 U:G:32, U:G:32, U:G:64, D:G:64
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplySubZeroExtend32 U:G:32, U:G:32, U:G:64, D:G:64
+    Tmp, Tmp, Tmp, Tmp
+
+arm64: MultiplyNeg32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: MultiplyNeg64 U:G:64, U:G:64, ZD:G:64
+    Tmp, Tmp, Tmp
+
+arm64: MultiplyNegSignExtend32 U:G:32, U:G:32, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: MultiplyNegZeroExtend32 U:G:32, U:G:32, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: MultiplySignExtend32 U:G:32, U:G:32, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: MultiplyZeroExtend32 U:G:32, U:G:32, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: MulHigh32 U:G:32, U:G:32, D:G:32
+    Tmp, Tmp, Tmp
+
+arm64: UMulHigh32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: MulHigh64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: UMulHigh64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+x86_64: X86MulHigh32 U:G:32, UD:G:32, D:G:32
+    Tmp, Tmp*, Tmp*
+
+x86_64: X86UMulHigh32 U:G:32, UD:G:32, D:G:32
+    Tmp, Tmp*, Tmp*
+
+x86_64: X86MulHigh64 U:G:64, UD:G:64, D:G:64
+    Tmp, Tmp*, Tmp*
+
+x86_64: X86UMulHigh64 U:G:64, UD:G:64, D:G:64
+    Tmp, Tmp*, Tmp*
+
+arm64: Div32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: UDiv32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: Div64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: UDiv64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+MulDouble U:F:64, U:F:64, D:F:64 /accessesMemoryFirst
+    Tmp, Tmp, Tmp
+    x86_64: Addr, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Index, Tmp, Tmp
+
+x86_64: MulDouble U:F:64, UD:F:64
+    Tmp, Tmp
+    Addr, Tmp
+
+MulFloat U:F:32, U:F:32, D:F:32 /accessesMemoryFirst
+    Tmp, Tmp, Tmp
+    x86_64: Addr, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Index, Tmp, Tmp
+
+x86_64: MulFloat U:F:32, UD:F:32
+    Tmp, Tmp
+    Addr, Tmp
+
+arm64: MultiplyNegDouble U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+arm64: MultiplyNegFloat U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+arm64 x86_64_avx: DivDouble U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+x86_64: DivDouble U:F:64, UD:F:64
+    Tmp, Tmp
+    Addr, Tmp
+
+arm64 x86_64_avx: DivFloat U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+x86_64: DivFloat U:F:32, UD:F:32
+    Tmp, Tmp
+    Addr, Tmp
+
+x86_64: X86ConvertToDoubleWord32 U:G:32, ZD:G:32
+    Tmp*, Tmp*
+
+x86_64: X86ConvertToQuadWord64 U:G:64, D:G:64
+    Tmp*, Tmp*
+
+x86_64: X86Div32 UZD:G:32, UZD:G:32, U:G:32 /mayFault
+    Tmp*, Tmp*, Tmp
+
+x86_64: X86UDiv32 UZD:G:32, UZD:G:32, U:G:32 /mayFault
+    Tmp*, Tmp*, Tmp
+
+x86_64: X86Div64 UZD:G:64, UZD:G:64, U:G:64 /mayFault
+    Tmp*, Tmp*, Tmp
+
+x86_64: X86UDiv64 UZD:G:64, UZD:G:64, U:G:64 /mayFault
+    Tmp*, Tmp*, Tmp
+
+# If we add other things like Lea that are UA, we may need to lower
+# them on arm64 similarly to how we do for Lea. In lowerStackArgs,
+# we lower Lea to add on arm64.
+Lea32 UA:G:32, D:G:32
+    Addr, Tmp
+    x86_64: Index, Tmp as x86Lea32
+
+64: Lea64 UA:G:64, D:G:64
+    Addr, Tmp
+    x86_64: Index, Tmp as x86Lea64
+
+And32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    arm64: BitImm, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Addr, Tmp, Tmp
+
+And32 U:G:32, UZD:G:32
+    Tmp, Tmp
+    x86_64: Imm, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+
+64: And64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    arm64: BitImm64, Tmp, Tmp
+
+x86_64: And64 U:G:64, UD:G:64
+    Tmp, Tmp
+    Imm, Tmp
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+    Addr, Tmp
+    Index, Tmp
+
+AndDouble U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+x86_64: AndDouble U:F:64, UD:F:64
+    Tmp, Tmp
+
+AndFloat U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+x86_64: AndFloat U:F:32, UD:F:32
+    Tmp, Tmp
+
+OrDouble U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+x86_64: OrDouble U:F:64, UD:F:64
+    Tmp, Tmp
+
+OrFloat U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+x86_64: OrFloat U:F:32, UD:F:32
+    Tmp, Tmp
+
+x86_64: XorDouble U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+x86_64: XorDouble U:F:64, UD:F:64
+    Tmp, Tmp
+
+x86_64: XorFloat U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+x86_64: XorFloat U:F:32, UD:F:32
+    Tmp, Tmp
+
+arm64: Lshift32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64:Lshift32 U:G:32, UZD:G:32
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: Lshift64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: Lshift64 U:G:64, UD:G:64
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: Rshift32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: Rshift32 U:G:32, UZD:G:32
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: Rshift64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: Rshift64 U:G:64, UD:G:64
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: Urshift32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: Urshift32 U:G:32, UZD:G:32
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: Urshift64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: Urshift64 U:G:64, UD:G:64
+    Tmp*, Tmp
+    Imm, Tmp
+
+x86_64: RotateRight32 U:G:32, UZD:G:32
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: RotateRight32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: RotateRight64 U:G:64, UD:G:64
+    Tmp*, Tmp
+    Imm, Tmp
+
+arm64: RotateRight64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    Tmp, Imm, Tmp
+
+x86_64: RotateLeft32 U:G:32, UZD:G:32
+    Tmp*, Tmp
+    Imm, Tmp
+
+x86_64: RotateLeft64 U:G:64, UD:G:64
+    Tmp*, Tmp
+    Imm, Tmp
+
+Or32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    arm64: BitImm, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Addr, Tmp, Tmp
+
+Or32 U:G:32, UZD:G:32
+    Tmp, Tmp
+    x86_64: Imm, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+
+64: Or64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    arm64: BitImm64, Tmp, Tmp
+
+64: Or64 U:G:64, UD:G:64
+    Tmp, Tmp
+    x86_64: Imm, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+
+Xor32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+    arm64: BitImm, Tmp, Tmp
+    x86_64: Tmp, Addr, Tmp
+    x86_64: Addr, Tmp, Tmp
+
+Xor32 U:G:32, UZD:G:32
+    Tmp, Tmp
+    x86_64: Imm, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+
+64: Xor64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+    arm64: BitImm64, Tmp, Tmp
+
+64: Xor64 U:G:64, UD:G:64
+    Tmp, Tmp
+    x86_64: Tmp, Addr
+    x86_64: Tmp, Index
+    x86_64: Addr, Tmp
+    x86_64: Index, Tmp
+    x86_64: Imm, Addr
+    x86_64: Imm, Index
+    x86_64: Imm, Tmp
+
+arm64: Not32 U:G:32, ZD:G:32
+    Tmp, Tmp
+
+x86_64: Not32 UZD:G:32
+    Tmp
+    Addr
+    Index
+
+arm64: Not64 U:G:64, D:G:64
+    Tmp, Tmp
+
+x86_64: Not64 UD:G:64
+    Tmp
+    Addr
+    Index
+
+arm64: AbsDouble U:F:64, D:F:64
+    Tmp, Tmp
+
+arm64: AbsFloat U:F:32, D:F:32
+    Tmp, Tmp
+
+CeilDouble U:F:64, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+CeilFloat U:F:32, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+FloorDouble U:F:64, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+FloorFloat U:F:32, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+TruncDouble U:F:64, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+TruncFloat U:F:32, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+SqrtDouble U:F:64, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+SqrtFloat U:F:32, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+ConvertInt32ToDouble U:G:32, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+64: ConvertInt64ToDouble U:G:64, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+ConvertInt32ToFloat U:G:32, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+64: ConvertInt64ToFloat U:G:64, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+arm64: ConvertUInt32ToDouble U:G:32, D:F:64
+    Tmp, Tmp
+
+arm64: ConvertUInt32ToFloat U:G:32, D:F:32
+    Tmp, Tmp
+
+CountLeadingZeros32 U:G:32, ZD:G:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+64: CountLeadingZeros64 U:G:64, D:G:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+x86_64: CountPopulation32 U:G:32, ZD:G:32
+    Tmp, Tmp
+    Addr, Tmp
+
+x86_64: CountPopulation64 U:G:64, D:G:64
+    Tmp, Tmp
+    Addr, Tmp
+
+arm64: CountPopulation32 U:G:32, ZD:G:32, S:F:64
+    Tmp, Tmp, Tmp
+
+arm64: CountPopulation64 U:G:64, D:G:64, S:F:64
+    Tmp, Tmp, Tmp
+
+ConvertDoubleToFloat U:F:64, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+ConvertFloatToDouble U:F:32, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp
+
+# Note that Move operates over the full register size, which is either 32-bit or 64-bit depending on
+# the platform. I'm not entirely sure that this is a good thing; it might be better to just have a
+# Move64 instruction. OTOH, our MacroAssemblers already have this notion of "move()" that basically
+# means movePtr.
+Move U:G:Ptr, D:G:Ptr /preservesFlagsOnARM64 /accessesMemoryFirst
+    Tmp, Tmp
+    Imm, Tmp as signExtend32ToPtr
+    BigImm, Tmp
+    Addr, Tmp as loadPtr # This means that "Move Addr, Tmp" is code-generated as "load" not "move".
+    Index, Tmp as loadPtr
+    Tmp, Addr as storePtr
+    Tmp, Index as storePtr
+    x86_64: Imm, Addr as storePtr
+    x86_64: Imm, Index as storePtr
+    arm64: ZeroReg, Tmp
+    arm64: ZeroReg, Addr as storePtr
+    arm64: ZeroReg, Index as storePtr
+
+# This is for moving between spill slots.
+Move U:G:Ptr, D:G:Ptr, S:G:Ptr
+    Addr, Addr, Tmp
+
+x86_64: Swap32 UD:G:32, UD:G:32
+    Tmp, Tmp
+    Tmp, Addr
+
+x86_64: Swap64 UD:G:64, UD:G:64
+    Tmp, Tmp
+    Tmp, Addr
+
+arm64: MoveWithIncrement64 UD:G:64, D:G:64
+    PreIndex, Tmp as load64
+    PostIndex, Tmp as load64
+    Tmp, PreIndex as store64
+    Tmp, PostIndex as store64
+
+Move32 U:G:32, ZD:G:32 /preservesFlagsOnARM64 /accessesMemoryFirst
+    Tmp, Tmp as zeroExtend32ToWord
+    Addr, Tmp as load32
+    Index, Tmp as load32
+    Tmp, Addr as store32
+    Tmp, Index as store32
+    x86_64: Imm, Tmp as zeroExtend32ToWord
+    x86_64: Imm, Addr as store32
+    x86_64: Imm, Index as store32
+    arm64: ZeroReg, Tmp as move
+    arm64: ZeroReg, Addr as store32
+    arm64: ZeroReg, Index as store32
+
+arm64: MoveWithIncrement32 UD:G:32, ZD:G:32
+    PreIndex, Tmp as load32
+    PostIndex, Tmp as load32
+    Tmp, PreIndex as store32
+    Tmp, PostIndex as store32
+
+# This is for moving between spill slots.
+Move32 U:G:32, ZD:G:32, S:G:32
+    Addr, Addr, Tmp
+
+arm64: LoadPair32 U:G:64, D:G:32, D:G:32 /preservesFlags
+    Addr, Tmp, Tmp
+
+arm64: LoadPair64 U:G:128, D:G:64, D:G:64 /preservesFlags
+    Addr, Tmp, Tmp
+
+arm64: StorePair32 U:G:32, U:G:32, D:G:64 /preservesFlags
+    Tmp, Tmp, Addr
+    ZeroReg, Tmp, Addr
+    Tmp, ZeroReg, Addr
+    ZeroReg, ZeroReg, Addr
+
+arm64: StorePair64 U:G:64, U:G:64, D:G:128 /preservesFlags
+    Tmp, Tmp, Addr
+    ZeroReg, Tmp, Addr
+    Tmp, ZeroReg, Addr
+    ZeroReg, ZeroReg, Addr
+
+64: SignExtend8To64 U:G:8, D:G:64
+    Tmp, Tmp
+
+64: SignExtend16To64 U:G:16, D:G:64
+    Tmp, Tmp
+
+64: SignExtend32To64 U:G:32, D:G:64 /accessesMemoryFirst
+    Tmp, Tmp
+    Addr, Tmp as load32SignedExtendTo64
+    Index, Tmp as load32SignedExtendTo64
+
+ZeroExtend8To32 U:G:8, ZD:G:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp as load8
+    x86_64: Index, Tmp as load8
+
+SignExtend8To32 U:G:8, ZD:G:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp as load8SignedExtendTo32
+    x86_64: Index, Tmp as load8SignedExtendTo32
+
+ZeroExtend16To32 U:G:16, ZD:G:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp as load16
+    x86_64: Index, Tmp as load16
+
+SignExtend16To32 U:G:16, ZD:G:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp as load16SignedExtendTo32
+    x86_64: Index, Tmp as load16SignedExtendTo32
+
+MoveFloat U:F:32, D:F:32 /preservesFlagsOnARM64 /accessesMemoryFirst
+    Tmp, Tmp as moveDouble
+    Addr, Tmp as loadFloat
+    Index, Tmp as loadFloat
+    Tmp, Addr as storeFloat
+    Tmp, Index as storeFloat
+    64: FPImm32, Tmp as move32ToFloat
+
+MoveFloat U:F:32, D:F:32, S:F:32
+    Addr, Addr, Tmp
+
+MoveDouble U:F:64, D:F:64 /preservesFlagsOnARM64 /accessesMemoryFirst
+    Tmp, Tmp
+    Addr, Tmp as loadDouble
+    Index, Tmp as loadDouble
+    Tmp, Addr as storeDouble
+    Tmp, Index as storeDouble
+    64: FPImm64, Tmp as move64ToDouble
+
+MoveDouble U:F:64, D:F:64, S:F:64
+    Addr, Addr, Tmp
+
+arm64: LoadPairFloat U:F:64, D:F:32, D:F:32 /preservesFlags
+    Addr, Tmp, Tmp
+
+arm64: LoadPairDouble U:F:128, D:F:64, D:F:64 /preservesFlags
+    Addr, Tmp, Tmp
+
+arm64: StorePairFloat U:F:32, U:F:32, D:F:64 /preservesFlags
+    Tmp, Tmp, Addr
+
+arm64: StorePairDouble U:F:64, U:F:64, D:F:128 /preservesFlags
+    Tmp, Tmp, Addr
+
+64: MoveVector U:F:128, D:F:128 /preservesFlagsOnARM64
+    Tmp, Tmp
+    Addr, Tmp as loadVector
+    Index, Tmp as loadVector
+    Tmp, Addr as storeVector
+    Tmp, Index as storeVector
+    FPImm128, Tmp as move128ToVector
+
+64: MoveVector U:F:128, D:F:128, S:F:128
+    Addr, Addr, Tmp
+
+64: Move64ToDouble U:G:64, D:F:64
+    Tmp, Tmp
+    x86_64: Addr, Tmp as loadDouble
+    Index, Tmp as loadDouble
+
+Move32ToFloat U:G:32, D:F:32
+    Tmp, Tmp
+    x86_64: Addr, Tmp as loadFloat
+    Index, Tmp as loadFloat
+
+64: MoveDoubleTo64 U:F:64, D:G:64
+    Tmp, Tmp
+    Addr, Tmp as load64
+    Index, Tmp as load64
+
+MoveFloatTo32 U:F:32, D:G:32
+    Tmp, Tmp
+    Addr, Tmp as load32
+    Index, Tmp as load32
+
+Load8 U:G:8, ZD:G:32 /accessesMemoryFirst
+    Addr, Tmp
+    Index, Tmp
+
+arm64: LoadAcq8 U:G:8, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+Store8 U:G:8, D:G:8 /accessesMemoryFirst
+    Tmp, Index
+    Tmp, Addr
+    x86_64: Imm, Index
+    x86_64: Imm, Addr
+    arm64: ZeroReg, Addr
+    arm64: ZeroReg, Index
+
+arm64: StoreRel8 U:G:8, D:G:8 /effects
+    Tmp, SimpleAddr
+
+Load8SignedExtendTo32 U:G:8, ZD:G:32 /accessesMemoryFirst
+    Addr, Tmp
+    Index, Tmp
+
+arm64: LoadAcq8SignedExtendTo32 U:G:8, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+Load16 U:G:16, ZD:G:32 /accessesMemoryFirst
+    Addr, Tmp
+    Index, Tmp
+
+arm64: LoadAcq16 U:G:16, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+Load16SignedExtendTo32 U:G:16, ZD:G:32 /accessesMemoryFirst
+    Addr, Tmp
+    Index, Tmp
+
+arm64: LoadAcq16SignedExtendTo32 U:G:16, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+Store16 U:G:16, D:G:16 /accessesMemoryFirst
+    Tmp, Index
+    Tmp, Addr
+    x86_64: Imm, Index
+    x86_64: Imm, Addr
+    arm64: ZeroReg, Addr
+    arm64: ZeroReg, Index
+
+arm64: StoreRel16 U:G:16, D:G:16 /effects
+    Tmp, SimpleAddr
+
+arm64: LoadAcq32 U:G:32, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+arm64: StoreRel32 U:G:32, ZD:G:32 /effects
+    Tmp, SimpleAddr
+
+arm64: LoadAcq64 U:G:64, ZD:G:64 /effects
+    SimpleAddr, Tmp
+
+arm64: StoreRel64 U:G:64, ZD:G:64 /effects
+    Tmp, SimpleAddr
+
+x86_64: Xchg8 UD:G:8, UD:G:8 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: Xchg16 UD:G:16, UD:G:16 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: Xchg32 UD:G:32, UD:G:32 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: Xchg64 UD:G:64, UD:G:64 /effects
+    Tmp, Addr
+    Tmp, Index
+
+arm64: ExtractUnsignedBitfield32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Imm, Imm, Tmp
+
+arm64: ExtractUnsignedBitfield64 U:G:64, U:G:32, U:G:32, D:G:64
+    Tmp, Imm, Imm, Tmp
+
+arm64: InsertUnsignedBitfieldInZero32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Imm, Imm, Tmp
+
+arm64: InsertUnsignedBitfieldInZero64 U:G:64, U:G:32, U:G:32, D:G:64
+    Tmp, Imm, Imm, Tmp
+
+arm64: InsertBitField32 U:G:32, U:G:32, U:G:32, UZD:G:32
+    Tmp, Imm, Imm, Tmp
+
+arm64: InsertBitField64 U:G:64, U:G:32, U:G:32, UD:G:64
+    Tmp, Imm, Imm, Tmp
+
+arm64: ClearBitField32 U:G:32, U:G:32, UZD:G:32
+    Imm, Imm, Tmp
+
+arm64: ClearBitField64 U:G:32, U:G:32, UD:G:64
+    Imm, Imm, Tmp
+
+arm64: ClearBitsWithMask32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: ClearBitsWithMask64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: ReverseBits64 U:G:64, D:G:64
+    Tmp, Tmp
+
+arm64: ReverseBits32 U:G:32, ZD:G:32
+    Tmp, Tmp
+
+arm64: OrNot32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: OrNot64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: XorNot32 U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Tmp
+
+arm64: XorNot64 U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Tmp
+
+arm64: XorNotLeftShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorNotRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorNotUnsignedRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorNotLeftShift64 U:G:64, U:G:64, U:G:32, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorNotRightShift64 U:G:64, U:G:64, U:G:32, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorNotUnsignedRightShift64 U:G:64, U:G:64, U:G:32, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: ExtractInsertBitfieldAtLowEnd32 U:G:32, U:G:32, U:G:32, UZD:G:32
+    Tmp, Imm, Imm, Tmp
+
+arm64: ExtractInsertBitfieldAtLowEnd64 U:G:64, U:G:32, U:G:32, UD:G:64
+    Tmp, Imm, Imm, Tmp
+
+arm64: InsertSignedBitfieldInZero32 U:G:32, U:G:32, U:G:32, D:G:32
+    Tmp, Imm, Imm, Tmp
+
+arm64: InsertSignedBitfieldInZero64 U:G:64, U:G:32, U:G:32, D:G:64
+    Tmp, Imm, Imm, Tmp
+
+arm64: ExtractSignedBitfield32 U:G:32, U:G:32, U:G:32, D:G:32
+    Tmp, Imm, Imm, Tmp
+
+arm64: ExtractSignedBitfield64 U:G:64, U:G:32, U:G:32, D:G:64
+    Tmp, Imm, Imm, Tmp
+
+arm64: ExtractRegister32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: ExtractRegister64 U:G:64, U:G:64, U:G:32, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AddLeftShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AddRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AddUnsignedRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AddLeftShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AddRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AddUnsignedRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: SubLeftShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: SubRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: SubUnsignedRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: SubLeftShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: SubRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: SubUnsignedRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AndLeftShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AndRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AndUnsignedRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AndLeftShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AndRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: AndUnsignedRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorLeftShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorUnsignedRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorLeftShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: XorUnsignedRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: OrLeftShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: OrRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: OrUnsignedRightShift32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    Tmp, Tmp, Imm, Tmp
+
+arm64: OrLeftShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: OrRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+arm64: OrUnsignedRightShift64 U:G:64, U:G:64, U:G:64, D:G:64
+    Tmp, Tmp, Imm, Tmp
+
+# minsd and maxsd: the first operand if it is less than (Min) or greater than (Max) the second, otherwise the second. A NaN operand or two zeros also give the second.
+x86_64: MinOrSecondDouble U:F:64, U:F:64, D:F:64 /preservesFlags
+    x86_64_avx: Tmp, Tmp, Tmp
+
+x86_64: MinOrSecondDouble U:F:64, UD:F:64
+    Tmp, Tmp
+
+x86_64: MinOrSecondFloat U:F:32, U:F:32, D:F:32 /preservesFlags
+    x86_64_avx: Tmp, Tmp, Tmp
+
+x86_64: MinOrSecondFloat U:F:32, UD:F:32
+    Tmp, Tmp
+
+x86_64: MaxOrSecondDouble U:F:64, U:F:64, D:F:64 /preservesFlags
+    x86_64_avx: Tmp, Tmp, Tmp
+
+x86_64: MaxOrSecondDouble U:F:64, UD:F:64
+    Tmp, Tmp
+
+x86_64: MaxOrSecondFloat U:F:32, U:F:32, D:F:32 /preservesFlags
+    x86_64_avx: Tmp, Tmp, Tmp
+
+x86_64: MaxOrSecondFloat U:F:32, UD:F:32
+    Tmp, Tmp
+
+arm64: FloatMax U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+arm64: FloatMin U:F:32, U:F:32, D:F:32
+    Tmp, Tmp, Tmp
+
+arm64: DoubleMax U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+arm64: DoubleMin U:F:64, U:F:64, D:F:64
+    Tmp, Tmp, Tmp
+
+# The first operand is rax.
+# FIXME: This formulation means that the boolean result cannot be put in eax, even though all users
+# of this would be OK with that.
+# https://bugs.webkit.org/show_bug.cgi?id=169254
+x86_64: AtomicStrongCAS8 U:G:32, UD:G:8, U:G:8, UD:G:8, ZD:G:8 /effects
+    StatusCond, Tmp*, Tmp, Addr, Tmp
+    StatusCond, Tmp*, Tmp, Index, Tmp
+
+x86_64: AtomicStrongCAS16 U:G:32, UD:G:16, U:G:32, UD:G:16, ZD:G:8 /effects
+    StatusCond, Tmp*, Tmp, Addr, Tmp
+    StatusCond, Tmp*, Tmp, Index, Tmp
+
+x86_64: AtomicStrongCAS32 U:G:32, UD:G:32, U:G:32, UD:G:32, ZD:G:8 /effects
+    StatusCond, Tmp*, Tmp, Addr, Tmp
+    StatusCond, Tmp*, Tmp, Index, Tmp
+
+x86_64: AtomicStrongCAS64 U:G:32, UD:G:64, U:G:64, UD:G:64, ZD:G:8 /effects
+    StatusCond, Tmp*, Tmp, Addr, Tmp
+    StatusCond, Tmp*, Tmp, Index, Tmp
+
+x86_64 arm64_lse: AtomicStrongCAS8 UD:G:8, U:G:8, UD:G:8 /effects
+    x86_64: Tmp*, Tmp, Addr
+    x86_64: Tmp*, Tmp, Index
+    arm64_lse: Tmp, Tmp, SimpleAddr
+
+x86_64 arm64_lse: AtomicStrongCAS16 UD:G:16, U:G:32, UD:G:16 /effects
+    x86_64: Tmp*, Tmp, Addr
+    x86_64: Tmp*, Tmp, Index
+    arm64_lse: Tmp, Tmp, SimpleAddr
+
+x86_64 arm64_lse: AtomicStrongCAS32 UD:G:32, U:G:32, UD:G:32 /effects
+    x86_64: Tmp*, Tmp, Addr
+    x86_64: Tmp*, Tmp, Index
+    arm64_lse: Tmp, Tmp, SimpleAddr
+
+x86_64 arm64_lse: AtomicStrongCAS64 UD:G:64, U:G:64, UD:G:64 /effects
+    x86_64: Tmp*, Tmp, Addr
+    x86_64: Tmp*, Tmp, Index
+    arm64_lse: Tmp, Tmp, SimpleAddr
+
+x86_64: BranchAtomicStrongCAS8 U:G:32, UD:G:8, U:G:8, UD:G:8 /branch /effects
+    StatusCond, Tmp*, Tmp, Addr
+    StatusCond, Tmp*, Tmp, Index
+
+x86_64: BranchAtomicStrongCAS16 U:G:32, UD:G:16, U:G:32, UD:G:16 /branch /effects
+    StatusCond, Tmp*, Tmp, Addr
+    StatusCond, Tmp*, Tmp, Index
+
+x86_64: BranchAtomicStrongCAS32 U:G:32, UD:G:32, U:G:32, UD:G:32 /branch /effects
+    StatusCond, Tmp*, Tmp, Addr
+    StatusCond, Tmp*, Tmp, Index
+
+x86_64: BranchAtomicStrongCAS64 U:G:32, UD:G:64, U:G:64, UD:G:64 /branch /effects
+    StatusCond, Tmp*, Tmp, Addr
+    StatusCond, Tmp*, Tmp, Index
+
+x86_64: AtomicAdd8 U:G:8, UD:G:8 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAdd16 U:G:16, UD:G:16 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAdd32 U:G:32, UD:G:32 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAdd64 U:G:64, UD:G:64 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicSub8 U:G:8, UD:G:8 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicSub16 U:G:16, UD:G:16 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicSub32 U:G:32, UD:G:32 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicSub64 U:G:64, UD:G:64 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAnd8 U:G:8, UD:G:8 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAnd16 U:G:16, UD:G:16 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAnd32 U:G:32, UD:G:32 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicAnd64 U:G:64, UD:G:64 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicOr8 U:G:8, UD:G:8 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicOr16 U:G:16, UD:G:16 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicOr32 U:G:32, UD:G:32 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicOr64 U:G:64, UD:G:64 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXor8 U:G:8, UD:G:8 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXor16 U:G:16, UD:G:16 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXor32 U:G:32, UD:G:32 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXor64 U:G:64, UD:G:64 /effects
+    Imm, Addr
+    Imm, Index
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicNeg8 UD:G:8 /effects
+    Addr
+    Index
+
+x86_64: AtomicNeg16 UD:G:16 /effects
+    Addr
+    Index
+
+x86_64: AtomicNeg32 UD:G:32 /effects
+    Addr
+    Index
+
+x86_64: AtomicNeg64 UD:G:64 /effects
+    Addr
+    Index
+
+x86_64: AtomicNot8 UD:G:8 /effects
+    Addr
+    Index
+
+x86_64: AtomicNot16 UD:G:16 /effects
+    Addr
+    Index
+
+x86_64: AtomicNot32 UD:G:32 /effects
+    Addr
+    Index
+
+x86_64: AtomicNot64 UD:G:64 /effects
+    Addr
+    Index
+
+x86_64: AtomicXchgAdd8 UD:G:8, UD:G:8 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchgAdd16 UD:G:16, UD:G:16 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchgAdd32 UD:G:32, UD:G:32 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchgAdd64 UD:G:64, UD:G:64 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchg8 UD:G:8, UD:G:8 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchg16 UD:G:16, UD:G:16 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchg32 UD:G:32, UD:G:32 /effects
+    Tmp, Addr
+    Tmp, Index
+
+x86_64: AtomicXchg64 UD:G:64, UD:G:64 /effects
+    Tmp, Addr
+    Tmp, Index
+
+arm64: LoadLink8 U:G:8, ZD:G:8 /effects
+    SimpleAddr, Tmp
+
+arm64: LoadLinkAcq8 U:G:8, ZD:G:8 /effects
+    SimpleAddr, Tmp
+
+# Super confusing fact: this returns 0 to mean success, 1 to mean failure.
+arm64: StoreCond8 U:G:8, D:G:8, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: StoreCondRel8 U:G:8, D:G:8, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: LoadLink16 U:G:16, ZD:G:16 /effects
+    SimpleAddr, Tmp
+
+arm64: LoadLinkAcq16 U:G:16, ZD:G:16 /effects
+    SimpleAddr, Tmp
+
+arm64: StoreCond16 U:G:16, D:G:16, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: StoreCondRel16 U:G:16, D:G:16, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: LoadLink32 U:G:32, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+arm64: LoadLinkAcq32 U:G:32, ZD:G:32 /effects
+    SimpleAddr, Tmp
+
+arm64: StoreCond32 U:G:32, D:G:32, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: StoreCondRel32 U:G:32, D:G:32, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: LoadLink64 U:G:64, ZD:G:64 /effects
+    SimpleAddr, Tmp
+
+arm64: LoadLinkAcq64 U:G:64, ZD:G:64 /effects
+    SimpleAddr, Tmp
+
+arm64: StoreCond64 U:G:64, D:G:64, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: StoreCondRel64 U:G:64, D:G:64, EZD:G:8 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64: Depend32 U:G:32, ZD:G:32
+    Tmp, Tmp
+
+arm64: Depend64 U:G:64, ZD:G:64
+    Tmp, Tmp
+
+arm64_lse: AtomicXchgAdd8 U:G:8, UD:G:8, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgAdd16 U:G:16, UD:G:16, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgAdd32 U:G:32, UD:G:32, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgAdd64 U:G:64, UD:G:64, ZD:G:64 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgOr8 U:G:8, UD:G:8, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgOr16 U:G:16, UD:G:16, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgOr32 U:G:32, UD:G:32, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgOr64 U:G:64, UD:G:64, ZD:G:64 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgClear8 U:G:8, UD:G:8, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgClear16 U:G:16, UD:G:16, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgClear32 U:G:32, UD:G:32, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgClear64 U:G:64, UD:G:64, ZD:G:64 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgXor8 U:G:8, UD:G:8, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgXor16 U:G:16, UD:G:16, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgXor32 U:G:32, UD:G:32, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchgXor64 U:G:64, UD:G:64, ZD:G:64 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchg8 U:G:8, UD:G:8, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchg16 U:G:16, UD:G:16, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchg32 U:G:32, UD:G:32, ZD:G:32 /effects
+    Tmp, SimpleAddr, Tmp
+
+arm64_lse: AtomicXchg64 U:G:64, UD:G:64, ZD:G:64 /effects
+    Tmp, SimpleAddr, Tmp
+
+Compare32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    RelCond, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp
+
+64: Compare64 U:G:32, U:G:64, U:G:64, ZD:G:32
+    RelCond, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp
+
+Test32 U:G:32, U:G:32, U:G:32, ZD:G:32
+    x86_64: ResCond, Addr, Imm, Tmp
+    ResCond, Tmp, Tmp, Tmp
+    ResCond, Tmp, BitImm, Tmp
+
+64: Test64 U:G:32, U:G:64, U:G:64, ZD:G:32
+    x86_64: ResCond, Tmp, Imm, Tmp
+    x86_64: ResCond, Addr, Tmp, Tmp
+    ResCond, Tmp, Tmp, Tmp
+
+CompareDouble U:G:32, U:F:64, U:F:64, ZD:G:32
+    DoubleCond, Tmp, Tmp, Tmp
+
+CompareFloat U:G:32, U:F:32, U:F:32, ZD:G:32
+    DoubleCond, Tmp, Tmp, Tmp
+
+arm64: CompareDoubleWithZero U:G:32, U:F:64, ZD:G:32
+    DoubleCond, Tmp, Tmp
+
+arm64: CompareFloatWithZero U:G:32, U:F:32, ZD:G:32
+    DoubleCond, Tmp, Tmp
+
+# Compare instructions that only set flags (for use with ccmp chains)
+# These perform comparison and set NZCV flags without storing result to register
+# IMPORTANT: /effects prevents Air from reordering or inserting flag-clobbering instructions.
+
+64: CompareOnFlags32 U:G:32, U:G:32 /effects /definesFlags
+    Tmp, Tmp
+    Tmp, Imm
+    x86_64: Tmp, Addr
+    x86_64: Addr, Tmp
+    x86_64: Addr, Imm
+    x86_64: Index, Imm
+
+64: CompareOnFlags64 U:G:64, U:G:64 /effects /definesFlags
+    Tmp, Tmp
+    Tmp, Imm
+    x86_64: Tmp, Addr
+    x86_64: Addr, Tmp
+    x86_64: Addr, Imm
+    x86_64: Index, Tmp
+
+# Test instructions that only set flags. A user names the condition on (value & mask) as a comparison with zero:
+# Equal, NotEqual, LessThan and GreaterThanOrEqual stand for Zero, NonZero, Signed and PositiveOrZero.
+
+64: TestOnFlags32 U:G:32, U:G:32 /effects /definesFlags
+    Tmp, Tmp
+    Tmp, BitImm
+
+64: TestOnFlags64 U:G:64, U:G:64 /effects /definesFlags
+    Tmp, Tmp
+    x86_64: Tmp, BitImm
+    x86_64: Addr, Tmp
+
+arm64: CompareOnFlagsFloat U:F:32, U:F:32 /effects /definesFlags
+    Tmp, Tmp
+
+arm64: CompareOnFlagsDouble U:F:64, U:F:64 /effects /definesFlags
+    Tmp, Tmp
+
+# Conditional compare instructions (ARM64 ccmp/fccmp).
+# These instructions conditionally update the NZCV flags based on a condition.
+# Operands: LHS, RHS, NZCV default flags (4-bit immediate), condition code
+# If the condition is true, performs the comparison and sets flags normally.
+# If the condition is false, sets flags to the NZCV default value.
+# /effects prevents Air from reordering or inserting flag-clobbering instructions.
+
+arm64: CompareConditionallyOnFlags32 U:G:32, U:G:32, U:G:8, U:G:8 /effects /usesFlags /definesFlags
+    Tmp, Tmp, Imm, RelCond
+    Tmp, Imm, Imm, RelCond
+
+arm64: CompareConditionallyOnFlags64 U:G:64, U:G:64, U:G:8, U:G:8 /effects /usesFlags /definesFlags
+    Tmp, Tmp, Imm, RelCond
+    Tmp, Imm, Imm, RelCond
+
+arm64: CompareConditionallyOnFlagsFloat U:F:32, U:F:32, U:G:8, U:G:8 /effects /usesFlags /definesFlags
+    Tmp, Tmp, Imm, RelCond
+
+arm64: CompareConditionallyOnFlagsDouble U:F:64, U:F:64, U:G:8, U:G:8 /effects /usesFlags /definesFlags
+    Tmp, Tmp, Imm, RelCond
+
+# Materializes a condition of the flags set by a preceding CompareOnFlags / ccmp chain (ARM64 cset).
+arm64: SetOnFlags U:G:32, ZD:G:32 /effects /usesFlags /preservesFlags
+    RelCond, Tmp
+
+# Note that branches have some logic in AirOptimizeBlockOrder.cpp. If you add new branches, please make sure
+# you opt them into the block order optimizations.
+
+Branch8 U:G:32, U:G:8, U:G:8 /branch /accessesMemoryFirst
+    x86_64: RelCond, Addr, Imm
+    x86_64: RelCond, Index, Imm
+
+x86_64: Branch16 U:G:32, U:G:16, U:G:16 /branch
+    RelCond, Addr, Imm
+    RelCond, Index, Imm
+
+Branch32 U:G:32, U:G:32, U:G:32 /branch /accessesMemoryFirst
+    x86_64: RelCond, Addr, Imm
+    RelCond, Tmp, Tmp
+    RelCond, Tmp, Imm
+    x86_64: RelCond, Tmp, Addr
+    x86_64: RelCond, Addr, Tmp
+    x86_64: RelCond, Index, Imm
+    x86_64: RelCond, Tmp, Index
+    x86_64: RelCond, Index, Tmp
+
+64: Branch64 U:G:32, U:G:64, U:G:64 /branch /accessesMemoryFirst
+    RelCond, Tmp, Tmp
+    RelCond, Tmp, Imm
+    x86_64: RelCond, Tmp, Addr
+    x86_64: RelCond, Addr, Tmp
+    x86_64: RelCond, Addr, Imm
+    x86_64: RelCond, Index, Tmp
+    x86_64: RelCond, Tmp, Index
+    x86_64: RelCond, Index, Imm
+
+BranchTest8 U:G:32, U:G:8, U:G:8 /branch /accessesMemoryFirst
+    x86_64: ResCond, Addr, BitImm
+    x86_64: ResCond, Index, BitImm
+
+BranchTest32 U:G:32, U:G:32, U:G:32 /branch /accessesMemoryFirst
+    ResCond, Tmp, Tmp
+    ResCond, Tmp, BitImm
+    x86_64: ResCond, Addr, BitImm
+    x86_64: ResCond, Index, BitImm
+
+# Warning: forms that take an immediate will sign-extend their immediate. You probably want
+# BranchTest32 in most cases where you use an immediate.
+64: BranchTest64 U:G:32, U:G:64, U:G:64 /branch /accessesMemoryFirst
+    ResCond, Tmp, Tmp
+    arm64: ResCond, Tmp, BitImm64
+    x86_64: ResCond, Tmp, BitImm
+    x86_64: ResCond, Addr, BitImm
+    x86_64: ResCond, Addr, Tmp
+    x86_64: ResCond, Index, BitImm
+
+x86_64: BranchTestBit64 U:G:32, U:G:64, U:G:8 /branch
+    ResCond, Tmp, Imm
+    ResCond, Addr, Imm
+    ResCond, Tmp, Tmp
+
+x86_64: BranchTestBit32 U:G:32, U:G:32, U:G:8 /branch
+    ResCond, Tmp, Imm
+    ResCond, Addr, Imm
+    ResCond, Tmp, Tmp
+
+BranchDouble U:G:32, U:F:64, U:F:64 /branch
+    DoubleCond, Tmp, Tmp
+
+BranchFloat U:G:32, U:F:32, U:F:32 /branch
+    DoubleCond, Tmp, Tmp
+
+arm64: BranchDoubleWithZero U:G:32, U:F:64 /branch
+    DoubleCond, Tmp
+
+arm64: BranchFloatWithZero U:G:32, U:F:32 /branch
+    DoubleCond, Tmp
+
+# Branch on already-set condition flags (for use after ccmp)
+# /effects ensures this stays adjacent to the preceding ccmp instruction
+# With a ResCond the flags are those of the result of the operation in front of it (AirReuseConditionFlags.h: setsFlagsToResult).
+64: BranchOnFlags U:G:32 /branch /effects /usesFlags /preservesFlags
+    RelCond
+    x86_64: ResCond
+
+BranchAdd32 U:G:32, U:G:32, U:G:32, ZD:G:32 /branch
+    ResCond, Tmp, Tmp, Tmp
+    arm64: ResCond, Tmp, Imm, Tmp
+    x86_64:ResCond, Tmp, Addr, Tmp
+    x86_64:ResCond, Addr, Tmp, Tmp
+
+BranchAdd32 U:G:32, U:G:32, UZD:G:32 /branch
+    ResCond, Tmp, Tmp
+    ResCond, Imm, Tmp
+    x86_64: ResCond, Imm, Addr
+    x86_64: ResCond, Tmp, Addr
+    x86_64: ResCond, Addr, Tmp
+
+64: BranchAdd64 U:G:32, U:G:64, U:G:64, ZD:G:64 /branch
+    ResCond, Tmp, Tmp, Tmp
+    arm64: ResCond, Tmp, Imm, Tmp
+    x86_64:ResCond, Tmp, Addr, Tmp
+    x86_64:ResCond, Addr, Tmp, Tmp
+
+64: BranchAdd64 U:G:32, U:G:64, UD:G:64 /branch
+    ResCond, Imm, Tmp
+    ResCond, Tmp, Tmp
+    x86_64:ResCond, Addr, Tmp
+
+x86_64: BranchMul32 U:G:32, U:G:32, UZD:G:32 /branch
+    ResCond, Tmp, Tmp
+    ResCond, Addr, Tmp
+
+BranchMul32 U:G:32, U:G:32, U:G:32, ZD:G:32 /branch
+    x86_64: ResCond, Tmp, Imm, Tmp
+    arm64: ResCond, Tmp, Tmp, Tmp
+
+x86_64: BranchMul64 U:G:32, U:G:64, UZD:G:64 /branch
+    ResCond, Tmp, Tmp
+
+arm64: BranchMul64 U:G:32, U:G:64, U:G:64, S:G:64, ZD:G:64 /branch
+    ResCond, Tmp, Tmp, Tmp, Tmp
+
+BranchSub32 U:G:32, U:G:32, UZD:G:32 /branch
+    ResCond, Tmp, Tmp
+    ResCond, Imm, Tmp
+    x86_64: ResCond, Imm, Addr
+    x86_64: ResCond, Tmp, Addr
+    x86_64: ResCond, Addr, Tmp
+
+# Say EZD, so that it does not alias with any of the input.
+# This is necessary to undo sub operation when speculation fails.
+arm64: BranchSub32 U:G:32, U:G:32, U:G:32, EZD:G:32 /branch
+    ResCond, Tmp, Tmp, Tmp
+    ResCond, Tmp, Imm, Tmp
+
+64: BranchSub64 U:G:32, U:G:64, UD:G:64 /branch
+    ResCond, Imm, Tmp
+    ResCond, Tmp, Tmp
+
+# Say EZD, so that it does not alias with any of the input.
+# This is necessary to undo sub operation when speculation fails.
+arm64: BranchSub64 U:G:32, U:G:64, U:G:64, EZD:G:64 /branch
+    ResCond, Tmp, Tmp, Tmp
+    ResCond, Tmp, Imm, Tmp
+
+BranchNeg32 U:G:32, UZD:G:32 /branch
+    ResCond, Tmp
+
+64: BranchNeg64 U:G:32, UZD:G:64 /branch
+    ResCond, Tmp
+
+64: MoveConditionally32 U:G:32, U:G:32, U:G:32, U:G:Ptr, UD:G:Ptr
+    RelCond, Tmp, Tmp, Tmp, Tmp
+
+64: MoveConditionally32 U:G:32, U:G:32, U:G:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    RelCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp, Tmp, Tmp
+    arm64: RelCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+    arm64: RelCond, Tmp, Imm, Tmp, ZeroReg, Tmp
+
+64: MoveConditionally64 U:G:32, U:G:64, U:G:64, U:G:Ptr, UD:G:Ptr
+    RelCond, Tmp, Tmp, Tmp, Tmp
+
+64: MoveConditionally64 U:G:32, U:G:64, U:G:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    RelCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp, Tmp, Tmp
+    arm64: RelCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+    arm64: RelCond, Tmp, Imm, Tmp, ZeroReg, Tmp
+
+64: MoveConditionallyTest32 U:G:32, U:G:32, U:G:32, U:G:Ptr, UD:G:Ptr
+    ResCond, Tmp, Tmp, Tmp, Tmp
+    x86_64: ResCond, Tmp, Imm, Tmp, Tmp
+
+64: MoveConditionallyTest32 U:G:32, U:G:32, U:G:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    ResCond, Tmp, BitImm, Tmp, Tmp, Tmp
+    arm64: ResCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+    arm64: ResCond, Tmp, BitImm, Tmp, ZeroReg, Tmp
+
+64: MoveConditionallyTest64 U:G:32, U:G:64, U:G:64, U:G:Ptr, UD:G:Ptr
+    ResCond, Tmp, Tmp, Tmp, Tmp
+    x86_64: ResCond, Tmp, Imm, Tmp, Tmp
+    x86_64: ResCond, Addr, Tmp, Tmp, Tmp
+
+64: MoveConditionallyTest64 U:G:32, U:G:64, U:G:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    x86_64: ResCond, Tmp, Imm, Tmp, Tmp, Tmp
+    x86_64: ResCond, Addr, Tmp, Tmp, Tmp, Tmp
+    arm64: ResCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+
+64: MoveConditionallyOnFlags64 U:G:32, U:G:Ptr, UD:G:Ptr /effects /usesFlags /preservesFlags
+    RelCond, Tmp, Tmp
+
+64: MoveConditionallyOnFlags64 U:G:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    RelCond, Tmp, Tmp, Tmp
+    arm64: RelCond, Tmp, ZeroReg, Tmp
+
+arm64: MoveConditionallyIncremented32 U:G:32, U:G:32, U:G:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    RelCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp, Tmp, Tmp
+    RelCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+    RelCond, Tmp, Imm, Tmp, ZeroReg, Tmp
+
+arm64: MoveConditionallyIncremented64 U:G:32, U:G:64, U:G:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    RelCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp, Tmp, Tmp
+    RelCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+    RelCond, Tmp, Imm, Tmp, ZeroReg, Tmp
+
+arm64: MoveConditionallyIncrementedTest32 U:G:32, U:G:32, U:G:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    ResCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+
+arm64: MoveConditionallyIncrementedTest64 U:G:32, U:G:64, U:G:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    ResCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+
+64: MoveConditionallyDouble U:G:32, U:F:64, U:F:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp, Tmp, Tmp
+
+64: MoveConditionallyDouble U:G:32, U:F:64, U:F:64, U:G:Ptr, UD:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp, Tmp
+
+arm64: MoveConditionallyDoubleWithZero U:G:32, U:F:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp, Tmp
+
+arm64: MoveConditionallyDoubleWithZero U:G:32, U:F:64, U:G:Ptr, UD:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp
+
+64: MoveConditionallyFloat U:G:32, U:F:32, U:F:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp, Tmp, Tmp
+
+64: MoveConditionallyFloat U:G:32, U:F:32, U:F:32, U:G:Ptr, UD:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp, Tmp
+
+arm64: MoveConditionallyFloatWithZero U:G:32, U:F:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp, Tmp
+
+arm64: MoveConditionallyFloatWithZero U:G:32, U:F:32, U:G:Ptr, UD:G:Ptr
+    DoubleCond, Tmp, Tmp, Tmp
+
+64: MoveDoubleConditionally32 U:G:32, U:G:32, U:G:32, U:F:64, U:F:64, D:F:64
+    RelCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp, Tmp, Tmp
+    x86_64: RelCond, Addr, Imm, Tmp, Tmp, Tmp
+    x86_64: RelCond, Tmp, Addr, Tmp, Tmp, Tmp
+    x86_64: RelCond, Addr, Tmp, Tmp, Tmp, Tmp
+    x86_64: RelCond, Index, Imm, Tmp, Tmp, Tmp
+
+64: MoveDoubleConditionally64 U:G:32, U:G:64, U:G:64, U:F:64, U:F:64, D:F:64
+    RelCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    RelCond, Tmp, Imm, Tmp, Tmp, Tmp
+    x86_64: RelCond, Tmp, Addr, Tmp, Tmp, Tmp
+    x86_64: RelCond, Addr, Tmp, Tmp, Tmp, Tmp
+    x86_64: RelCond, Addr, Imm, Tmp, Tmp, Tmp
+    x86_64: RelCond, Index, Tmp, Tmp, Tmp, Tmp
+
+64: MoveDoubleConditionallyTest32 U:G:32, U:G:32, U:G:32, U:F:64, U:F:64, D:F:64
+    ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    ResCond, Tmp, BitImm, Tmp, Tmp, Tmp
+    x86_64: ResCond, Addr, Imm, Tmp, Tmp, Tmp
+    x86_64: ResCond, Index, Imm, Tmp, Tmp, Tmp
+
+# Warning: forms that take an immediate will sign-extend their immediate. You probably want
+# MoveDoubleConditionallyTest32 in most cases where you use an immediate.
+64: MoveDoubleConditionallyTest64 U:G:32, U:G:64, U:G:64, U:F:64, U:F:64, D:F:64
+    ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+    x86_64: ResCond, Tmp, Imm, Tmp, Tmp, Tmp
+    x86_64: ResCond, Addr, Imm, Tmp, Tmp, Tmp
+    x86_64: ResCond, Addr, Tmp, Tmp, Tmp, Tmp
+    x86_64: ResCond, Index, Imm, Tmp, Tmp, Tmp
+
+64: MoveDoubleConditionallyDouble U:G:32, U:F:64, U:F:64, U:F:64, U:F:64, D:F:64
+    DoubleCond, Tmp, Tmp, Tmp, Tmp, Tmp
+
+arm64: MoveDoubleConditionallyDoubleWithZero U:G:32, U:F:64, U:F:64, U:F:64, D:F:64
+    DoubleCond, Tmp, Tmp, Tmp, Tmp
+
+64: MoveDoubleConditionallyFloat U:G:32, U:F:32, U:F:32, U:F:64, U:F:64, D:F:64
+    DoubleCond, Tmp, Tmp, Tmp, Tmp, Tmp
+
+arm64: MoveDoubleConditionallyFloatWithZero U:G:32, U:F:32, U:F:64, U:F:64, D:F:64
+    DoubleCond, Tmp, Tmp, Tmp, Tmp
+
+MemoryFence /effects
+StoreFence /effects
+LoadFence /effects
+
+Jump /branch /preservesFlags
+
+RetVoid /return
+
+Ret32 U:G:32 /return
+    Tmp
+
+64: Ret64 U:G:64 /return
+    Tmp
+
+RetFloat U:F:32 /return
+    Tmp
+
+RetDouble U:F:64 /return
+    Tmp
+
+# SIMD
+64: VectorReplaceLaneInt64 U:G:8, U:G:64, UD:F:128
+    Imm, Tmp, Tmp
+64: VectorReplaceLaneInt32 U:G:8, U:G:32, UD:F:128
+    Imm, Tmp, Tmp
+64: VectorReplaceLaneInt16 U:G:8, U:G:16, UD:F:128
+    Imm, Tmp, Tmp
+64: VectorReplaceLaneInt8 U:G:8, U:G:8, UD:F:128
+    Imm, Tmp, Tmp
+64: VectorReplaceLaneFloat64 U:G:8, U:F:64, UD:F:128
+    Imm, Tmp, Tmp
+64: VectorReplaceLaneFloat32 U:G:8, U:F:32, UD:F:128
+    Imm, Tmp, Tmp
+
+64: VectorExtractLaneInt64 U:G:8, U:F:128, D:G:64
+    Imm, Tmp, Tmp
+64: VectorExtractLaneInt32 U:G:8, U:F:128, ZD:G:32
+    Imm, Tmp, Tmp
+64: VectorExtractLaneSignedInt16 U:G:8, U:F:128, D:G:32
+    Imm, Tmp, Tmp
+64: VectorExtractLaneUnsignedInt16 U:G:8, U:F:128, ZD:G:16
+    Imm, Tmp, Tmp
+64: VectorExtractLaneSignedInt8 U:G:8, U:F:128, D:G:32
+    Imm, Tmp, Tmp
+64: VectorExtractLaneUnsignedInt8 U:G:8, U:F:128, ZD:G:8
+    Imm, Tmp, Tmp
+64: VectorExtractLaneFloat64 U:G:8, U:F:128, D:F:64
+    Imm, Tmp, Tmp
+64: VectorExtractLaneFloat32 U:G:8, U:F:128, D:F:32
+    Imm, Tmp, Tmp
+
+64: VectorSplatInt8 U:G:8, D:F:128
+    Tmp, Tmp
+64: VectorSplatInt16 U:G:16, D:F:128
+    Tmp, Tmp
+64: VectorSplatInt32 U:G:32, D:F:128
+    Tmp, Tmp
+64: VectorSplatInt64 U:G:64, D:F:128
+    Tmp, Tmp
+64: VectorSplatFloat32 U:F:32, D:F:128
+    Tmp, Tmp
+64: VectorSplatFloat64 U:F:64, D:F:128
+    Tmp, Tmp
+
+x86_64: CompareFloatingPointVectorUnordered U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: CompareFloatingPointVector U:G:32, U:G:Ptr, U:F:128, U:F:128, D:F:128
+    DoubleCond, SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: CompareIntegerVector U:G:32, U:G:Ptr, U:F:128, U:F:128, D:F:128
+    RelCond, SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: CompareIntegerVector U:G:32, U:G:Ptr, U:F:128, U:F:128, D:F:128, S:F:128
+    RelCond, SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+arm64: CompareIntegerVectorWithZero U:G:32, U:G:Ptr, U:F:128, D:F:128
+    RelCond, SIMDInfo, Tmp, Tmp
+
+x86_64: CompareIntegerVectorWithZero U:G:32, U:G:Ptr, U:F:128, D:F:128, S:G:8
+    RelCond, SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorUnsignedMax U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+arm64: VectorUnsignedMin U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorAdd U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorSub U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorAddSat U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorSubSat U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorMul U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorMulByElementFloat32 U:F:128, U:F:128, U:G:8, D:F:128
+    Tmp, Tmp, Imm, Tmp
+
+arm64: VectorMulByElementFloat64 U:F:128, U:F:128, U:G:8, D:F:128
+    Tmp, Tmp, Imm, Tmp
+
+64: VectorDiv U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorMin U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorMax U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorPmin U:G:Ptr, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+arm64: VectorPmax U:G:Ptr, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorPmin U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: VectorPmax U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorNarrow U:G:Ptr, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+64: VectorBitwiseSelect U:F:128, U:F:128, UD:F:128
+    Tmp, Tmp, Tmp
+
+arm64: VectorNot U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorAnd U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorAndnot U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorOr U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorXor U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorUshl U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: VectorSshr U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: VectorUshr U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorSshl U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: VectorUshl8 U:F:128, U:F:128, D:F:128, S:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorUshr8 U:F:128, U:F:128, D:F:128, S:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorSshr8 U:F:128, U:F:128, D:F:128, S:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp
+
+64: VectorUshr8 U:G:Ptr, U:F:128, U:G:8, D:F:128
+    SIMDInfo, Tmp, Imm, Tmp
+
+64: VectorSshr8 U:G:Ptr, U:F:128, U:G:8, D:F:128
+    SIMDInfo, Tmp, Imm, Tmp
+
+arm64: VectorShl8 U:G:Ptr, U:F:128, U:G:8, D:F:128
+    SIMDInfo, Tmp, Imm, Tmp
+
+arm64: VectorHorizontalAdd U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorZipLower U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorZipHigher U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorUnzipEven U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorUnzipOdd U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorTransposeEven U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorTransposeOdd U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorReverse U:G:Ptr, U:G:8, U:F:128, D:F:128
+    SIMDInfo, Imm, Tmp, Tmp
+
+64: VectorExtractPair U:G:Ptr, U:G:8, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Imm, Tmp, Tmp, Tmp
+
+arm64_sha3: VectorXorRotateRight64 U:F:128, U:F:128, U:G:8, D:F:128
+    Tmp, Tmp, Imm, Tmp
+
+arm64_sha3: VectorXor3 U:F:128, U:F:128, U:F:128, D:F:128
+    Tmp, Tmp, Tmp, Tmp
+
+64: VectorAbs U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+x86_64: VectorAbsInt64 U:F:128, D:F:128, S:F:128
+    Tmp, Tmp, Tmp
+
+arm64: VectorNeg U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+arm64: VectorPopcnt U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorCeil U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorFloor U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorTrunc U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+arm64: VectorTruncSat U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+x86_64: VectorTruncSat U:G:Ptr, U:F:128, D:F:128, S:G:64, S:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorTruncSatUnsignedFloat32 U:F:128, D:F:128, S:G:64, S:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorRelaxedTruncUnsignedFloat32 U:F:128, D:F:128, S:G:64, S:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorTruncSatSignedFloat64 U:F:128, D:F:128, S:G:64, S:F:128
+    Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorTruncSatUnsignedFloat64 U:F:128, D:F:128, S:G:64, S:F:128
+    Tmp, Tmp, Tmp, Tmp
+
+64: VectorConvert U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+x86_64: VectorConvertUnsigned U:F:128, D:F:128, S:F:128
+    Tmp, Tmp, Tmp
+
+arm64: VectorConvertLow U:G:Ptr, U:F:64, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+x86_64: VectorConvertLowSignedInt32 U:F:64, D:F:128
+    Tmp, Tmp
+
+x86_64: VectorConvertLowUnsignedInt32 U:F:64, D:F:128, S:G:64, S:F:128
+    Tmp, Tmp, Tmp, Tmp
+
+64: VectorNearest U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorSqrt U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorExtendLow U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorExtendHigh U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorPromote U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+64: VectorDemote U:G:Ptr, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+arm64: VectorLoad8Splat U:G:8, D:F:128
+    SimpleAddr, Tmp
+x86_64: VectorLoad8Splat U:G:8, D:F:128, S:F:128
+    SimpleAddr, Tmp, Tmp
+
+64: VectorLoad16Splat U:G:16, D:F:128
+    SimpleAddr, Tmp
+64: VectorLoad32Splat U:G:32, D:F:128
+    SimpleAddr, Tmp
+64: VectorLoad64Splat U:G:64, D:F:128
+    SimpleAddr, Tmp
+
+# Scalar FP loads clear the rest of the vector register on both ARM64 and x86_64.
+64: VectorLoad32Zero U:F:32, D:F:128
+    Addr, Tmp as loadFloat
+    Index, Tmp as loadFloat
+64: VectorLoad64Zero U:F:64, D:F:128
+    Addr, Tmp as loadDouble
+    Index, Tmp as loadDouble
+
+64: VectorLoad8Lane U:G:8, U:G:8, UD:F:128
+    SimpleAddr, Imm, Tmp
+64: VectorLoad16Lane U:G:16, U:G:8, UD:F:128
+    SimpleAddr, Imm, Tmp
+64: VectorLoad32Lane U:G:32, U:G:8, UD:F:128
+    SimpleAddr, Imm, Tmp
+64: VectorLoad64Lane U:G:64, U:G:8, UD:F:128
+    SimpleAddr, Imm, Tmp
+
+64: VectorStore8Lane U:F:128, U:G:8, U:G:8
+    Tmp, SimpleAddr, Imm
+64: VectorStore16Lane U:F:128, U:G:16, U:G:8
+    Tmp, SimpleAddr, Imm
+64: VectorStore32Lane U:F:128, U:G:32, U:G:8
+    Tmp, SimpleAddr, Imm
+64: VectorStore64Lane U:F:128, U:G:64, U:G:8
+    Tmp, SimpleAddr, Imm
+
+64: VectorAnyTrue U:F:128, ZD:G:32
+    Tmp, Tmp
+
+x86_64: VectorAllTrue U:G:8, U:F:128, ZD:G:32, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorAllTrue U:G:8, U:F:128, ZD:G:32
+    SIMDInfo, Tmp, Tmp
+
+arm64: VectorBitmask U:G:8, U:F:128, ZD:G:32
+    SIMDInfo, Tmp, Tmp
+
+x86_64: VectorBitmask U:G:8, U:F:128, ZD:G:32, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorExtaddPairwise U:G:8, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp
+
+x86_64: VectorExtaddPairwise U:G:8, U:F:128, D:F:128, S:G:64, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorExtaddPairwiseUnsignedInt16 U:F:128, D:F:128, S:F:128
+    Tmp, Tmp, Tmp
+
+arm64: VectorAddPairwise U:G:8, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorAvgRound U:G:8, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorMulHigh U:G:8, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: VectorMulHigh U:G:8, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+arm64: VectorMulLow U:G:8, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+x86_64: VectorMulLow U:G:8, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp
+
+arm64: VectorMulAddLow U:G:8, U:F:128, U:F:128, UD:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorMulAddHigh U:G:8, U:F:128, U:F:128, UD:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+arm64: VectorMulSat U:F:128, U:F:128, D:F:128
+    Tmp, Tmp, Tmp
+
+x86_64: VectorMulSat U:F:128, U:F:128, D:F:128, S:G:64, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp
+
+arm64: VectorDotProduct U:F:128, U:F:128, D:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp
+
+x86_64: VectorDotProduct U:F:128, U:F:128, D:F:128
+    Tmp, Tmp, Tmp
+
+64: VectorSwizzle U:F:128, U:F:128, D:F:128
+    Tmp, Tmp, Tmp
+
+arm64: VectorSwizzle2 U:F:128, U:F:128, U:F:128, D:F:128
+    Tmp, Tmp*, Tmp, Tmp
+
+64: VectorFusedMulAdd U:G:Ptr, U:F:128, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp, Tmp
+
+64: VectorFusedNegMulAdd U:G:Ptr, U:F:128, U:F:128, U:F:128, D:F:128, S:F:128
+    SIMDInfo, Tmp, Tmp, Tmp, Tmp, Tmp
+
+64: VectorRelaxedMin U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorRelaxedMax U:G:Ptr, U:F:128, U:F:128, D:F:128
+    SIMDInfo, Tmp, Tmp, Tmp
+
+64: VectorRelaxedQ15Mulr U:F:128, U:F:128, D:F:128
+    Tmp, Tmp, Tmp
+
+64: VectorRelaxedDotI8x16I7x16 U:F:128, U:F:128, D:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp
+
+64: VectorRelaxedDotI8x16I7x16Add U:F:128, U:F:128, U:F:128, D:F:128, S:F:128, S:F:128
+    Tmp, Tmp, Tmp, Tmp, Tmp, Tmp
+
+64: VectorDupElementInt8 U:G:8, U:F:128, D:F:128
+    Imm, Tmp, Tmp
+64: VectorDupElementInt16 U:G:8, U:F:128, D:F:128
+    Imm, Tmp, Tmp
+64: VectorDupElementInt32 U:G:8, U:F:128, D:F:128
+    Imm, Tmp, Tmp
+64: VectorDupElementInt64 U:G:8, U:F:128, D:F:128
+    Imm, Tmp, Tmp
+64: VectorDupElementFloat32 U:G:8, U:F:128, D:F:128
+    Imm, Tmp, Tmp
+64: VectorDupElementFloat64 U:G:8, U:F:128, D:F:128
+    Imm, Tmp, Tmp
+
+Oops /terminal
+
+# This is a terminal but we express it as a Custom because we don't want it to have a code
+# generator.
+custom EntrySwitch
+
+# A Shuffle is a multi-source, multi-destination move. It simultaneously does multiple moves at once.
+# The moves are specified as triplets of src, dst, and width. For example you can request a swap this
+# way:
+#     Shuffle %tmp1, %tmp2, 64, %tmp2, %tmp1, 64
+custom Shuffle
+
+# Air allows for exotic behavior. A Patch's behavior is determined entirely by the Special operand,
+# which must be the first operand.
+custom Patch
+
+# Instruction used for lowering cold C calls. Hot C calls are marshalled inline by B3LowerToAir and
+# never reach Air generation as an opcode; cold calls keep this opcode until they are lowered to a
+# CCallSpecial after register allocation. The origin Value must be a CCallValue.
+custom ColdCCall
+
+# This is a special wasm opcode that branches to a trap handler. This uses the generator located to Air::Code
+# to produce the side-exit code.
+custom WasmBoundsCheck
+
+# Sets up the frame that Code::frameLayout() describes. The first operand is an Imm, the number of scratch
+# registers. Those registers follow it, and then the registers whose values the setup stores in the frame.
+custom EnterFrame
+
+# Tears that frame down. The operands are the callee-save registers it restores.
+custom LeaveFrame

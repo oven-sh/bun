@@ -620,7 +620,14 @@ pub(super) fn summarize_requests<'s>(
             barrel: None,
         };
     }
-    let may_be_barrel = code.analyzed.side_effects == DeclaredSideEffects::None
+    let resolver = context.resolver;
+    let lists_files_with_side_effects = matches!(
+        code.analyzed.side_effects,
+        DeclaredSideEffects::Listed { .. }
+    );
+    let has_no_side_effects = code.analyzed.side_effects == DeclaredSideEffects::None
+        || (lists_files_with_side_effects && resolver.is_free_of_side_effects(key.path));
+    let may_be_barrel = has_no_side_effects
         && analysis.module_format == ModuleFormat::Esm
         && key.loader == HostLoader::default()
         && !context.is_entry_point(key);
@@ -654,13 +661,15 @@ pub(super) fn summarize_requests<'s>(
             )
             | SiteResolution::Computed(_) => None,
         };
-        waiting_sites.push(target.map(|target| WaitingSite {
+        let may_wait = !may_be_barrel
+            || !lists_files_with_side_effects
+            || files_of(*resolution).all(|it| resolver.is_free_of_side_effects(it.path));
+        waiting_sites.push(target.filter(|_| may_wait).map(|target| WaitingSite {
             site: index as u32,
             target,
         }));
         let count = files_of(*resolution).count();
         if count > 0 {
-            let resolver = context.resolver;
             let mut files = files_of(*resolution);
             let asked_by_site = match files.any(|it| resolver.is_found_with_side_effects(it.path)) {
                 true => Asked::All,

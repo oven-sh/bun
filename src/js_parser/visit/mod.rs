@@ -243,13 +243,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.rename_duplicate_args(args);
         }
 
-        if self.options.features.minify_restructure
-            && let [arg] = args
-            && let BData::BIdentifier(id) = arg.binding.data
-        {
-            self.symbols[id.r#ref.inner_index() as usize].set_is_only_arg(true);
-        }
-
         for arg in args.iter_mut() {
             // reborrow per-iter.
             let dup: Option<&mut StringVoidMap> = duplicate_args_check.as_deref_mut();

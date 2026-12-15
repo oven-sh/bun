@@ -1282,7 +1282,7 @@ console.log("release");
 
 ### Empty and identity function inlining
 
-When bundling, replaces calls to a function declaration that is empty or only returns its argument. A file keeps its calls to `f` if it has `return f(x)` or passes the only parameter of a function to `f`, because some libraries look for those in `fn.toString()`.
+When bundling, replaces calls to a function declaration that is empty or only returns its argument.
 
 ```ts Input
 function noop() {}

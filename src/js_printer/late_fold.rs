@@ -441,10 +441,6 @@ impl<'a, W: WriterTrait> HelperContext<'a> for Printer<'a, W> {
                 .is_some_and(|it| matches!(it.kind, Class | Constant | Other))
     }
 
-    fn is_only_arg(&self, ref_: Ref) -> bool {
-        (self.symbols().get_const(ref_)).is_some_and(|it| it.is_only_arg())
-    }
-
     fn can_be_removed_if_unused(&mut self, _: &Expr) -> bool {
         false
     }

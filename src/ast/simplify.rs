@@ -22,7 +22,6 @@ pub trait HelperContext<'a> {
     fn ends_script(&self, _: &E::Call) -> bool {
         false
     }
-    fn is_only_arg(&self, ref_: Ref) -> bool;
     /// Whether `expr` starts with a variable whose value may yet be inlined there, and bundled as a result.
     fn awaits_inlining(&self, _expr: Expr) -> bool {
         false
@@ -733,9 +732,7 @@ fn try_to_insert_optional_chain<'a>(
     test: Expr,
     expr: Expr,
 ) -> Option<Expr> {
-    if !ctx.stack_check().is_safe_to_recurse()
-        || variable_of(test).is_some_and(|ref_| ctx.is_only_arg(ref_))
-    {
+    if !ctx.stack_check().is_safe_to_recurse() {
         return None;
     }
     let link = |target: Expr, chain: Option<OptionalChain>| {
@@ -817,27 +814,6 @@ pub fn is_nested_too_deep(expr: Expr) -> bool {
     is_too_deep(expr, 0)
 }
 
-/// Libraries look for "return f(" in `fn.toString()` to tell whether a function can return a promise.
-/// So unlike in esbuild, only another call is moved in front of a returned value that has a call.
-pub fn has_call(expr: Expr) -> bool {
-    fn find(expr: Expr, depth: usize) -> bool {
-        let any = |operands: &[Expr]| {
-            depth == MAX_NESTING || operands.iter().any(|&e| find(e, depth + 1))
-        };
-        match expr.data {
-            ExprData::ECall(_) | ExprData::ENew(_) | ExprData::EImport(_) => true,
-            ExprData::ETemplate(e) => e.tag.is_some(),
-            ExprData::EDot(e) => any(&[e.target]),
-            ExprData::EIndex(e) => any(&[e.target]),
-            ExprData::EUnary(e) => any(&[e.value]),
-            ExprData::EBinary(e) => any(&[e.right, e.left]),
-            ExprData::EIf(e) => any(&[e.test, e.yes, e.no]),
-            _ => false,
-        }
-    }
-    find(expr, 0)
-}
-
 /// The shortest way to write "test ? yes : no".
 pub fn mangle_if_expr<'a>(
     ctx: &mut impl HelperContext<'a>,
@@ -857,9 +833,7 @@ pub fn mangle_if_expr<'a>(
     }
 
     // "!a ? b : c" => "a ? c : b"
-    if let Some(value) = operand_of(test, OpCode::UnNot)
-        && (!has_call(yes) || has_call(no))
-    {
+    if let Some(value) = operand_of(test, OpCode::UnNot) {
         (test, yes, no) = (value, no, yes);
     }
 

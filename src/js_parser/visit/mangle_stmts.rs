@@ -9,7 +9,7 @@ use bun_alloc::ArenaVecExt as _;
 use bun_ast::b::B;
 use bun_ast::expr::{Equality, StrictEql};
 use bun_ast::simplify::{
-    MAX_NESTING, binary, has_call, is_nested_too_deep, join_with_and, join_with_or, mangle_if_expr,
+    MAX_NESTING, binary, is_nested_too_deep, join_with_and, join_with_or, mangle_if_expr,
     operand_of, operands_of, values_look_the_same,
 };
 use bun_ast::{Case, E, Expr, ExprData, Loc, LocRef, OpCode, S, Stmt, StmtData, StoreSlice};
@@ -186,21 +186,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 StmtData::SReturn(mut s) => {
-                    // "return identity(promise)". See `has_call`.
-                    if self.inlines_after_linking()
-                        && let Some(ExprData::ECall(call)) = s.value.map(|value| value.data)
-                        && let Some(arg) = call.single_non_spread_arg()
-                        && !arg.is_primitive_literal()
-                        && !matches!(arg.data, ExprData::EObject(_))
-                    {
-                        self.keep_call(&call);
-                    }
-                    if let Some(value) = &mut s.value
-                        && let Some(prev) = self.last_expr_stmt(&result)
-                        && (!self.should_mangle()
-                            || !has_call(*value)
-                            || is_list_of_calls(prev.value))
-                    {
+                    if let Some(value) = &mut s.value {
                         self.absorb_last_expr_stmt(&mut result, value);
                     }
                     is_control_flow_dead = true;
@@ -392,7 +378,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         };
         let (mut value, is_throw) = match last.data {
-            StmtData::SReturn(s) if !s.value.is_some_and(has_call) => (s.value, false),
+            StmtData::SReturn(s) => (s.value, false),
             StmtData::SThrow(s) => (Some(s.value), true),
             _ => return,
         };
@@ -408,9 +394,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let StmtData::SIf(s) = prev.data else { break };
             let yes = match s.yes.data {
-                StmtData::SReturn(jump) if !is_throw && !jump.value.is_some_and(has_call) => {
-                    jump.value
-                }
+                StmtData::SReturn(jump) if !is_throw => jump.value,
                 StmtData::SThrow(jump) if is_throw => Some(jump.value),
                 _ => break,
             };
@@ -858,7 +842,7 @@ fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
     can_be_inlined.then_some(stmts)
 }
 
-/// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `has_call`.
+/// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `may_lose_name_for_text`.
 fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool {
     let StmtData::SReturn(s) = stmt.data else {
         return false;
@@ -875,16 +859,6 @@ fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool
 fn is_long_chain(expr: Expr) -> bool {
     let left = |&it: &Expr| Some(operands_of(it, OpCode::BinLogicalAnd)?.0);
     core::iter::successors(Some(expr), left).nth(32).is_some()
-}
-
-/// "a(), b()"
-fn is_list_of_calls(mut expr: Expr) -> bool {
-    while let Some((rest, last)) = operands_of(expr, OpCode::BinComma)
-        && matches!(last.data, ExprData::ECall(_))
-    {
-        expr = rest;
-    }
-    matches!(expr.data, ExprData::ECall(_))
 }
 
 fn stmts_care_about_scope(stmts: &[Stmt]) -> bool {

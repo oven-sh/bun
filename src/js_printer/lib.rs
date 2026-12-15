@@ -1685,8 +1685,6 @@ pub(crate) mod __gated_printer {
         /// In the parameters or the body of a function of the source. The wrapper of a module has no location and no name.
         pub(crate) is_in_function: bool,
         pub(crate) is_in_class: bool,
-        /// In a default value of a destructuring pattern, which libraries parse in `fn.toString()`.
-        pub(crate) is_in_pattern: bool,
 
         pub(crate) was_lazy_export: bool,
         /// Only for [`Dialect::BunJs`].
@@ -3429,7 +3427,7 @@ pub(crate) mod __gated_printer {
         /// JavaScriptCore takes no hint from parentheses around a function.
         #[inline]
         fn keeps_function_parentheses(&self) -> bool {
-            self.options.minify_restructure && self.dialect != Dialect::BunJs && !self.is_in_pattern
+            self.options.minify_restructure && self.dialect != Dialect::BunJs
         }
 
         /// Whether `value` is printed as the identifier `name`.
@@ -5652,12 +5650,11 @@ pub(crate) mod __gated_printer {
 
         fn maybe_print_default_binding_value(&mut self, binding: Binding, default: Option<Expr>) {
             if let Some(default) = default {
+                // Libraries parse these patterns in `fn.toString()`.
                 let keep_names = self.options.keep_names;
                 self.options.keep_names &= self.options.minify_restructure || !self.is_in_function;
                 self.propagate_name_of_binding(binding, &default);
-                let was_in_pattern = core::mem::replace(&mut self.is_in_pattern, true);
                 self.print_initializer(default);
-                self.is_in_pattern = was_in_pattern;
                 self.options.keep_names = keep_names;
             }
         }
@@ -7190,7 +7187,6 @@ pub(crate) mod __gated_printer {
                 shadows_naming_global: false,
                 is_in_function: false,
                 is_in_class: false,
-                is_in_pattern: false,
                 was_lazy_export: false,
                 module_info: None,
             }

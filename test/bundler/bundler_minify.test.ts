@@ -2579,33 +2579,6 @@ describe("bundler", () => {
     run: { stdout: "2" },
   });
 
-  // Libraries look for this pattern in `fn.toString()` to tell whether a function can return a promise.
-  for (const target of ["bun", "node", "browser"] as const) {
-    itBundled(`minify/ReturnedCallStaysInFront_${target}`, {
-      files: {
-        "/entry.js": /* js */ `
-          console.log([
-            ({ a, load }) => { if (a === undefined) return 1; return load(); },
-            ({ a, load }) => { if (typeof a === "string") return load(); return 1; },
-            ({ a, load }) => { if (a === undefined) return load(1); else return load(2); },
-            ({ a, load }) => { if (a === undefined) a = 1; return load(a); },
-            ({ a, load }) => { if (a === undefined) a = 1; load(); return load(a); },
-            ({ a, load }) => { if (a === undefined) return 1; return load() ?? a; },
-            ({ a, load }) => { if (a === undefined) return 1; return load().promise; },
-            ({ a, load }) => { if (a === undefined) return 1; return a ? load() : 2; },
-            ({ a, load }) => { if (a === undefined) return 1; return load().sql\`a\`; },
-            ({ a, load }) => !a ? load() : undefined,
-            ({ a, load }) => Boolean(a) ? undefined : load(),
-          ].map(String).filter(text => !/(?:return|=>)\\s?\\S+\\(/.test(text)));
-        `,
-      },
-      target,
-      minifyRestructure: true,
-      minifyWhitespace: true,
-      run: { stdout: "[]", runtime: "node" },
-    });
-  }
-
   itBundled("minify/FunctionTextHasNoQuotedKeysInPatterns", {
     files: { "/entry.js": `console.log(String(({ "a": a }) => { const { "b": c } = a; return { "d": c }; }))` },
     target: "bun",
@@ -2750,48 +2723,6 @@ describe("bundler", () => {
       const codes = [await outputs[0].text(), transpiler.transformSync(source), await transpiler.transform(source)];
       expect(codes.map(normalize)).toEqual([expected, expected, expected]);
     });
-  });
-
-  itBundled("minify/FunctionTextShowsUsesOfOnlyArgument", {
-    files: {
-      "/entry.js": /* js */ `
-        import { cast, debug, wrap } from "./lib.js";
-        import { other } from "./other.js";
-        function local() {}
-        for (const fn of [
-          a => cast(a).b,
-          a => { debug(1, a); },
-          a => { local(a); },
-          ({ b }) => wrap(b),
-          a => a === null || a === undefined ? undefined : a.b,
-          (a, b) => a === null || a === undefined ? undefined : a.b,
-          other,
-        ]) console.log(String(fn), fn({ b: 1 }));
-      `,
-      "/other.js": /* js */ `
-        import { cast, debug } from "./lib.js";
-        export const other = a => { debug(1); return cast(a.b) + 1; };
-      `,
-      "/lib.js": /* js */ `
-        export function cast(x) { return x; }
-        export function wrap(x) { return x; }
-        export function debug() {}
-      `,
-    },
-    target: "bun",
-    minifyRestructure: true,
-    minifyWhitespace: true,
-    run: {
-      stdout: `
-        (a)=>cast(a).b 1
-        (a)=>{debug(1,a)} undefined
-        (a)=>{local(a)} undefined
-        ({b})=>wrap(b) 1
-        (a)=>a==null?void 0:a.b 1
-        (a,b)=>a?.b 1
-        (a)=>a.b+1 2
-      `,
-    },
   });
 
   itMinified("minify/SingleUseInliningRemovesDeadBranches", {

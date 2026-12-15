@@ -2,7 +2,6 @@
 
 use crate::p::P;
 use bun_ast::b::B;
-use bun_ast::simplify::HelperContext as _;
 use bun_ast::symbol::{self, SymbolFlags, follow_symbols};
 use bun_ast::{
     ConstValuesMap, E, Expr, ExprData, G, ImportKind, ImportRecordFlags, OpCode, Ref, Stmt,
@@ -112,7 +111,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     /// `E::Call` has no room for a flag, so this keeps the file's other calls of the function too.
-    pub(crate) fn keep_call(&mut self, call: &E::Call) {
+    fn keep_call(&mut self, call: &E::Call) {
         if !self.is_control_flow_dead
             && let Some(ref_) = callee_of(call)
             && let Some(symbol) = self.symbols.get_mut(ref_.inner_index() as usize)
@@ -190,12 +189,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
 
     pub(crate) fn record_symbol_call_use(&mut self, call: &E::Call) {
         let Some(ref_) = callee_of(call) else { return };
-        let mut names = call.args.iter().filter_map(|arg| arg.data.e_identifier());
         // "id?.(a?.b).c" is not "a?.b.c"
-        if call.optional_chain.is_some()
-            || self.last_calls.contains(&call.close_paren_loc)
-            || names.any(|id| self.is_only_arg(id.ref_))
-        {
+        if call.optional_chain.is_some() || self.last_calls.contains(&call.close_paren_loc) {
             return self.keep_call(call);
         }
         let may_be_inlined = (self.symbols.get(ref_.inner_index() as usize)).is_some_and(|it| {

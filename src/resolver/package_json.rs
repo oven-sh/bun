@@ -1466,8 +1466,8 @@ impl<'a> Package<'a> {
             //    this is the version
 
             let remainder = &specifier_after_name[0..slash as usize];
-            if !remainder.is_empty() && remainder[0] == b'@' {
-                return Some(&remainder[1..]);
+            if let [b'@', rest @ ..] = remainder {
+                return Some(rest);
             }
 
             return Some(remainder);
@@ -1496,7 +1496,7 @@ impl<'a> Package<'a> {
         // the specifier. Searching the entire specifier misparses wildcard subpaths
         // whose matched substring contains `@` (e.g. `test-pkg/@scope/sub/index.js`
         // or `ember-source/@ember/renderer/...`) as if the package had a version.
-        let offset: usize = if package.name.is_empty() || package.name[0] != b'@' {
+        let offset: usize = if package.name.first() != Some(&b'@') {
             0
         } else {
             1
@@ -1507,8 +1507,8 @@ impl<'a> Package<'a> {
                 package.version = Self::parse_version(&specifier[offset..][at..]).unwrap_or(b"");
                 if package.version.is_empty() {
                     package.version = &specifier[offset..][at..];
-                    if !package.version.is_empty() && package.version[0] == b'@' {
-                        package.version = &package.version[1..];
+                    if let [b'@', rest @ ..] = package.version {
+                        package.version = rest;
                     }
                 }
                 package.name = &specifier[0..at + offset];

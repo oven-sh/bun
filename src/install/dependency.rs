@@ -485,11 +485,11 @@ pub enum PackageNameError {
 }
 
 pub fn is_scoped_package_name(name: &[u8]) -> Result<bool, PackageNameError> {
-    if name.is_empty() {
+    let Some(&first) = name.first() else {
         return Err(PackageNameError::InvalidPackageName);
-    }
+    };
 
-    if name[0] != b'@' {
+    if first != b'@' {
         return Ok(false);
     }
 
@@ -780,7 +780,7 @@ impl TagExt for Tag {
             // ~/path/to/foo
             b'~' => {
                 // https://docs.npmjs.com/cli/v8/configuring-npm/package-json#local-paths
-                if dependency.len() > 1 && dependency[1] == b'/' {
+                if dependency.get(1) == Some(&b'/') {
                     if is_tarball(dependency) {
                         return Tag::Tarball;
                     }
@@ -831,8 +831,7 @@ impl TagExt for Tag {
             // git@example.com/repo.git
             // git://user@example.com/repo.git
             b'g' => {
-                if dependency.starts_with(b"git") {
-                    let mut url = &dependency[b"git".len()..];
+                if let Some(mut url) = dependency.strip_prefix(b"git") {
                     if url.len() > 2 {
                         match url[0] {
                             b':' => {
@@ -841,10 +840,8 @@ impl TagExt for Tag {
                                 // is implemented.
                                 if url.starts_with(b"://") {
                                     url = &url[b"://".len()..];
-                                    if url.starts_with(b"github.com/") {
-                                        if hosted_git_info::is_github_shorthand(
-                                            &url[b"github.com/".len()..],
-                                        ) {
+                                    if let Some(rest) = url.strip_prefix(b"github.com/") {
+                                        if hosted_git_info::is_github_shorthand(rest) {
                                             return Tag::Github;
                                         }
                                     }
@@ -878,8 +875,8 @@ impl TagExt for Tag {
                                                 false
                                             }
                                             b's' => 'brk: {
-                                                if url.starts_with(b"s://") {
-                                                    url = &url[b"s://".len()..];
+                                                if let Some(rest) = url.strip_prefix(b"s://") {
+                                                    url = rest;
                                                     break 'brk true;
                                                 }
                                                 false
@@ -887,10 +884,8 @@ impl TagExt for Tag {
                                             _ => false,
                                         };
                                     if advanced {
-                                        if url.starts_with(b"github.com/") {
-                                            if hosted_git_info::is_github_shorthand(
-                                                &url[b"github.com/".len()..],
-                                            ) {
+                                        if let Some(rest) = url.strip_prefix(b"github.com/") {
+                                            if hosted_git_info::is_github_shorthand(rest) {
                                                 return Tag::Github;
                                             }
                                         }
@@ -906,8 +901,8 @@ impl TagExt for Tag {
                                 }
                             }
                             b'h' => {
-                                if url.starts_with(b"hub:") {
-                                    if hosted_git_info::is_github_shorthand(&url[b"hub:".len()..]) {
+                                if let Some(rest) = url.strip_prefix(b"hub:") {
+                                    if hosted_git_info::is_github_shorthand(rest) {
                                         return Tag::Github;
                                     }
                                 }
@@ -924,14 +919,13 @@ impl TagExt for Tag {
             b'h' => {
                 if dependency.starts_with(b"http:") || dependency.starts_with(b"https:") {
                     let mut url = &dependency[b"http".len()..];
-                    if url.starts_with(b"://") {
-                        url = &url[b"://".len()..];
-                    } else if url.starts_with(b"s://") {
-                        url = &url[b"s://".len()..];
+                    if let Some(rest) = url.strip_prefix(b"://") {
+                        url = rest;
+                    } else if let Some(rest) = url.strip_prefix(b"s://") {
+                        url = rest;
                     }
 
-                    if url.starts_with(b"github.com/") {
-                        let path = &url[b"github.com/".len()..];
+                    if let Some(path) = url.strip_prefix(b"github.com/") {
                         if is_github_tarball_path(path) {
                             return Tag::Tarball;
                         }
@@ -1260,8 +1254,8 @@ pub(crate) fn parse_with_tag(
         }
         Tag::Git => {
             let mut input = dependency;
-            if input.starts_with(b"git+") {
-                input = &input[b"git+".len()..];
+            if let Some(rest) = input.strip_prefix(b"git+") {
+                input = rest;
             }
             let hash_index = strings::last_index_of_char(input, b'#');
 
@@ -1330,19 +1324,19 @@ pub(crate) fn parse_with_tag(
                         package_name: String::default(),
                     }),
                 });
-            } else if dependency.starts_with(b"file://") {
+            } else if let Some(rest) = dependency.strip_prefix(b"file://") {
                 return Some(Version {
                     literal: sliced.value(),
                     value: Value::Tarball(TarballInfo {
-                        uri: URI::Local(sliced.sub(&dependency[7..]).value()),
+                        uri: URI::Local(sliced.sub(rest).value()),
                         package_name: String::default(),
                     }),
                 });
-            } else if dependency.starts_with(b"file:") {
+            } else if let Some(rest) = dependency.strip_prefix(b"file:") {
                 return Some(Version {
                     literal: sliced.value(),
                     value: Value::Tarball(TarballInfo {
-                        uri: URI::Local(sliced.sub(&dependency[5..]).value()),
+                        uri: URI::Local(sliced.sub(rest).value()),
                         package_name: String::default(),
                     }),
                 });
@@ -1397,10 +1391,7 @@ pub(crate) fn parse_with_tag(
                             break 'folder &dependency[protocol + 1..];
                         };
 
-                        if maybe_dot_dot.len() > 1
-                            && maybe_dot_dot[0] == b'.'
-                            && maybe_dot_dot[1] == b'.'
-                        {
+                        if matches!(maybe_dot_dot, [b'.', b'.', ..]) {
                             return Some(Version {
                                 literal: sliced.value(),
                                 value: Value::Folder(sliced.sub(maybe_dot_dot).value()),
@@ -1489,8 +1480,8 @@ pub(crate) fn parse_with_tag(
         }
         Tag::Workspace => {
             let mut input = dependency;
-            if input.starts_with(b"workspace:") {
-                input = &input[b"workspace:".len()..];
+            if let Some(rest) = input.strip_prefix(b"workspace:") {
+                input = rest;
             }
             Some(Version {
                 value: Value::Workspace(sliced.sub(input).value()),

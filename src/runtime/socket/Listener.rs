@@ -644,7 +644,7 @@ impl Listener {
             return;
         };
         // Abstract sockets (Linux) start with a NUL byte and have no filesystem entry.
-        if path.is_empty() || path[0] == 0 {
+        if matches!(path.first(), None | Some(0)) {
             return;
         }
         let _ = bun_sys::unlink(&bun_paths::Path::from(path));

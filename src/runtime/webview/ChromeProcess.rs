@@ -384,10 +384,9 @@ fn find_playwright_shell() -> Option<ZBox> {
         // The iterator requests UTF-8 names
         // even on Windows. `slice_u8()` is the cross-platform `&[u8]` borrow.
         let name = entry.name.slice_u8();
-        if !name.starts_with(PREFIX) {
+        let Some(rev_str) = name.strip_prefix(PREFIX) else {
             continue;
-        }
-        let rev_str = &name[PREFIX.len()..];
+        };
         let rev: u32 = match bun_core::fmt::parse_int(rev_str, 10).ok() {
             Some(r) => r,
             None => continue,
@@ -936,7 +935,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
             Some(p) => p,
             None => continue,
         };
-        if port == 0 || ws_path.is_empty() || ws_path[0] != b'/' {
+        if port == 0 || ws_path.first() != Some(&b'/') {
             continue;
         }
 

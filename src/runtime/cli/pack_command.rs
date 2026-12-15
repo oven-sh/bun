@@ -2920,8 +2920,7 @@ fn is_special_file_or_variant(filename: &[u8], name: &'static [u8]) -> bool {
     let Some((stem, extension)) = filename.split_at_checked(name.len()) else {
         return false;
     };
-    strings_eql(stem, name)
-        && (extension.is_empty() || (extension.len() > 1 && extension[0] == b'.'))
+    strings_eql(stem, name) && matches!(extension, [] | [b'.', _, ..])
 }
 
 pub(crate) mod bindings {

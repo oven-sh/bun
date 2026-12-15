@@ -227,10 +227,10 @@ impl Settings {
                 b"^[.]".to_vec(),
             ]
         });
-        if order.is_empty() {
+        let Some(first) = order.first() else {
             return Ok(None);
-        }
-        let at = usize::from(is_separator(&order[0]));
+        };
+        let at = usize::from(is_separator(first));
         for word in [ianvs::THIRD_PARTY_MODULES, ianvs::BUILTIN_MODULES] {
             if !order.iter().any(|group| group == word) {
                 order.insert(at, word.to_vec());

@@ -2135,9 +2135,8 @@ impl Package<u64> {
             }
             dependency::Value::Workspace(_) => {
                 let literal = dependency::trim_literal(sliced.slice);
-                if strings::has_prefix(literal, b"workspace:") {
+                if let Some(input) = literal.strip_prefix(b"workspace:") {
                     'brk: {
-                        let input = &literal[b"workspace:".len()..];
                         let trimmed = strings::trim(input, &strings::WHITESPACE_CHARS);
                         if trimmed.len() != 1
                             || (trimmed[0] != b'*' && trimmed[0] != b'^' && trimmed[0] != b'~')

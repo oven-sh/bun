@@ -375,6 +375,54 @@ describe.concurrent("a loop does not read another thread's list", () => {
   );
 });
 
+describe.concurrent("a loop does not read another thread's list that each turn gets", () => {
+  const callsHeld = "const rows = held(); sum += by[i].cost(rows, i);";
+  test.each([
+    [
+      "from a WeakMap",
+      "const held = {}, table = new WeakMap(); table.set(held, { one: 1, rows: queue });",
+      // With a method in place of the setter, the lookup stays in the loop and nothing is read ahead.
+      "const box = table.get(held); sum += box.one; if (first) first.box = box;",
+      "null",
+    ],
+    ["as a bound this", "function self() { return this; } const held = self.bind(queue);", callsHeld, "new Skips()"],
+    [
+      "as a bound argument",
+      "function same(rows) { return rows; } const held = same.bind(null, queue);",
+      callsHeld,
+      "new Skips()",
+    ],
+  ])(
+    "%s",
+    async (name, declarations, turn, skip) => {
+      const program = await compile(
+        `${Bun.hash(name)}.js`,
+        `const turns = (process.argv.length + 2) & 255, queue = [[1, 1, 1, 1]];
+        class Reads {
+          last = 0;
+          set box(box) { this.last = box.rows[0][turns - 3]; }
+          cost(rows, i) { return rows[0][i]; }
+        }
+        class Skips { cost() { return 1; } }
+        function repeat(element) { const list = []; for (let i = 0; i < turns; i++) list.push(element); return list; }
+        ${declarations}
+        function total(by, held, n) {
+          const first = by[0];
+          let sum = 0;
+          for (let i = 0; i < n; i++) { ${turn} }
+          return sum;
+        }
+        const reads = repeat(new Reads()), skips = repeat(${skip});
+        let before = 0;
+        for (let i = 0; i < turns; i++) before += total(reads, held, turns);
+        ${besideOwnerOfQueue(owners[0], "before + total(skips, held, turns)")}`,
+      );
+      expect(await run({}, program)).toEqual({ stdout: "20\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+});
+
 async function count(statistic: string, text: string) {
   const source = join(String(dir), `${Bun.hash(text)}.js`);
   await Bun.write(source, text);

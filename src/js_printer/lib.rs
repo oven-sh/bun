@@ -918,26 +918,13 @@ pub(crate) fn best_quote_char_for_string<T>(str: &[T], allow_backtick: bool) -> 
 where
     T: Copy + Into<u32>,
 {
-    static HAS_COST: [bool; 256] = {
-        let mut table = [false; 256];
-        let mut c = 0u8;
-        while c.is_ascii() {
-            table[c as usize] = matches!(c, b'\'' | b'"' | b'`' | b'\n' | b'\\' | b'$');
-            c += 1;
-        }
-        table
-    };
-    let has_cost = |&c: &T| HAS_COST.get(c.into() as usize) == Some(&true);
     let mut single_cost: usize = 0;
     let mut double_cost: usize = 0;
     let mut backtick_cost: usize = 0;
     let mut i: usize = 0;
     let n = str.len().min(1024);
-    while let Some(skipped) = str
-        .get(i..n)
-        .and_then(|rest| rest.iter().position(has_cost))
-    {
-        i += skipped;
+    while i < n {
+        // Loop invariant `i < n ≤ str.len()`; LLVM elides the bounds check.
         match str[i].into() {
             0x27 /* ' */ => single_cost += 1,
             0x22 /* " */ => double_cost += 1,
@@ -968,23 +955,36 @@ where
     b'"'
 }
 
-/// Whether `text` is printed as it is, in double quotes.
-fn is_short_plain_text(text: &[u8]) -> bool {
+/// The quote in which `text` is printed as it is.
+fn quote_for_short_plain_text(text: &[u8]) -> Option<u8> {
     static IS_PLAIN: [bool; 256] = {
         let mut table = [false; 256];
         let mut c = b' ';
         while c <= b'~' {
-            table[c as usize] = !matches!(c, b'"' | b'\\' | b'<');
+            table[c as usize] = !matches!(c, b'"' | b'\'' | b'\\' | b'<');
             c += 1;
         }
         table
     };
-    let is_plain = |(i, &c): (usize, &u8)| {
-        // "</script" can need an escape
-        IS_PLAIN[usize::from(c)]
-            || (c == b'<' && !matches!(text[i..], [_, b'/', b's' | b'S', b'c' | b'C', ..]))
-    };
-    text.len() <= 256 && text.iter().enumerate().all(is_plain)
+    const MAX_LEN: usize = 256;
+    if text.len() > MAX_LEN {
+        return None;
+    }
+    let (mut has_double, mut has_single) = (false, false);
+    for (i, &c) in text.iter().enumerate() {
+        if IS_PLAIN[usize::from(c)] {
+            continue;
+        }
+        match text[i..] {
+            [b'"', ..] if !has_single => has_double = true,
+            [b'\'', ..] if !has_double => has_single = true,
+            // "</script" can need an escape
+            [b'<', b'/', b's' | b'S', b'c' | b'C', ..] => return None,
+            [b'<', ..] => {}
+            _ => return None,
+        }
+    }
+    Some(if has_double { b'\'' } else { b'"' })
 }
 
 #[derive(Clone, Copy)]
@@ -3325,11 +3325,12 @@ pub(crate) mod __gated_printer {
         ) {
             if self.options.line_limit.bytes == 0
                 && str.is_utf8()
-                && is_short_plain_text(str.slice8())
+                && let Some(quote) = quote_for_short_plain_text(str.slice8())
+                && (quote == b'"' || self.dialect != Dialect::Json)
             {
-                self.print(b"\"");
+                self.print(quote);
                 self.print(str.slice8());
-                self.print(b"\"");
+                self.print(quote);
                 return;
             }
             let quote = self.best_quote_char_for_e_string(str, allow_backtick);

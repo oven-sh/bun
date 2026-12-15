@@ -73,14 +73,10 @@ impl ErrorReportRequest {
             frames.push(ZigStackFrame {
                 function_name: StringOrView::from_bytes(function_name),
                 source_url: StringOrView::from_bytes(file_name),
-                position: if line > 0 {
+                position: if let Some(line) = Ordinal::try_from_one_based(line) {
                     ZigStackFramePosition {
-                        line: Ordinal::from_one_based(line),
-                        column: if column < 1 {
-                            Ordinal::INVALID
-                        } else {
-                            Ordinal::from_one_based(column)
-                        },
+                        line,
+                        column: Ordinal::try_from_one_based(column).unwrap_or(Ordinal::INVALID),
                         line_start_byte: 0,
                     }
                 } else {

@@ -419,7 +419,8 @@ impl Start {
             }
             // The first VM also initializes process-wide singletons like `FileSystem`, which isn't safe from
             // several threads at once. So the others wait here until it's up.
-            let started = call_removable!(LintJavaScript, Abort, start_vm, log, self.cli_args.get());
+            let started =
+                call_removable!(LintJavaScript, Abort, start_vm, log, self.cli_args.get());
             first = Some(started.and_then(|()| {
                 let vm = VirtualMachine::get();
                 vm.run_with_api_lock(|| program_of(vm).map(|_| ()))

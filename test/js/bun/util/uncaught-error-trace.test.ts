@@ -203,7 +203,9 @@ test("kept", () => module_.exports.work(kept));`,
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  const lines = [...stderr.matchAll(/(thrown from:)|at work \(.*work\.js:(\d+):\d+\)/g)].map(it => it[1] ?? Number(it[2]));
+  const lines = [...stderr.matchAll(/(thrown from:)|at work \(.*work\.js:(\d+):\d+\)/g)].map(
+    it => it[1] ?? Number(it[2]),
+  );
   expect(lines).toEqual([4, "thrown from:", 3]);
   expect(stderr).not.toContain("throw error;");
   expect(exitCode).toBe(1);

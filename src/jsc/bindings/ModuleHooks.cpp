@@ -378,7 +378,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionAbandonImport, (JSGlobalObject * lexicalGloba
     return JSValue::encode(JSPromise::create(globalObject->vm(), globalObject->promiseStructure()));
 }
 
-extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__warnAboutUnsettledTopLevelAwaits(Zig::GlobalObject* globalObject)
+extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE __attribute__((minsize)) void Bun__warnAboutUnsettledTopLevelAwaits(Zig::GlobalObject* globalObject)
 {
     BUN_REMOVABLE_DEFINITION(NodeModuleHooks, Bun__warnAboutUnsettledTopLevelAwaits);
     BUN_REMOVABLE_DEFINITION(Tools, Bun__warnAboutUnsettledTopLevelAwaits);

@@ -12,6 +12,7 @@
 #include "JSEventEmitter.h"
 #include "JSEventListener.h"
 #include "NodeVM.h"
+#include "JSMapBinding.h"
 #include "headers.h"
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/CachedTypes.h>
@@ -321,7 +322,7 @@ private:
         return entry.isNull() ? JSValue() : environment->variableAt(entry.scopeOffset()).get();
     }
 
-    JSValue follow(Edge edge, String& description, bool& isHidden)
+    __attribute__((minsize)) JSValue follow(Edge edge, String& description, bool& isHidden)
     {
         isHidden = edge != Edge::Module && isHiddenEdge(edge, nullptr, 0);
         switch (edge) {
@@ -738,7 +739,7 @@ private:
         return view;
     }
 
-    JSCell* createBoundFunction()
+    __attribute__((minsize)) JSCell* createBoundFunction()
     {
         unsigned count = readCount();
         JSObject* target = readCallableOrNull();
@@ -1131,7 +1132,7 @@ private:
             object->methodTable()->defineOwnProperty(object, globalObject, Identifier::from(vm, index), descriptor, false);
     }
 
-    void deleteIndexes(JSObject* object)
+    __attribute__((minsize)) void deleteIndexes(JSObject* object)
     {
         if (auto* array = dynamicDowncast<JSArray>(object)) {
             array->setLength(globalObject, 0);
@@ -1153,7 +1154,7 @@ private:
             fail();
     }
 
-    void addVariable(JSObject* object)
+    __attribute__((minsize)) void addVariable(JSObject* object)
     {
         Identifier key = readPropertyKey();
         unsigned attributes = readAttributes();
@@ -1183,10 +1184,12 @@ private:
         JSValue value = readValue();
         if (hasFailed())
             return;
+        // JSMap::set() and JSSet::add() are inlined, and large.
+        EncodedJSValue encodedKey = JSValue::encode(key);
         if (auto* map = dynamicDowncast<JSMap>(object))
-            JSC__JSMap__set(map, globalObject, JSValue::encode(key), JSValue::encode(value)); // JSMap::set() is inlined, and large.
+            JSC__JSMap__set(map, globalObject, encodedKey, JSValue::encode(value));
         else if (auto* set = dynamicDowncast<JSSet>(object))
-            set->add(globalObject, key);
+            JSC__JSSet__addAll(set, globalObject, { &encodedKey, 1 });
         else if (auto* weakMap = dynamicDowncast<JSWeakMap>(object))
             weakMap->set(vm, key.asCell(), value);
         else if (auto* weakSet = dynamicDowncast<JSWeakSet>(object))
@@ -1195,7 +1198,7 @@ private:
             fail();
     }
 
-    void addListener(JSObject* object)
+    __attribute__((minsize)) void addListener(JSObject* object)
     {
         Identifier type = readKey();
         auto* function = readObject();
@@ -1230,7 +1233,7 @@ private:
         globalObject->resetPrototype(vm, prototype);
     }
 
-    void setTemplateObjects(JSCell* cell)
+    __attribute__((minsize)) void setTemplateObjects(JSCell* cell)
     {
         ScriptExecutable::TemplateObjectMap* map = nullptr;
         if (auto* program = dynamicDowncast<ProgramExecutable>(cell))

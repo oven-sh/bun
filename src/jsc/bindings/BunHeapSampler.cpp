@@ -15,6 +15,7 @@
 #include <wtf/text/StringBuilder.h>
 
 namespace Bun {
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 
 using namespace JSC;
 
@@ -270,6 +271,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStopSamplingHeap, (JSGlobalObject * globalObj
     return JSValue::encode(jsUndefined());
 }
 
+#pragma clang attribute pop
 } // namespace Bun
 
 extern "C" bool Bun__startSamplingHeap(JSC::VM* vm, size_t intervalBytes, unsigned stackDepth)

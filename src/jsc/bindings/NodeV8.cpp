@@ -223,7 +223,7 @@ static size_t globalObjectCount(VM& vm, JSGlobalObject* globalObject)
     return count;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionGetHeapSizes, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = JSC::getVM(globalObject);
     size_t limit = heapSizeLimit(vm);

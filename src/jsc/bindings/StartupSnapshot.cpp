@@ -120,7 +120,7 @@ JSValue intrinsic(Zig::GlobalObject* globalObject, unsigned index)
     return globalObject->m_bindgenAdditions.m_classes[index - std::size(intrinsics)].prototype(globalObject);
 }
 
-void innerValues(Zig::GlobalObject* globalObject, JSCell* cell, Vector<JSValue>& values)
+__attribute__((minsize)) void innerValues(Zig::GlobalObject* globalObject, JSCell* cell, Vector<JSValue>& values)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);

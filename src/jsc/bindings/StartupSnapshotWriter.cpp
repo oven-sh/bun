@@ -77,6 +77,19 @@ namespace Bun::StartupSnapshot {
 // Only `--build-snapshot` runs this.
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 
+static NEVER_INLINE Vector<unsigned> sortedOrder(const Vector<uint64_t>& keys)
+{
+    Vector<unsigned> order(keys.size(), [](size_t i) { return static_cast<unsigned>(i); });
+    std::ranges::sort(order, {}, [&](unsigned i) { return std::pair { keys[i], i }; });
+    return order;
+}
+
+// A stable sort. Every instantiation of the standard ones is several kilobytes.
+template<typename T, typename Key> static void sortBy(Vector<T>& items, Key key)
+{
+    items = sortedOrder(items.map([&](const T& item) -> uint64_t { return std::invoke(key, item); })).map([&](unsigned i) { return items[i]; });
+}
+
 // MARK: - The state of a cell
 
 struct Slot {
@@ -227,7 +240,7 @@ static void captureElements(Zig::GlobalObject* globalObject, JSObject* object, S
     if (auto* sparse = hasStorage ? object->butterfly()->arrayStorage()->m_sparseMap.get() : nullptr) {
         for (auto& entry : *sparse)
             state.elements.append({ entry.index(), entry.asValue().get(), entry.attributes() });
-        std::ranges::sort(state.elements, {}, &Element::index);
+        sortBy(state.elements, &Element::index);
     }
 }
 
@@ -242,7 +255,7 @@ static Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> variablesOf(Sy
                 variables.append({ it->value.scopeOffset().offset(), it->key.get(), it->value.getAttributes() });
         }
     }
-    std::ranges::sort(variables);
+    sortBy(variables, [](auto& variable) { return std::get<0>(variable); });
     return variables;
 }
 
@@ -1943,7 +1956,7 @@ private:
             auto [start, end] = rangeOf(inner, inner->linkedSourceCode(code.executable->source()));
             m_code[node].children.append({ start, end, i, none });
         }
-        std::ranges::stable_sort(m_code[node].children, {}, &CodeNode::Child::start);
+        sortBy(m_code[node].children, &CodeNode::Child::start);
         for (unsigned i = 0; i < m_code[node].children.size(); ++i) {
             if (innerFunction(code, m_code[node].children[i].index)->parseMode() == SourceParseMode::ClassFieldInitializerMode)
                 m_code[node].initializers.append(i);
@@ -2483,7 +2496,7 @@ private:
                 emitRecord(out, item);
         }
         auto eventOf = [&](unsigned item) { return m_recorder.names[m_items[item].name].event; };
-        std::ranges::sort(named, {}, [&](unsigned item) { return std::pair { eventOf(item), m_items[item].name }; });
+        sortBy(named, [&](unsigned item) { return uint64_t { eventOf(item) } << 32 | m_items[item].name; });
         for (unsigned event = 0, next = 0; event < m_recorder.events.size(); ++event) {
             bool isNeeded = m_recorder.events[event].wasAskedForByBuilder || (next < named.size() && eventOf(named[next]) == event);
             if (isNeeded && m_recorder.events[event].module != none) {

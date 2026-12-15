@@ -1,4 +1,5 @@
 #include "root.h"
+#include "JSMapBinding.h"
 
 #include "headers-handwritten.h"
 #include <JavaScriptCore/JSCInlines.h>

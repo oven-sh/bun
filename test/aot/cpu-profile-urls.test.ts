@@ -271,8 +271,11 @@ test("a job that calls no function is (program)", async () => {
       async function before() { await 0; }
       const resolved = Promise.resolve();
       const hits = { "before": 0, "(program)": 0 };
+      const isRight = () => hits["(program)"] > 5 * hits["before"];
+      // A thread that is kept from running collects samples wherever it happens to be.
+      const needsMore = () => hits["before"] + hits["(program)"] < (isRight() ? 50 : 10_000);
       const deadline = Date.now() + 30_000;
-      for (let jobs = 20_000; hits["before"] + hits["(program)"] < 50 && Date.now() < deadline; jobs = Math.min(jobs * 2, 1_000_000)) {
+      for (let jobs = 20_000; needsMore() && Date.now() < deadline; jobs = Math.min(jobs * 2, 1_000_000)) {
         resolved.then(() => session.post("Profiler.start"));
         before();
         for (let i = 0; i < jobs; i++) resolved.then();
@@ -280,7 +283,7 @@ test("a job that calls no function is (program)", async () => {
         for (const { callFrame, hitCount } of profile.nodes)
           if (callFrame.functionName in hits) hits[callFrame.functionName] += hitCount;
       }
-      console.log(hits["(program)"] > 5 * hits["before"] || hits);`,
+      console.log(isRight() || hits);`,
   });
   const cwd = String(dir);
   await buildProgram(cwd, "main.mjs");

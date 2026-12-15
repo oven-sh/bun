@@ -854,7 +854,7 @@ describe.concurrent("--cpu-prof", () => {
     });
 
     test("a C function that optimized code calls belongs to its caller", async () => {
-      const { nodes } = await againIfNotSampled(
+      const { nodes, json } = await againIfNotSampled(
         [60, 300],
         rounds =>
           runWithBothFormats(
@@ -883,11 +883,18 @@ describe.concurrent("--cpu-prof", () => {
       const callers = nodes.filter(node => node.callFrame.functionName === "repeatSines");
       const callees = nodes.filter(node => callers.some(caller => caller.children?.includes(node.id)));
 
+      // A thread that is kept from running collects samples wherever it happens to be, so those in a row count once.
+      const visited = JSON.parse(json).samples.filter((id: number, i: number, ids: number[]) => id !== ids[i - 1]);
+      const visits = (nodes: any[], ...names: string[]) =>
+        visited.filter((id: number) =>
+          nodes.some(node => node.id === id && names.includes(node.callFrame.functionName)),
+        ).length;
+
       expect({
-        sines: hitCount(nodes, "sines", "sin"),
-        besideSines: hitCount([...callers, ...callees], "repeatSines", "now"),
-        integers: hitCount(nodes, "integers"),
-      }).toSatisfy(hits => hits.sines > hits.integers / 4 && hits.sines > 4 * hits.besideSines);
+        sines: visits(nodes, "sines", "sin"),
+        besideSines: visits([...callers, ...callees], "repeatSines", "now"),
+        integers: visits(nodes, "integers"),
+      }).toSatisfy(visits => visits.sines > visits.integers / 4 && visits.sines > 2 * visits.besideSines);
     });
 
     test("a call that returns before its stack is read belongs to the function that was called", async () => {

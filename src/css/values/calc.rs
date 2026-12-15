@@ -703,7 +703,7 @@ impl<V: CalcValue> Calc<V> {
             } else if matches!(tok, css::Token::Delim(c) if *c == b'/' as u32) {
                 let rhs = Self::parse_value(input, parse_ident)?;
                 if let Calc::Number(val) = rhs {
-                    if val != 0.0 {
+                    if !(1.0 / val).is_infinite() {
                         if let Calc::Sum(sum) = &mut node {
                             sum.map_values(Self::div_f32, val);
                             factor *= 1.0 / val;

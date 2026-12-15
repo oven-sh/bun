@@ -248,6 +248,7 @@ describe("css tests", () => {
     ]) {
       minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
     }
+    minify_test("a{left:calc(1% + 0%/1e-40)}", "a{left:calc(1% + 0%/1e-40)}");
     minify_test("a{left:min(100%/3,50%,1px)}", "a{left:min(100%/3,1px)}");
     minify_test("a{left:clamp(1%,100%/3,50%)}", "a{left:calc(100%/3)}");
     minify_test("a{color:rgb(calc(100% / 3) 0% 0%)}", "a{color:#500}");

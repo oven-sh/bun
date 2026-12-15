@@ -245,7 +245,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ForThreads (^|\s)JSC::(arrayProtoFunc(Concat|Fill|Includes|IndexOf|Join|Push|Shift|Slice|Splice|UnShift)|jsonProtoFuncParse)ForThreads\(
   cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getPropertySlot|getNonIndexPropertySlot|getOwnNonIndexPropertySlot|willPutToPrototype)WithThreads[<(]
   cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|findOrAdd|remove)WithThreads[<(]
-  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|hasBuiltinArrayIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype|AOT::tryCopyVectorAgain)|Bun::(requireCommonJS|claimPath))WithThreads\(
+  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|hasBuiltinArrayIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype|AOT::tryCopyVectorAgain)|Bun::(requireCommonJS|claimPath|valueInCompiledSandbox))WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function WithThreads (^|\s)JSC::(tryConstruct|fill)GenericTypedArrayViewFromArrayWithThreads<
   cxx-function WithThreads ^([^<]*\s)?JSC::(recountElements|tryCollectElements|listAgain)WithThreads[<(]
@@ -258,7 +258,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function KeptCommonJSText (^|\s)Bun::KeptCommonJSText::(create|addModuleAgain|~KeptCommonJSText)\(
   cxx-function Modules (^|\s)JSC::AOT::Modules::(claimEvaluation|keyOfCycle|(wait|wouldWait)ForOtherThreads|didRequireOnThisThread|evaluateFilesInPlaceOfLoader|rejectImportsOfFailedRecord|(steps|takeStep)OfDirectLoad|loadFileDirectly|isInLoadOfOtherThread|waitForImportsOnOtherThreads)\(
   cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(
-  cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|tryRunElsewhere|visitAggregate|willPrintFatalError)\(
+  cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|lookAtFailuresIfAsked|tryRunElsewhere|visitAggregate|willPrintFatalError)\(
   cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::ThreadScheduler\(
   cxx-function ThreadCarrier (^|\s)JSC::ThreadCarrier::(clearModuleMarksOfThread|preempt|ringEventLoop|scanOtherStacks|waitFor(Events|Unpark)|will(Block|Wait)|didWait|yield(InNativeCode)?)\(
   cxx-function ThreadCarrierPool (^|\s)JSC::ThreadCarrierPool::(shutDown|terminateThreads)\(
@@ -271,11 +271,18 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ChainReliance (^|\s)JSC::AOT::ChainReliance::(add|didRead|takePostedChanges|~ChainReliance)\(
   cxx-function PropertyCacheOfThread (^|\s)JSC::LLInt::PropertyCacheOfThread::(get|has|reconcileWeakReferencesAtGCEnd)\(
   cxx-function umaskWithThreads (^|\s)Bun::umaskWithThreads\(
+  cxx-function hasTakenOverRejection (^|\s)Bun::Bindgen::hasTakenOverRejection\(
+  cxx-function report_rejection ^bun_jsc::js_threads::runner::report_rejection$
   cxx-function RetainedStrings (^|\s)JSC::RetainedStrings::removeDeadOwners\(
   cxx-function SharedAtoms (^|\s)WTF::SharedAtoms::(add|find)[<(]
   cxx-function jsCreateSQLChangesTuple (^|\s)WebCore::jsCreateSQLChangesTuple\(
+  cxx-function jsFollowSignal (^|\s)Bun::jsFollowSignal\(
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$
+  cxx-function across_threads ^bun_jsc::webcore::abort_signal::across_threads::(did_create_object|did_(gain|lose)_observer|run_backlog|tell)$
+  cxx-function alarms ^bun_jsc::js_threads::alarms::(try_set|cancel_all)$
   cxx-function on_unhandled_error ^bun_jsc::js_threads::runner::on_unhandled_error$
+  cxx-function report_errors_to_test_runner ^bun_jsc::js_threads::runner::report_errors_to_test_runner$
   cxx-function switch_to ^<bun_jsc::js_threads::seats::Seats>::switch_to$
   cxx-function swap_seat ^bun_runtime::jsc_hooks::swap_seat$
   c-function Bun__JSThreads__excuseError Bun__JSThreads__isExcusedError
+  c-function us_internal_async_wakeup_closable

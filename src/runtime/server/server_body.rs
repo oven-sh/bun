@@ -7,6 +7,7 @@ use crate::api::{SocketAddress, js_bundler as JSBundler};
 use crate::bake::router as FrameworkRouter;
 use crate::bake::{self as bake};
 use crate::generated_bindgen::html_bundle::js_HTMLBundle;
+use crate::generated_bindgen::response::js_Request;
 use crate::generated_bindgen::server::ServerProtocol;
 use crate::generated_bindgen::server_body::{
     BunServe__onRejectPlugins, BunServe__onResolvePlugins,
@@ -872,7 +873,7 @@ fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::
         .filter(|host| Request::is_valid_host_header(host))
         .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
-    if !path.is_empty() && path[0] == b'/' {
+    if path.first() == Some(&b'/') {
         if let Some(mut s) = prefix {
             s.extend_from_slice(path);
             // Same WHATWG pass as `Request::ensure_url` for HTTP/1.
@@ -1054,7 +1055,17 @@ fn request_ip(config: &ServerConfig, cx: &mut JsScope<'_>, request: &Request) ->
     )
 }
 
+/// For a value that could not be cast to a `Request`.
+#[cold]
+fn refuse_request_of_another_thread(global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
+    if !js_Request::is_instance(value) {
+        return Ok(());
+    }
+    crate::webcore::body::refuse_if_of_another_thread(global, value)
+}
+
 fn set_request_timeout<'a>(
+    global: &JSGlobalObject,
     heap: &JsHeap<'a>,
     request: JsLocal<'a>,
     seconds: JsLocal<'a>,
@@ -1078,6 +1089,7 @@ fn set_request_timeout<'a>(
     } else if let Some(response) = request.as_class_ref::<NodeHTTPResponse>() {
         response.set_timeout((value % 255) as u8);
     } else {
+        refuse_request_of_another_thread(global, request)?;
         return Err(heap.invalid_arguments(format_args!("timeout() requires a Request object")));
     }
 
@@ -1181,7 +1193,7 @@ impl<const SSL: bool> NewServer<SSL> {
         request: JsLocal<'a>,
         seconds: JsLocal<'a>,
     ) -> bindgen::Result<'a, ()> {
-        set_request_timeout(heap, request, seconds)
+        set_request_timeout(&self.global(), heap, request, seconds)
     }
 
     pub(crate) fn upgrade(
@@ -1207,6 +1219,7 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         let Some(request) = <Request as bun_jsc::JsClass>::from_js(&request) else {
+            refuse_request_of_another_thread(global, request)?;
             return Err(
                 global.throw_invalid_arguments(format_args!("upgrade requires a Request object"))
             );
@@ -1676,6 +1689,9 @@ impl<const SSL: bool> NewServer<SSL> {
         } else if let Some(request_) = request_arg {
             request_.clone(&global.js_thread_of_caller())?
         } else {
+            if let Err(error) = refuse_request_of_another_thread(global, input) {
+                return Ok(JSPromise::rejected_promise(global, global.take_error(error)).to_js());
+            }
             let fetch_error = Fetch::fetch_type_error_string(input);
             let err = jsc::ErrorCode::INVALID_ARG_TYPE.fmt(global, format_args!("{}", fetch_error));
             return Ok(JSPromise::rejected_promise(global, err).to_js());

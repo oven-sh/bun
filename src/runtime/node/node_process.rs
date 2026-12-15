@@ -193,28 +193,14 @@ pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
     }
 }
 
-/// `--disable-warning` entries as `[ptr, len]` pairs into caller-provided buffers; returns
-/// the count. `bufs`/`lens` may be null when `cap == 0` to query the count. Entries
-/// borrow the CLI-owned Vec (never mutated after argument parsing).
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Node__getDisabledWarnings(
-    bufs: *mut *const u8,
-    lens: *mut usize,
-    cap: usize,
-) -> usize {
+// HOST_EXPORT(Bun__Node__getDisabledWarnings, c)
+pub(crate) fn disabled_warnings(global: &JSGlobalObject) -> JsResult<JSValue> {
     let Some(disabled) = crate::cli::Bun__Node__DisabledWarnings.get() else {
-        return 0;
+        return Ok(JSValue::UNDEFINED);
     };
-    let n = disabled.len().min(cap);
-    for (i, entry) in disabled.iter().take(n).enumerate() {
-        // SAFETY: caller provides `cap`-sized arrays; entries live for the
-        // process (write-once at CLI parse, never freed).
-        unsafe {
-            *bufs.add(i) = entry.as_ptr();
-            *lens.add(i) = entry.len();
-        }
-    }
-    disabled.len()
+    JSValue::create_array_from_iter(global, disabled.iter(), |entry| {
+        bun_jsc::bun_string_jsc::create_utf8_for_js(global, entry)
+    })
 }
 
 const VERSION_Z: &str = const_format::concatcp!("v", Global::package_json_version, "\0");

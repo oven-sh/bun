@@ -211,6 +211,11 @@ impl Port {
         self.requests.callback_count() > 0
     }
 
+    /// Each open pipe, console and file has one, also between its requests.
+    pub fn has_exit_handlers(&self) -> bool {
+        self.exit_handlers.borrow().iter().next().is_some()
+    }
+
     pub(crate) fn is_shutdown(&self) -> bool {
         self.is_shutdown.get()
     }
@@ -317,6 +322,11 @@ impl Port {
         let watcher = self.watcher.get_or_init(Arc::default);
         self.shared.is_parked.store(true, Ordering::SeqCst);
         watcher.try_start(&self.shared, Box::new(notify))
+    }
+
+    /// [`try_watch`](Port::try_watch) for a port that expects nothing from the kernel. It needs no thread.
+    pub fn watch_for_changes(&self, notify: impl FnOnce() + Send + 'static) {
+        (self.watcher.get_or_init(Arc::default)).set_notify(Box::new(notify));
     }
 
     pub fn stop_watching(&self) {
@@ -579,6 +589,7 @@ impl ExitRegistration {
 
 impl Drop for ExitRegistration {
     fn drop(&mut self) {
+        self.port.notify_if_watched();
         let mut handlers = self.port.exit_handlers.borrow_mut();
         if let Some(slot) = handlers.get(self.token) {
             slot.take();

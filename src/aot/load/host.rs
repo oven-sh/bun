@@ -22,7 +22,7 @@ use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
     CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp,
     FinishedFile, FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest,
-    ModuleDetection, ParsedCode, ScriptKind, TransformRequest, TreeChange,
+    ModuleDetection, ParsedCode, ScriptKind, ThreadFacts, TransformRequest, TreeChange,
     is_declaration_file_name, join, parent_directory, to_path, to_path_in,
 };
 use bun_sema::session::{Arena, Session};
@@ -1591,13 +1591,25 @@ impl CodeHost for LoadHost<'_> {
         files
     }
 
-    fn provides_thread_classes(&self, files: &Files<'_>) -> bool {
+    #[optimize(size)]
+    fn thread_facts(&self, files: &Files<'_>) -> Option<ThreadFacts> {
         let mut all = ThreadGlobals::default();
-        for source in (files.compiled_files().iter()).filter_map(|&it| parsed_source(files, it)) {
-            all.add(source.builtins.thread_globals());
+        let mut files_with_pattern = Vec::new();
+        for &file in files.compiled_files() {
+            let Some(ParsedSource { builtins, .. }) = parsed_source(files, file) else {
+                continue;
+            };
+            all.add(builtins.thread_globals());
+            if builtins.mentions_that_observe_threads().contains(&None) {
+                files_with_pattern.push(file);
+            }
         }
-        (self.input.options.aot.asks_for_js_threads || all.need_threads())
-            && !all.stores_other_class()
+        let has_flag = self.input.options.aot.asks_for_js_threads;
+        (has_flag || all.need_threads()).then(|| ThreadFacts {
+            stored_names: all.stored_names(),
+            files_with_pattern,
+            has_flag,
+        })
     }
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {

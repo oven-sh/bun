@@ -222,6 +222,9 @@ impl FilePoll {
     /// Returns whether it was ever registered.
     fn reset(&self, force_unregister: bool) -> bool {
         let _ = self.unregister(force_unregister);
+        if bun_core::js_threads::enabled() && self.event_loop.is(EventLoopCtxKind::Js) {
+            self.loop_.num_file_polls.update(|n| n - 1);
+        }
 
         let next = ptr::null_mut();
         self.state.set(State::Released { next });
@@ -1074,7 +1077,9 @@ impl FilePoll {
     fn new_in_store(event_loop: EventLoopCtx, fd: Fd, owner: Owner) -> ptr::NonNull<FilePoll> {
         if bun_core::js_threads::enabled() && event_loop.is(EventLoopCtxKind::Js) {
             bun_core::js_threads::DID_MAKE_FILE_POLL.set(true);
-            event_loop.loop_().try_open();
+            let loop_ = event_loop.loop_();
+            loop_.num_file_polls.update(|n| n + 1);
+            loop_.try_open();
         }
         let poll = FilePoll {
             fd,

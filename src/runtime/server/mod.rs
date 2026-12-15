@@ -1121,7 +1121,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 if self.vm().is_js_thread() {
                     hot.remove_entry_of(core::ptr::from_ref(self).cast());
                 } else {
-                    hot.remove(&self.config.get().id);
+                    hot.remove(&self.vm().hot_map_key(&self.config.get().id));
                 }
             }
         }

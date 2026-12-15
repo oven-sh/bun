@@ -1643,7 +1643,7 @@ void GlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObje
 extern "C" void Bun__handleHandledPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise);
 
 // A rejection waits in the queue of the thread that rejected, then in that of the thread that made the promise, which reports it.
-// What has been reported is known to the realm's queue.
+// One that join() has returned stays with the joiner. What has been reported is known to the realm's queue.
 static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedPromisesOfThread(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm)
 {
     if (auto* state = Bun::threadState(globalObject->vm())) [[unlikely]]
@@ -1655,8 +1655,12 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
 static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
 {
     VM& vm = globalObject->vm();
-    if (!Bun::isInHeapOfAnotherVM(promise)) {
-        if (ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
+    // Otherwise it would be posted to the joiner that has reported it, again and again.
+    if (promise->owningVM().isThreadVM() && queueOfRealm.wasReported(promise))
+        return true;
+    bool isOfJoiner = Bun::Bindgen::hasTakenOverRejection(promise);
+    if (isOfJoiner || !Bun::isInHeapOfAnotherVM(promise)) {
+        if (!isOfJoiner && ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
             return true;
         if (vm.isThreadVM() && Bun::Bun__JSThreads__isExcusedError(JSValue::encode(promise->result())))
             return true;
@@ -5102,9 +5106,9 @@ JSC::JSValue EvalGlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGloba
 #if ENABLE(WEBASSEMBLY)
 extern "C" JSC::EncodedJSValue Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming(JSGlobalObject*, EncodedJSValue response, JSC::Wasm::StreamingCompiler* compiler);
 
-extern "C" void JSC__Wasm__StreamingCompiler__addBytes(JSC::Wasm::StreamingCompiler* compiler, const uint8_t* spanPtr, size_t spanSize)
+extern "C" void JSC__Wasm__StreamingCompiler__addBytes(JSC::Wasm::StreamingCompiler* compiler, FfiSlice<uint8_t> bytes)
 {
-    compiler->addBytes(std::span(spanPtr, spanSize));
+    compiler->addBytes(bytes.span());
 }
 
 static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexicalGlobalObject, JSC::JSPromise* promise, JSC::JSValue source, JSC::Wasm::CompilerMode mode, JSC::JSObject* importObject, std::optional<JSC::WebAssemblyCompileOptions>&& compileOptions)

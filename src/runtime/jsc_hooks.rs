@@ -280,6 +280,8 @@ pub(crate) fn release_empty_pools(vm: &VirtualMachine) {
         release_pages_if_empty(&vm.transpiler_store.store);
         release_pages_if_empty(&runtime_state().body_value_pool);
     }
+    #[cfg(not(windows))]
+    seats::close_idle_loops(vm);
 }
 
 /// Timer state + body hive-allocator + debugger configuration — everything
@@ -1096,13 +1098,13 @@ mod without_on_load_plugins {
 
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
-        if slice.starts_with(host) {
-            slice = &slice[host.len()..];
+        if let Some(rest) = slice.strip_prefix(host) {
+            slice = rest;
         }
 
         if opath.len() > 1 {
-            if slice.starts_with(opath) {
-                slice = &slice[opath.len()..];
+            if let Some(rest) = slice.strip_prefix(opath) {
+                slice = rest;
             }
         }
 
@@ -3245,8 +3247,8 @@ fn normalize_specifier_for_loader<'a>(
     }
     let host = origin.host;
     let opath = origin.path;
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
+    if let Some(rest) = slice.strip_prefix(host) {
+        slice = rest;
     }
     if opath.len() > 1 && slice.starts_with(opath) {
         slice = &slice[opath.len()..];

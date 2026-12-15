@@ -1416,7 +1416,7 @@ impl<'a> Repl<'a> {
         if self.line_editor.cursor != line.len() {
             return;
         }
-        if line.is_empty() || line[0] == b'.' {
+        if matches!(line.first(), None | Some(b'.')) {
             return; // skip REPL dot-commands
         }
 
@@ -2509,8 +2509,8 @@ impl<'a> Repl<'a> {
                 }
             }
 
-            if matches.len() == 1 {
-                let _ = self.line_editor.set(matches[0]);
+            if let [only] = matches[..] {
+                let _ = self.line_editor.set(only);
                 let _ = self.line_editor.insert(b' ');
                 self.refresh_line();
             } else if matches.len() > 1 {

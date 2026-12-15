@@ -11,9 +11,9 @@ use crate::strong::Optional as Strong;
 use crate::virtual_machine::VirtualMachine;
 use crate::webcore_types::store::{Data, File, Store};
 use bun_boringssl::c as boring;
-use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
+use bun_hash::FxHashMap;
 use bun_paths::MAX_PATH_BYTES;
 use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_sys::{self as syscall, Fd, Mode, Stdio};
@@ -49,8 +49,18 @@ use super::uuid::UUID;
 // and casts `ptr` itself.
 // ──────────────────────────────────────────────────────────────────────────
 
+/// What the next `--hot` run finds a server by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum HotKey {
+    /// The `id` of a `Bun.serve()`.
+    Server(Box<[u8]>),
+    /// The address of a `Bun.listen()`.
+    Host(Box<[u8]>, u16),
+    Unix(Box<[u8]>),
+}
+
 pub struct HotMap {
-    _map: JsCell<StringArrayHashMap<HotMapEntry>>,
+    _map: JsCell<FxHashMap<HotKey, HotMapEntry>>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -60,59 +70,33 @@ pub struct HotMapEntry {
     pub tag: u8,
     pub ptr: *mut (),
 }
-impl Default for HotMapEntry {
-    fn default() -> Self {
-        Self {
-            tag: 0,
-            ptr: core::ptr::null_mut(),
-        }
-    }
-}
 
 impl HotMap {
     pub(crate) fn init() -> HotMap {
         HotMap {
-            _map: JsCell::new(StringArrayHashMap::new()),
+            _map: JsCell::new(FxHashMap::default()),
             _not_send: PhantomData,
         }
     }
 
-    pub fn get_entry(&self, key: &[u8]) -> Option<HotMapEntry> {
+    pub fn get_entry(&self, key: &HotKey) -> Option<HotMapEntry> {
         self._map.get().get(key).copied()
     }
 
     /// Untyped insert — typed `insert<T>` lives in `bun_runtime` where the
     /// `TaggedPointerUnion` payload list is named.
-    pub fn insert_raw(&self, key: &[u8], entry: HotMapEntry) {
-        self._map.with_mut(|map| {
-            let gop = bun_core::handle_oom(map.get_or_put(key));
-            if gop.found_existing {
-                panic!("HotMap already contains key");
-            }
-            // `get_or_put` already boxed the key; the map owns its keys.
-            *gop.value_ptr = entry;
-        });
+    pub fn insert_raw(&self, key: HotKey, entry: HotMapEntry) {
+        let previous = self._map.with_mut(|map| map.insert(key, entry));
+        assert!(previous.is_none(), "HotMap already contains key");
     }
 
     pub fn remove_entry_of(&self, ptr: *const ()) {
-        self._map.with_mut(|map| {
-            if let Some(i) = (map.values().iter()).position(|entry| core::ptr::eq(entry.ptr, ptr)) {
-                map.swap_remove_at(i);
-            }
-        });
+        self._map
+            .with_mut(|map| map.retain(|_, entry| !core::ptr::eq(entry.ptr, ptr)));
     }
 
-    pub fn remove(&self, key: &[u8]) {
-        // The map owns the Box<[u8]> key and `swap_remove` drops it. The
-        // aliasing assert below means the caller must not pass the map's own
-        // key storage. Ordering doesn't matter for HotMap consumers.
-        let Some(i) = self._map.get().get_index(key) else {
-            return;
-        };
-        let stored = &self._map.get().keys()[i];
-        let is_same_slice = stored.as_ptr() == key.as_ptr() && stored.len() == key.len();
-        debug_assert!(!is_same_slice);
-        self._map.with_mut(|map| map.swap_remove(key));
+    pub fn remove(&self, key: &HotKey) {
+        self._map.with_mut(|map| map.remove(key));
     }
 }
 

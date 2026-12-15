@@ -468,6 +468,27 @@ const cases = {
     }
   },
 
+  async "stdin.forEach() returns to the thread that reads"() {
+    const seen = [];
+    await process.stdin.forEach(chunk => {
+      seen.push([String(chunk), Thread.current.id]);
+      if (seen.length === 1) process.stdin.unshift("!");
+      return fromThread();
+    });
+    assert.deepStrictEqual(seen, [
+      ["input", 0],
+      ["!", 0],
+    ]);
+  },
+
+  async "stdin.reduce() returns to the thread that reads"() {
+    const all = await process.stdin.reduce((all, chunk) => {
+      if (!all) process.stdin.unshift("!");
+      return fromThread(all + chunk);
+    }, "");
+    assert.strictEqual(all, "input!");
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");
@@ -895,6 +916,26 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
+  async "a socket whose handle is unref'd closes quietly with its thread"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const greet = socket => socket.on("error", () => {}).write("a");
+    const plain = await listen(net.createServer(greet).unref());
+    const secure = await listen(tls.createServer(JSON.parse(process.env.TLS_OPTIONS), greet).unref());
+    let closed = 0;
+    for (const connect of [
+      () => net.connect(plain, "127.0.0.1"),
+      () => tls.connect(secure, "127.0.0.1", { rejectUnauthorized: false }),
+      () => tls.connect({ socket: net.connect(secure, "127.0.0.1"), rejectUnauthorized: false }),
+    ]) {
+      await new Thread(() => {
+        const socket = connect();
+        socket.on("data", () => socket._handle.unref()).on("close", () => closed++);
+      }).asyncJoin();
+    }
+    assert.strictEqual(closed, 3);
+  },
+
   async "a socket whose last bytes are read as its thread ends still fails"() {
     const net = require("node:net");
     const port = await listen(net.createServer(socket => socket.on("error", () => {}).write("a")).unref());
@@ -985,6 +1026,27 @@ const cases = {
       await pollUntil(() => source.closed && warnings.length >= expected.length);
       assert.deepStrictEqual([warnings.splice(0), sink.writableEnded], [expected, false], String(open));
     }
+  },
+
+  async "a callback that comes while its thread is ending can start a timer"() {
+    const net = require("node:net");
+    const port = await listen(net.createServer(socket => socket.resume().on("error", () => {})).unref());
+    const controller = new AbortController();
+    const events = [];
+    await new Thread(() => {
+      controller.signal.addEventListener("abort", () => {
+        events.push("abort");
+        setTimeout(() => events.push("timer"), 1);
+      });
+      const socket = net.connect(port, "127.0.0.1", () => socket.unref());
+      socket.on("error", () => {
+        // The event comes from a task, after which the event loop looks for more.
+        const { port1 } = new MessageChannel();
+        port1.addEventListener("close", () => new Thread(() => controller.abort()).join());
+        port1.close();
+      });
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["abort", "timer"]);
   },
 
   async "a timer to connect again does not keep the thread of an unref'd socket alive"() {
@@ -1368,6 +1430,43 @@ const cases = {
     server.close();
   },
 
+  async "a thread hears of an abort that a module has seen since the thread's own check"() {
+    const { EventEmitter, once } = require("node:events");
+    const fs = require("node:fs");
+    const { PassThrough } = require("node:stream");
+    const { aborted, promisify } = require("node:util");
+    const ignore = () => {};
+    const uses = {
+      setTimeout: signal => require("node:timers/promises").setTimeout(1e9, null, { signal }).catch(ignore),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(ignore),
+      stream: signal => new PassThrough({ signal }).on("error", ignore),
+      socket: signal => new (require("node:net").Socket)({ signal }).on("error", ignore),
+      aborted: signal => aborted(signal, uses),
+      stat: signal => fs.stat("missing", { signal }, ignore),
+      writeFile: signal => fs.promises.writeFile("unwritten", ["a"], { signal }).catch(ignore),
+      question(signal) {
+        const lines = require("node:readline").createInterface({ input: new PassThrough() });
+        promisify(lines.question).call(lines, "", { signal }).catch(ignore);
+      },
+    };
+    const heard = [];
+    for (const [name, use] of Object.entries(uses)) {
+      const controller = new AbortController();
+      await new Thread(signal => {
+        signal.throwIfAborted();
+        new Thread(() => controller.abort()).join();
+        use(signal);
+        signal.addEventListener("abort", () => heard.push(name));
+      }, controller.signal).asyncJoin();
+      // One that has not been told otherwise gets no event.
+      await new Thread(signal => {
+        use(signal);
+        signal.addEventListener("abort", () => heard.push("late " + name));
+      }, controller.signal).asyncJoin();
+    }
+    assert.deepStrictEqual(heard, Object.keys(uses));
+  },
+
   async "readable.map() to what other threads settle"() {
     const { Readable } = require("node:stream");
     const error = new Error("rejected");
@@ -1595,6 +1694,36 @@ const cases = {
     assert.strictEqual(new Set(all.flat()).size, 6000);
   },
 
+  async "url.parse() warns once"() {
+    const { parse } = require("node:url");
+    const counts = { DEP0169: 0, ready: 0 };
+    process.emitWarning = (_, __, code) => Atomics.add(counts, code, 1);
+    await race(() => {
+      Atomics.add(counts, "ready", 1);
+      while (Atomics.load(counts, "ready") < 4);
+      parse("http://a/");
+    });
+    assert.strictEqual(counts.DEP0169, 1);
+  },
+
+  async "a warning is not repeated while another thread emits it"() {
+    const url = require("node:url");
+    const response = require("node:http2").Http2ServerResponse.prototype;
+    process.emitWarning = () => {};
+    url.parse("http://a/");
+    for (const warn of [
+      () => url.parse("http://a:b/"),
+      () => response.statusMessage,
+      () => require("node:net")._setSimultaneousAccepts(),
+      () => require("node:tty").WriteStream.prototype.getColorDepth({ FORCE_COLOR: "1", NO_COLOR: "1" }),
+    ]) {
+      let count = 0;
+      process.emitWarning = () => ++count === 1 && new Thread(warn).join();
+      warn();
+      assert.strictEqual(count, 1, String(warn));
+    }
+  },
+
   async "a deprecation code warns once"() {
     const { deprecate } = require("node:util");
     const warnings = [];
@@ -1627,6 +1756,18 @@ const cases = {
         assert.notStrictEqual(v8.cachedDataVersionTag(), before);
       }
     });
+  },
+
+  async "the first undici.getGlobalDispatcher() does not undo what another thread sets"() {
+    const { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } = require("undici");
+    const own = new Dispatcher();
+    let setter;
+    const setOnce = () => void (setter ??= new Thread(setGlobalDispatcher, own)).join();
+    // The constructor assigns this, in case the call makes a default one.
+    Object.defineProperty(Dispatcher.prototype, "_maxListeners", { set: setOnce });
+    getGlobalDispatcher();
+    setOnce();
+    assert(getGlobalDispatcher() === own);
   },
 
   async "node:domain"() {

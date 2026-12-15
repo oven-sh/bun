@@ -33,6 +33,12 @@ const repeatedly = fn =>
     for (let step = 0; step < STEPS; step++) await fn(thread, step);
   });
 
+function countSignals() {
+  // The first collection lets go of what a dead signal has kept.
+  for (let i = 0; i < 3; i++) Bun.gc(true);
+  return require("bun:jsc").heapStats().objectTypeCounts.AbortSignal ?? 0;
+}
+
 /** `await latch.opened()` goes on on the thread that has called it. */
 function latch() {
   const state = { isOpen: 0 };
@@ -107,6 +113,20 @@ const cases = {
       assert.throws(() => new HTMLRewriter().transform(shared), { message: "Expected Response or Body" });
     });
     same(shared.bodyUsed, false);
+  },
+
+  async "a server and WebAssembly say that a Request or Response is of another thread"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response(streamOf("a"));
+    await onThread(async () => {
+      using server = Bun.serve({ port: 0, fetch: () => new Response(), websocket: { message() {} } });
+      assert.throws(() => server.upgrade(request), refusal("Request"));
+      assert.throws(() => server.timeout(request, 1), refusal("Request"));
+      await assert.rejects(server.fetch(request), refusal("Request"));
+      await assert.rejects(WebAssembly.compileStreaming(response), refusal("Response"));
+      assert.throws(() => server.upgrade(response), { message: "upgrade requires a Request object" });
+      await assert.rejects(WebAssembly.compileStreaming(request), { code: "ERR_INVALID_ARG_TYPE" });
+    });
   },
 
   async "threads serve one table of routes"() {
@@ -600,6 +620,93 @@ const cases = {
       return unlessLost(listen(controller.signal));
     });
     assert.notStrictEqual(outcome, isLost);
+  },
+
+  async "a thread that stays away from its event loop only keeps the aborted signals that it follows"() {
+    const ignore = () => {};
+    const heard = [];
+    const theirs = Array.from({ length: 302 }, () => new AbortController());
+    const count = await onThread(() => {
+      const abortElsewhere = controllers =>
+        new Thread(() => {
+          while (controllers.length) controllers.shift().abort();
+        }).join();
+      for (const [name, create] of Object.entries({ own: () => new AbortController(), theirs: () => theirs.pop() })) {
+        const [early, late] = [create(), create()];
+        early.signal.addEventListener("abort", () => heard.push(name + " early"));
+        late.signal.onabort = null;
+        const others = Array.from({ length: 300 }, create);
+        for (const { signal } of others) {
+          signal.addEventListener("abort", ignore);
+          signal.removeEventListener("abort", ignore);
+        }
+        others.push(early, late);
+        abortElsewhere(others);
+        AbortSignal.abort().onabort = null;
+        late.signal.addEventListener("abort", () => heard.push(name + " late"));
+      }
+      return countSignals();
+    });
+    same(heard, ["own early", "own late", "theirs early", "theirs late"]);
+    assert(count < 100, String(count));
+  },
+
+  async "a signal of any() is kept for as long as another thread follows it"() {
+    const shutdown = new AbortController();
+    const ignore = () => {};
+    const withSignal = (job, signal = AbortSignal.any([shutdown.signal])) => new Thread(job, signal).asyncJoin();
+    const listenBriefly = signal => {
+      signal.addEventListener("abort", ignore);
+      signal.removeEventListener("abort", ignore);
+    };
+    const runJobs = async () => {
+      for (let i = 0; i < 150; i++) await withSignal(listenBriefly);
+    };
+    const heard = new Set();
+    const listen = (signal, name) => signal.addEventListener("abort", () => heard.add(name));
+    await withSignal(signal => listen(signal, "listener"));
+    await withSignal(signal => listen(AbortSignal.any([signal]), "any"));
+    await withSignal(signal => {
+      new ReadableStream().pipeTo(new WritableStream(), { signal }).catch(() => heard.add("pipeTo"));
+    });
+    await withSignal(signal =>
+      withSignal(inner => listen(inner, "request"), new Request("http://localhost/", { signal }).signal),
+    );
+    const again = [AbortSignal.any([shutdown.signal])];
+    await withSignal(listenBriefly, again[0]);
+    await runJobs();
+    await withSignal(signal => listen(signal, "again"), again.pop());
+    await runJobs();
+    const count = countSignals();
+    assert(count < 100, String(count));
+    shutdown.abort();
+    for (const end = Date.now() + 20_000; heard.size < 5 && Date.now() < end;) await sleep(1);
+    same([...heard].sort(), ["again", "any", "listener", "pipeTo", "request"]);
+  },
+
+  async "a timeout fires after its thread has ended, which does not wait for it"() {
+    const state = { heard: 0 };
+    const hear = () => (Atomics.add(state, "heard", 1), Atomics.notify(state, "heard"));
+    const shutdown = new AbortController();
+    const [late, polled, followed] = new Thread(() => {
+      const own = Thread.restrict({ hear });
+      const late = AbortSignal.timeout(1e9);
+      late.onabort = hear;
+      once(new EventEmitter(), "never", { signal: AbortSignal.timeout(100) }).catch(hear);
+      AbortSignal.any([shutdown.signal, AbortSignal.timeout(100)]).onabort = () => own.hear();
+      const signals = [late, AbortSignal.timeout(100), AbortSignal.timeout(100)];
+      AbortSignal.timeout(110).onabort = () => (AbortSignal.timeout(10).onabort = hear);
+      for (let i = 0; i < 300; i++) AbortSignal.timeout(1e9).onabort = null;
+      return signals;
+    }).join();
+    const heardHere = followed.aborted || once(followed, "abort");
+    const count = countSignals();
+    // This event loop has no part in it.
+    for (let heard; (heard = Atomics.load(state, "heard")) < 3;)
+      assert.notStrictEqual(Atomics.wait(state, "heard", heard, 20_000), "timed-out");
+    await heardHere;
+    same([late.aborted, polled.reason.name, state.heard, shutdown.signal.aborted], [false, "TimeoutError", 3, false]);
+    assert(count < 100, String(count));
   },
 
   async "a signal stops what another thread does"() {

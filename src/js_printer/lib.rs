@@ -4411,21 +4411,15 @@ pub(crate) mod __gated_printer {
                         }
 
                         let left = v.e.left;
-                        let left_binary = if let ExprData::EBinary(b) = &left.data {
-                            Some(*b)
-                        } else {
-                            None
-                        };
 
                         // Stop iterating if iteration doesn't apply to the left node
-                        if left_binary.is_none() {
+                        let ExprData::EBinary(lb) = left.data else {
                             self.print_expr(left, v.left_level, v.left_flags);
                             self.binary_visit_right_and_finish(&v);
                             break;
-                        }
+                        };
 
                         // Only allocate heap memory on the stack for nested binary expressions
-                        let lb = left_binary.unwrap();
                         let next = BinaryExpressionVisitor {
                             e: lb,
                             _phantom: core::marker::PhantomData,

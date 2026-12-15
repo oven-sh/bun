@@ -11,7 +11,8 @@ async function run(cmd: string[]) {
   await using proc = Bun.spawn({
     cmd,
     cwd: String(dir),
-    env: { ...bunEnv, STEPS: isDebug ? "30" : "300" },
+    // Each process that calls cc() writes its headers to the temporary directory again.
+    env: { ...bunEnv, STEPS: isDebug ? "30" : "300", BUN_TMPDIR: String(dir) },
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

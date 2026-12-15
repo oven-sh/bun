@@ -50,6 +50,69 @@ function failedThread(fn = fail) {
   return thread;
 }
 
+function produce() {
+  throw new RangeError("nothing to produce");
+}
+
+// Longer than it takes to warn of a failed thread.
+const aWhile = 1200;
+const pause = () => void Atomics.wait(new Latch(), "isOpen", false, aWhile);
+
+function joinInOrder(first) {
+  for (const thread of [new Thread(first), failedThread()]) join(thread);
+}
+
+const failLater = async () => fail(await turn());
+
+function listenOnJoiner() {
+  const { id } = Thread.current;
+  for (const event of ["unhandledRejection", "rejectionHandled"])
+    process.on(event, () => console.log(event, Thread.current.id === id ? "on the joiner" : "elsewhere"));
+}
+
+async function joinAndHandleLate(fn) {
+  listenOnJoiner();
+  const promise = new Thread(fn).join();
+  await turn();
+  await turn();
+  console.log("later");
+  promise.catch(() => {});
+}
+
+// The module awaits the result, as if for the work of the thread.
+async function joinAndWait() {
+  new Thread(failLater).join();
+  for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
+  process.exit(0);
+}
+
+async function startAndWait(start) {
+  start();
+  await Atomics.waitAsync({ isDone: false }, "isDone", false, 20_000).value;
+  console.log("it has waited in vain");
+}
+
+function joinWhatAnotherThreadRejects(make) {
+  const counts = { reports: 0, ready: 0 };
+  process.on("unhandledRejection", () => Atomics.add(counts, "reports", 1));
+  process.on("exit", () => console.log(counts.reports));
+  const together = () => {
+    for (Atomics.add(counts, "ready", 1); Atomics.load(counts, "ready") < 2;);
+  };
+  const [hasRejected, promises] = [new Latch(), []];
+  new Thread(() => {
+    for (const { promise, reject } of make()) (promises.push(promise), reject(error));
+    hasRejected.open();
+    together();
+  });
+  hasRejected.wait();
+  setImmediate(() => {
+    for (const promise of promises) new Thread(() => promise).join();
+    together();
+  });
+}
+const manyPromises = () => Array.from({ length: 2000 }, () => Promise.withResolvers());
+
 function startWorker(name) {
   return new Worker(new URL("./failures-fixture.js", import.meta.url), { workerData: name })
     .on("error", thrown => console.log("worker error", thrown.message))
@@ -102,6 +165,52 @@ function stallWithFinalizers(afterCollection) {
 }
 
 const scenarios = {
+  "the main thread waits on a Condition"() {
+    listen();
+    Error.prepareStackTrace = () => console.log("prepareStackTrace");
+    join(failedThread());
+    const lock = new Lock();
+    new Thread(produce);
+    lock.hold(() => new Condition().wait(lock));
+  },
+  "the main thread waits on a typed array"() {
+    new Thread(async () => (await turn(), produce()));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  },
+  "the main thread repeats a timed wait"() {
+    new Thread(produce);
+    for (;;) pause();
+  },
+  "the main thread joins a consumer"() {
+    const consumer = new Thread(() => new Latch().wait());
+    new Thread(produce);
+    consumer.join();
+  },
+  "the main thread joins a starter that waits"() {
+    new Thread(() => (new Thread(produce), new Latch().wait())).join();
+  },
+  async "a starter waits for the main thread's input"() {
+    const hasInput = new Latch();
+    new Thread(() => {
+      const producer = new Thread(produce);
+      hasInput.wait();
+      join(producer);
+    });
+    await Bun.stdin.text();
+    hasInput.open();
+  },
+  "an earlier thread computes": () =>
+    joinInOrder(() => {
+      for (const end = performance.now() + aWhile; performance.now() < end;);
+    }),
+  "an earlier thread is in a timed wait": () => joinInOrder(pause),
+  "an earlier thread has a timer": () => joinInOrder(() => void setTimeout(() => {}, aWhile)),
+  "an earlier thread is in a system call": () => joinInOrder(() => Bun.sleepSync(aWhile)),
+  "the main thread is in a timed wait"() {
+    const thread = failedThread();
+    pause();
+    join(thread);
+  },
   "no listener"() {
     new Thread(() => new Latch().wait());
     new Thread(fail);
@@ -176,6 +285,72 @@ const scenarios = {
     const { promise, reject } = Promise.withResolvers();
     new Thread(() => promise).join();
     reject(error);
+  },
+  "the main thread joins": () => joinAndHandleLate(failLater),
+  "a thread joins": () => new Thread(joinAndHandleLate, failLater),
+  "a joiner returns it": () => joinAndHandleLate(() => new Thread(failLater).join()),
+  "the thread that rejected it is still in its turn"() {
+    const [hasRejected, mayGoOn] = [new Latch(), new Latch()];
+    const joiner = new Thread(() => {
+      listenOnJoiner();
+      new Thread(() => {
+        const { promise, reject } = Promise.withResolvers();
+        new Thread(() => (reject(error), hasRejected.open(), mayGoOn.wait()));
+        hasRejected.wait();
+        return promise;
+      }).join();
+    });
+    joiner.join();
+    mayGoOn.open();
+  },
+  async "joined and handled in time"() {
+    listenOnJoiner();
+    await new Thread(failLater).join().catch(thrown => console.log("catch", nameOf(thrown)));
+  },
+  async "joined before another thread gets busy"() {
+    new Thread(failLater).join();
+    const hasStarted = new Latch();
+    new Thread(() => {
+      for (hasStarted.open(); ;);
+    });
+    hasStarted.wait();
+    for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
+    process.exit(2);
+  },
+  "awaited: joins": joinAndWait,
+  "awaited: joins, and a listener throws"() {
+    process.on("unhandledRejection", fail);
+    return joinAndWait();
+  },
+  "awaited: nobody joins": () => startAndWait(() => new Thread(fail)),
+  "awaited: nobody joins, async": () => startAndWait(() => new Thread(failLater)),
+  "awaited: nobody joins, nested": () => startAndWait(() => new Thread(() => void new Thread(fail))),
+  "awaited: drops asyncJoin()": () => startAndWait(() => new Thread(fail).asyncJoin()),
+  "awaited: drops asyncJoin(), async": () => startAndWait(() => new Thread(failLater).asyncJoin()),
+  "awaited: drops asyncJoin().then()": () =>
+    startAndWait(() => new Thread(() => Promise.reject(new Error(error.message))).asyncJoin().then(() => {})),
+  async "awaited: a listener hears it"() {
+    await new Promise(resolve => (listen(resolve), new Thread(fail)));
+    await turn();
+    console.log("goes on");
+  },
+  "drops asyncJoin()": () => new Thread(failLater).asyncJoin(),
+  "a Worker drops asyncJoin()": () => startWorker("drops asyncJoin()"),
+  async "joins and goes on"() {
+    new Thread(failLater).join();
+    new Thread(() => (Atomics.wait({ isDone: false }, "isDone", false, 20_000), process.exit(2)));
+    for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
+    console.log("goes on");
+    process.exit(0);
+  },
+  "joins in a timer": () => setTimeout(() => void new Thread(failLater).join()),
+  "joins before its exit": () => process.once("beforeExit", () => void new Thread(failLater).join()),
+  "a Worker joins before its exit": () => startWorker("joins before its exit"),
+  "a Worker joins in a timer": () => startWorker("joins in a timer"),
+  "a Worker joins in a top-level await": () => startWorker("awaited: joins"),
+  "two threads report at once": () => joinWhatAnotherThreadRejects(manyPromises),
+  "two threads report what the main thread made"(promises = manyPromises()) {
+    joinWhatAnotherThreadRejects(() => promises);
   },
   "the rejection has a handler"() {
     listen();
@@ -319,4 +494,6 @@ const scenarios = {
   },
 };
 
-scenarios[isMainThread ? process.argv[2] : workerData]();
+const name = isMainThread ? process.argv[2] : workerData;
+if (name.startsWith("awaited")) await scenarios[name]();
+else scenarios[name]();

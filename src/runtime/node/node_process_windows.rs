@@ -54,13 +54,9 @@ extern "C" fn Bun__Process__getParentId() -> i32 {
 }
 
 /// Zero, or the libuv number of the error, which `createSystemError` takes on Windows.
-///
-/// SAFETY: `bytes` is valid for reads of `len` bytes and is not mutated during the call.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Process__writeAllToStdio(fd: i32, bytes: *const u8, len: usize) -> i32 {
-    // SAFETY: fn contract.
-    let bytes = unsafe { bun_core::ffi::slice(bytes, len) };
-    match bun_sys::write_all_to_stdio(bun_sys::Fd::from_crt(fd), bytes) {
+extern "C" fn Bun__Process__writeAllToStdio(fd: i32, bytes: bun_core::ffi::FfiSlice<'_>) -> i32 {
+    match bun_sys::write_all_to_stdio(bun_sys::Fd::from_crt(fd), bytes.as_slice()) {
         Ok(()) => 0,
         Err(err) => err.js_errno(),
     }

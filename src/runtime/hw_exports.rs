@@ -12,7 +12,7 @@
 //!       → `src/jsc/resolver_jsc.rs`
 //!   - `Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming`
 //!       → `src/runtime/webcore/wasm_streaming.rs`
-//!   - `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure`
+//!   - `Bun__Chrome__ensure`
 //!       → `src/runtime/webview/ChromeProcess.rs`
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -47,25 +47,17 @@ pub(crate) fn log_unhandled_exception(exception: JSValue) {
     VirtualMachine::get().print_fatal_error(exception, 1);
 }
 
-/// `export fn Bun__remapStackFramePositions(vm, frames, frames_count)` —
+/// `export fn Bun__remapStackFramePositions(vm, frames, frames_len)` —
 /// **may run on the heap-collector thread** (see oven-sh/bun#17087); the
 /// underlying method serializes on `remap_stack_frames_mutex`.
-///
-/// # Safety
-/// `frames` must point to a live array of `frames_count` `ZigStackFrame`s.
 // HOST_EXPORT(Bun__remapStackFramePositions, c)
-pub(crate) fn remap_stack_frame_positions(
-    vm: &VirtualMachine,
-    frames: *mut ZigStackFrame<'_>,
-    frames_count: usize,
-) {
+pub(crate) fn remap_stack_frame_positions(vm: &VirtualMachine, frames: &mut [ZigStackFrame<'_>]) {
     // The collector thread is not otherwise a Bun thread: give it the per-thread output source a source-map warning writes
     // through and the stack bound the map parser's recursion guard reads (idempotent), and flush what it wrote, since
     // nothing else on that thread will.
     let on_js_thread = VirtualMachine::is_loaded();
     bun_core::output::Source::configure_thread();
-    // SAFETY: `frames[..frames_count]` is a live C++ array that only this call touches.
-    vm.remap_stack_frame_positions(unsafe { bun_core::ffi::slice_mut(frames, frames_count) });
+    vm.remap_stack_frame_positions(frames);
     if !on_js_thread {
         bun_core::output::flush();
     }
@@ -204,6 +196,3 @@ pub(crate) fn on_resolve_entry_point_result(cx: &mut JsScope<'_>, result: JsLoca
 pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, reason: JsLocal<'_>) {
     on_resolve_entry_point_result(cx, reason);
 }
-
-// `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure` — exported from
-// `crate::webview::chrome_process` (mod webview is declared in lib.rs).

@@ -1887,16 +1887,16 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         if matches!(subcommand, Subcommand::Add | Subcommand::Install) {
             cli.dependency_group = if args.flag(b"--development") || args.flag(b"--dev") {
-                Options::DependencyGroup::DEV
+                Options::DependencyGroup::Dev
             } else if args.flag(b"--optional") {
-                Options::DependencyGroup::OPTIONAL
+                Options::DependencyGroup::Optional
             } else if args.flag(b"--peer") {
-                Options::DependencyGroup::PEER
+                Options::DependencyGroup::Peer
             } else {
-                Options::DependencyGroup::DEPENDENCIES
+                Options::DependencyGroup::Dependencies
             };
             cli.names_group = args.flag(b"--save-prod")
-                || cli.dependency_group.prop != Options::DependencyGroup::DEPENDENCIES.prop;
+                || cli.dependency_group != Options::DependencyGroup::Dependencies;
             cli.exact = args.flag(b"--exact");
             cli.analyze = args.flag(b"--analyze");
             cli.only_missing = args.flag(b"--only-missing");

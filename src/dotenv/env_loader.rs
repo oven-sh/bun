@@ -502,7 +502,7 @@ impl Loader {
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         let mut _key = key;
-        if !_key.is_empty() && _key[0] == b'$' {
+        if _key.first() == Some(&b'$') {
             _key = &key[1..];
         }
 

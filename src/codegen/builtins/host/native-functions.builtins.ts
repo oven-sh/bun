@@ -412,6 +412,14 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFollowSignal"), {
+    args: { signal: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { signal: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsExcuseError"), {
     args: { error: b.any },
     returns: b.undefined,

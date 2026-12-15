@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c7e105ac355dcb14145319e5f99c0bf6f3d9247a87c01d7f0dc492cbe753af3f.
+// Written against that file with the SHA-256 8571382f5c1da3b85dd5bdccd52b8348e604cb0b1f8b8a4a167cb608fe9e134e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -599,6 +599,7 @@ let statusConnectionHeaderWarned = false;
 let statusMessageWarned = false;
 function statusMessageWarn() {
   if (statusMessageWarned === false) {
+    if (USES_THREADS && require("internal/threads").hasWarned("statusMessage")) return;
     process.emitWarning("Status message is not supported by HTTP/2 (RFC7540 8.1.2.4)", "UnsupportedWarning");
     statusMessageWarned = true;
   }
@@ -606,6 +607,7 @@ function statusMessageWarn() {
 
 function connectionHeaderMessageWarn() {
   if (statusConnectionHeaderWarned === false) {
+    if (USES_THREADS && require("internal/threads").hasWarned("connection")) return;
     process.emitWarning(
       "The provided connection header is not valid, " +
         "the value will be dropped from the header and " +

@@ -394,6 +394,8 @@ pub struct VirtualMachine {
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
     pub(crate) owners: crate::js_threads::owners::Owners,
+    pub(crate) abort_backlogs: crate::webcore::AbortBacklogs,
+    pub(crate) followed_signals: crate::webcore::FollowedSignals,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
     pub(crate) realm_settings_version: Cell<u32>,
     pub(crate) loader_settings_version: Cell<u32>,
@@ -1843,7 +1845,7 @@ impl VirtualMachine {
     /// main thread's VM. Worker VMs are always destroyed on exit, regardless
     /// of this setting. Setting this to true may expose bugs that would
     /// otherwise only occur using Workers.
-    pub(crate) fn should_destruct_main_thread_on_exit(&self) -> bool {
+    pub fn should_destruct_main_thread_on_exit(&self) -> bool {
         bun_core::env_var::feature_flag::BUN_DESTRUCT_VM_ON_EXIT::get().unwrap_or(false)
             && !bun_removable_features::is_removed(bun_removable_features::Feature::Worker)
     }
@@ -1952,12 +1954,13 @@ impl VirtualMachine {
     }
 
     /// The key in [`Self::hot_map`] of a server. A Thread reloads only its own.
-    pub fn hot_map_key<'a>(&self, id: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    pub fn hot_map_key(&self, id: &[u8]) -> crate::rare_data::HotKey {
+        use crate::rare_data::HotKey;
         if !self.is_js_thread {
-            return id.into();
+            return HotKey::Server(id.into());
         }
         let thread = crate::js_threads::runner::current_id(self);
-        [&thread.to_ne_bytes(), id].concat().into()
+        HotKey::Server([&thread.to_ne_bytes(), id].concat().into())
     }
 
     pub fn on_before_exit(&self) {
@@ -3060,6 +3063,8 @@ impl VirtualMachine {
             is_idle_js_thread: Default::default(),
             inbox: Cell::new(None),
             owners: Default::default(),
+            abort_backlogs: Default::default(),
+            followed_signals: Default::default(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
             realm_settings_version: Cell::new(0),
             loader_settings_version: Cell::new(0),

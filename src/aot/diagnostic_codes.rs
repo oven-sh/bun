@@ -124,6 +124,7 @@ diagnostic_codes! {
     }
     Builtins 100700..=100749 {
         DependencyTurnsThreadsOff = 100700, Warning, "This program is compiled without threads, because \"{0}\" may define its own global Thread. To turn threads on, add --useJSThreads to --compile-exec-argv, or pass it to bun run or bun test";
+        ClassNeedsThreads = 100701, Warning, "{0} is not defined, because this program is compiled without threads. To turn threads on, add --useJSThreads to --compile-exec-argv, or pass it to bun run or bun test";
     }
 }
 

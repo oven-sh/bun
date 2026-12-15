@@ -8,7 +8,8 @@ use super::program_reach::{
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
 use super::thread_use::{
-    ThreadUse, kept_code_can_observe_threads, warn_if_dependency_turns_threads_off,
+    ThreadUse, kept_code_can_observe_threads, warn_if_class_needs_threads,
+    warn_if_dependency_turns_threads_off,
 };
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
@@ -1039,7 +1040,7 @@ fn collect_paths_created(files: &Files<'_>) -> Vec<Vec<u8>> {
 
 fn is_at_or_below(descendant: &[u8], ancestor: &[u8]) -> bool {
     (descendant.strip_prefix(ancestor))
-        .is_some_and(|below| below.is_empty() || below[0] == b'/' || ancestor.ends_with(b"/"))
+        .is_some_and(|below| matches!(below.first(), None | Some(b'/')) || ancestor.ends_with(b"/"))
 }
 
 /// The folders of the installed packages that list a folder whose path is not known: `fs.readdirSync(folder)`.
@@ -1953,6 +1954,7 @@ impl Build<'_> {
                 steps.end_with(|| format!("{project_name}: root folders that paths spell"));
                 if self.thread_use == ThreadUse::None {
                     warn_if_dependency_turns_threads_off(&mut self.diagnostics, view, &left_out);
+                    warn_if_class_needs_threads(&mut self.diagnostics, view, &left_out);
                 }
                 warn_where_modules_are_reset(&mut self.diagnostics, view, &left_out);
                 let without_file = std::mem::take(&mut self.missing_node_workers);

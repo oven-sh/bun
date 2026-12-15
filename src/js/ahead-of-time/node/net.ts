@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0994b1447e653ca415d75f27c310972ebddbfaaac05520441740fbb517b3911c.
+// Written against that file with the SHA-256 133079fd188b0613c2ca5d89aec0fb02ea24145ec6dff949fc24eb92a2abc340.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1287,6 +1287,9 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
         transport[kAdoptedFd] ||
         (self as any)._controlReleased === false ||
         (isIdle && !(transport instanceof Socket));
+      // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
+      if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
+        isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
@@ -2306,6 +2309,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
     this[khandlers] = OnreadHandlers;
   }
   if (signal) {
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal.aborted) {
       process.nextTick(destroyNT, this, $makeAbortError(undefined, { cause: signal.reason }));
     } else {
@@ -4695,6 +4699,7 @@ function toNumber(x: unknown) {
 let warnSimultaneousAccepts = true;
 function _setSimultaneousAccepts() {
   if (warnSimultaneousAccepts) {
+    if (USES_THREADS && require("internal/threads").hasWarned("DEP0121")) return;
     process.emitWarning(
       "net._setSimultaneousAccepts() is deprecated and will be removed.",
       "DeprecationWarning",

@@ -12,7 +12,11 @@ pub use abort_signal::{
     AbortReason, AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal,
     across_threads::AbortCatchUpTask,
 };
-pub(crate) use abort_signal::{WeakAbortSignal, create_common_reason};
+pub(crate) use abort_signal::{
+    WeakAbortSignal,
+    across_threads::{AbortBacklogs, FollowedSignals},
+    create_common_reason,
+};
 #[path = "webcore/active_object.rs"]
 mod active_object;
 pub use active_object::{ActiveObject, OwnerContext};

@@ -177,6 +177,10 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
             vm.on_exit();
             vm.global_exit();
         }
+        Ok(()) if vm.should_destruct_main_thread_on_exit() => {
+            vm.on_exit();
+            vm.global_exit();
+        }
         result => result,
     }
 }
@@ -222,11 +226,12 @@ fn build_with_vm(
 
     bun_core::pretty_errorln!("Loading configuration");
     Output::flush();
-    let mut unresolved_config_entry_point: Vec<u8> = if !ctx.args.entry_points.is_empty() {
-        ctx.args.entry_points[0].as_ref().to_vec()
-    } else {
-        b"./bun.app".to_vec()
-    };
+    let mut unresolved_config_entry_point: Vec<u8> =
+        if let Some(first) = ctx.args.entry_points.first() {
+            first.as_ref().to_vec()
+        } else {
+            b"./bun.app".to_vec()
+        };
     if resolver::is_package_path(&unresolved_config_entry_point) {
         let mut prefixed = Vec::with_capacity(2 + unresolved_config_entry_point.len());
         prefixed.extend_from_slice(b"./");

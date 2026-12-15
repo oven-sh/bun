@@ -8,7 +8,8 @@ use super::written_members::holder_of;
 use crate::builtins::table::{self, BuiltinId};
 use bun_sema::atom::Atom;
 use bun_sema::bind::{AssignmentTarget, Binding, Parent};
-use bun_sema::hir::{BinOp, ExprId, ExprKind, MemberKey, PatId, PropKey};
+use bun_sema::fold::Decision;
+use bun_sema::hir::{BinOp, CallId, ExprId, ExprKind, MemberKey, PatId, PropKey};
 use bun_sema::node::NodeData;
 
 /// The globals that are not the same with and without threads.
@@ -25,28 +26,35 @@ const GLOBALS: [BuiltinId; 6] = [
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct ThreadGlobals {
     used: bool,
-    stored: bool,
-    stores_other_class: bool,
+    /// A bit for each of `GLOBALS`. The lowest is for `Thread`.
+    stored: u8,
 }
 
 impl ThreadGlobals {
     /// A program that stores a global of that name means its own.
     pub fn need_threads(self) -> bool {
-        self.used && !self.stored
+        self.used && !self.is_stored()
     }
 
     pub fn is_stored(self) -> bool {
-        self.stored
+        self.stored & 1 != 0
     }
 
-    pub fn stores_other_class(self) -> bool {
-        self.stores_other_class
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn stored_names(self) -> Vec<&'static [u8]> {
+        let mut names = Vec::new();
+        for (position, &class) in GLOBALS.iter().enumerate() {
+            if self.stored & (1 << position) != 0 {
+                names.push(table::text_of_name(table::entry(class).name));
+            }
+        }
+        names
     }
 
     pub fn add(&mut self, other: ThreadGlobals) {
         self.used |= other.used;
         self.stored |= other.stored;
-        self.stores_other_class |= other.stores_other_class;
     }
 }
 
@@ -81,20 +89,79 @@ impl Resolver<'_, '_> {
             }
             self.output.mentions_that_observe_threads.push(Some(expr));
             if GLOBALS[position] != BuiltinId::Thread {
-                self.output.thread_globals.stores_other_class |=
-                    GLOBALS[position] != BuiltinId::Atomics && self.may_be_created_by_store(expr);
+                self.note_use_of_other_class(expr, GLOBALS[position]);
+                if GLOBALS[position] != BuiltinId::Atomics && self.may_be_created_by_store(expr) {
+                    self.output.thread_globals.stored |= 1 << position;
+                }
                 continue;
             }
             if self.may_be_created_by_store(expr) {
                 let is_plain = bound.is_write_only_access(hir, self.outermost_assertion_of(expr));
                 self.output.thread_globals.stored |=
-                    is_plain || !self.is_assigned_global(expr, name);
-            } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
+                    u8::from(is_plain || !self.is_assigned_global(expr, name));
+            } else if !matches!(self.classify_use(expr), MentionUse::Inspected)
+                && !self.reads_member_that_thread_lacks(expr)
+            {
                 self.note_use_of_thread(NodeData::Expr(expr));
             }
         }
         if let [Some(thread), ..] = atoms {
-            self.output.thread_globals.stored |= self.may_define_global_indirectly(thread);
+            self.output.thread_globals.stored |=
+                u8::from(self.may_define_global_indirectly(thread));
+        }
+    }
+
+    /// `Lock`, `Condition` and `ThreadLocal` take no arguments.
+    #[inline(never)]
+    #[optimize(size)]
+    fn note_use_of_other_class(&mut self, class: ExprId, id: BuiltinId) {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let is_used = match self.find_construction_of(class) {
+            Some(call) => hir[call].args.is_empty(),
+            None => matches!(bound.parent_of_expr(class), Parent::ClassExtends(_)),
+        };
+        if is_used
+            && matches!(self.input.decisions.decision(class), Decision::Unknown)
+            && bound.dynamic_lookup_scope(NodeData::Expr(class)).is_none()
+        {
+            self.output
+                .uses_of_thread_classes
+                .push((NodeData::Expr(class), id));
+        }
+    }
+
+    /// `Thread.sleep()` is meant for another runtime, or for the program's own class.
+    #[inline(never)]
+    #[optimize(size)]
+    fn reads_member_that_thread_lacks(&self, thread: ExprId) -> bool {
+        const CHAIN: [BuiltinId; 3] = [
+            BuiltinId::Thread,
+            BuiltinId::FunctionPrototype,
+            BuiltinId::ObjectPrototype,
+        ];
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let Parent::Expr(access) = bound.parent_of_expr(self.outermost_assertion_of(thread)) else {
+            return false;
+        };
+        let Some((_, MemberKey::Name(name))) = hir.member_key(access) else {
+            return false;
+        };
+        let is_member = |name| {
+            CHAIN
+                .iter()
+                .any(|&it| table::own_member(it, name).is_some())
+        };
+        !self.input.names.get(name).is_some_and(is_member) && !self.may_be_created_by_store(access)
+    }
+
+    fn find_construction_of(&self, class: ExprId) -> Option<CallId> {
+        let (hir, class) = (self.input.hir, self.outermost_assertion_of(class));
+        let Parent::Expr(parent) = self.input.bound.parent_of_expr(class) else {
+            return None;
+        };
+        match hir[parent].kind {
+            ExprKind::New(call) if hir[call].callee == class => Some(call),
+            _ => None,
         }
     }
 
@@ -122,7 +189,7 @@ impl Resolver<'_, '_> {
     /// By a call, or through a variable: `(root => { root.Thread = Own })(globalThis)`.
     fn may_define_global_indirectly(&self, name: Atom) -> bool {
         let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
-        if !holders.any(|it| it == BuiltinId::GlobalThis) {
+        if !holders.any(|it| it == BuiltinId::GlobalThis || table::stubs_global(it)) {
             return false;
         }
         let hir = self.input.hir;
@@ -165,6 +232,8 @@ impl Resolver<'_, '_> {
 
     fn note_use_of_thread(&mut self, node: NodeData) {
         self.output.thread_globals.used = true;
-        self.output.uses_of_thread.push(node);
+        self.output
+            .uses_of_thread_classes
+            .push((node, BuiltinId::Thread));
     }
 }

@@ -901,6 +901,9 @@ function onReadEnd(self, err?) {
         transport[kAdoptedFd] ||
         self._controlReleased === false ||
         (isIdle && !(transport instanceof Socket));
+      // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
+      if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
+        isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
@@ -1910,6 +1913,7 @@ function Socket(options?): void {
     this[khandlers] = OnreadHandlers;
   }
   if (signal) {
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal.aborted) {
       process.nextTick(destroyNT, this, $makeAbortError(undefined, { cause: signal.reason }));
     } else {
@@ -4199,6 +4203,7 @@ function toNumber(x) {
 let warnSimultaneousAccepts = true;
 function _setSimultaneousAccepts() {
   if (warnSimultaneousAccepts) {
+    if (USES_THREADS && require("internal/threads").hasWarned("DEP0121")) return;
     process.emitWarning(
       "net._setSimultaneousAccepts() is deprecated and will be removed.",
       "DeprecationWarning",

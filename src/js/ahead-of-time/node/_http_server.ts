@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e24545365f75b7b04e33396dffe8da7d7b31064bb446832f74beded42af8509e.
+// Written against that file with the SHA-256 8736a7b419d7784e7f321e3c26ae62b786ee43dfaa95fc14fae5ef7289159a7f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -564,7 +564,6 @@ function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServ
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
 }
 
-let didWarnOfRefusal = false;
 // A timer of checkConnections() that is destroyed without this has ended with its thread.
 const kWasCleared = Symbol("kWasCleared");
 
@@ -593,8 +592,7 @@ function refusesConnection(server: $Node.HttpServer, socket: $Node.Duplex) {
     socket.on("error", noopOnError);
     socket.destroy();
     // The usual listener ignores a socket that is not writable.
-    if (!didWarnOfRefusal) process.emitWarning(error as Error);
-    didWarnOfRefusal = true;
+    if (!threads.hasWarned("refusal")) process.emitWarning(error as Error);
     server.emit("clientError", error, socket);
   }
   return true;

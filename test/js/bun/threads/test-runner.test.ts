@@ -11,9 +11,36 @@ test.concurrent("the test runner waits for promises that other threads settle", 
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain(" 17 pass\n 0 fail\n");
+  expect(stderr).toContain(" 19 pass\n 0 fail\n");
   expect(exitCode).toBe(0);
 });
+
+async function expectOnlyItsTestToFail(callback: string) {
+  using dir = tempDir("threads-test-runner", {
+    "one.test.js": `
+      import { expect, test } from "bun:test";
+      const fail = () => expect(1).toBe(2), turn = () => new Promise(setImmediate);
+      test("first", ${callback});
+      test("innocent", turn);
+      test("last", ${callback});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--useJSThreads"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ failures: stderr.match(/^\(fail\) \w+|Unhandled error/gm), exitCode }).toEqual({
+    failures: ["(fail) first", "(fail) last"],
+    exitCode: 1,
+  });
+}
+
+test.concurrent("a test fails if it drops the rejected promise that join() returns", () =>
+  expectOnlyItsTestToFail(`() => void new Thread(async () => fail(await turn())).join()`),
+);
 
 // Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
 test("the coverage report is made while threads call functions for the first time", async () => {
@@ -355,4 +382,18 @@ test.concurrent(
     return expectCompiledRunToPass(files, { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" });
   },
   120_000,
+);
+
+test.concurrent.each(
+  Object.entries({
+    "an exception": `() => void new Thread(() => setImmediate(fail)).join()`,
+    "a rejection": `() => new Thread(() => void Promise.resolve().then(fail)).join()`,
+    "a number": `() => void new Thread(() => setImmediate(() => { throw 1; })).join()`,
+    "before a collection": `() => { new Thread(() => void setImmediate(fail)).join(); Bun.gc(true); }`,
+    "after an await": `async () => { await turn(); new Thread(() => setImmediate(fail)).join(); }`,
+    "before done()": `done => void setImmediate(() => { new Thread(() => setImmediate(fail)).join(); done(); })`,
+    "with asyncJoin()": `() => { const thread = new Thread(() => setImmediate(fail)); thread.join(); return thread.asyncJoin(); }`,
+  }),
+)("an uncaught error of a thread fails the test that has joined it: %s", (_, callback) =>
+  expectOnlyItsTestToFail(callback),
 );

@@ -600,6 +600,20 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
     }
 
+    /// For a result of `error()` that is not sent. The error that it was given is reported next.
+    #[cold]
+    fn print_refusal_if_of_another_thread(&self, result: JSValue) {
+        if let Some(server) = self.try_server()
+            && let global = server.global_this()
+            && let Err(error) = crate::webcore::body::refuse_if_of_another_thread(global, result)
+        {
+            let error = global.take_error(error);
+            // Printing can run JavaScript.
+            self.forbid_upgrade();
+            server.vm().run_error_handler(error, None);
+        }
+    }
+
     fn render_missing_invalid_response(&self, value: JSValue) {
         if let Some(server) = self.try_server()
             && let global = server.global_this()
@@ -637,6 +651,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             let sendable = Response::from_js(&value)
                 .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
             if !sendable {
+                self.print_refusal_if_of_another_thread(value);
                 let error_js = error.get().unwrap_or(JSValue::UNDEFINED);
                 self.finish_running_error_handler(error_js, status);
                 return;
@@ -3343,6 +3358,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                             return;
                         }
                     }
+                    self.print_refusal_if_of_another_thread(result);
                 }
             }
         }
@@ -3377,6 +3393,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
                 let Some(response) = Response::from_js(&fulfilled_value) else {
+                    ctx.print_refusal_if_of_another_thread(fulfilled_value);
                     ctx.finish_running_error_handler(value, status);
                     return;
                 };

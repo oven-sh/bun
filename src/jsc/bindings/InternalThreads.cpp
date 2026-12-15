@@ -4,6 +4,7 @@
 #include "BunClientData.h"
 #include "BunJSThreads.h"
 #include "GeneratedBlob.h"
+#include "GeneratedEventTarget.h"
 #include "JSNextTickQueue.h"
 #include "RemovableFeatures.h"
 #include "SharedNative.h"
@@ -116,6 +117,14 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfEndedThread, (JSGlobalObject*, CallFrame* callFra
     auto owner = Bindgen::ownerOf(object);
     JSThread* thread = Bun__JSThreads__threadOfOwner(WebCore::clientData(owner.vm)->bunVM, owner.id);
     return JSValue::encode(jsBoolean(owner.id && (!thread || thread->id() != owner.id)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject*, CallFrame* callFrame))
+{
+    auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
+    if (threadsEnabled() && signal)
+        Bindgen::forThisThreadSlow(signal);
+    return encodedJSUndefined();
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))

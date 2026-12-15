@@ -9,12 +9,13 @@ use std::collections::VecDeque;
 
 use bun_collections::HashMap;
 use bun_event_loop::ConcurrentTask::{ConcurrentTask, OwnedConcurrentTask, TaskTag};
-use bun_event_loop::{PostToJs, Posted, Taskable};
+use bun_event_loop::{PostToJs, Posted, Taskable, task_tag};
 use bun_threading::Guarded;
 
 use super::seats::{self, Inbox};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::VirtualMachine;
+use crate::webcore::AbortBacklogs;
 use crate::{JSValue, VM, VmHandle};
 
 unsafe extern "C" {
@@ -65,6 +66,15 @@ impl Owner {
             return drop(self.vm.post::<T>(task));
         }
         drop(self.post_as(T::TAG, task, ConcurrentTask::create::<T>));
+    }
+
+    /// Unless its VM is closed.
+    pub(crate) fn with_abort_backlogs(&self, f: impl FnOnce(&AbortBacklogs)) {
+        let _ = self.vm.post_by(task_tag::AbortCatchUp, (), |vm, ()| {
+            // SAFETY: the VM is alive. The field is behind a lock, under which other threads only add
+            // `Strong`s, and any thread of the group can drop those.
+            f(unsafe { &(*vm).abort_backlogs });
+        });
     }
 
     fn post_as<T>(

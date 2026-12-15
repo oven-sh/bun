@@ -846,7 +846,7 @@ impl BigInt {
     /// one character is a radix literal.
     #[inline]
     pub(crate) fn has_radix(v: &[u8]) -> bool {
-        v.len() >= 2 && v[0] == b'0'
+        matches!(v, [b'0', _, ..])
     }
 
     /// `Some(equal)` when the comparison is decidable from the source text, or
@@ -2181,39 +2181,20 @@ impl Template {
                 _ => {}
             }
 
-            if matches!(part.value.data, crate::expr::Data::EString(_))
+            if let crate::expr::Data::EString(value) = part.value.data
                 && part.tail.cooked().is_utf8()
-                && part
-                    .value
-                    .data
-                    .e_string()
-                    .expect("infallible: variant checked")
-                    .is_utf8()
+                && value.is_utf8()
             {
                 if parts.is_empty() {
-                    if part
-                        .value
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked")
-                        .len()
-                        > 0
-                    {
+                    if value.len() > 0 {
                         head.data
                             .e_string_mut()
                             .expect("infallible: variant checked")
                             .push(
-                                Expr::init(
-                                    part.value
-                                        .data
-                                        .e_string()
-                                        .expect("infallible: variant checked")
-                                        .shallow_clone(),
-                                    crate::Loc::EMPTY,
-                                )
-                                .data
-                                .e_string_mut()
-                                .unwrap(),
+                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                    .data
+                                    .e_string_mut()
+                                    .unwrap(),
                             );
                     }
 
@@ -2235,26 +2216,12 @@ impl Template {
                     debug_assert!(matches!(prev_part.tail, TemplateContents::Cooked(_)));
 
                     if prev_part.tail.cooked().is_utf8() {
-                        if part
-                            .value
-                            .data
-                            .e_string()
-                            .expect("infallible: variant checked")
-                            .len()
-                            > 0
-                        {
+                        if value.len() > 0 {
                             prev_part.tail.cooked_mut().push(
-                                Expr::init(
-                                    part.value
-                                        .data
-                                        .e_string()
-                                        .expect("infallible: variant checked")
-                                        .shallow_clone(),
-                                    crate::Loc::EMPTY,
-                                )
-                                .data
-                                .e_string_mut()
-                                .unwrap(),
+                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                    .data
+                                    .e_string_mut()
+                                    .unwrap(),
                             );
                         }
 

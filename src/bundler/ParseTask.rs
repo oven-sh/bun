@@ -2009,15 +2009,9 @@ pub mod parse_worker {
 
         let transpiler_target = if (use_directive == UseDirective::Client
         && task.known_target != options::Target::ServerComponentsSsr
-        && worker_ctx.framework.is_some()
-        && worker_ctx
-            .framework
-            .as_ref()
-            .unwrap()
-            .server_components
-            .as_ref()
-            .unwrap()
-            .separate_ssr_graph)
+        && worker_ctx.framework.as_ref().is_some_and(|framework| {
+            framework.server_components.as_ref().unwrap().separate_ssr_graph
+        }))
         ||
         // set the target to the client when bundling client-side files
         ((topts.server_components || topts.has_dev_server)
@@ -2325,7 +2319,7 @@ pub mod parse_worker {
         ast.module_type = task.module_type;
         if ast.parts.len() <= 1
             && stylesheet.is_none()
-            && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)
+            && task.loader.is_none_or(|loader| loader != Loader::Html)
         {
             task.side_effects = bun_ast::SideEffects::NoSideEffectsEmptyAst;
         }

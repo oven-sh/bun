@@ -17,6 +17,8 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   1,
 );
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
+/** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
+const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
 /** In a task of its event loop. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
@@ -147,6 +149,17 @@ function exclusively<T>(fn: () => T): T {
   }
 }
 
+const givenWarnings: Record<string, true | null> = { __proto__: null };
+
+/** False for only one of the threads that have found a module's own flag unset. */
+function hasWarned(name: string): boolean {
+  return exclusively(() => {
+    const found = givenWarnings[name] === true;
+    givenWarnings[name] = true;
+    return found;
+  });
+}
+
 /** Whether another thread made and marked `fn`, which then calls it. An event of process.stdout reaches the pipes of every thread. */
 function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown): boolean {
   if (!isOfAnotherThread(fn)) return false;
@@ -242,9 +255,11 @@ function refusesThisThread(stream: any): boolean {
   return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
 }
 
-/** Whether the iterator of a Readable would throw on this thread. Any thread can read the end. */
+/** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
 function cannotIterate(stream: any): boolean {
   try {
+    // process.stdin has a check of its own.
+    if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) return !stream.destroyed;
     return refusesThisThread(stream) && !(stream.closed && stream._readableState.autoDestroy);
   } catch {
     // It is restricted.
@@ -404,6 +419,7 @@ export default {
   takeOwnership,
   markAsOfThisThread,
   isOfAnotherThread,
+  followSignal,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,
@@ -429,6 +445,7 @@ export default {
   lock,
   unlock,
   exclusively,
+  hasWarned,
   checkOwner,
   checkSecureContext,
   refusalOfSecureContext,

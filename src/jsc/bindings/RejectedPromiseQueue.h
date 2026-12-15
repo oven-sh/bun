@@ -30,7 +30,7 @@ public:
     // The holds of Threads that share a VM do not nest, so each takes its own along. The caller keeps the result alive.
     WTF::Vector<Entry> exchangeHeld(JSC::VM&, JSC::JSCell* owner, WTF::Vector<Entry>&&);
     bool hasHeld() const { return !m_held.isEmpty(); }
-    // Right before a drained promise is reported as unhandled. False if another thread has given it a handler first.
+    // Right before a drained promise is reported as unhandled. False if another thread has given it a handler or reported it first.
     bool markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*);
     bool wasReported(JSC::JSPromise*);
     template<typename Visitor> void visit(JSC::JSCell* owner, Visitor&);

@@ -32,6 +32,9 @@ Owner ownerOf(const JSC::JSCell*);
 // For a cell of the engine. Does nothing if it has an owner, as all that the main thread has allocated do.
 Owner takeOwnership(JSC::JSGlobalObject*, JSC::JSCell*);
 bool isCurrentThread(JSC::VM&, Owner);
+// The current thread reports the rejection of this promise, in place of the Thread that made it.
+void takeOverRejection(JSC::JSObject* promise);
+bool hasTakenOverRejection(JSC::JSObject* promise);
 
 // The cells of a heap are destroyed by whichever Thread has its VM.
 JSC_THREADS_CALL bool isInHeapOfAnotherVMSlow(const JSC::JSCell*);

@@ -17,6 +17,7 @@ use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::Index;
 use bun_bundler::{BundleV2, Transpiler};
+use bun_collections::string_hash_map::EntryRef;
 use bun_collections::{DynamicBitSet, StringHashMap, StringSet};
 use bun_core::strings;
 use bun_core::{self, Global, Output, ZBox, env_var, fmt as bun_fmt};
@@ -159,7 +160,7 @@ pub(crate) fn filter<'a>(
     let bundle = match BundleV2::scan_module_graph_from_cli(
         &mut scan_transpiler,
         arena,
-        Some(core::ptr::NonNull::from(&event_loop)),
+        &event_loop,
         &entry_points,
     ) {
         Ok(b) => b,
@@ -213,12 +214,11 @@ pub(crate) fn filter<'a>(
         }
         // All scanned entry points are absolute, and the resolver emits
         // absolute file paths as well.
-        let first = bun_core::handle_oom(path_to_index.get_or_put(path_text));
-        if first.found_existing {
+        let EntryRef::Vacant(first) = path_to_index.entry_ref(path_text) else {
             // One file under two `with { type }` loaders is two modules. An entry point is enqueued first.
             continue;
-        }
-        *first.value_ptr = index.get();
+        };
+        first.insert(index.get());
         // Copy out of the bundler's arena so the caller can use these paths
         // after the BundleV2 heap is gone.
         graph_files.push(Box::<[u8]>::from(path_text));

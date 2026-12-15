@@ -2251,9 +2251,9 @@ type ExternalStringMapDeduper = HashMap<u64, ExternalStringList, IdentityContext
 use bun_install_types::DependencyGroup;
 /// Abbreviated registry metadata never carries `devDependencies` — keep this 3-wide intentionally.
 const DEPENDENCY_GROUPS: [DependencyGroup; 3] = [
-    DependencyGroup::DEPENDENCIES,
-    DependencyGroup::OPTIONAL,
-    DependencyGroup::PEER,
+    DependencyGroup::Dependencies,
+    DependencyGroup::Optional,
+    DependencyGroup::Peer,
 ];
 
 /// npm accepts both spellings. `bundleDependencies` is the documented one.
@@ -2492,9 +2492,9 @@ impl PackageManifest {
                         .count();
                 }
 
-                for pair in &DEPENDENCY_GROUPS {
+                for group in DEPENDENCY_GROUPS {
                     if let Some(obj) = version_obj
-                        .and_then(|o| o.get(pair.prop))
+                        .and_then(|o| o.get(group.prop()))
                         .and_then(|deps| deps.as_object())
                     {
                         let properties = obj.properties();
@@ -2659,10 +2659,9 @@ impl PackageManifest {
             if !time_props.is_empty() {
                 time_index.ensure_total_capacity(time_props.len())?;
                 for (i, p) in time_props.iter().enumerate() {
-                    let gop = time_index.get_or_put(Wyhash11::hash(0, p.key.slice()))?;
-                    if !gop.found_existing {
-                        *gop.value_ptr = i as u32;
-                    }
+                    time_index
+                        .entry(Wyhash11::hash(0, p.key.slice()))
+                        .or_insert(i as u32);
                 }
             }
 
@@ -2925,19 +2924,19 @@ impl PackageManifest {
 
                 let mut non_optional_peer_dependency_offset: usize = 0;
 
-                let groups: [_; DEPENDENCY_GROUPS.len()] = [
+                let maps: [_; DEPENDENCY_GROUPS.len()] = [
                     &mut package_version.dependencies,
                     &mut package_version.optional_dependencies,
                     &mut package_version.peer_dependencies,
                 ];
-                for (pair, group) in DEPENDENCY_GROUPS.iter().zip(groups) {
-                    let is_peer = pair.prop == b"peerDependencies";
+                for (group, map) in DEPENDENCY_GROUPS.into_iter().zip(maps) {
+                    let is_peer = group == DependencyGroup::Peer;
                     // For peer deps, fall through with an empty `items`
                     // slice when `peerDependencies` is absent so that
                     // `peerDependenciesMeta`-only entries (synthesised
                     // below) still get a build pass.
                     let items: &[JSON::E::PropertyJSON] = version_obj
-                        .and_then(|o| o.get(pair.prop))
+                        .and_then(|o| o.get(group.prop()))
                         .and_then(|deps| deps.as_object())
                         .map(JSON::E::ObjectJSON::properties)
                         .unwrap_or(&[]);
@@ -3110,23 +3109,19 @@ impl PackageManifest {
                             let name_map_hash = name_hasher.final_();
                             let version_map_hash = version_hasher.final_();
 
-                            let name_entry =
-                                all_extern_strings_dedupe_map.get_or_put(name_map_hash)?;
-                            if name_entry.found_existing {
-                                name_list = *name_entry.value_ptr;
-                            } else {
-                                *name_entry.value_ptr = name_list;
-                                dependency_names_cursor += count;
-                            }
+                            name_list = *all_extern_strings_dedupe_map
+                                .entry(name_map_hash)
+                                .or_insert_with(|| {
+                                    dependency_names_cursor += count;
+                                    name_list
+                                });
 
-                            let version_entry =
-                                version_extern_strings_dedupe_map.get_or_put(version_map_hash)?;
-                            if version_entry.found_existing {
-                                version_list = *version_entry.value_ptr;
-                            } else {
-                                *version_entry.value_ptr = version_list;
-                                dependency_values_cursor += count;
-                            }
+                            version_list = *version_extern_strings_dedupe_map
+                                .entry(version_map_hash)
+                                .or_insert_with(|| {
+                                    dependency_values_cursor += count;
+                                    version_list
+                                });
                         }
 
                         if is_peer && !optional_peer_dep_names.is_empty() {
@@ -3134,7 +3129,7 @@ impl PackageManifest {
                             dependency_values_cursor += count;
                         }
 
-                        *group = ExternalStringMap {
+                        *map = ExternalStringMap {
                             name: name_list,
                             value: version_list,
                         };

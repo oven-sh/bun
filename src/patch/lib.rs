@@ -1,5 +1,6 @@
 //! Patch file parser and applier.
 
+#![forbid(unsafe_code)]
 #![allow(non_camel_case_types, non_upper_case_globals)]
 #![warn(unused_must_use)]
 
@@ -1083,28 +1084,22 @@ impl<'a> PatchLinesParser<'a> {
                         )?;
                         self.current_file_patch.diff_line_from_path = Some(m.0);
                         self.current_file_patch.diff_line_to_path = Some(m.1);
-                    } else if line.starts_with(b"old mode ") {
-                        self.current_file_patch.old_mode =
-                            Some(strings::trim(&line[b"old mode ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"new mode ") {
-                        self.current_file_patch.new_mode =
-                            Some(strings::trim(&line[b"new mode ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"deleted file mode ") {
-                        self.current_file_patch.deleted_file_mode = Some(strings::trim(
-                            &line[b"deleted file mode ".len()..],
-                            WHITESPACE,
-                        ));
-                    } else if line.starts_with(b"new file mode ") {
+                    } else if let Some(rest) = line.strip_prefix(b"old mode ") {
+                        self.current_file_patch.old_mode = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"new mode ") {
+                        self.current_file_patch.new_mode = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"deleted file mode ") {
+                        self.current_file_patch.deleted_file_mode =
+                            Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"new file mode ") {
                         self.current_file_patch.new_file_mode =
-                            Some(strings::trim(&line[b"new file mode ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"rename from ") {
-                        self.current_file_patch.rename_from =
-                            Some(strings::trim(&line[b"rename from ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"rename to ") {
-                        self.current_file_patch.rename_to =
-                            Some(strings::trim(&line[b"rename to ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"index ") {
-                        let Some(hashes) = parse_diff_hashes(&line[b"index ".len()..]) else {
+                            Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"rename from ") {
+                        self.current_file_patch.rename_from = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"rename to ") {
+                        self.current_file_patch.rename_to = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"index ") {
+                        let Some(hashes) = parse_diff_hashes(rest) else {
                             continue;
                         };
                         self.current_file_patch.before_hash = Some(hashes.0);

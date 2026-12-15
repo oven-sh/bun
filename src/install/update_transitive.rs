@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 use bstr::BStr;
 use bun_collections::bit_set::Range as BitRange;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, MapEntry, index_sort};
 use bun_core::{Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver as Semver;
 
@@ -562,9 +562,9 @@ pub(crate) fn register_moved(
             continue;
         };
         let current = npm.version;
-        let entry = updating.get_or_put(names[pkg_id as usize].slice(buf))?;
-        if entry.found_existing {
-            let info = &*entry.value_ptr;
+        let entry = updating.entry_ref(names[pkg_id as usize].slice(buf));
+        if let MapEntry::Occupied(existing) = &entry {
+            let info = existing.get();
             let keep = !info.original_version_literal.is_empty()
                 || info.original_version.is_some_and(|original| {
                     original.order(current, &info.original_version_string_buf, buf)
@@ -574,8 +574,9 @@ pub(crate) fn register_moved(
                 continue;
             }
         }
-        *entry.value_ptr = PackageUpdateInfo::default();
-        entry.value_ptr.set_original_version(current, buf);
+        entry
+            .insert(PackageUpdateInfo::default())
+            .set_original_version(current, buf);
     }
     Ok(())
 }

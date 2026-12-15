@@ -273,7 +273,7 @@ pub(crate) mod visited {
     // `HashMap<JSValue, ()>` is a foreign type, so we cannot impl the foreign
     // `ObjectPoolType` trait on it directly (orphan rule). A `#[repr(transparent)]`
     // newtype with `Deref`/`DerefMut` keeps every call site (`.clear()`,
-    // `.get_or_put()`, `.remove()`, `mem::take`) unchanged.
+    // `.insert()`, `.remove()`, `mem::take`) unchanged.
     #[repr(transparent)]
     #[derive(Default)]
     pub(crate) struct Map(pub(crate) HashMap<JSValue, ()>);
@@ -1124,8 +1124,7 @@ impl<'a> Formatter<'a> {
                 self.map_node = ManuallyDrop::new(Some(node));
             }
 
-            let entry = self.map.get_or_put(value).expect("unreachable");
-            if entry.found_existing {
+            if self.map.insert(value, ()).is_some() {
                 writer.write_all(
                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><cyan>[Circular]<r>").as_bytes(),
                 );
@@ -2078,10 +2077,7 @@ impl<'a> Formatter<'a> {
                             if let Some(children) = children_prop {
                                 let tag = Tag::get(children, this.global_this)?;
 
-                                let print_children =
-                                    matches!(tag.tag, Tag::String | Tag::JSX | Tag::Array);
-
-                                if print_children {
+                                'children: {
                                     'print_children: {
                                         match tag.tag {
                                             Tag::String => {
@@ -2171,7 +2167,7 @@ impl<'a> Formatter<'a> {
                                                 this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => unreachable!(),
+                                            _ => break 'children,
                                         }
 
                                         writer.write_all(b"</");

@@ -1,7 +1,10 @@
+use core::cell::Cell;
+
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
 use bun_core::comptime_string_map::ComptimeStringMap;
 use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_uws as uws;
+use bun_uws_sys::web_socket::WebSockets;
 
 pub(crate) struct WebSocketServerContext {
     pub(crate) handler: Handler,
@@ -23,7 +26,7 @@ pub(crate) struct Handler {
     pub(crate) on_ping: JSValue,
     pub(crate) on_pong: JSValue,
 
-    pub(crate) app: Option<bun_ptr::BackRef<bun_uws_sys::web_socket::WebSockets>>,
+    pub(crate) app: Cell<Option<bun_ptr::BackRef<WebSockets>>>,
     /// Type-erased backref to the owning `NewServer`, set alongside `app`
     /// in `set_routes` (so it is in place before any socket can upgrade and
     /// refreshed whenever a reload installs a new context).
@@ -32,7 +35,7 @@ pub(crate) struct Handler {
     /// handler slots it carries, reachable while any socket is connected), and
     /// `ServerWebSocket` open/close events route the live-socket accounting
     /// through it.
-    pub(crate) server: Option<super::AnyServer>,
+    pub(crate) server: Cell<Option<super::AnyServer>>,
 
     // Always set manually.
     // LIFETIMES.tsv = STATIC (vm) / JSC_BORROW (global_object) — both outlive the handler.
@@ -54,6 +57,16 @@ bitflags::bitflags! {
 }
 
 impl Handler {
+    pub(crate) fn attach(&self, app: &WebSockets, server: super::AnyServer) {
+        self.app.set(Some(bun_ptr::BackRef::new(app)));
+        self.server.set(Some(server));
+    }
+
+    pub(crate) fn detach(&self) {
+        self.app.set(None);
+        self.server.set(None);
+    }
+
     /// `global_object` is a `BackRef` set by the server before any websocket
     /// connection exists; the global outlives every `ServerWebSocket`.
     #[inline]
@@ -121,8 +134,8 @@ impl Handler {
             on_error: JSValue::ZERO,
             on_ping: JSValue::ZERO,
             on_pong: JSValue::ZERO,
-            app: None,
-            server: None,
+            app: Cell::new(None),
+            server: Cell::new(None),
             vm: bun_ptr::BackRef::new(VirtualMachine::get()),
             global_object: bun_ptr::BackRef::new(global_object),
             context: global_object.bun_vm().context_of_caller().id(),

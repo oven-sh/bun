@@ -1,17 +1,19 @@
 use super::super::tree::Side;
-use super::binary::{ADD, SHIFT, precedence, should_flatten};
+use super::binary::{precedence, should_flatten};
 use super::*;
+use crate::js::utils::operators::Precedence;
 
 /// For an operand of `parent` that has an operator itself.
 pub(in super::super) fn operand_needs_parentheses(parent: T, op: T, side: Side) -> bool {
     let (above, own) = (precedence(parent), precedence(op));
-    if above <= 3 && own <= 3 {
+    if above <= Precedence::LogicalAnd && own <= Precedence::LogicalAnd {
         return parent != op;
     }
     above > own
         || (above == own && (side == Side::Right || !should_flatten(parent, op)))
-        || (above < own && op == T::Percent && above == ADD)
-        || matches!(above, 4..=6 | SHIFT)
+        || (above < own && op == T::Percent && above.is_additive())
+        || above.is_bitwise()
+        || above.is_shift()
 }
 
 impl Emitter<'_, '_> {

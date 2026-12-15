@@ -448,7 +448,7 @@ impl Encoding for Utf8 {
     }
     #[inline]
     fn bom_len(input: &[u8]) -> usize {
-        if input.len() >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+        if matches!(input, [0xEF, 0xBB, 0xBF, ..]) {
             3
         } else {
             0
@@ -2948,10 +2948,7 @@ impl MappingProps {
             let idx = self.merge_indexed;
             let key = self.list[idx].key.as_ref().unwrap();
             let hash = yaml_merge_key_expr_hash(key);
-            self.merge_index
-                .get_or_put(hash)?
-                .value_ptr
-                .push(idx as u32);
+            self.merge_index.entry(hash).or_default().push(idx as u32);
             self.merge_indexed += 1;
         }
 
@@ -2969,8 +2966,8 @@ impl MappingProps {
             *budget = budget.checked_sub(1).ok_or(AllocError)?;
             self.list.push(*merge_prop);
             self.merge_index
-                .get_or_put(merge_hash)?
-                .value_ptr
+                .entry(merge_hash)
+                .or_default()
                 .push((self.list.len() - 1) as u32);
             self.merge_indexed = self.list.len();
         }

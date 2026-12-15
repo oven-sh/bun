@@ -167,7 +167,6 @@ enum RandomFillJob {
     },
 }
 
-#[derive(bun_jsc::JsAffine)]
 struct RandomFillJs {
     callback: Strong,
     value: ProtectedJSValue,
@@ -762,7 +761,6 @@ pub(crate) struct ScryptJob {
     err: Option<u32>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct ScryptJs {
     callback: Strong,
     buf: Strong,
@@ -1092,7 +1090,6 @@ impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
 
 /// JS-thread state for the argon2 job: the user callback, invoked as
 /// `(err)` or `(undefined, buffer)`.
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct Argon2Js {
     callback: Strong,
 }

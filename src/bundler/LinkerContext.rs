@@ -45,13 +45,6 @@ use crate::{
     LinkerGraph, MangledProps, StableRef, WrapKind,
 };
 
-/// `bun_event_loop` is a
-/// lower-tier crate, so the bundler can name the real enum (the `Js` arm
-/// holds an erased `*mut jsc::EventLoop` driven through a vtable). Stored as
-/// a pointer because the bundle borrows the loop owned by the
-/// runtime.
-pub type EventLoop = Option<core::ptr::NonNull<bun_event_loop::AnyEventLoop>>;
-
 bun_core::declare_scope!(LinkerCtx, visible);
 bun_core::declare_scope!(TreeShake, hidden);
 
@@ -124,7 +117,7 @@ pub(crate) struct LinkerContext<'l, 'a> {
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
 // framework, and get their `Worker` from the pool, which locks its map. What the rows of
 // `bundle.graph.ast` point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
-// Workers do not access the transpilers' log.
+// Workers do not access the transpilers' log, and only test whether `dev_server` is `Some`.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
 impl<'l, 'a> LinkerContext<'l, 'a> {
@@ -198,6 +191,22 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             return None;
         }
         Some(other)
+    }
+
+    /// The file of a page's `record`, if that is a script that is bundled in a function.
+    pub(crate) fn wrapped_script(&self, record: &ImportRecord) -> Option<u32> {
+        if record.kind != ImportKind::Stmt
+            || !record.source_index.is_valid()
+            || record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::IS_PRELOADED_WORKER)
+        {
+            return None;
+        }
+        let script = record.source_index.get();
+        let is_wrapped = self.graph.meta.items_flags()[script as usize].wrap != WrapKind::None
+            && self.graph.ast.items_wrapper_ref()[script as usize].is_valid();
+        is_wrapped.then_some(script)
     }
 
     /// Calls `each` with every other file that loading `source_index` loads first:
@@ -281,8 +290,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // an internal non-wrapped file. These will be ignored anyway and it's a
         // performance hit to include the part only to discover it's unnecessary later.
         let stmts: &[Stmt] = part.stmts.slice();
-        if stmts.len() == 1 {
-            if let Some(s_import) = stmts[0].data.s_import() {
+        if let [only] = stmts {
+            if let Some(s_import) = only.data.s_import() {
                 let record = &self.graph.ast.items_import_records()[source_index as usize]
                     [s_import.import_record_index as usize];
                 if record.source_index.is_valid()
@@ -621,13 +630,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 Vec::with_capacity(parts_col.len());
             for (i, parts) in parts_col.iter().enumerate() {
                 let mut bits = bun_collections::AutoBitSet::init_empty(parts.len())?;
-                // The HTML loader's `ParseTask` builds its synthetic part 1 already
-                // live (so the JS-chunk visitor follows every embedded import record).
                 // `mark_file_live_for_tree_shaking` short-circuits for HTML and never
-                // walks its parts, so seed the bit here to preserve the old
-                // `Part::is_live = true` initializer.
-                if loaders.get(i).is_some_and(|l| *l == Loader::Html) && parts.len() > 1 {
-                    bits.set(1);
+                // walks its parts, so seed the parts of the HTML loader's `ParseTask` here
+                // (so the JS-chunk visitor follows every embedded import record).
+                if loaders.get(i).is_some_and(|l| *l == Loader::Html) {
+                    for (index, part) in parts.as_slice().iter().enumerate() {
+                        if index == 1 || !part.import_record_indices.is_empty() {
+                            bits.set(index);
+                        }
+                    }
                 }
                 parts_live.push(bits);
             }
@@ -670,9 +681,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 for bits in file_entry_bits.iter_mut() {
                     *bits = AutoBitSet::init_empty(entry_points_len)?;
                 }
-            } else if !file_entry_bits.is_empty() {
+            } else if let Some(first) = file_entry_bits.first() {
                 // assert that the tag is correct
-                debug_assert!(matches!(&file_entry_bits[0], AutoBitSet::Static(_)));
+                debug_assert!(matches!(first, AutoBitSet::Static(_)));
             }
 
             let mut queue = std::collections::VecDeque::new();
@@ -1808,8 +1819,7 @@ impl<'a> LinkerContext<'_, 'a> {
                             break 'follow r#ref;
                         };
 
-                        let entry = local_css_names.get_or_put(r#ref).expect("OOM");
-                        if entry.found_existing {
+                        if local_css_names.insert(r#ref, ()).is_some() {
                             continue;
                         }
 
@@ -2445,13 +2455,13 @@ impl LinkerContext<'_, '_> {
                         .pretty
                 ),
                 part_index,
-                if !stmts.is_empty() {
-                    stmts[0].loc.start
+                if let Some(first) = stmts.first() {
+                    first.loc.start
                 } else {
                     Loc::EMPTY.start
                 },
-                if !stmts.is_empty() {
-                    <&'static str>::from(stmts[0].data.tag())
+                if let Some(first) = stmts.first() {
+                    <&'static str>::from(first.data.tag())
                 } else {
                     "s_empty"
                 },
@@ -4084,9 +4094,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
                 for &(namespace_ref, count) in &namespace_uses {
                     part.symbol_uses
-                        .get_or_put_value(namespace_ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(namespace_ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
             }
@@ -4163,9 +4172,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // `name` points into `resolved_exports` keys, which outlive printing.
                 self.graph
                     .import_member_bindings
-                    .get_or_put_value(base, Default::default())
-                    .expect("OOM")
-                    .value_ptr
+                    .entry(base)
+                    .or_default()
                     .put_static_key(name.slice(), resolved.r#ref)
                     .expect("OOM");
 
@@ -4179,9 +4187,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
                     let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
                     part.symbol_uses
-                        .get_or_put_value(resolved.r#ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(resolved.r#ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
                 if resolved.source_index != source_index

@@ -3110,7 +3110,7 @@ describe.concurrent("the code that ran is not the text of the file", () => {
     Bun.plugin({ setup: build => void build.onLoad({ filter: /lib/ }, () => ({ contents: ${JSON.stringify(contents)}, loader: "js" })) });
     for (const name of ${JSON.stringify(names)}) require(process.cwd() + "/" + name);`;
   const arms = "exports.f = v => {\nif (v)\nSet;\nelse\nMap;\n};";
-  const call = (v = 0) => `const file = process.cwd() + "/lib.js"; require(file).f(${v});`;
+  const call = (v = 0) => `const file = require.resolve("./lib.js"); require(file).f(${v});`;
   const together = (a: string, b: string) => ({
     "a.test.ts": a + rendezvous("a", "b"),
     "b.test.ts": b + rendezvous("b", "a"),

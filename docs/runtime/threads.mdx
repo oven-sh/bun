@@ -27,6 +27,9 @@ description: Run a function on another core, with the same globals, modules and 
 - **ioredis** and **redis** reconnect with a timer, which ends with the thread. If a client's socket is unref'd and its thread ends, the commands of the next thread hang. Create a client on each thread, and close it there. ioredis also passes callbacks through a module-level variable, so give each thread a copy of it, or use `Bun.RedisClient`.
 - **lru-cache**, **@isaacs/ttlcache**, **node-cache** and **proper-lockfile** rely on timers. Even under a lock, entries can stop expiring, and lru-cache with `ttlAutopurge` can return the value of another key. See [Unref'd timers](#unrefd-timers).
 - **pg** writes all messages through module-level buffers, so threads corrupt each other's queries, even with a `Pool` each. Use `Bun.SQL`, or give each thread a copy of the package and `await pool.end()` there. With `allowExitOnIdle` the thread can end without that, and the pool then emits `"error"` for each idle connection.
+- **mysql2** shares its row parsers between connections, so a query can return the values of another thread's query with no error, even with a pool each. Its first connections can also fail in iconv-lite, with `Encoding not recognized: 'cesu8'`. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
+- **postgres** (Postgres.js) writes all messages through one module-level buffer, so threads corrupt each other's queries, even with a client each. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
+- **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
@@ -414,7 +417,7 @@ After `await events.once()`, you continue on the thread that emits the event. Al
 
 A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or `onStart()`. If that promise never settles, the thread and the process never end. If the thread that would settle it calls `join()`, the build rejects with the same `Deadlock` error as an `import()` once every thread is blocked.
 
-When Bun waits for one of your promises and then needs an object that is kept to one thread, it returns to that thread, and waits while that thread is blocked. That covers `Readable.from()`, `pipeline()`, `map()`, `reduce()`, `cancel()` of a `ReadableStream`, `fs.promises.writeFile()`, the setup of bundler plugins and `vm.Module.link()`, among others. What your code has made on the other thread, such as a `ZipEntry`, stays kept to that one. If the first thread has ended, another one takes its place. These don't return:
+When Bun waits for one of your promises and then needs an object that is kept to one thread, it returns to that thread, and waits while that thread is blocked. That covers `Readable.from()`, `pipeline()`, `map()`, `reduce()`, `cancel()` of a `ReadableStream`, `fs.promises.writeFile()`, the setup of bundler plugins, a `WebAssembly.Suspending` import and `vm.Module.link()`, among others. What your code has made on the other thread, such as a `ZipEntry`, stays kept to that one. If the first thread has ended, another one takes its place. These don't return:
 
 - Your own `for await` loop, and the iterator of a `Readable` whose chunks are promises.
 - `forEach()`, `find()`, `some()`, `every()` and `reduce()` of a `Readable`, once they don't need the stream any more. The code that awaits them can continue on the thread that settled your callback's promise.
@@ -647,6 +650,12 @@ const thread = new Thread(() => {
 });
 ```
 
+To have Bun find the package's entry point, bundle a file that exports it. This works for `mysql2/promise` and `postgres`:
+
+```js mysql2-entry.cjs icon="/icons/javascript.svg"
+module.exports = require("mysql2/promise");
+```
+
 The copies still share anything that the package stores on `globalThis` or a built-in prototype.
 
 This doesn't work for a package that imports its own files by a computed name, such as stylelint. Give each thread its own copy of `node_modules` to import from instead.
@@ -698,9 +707,13 @@ await new Thread(async () => {
 
 The thread that settles the promise must then wait with `asyncJoin()`. If it calls `join()`, neither can continue.
 
+A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive between queries either. If it waits for only such a promise, the thread ends, the server rolls it back, and `begin()` rejects with `Connection closed because its thread has ended`. Wait with `await new Thread(() => promise).asyncJoin()` instead. A timer isn't enough here: your code would continue on the other thread, where its next query gets a `ConcurrentAccessError`.
+
 An idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. If `fn` rejects with it, `asyncJoin()` does too, and on any other thread it's an ordinary error. If `fn` waits for `"end"` and not for `"error"`, it never settles, and `asyncJoin()` hangs.
 
-A timer that a `"close"` or `"error"` listener starts while its thread is ending never fires. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done.
+A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it when the thread is done.
+
+A timer that a `"close"` or `"error"` listener starts while its thread is ending never fires. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done. The `connect()` of a `RedisClient` rejects while its thread is ending, and doesn't call `onclose`. Retrying at once when it rejects still keeps the thread from ending.
 
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
@@ -766,6 +779,8 @@ The main thread can still use a shared cache. Close each connection to it: a cal
 On macOS, once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
+
+The main thread can still load an addon that another thread was refused. But a module that fails during an `import` keeps its error for every thread, so import a package that loads an addon on the main thread first.
 
 A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores. There are two exceptions: a call that takes or returns a JavaScript value can run on another native thread, with another `errno`, and it holds up other threads. So can a call that is given a `WebAssembly.Memory` that isn't shared, typically once more than 8 memories exist.
 

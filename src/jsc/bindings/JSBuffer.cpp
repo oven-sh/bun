@@ -2202,9 +2202,24 @@ JSC::EncodedJSValue jsBufferToString(JSC::JSGlobalObject* lexicalGlobalObject, T
 
     auto bytes = castedThis->span().subspan(offset, length);
     if (Bun::hasRacyBytes(castedThis) && encoding == BufferEncodingType::utf8) [[unlikely]] {
-        auto copy = Bun::copySharedBytes(lexicalGlobalObject, scope, bytes);
-        RETURN_IF_EXCEPTION(scope, {});
-        return jsBufferToStringFromBytes(lexicalGlobalObject, scope, copy.span(), encoding);
+        if (!JSC::threadsEnabled()) {
+            auto copy = Bun::copySharedBytes(lexicalGlobalObject, scope, bytes);
+            RETURN_IF_EXCEPTION(scope, {});
+            return jsBufferToStringFromBytes(lexicalGlobalObject, scope, copy.span(), encoding);
+        }
+        if (bytes.size() > WTF::String::MaxLength) [[unlikely]]
+            return Bun::ERR::STRING_TOO_LONG(scope, lexicalGlobalObject);
+        // Most text is ASCII, and then the copy is the string.
+        std::span<Latin1Character> copy;
+        auto text = String::tryCreateUninitialized(bytes.size(), copy);
+        if (text.isNull()) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+            return {};
+        }
+        memcpySpan(copy, byteCast<Latin1Character>(bytes));
+        if (WTF::charactersAreAllASCII(std::span<const Latin1Character> { copy }))
+            return JSValue::encode(jsString(vm, WTF::move(text)));
+        return jsBufferToStringFromBytes(lexicalGlobalObject, scope, byteCast<uint8_t>(copy), encoding);
     }
     return jsBufferToStringFromBytes(lexicalGlobalObject, scope, bytes, encoding);
 }

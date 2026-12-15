@@ -406,3 +406,29 @@ test.concurrent("a source phase import in untranspiled code is a SyntaxError and
   });
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "SyntaxError\n".repeat(4), stderr: "", exitCode: 0 });
 });
+
+test.concurrent.each(["import", "require"])("a source phase import below %s() runs no CommonJS module", async load => {
+  const { stdout, stderr, exitCode } = await run({
+    "main.js": `
+      globalThis.runs = 0;
+      try {
+        await ${load}("./untranspiled.mjs");
+      } catch (error) {
+        console.log(runs, String(error).replace(/'.*'/, "dep"));
+      }
+      try {
+        require("./dep.cjs");
+      } catch (error) {
+        console.log(runs, error.message);
+      }
+      console.log(require("./dep.cjs").run, (await import("./dep.cjs")).run);
+    `,
+    "untranspiled.mjs": `// @bun\nimport source dep from "./dep.cjs";`,
+    "dep.cjs": `if ((exports.run = ++runs) === 1) throw new Error("first run");`,
+  });
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "0 SyntaxError: Module dep does not have a source representation.\n1 first run\n2 2\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

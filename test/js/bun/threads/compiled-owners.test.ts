@@ -81,8 +81,11 @@ describe.each([
   // Each makes over 30,000 stores.
   test.each(["oldObjectsKeepNewExtensions", "undefinedFieldsKeepTheirPlaces"])("%s, by the stub", async name => {
     const counts = join(String(dir), name + ".txt");
-    const result = await run([symbols, name], { BUN_JSC_aotCountsPath: counts, BUN_JSC_verifyGC: "1" });
-    expect(result).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    const results = await Promise.all([
+      run([symbols, name], { BUN_JSC_verifyGC: "1", BUN_JSC_aotCountsPath: counts }),
+      run([symbols, name], { BUN_JSC_verifyGC: "1", BUN_JSC_verifySoloMarking: "1" }),
+    ]);
+    expect(results).toEqual(Array(2).fill({ stdout: name + "\n", stderr: "", exitCode: 0 }));
     const lines = (await Bun.file(counts).text()).split("\n").filter(line => line.includes("StoreSharedField"));
     expect(lines.reduce((sum, line) => sum + parseInt(line), 0)).toBeWithin(1, 8000);
   });

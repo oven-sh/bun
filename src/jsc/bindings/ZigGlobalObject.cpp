@@ -1455,6 +1455,15 @@ static JSValue requireBuiltinModule(JSGlobalObject* globalObject, uint32_t id)
     return DeclaredModuleLoad::requireNamedAtRunTime(uncheckedDowncast<GlobalObject>(globalObject), static_cast<InternalModuleRegistry::Field>(id), ErrorCode::ERR_MODULE_NOT_FOUND);
 }
 
+// Unless this throws, the loader makes the module's record, which runs a CommonJS module.
+static JSObject* moduleLoaderModuleSource(JSGlobalObject* globalObject, JSModuleLoader*, const Identifier& key, AbstractModuleRecord* record)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (!record)
+        throwSyntaxError(globalObject, scope, makeString("Module '"_s, StringView(key.impl()), "' does not have a source representation."_s));
+    return nullptr;
+}
+
 const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
 {
     static const JSC::GlobalObjectMethodTable table = {
@@ -1491,6 +1500,8 @@ const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
         &trustedScriptStructure, // trustedScriptStructure
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
+        nullptr, // moduleHost
+        &moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1531,6 +1542,8 @@ const JSC::GlobalObjectMethodTable& EvalGlobalObject::globalObjectMethodTable()
         &trustedScriptStructure, // trustedScriptStructure
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
+        nullptr, // moduleHost
+        &moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1572,6 +1585,7 @@ const JSC::GlobalObjectMethodTable& StandaloneGlobalObject::globalObjectMethodTa
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
         &Bun::compiledModuleHost,
+        &moduleLoaderModuleSource,
     };
     return table;
 }

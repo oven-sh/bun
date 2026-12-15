@@ -1269,6 +1269,11 @@ impl RecordBuilder<'_, '_, '_> {
                 if interop.loader_returns_namespace {
                     record.flags |= ModuleFlags::LOADER_RETURNS_NAMESPACE;
                 }
+                // The engine lets only the main thread begin such a module.
+                if sources.loader(file.file) == Loader::Napi {
+                    let attribute = type_attribute_of(Loader::Napi).as_bytes();
+                    record.type_attribute = Some(self.strings.intern(attribute));
+                }
                 record.data = find_program_id(fragment.data, &ids.data);
                 self.fill_export_table_record(file, &mut record);
             }

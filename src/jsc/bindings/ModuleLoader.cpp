@@ -841,7 +841,7 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
 static bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(JSC::VM& vm, JSC::JSModuleLoader* loader, const String& specifier)
 {
     auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, specifier));
-    return entry && entry->status() >= JSC::ModuleRegistryEntry::Status::Fetched;
+    return entry && entry->status() >= JSC::ModuleRegistryEntry::Status::Fetched && !(entry->isRequestedAtSourcePhaseOnly() && entry->fetchError());
 }
 
 static JSValue requireVirtualModule(

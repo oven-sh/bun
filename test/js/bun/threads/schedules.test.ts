@@ -143,6 +143,15 @@ describe.concurrent("the schedule is in force", () => {
     expect(await under("collecting", script)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
   });
 
+  test("collecting uses the marker of compiled programs", async () => {
+    using dir = tempDir("threads-marker", { "main.js": "new Thread(() => Bun.gc(true)).join();" });
+    const [source, executable] = ["main.js", "main.exe"].map(name => join(String(dir), name));
+    expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    const { stderr, exitCode } = await run([executable], badSchedules.collecting, { BUN_JSC_logGC: "1" });
+    expect(stderr).toMatch(/(solo|beside markers|beside mutators)=[1-9]/);
+    expect(exitCode).toBe(0);
+  }, 120_000);
+
   test.if("on one core" in badSchedules)("on one core", async () => {
     const script = `
       import { allowedCores } from ${JSON.stringify(join(import.meta.dir, "affinity.ts"))};

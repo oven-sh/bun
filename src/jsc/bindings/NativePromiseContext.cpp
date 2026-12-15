@@ -111,12 +111,18 @@ static JSValue didSettle(JSGlobalObject* globalObject, CallFrame* callFrame, Fie
 {
     auto& vm = getVM(globalObject);
     auto* reaction = uncheckedDowncast<JSCellButterfly>(callFrame->uncheckedArgument(1));
-    reaction->setIndex(vm, Result, callFrame->uncheckedArgument(0));
     VM& home = reaction->owningVM();
     uint64_t thread = reaction->get(ThreadIdentifier).asAnyInt();
-    if (home.isThreadVM() ? Bindgen::isCurrentThread(vm, { home, thread }) : thread == defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier())
-        return run(globalObject, reaction, handler);
+    if (home.isThreadVM() ? Bindgen::isCurrentThread(vm, { home, thread }) : thread == defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier()) {
+        // As run(), without another entry into the VM.
+        auto* function = uncheckedDowncast<JSFunction>(reaction->get(handler));
+        if (WebCore::clientData(vm)->isStoppingOrStopped(vm) || isFromRetiredTestIsolationRealm(function)) [[unlikely]]
+            return jsUndefined();
+        callFrame->setArgument(1, reaction->get(Context));
+        return JSValue::decode(function->nativeFunction()(globalObject, callFrame));
+    }
 
+    reaction->setIndex(vm, Result, callFrame->uncheckedArgument(0));
     reaction->setIndex(vm, handler, AsyncContextFrame::withAsyncContextIfNeeded(globalObject, reaction->get(handler)));
     // Unlike a Strong, this can be undone by either thread.
     gcProtect(reaction);

@@ -257,3 +257,70 @@ test("a loop behind a yield reads a property of an unknown object", async () => 
   expect(build).toMatchObject({ exitCode: 0 });
   expect(await run(executable)).toEqual({ stdout: "0,700000,1,700000\n", stderr: "", exitCode: 0 });
 }, 120_000);
+
+describe("a loop holds a shared list only if nothing in it may lock or leave", () => {
+  const loops: [name: string, test: string, holds: boolean][] = [
+    ["a test of a field", "x.a === 5", true],
+    ["a test of the kind of a value", 'typeof (list[i] & 1 ? view : x) === "function"', true],
+    ["a test for a field that may have no storage", '"p" in x', false],
+    ["a comparison of long BigInts", "(list[i] & 1 ? big : 1) === other", false],
+  ];
+  const program = (test: string) => `
+    const n = process.argv.length + 100000, zero = n >> 20, list = [], runsOtherLoop = process.argv[2] === "other";
+    for (let i = 0; i < n; i++) list.push(i);
+    function make(i) {
+      const o = { a: i };
+      if (i & 1) { ${Array.from({ length: 12 }, (_, n) => `o.p${n} = [i];`).join(" ")} o.p = undefined; }
+      return o;
+    }
+    const long = i => (i & 1 ? 0.5 : BigInt(i) << 70n), objects = [make(0), make(1)];
+    function count(list, x, view, big, other) {
+      let turns = 0;
+      if (runsOtherLoop) {
+        for (let i = 0; i < n; i++) turns += list[i] >= 0 ? 1 : 0;
+        return turns;
+      }
+      for (let i = 0; i < n; i++) {
+        if (${test}) list[i] = 1;
+        else turns += list[i] >= 0 ? 1 : 0;
+      }
+      return turns;
+    }
+    function work() {
+      const end = Date.now() + 200, view = zero ? null : new Float64Array(4);
+      do if (count(list, objects[zero], view, long(zero + 2), long(zero + 4)) !== n) return "wrong"; while (Date.now() < end);
+      return "ok";
+    }
+    console.log([new Thread(work), new Thread(work)].map(thread => thread.join()).join());
+    list.push(0);`;
+
+  let dir: ReturnType<typeof tempDir>;
+  const pathOf = (test: string, extension: string) => join(String(dir), Bun.hash(test) + extension);
+
+  beforeAll(async () => {
+    dir = tempDir("threads-held-lists", {});
+    await Promise.all(
+      loops.map(async ([, test]) => {
+        await Bun.write(pathOf(test, ".mjs"), program(test));
+        expect(await run(bunExe(), "compile", pathOf(test, ".mjs"), "--outfile", pathOf(test, ".exe"))).toMatchObject({
+          exitCode: 0,
+        });
+      }),
+    );
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  async function resumesBursts(test: string, which: string) {
+    const env = { ...preemptedOnOneVM, BUN_JSC_jsThreadTimeSlice: "200", BUN_JSC_logJSThreadScheduler: "1" };
+    const { stdout, stderr, exitCode } = await runWith(env, pathOf(test, ".exe"), which);
+    expect({ stdout, exitCode }).toEqual({ stdout: "ok,ok\n", exitCode: 0 });
+    return Number(/(\d+) bursts resumed/.exec(stderr)![1]) > 0;
+  }
+
+  // One at a time: for each preemption the monitor needs a core.
+  test.each(loops)("%s", async (_, test, holds) => {
+    expect(await resumesBursts(test, "tested")).toBe(holds);
+    if (!holds) expect(await resumesBursts(test, "other")).toBe(true);
+  });
+});

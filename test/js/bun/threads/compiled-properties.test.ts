@@ -70,6 +70,7 @@ describe.each([
     "elementsOfLiteralGrow",
     "elementsAreOverwrittenWhileJoined",
     "sparseElementsAreRehashed",
+    "sparseElementsAreEnumerated",
     "arrayWithPrivateFieldsIsShifted",
     "arrayThatIsPrototypeIsShifted",
     "privateFieldsAreMatchedOnThreads",

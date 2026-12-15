@@ -111,6 +111,35 @@ describe.skipIf(!systemCC || !!unsupported)("compile/aot/napi-addon", () => {
     600_000,
   );
 
+  test.concurrent("the main thread loads an addon that a Thread was refused", () =>
+    slot(async () => {
+      using dir = tempDir("aot-napi-addon-thread", {
+        ...Object.fromEntries([..."abcd"].map(name => [name + ".node", readFileSync(addon)])),
+        "package.cjs": `module.exports = require("./b.node");`,
+        "importer.mjs": `export { default } from "./d.node";`,
+        "main.mjs": `
+          async function attempt(load) {
+            try { return Object.keys(await load()).length > 0; } catch (error) { return error.name; }
+          }
+          const onThread = load => new Thread(attempt, load).asyncJoin();
+          for (const [first, later = first] of [
+            [() => require("./a.node")],
+            [() => require("./package.cjs")],
+            [async () => (await import("./c.node")).default],
+            [() => import("./importer.mjs"), () => require("./d.node")],
+          ])
+            console.log(await onThread(first), await onThread(first), await attempt(later), await onThread(later));`,
+      });
+      const executable = join(String(dir), "main");
+      built(await spawned([bunExe(), "compile", "main.mjs", "--outfile", executable], String(dir), bunEnv));
+      expect(await spawned([executable], folder, bunEnv)).toMatchObject({
+        stdout: "ConcurrentAccessError ConcurrentAccessError true true\n".repeat(4),
+        stderr: "",
+        exitCode: 0,
+      });
+    }),
+  );
+
   test(
     "an addon is not loaded by a require() of a computed path",
     () =>

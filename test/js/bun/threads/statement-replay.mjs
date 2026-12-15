@@ -59,7 +59,13 @@ const needsOwnRealm =
   /\beval\b|\$vm|\$262|createGlobalObject|Function\(|globalThis|__proto__\.|\b(Object|Array|Function|String|Number|RegExp|Promise|Map|Set|Error|Boolean|Symbol|Date|Iterator|Math|JSON|Reflect|BigInt)(\.prototype)?(\s*[,);]|(\.\w+|\[[^\]]*\])\s*=[^=])|delete [A-Z]/;
 const readsLastMatch = /RegExp(\.(\$|last|left|right|input)|\[)/;
 const dependsOnThread = /\.(arguments|caller|stack)\b|WebAssembly|WeakRef/;
-const mayDiffer = (mode, { body }) => readsLastMatch.test(body) || (mode === "move" && dependsOnThread.test(body));
+// Each thread has its own list of the arrays that it is joining, so a cycle that moves to another goes round once more.
+const joinsCycle = /cycle guard/;
+// The stack may run out in $value(), whose RangeError is of another realm than the test's.
+const catchesStackOverflow = /\bdeep\b.*RangeError/;
+const mayDiffer = (mode, { body }) =>
+  readsLastMatch.test(body) ||
+  (mode === "move" && [dependsOnThread, joinsCycle, catchesStackOverflow].some(pattern => pattern.test(body)));
 
 let seed = Number(options.seed);
 function shuffled(list) {

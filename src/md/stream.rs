@@ -108,7 +108,7 @@ struct OpenBlocks {
     block_lines: Vec<VerbatimLine>,
     current_block: Option<BlockHeader>,
     current_block_first_line: usize,
-    html_block_type: u8,
+    html_block_type: Option<types::HtmlBlockType>,
     fence_indent: u32,
     last_line_has_list_loosening_effect: bool,
     last_list_item_starts_with_two_blank_lines: bool,

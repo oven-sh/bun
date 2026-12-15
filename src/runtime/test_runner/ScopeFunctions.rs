@@ -537,23 +537,16 @@ impl ScopeFunctions {
         let vm = global.bun_vm();
         let mut test_id_for_debugger: i32 = 0;
         if let Some(debugger) = vm.debugger.get() {
-            if debugger.test_reporter_agent.is_enabled() {
-                debugger.test_reporter_agent.next_test_id.update(|n| n + 1);
-                let id = debugger.test_reporter_agent.next_test_id.get();
-                let name = StringView::from_bytes(description.unwrap_or(b"(unnamed)"));
-                let parent_id = match bun_test.active_scope().base.test_id_for_debugger.get() {
-                    0 => -1,
-                    parent_id => parent_id,
-                };
-                debugger.test_reporter_agent.report_test_found(
-                    id,
-                    &name,
-                    match self.mode {
-                        Mode::Describe => TestReporterKind::Describe,
-                        Mode::Test => TestReporterKind::Test,
-                    },
-                    parent_id,
-                );
+            let name = description.unwrap_or(b"(unnamed)");
+            let parent_id = match bun_test.active_scope().base.test_id_for_debugger.get() {
+                0 => -1,
+                parent_id => parent_id,
+            };
+            let kind = match self.mode {
+                Mode::Describe => TestReporterKind::Describe,
+                Mode::Test => TestReporterKind::Test,
+            };
+            if let Some(id) = debugger.test_reporter_agent.report_test_found(name, kind, parent_id) {
                 test_id_for_debugger = id;
             }
         }
@@ -951,7 +944,7 @@ pub(crate) fn parse_arguments<'a>(
                 }
             };
             if let Some(repeats) = options.repeats {
-                if !is_vitest && result.options.retry.is_some() && result.options.retry.unwrap() != 0 {
+                if !is_vitest && result.options.retry.is_some_and(|retry| retry != 0) {
                     return Err(global.throw(format_args!("{}(): Cannot set both retry and repeats", signature)));
                 }
                 repeats_option = Some(repeats as u32);

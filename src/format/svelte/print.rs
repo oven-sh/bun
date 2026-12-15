@@ -12,6 +12,7 @@ use super::doc::{
 use super::parser::{RESERVED_WORDS, closing_tag_omitted};
 use crate::html::embed::infer_parser_by_type_attribute;
 use crate::html::preprocess::slice;
+use crate::markdown::EmbeddedParser;
 use crate::options::{
     AttributePosition, FormatOptions, HtmlWhitespaceSensitivity, SvelteOptions, SveltePart as Part,
 };
@@ -348,6 +349,14 @@ enum Body {
     Children,
 }
 
+/// An element whose content is in another language.
+#[derive(Copy, Clone)]
+enum EmbeddedTag {
+    Script,
+    Style,
+    PugTemplate,
+}
+
 pub(crate) struct Printer<'a, 'o> {
     pub(crate) tree: Tree<'a>,
     /// `options.originalText`
@@ -584,7 +593,7 @@ impl<'a, 'o> Printer<'a, 'o> {
         kind.is_empty()
             || matches!(
                 infer_parser_by_type_attribute(&kind),
-                Some(b"babel" | b"typescript")
+                Some(EmbeddedParser::Script(_))
             )
             || SCRIPT_CODE_TYPES.contains(&&kind[..])
     }
@@ -1096,7 +1105,7 @@ impl<'a, 'o> Printer<'a, 'o> {
     /// `embedTag`. `comments` is `previousComments`.
     fn embed_tag(
         &mut self,
-        (id, tag): (Id, &'static str),
+        (id, tag): (Id, EmbeddedTag),
         attributes: &[Id],
         content: Span,
         comments: &[LeadingComment],
@@ -1105,16 +1114,18 @@ impl<'a, 'o> Printer<'a, 'o> {
         let (start, content) = (content.start, content.of(self.text));
         let lang = self.lang(attributes).unwrap_or_default();
         let parser = match tag {
-            "script" if matches!(lang, b"typescript" | b"ts") => Some(Parser::TypeScript),
-            "script" if lang.ends_with(b"json") || lang.ends_with(b"importmap") => {
+            EmbeddedTag::Script if matches!(lang, b"typescript" | b"ts") => {
+                Some(Parser::TypeScript)
+            }
+            EmbeddedTag::Script if lang.ends_with(b"json") || lang.ends_with(b"importmap") => {
                 Some(Parser::Json)
             }
-            "script" => Some(Parser::BabelTs),
-            "style" if lang == b"less" => Some(Parser::Less),
-            "style" if matches!(lang, b"sass" | b"scss") => Some(Parser::Scss),
-            "style" => Some(Parser::Css),
+            EmbeddedTag::Script => Some(Parser::BabelTs),
+            EmbeddedTag::Style if lang == b"less" => Some(Parser::Less),
+            EmbeddedTag::Style if matches!(lang, b"sass" | b"scss") => Some(Parser::Scss),
+            EmbeddedTag::Style => Some(Parser::Css),
             // There is no plugin for Pug.
-            _ => None,
+            EmbeddedTag::PugTemplate => None,
         };
         let is_ignored = comments
             .last()
@@ -1151,9 +1162,14 @@ impl<'a, 'o> Printer<'a, 'o> {
                 false => dedent(Doc::Softline),
             },
         ));
+        let name = match tag {
+            EmbeddedTag::Script => "script",
+            EmbeddedTag::Style => "style",
+            EmbeddedTag::PugTemplate => "template",
+        };
         let opening_tag = group(vec![
             Doc::Token("<"),
-            Doc::Token(tag),
+            Doc::Token(name),
             indent(vec![group(in_tag)]),
             Doc::Token(">"),
         ]);
@@ -1161,7 +1177,7 @@ impl<'a, 'o> Printer<'a, 'o> {
             opening_tag,
             body,
             Doc::Token("</"),
-            Doc::Token(tag),
+            Doc::Token(name),
             Doc::Token(">"),
         ]);
         if !is_top_level {
@@ -1195,11 +1211,11 @@ impl<'a, 'o> Printer<'a, 'o> {
                 attributes,
                 content,
                 ..
-            } => ("script", attributes.clone(), *content),
+            } => (EmbeddedTag::Script, attributes.clone(), *content),
             Kind::StyleSheet {
                 attributes,
                 content,
-            } => ("style", attributes.clone(), *content),
+            } => (EmbeddedTag::Style, attributes.clone(), *content),
             _ => return EMPTY,
         };
         let comments = std::mem::take(&mut self.comments[which]);
@@ -1216,9 +1232,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         }
         let (attributes, fragment) = (element.attributes.clone(), element.fragment);
         let tag = match element.name {
-            b"script" => "script",
-            b"style" => "style",
-            b"template" if self.lang(&attributes) == Some(&b"pug"[..]) => "template",
+            b"script" => EmbeddedTag::Script,
+            b"style" => EmbeddedTag::Style,
+            b"template" if self.lang(&attributes) == Some(&b"pug"[..]) => EmbeddedTag::PugTemplate,
             _ => return None,
         };
         let children = self.tree.fragment(fragment);

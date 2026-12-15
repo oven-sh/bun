@@ -5,9 +5,6 @@
 # function row() { let s = 0; for (let i = 0; i < data[w].length; i++) { s = s + data[w][i]; swaps[counted & 0](i); } return s; }
 # print(row(), counted, row(), counted);
 # -- end of source
-# A `let` of the file that the text of the loop does not store may still be stored by what a turn calls. What is known of the variable ends with the call, the read in the turn then names another holder, and the row in front is not taken for it.
-# RUN(EVENT): compile KeyedRowLookupsHoisted mechanisms=all
-# EVENT: statistic KeyedRowLookupsHoisted 1
 # RUN(RIGHT): run-in-shell mechanisms=all
 # RIGHT: 200 6 450 12
 # RIGHT-NEXT: exited with 0

@@ -278,22 +278,23 @@ pub fn load_config_for_tool(
         auto_loaded = true;
     }
 
-    if config_path_.is_empty() {
+    let Some(&first) = config_path_.first() else {
         return Ok(());
-    }
-    let config_path = if config_path_[0] == b'/' {
+    };
+    let config_path = if first == b'/' {
         Path::from(config_path_)
     } else {
-        if ctx.args.absolute_working_dir.is_none() {
-            let mut secondbuf = bun_paths::path_buffer_pool::get();
-            let cwd_len = match bun_sys::getcwd(&mut *secondbuf) {
-                Ok(n) => n,
-                Err(_) => return Ok(()),
-            };
-            ctx.args.absolute_working_dir = Some(Box::<[u8]>::from(&secondbuf[..cwd_len]));
-        }
-
-        let cwd = ctx.args.absolute_working_dir.as_deref().unwrap();
+        let cwd: &[u8] = match &mut ctx.args.absolute_working_dir {
+            Some(cwd) => cwd,
+            unset @ None => {
+                let mut secondbuf = bun_paths::path_buffer_pool::get();
+                let cwd_len = match bun_sys::getcwd(&mut *secondbuf) {
+                    Ok(n) => n,
+                    Err(_) => return Ok(()),
+                };
+                unset.insert(Box::<[u8]>::from(&secondbuf[..cwd_len]))
+            }
+        };
         let mut config_path = Path::resolve(&[
             cwd,
             &bun_sys::typed_spelling(cwd, config_path_, bun_paths::from_portable),

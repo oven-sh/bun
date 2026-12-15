@@ -42,7 +42,7 @@ enum CacheUse {
 #[derive(Default)]
 pub(super) struct EvictedModules {
     cache_use: CacheUse,
-    modules: Vec<ModuleRef>,
+    modules: Vec<FileId>,
     library_modules_stored_in_cache: Vec<RuntimeModule>,
 }
 
@@ -55,7 +55,7 @@ impl EvictedModules {
         self.is_any_module_taken_out() || is_among(&self.modules, module)
     }
 
-    pub(super) fn modules(&self) -> &[ModuleRef] {
+    pub(super) fn modules(&self) -> &[FileId] {
         &self.modules
     }
 

@@ -1058,14 +1058,30 @@ fn invalid_dot_dot_after_recursive_wildcard(s: &[u8]) -> bool {
     last_dot.is_some_and(|dot| dot > wildcard)
 }
 
+/// The list of a configuration file that a spec is written in.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SpecList {
+    Include,
+    Exclude,
+}
+
+impl SpecList {
+    fn key(self) -> &'static [u8] {
+        match self {
+            SpecList::Include => b"include",
+            SpecList::Exclude => b"exclude",
+        }
+    }
+}
+
 /// `specToDiagnostic`: the code of the error in `spec`, which is relative to `base`.
-fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u8]) -> Option<u32> {
+fn spec_to_diagnostic(spec: &[u8], list: SpecList, base: &[u8]) -> Option<u32> {
     // `?` is a wildcard in a spec, so `/??/` isn't a network path here.
     let path = join(base, spec);
     let path = displayed_path(&path);
     if path.starts_with(b"//") && is_refused_network_path(&path, &displayed_path(base)) {
         Some(5116)
-    } else if disallows_trailing_recursion && invalid_trailing_recursion(spec) {
+    } else if list == SpecList::Include && invalid_trailing_recursion(spec) {
         Some(5010)
     } else if invalid_dot_dot_after_recursive_wildcard(spec) {
         Some(5065)
@@ -1077,20 +1093,20 @@ fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u
 /// `validateSpecs`
 fn validate_specs(
     specs: Vec<Vec<u8>>,
-    key: &'static [u8],
+    list: SpecList,
     base: &[u8],
     problems: &mut Vec<Problem>,
 ) -> Vec<Vec<u8>> {
     specs
         .into_iter()
         .filter(|spec| {
-            let Some(code) = spec_to_diagnostic(spec, key == b"include", base) else {
+            let Some(code) = spec_to_diagnostic(spec, list, base) else {
                 return true;
             };
             problems.push(Problem::new(
                 code,
                 &[spec],
-                ConfigLocation::TopElement(key, spec.clone()),
+                ConfigLocation::TopElement(list.key(), spec.clone()),
             ));
             false
         })
@@ -1274,7 +1290,12 @@ fn project_from_raw(
             .map(|spec| substitute_if_template(&spec, base).unwrap_or(spec))
             .collect()
     };
-    let validated_include = validate_specs(raw.include.strings(), b"include", base, &mut problems);
+    let validated_include = validate_specs(
+        raw.include.strings(),
+        SpecList::Include,
+        base,
+        &mut problems,
+    );
     let include = substitute_all(validated_include.clone());
     options.include_specs = validated_include
         .into_iter()
@@ -1282,7 +1303,7 @@ fn project_from_raw(
         .collect();
     let exclude = substitute_all(validate_specs(
         raw.exclude.strings(),
-        b"exclude",
+        SpecList::Exclude,
         base,
         &mut problems,
     ));
@@ -1502,7 +1523,7 @@ fn content_mappers(
         }
         // A spec with an error stays in the list.
         for spec in mapper.include.iter_mut().flatten() {
-            if let Some(code) = spec_to_diagnostic(spec, true, base) {
+            if let Some(code) = spec_to_diagnostic(spec, SpecList::Include, base) {
                 let at = ConfigLocation::ContentMapper(index, b"include");
                 problems.push(Problem::new(code, &[spec], at));
             }

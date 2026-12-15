@@ -259,12 +259,11 @@ impl Members<'_> {
         if !size.is_number() {
             return Err(global.throw(format_args!("Expected size to be a number")));
         }
-        let size = size.coerce_to_int64(global)?;
-        if !(512..=16384).contains(&size) {
+        let Ok(size @ 512..=16384) = usize::try_from(size.coerce_to_int64(global)?) else {
             return Ok(JSValue::FALSE);
-        }
+        };
         Ok(JSValue::from(
-            ffi::SSL_set_max_send_fragment(ssl, usize::try_from(size).expect("int cast")) == 1,
+            ffi::SSL_set_max_send_fragment(ssl, size) == 1,
         ))
     }
 
@@ -284,10 +283,10 @@ impl Members<'_> {
         let abbreviated = if abbreviated.is_undefined() {
             true
         } else {
-            if !abbreviated.is_boolean() {
+            let Some(abbreviated) = abbreviated.get_boolean() else {
                 return Err(global.throw(format_args!("Expected abbreviated to be a boolean")));
-            }
-            abbreviated.to_boolean()
+            };
+            abbreviated
         };
         // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
         let ssl = unsafe { &mut *ssl_ptr };
@@ -446,14 +445,14 @@ impl Members<'_> {
 
         let array = JSValue::create_empty_array(global, usize::try_from(nsig).expect("int cast"))?;
 
-        for i in 0..usize::try_from(nsig).expect("int cast") {
+        for (i, array_index) in (0..nsig).zip(0u32..) {
             let mut hash_nid: c_int = 0;
             let mut sign_nid: c_int = 0;
             let sig_with_md: &[u8];
 
             ffi::SSL_get_shared_sigalgs(
                 ssl,
-                c_int::try_from(i).expect("int cast"),
+                i,
                 Some(&mut sign_nid),
                 Some(&mut hash_nid),
                 None,
@@ -506,7 +505,7 @@ impl Members<'_> {
                 buffer.extend_from_slice(hash_slice);
                 array.put_index(
                     global,
-                    u32::try_from(i).expect("int cast"),
+                    array_index,
                     bun_string_jsc::create_utf8_for_js(global, &buffer)?,
                 )?;
             } else {
@@ -515,7 +514,7 @@ impl Members<'_> {
                 buffer.extend_from_slice(b"+UNDEF");
                 array.put_index(
                     global,
-                    u32::try_from(i).expect("int cast"),
+                    array_index,
                     bun_string_jsc::create_utf8_for_js(global, &buffer)?,
                 )?;
             }
@@ -652,10 +651,9 @@ impl Members<'_> {
             return Err(global.throw(format_args!("Expected length to be a number")));
         }
 
-        let length = length.coerce_to_int64(global)?;
-        if length < 0 {
+        let Ok(buffer_size) = usize::try_from(length.coerce_to_int64(global)?) else {
             return Err(global.throw(format_args!("Expected length to be a positive number")));
-        }
+        };
 
         if !label.is_string() {
             return Err(global.throw(format_args!("Expected label to be a string")));
@@ -683,7 +681,6 @@ impl Members<'_> {
             None => (core::ptr::null(), 0, 0),
         };
 
-        let buffer_size = usize::try_from(length).expect("int cast");
         let buffer = JSValue::create_buffer_from_length(global, buffer_size)?;
         let buffer_ptr = buffer.as_array_buffer(global).unwrap().ptr;
 
@@ -945,14 +942,15 @@ impl<const SSL: bool> NewSocket<SSL> {
             return Ok(());
         }
 
-        if !request_cert.is_boolean() || !reject_unauthorized.is_boolean() {
+        let (Some(request_cert), Some(reject_unauthorized)) = (
+            request_cert.get_boolean(),
+            reject_unauthorized.get_boolean(),
+        ) else {
             return Err(cx.global().throw(format_args!(
                 "Expected requestCert and rejectUnauthorized arguments to be boolean"
             )));
-        }
+        };
 
-        let request_cert = request_cert.to_boolean();
-        let reject_unauthorized = reject_unauthorized.to_boolean();
         let acts_as_server = self.acts_as_tls_server();
         // Keep the enforcement flag in sync with the verify mode this call installs.
         self.update_flags(|f| {

@@ -73,7 +73,7 @@ pub(super) use super::server_web_socket::ServerWebSocket;
 pub(super) use super::static_route::StaticRoute;
 
 /// Answer a request that arrived after the finalizer set the wrapper's
-/// `JsRef` to `Finalized` (idle keep-alive sockets aren't counted in
+/// `JsRef` to finalized (idle keep-alive sockets aren't counted in
 /// `pending_requests`, so `self` can outlive the wrapper between the
 /// finalizer and the next-tick `schedule_deinit`). 503 instead of
 /// dispatching into a dead handler shadow. One helper so every dispatch
@@ -392,8 +392,7 @@ impl AnyRoute {
                     )));
                 }
 
-                let style_js = argument.get(global, b"style")?;
-                if style_js.is_none() {
+                let Some(style_js) = argument.get(global, b"style")? else {
                     if strings::index_of_char(path, b':').is_some() {
                         return Err(global.throw_invalid_arguments(format_args!(
                             "Directory routes do not support :parameters; use a fixed prefix ending in `/*`"
@@ -417,7 +416,7 @@ impl AnyRoute {
                     let route =
                         super::DirectoryRoute::create(global, &dir, url_prefix, stat_cache)?;
                     return Ok(Some(AnyRoute::Directory(route)));
-                }
+                };
 
                 if init_ctx.may_start_development_server && is_removed(Feature::Bundler) {
                     return Err(global.throw_invalid_arguments(format_args!(
@@ -425,7 +424,7 @@ impl AnyRoute {
                     )));
                 }
                 let style: FrameworkRouter::Style =
-                    FrameworkRouter::Style::from_js(style_js.unwrap(), global)?;
+                    FrameworkRouter::Style::from_js(style_js, global)?;
                 // Style impls Drop; `?` drops it on the error path.
 
                 // trim the /*
@@ -628,7 +627,7 @@ impl ServePlugins {
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
-        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
+        if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get() {
             let mut iter = config_plugins.array_iterator(global)?;
             while let Some(config_plugin) = iter.next()? {
                 plugin_js_array.push(global, config_plugin)?;
@@ -812,11 +811,11 @@ impl UpgradeOptions {
         if options.is_undefined_or_null() {
             return Ok(this);
         }
-        if !options.is_object() {
+        let Some(options) = options.get_object() else {
             return Err(
                 global.throw_invalid_arguments(format_args!("upgrade options must be an object"))
             );
-        }
+        };
         if let Some(data) = options.fast_get(global, jsc::BuiltinName::Data)? {
             this.data = data;
         }
@@ -860,13 +859,13 @@ fn idle_timeout_warning_user_data() -> *mut c_void {
 
 #[inline(never)] // Once, not once for each kind of server.
 fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::Request) {
-    request_object.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
+    request_object.get_or_copy_headers(req);
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
         .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
-    if !path.is_empty() && path[0] == b'/' {
+    if path.first() == Some(&b'/') {
         if let Some(mut s) = prefix {
             s.extend_from_slice(path);
             // Same WHATWG pass as `Request::ensure_url` for HTTP/1.
@@ -1309,7 +1308,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // See https://github.com/oven-sh/bun/issues/1339
             upgrader.upgrade_context.set(UpgradeState::Upgraded);
             let signal = upgrader.signal.take();
-            let detached = upgrader.resp.take();
+            let base_ref = upgrader.resp.detach();
 
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
             if request.ensure_url().is_err() {
@@ -1338,7 +1337,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // on_abort nor an end path can reclaim a parked handler promise's
             // claim later. Reclaim it here.
             upgrader.reclaim_promise_cell();
-            drop(detached);
+            drop(base_ref);
 
             // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
             // rooted by `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested
@@ -1638,7 +1637,7 @@ impl<const SSL: bool> NewServer<SSL> {
             url = URL::parse(&owned_url_buf);
 
             let init = init.to_js();
-            if init.is_object() {
+            if let Some(init) = init.get_object() {
                 if let Some(method_) = init.fast_get(global, jsc::BuiltinName::Method)? {
                     method = method_jsc::request_method_from_js(global, method_)?;
                 }
@@ -1874,12 +1873,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if self.is_closed() {
             return JSPromise::resolved_promise(global, JSValue::UNDEFINED).to_js();
         }
-        if self.all_closed_promise.get().has_value() {
-            return self.all_closed_promise.get().value();
-        }
-        self.all_closed_promise
-            .set(jsc::JSPromiseStrong::init(global));
-        self.all_closed_promise.get().value()
+        self.all_closed_promise.value_or_init(global)
     }
 
     /// Route handler for the HTTP/2 and HTTP/3 apps (`R` = `uws::H2::Response`
@@ -2144,7 +2138,9 @@ impl<const SSL: bool> NewServer<SSL> {
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
-            len > 0 || is_transfer_encoding || (MUX && !resp.request_body_ended())
+            len > 0
+                || is_transfer_encoding
+                || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
             ctx.pending_request_body(global)
@@ -2207,33 +2203,17 @@ impl<const SSL: bool> NewServer<SSL> {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));
         }
 
-        let authorized = 'brk: {
-            let Some(dev_server) = self.dev_server.get().as_deref() else {
-                break 'brk false;
-            };
-
+        let Some(dev_server) = self.dev_server.get().as_deref().filter(|dev_server| {
             // The loopback source-IP check below is not enough on its own: a
             // DNS-rebound origin connects from 127.0.0.1 but presents the
             // attacker's hostname in `Host`. Apply the same Host allowlist as
             // the `/_bun/*` routes before disclosing the project root path.
-            if !bake::is_allowed_dev_host(dev_server, req) {
-                break 'brk false;
-            }
-
-            if resp
-                .get_remote_socket_info()
-                .is_some_and(|address| address.is_loopback())
-            {
-                break 'brk true;
-            }
-
-            false
-        };
-
-        if !authorized {
+            bake::is_allowed_dev_host(dev_server, req)
+                && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
+        }) else {
             req.set_yield(true);
             return;
-        }
+        };
 
         // They need a 16 byte uuid. It needs to be somewhat consistent. We don't want to store this field anywhere.
 
@@ -2250,7 +2230,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // And then we use a hash of their project root directory:
         let second_hash_segment: [u8; 8] = 'brk: {
             let mut buffer = paths::path_buffer_pool::get();
-            let root = &self.dev_server.get().as_ref().unwrap().graphs.root;
+            let root = &dev_server.graphs.root;
             let len = root.len().min(buffer.len());
             break 'brk hash(strings::copy_lowercase(&root[..len], &mut buffer[..len]))
                 .to_ne_bytes();
@@ -2272,10 +2252,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let _ = write!(
             &mut json_string,
             "{{ \"workspace\": {{ \"root\": {}, \"uuid\": \"{}\" }} }}",
-            bun_fmt::format_json_string_utf8(
-                &self.dev_server.get().as_ref().unwrap().graphs.root,
-                Default::default()
-            ),
+            bun_fmt::format_json_string_utf8(&dev_server.graphs.root, Default::default()),
             uuid,
         );
 

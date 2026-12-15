@@ -35,7 +35,9 @@ const client = net.connect(server.address().port, "127.0.0.1", () => {
   client.write("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n");
 });
 client.setEncoding("latin1");
-client.on("data", part => (bytes += part));
+const isForgotten = way === "emptied" || way === "forgotten";
+await new Promise(resolve => client.on("data", part => (bytes += part).includes("\r\n\r\n" + (isForgotten ? "one" : "two")) && resolve()));
+// A response that does not come has no event.
 await new Promise(resolve => setTimeout(resolve, 400));
 console.log(
   way +

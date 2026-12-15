@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{
     ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
-    Strong,
+    Strong, StrongOptional,
 };
 use bun_lsquic_sys as lsquic;
 
@@ -150,13 +150,13 @@ pub(crate) struct QuicStream {
     /// Owning session (raw pointer; the JS-side Strong keeps it alive).
     session: Cell<*mut QuicSession>,
     pub(super) key: Key,
-    session_js: JsCell<Option<Strong>>,
-    pub(crate) this_value: JsCell<JsRef>,
+    session_js: StrongOptional,
+    pub(crate) this_value: JsRef,
     state: Cell<*mut StreamState>,
     stats: Cell<*mut u64>,
     pub(super) outbound: JsCell<Outbound>,
     inbound: JsCell<Inbound>,
-    wakeup: JsCell<Option<Strong>>,
+    wakeup: Cell<Option<Strong>>,
     peer_stop_sending_code: Cell<Option<u64>>,
     /// The codes of resetStream() and stopSending() calls made before the stream opened. on_open() applies them.
     reset_at_open: Cell<Option<u64>>,
@@ -200,13 +200,13 @@ impl QuicStream {
             raw: lsquic::HandleCell::empty(),
             session: Cell::new(core::ptr::from_ref(session).cast_mut()),
             key,
-            session_js: JsCell::new(Some(Strong::create(session_handle, global))),
-            this_value: JsCell::new(JsRef::empty()),
+            session_js: StrongOptional::create(session_handle, global),
+            this_value: JsRef::empty(),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             outbound: JsCell::new(Outbound::default()),
             inbound: JsCell::new(Inbound::default()),
-            wakeup: JsCell::new(None),
+            wakeup: Cell::new(None),
             peer_stop_sending_code: Cell::new(None),
             reset_at_open: Cell::new(None),
             stop_sending_at_open: Cell::new(None),
@@ -433,7 +433,7 @@ impl QuicStream {
     }
 
     pub(super) fn handle(&self) -> JSValue {
-        self.this_value.get().get()
+        self.this_value.get_or_undefined()
     }
     pub(super) fn pre_reset_code(&self) -> Option<u64> {
         self.with_state(|s| (s.reset != 0).then_some(s.reset_code))
@@ -450,7 +450,7 @@ impl QuicStream {
         self.was_pending.get()
     }
     pub(super) fn release_close_root(&self) {
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
     }
 
     pub(super) fn mark_wrote_to_lsquic(&self) {
@@ -826,8 +826,8 @@ impl QuicStream {
             );
         }
         self.wakeup.set(None);
-        self.session_js.set(None);
-        self.this_value.with_mut(|r| r.downgrade());
+        self.session_js.clear();
+        self.this_value.downgrade();
     }
 
     /// Replaces `on_stream_close` after `QuicEndpoint::detach_for_finalize`.
@@ -996,7 +996,7 @@ impl QuicStream {
             return Ok(());
         }
         let arg = error.to_js();
-        let cascading = arg.is_boolean() && arg.to_boolean();
+        let cascading = arg.get_boolean() == Some(true);
         let code = if arg.is_object() {
             arg.get(global, "code")?.map(error_code_arg).unwrap_or(0)
         } else if arg.is_boolean() {
@@ -1231,8 +1231,8 @@ impl QuicStream {
 }
 
 fn error_code_arg(value: JSValue) -> u64 {
-    if value.is_number() {
-        value.as_number().max(0.0) as u64
+    if let Some(number) = value.get_number() {
+        number.max(0.0) as u64
     } else if value.is_big_int() {
         value.to_uint64_no_truncate()
     } else {
@@ -1287,7 +1287,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
                 let mut fields = pairs.as_chunks::<2>().0.iter();
                 fields.find(|kv| kv[0] == name).map(|kv| kv[1].as_slice())
             };
-            let has_status = field(b":status").map(|status| status.len() == 3 && status[0] == b'1');
+            let has_status = field(b":status").map(|status| matches!(status, [b'1', _, _]));
             // A :status in a request is malformed: node's nghttp3 resets the
             // stream (RFC 9114 §4.1.2), and routing it to `oninfo` would leave
             // the request unanswered until the idle timeout.

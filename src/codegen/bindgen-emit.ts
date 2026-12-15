@@ -2552,7 +2552,7 @@ const rustImplHasJsRef = (type: ClassType) =>
     ? `// SAFETY: see the finalizer.
 unsafe impl bun_jsc::HasJsRef for ${type.rustPath} {
     #[inline]
-    fn js_ref(&self) -> &bun_jsc::JsCell<bun_jsc::JsRef> {
+    fn js_ref(&self) -> &bun_jsc::JsRef {
         &self.${type.thisValue}
     }
     #[inline]

@@ -21,13 +21,13 @@
 
 use core::cell::Cell;
 use core::ffi::c_int;
-use std::io::Write as _;
 
 use bun_boringssl as boringssl;
 use bun_collections::StringSet;
 use bun_core::String as BunString;
 use bun_core::ZBox;
 use bun_core::fmt::HostFormatter;
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_http::HeaderValueIterator;
 use bun_http::header_has_token;
@@ -35,7 +35,7 @@ use bun_http_types::ETag::Header;
 use bun_http1::{ChunkedDecoder, HeadOptions, Response, ResponseParser};
 use bun_io::KeepAlive;
 use bun_jsc::VirtualMachineRef;
-use bun_ptr::{JsCell, RefCount, RefPtr};
+use bun_ptr::{JsCell, OptionCellExt as _, RefCount, RefPtr};
 
 use super::proxy_tunnel::IntoUpgradeClientRef;
 use bun_uws::{
@@ -199,7 +199,7 @@ pub(crate) struct HTTPClient<const SSL: bool> {
     /// Heap-allocated because ownership transfers to the connected
     /// `WebSocket` after the upgrade completes (so the `SSL_CTX` outlives
     /// this struct). RAII: dropping the wrapper releases the retained ref.
-    secure: JsCell<Option<OwnedSslCtx>>,
+    secure: Cell<Option<OwnedSslCtx>>,
 
     /// Expected Sec-WebSocket-Accept value for handshake validation per RFC 6455 §4.2.2.
     /// This is base64(SHA-1(Sec-WebSocket-Key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")).
@@ -223,8 +223,6 @@ where
         request: Request,
     ) -> Result<RefPtr<Self>, BunString> {
         let vm = VirtualMachineRef::get();
-
-        debug_assert!(vm.event_loop_handle.get().is_some());
 
         let server_name_of = |config: Option<&SSLConfig>| -> Option<Box<[u8]>> {
             config
@@ -352,7 +350,7 @@ where
             state: Cell::new(State::Reading),
             proxy: JsCell::new(proxy_state),
             ssl_config: JsCell::new(request.ssl_config),
-            secure: JsCell::new(secure),
+            secure: Cell::new(secure),
             expected_accept: request_result.expected_accept,
             offered_deflate: request.extensions.is_some(),
             subprotocols: JsCell::new(subprotocols),
@@ -542,7 +540,7 @@ where
                 log!(
                     "TLS handshake failed: ssl_error={}, has_custom_ctx={}",
                     ssl_error.error_no,
-                    self.secure.get().is_some()
+                    self.secure.is_some()
                 );
                 self.fail_tls(ssl_error, true);
             } else if self.proxy.get().is_none() {
@@ -1377,7 +1375,7 @@ fn build_request_body(
                 host: &request.host,
                 port: Some(request.port),
             };
-            write!(&mut body, "Host: {host_fmt}\r\n").expect("infallible: in-memory write");
+            body.push_fmt(format_args!("Host: {host_fmt}\r\n"));
         }
     }
     body.extend_from_slice(

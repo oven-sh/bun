@@ -2,14 +2,13 @@
 //! bodies. Nothing here decides what to report; each caller does that.
 //!
 //! * `mir_for`: the MIR body before optimization (`?` is still `Try::branch`).
-//! * `counted_size`: the statements and terminators of a body that emit code.
 //! * `assert_panic_lang_item`: the panic fn an `Assert` terminator calls.
 //! * `place_info`: a place as an [`Atom`] (a local plus leading field
 //!   indices) and how precisely the atom matches the place ([`Exactness`]).
 //! * `switch_operand_atoms`: the atoms a `SwitchInt` terminator reads.
-//! * [`FlowGraph`]: successors, predecessors, post-dominators, reachability,
-//!   and which branch blocks decide whether a block runs, over every block
-//!   except cleanup and the empty `unreachable` one, plus an added EXIT node.
+//! * [`FlowGraph`]: post-dominators, and which branch blocks decide whether
+//!   a block runs, over every block except cleanup and the empty
+//!   `unreachable` one, plus an added EXIT node.
 
 use std::collections::VecDeque;
 
@@ -19,10 +18,9 @@ use rustc_data_structures::graph::{DirectedGraph, Predecessors, StartNode, Succe
 use rustc_hir::def_id::LocalDefId;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_index::{IndexSlice, IndexVec};
-use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{
-    AssertKind, BasicBlock, BasicBlockData, Body, Local, Location, Operand, Place, ProjectionElem,
-    Statement, StatementKind, Terminator, TerminatorKind, VarDebugInfoContents,
+    AssertKind, BasicBlock, BasicBlockData, Body, Local, Operand, Place, ProjectionElem,
+    TerminatorKind, VarDebugInfoContents,
 };
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
@@ -57,39 +55,6 @@ impl<'tcx> std::ops::Deref for MirRef<'tcx> {
             MirRef::Opt(b) => b,
         }
     }
-}
-
-// ── size ─────────────────────────────────────────────────────────────────────
-
-/// False for statements that emit no code: storage markers, fake reads,
-/// type ascriptions and the like.
-pub(crate) fn counted_statement(statement: &Statement<'_>) -> bool {
-    !matches!(
-        statement.kind,
-        StatementKind::StorageLive(_)
-            | StatementKind::StorageDead(_)
-            | StatementKind::Nop
-            | StatementKind::FakeRead(_)
-            | StatementKind::PlaceMention(_)
-            | StatementKind::AscribeUserType(..)
-            | StatementKind::Coverage(_)
-            | StatementKind::ConstEvalCounter
-            | StatementKind::BackwardIncompatibleDropHint { .. }
-    )
-}
-
-/// False for plain jumps, returns and unwind ends.
-pub(crate) fn counted_terminator(terminator: &Terminator<'_>) -> bool {
-    !matches!(
-        terminator.kind,
-        TerminatorKind::Goto { .. }
-            | TerminatorKind::Return
-            | TerminatorKind::Unreachable
-            | TerminatorKind::UnwindResume
-            | TerminatorKind::UnwindTerminate(_)
-            | TerminatorKind::FalseEdge { .. }
-            | TerminatorKind::FalseUnwind { .. }
-    )
 }
 
 // ── panics with no call ──────────────────────────────────────────────────────
@@ -280,11 +245,8 @@ fn raw_successors(body: &Body<'_>, data: &BasicBlockData<'_>) -> Vec<BasicBlock>
 pub(crate) struct FlowGraph {
     /// Indexed by block and by EXIT; empty for a block that is not a node.
     succs: IndexVec<BasicBlock, Vec<BasicBlock>>,
-    /// `succs` inverted; `preds[exit]` is the returning blocks.
-    preds: IndexVec<BasicBlock, Vec<BasicBlock>>,
     /// The blocks that are nodes, and EXIT.
     nodes: Bits,
-    exit: BasicBlock,
     /// Dominators over the reversed edges from EXIT: post-dominators.
     pdom: Dominators<BasicBlock>,
 }
@@ -361,38 +323,12 @@ impl FlowGraph {
             into: &succs,
             root: exit,
         });
-        FlowGraph {
-            succs,
-            preds,
-            nodes,
-            exit,
-            pdom,
-        }
-    }
-
-    /// The added node every `return` leads to; one past the last block index.
-    pub(crate) fn exit(&self) -> BasicBlock {
-        self.exit
+        FlowGraph { succs, nodes, pdom }
     }
 
     /// `b` is EXIT or a non-cleanup block other than the empty `unreachable`.
     pub(crate) fn contains(&self, b: BasicBlock) -> bool {
         self.nodes.contains(b)
-    }
-
-    /// Normal successors of `b`; `[EXIT]` if `b` returns; empty if it diverges.
-    pub(crate) fn succs(&self, b: BasicBlock) -> &[BasicBlock] {
-        &self.succs[b]
-    }
-
-    /// The nodes `b` is a successor of; for EXIT, the returning blocks.
-    pub(crate) fn preds(&self, b: BasicBlock) -> &[BasicBlock] {
-        &self.preds[b]
-    }
-
-    /// Some path of normal edges leads from `b` to a `return`.
-    pub(crate) fn can_return(&self, b: BasicBlock) -> bool {
-        self.nodes.contains(b) && self.pdom.is_reachable(b)
     }
 
     /// Nearest node, other than `b`, on every returning path from `b`
@@ -408,31 +344,6 @@ impl FlowGraph {
     /// `ipdom` applied repeatedly from `b`, ending at EXIT; empty if none.
     pub(crate) fn ipdom_chain(&self, b: BasicBlock) -> impl Iterator<Item = BasicBlock> + '_ {
         std::iter::successors(self.ipdom(b), |&x| self.ipdom(x))
-    }
-
-    /// The blocks that run or not depending on which successor `b` takes
-    /// (those directly control-dependent on `b`), in block order, never EXIT:
-    /// `ipdom` followed from each successor up to but excluding `ipdom(b)`,
-    /// stopping where a block has none. `b` itself is included when it
-    /// post-dominates a successor (a loop test). Empty if < 2 successors.
-    pub(crate) fn decides(&self, b: BasicBlock) -> Vec<BasicBlock> {
-        let succs = self.succs(b);
-        if succs.len() < 2 {
-            return Vec::new();
-        }
-        let join = self.ipdom(b);
-        let mut decided = Bits::new_empty(self.succs.len());
-        for &s in succs {
-            let mut node = Some(s);
-            while let Some(n) = node
-                && node != join
-                && n != self.exit
-                && decided.insert(n)
-            {
-                node = self.ipdom(n);
-            }
-        }
-        decided.iter().collect()
     }
 
     /// The branch blocks that directly decide whether `t` runs, in block
@@ -476,45 +387,7 @@ impl FlowGraph {
     }
 }
 
-// ── Uses, reach, names ───────────────────────────────────────────────────────
-
-/// Records whether any visited place uses a local in `of`. Storage markers
-/// do not count; callers that ignore `return`'s read of `_0` skip it.
-pub(crate) struct UsesAny<'a> {
-    of: &'a DenseBitSet<Local>,
-    found: bool,
-}
-
-impl<'tcx> Visitor<'tcx> for UsesAny<'_> {
-    fn visit_local(&mut self, local: Local, context: PlaceContext, _: Location) {
-        if context.is_use() && self.of.contains(local) {
-            self.found = true;
-        }
-    }
-}
-
-/// Whether what `visit` walks uses a local in `of`.
-pub(crate) fn reads_any(of: &DenseBitSet<Local>, visit: impl FnOnce(&mut UsesAny<'_>)) -> bool {
-    let mut uses = UsesAny { of, found: false };
-    visit(&mut uses);
-    uses.found
-}
-
-/// Every block with a path to `to` along any edge, `to` included.
-pub(crate) fn reaching(body: &Body<'_>, to: BasicBlock) -> DenseBitSet<BasicBlock> {
-    let preds = body.basic_blocks.predecessors();
-    let mut seen = DenseBitSet::new_empty(body.basic_blocks.len());
-    seen.insert(to);
-    let mut pending = vec![to];
-    while let Some(block) = pending.pop() {
-        for &pred in &preds[block] {
-            if seen.insert(pred) {
-                pending.push(pred);
-            }
-        }
-    }
-    seen
-}
+// ── Names ────────────────────────────────────────────────────────────────────
 
 /// The name the user wrote for `local`, if any. A debug-info entry does not
 /// count if it names only a field of `local`, if `local` holds only part of

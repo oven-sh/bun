@@ -272,6 +272,25 @@ pub enum LineType {
     Tableunderline,
 }
 
+/// CommonMark's seven kinds of HTML block, named for what starts them.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum HtmlBlockType {
+    /// `<script`, `<pre`, `<style`, `<textarea`
+    RawTextTag,
+    Comment,
+    ProcessingInstruction,
+    Declaration,
+    Cdata,
+    BlockLevelTag,
+    CompleteTag,
+}
+
+impl HtmlBlockType {
+    pub(crate) fn ends_at_blank_line(self) -> bool {
+        matches!(self, Self::BlockLevelTag | Self::CompleteTag)
+    }
+}
+
 /// A line analysis result.
 #[derive(Copy, Clone)]
 pub struct Line {

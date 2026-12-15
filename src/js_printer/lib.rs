@@ -6,6 +6,7 @@
 //! `print` / `print_with_writer` / `print_json` /
 //! `get_source_map_builder` driver fns live at crate root.
 
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 #![feature(adt_const_params)]
 
@@ -4410,21 +4411,15 @@ pub(crate) mod __gated_printer {
                         }
 
                         let left = v.e.left;
-                        let left_binary = if let ExprData::EBinary(b) = &left.data {
-                            Some(*b)
-                        } else {
-                            None
-                        };
 
                         // Stop iterating if iteration doesn't apply to the left node
-                        if left_binary.is_none() {
+                        let ExprData::EBinary(lb) = left.data else {
                             self.print_expr(left, v.left_level, v.left_flags);
                             self.binary_visit_right_and_finish(&v);
                             break;
-                        }
+                        };
 
                         // Only allocate heap memory on the stack for nested binary expressions
-                        let lb = left_binary.unwrap();
                         let next = BinaryExpressionVisitor {
                             e: lb,
                             _phantom: core::marker::PhantomData,
@@ -6060,16 +6055,6 @@ pub(crate) mod __gated_printer {
                             }
                         }
 
-                        self.prev_stmt_tag = new_tag;
-                        return Ok(());
-                    }
-
-                    if record
-                        .flags
-                        .contains(ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                        && record.path.is_disabled
-                        && record.kind.is_common_js()
-                    {
                         self.prev_stmt_tag = new_tag;
                         return Ok(());
                     }

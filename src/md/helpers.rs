@@ -62,8 +62,8 @@ pub(crate) fn is_unicode_whitespace(codepoint: u32) -> bool {
 
 /// Check if a Unicode codepoint is punctuation per CommonMark spec.
 pub fn is_unicode_punctuation(codepoint: u32) -> bool {
-    if codepoint < 128 {
-        return is_ascii_punctuation(u8::try_from(codepoint).expect("int cast"));
+    if let Ok(ascii @ ..=0x7F) = u8::try_from(codepoint) {
+        return is_ascii_punctuation(ascii);
     }
     // Unicode categories Pc, Pd, Pe, Pf, Pi, Po, Ps, Sc, Sk, Sm, So
     is_unicode_punctuation_extended(codepoint)
@@ -411,22 +411,13 @@ pub(crate) fn parse_entity_codepoint(entity_text: &[u8]) -> Option<u32> {
 /// Decode an HTML entity to raw UTF-8 bytes.
 /// Returns decoded bytes as a slice of `out`, or null for unknown entities.
 pub fn decode_entity_to_utf8<'a>(entity_text: &[u8], out: &'a mut [u8; 8]) -> Option<&'a [u8]> {
+    let [first @ .., _, _, _, _] = out;
     if let Some(cp) = parse_entity_codepoint(entity_text) {
-        let len = encode_utf8(
-            cp,
-            (&mut out[0..4])
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let len = encode_utf8(cp, first);
         return Some(&out[..len as usize]);
     }
     if let Some(codepoints) = entity_mod::lookup(entity_text) {
-        let len1 = encode_utf8(
-            codepoints[0],
-            (&mut out[0..4])
-                .try_into()
-                .expect("infallible: size matches"),
-        ) as usize;
+        let len1 = encode_utf8(codepoints[0], first) as usize;
         if codepoints[1] != 0 {
             let mut tmp: [u8; 4] = [0; 4];
             let len2 = encode_utf8(codepoints[1], &mut tmp) as usize;

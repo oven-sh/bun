@@ -14,8 +14,7 @@ use core::ffi::c_void;
 use bun_io::Closer;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, ReadState};
-use bun_jsc::JsCell;
-use bun_ptr::RefPtr;
+use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
 use bun_sys::{self as sys, Fd, File, MaybeOwnedFile};
 use bun_uws::{AnyResponse, StoredResponse, WriteResult};
 
@@ -38,11 +37,11 @@ pub(crate) struct FileResponseStream {
     owner: Cell<Option<StreamOwner>>,
 
     mode: Cell<Mode>,
-    sendfile: JsCell<Sendfile>,
+    sendfile: Cell<Sendfile>,
 
     state: Cell<State>,
     /// For the uWS callbacks and the reader, until `finish()`.
-    self_ref: JsCell<Option<RefPtr<Self>>>,
+    self_ref: Cell<Option<RefPtr<Self>>>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
@@ -52,6 +51,7 @@ pub enum Mode {
     Sendfile,
 }
 
+#[derive(Copy, Clone)]
 struct Sendfile {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     socket_fd: Fd,
@@ -172,7 +172,9 @@ impl StreamOwner {
 
 impl FileResponseStream {
     pub(crate) fn start(opts: StartOptions) {
-        let use_sendfile = can_sendfile(opts.resp.get(), opts.file_type, opts.length);
+        let sendfile_length = opts
+            .length
+            .filter(|&length| can_sendfile(opts.resp.get(), opts.file_type, length));
 
         let owned = RefPtr::new(FileResponseStream {
             ref_count: Cell::new(1),
@@ -180,15 +182,15 @@ impl FileResponseStream {
             event_loop: opts.vm.loop_ctx(),
             fd: opts.fd,
             owner: Cell::new(Some(opts.owner)),
-            mode: Cell::new(if use_sendfile {
+            mode: Cell::new(if sendfile_length.is_some() {
                 Mode::Sendfile
             } else {
                 Mode::Reader
             }),
             reader: BufferedReader::init(),
-            sendfile: JsCell::new(Sendfile::default()),
+            sendfile: Cell::new(Sendfile::default()),
             state: Cell::new(State::default()),
-            self_ref: JsCell::new(None),
+            self_ref: Cell::new(None),
         });
         owned.self_ref.set(Some(owned.clone()));
         let this = owned.as_ptr();
@@ -219,12 +221,12 @@ impl FileResponseStream {
             opts.length
         );
 
-        if use_sendfile {
+        if let Some(remain) = sendfile_length {
             this_ref.sendfile.set(Sendfile {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 socket_fd: resp.get_native_handle(),
                 offset: opts.offset,
-                remain: opts.length.expect("can_sendfile gates None"),
+                remain,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 has_set_on_writable: false,
             });
@@ -245,7 +247,7 @@ impl FileResponseStream {
 
     /// Reads with `pread` from `offset`, or with `read` from the fd's position if `None`.
     fn start_reader(&self, file_type: FileType, offset: Option<u64>, length: Option<u64>) {
-        let Some(this) = self.self_ref.get().as_ref().map(RefPtr::as_ptr) else {
+        let Some(this) = self.root_ptr() else {
             return;
         };
         let reader = &self.reader;
@@ -276,9 +278,13 @@ impl FileResponseStream {
         self.read(None);
     }
 
+    /// Has the allocation's provenance, unlike `self`: a callback may free through it. `None` after `finish()`.
+    fn root_ptr(&self) -> Option<*mut Self> {
+        self.self_ref.read(|this| this.as_ref().map(RefPtr::as_ptr))
+    }
+
     fn arm_on_writable(&self) {
-        // Not a pointer made from `self`: the callback's guard may free through it.
-        let Some(this) = self.self_ref.get() else {
+        let Some(this) = self.root_ptr() else {
             return;
         };
         self.resp.get().on_writable(
@@ -290,7 +296,7 @@ impl FileResponseStream {
                     (*p).on_writable(off, r)
                 }
             },
-            this.as_ptr(),
+            this,
         );
     }
 
@@ -398,27 +404,25 @@ impl FileResponseStream {
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         loop {
-            let (errno, sent, remain) = self.sendfile.with_mut(|sf| {
-                let adjusted = sf.remain.min(i32::MAX as u64);
-                let mut off: i64 = i64::try_from(sf.offset).expect("int cast");
-                let rc = sys::linux::sendfile(
-                    sf.socket_fd.native(),
-                    self.fd.get().native(),
-                    Some(&mut off),
-                    adjusted as usize,
-                );
-                let errno = sys::get_errno(rc);
-                let sent: u64 =
-                    u64::try_from((off - i64::try_from(sf.offset).expect("int cast")).max(0))
-                        .unwrap();
-                sf.offset = u64::try_from(off).expect("int cast");
-                sf.remain = sf.remain.saturating_sub(sent);
-                (errno, sent, sf.remain)
-            });
+            let mut sf = self.sendfile.get();
+            let adjusted = sf.remain.min(i32::MAX as u64);
+            let start: i64 = i64::try_from(sf.offset).expect("int cast");
+            let mut off = start;
+            let rc = sys::linux::sendfile(
+                sf.socket_fd.native(),
+                self.fd.get().native(),
+                Some(&mut off),
+                adjusted as usize,
+            );
+            let errno = sys::get_errno(rc);
+            let sent: u64 = (off - start).max(0).unsigned_abs();
+            sf.offset = u64::try_from(off).expect("int cast");
+            sf.remain = sf.remain.saturating_sub(sent);
+            self.sendfile.set(sf);
 
             match errno {
                 sys::E::SUCCESS => {
-                    if remain == 0 || sent == 0 {
+                    if sf.remain == 0 || sent == 0 {
                         self.end_sendfile();
                         return false;
                     }
@@ -429,7 +433,6 @@ impl FileResponseStream {
                 // The kernel, a seccomp filter or the file's filesystem doesn't allow sendfile(2).
                 sys::E::EINVAL | sys::E::ENOSYS | sys::E::ENOTSUP | sys::E::EPERM => {
                     self.mode.set(Mode::Reader);
-                    let sf = self.sendfile.get();
                     self.start_reader(FileType::File, Some(sf.offset), Some(sf.remain));
                     return true;
                 }
@@ -451,7 +454,10 @@ impl FileResponseStream {
     fn arm_sendfile_writable(&self) -> bool {
         bun_output::scoped_log!(FileResponseStream, "armSendfileWritable");
         if !self.sendfile.get().has_set_on_writable {
-            self.sendfile.with_mut(|sf| sf.has_set_on_writable = true);
+            self.sendfile.update(|sf| Sendfile {
+                has_set_on_writable: true,
+                ..sf
+            });
             self.arm_on_writable();
         }
         self.resp.get().request_writable();
@@ -540,7 +546,7 @@ impl FileResponseStream {
         bun_output::scoped_log!(
             FileResponseStream,
             "finish (already={})",
-            self.self_ref.get().is_none()
+            self.self_ref.is_none()
         );
         // Never the last ref: every entry point that can reach here holds its own.
         let Some(_self_ref) = self.self_ref.take() else {
@@ -559,7 +565,7 @@ impl FileResponseStream {
     }
 }
 
-fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> bool {
+fn can_sendfile(resp: AnyResponse, file_type: FileType, length: u64) -> bool {
     // Matches the cfg on `on_sendfile`. macOS is excluded: XNU's sendfile can
     // sleep uninterruptibly under mbuf pressure, leaving the process unkillable;
     // the BufferedReader path stays non-blocking.
@@ -578,8 +584,7 @@ fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> 
         if file_type != FileType::File {
             return false;
         }
-        let Some(len) = length else { return false };
         // Below ~1MB the syscall + dual-readiness overhead doesn't pay off.
-        len >= (1 << 20)
+        length >= (1 << 20)
     }
 }

@@ -165,11 +165,15 @@ pub mod fs {
         pub filename_store: &'static FilenameStore,
     }
 
-    // Global mutable singleton.
-    // `RacyCell` is the alias-safe static cell — `init()` is the only writer,
-    // serialized at startup; readers go through `get()`.
-    static INSTANCE: bun_core::RacyCell<core::mem::MaybeUninit<FileSystem>> =
-        bun_core::RacyCell::new(core::mem::MaybeUninit::uninit());
+    static INSTANCE: FileSystem = FileSystem {
+        fs: RealFS {
+            entries: Guarded::new(EntriesMap(())),
+            #[cfg(not(windows))]
+            file_limit: core::sync::atomic::AtomicUsize::new(0),
+        },
+        dirname_store: &DIRNAME_STORE_ZST,
+        filename_store: &FILENAME_STORE_ZST,
+    };
     pub static INSTANCE_LOADED: AtomicBool = AtomicBool::new(false);
 
     // Windows uses `HANDLE` (no monotone ordering); tracked POSIX-only.
@@ -205,17 +209,7 @@ pub mod fs {
             .map_err(|_| crate::Error::Sys(bun_errno::SystemErrno::ENOSPC))
         }
 
-        /// Only for `RealFS::entries`, whose methods take `&mut self`; otherwise use [`get`](Self::get).
-        #[inline]
-        pub fn instance() -> &'static mut FileSystem {
-            // SAFETY: caller guarantees init() was called, so INSTANCE is initialized.
-            unsafe { (*INSTANCE.get()).assume_init_mut() }
-        }
-
-        /// Shared-ref accessor for the process-lifetime singleton. Prefer this
-        /// over [`instance`] for read-only access (e.g. `top_level_dir`,
-        /// `dirname_store`): the resolver runs on a thread pool and a `&'static`
-        /// is the only sound shape for concurrent readers.
+        /// The process-lifetime singleton.
         ///
         /// # Panics (debug)
         /// If `init()` has not been called yet.
@@ -226,19 +220,11 @@ pub mod fs {
                 INSTANCE_LOADED.load(core::sync::atomic::Ordering::Acquire),
                 "FileSystem::get() before FileSystem::init()"
             );
-            // SAFETY: `INSTANCE` is written exactly once by `init()` during
-            // single-threaded startup (Release-paired with the Acquire above)
-            // and never freed; shared `&` aliases freely across threads.
-            unsafe { (*INSTANCE.get()).assume_init_ref() }
+            &INSTANCE
         }
 
-        /// First call writes the
-        /// global `INSTANCE`; subsequent calls return it untouched. Delegates
-        /// `Implementation` construction to `RealFS::init` so the process
-        /// RLIMIT_NOFILE is raised and `file_limit`/`file_quota` carry the
-        /// real fd budget — `need_to_close_files` depends on that to enable
-        /// directory-fd caching.
-        pub fn init(top_level_dir: Option<&[u8]>) -> crate::CrateResult<*mut FileSystem> {
+        /// Sets the top-level directory and `file_limit`, raising RLIMIT_NOFILE. Later calls do nothing.
+        pub fn init(top_level_dir: Option<&[u8]>) -> crate::CrateResult<()> {
             Self::init_with_force::<false>(top_level_dir)
         }
 
@@ -248,9 +234,9 @@ pub mod fs {
         /// `top_level_dir`.
         pub(crate) fn init_with_force<const FORCE: bool>(
             top_level_dir: Option<&[u8]>,
-        ) -> crate::CrateResult<*mut FileSystem> {
+        ) -> crate::CrateResult<()> {
             if INSTANCE_LOADED.load(Ordering::Acquire) && !FORCE {
-                return Ok(INSTANCE.get().cast::<FileSystem>());
+                return Ok(());
             }
             let cwd: &'static [u8] = match top_level_dir {
                 // intern into the process-lifetime `DirnameStore` so
@@ -272,21 +258,13 @@ pub mod fs {
             // guaranteed UTF-8, and the lower tier stores/serves bytes.
             bun_paths::fs::FileSystem::init(cwd);
             bun_core::set_top_level_dir(cwd);
-            // SAFETY: single-threaded startup; called from
-            // `Transpiler::init` before any worker spawn.
-            unsafe {
-                (*INSTANCE.get()).write(FileSystem {
-                    fs: Implementation::init(),
-                    dirname_store: DirnameStore::instance(),
-                    filename_store: FilenameStore::instance(),
-                });
-                INSTANCE_LOADED.store(true, Ordering::Release);
-                // Spec `Implementation.init` calls `DirEntry.EntryStore.init`;
-                // touch the singleton so it's initialized before any resolver
-                // worker hits it.
-                let _ = dir_entry::EntryStore::instance();
-                Ok((*INSTANCE.get()).as_mut_ptr())
-            }
+            let _file_limit = RealFS::adjust_ulimit();
+            #[cfg(not(windows))]
+            INSTANCE.fs.file_limit.store(_file_limit, Ordering::Relaxed);
+            INSTANCE_LOADED.store(true, Ordering::Release);
+            // Initialize the store before a resolver thread uses it.
+            let _ = dir_entry::EntryStore::instance();
+            Ok(())
         }
 
         /// Records `_fd` as the highest file descriptor seen so far
@@ -355,7 +333,7 @@ pub mod fs {
         /// (process-lifetime).
         #[inline]
         pub fn read_directory(
-            &mut self,
+            &self,
             dir: &[u8],
             generation: Generation,
             store_fd: bool,
@@ -598,14 +576,14 @@ pub mod fs {
     // Canonical definitions live in `fs.rs` (mounted as `crate::fs_full`).
     // Re-exported here so the public path `bun_resolver::fs::*` is preserved.
     pub use crate::fs_full::{
-        DirEntry, DirEntryIterator, Entry, EntryCache, EntryKind, EntryKindResolver, EntryLookup,
+        DirEntry, DirEntryIterator, Entry, EntryKind, EntryLookup, EntryStat,
         FilenameStoreAppender, dir_entry, join_dir_entry,
     };
 
     use bun_core::Generation;
     use bun_ptr::Interned;
     use bun_sys::Fd;
-    use bun_threading::Mutex;
+    use bun_threading::Guarded;
 
     // Port of `threadlocal var temp_entries_option: EntriesOption = undefined` —
     // `read_directory*` returns a pointer into this when the entry-cache is
@@ -658,24 +636,24 @@ pub mod fs {
         }
 
         /// Probe the cached listing for `query` and return the lookup plus the
-        /// listing fd, in one `entries_mutex` critical section. A
+        /// listing fd, in one `entries` critical section. A
         /// stale-generation re-read rewrites the slot's `DirEntry` (and frees
         /// the old map's buckets) in place under that lock, so the map must
         /// not be walked after unlock; the returned entry is
         /// EntryStore-owned and stays valid. The caller must NOT already hold
-        /// `entries_mutex` (it is non-recursive).
+        /// the `entries` lock (it is non-recursive).
         pub(crate) fn lookup(&self, query: &[u8]) -> (Option<crate::fs_full::EntryLookup>, Fd) {
-            let _lock = FileSystem::get().fs.entries_mutex.lock_guard();
+            let _lock = FileSystem::get().fs.entries.lock();
             match self {
                 EntriesOption::Entries(entries) => (entries.get(query), entries.fd),
                 EntriesOption::Err(_) => (None, Fd::INVALID),
             }
         }
 
-        /// Listing dir snapshot under `entries_mutex` (watch
+        /// Listing dir snapshot under the `entries` lock (watch
         /// registration); `None` when the slot holds a read error.
         pub(crate) fn dir(&self) -> Option<&'static [u8]> {
-            let _lock = FileSystem::get().fs.entries_mutex.lock_guard();
+            let _lock = FileSystem::get().fs.entries.lock();
             match self {
                 EntriesOption::Entries(entries) => Some(entries.dir),
                 EntriesOption::Err(_) => None,
@@ -689,45 +667,19 @@ pub mod fs {
     type EntriesOptionMap = bun_alloc::BSSMapInner<EntriesOption, 2048, true>;
 
     // Per-monomorphization singleton storage for `EntriesOption.Map`.
-    bun_alloc::bss_map_inner! { pub entries_option_map : EntriesOption, 2048, true }
+    bun_alloc::bss_map_inner! { entries_option_map : EntriesOption, 2048, true }
 
     /// Resolver-side wrapper over `EntriesOptionMap` exposing the BSSMap surface
     /// (`get`, `get_or_put`, `at_index`, `put`, `mark_not_found`). ZST handle —
     /// every call resolves to the `entries_option_map()` singleton; this keeps
-    /// `RealFS.entries` field-shaped without inlining the (large) backing array.
+    /// `RealFS` small without inlining the (large) backing array.
     ///
-    /// **Uniqueness invariant**: this is a ZST proxy for a process-global, so a
-    /// freely-mintable value would let two threads each hold a "unique" `&mut
-    /// EntriesMap` and alias the same backing storage. Construction is therefore
-    /// module-private (`new()` below) and the *only* instance lives at
-    /// `FileSystem::INSTANCE.fs.entries`, written once by `RealFS::init` during
-    /// single-threaded startup. `&mut self` on the methods below is thus a real
-    /// uniqueness witness — obtaining it requires `&mut` to that singleton field.
+    /// The only instance is in `RealFS::entries`.
     pub struct EntriesMap(());
     impl EntriesMap {
-        /// Module-private: only `RealFS::init` may construct the singleton handle.
-        /// Widening this to `pub` re-opens the aliased-`&mut` hazard described on
-        /// the struct.
-        #[inline]
-        const fn new() -> Self {
-            Self(())
-        }
         #[inline]
         fn inner(&mut self) -> &mut EntriesOptionMap {
-            // NOTE(73d79707): the data-race fix had a debug_assert here
-            // requiring `entries_mutex` OR `RESOLVER_MUTEX` held. Too strict —
-            // `&mut self` callers (every callsite) already prove exclusivity
-            // via borrowck; the runtime transpile path
-            // (`jsc_hooks::transpile_source_code`) reaches here via
-            // `&mut RealFS` without either mutex and is safe. The assert fired
-            // on every `bun-debug` invocation. Removed; the singleton's
-            // raw-ptr backdoor is covered by the `&mut self` receiver.
-            // SAFETY: `entries_option_map()` yields the process-static `*mut`
-            // singleton. `&mut self` proves the caller holds the unique
-            // `RealFS.entries` field (see struct invariant), and the returned
-            // borrow is bounded by that `&mut self` — it cannot outlive the
-            // field borrow nor be sent to another thread independently of it.
-            // Cross-thread exclusion is provided by the mutex asserted above.
+            // SAFETY: the singleton is never freed, and `&mut self` proves that `entries` is locked.
             unsafe { &mut *entries_option_map() }
         }
         pub fn get(&mut self, key: &[u8]) -> Option<&mut EntriesOption> {
@@ -773,31 +725,13 @@ pub mod fs {
     /// Real-filesystem backend: directory-entry cache plus fd-limit
     /// bookkeeping.
     pub struct RealFS {
-        pub entries_mutex: Mutex,
-        /// Port of `entries: *EntriesOption.Map`. The resolver body addresses
-        /// this directly (`rfs.entries.get_or_put(..)`); modeled as the wrapper
-        /// `EntriesMap` (bun_alloc has no BSSMap equivalent).
-        pub entries: EntriesMap,
+        pub entries: Guarded<EntriesMap>,
+        /// `Relaxed`: the value publishes no other memory.
         #[cfg(not(windows))]
-        pub(crate) file_limit: usize,
+        file_limit: core::sync::atomic::AtomicUsize,
     }
 
     impl RealFS {
-        /// Raise RLIMIT_NOFILE and
-        /// record the resulting fd budget so `need_to_close_files` can decide
-        /// whether to cache directory fds.
-        pub(crate) fn init() -> RealFS {
-            let file_limit = Self::adjust_ulimit();
-            #[cfg(windows)]
-            let _ = file_limit;
-            RealFS {
-                entries_mutex: Mutex::default(),
-                entries: EntriesMap::new(),
-                #[cfg(not(windows))]
-                file_limit,
-            }
-        }
-
         /// Port of `RealFS.adjustUlimit` — always try to max out how many
         /// files we can keep open. Returns 0 when the limit cannot be read:
         /// `need_to_close_files` is then always true and no fd stays cached.
@@ -869,7 +803,6 @@ pub mod fs {
         /// Iterate `handle` and populate a
         /// fresh `DirEntry` (re-using `prev_map` Entry slots where the name matches).
         fn readdir<I: DirEntryIterator>(
-            &self,
             mut prev_map: Option<&mut dir_entry::EntryMap>,
             dir_: &'static [u8],
             generation: Generation,
@@ -884,7 +817,7 @@ pub mod fs {
                 if let Some(entry) =
                     dir.add_entry_with_store(prev_map.as_deref_mut(), &entry_, &mut filename_store)?
                 {
-                    iterator.next(self, entry);
+                    iterator.next(entry);
                 }
             }
 
@@ -892,17 +825,19 @@ pub mod fs {
 
             Ok(dir)
         }
+    }
 
+    impl EntriesMap {
         /// Cache (or threadlocal-
         /// stash) an `EntriesOption::Err` for `dir` and hand back its address.
-        fn read_directory_error(
+        fn put_error(
             &mut self,
             dir: &[u8],
             err: crate::Error,
         ) -> crate::CrateResult<&'static EntriesOption> {
-            let mut get_or_put_result = self.entries.get_or_put(dir)?;
+            let mut get_or_put_result = self.get_or_put(dir)?;
             if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
-                self.entries.mark_not_found(get_or_put_result);
+                self.mark_not_found(get_or_put_result);
                 return Ok(temp_entries_option_write(EntriesOption::Err(
                     dir_entry::Err {
                         original_err: err,
@@ -910,7 +845,7 @@ pub mod fs {
                     },
                 )));
             }
-            let opt = self.entries.put(
+            let opt = self.put(
                 &mut get_or_put_result,
                 EntriesOption::Err(dir_entry::Err {
                     original_err: err,
@@ -920,10 +855,12 @@ pub mod fs {
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Ok(unsafe { &*opt })
         }
+    }
 
+    impl RealFS {
         /// A missing directory's `Err` is this thread's scratch slot; read it before the next call.
         pub fn read_directory(
-            &mut self,
+            &self,
             dir_: &[u8],
             handle_: Option<Fd>,
             generation: Generation,
@@ -941,7 +878,7 @@ pub mod fs {
         // https://twitter.com/jarredsumner/status/1655714084569120770
         // https://twitter.com/jarredsumner/status/1655464485245845506
         pub fn read_directory_with_iterator<I: DirEntryIterator>(
-            &mut self,
+            &self,
             dir_maybe_trail_slash: &[u8],
             maybe_handle: Option<Fd>,
             generation: Generation,
@@ -951,17 +888,17 @@ pub mod fs {
             let dir = bun_paths::without_trailing_sep(dir_maybe_trail_slash);
 
             crate::Resolver::assert_valid_cache_key(dir);
-            let _unlock_guard = self.entries_mutex.lock_guard();
+            let mut entries_map = self.entries.lock();
 
             let mut in_place: Option<*mut DirEntry> = None;
 
-            let mut cache_result = self.entries.get_or_put(dir)?;
+            let mut cache_result = entries_map.get_or_put(dir)?;
             if cache_result.has_checked_if_exists() {
-                if let Some(cached_result) = self.entries.at_index(cache_result.index) {
+                if let Some(cached_result) = entries_map.at_index(cache_result.index) {
                     // erase to raw immediately so the early-return reborrow
-                    // doesn't conflict with the `&mut self.entries` borrow above.
+                    // doesn't conflict with the `entries_map` borrow above.
                     let cached_ptr = std::ptr::from_mut::<EntriesOption>(cached_result);
-                    // SAFETY: BSSMap-owned slot; uniquely held under `entries_mutex`.
+                    // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
                     // Single `&mut` reborrow — the catch-all arm binds and returns the
                     // scrutinee directly so no second `&mut *cached_ptr` is materialized
                     // while the first is on the borrow stack (Stacked Borrows hygiene).
@@ -988,7 +925,7 @@ pub mod fs {
                 Some(lent) => bun_sys::Dir::borrow(lent),
                 None => match self.open_dir(dir) {
                     Ok(fd) => opened.insert(bun_sys::Dir::from_fd(fd)),
-                    Err(err) => return self.read_directory_error(dir, err),
+                    Err(err) => return entries_map.put_error(dir, err),
                 },
             };
 
@@ -1010,17 +947,17 @@ pub mod fs {
 
             // Cache miss: read the directory entries
             let prev = in_place.map(|p| {
-                // SAFETY: BSSMap-owned, no aliasing here (entries_mutex held).
+                // SAFETY: BSSMap-owned, no aliasing here (`entries` locked).
                 unsafe { &mut (*p).data }
             });
-            let mut entries = match self.readdir(prev, dir, generation, handle, iterator) {
+            let mut entries = match Self::readdir(prev, dir, generation, handle, iterator) {
                 Ok(e) => e,
                 Err(err) => {
                     if let Some(existing) = in_place {
                         // SAFETY: see above.
                         unsafe { (*existing).data.clear() };
                     }
-                    return self.read_directory_error(dir, err);
+                    return entries_map.put_error(dir, err);
                 }
             };
 
@@ -1032,7 +969,7 @@ pub mod fs {
                 None => bun_core::heap::into_raw(Box::new(DirEntry::init(dir, generation))),
             };
             if let Some(original) = in_place {
-                // SAFETY: BSSMap-owned; entries_mutex held.
+                // SAFETY: BSSMap-owned; `entries` locked.
                 unsafe { (*original).data.clear() };
             }
             if let Some(opened) = opened.filter(|_| store_fd && !self.need_to_close_files()) {
@@ -1041,33 +978,26 @@ pub mod fs {
             }
 
             // SAFETY: `entries_ptr` is either a live BSSMap slot (`in_place`) or a fresh
-            // leaked Box; exclusively owned here under `entries_mutex`.
+            // leaked Box; exclusively owned here under the `entries` lock.
             unsafe { *entries_ptr = entries };
             let result = EntriesOption::Entries(
                 // SAFETY: see above — re-borrow as 'static for the BSSMap slot.
                 unsafe { &mut *entries_ptr },
             );
 
-            let out = self.entries.put(&mut cache_result, result)?;
+            let out = entries_map.put(&mut cache_result, result)?;
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Ok(unsafe { &*out })
         }
 
         /// Evicts `file_path` from the directory-entry cache; returns whether
         /// an entry was removed.
-        pub(crate) fn bust_entries_cache(&mut self, file_path: &[u8]) -> bool {
-            // `entries` is the process-global
-            // BSSMap singleton and `remove` mutates it; callers (transpiler /
-            // hot-reloader / VM) reach this without `RESOLVER_MUTEX`, so take
-            // `entries_mutex` to satisfy `EntriesMap::inner`'s aliasing
-            // invariant. No caller already holds it (no re-entry from
-            // `read_directory`/`dir_info_cached_maybe_log`).
-            let _g = self.entries_mutex.lock_guard();
-            self.entries.remove(file_path)
+        pub(crate) fn bust_entries_cache(&self, file_path: &[u8]) -> bool {
+            self.entries.lock().remove(file_path)
         }
 
         /// lstat + (if symlink) open + fstat +
-        /// readlink to populate an `EntryCache`. Windows: `GetFileAttributesW` +
+        /// readlink to populate an `EntryStat`. Windows: `GetFileAttributesW` +
         /// (if reparse point) `CreateFileW`-follow + `GetFinalPathNameByHandle`
         /// realpath.
         pub(crate) fn kind(
@@ -1076,11 +1006,11 @@ pub mod fs {
             base: &[u8],
             existing_fd: Fd,
             store_fd: bool,
-        ) -> crate::CrateResult<EntryCache> {
+        ) -> crate::CrateResult<EntryStat> {
             #[cfg(not(windows))]
             use bun_sys::{FileKind, kind_from_mode};
 
-            let mut cache = EntryCache {
+            let mut entry_stat = EntryStat {
                 kind: EntryKind::File,
                 symlink: Interned::EMPTY,
                 fd: Fd::INVALID,
@@ -1103,12 +1033,12 @@ pub mod fs {
                 // do iff created with SYMBOLIC_LINK_FLAG_DIRECTORY; AppExec
                 // links and file symlinks don't), so this is already the
                 // correct `Entry.Kind` without following the chain.
-                cache.kind = match file.kind {
+                entry_stat.kind = match file.kind {
                     bun_sys::ExistsAtType::Directory => EntryKind::Dir,
                     bun_sys::ExistsAtType::File => EntryKind::File,
                 };
                 if !file.is_reparse_point {
-                    return Ok(cache);
+                    return Ok(entry_stat);
                 }
 
                 // For the realpath, open the path and let the kernel follow
@@ -1127,7 +1057,7 @@ pub mod fs {
                 // was permanently misclassified as `.file` — surfacing as
                 // EISDIR at module load time.
                 let Ok(wpath) = bun_sys::long_path(absolute_path_c, bun_sys::Tag::open) else {
-                    return Ok(cache);
+                    return Ok(entry_stat);
                 };
                 let owned = match w::CreateFileW(
                     &wpath,
@@ -1142,16 +1072,16 @@ pub mod fs {
                     Ok(owned) => owned,
                     Err(err) => {
                         if is_dangling_link_error(err.to_e()) {
-                            cache.kind = EntryKind::Dangling;
+                            entry_stat.kind = EntryKind::Dangling;
                         }
                         // anything else keeps the kind from the link's own directory bit
-                        return Ok(cache);
+                        return Ok(entry_stat);
                     }
                 };
                 let handle = owned.as_raw_handle();
 
                 if let Ok(info) = w::GetFileInformationByHandle(handle) {
-                    cache.kind = if info.dwFileAttributes & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    entry_stat.kind = if info.dwFileAttributes & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
                         EntryKind::Dir
                     } else {
                         EntryKind::File
@@ -1160,10 +1090,10 @@ pub mod fs {
 
                 let mut buf2 = bun_paths::path_buffer_pool::get();
                 if let Ok(real) = bun_sys::get_fd_path(Fd::from_system(handle), &mut buf2) {
-                    cache.symlink =
+                    entry_stat.symlink =
                         Interned::from_static(FilenameStore::instance().append_slice(real)?);
                 }
-                return Ok(cache);
+                return Ok(entry_stat);
             }
 
             #[cfg(not(windows))]
@@ -1197,8 +1127,8 @@ pub mod fs {
                         match result {
                             Ok(fd) => opened.insert(bun_sys::CloseOnDrop::new(fd)),
                             Err(err) if is_dangling_link_error(err.get_errno()) => {
-                                cache.kind = EntryKind::Dangling;
-                                return Ok(cache);
+                                entry_stat.kind = EntryKind::Dangling;
+                                return Ok(entry_stat);
                             }
                             Err(err) => return Err(err.into()),
                         }
@@ -1208,7 +1138,7 @@ pub mod fs {
                     let file_stat = file.stat()?;
                     symlink_buf = bun_paths::path_buffer_pool::get();
                     symlink = bun_sys::get_fd_path(file.fd(), &mut symlink_buf)?;
-                    cache.fd = opened
+                    entry_stat.fd = opened
                         .filter(|_| store_fd && !self.need_to_close_files())
                         .map_or(existing_fd, bun_sys::CloseOnDrop::into_raw);
                     file_kind = kind_from_mode(file_stat.st_mode as bun_sys::Mode);
@@ -1216,17 +1146,17 @@ pub mod fs {
 
                 debug_assert!(file_kind != FileKind::SymLink);
 
-                cache.kind = if file_kind == FileKind::Directory {
+                entry_stat.kind = if file_kind == FileKind::Directory {
                     EntryKind::Dir
                 } else {
                     EntryKind::File
                 };
                 if !symlink.is_empty() {
-                    cache.symlink =
+                    entry_stat.symlink =
                         Interned::from_static(FilenameStore::instance().append_slice(symlink)?);
                 }
 
-                Ok(cache)
+                Ok(entry_stat)
             }
         }
     }
@@ -1248,7 +1178,7 @@ pub mod fs {
             base: &[u8],
             existing_fd: bun_sys::Fd,
             store_fd: bool,
-        ) -> crate::CrateResult<EntryCache> {
+        ) -> crate::CrateResult<EntryStat> {
             self.kind(dir, base, existing_fd, store_fd)
         }
     }
@@ -1274,47 +1204,42 @@ pub mod fs {
             #[cfg(not(windows))]
             {
                 // If we're not near the max amount of open files, don't worry about it.
-                !(self.file_limit > 254
-                    && self.file_limit > (FileSystem::max_fd() as usize + 1) * 2)
+                let file_limit = self.file_limit.load(Ordering::Relaxed);
+                !(file_limit > 254 && file_limit > (FileSystem::max_fd() as usize + 1) * 2)
             }
         }
+    }
 
+    impl EntriesMap {
         /// Index lookup with generation-check
         /// re-read (open + readdir + cache replace) when the cached listing is
         /// stale. The generation-stale branch drops the existing `DirEntry`
         /// (and the bucket allocation behind its `data` map) in place, and
-        /// every `.data` reader holds `entries_mutex` for the probe, so the
-        /// caller must already hold it (the mutex is non-recursive).
-        pub(crate) fn entries_at_locked(
+        /// every `.data` reader holds the `entries` lock for the probe.
+        pub(crate) fn entries_at(
             &mut self,
             index: bun_alloc::IndexType,
             generation: Generation,
         ) -> Option<&EntriesOption> {
-            debug_assert!(
-                self.entries_mutex.is_held_by_current_thread(),
-                "entries_at_locked: caller must hold entries_mutex",
-            );
-            // erase to raw immediately so re-borrowing `&mut self` for
-            // `open_dir`/`readdir`/`read_directory_error` doesn't conflict.
-            // `entries_mutex` held by the caller; sole `&mut` to this slot.
-            let result_ptr = std::ptr::from_mut::<EntriesOption>(self.entries.at_index(index)?);
-            // SAFETY: BSSMap-owned slot; uniquely held under `entries_mutex`.
+            // Raw, so that `put_error` can borrow the map again.
+            let result_ptr = std::ptr::from_mut::<EntriesOption>(self.at_index(index)?);
+            // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
             if let EntriesOption::Entries(existing) = unsafe { &mut *result_ptr } {
                 if existing.is_stale_for(generation) {
                     let e_ptr: *mut DirEntry = std::ptr::from_mut::<DirEntry>(*existing);
-                    // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries_mutex` held.
+                    // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries` locked.
                     let dir = unsafe { (*e_ptr).dir };
                     let handle = match bun_sys::Dir::open(dir) {
                         Ok(handle) => handle,
                         Err(err) => {
                             // SAFETY: see above.
                             unsafe { (*e_ptr).data.clear() };
-                            return self.read_directory_error(dir, err.into()).ok();
+                            return self.put_error(dir, err.into()).ok();
                         }
                     };
                     // SAFETY: see above — exclusive `&mut` on the prev map for the duration of `readdir`.
                     let prev = Some(unsafe { &mut (*e_ptr).data });
-                    match self.readdir(prev, dir, generation, &handle, &mut ()) {
+                    match RealFS::readdir(prev, dir, generation, &handle, &mut ()) {
                         Ok(new_entry) => {
                             // SAFETY: see above.
                             unsafe { (*e_ptr).data.clear() };
@@ -1324,7 +1249,7 @@ pub mod fs {
                         Err(err) => {
                             // SAFETY: see above.
                             unsafe { (*e_ptr).data.clear() };
-                            return self.read_directory_error(dir, err).ok();
+                            return self.put_error(dir, err).ok();
                         }
                     }
                 }
@@ -1332,7 +1257,9 @@ pub mod fs {
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Some(unsafe { &*result_ptr })
         }
+    }
 
+    impl RealFS {
         fn platform_temp_dir_compute() -> &'static [u8] {
             use bun_core::env_var;
             // Try TMPDIR, TMP, and TEMP in that order, matching Node.js.
@@ -1422,40 +1349,6 @@ pub mod fs {
     pub use super::fs_full::stat_hash;
     pub use super::fs_full::stat_hash::StatHash;
 
-    /// Re-export `ModKey` from the full `fs.rs` port so `linker::get_mod_key`
-    /// can hash files.
-    pub use super::fs_full::ModKey;
-    impl ModKey {
-        /// Builds a `ModKey` from an open file's stat.
-        pub fn from_file(file: &bun_sys::File) -> crate::CrateResult<Self> {
-            let stat = file.stat()?;
-
-            const NS_PER_S: i128 = 1_000_000_000;
-            let mtime: i128 = (stat.st_mtime as i128) * NS_PER_S + stat.st_mtime_nsec as i128;
-            let seconds = mtime / NS_PER_S;
-
-            // We can't detect changes if the file system zeros out the
-            // modification time
-            if seconds == 0 && NS_PER_S == 0 {
-                return Err(crate::Error::Unusable);
-            }
-
-            // Don't generate a modification key if the file is too new
-            let now = bun_core::time::nano_timestamp();
-            let now_seconds = now / NS_PER_S;
-            // `seconds > seconds` is always false — intentionally kept
-            #[allow(clippy::eq_op)]
-            if seconds > seconds || (seconds == now_seconds && mtime > now) {
-                return Err(crate::Error::Unusable);
-            }
-
-            Ok(ModKey {
-                size: stat.st_size as u64,
-                mtime,
-            })
-        }
-    }
-
     pub mod file_system {
         pub use super::{DirEntry, DirnameStore, Entry, EntryKind, FilenameStore, RealFS};
         pub mod real_fs {
@@ -1507,14 +1400,14 @@ pub mod dir_entry_accessor {
                     return Ok(None);
                 };
                 // This iterator holds a
-                // live `.data` iterator across calls, which `entries_mutex`
+                // live `.data` iterator across calls, which the `entries` lock
                 // cannot cover; it is only sound on the single-threaded CLI
                 // glob walk (`bun run --filter`), before any concurrent
                 // resolver exists to rewrite the map.
                 let kind = entry.kind(&FS::get().fs, true);
                 // `Entry::kind` resolved through symlinks above; a non-empty
                 // cached realpath is what records the entry as a symlink.
-                let symlink_target = entry.cache().symlink.as_bytes();
+                let symlink_target = entry.symlink(&FS::get().fs, true);
                 let kind = match kind {
                     EntryKind::File => walk::AccessorEntryKind::File,
                     EntryKind::Dir => walk::AccessorEntryKind::Directory {
@@ -1578,7 +1471,7 @@ pub mod dir_entry_accessor {
             // TODO do we want to propagate ENOTDIR through the 'Maybe' to match the SyscallAccessor?
             // The glob implementation specifically checks for this error when dealing with symlinks
             // return Err(SysError::from_code(E::NOTDIR, Syscall::Tag::open));
-            let res = FS::instance()
+            let res = FS::get()
                 .fs
                 .read_directory(path.as_bytes(), None, 0, false)
                 .map_err(crate::Error::into_core)?;

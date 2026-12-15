@@ -419,6 +419,97 @@ fn yes_capture_without_a_caller<T>(_: T) { let hook: fn() = run_script; let run 
 fn yes_dyn_capture_without_a_caller<T>(_: T) { let it: Box<dyn Fn()> = Box::new(|| run_script()); let run = move || it(); run() }
 fn no_capture_without_a_caller<T>(_: T) { let hook: fn() = quiet; let run = move || hook(); run() }
 
+// The callbacks of one caller are not those of another.
+fn pass(with: fn()) { apply(|it| it(), with) }
+fn yes_passed_into_a_closure() { pass(run_script) }
+fn no_passed_into_a_closure() { pass(quiet) }
+unsafe extern "C" {
+    safe fn each_with(context: *mut (), with: *const ());
+    safe fn each_corked(context: Corked, with: extern "C" fn(Corked));
+}
+fn erases<T>(context: &mut T, with: extern "C" fn(&mut T)) { each_with((context as *mut T).cast(), with as *const ()) }
+fn scoped(with: impl FnOnce()) { extern "C" fn run<F: FnOnce()>(with: &mut Option<F>) { with.take().unwrap()() } erases(&mut Some(|| with()), run) }
+fn yes_scoped() { scoped(|| run_script()) }
+fn no_scoped() { scoped(|| quiet()) }
+#[repr(transparent)]
+struct Corked(*mut ());
+fn cork<F: FnOnce()>(with: F, by: impl FnOnce(Corked, extern "C" fn(Corked))) { extern "C" fn run<F: FnOnce()>(it: Corked) { unsafe { it.0.cast::<F>().read()() } } let mut with = ManuallyDrop::new(with); by(Corked((&raw mut with).cast()), run::<F>) }
+fn corks<F: FnOnce()>(with: F) { cork(with, |it, run| each_corked(it, run)) }
+fn corked<T>(with: fn(&T), to: &T) { cork(move || with(to), |it, run| each_corked(it, run)); corks(move || with(to)) }
+fn yes_corked() { corked(|_| run_script(), &0u8); corked(|_| quiet(), &0u16) }
+fn no_corked() { corked(|_| quiet(), &0u8) }
+macro_rules! corks { ($($n:literal)*) => { fn corks_many() { $(corked(|_| (), &[0u8; $n]); corked(|_| (), &[0u16; $n]); corked(|_| (), &[0u32; $n]); corked(|_| (), &[0u64; $n]);)* } } }
+corks!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
+extern "C" fn next<F: FnMut()>(each: &mut (F, u8)) { each.0() }
+fn for_each<F: FnMut()>(each: F) { erases(&mut (each, 0), next) }
+fn yes_for_each() { for_each(run_script as fn()) }
+fn both(first: &mut dyn FnMut(), second: &mut dyn FnMut()) { None.unwrap_or_else(first); second() }
+type Beside<'a> = &'a dyn Fn(&mut dyn FnMut(), &mut dyn FnMut());
+fn beside(by: Beside<'_>, first: impl Fn(), second: impl Fn()) { by(&mut || first(), &mut || second()) }
+fn nested_beside(by: Beside<'_>, with: impl Fn()) { beside(by, || beside(by, &with, quiet), quiet) }
+fn yes_beside() { nested_beside(&both, run_script) }
+fn no_beside() { nested_beside(&both, quiet) }
+
+// What is lent to a closure and outlasts the call.
+trait Go { fn go(&self); }
+struct Pair<F, T>(F, T);
+impl<T: Copy, F: Fn(T)> Go for Pair<F, T> { fn go(&self) { self.0(self.1) } }
+fn erase<T: Copy + 'static>(with: impl Fn(T) + 'static, to: T, now: bool) -> Box<dyn Go> { if now { with(to) } Box::new(Pair(with, to)) }
+fn bind<T: Copy>(with: impl Fn(T), to: T, now: bool) -> impl Fn() { if now { with(to) } move || with(to) }
+fn erased() -> Box<dyn Go> { fn lend(with: fn()) -> Box<dyn Go> { erase(|it| it(), with, false) } fn barrier() -> Box<dyn Go> { lend(run_script) } barrier() }
+fn bound() -> impl Fn() { fn lend(with: fn()) -> impl Fn() { bind(|it: fn()| it(), with, false) } fn barrier() -> impl Fn() { lend(run_script) } barrier() }
+thread_local! {
+    static LENT: Cell<Option<Box<dyn Swap>>> = const { Cell::new(None) };
+    static CAPTURED: Cell<Option<Box<dyn Fn()>>> = const { Cell::new(None) };
+}
+trait Swap { fn go(&self); }
+impl<T: Copy, F: Fn(T)> Swap for Pair<F, T> { fn go(&self) { self.0(self.1) } }
+fn swap<T: Copy + 'static>(with: impl Fn(T) + 'static, to: T) -> Box<dyn Swap> { Box::new(Pair(with, to)) }
+fn swaps_lent(with: fn()) { if let Some(old) = LENT.replace(Some(swap(|it| it(), with))) { old.go() } }
+fn swaps_captured(with: fn()) { if let Some(old) = CAPTURED.replace(Some(Box::new(move || with()))) { old() } }
+fn swapped() { fn barrier() { swaps_lent(run_script); swaps_captured(run_script) } barrier() }
+fn twice<T: Copy>(with: impl Fn(T), to: T, also: impl Fn() -> T) { with(to); with(also()) }
+fn or_own(with: fn()) { twice(|it| it(), with, || run_script) }
+fn relay<T>(with: &dyn Fn(T), to: T) { with(to) }
+fn shared(it: fn()) { it() }
+fn by_name(with: fn()) { apply(shared, with) }
+fn inside<F: Fn(fn())>(with: F) { apply(with, run_script as fn()) }
+struct Slot(Option<Box<dyn Fn()>>);
+impl Slot { fn fire<T>(&self, _: T) { self.0.as_ref().map(|it| it()); } }
+fn refill(slot: &mut Slot, with: fn()) { slot.fire(0u8); slot.0 = Some(Box::new(move || with())) }
+fn refilled(slot: &mut Slot) { fn barrier(slot: &mut Slot) { refill(slot, run_script) } barrier(slot) }
+fn outer<F: Fn(fn())>(run: F, with: fn()) { apply(run, with) }
+fn through(with: fn()) { outer(|it| it(), with) }
+fn later_on(with: fn()) { fn both<F: Fn(fn())>(run: F, with: fn()) -> impl Fn() { bind(run, with, false) } both(|it| it(), with)() }
+fn in_std(with: fn()) { Some(with).map(|it| it()); }
+fn lends_twice(a: fn(), b: fn()) { let run = |it: fn()| it(); apply(&run, a); run(b) }
+fn yes_captured_in_a_field(slot: &mut Slot) { refill(slot, quiet) }
+fn yes_lent_further_down() { through(run_script) }
+fn no_lent_further_down() { through(quiet) }
+fn yes_lent_and_run_later_on() { later_on(run_script) }
+fn yes_in_std() { in_std(run_script) }
+fn no_in_std() { in_std(quiet) }
+fn yes_lent_first() { lends_twice(run_script, quiet) }
+fn yes_passed_second() { lends_twice(quiet, run_script) }
+fn no_lent_or_passed() { lends_twice(quiet, quiet) }
+fn yes_lent_to_an_erased_value() { erased().go() }
+fn yes_lent_to_a_returned_closure() { bound()() }
+fn yes_lent_in_an_earlier_call() { swaps_lent(quiet) }
+fn yes_captured_in_an_earlier_call() { swaps_captured(quiet) }
+fn yes_lent_by_another_callback() { or_own(quiet) }
+fn yes_lent_to_dyn() { relay(&|it: fn()| it(), run_script as fn()) }
+fn yes_lent_to_a_function() { by_name(run_script) }
+fn yes_lent_on_the_way() { inside(|it| it()) }
+trait InContext { fn go(&self) {} }
+impl InContext for Loud { fn go(&self) { run_script() } }
+impl InContext for u8 {}
+fn goes(it: &dyn InContext) { it.go() }
+extern "C" fn unpack<T>(it: *mut ()) { let it = unsafe { it.cast::<(fn(T), T)>().read() }; it.0(it.1) }
+fn renests<T>(with: fn(), next: Option<&dyn Fn()>, _: T) { if let Some(next) = next { return next(); } renests(quiet, Some(&|| with()), 0u16) }
+fn yes_argument_next_to_its_callback_in_a_context() { goes(&0u8); let mut it = (goes as fn(_), &Loud as &dyn InContext); each_with((&raw mut it).cast(), unpack::<&dyn InContext> as *const ()) }
+fn yes_captured_and_run_by_another_instance() { renests(run_script, None, 0u8) }
+fn yes_item_next_to_its_callback() { [run_script as fn()].into_iter().map(call_pointer as fn(fn())).count(); }
+
 // Constants.
 trait Ratio { const RATIO: f32; }
 impl Ratio for Quiet { const RATIO: f32 = 0.0; }

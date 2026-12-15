@@ -2,7 +2,7 @@
 
 use super::babel::{Attached, Declaration, ImportKind, Model, Node, SpecifierKind};
 use super::compare::natural_sort;
-use super::generator::{Piece, PieceKind, Printer, Prologue};
+use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
 use bun_core::strings::locale_compare;
@@ -61,7 +61,7 @@ pub(super) struct Options {
     pub(super) sort_specifiers: bool,
     pub(super) sort_by_length: Option<ByLength>,
     pub(super) side_effects: bool,
-    pub(super) attributes_keyword: &'static [u8],
+    pub(super) attributes_keyword: AttributesKeyword,
     pub(super) exclude: Vec<Exclude>,
 }
 

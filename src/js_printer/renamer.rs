@@ -128,51 +128,29 @@ fn original_name_for_symbol<'a>(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SymbolSlot {
-    // Most minified names are under 15 bytes
-    // Instead of allocating a string for every symbol slot
-    // We can store the string inline!
-    // But we have to be very careful of where it's used.
-    // Or we WILL run into memory bugs.
-    pub(crate) name: TinyString,
+    /// `number_to_minified_name` writes at most 11 bytes, and a private name has a `#` prefix.
+    pub(crate) name: InlineString,
     pub(crate) count: u32,
     pub(crate) needs_capital_for_jsx: bool,
     /// Named ahead of `assign_names_by_frequency` (`MinifyRenamer::pin`).
     pub(crate) pinned: bool,
 }
 
-impl Default for SymbolSlot {
-    fn default() -> Self {
-        SymbolSlot {
-            name: TinyString::String(name_str_empty()),
-            count: 0,
-            needs_capital_for_jsx: false,
-            pinned: false,
-        }
-    }
-}
-
 pub(crate) type SymbolSlotList = EnumMap<symbol::SlotNamespace, Vec<SymbolSlot>>;
 
 #[derive(Clone, Copy, Default)]
-pub struct InlineString {
+pub(crate) struct InlineString {
     pub(crate) bytes: [u8; 15],
     pub(crate) len: u8,
 }
 
 impl InlineString {
     fn init(str_: &[u8]) -> InlineString {
-        let mut this = InlineString {
-            len: u8::try_from(str_.len().min(15)).expect("int cast"),
-            ..Default::default()
-        };
-        for (b, c) in this.bytes[0..this.len as usize]
-            .iter_mut()
-            .zip(&str_[0..this.len as usize])
-        {
-            *b = *c;
-        }
+        let mut this = InlineString::default();
+        this.bytes[..str_.len()].copy_from_slice(str_);
+        this.len = u8::try_from(str_.len()).expect("int cast");
         this
     }
 
@@ -181,39 +159,10 @@ impl InlineString {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum TinyString {
-    InlineString(InlineString),
-    // Arena-owned slice when len > 15 (allocated from `MinifyRenamer.arena`).
-    String(NameStr),
-}
-
-impl TinyString {
-    fn init(input: &[u8], arena: &Bump) -> Result<TinyString, bun_alloc::AllocError> {
-        if input.len() <= 15 {
-            Ok(TinyString::InlineString(InlineString::init(input)))
-        } else {
-            let duped: &[u8] = arena.alloc_slice_copy(input);
-            Ok(TinyString::String(bun_ast::StoreStr::new(duped)))
-        }
-    }
-
-    fn slice(&self) -> &[u8] {
-        match self {
-            TinyString::InlineString(s) => s.slice(),
-            // `StoreStr::slice` centralises the arena-backed deref; the payload
-            // outlives `self` (the arena lives on the owning renamer).
-            TinyString::String(s) => s.slice(),
-        }
-    }
-}
-
 pub struct MinifyRenamer {
     pub(crate) reserved_names: StringHashMap<u32>,
     pub(crate) slots: SymbolSlotList,
     pub(crate) top_level_symbol_to_slot: TopLevelSymbolSlotMap,
-    /// Backs `TinyString::String` slot-name allocations.
-    pub(crate) arena: Bump,
     /// Set once use counts are in; `finish` names the slots with it. Kept
     /// here so the bundler can pin cross-chunk names between the two steps.
     pub name_minifier: Option<js_ast::NameMinifier>,
@@ -242,7 +191,6 @@ impl MinifyRenamer {
             reserved_names,
             slots,
             top_level_symbol_to_slot: TopLevelSymbolSlotMap::default(),
-            arena: Bump::new(),
             name_minifier: None,
         }))
     }
@@ -270,7 +218,6 @@ impl MinifyRenamer {
             None => return symbol.original_name,
         };
 
-        // This has to be a pointer because the string might be stored inline
         self.slots[ns][i].name.slice()
     }
 
@@ -353,7 +300,7 @@ impl MinifyRenamer {
             } else {
                 *gpe.value_ptr = slots.len();
                 slots.push(SymbolSlot {
-                    name: TinyString::String(name_str_empty()),
+                    name: InlineString::default(),
                     count: stable.count,
                     needs_capital_for_jsx: must_start_with_capital,
                     pinned: false,
@@ -391,7 +338,7 @@ impl MinifyRenamer {
         };
         let ns = symbols.get_const(ref_).unwrap().slot_namespace();
         let slot = &mut self.slots[ns][slot];
-        slot.name = TinyString::init(name, &self.arena)?;
+        slot.name = InlineString::init(name);
         slot.pinned = true;
         self.reserved_names.put(name, 1)?;
         Ok(())
@@ -469,8 +416,7 @@ impl MinifyRenamer {
                     _ => {}
                 }
 
-                slots[data.slot as usize].name =
-                    TinyString::init(name_buf.as_slice(), &self.arena).expect("unreachable");
+                slots[data.slot as usize].name = InlineString::init(&name_buf);
             }
         }
         Ok(())
